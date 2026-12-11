@@ -1,72 +1,953 @@
 // Copyright 2022 - 2026 The MathWorks, Inc.
 
-import { WorkspaceFolder, WorkspaceFoldersChangeEvent } from 'vscode-languageserver'
+import {
+    DidChangeWatchedFilesParams,
+    FileChangeType,
+    WorkspaceFoldersChangeEvent
+} from 'vscode-languageserver'
 import ClientCapabilitiesManager from '../lifecycle/ClientCapabilitiesManager'
-import ConfigurationManager from '../lifecycle/ConfigurationManager'
+import ConfigurationManager, { Settings } from '../lifecycle/ConfigurationManager'
 import Indexer from './Indexer'
+import FileInfoIndex from './FileInfoIndex'
 import ClientConnection from '../ClientConnection'
+import {
+    ClassSiblingCoordinationOptions,
+    CloseReindexEvent,
+    OpenDocumentIndexedEvent
+} from './DocumentIndexer'
+import { canonicalFileKey, isPathWithinFolder, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
+import WorkspaceIgnoreMatcher from '../utils/WorkspaceIgnoreMatcher'
+import * as FileNameUtils from '../utils/FileNameUtils'
+
+export type WorkspaceIndexStatus = 'idle' | 'indexing' | 'complete' | 'partial' | 'failed'
+
+export interface WorkspaceIndexState {
+    state: WorkspaceIndexStatus
+    epoch: number
+    eligibleFileKeys: Set<string>
+    failedFiles: string[]
+    skippedFiles: string[]
+    error?: string
+}
+
+const MAX_REINDEX_CONVERGENCE_PASSES = 5
+
+interface BarrierCancellationToken {
+    cancelled: boolean
+    reason?: string
+    cancelledState?: WorkspaceIndexState
+    readonly onCancel: Set<(reason: string) => void>
+}
+
+type ActiveSiblingTaskEntry =
+    | {
+        readonly kind: 'standalone'
+        readonly promise: Promise<void>
+    }
+    | {
+        readonly kind: 'joined'
+        readonly promise: Promise<void>
+        readonly coveringToken: BarrierCancellationToken
+    }
 
 /**
- * Handles indexing files in the user's workspace to gather data about classes,
- * functions, and variables.
+ * Coordinates workspace-wide MATLAB indexing behind a single-flight barrier that
+ * integrates workspace folder changes, watched-file mutations, config changes,
+ * tracked @Class sibling indexing, open-document status reconciliation, and
+ * document close-to-disk transitions on one monotonic epoch.
  */
 export default class WorkspaceIndexer {
     private isWorkspaceIndexingSupported = false
+    private epoch = 0
+    private needsReindex = true
+    private activeIndexPromise: Promise<WorkspaceIndexState> | null = null
+    private activeBarrierToken: BarrierCancellationToken | null = null
+    private cachedWorkspaceFolderUris: string[] = []
+    private readonly pendingMutations = new Set<Promise<void>>()
+    private readonly activeSiblingFolderTasks = new Map<string, ActiveSiblingTaskEntry>()
+    private readonly failedFilesByKey = new Map<string, string>()
+    private readonly skippedFilesByKey = new Map<string, string>()
+    private readonly eligibleFileKeys = new Set<string>()
+    private discoveryErrors: string[] = []
+    private lastMutationError?: string
+    private currentState: WorkspaceIndexStatus = 'idle'
+    private currentError?: string
 
-    constructor (private readonly indexer: Indexer) {}
+    constructor (
+        private readonly indexer: Indexer,
+        private readonly fileInfoIndex: FileInfoIndex
+    ) {}
 
     /**
-     * Sets up workspace change listeners, if supported.
+     * Sets up workspace change and configuration listeners, if supported.
      */
     setupCallbacks (): void {
         this.isWorkspaceIndexingSupported = ClientCapabilitiesManager.hasWorkspaceFolders()
 
+        ConfigurationManager.addSettingCallback('indexWorkspace', (config) => {
+            void this.handleConfigurationChanged(config)
+        })
+        ConfigurationManager.addSettingCallback('ignoredPaths', (config) => {
+            void this.handleConfigurationChanged(config)
+        })
+        ConfigurationManager.addSettingCallback('ignoredPathsBaseUri', (config) => {
+            void this.handleConfigurationChanged(config)
+        })
+
         if (!this.isWorkspaceIndexingSupported) {
-            // Workspace indexing not supported
             return
         }
 
         ClientConnection.getConnection().workspace.onDidChangeWorkspaceFolders((params: WorkspaceFoldersChangeEvent) => {
-            void this.handleWorkspaceFoldersAdded(params.added)
+            void this.handleWorkspaceFoldersChanged(params)
         })
     }
 
     /**
-     * Attempts to index the files in the user's workspace.
+     * Returns an immutable snapshot of the current workspace index state.
      */
-    async indexWorkspace (): Promise<void> {
-        if (!(await this.shouldIndexWorkspace())) {
-            return
+    getState (): WorkspaceIndexState {
+        return {
+            state: this.currentState,
+            epoch: this.epoch,
+            eligibleFileKeys: new Set(this.eligibleFileKeys),
+            failedFiles: Array.from(this.failedFilesByKey.values()).sort(),
+            skippedFiles: Array.from(this.skippedFilesByKey.values()).sort(),
+            error: this.currentError
         }
-
-        const folders = await ClientConnection.getConnection().workspace.getWorkspaceFolders()
-
-        if (folders == null) {
-            return
-        }
-
-        void this.indexer.indexFolders(folders.map(folder => folder.uri))
     }
 
     /**
-     * Handles when new folders are added to the user's workspace by indexing them.
-     *
-     * @param folders The list of folders added to the workspace
+     * Resets workspace index state when MATLAB disconnects so reconnect triggers a clean index.
      */
-    private async handleWorkspaceFoldersAdded (folders: WorkspaceFolder[]): Promise<void> {
+    handleMatlabDisconnected (): void {
+        this.epoch++
+        this.needsReindex = true
+        this.lastMutationError = undefined
+        this.discoveryErrors = []
+        this.currentState = 'idle'
+        this.currentError = undefined
+    }
+
+    /**
+     * Initiates workspace indexing via the single-flight barrier.
+     */
+    async indexWorkspace (): Promise<WorkspaceIndexState> {
+        return await this.ensureWorkspaceIndexed()
+    }
+
+    /**
+     * Single-flight barrier guaranteeing workspace indexing and all pending
+     * watched-file / folder / @Class-sibling / close-to-disk mutations have settled
+     * and open-document statuses are reconciled before returning.
+     *
+     * If timeoutMs expires, the active run epoch is superseded/cancelled so late
+     * responses cannot commit, and the barrier transitions to failed (retryable).
+     */
+    async ensureWorkspaceIndexed (timeoutMs?: number): Promise<WorkspaceIndexState> {
+        let promise: Promise<WorkspaceIndexState>
+        let barrierToken: BarrierCancellationToken
+
+        if (this.activeIndexPromise != null && this.activeBarrierToken != null) {
+            promise = this.activeIndexPromise
+            barrierToken = this.activeBarrierToken
+        } else if (
+            this.lastMutationError != null ||
+            this.needsReindex ||
+            this.currentState === 'idle' ||
+            this.currentState === 'failed' ||
+            this.pendingMutations.size > 0
+        ) {
+            // Create and store the single-flight promise and cancellation token synchronously BEFORE any await.
+            barrierToken = { cancelled: false, onCancel: new Set() }
+            this.activeBarrierToken = barrierToken
+            promise = this.runSingleFlightEnsure(barrierToken)
+            this.activeIndexPromise = promise
+        } else {
+            // Fast path: reconcile authoritative open-document statuses before returning
+            this.reconcileEligibleOpenEntries()
+            return this.getState()
+        }
+
+        if (timeoutMs == null || timeoutMs <= 0) {
+            return await promise
+        }
+
+        let timer: NodeJS.Timeout | undefined
+        try {
+            return await Promise.race([
+                promise,
+                new Promise<WorkspaceIndexState>((_resolve, reject) => {
+                    timer = setTimeout(() => {
+                        if (!barrierToken.cancelled) {
+                            const msg = `Workspace indexing timed out after ${timeoutMs}ms`
+                            barrierToken.cancelled = true
+                            barrierToken.reason = msg
+                            this.epoch++
+                            this.needsReindex = true
+                            this.currentState = 'failed'
+                            this.currentError = msg
+                            barrierToken.cancelledState = this.getState()
+                            if (this.activeIndexPromise === promise) {
+                                this.activeIndexPromise = null
+                                this.activeBarrierToken = null
+                            }
+                            for (const listener of Array.from(barrierToken.onCancel)) {
+                                listener(msg)
+                            }
+                            barrierToken.onCancel.clear()
+                        }
+                        reject(new Error(barrierToken.reason ?? `Workspace indexing timed out after ${timeoutMs}ms`))
+                    }, timeoutMs)
+                })
+            ])
+        } finally {
+            if (timer != null) {
+                clearTimeout(timer)
+            }
+        }
+    }
+
+    /**
+     * Handles LSP workspace/didChangeWatchedFiles events, invalidating closed-file
+     * generations immediately (even mid-run), filtering with the shared ignore matcher,
+     * and joining mutations into the barrier.
+     */
+    handleDidChangeWatchedFiles (params: DidChangeWatchedFilesParams): Promise<void> {
+        const mutation = this.applyWatchedFilesMutation(params)
+        return this.trackPendingMutation(mutation)
+    }
+
+    /**
+     * Tracks and serializes @Class sibling-folder indexing inside the workspace barrier
+     * so open-document flushes and workspace queries never observe half-built aggregates.
+     *
+     * Invariants:
+     * - Nothing inside pendingMutations (e.g. close-to-disk reindexing) may ever depend on
+     *   activeIndexPromise; when insidePendingMutation is true, we always start or join a
+     *   standalone tracked sibling task so sibling indexing still completes even if a
+     *   covering barrier exits idle or failed.
+     * - When joining a current covering run from outside pendingMutations, the returned waiter
+     *   is untracked, bound to that covering run's BarrierCancellationToken (evicted and rejected
+     *   immediately on supersession/timeout), and accepts only 'complete' or 'partial'.
+     * - Standalone tracked sibling tasks never switch to awaiting activeIndexPromise on retries.
+     */
+    indexClassFolderSiblings (
+        classDefFolder: string,
+        options?: ClassSiblingCoordinationOptions
+    ): Promise<void> {
+        const folderKey = canonicalFileKey(classDefFolder)
+        const folderInWorkspace = this.cachedWorkspaceFolderUris.some(root =>
+            isPathWithinFolder(classDefFolder, root)
+        )
+
+        if (options?.insidePendingMutation === true) {
+            const existing = this.activeSiblingFolderTasks.get(folderKey)
+            if (existing != null && existing.kind === 'standalone') {
+                return existing.promise
+            }
+            return this.startStandaloneSiblingTask(folderKey, classDefFolder)
+        }
+
+        const existing = this.activeSiblingFolderTasks.get(folderKey)
+        if (existing != null) {
+            if (existing.kind === 'standalone') {
+                return existing.promise
+            }
+            if (existing.coveringToken === this.activeBarrierToken && !existing.coveringToken.cancelled) {
+                return existing.promise
+            }
+            // Evict obsolete joined entry whose covering run was superseded
+            this.activeSiblingFolderTasks.delete(folderKey)
+        }
+
+        // Check for a current covering active run BEFORE calling trackPendingMutation to avoid
+        // a circular wait between activeIndexPromise -> drainPendingMutations -> siblingTask.
+        if (
+            this.currentState === 'indexing' &&
+            folderInWorkspace &&
+            this.activeIndexPromise != null &&
+            this.activeBarrierToken != null &&
+            !this.activeBarrierToken.cancelled
+        ) {
+            const coveringPromise = this.activeIndexPromise
+            const coveringToken = this.activeBarrierToken
+
+            const joinedWaiter = new Promise<void>((resolve, reject) => {
+                let settled = false
+                const cleanup = (): void => {
+                    coveringToken.onCancel.delete(onCoveringCancelled)
+                    if (this.activeSiblingFolderTasks.get(folderKey)?.promise === joinedWaiter) {
+                        this.activeSiblingFolderTasks.delete(folderKey)
+                    }
+                }
+                const onCoveringCancelled = (reason: string): void => {
+                    if (settled) {
+                        return
+                    }
+                    settled = true
+                    cleanup()
+                    reject(new Error(reason))
+                }
+                coveringToken.onCancel.add(onCoveringCancelled)
+
+                void coveringPromise.then(state => {
+                    if (settled) {
+                        return
+                    }
+                    settled = true
+                    cleanup()
+                    if (coveringToken.cancelled) {
+                        reject(new Error(coveringToken.reason ?? `Covering workspace index run was cancelled for ${classDefFolder}`))
+                        return
+                    }
+                    if (state.state === 'complete' || state.state === 'partial') {
+                        resolve()
+                        return
+                    }
+                    reject(new Error(state.error ?? `Covering workspace index run ended in state '${state.state}' for ${classDefFolder}`))
+                }, err => {
+                    if (settled) {
+                        return
+                    }
+                    settled = true
+                    cleanup()
+                    reject(err instanceof Error ? err : new Error(String(err)))
+                })
+            })
+
+            const entry: ActiveSiblingTaskEntry = {
+                kind: 'joined',
+                promise: joinedWaiter,
+                coveringToken
+            }
+            this.activeSiblingFolderTasks.set(folderKey, entry)
+            return joinedWaiter
+        }
+
+        return this.startStandaloneSiblingTask(folderKey, classDefFolder)
+    }
+
+    private startStandaloneSiblingTask (folderKey: string, classDefFolder: string): Promise<void> {
+        // Standalone tracked sibling task: NEVER switches to awaiting activeIndexPromise on retries!
+        const runTask = (async () => {
+            for (let pass = 0; pass < MAX_REINDEX_CONVERGENCE_PASSES; pass++) {
+                const isFolderInWorkspace = this.cachedWorkspaceFolderUris.some(root =>
+                    isPathWithinFolder(classDefFolder, root)
+                )
+
+                const siblingEpoch = this.epoch
+                const result = await this.indexer.indexFolders([classDefFolder], {
+                    isRunActive: () => this.epoch === siblingEpoch
+                })
+
+                if (result.status === 'cancelled' || this.epoch !== siblingEpoch) {
+                    // Retry against the newer stable epoch instead of returning silent success
+                    continue
+                }
+
+                if (result.status === 'failed') {
+                    throw new Error(result.fatalError ?? `Failed indexing @Class folder ${classDefFolder}`)
+                }
+
+                if (result.discoveryErrors.length > 0) {
+                    for (const errMsg of result.discoveryErrors) {
+                        if (!this.discoveryErrors.includes(errMsg)) {
+                            this.discoveryErrors.push(errMsg)
+                        }
+                    }
+                }
+
+                if (isFolderInWorkspace && (this.currentState === 'complete' || this.currentState === 'partial')) {
+                    for (const key of result.discoveredFileKeys) {
+                        this.eligibleFileKeys.add(key)
+                        this.failedFilesByKey.delete(key)
+                        this.skippedFilesByKey.delete(key)
+                    }
+                    for (const uri of result.failedFiles) {
+                        this.failedFilesByKey.set(canonicalFileKey(uri), toCanonicalFileUri(uri))
+                    }
+                    for (const uri of result.skippedFiles) {
+                        this.skippedFilesByKey.set(canonicalFileKey(uri), toCanonicalFileUri(uri))
+                    }
+                    this.reconcileEligibleOpenEntries()
+                    this.recomputeSettledStatus()
+                } else if (result.discoveryErrors.length > 0 && this.currentState === 'complete') {
+                    this.recomputeSettledStatus()
+                }
+
+                return
+            }
+
+            this.needsReindex = true
+            throw new Error(`@Class sibling indexing for ${classDefFolder} did not converge due to continuous mutations.`)
+        })()
+
+        const tracked = this.trackPendingMutation(runTask)
+        const entry: ActiveSiblingTaskEntry = {
+            kind: 'standalone',
+            promise: tracked
+        }
+        this.activeSiblingFolderTasks.set(folderKey, entry)
+        const cleanup = (): void => {
+            if (this.activeSiblingFolderTasks.get(folderKey) === entry) {
+                this.activeSiblingFolderTasks.delete(folderKey)
+            }
+        }
+        void tracked.then(cleanup, cleanup)
+        return tracked
+    }
+
+    /**
+     * Reconciles workspace completeness when an open document finishes indexing.
+     */
+    handleOpenDocumentIndexed (event: OpenDocumentIndexedEvent): void {
+        if (!this.eligibleFileKeys.has(event.canonicalKey)) {
+            return
+        }
+        this.reconcileSingleEntry(event.canonicalKey)
+        if (this.currentState === 'complete' || this.currentState === 'partial') {
+            this.recomputeSettledStatus()
+        }
+    }
+
+    /**
+     * Joins a document close-to-disk re-index transition into the workspace barrier
+     * so ensureWorkspaceIndexed awaits close transitions and tracks failed/skipped status.
+     */
+    trackCloseReindex (event: CloseReindexEvent): void {
+        const mutation = (async () => {
+            const result = await event.promise
+            // Ignore stale outcomes so an older close-read cannot corrupt a reopened document
+            if (result.status === 'stale') {
+                return
+            }
+
+            if (!this.eligibleFileKeys.has(event.canonicalKey)) {
+                return
+            }
+
+            if (result.status === 'deleted') {
+                this.eligibleFileKeys.delete(event.canonicalKey)
+                this.failedFilesByKey.delete(event.canonicalKey)
+                this.skippedFilesByKey.delete(event.canonicalKey)
+            } else if (result.status === 'ok') {
+                this.failedFilesByKey.delete(event.canonicalKey)
+                this.skippedFilesByKey.delete(event.canonicalKey)
+            } else if (result.status === 'skippedSizeLimit') {
+                this.failedFilesByKey.delete(event.canonicalKey)
+                this.skippedFilesByKey.set(event.canonicalKey, toCanonicalFileUri(event.uri))
+            } else if (result.status === 'error') {
+                this.skippedFilesByKey.delete(event.canonicalKey)
+                this.failedFilesByKey.set(event.canonicalKey, toCanonicalFileUri(event.uri))
+            } else if (result.status === 'unavailable') {
+                this.skippedFilesByKey.delete(event.canonicalKey)
+                this.failedFilesByKey.set(event.canonicalKey, toCanonicalFileUri(event.uri))
+                this.needsReindex = true
+            }
+
+            if (this.currentState === 'complete' || this.currentState === 'partial') {
+                this.recomputeSettledStatus()
+            }
+            this.epoch++
+        })()
+
+        void this.trackPendingMutation(mutation)
+    }
+
+    /**
+     * Handles runtime configuration changes to indexWorkspace or ignoredPaths.
+     */
+    handleConfigurationChanged (config: Settings): Promise<void> {
+        const mutation = (async () => {
+            this.epoch++
+            if (!config.indexWorkspace) {
+                for (const folderUri of this.cachedWorkspaceFolderUris) {
+                    this.fileInfoIndex.clearFolder(folderUri, { preserveOpen: true })
+                }
+                this.eligibleFileKeys.clear()
+                this.failedFilesByKey.clear()
+                this.skippedFilesByKey.clear()
+                this.discoveryErrors = []
+                this.lastMutationError = undefined
+                this.currentState = 'idle'
+                this.currentError = undefined
+                this.needsReindex = true
+                return
+            }
+
+            // Evict any currently cached closed files that are now ignored by updated rules
+            const matcher = new WorkspaceIgnoreMatcher({
+                ignoredPaths: config.ignoredPaths,
+                ignoredPathsBaseUri: config.ignoredPathsBaseUri,
+                workspaceFolderUris: this.cachedWorkspaceFolderUris
+            })
+            for (const entry of Array.from(this.fileInfoIndex.getAllEntries())) {
+                if (entry.lifecycleState === 'open') {
+                    continue
+                }
+                if (matcher.isFileIgnored(entry.uri)) {
+                    this.fileInfoIndex.deleteFile(entry.uri)
+                    this.eligibleFileKeys.delete(entry.canonicalKey)
+                    this.failedFilesByKey.delete(entry.canonicalKey)
+                    this.skippedFilesByKey.delete(entry.canonicalKey)
+                }
+            }
+
+            this.needsReindex = true
+        })()
+
+        const tracked = this.trackPendingMutation(mutation)
+        if (config.indexWorkspace && this.isWorkspaceIndexingSupported) {
+            void tracked.then(() => {
+                void this.indexWorkspace().catch(() => undefined)
+            })
+        }
+        return tracked
+    }
+
+    private handleWorkspaceFoldersChanged (event: WorkspaceFoldersChangeEvent): Promise<void> {
+        const mutation = (async () => {
+            this.epoch++
+
+            const currentFolders = await ClientConnection.getConnection().workspace.getWorkspaceFolders()
+            const remainingUris = (currentFolders ?? []).map(f => f.uri)
+            this.cachedWorkspaceFolderUris = remainingUris
+
+            // Evict closed files inside removed folders ONLY if not still covered by another remaining folder
+            if (event.removed.length > 0) {
+                for (const entry of Array.from(this.fileInfoIndex.getAllEntries())) {
+                    if (entry.lifecycleState === 'open') {
+                        continue
+                    }
+                    const wasInRemoved = event.removed.some(f => isPathWithinFolder(entry.uri, f.uri))
+                    if (!wasInRemoved) {
+                        continue
+                    }
+                    const stillInRemaining = remainingUris.some(uri => isPathWithinFolder(entry.uri, uri))
+                    if (!stillInRemaining) {
+                        this.fileInfoIndex.deleteFile(entry.uri)
+                        this.eligibleFileKeys.delete(entry.canonicalKey)
+                        this.failedFilesByKey.delete(entry.canonicalKey)
+                        this.skippedFilesByKey.delete(entry.canonicalKey)
+                    }
+                }
+            }
+
+            this.needsReindex = true
+        })()
+
+        const tracked = this.trackPendingMutation(mutation)
+        void tracked.then(async () => {
+            if (await this.shouldIndexWorkspace()) {
+                void this.indexWorkspace().catch(() => undefined)
+            }
+        })
+        return tracked
+    }
+
+    private async applyWatchedFilesMutation (params: DidChangeWatchedFilesParams): Promise<void> {
+        if (params.changes.length === 0) {
+            return
+        }
+
+        // Phase A (SYNCHRONOUS — runs before any await, even mid-indexing):
+        // 1. Evict deleted files AND descendants of deleted directories (including dirs ending in .m),
+        //    and advance epoch immediately so no in-flight sibling/workspace parse can re-add them.
+        // 2. Bump closed-file generations for every watched create/change immediately.
+        const preInvalidatedTokens = new Map<string, ReturnType<FileInfoIndex['invalidateForDiskMutation']>>()
+        let hadDeletion = false
+        for (const change of params.changes) {
+            const canonicalUri = toCanonicalFileUri(change.uri)
+            if (change.type === FileChangeType.Deleted) {
+                hadDeletion = true
+                const canonicalKey = canonicalFileKey(canonicalUri)
+                // Always run clearFolder so directories (even named foo.m/) evict all closed descendants,
+                // as well as matching an exact closed file URI.
+                const removedKeys = this.fileInfoIndex.clearFolder(canonicalUri, { preserveOpen: true })
+                for (const key of removedKeys) {
+                    this.eligibleFileKeys.delete(key)
+                    this.failedFilesByKey.delete(key)
+                    this.skippedFilesByKey.delete(key)
+                }
+                this.eligibleFileKeys.delete(canonicalKey)
+                this.failedFilesByKey.delete(canonicalKey)
+                this.skippedFilesByKey.delete(canonicalKey)
+                // Advance epoch synchronously BEFORE any await so concurrent sibling completions cannot race
+                this.epoch++
+            } else if (FileNameUtils.isMFile(canonicalUri)) {
+                const canonicalKey = canonicalFileKey(canonicalUri)
+                // Open buffers stay authoritative (invalidateForDiskMutation returns null for open files)
+                preInvalidatedTokens.set(canonicalKey, this.fileInfoIndex.invalidateForDiskMutation(canonicalUri))
+            }
+        }
+
+        // If a full workspace index run is mid-flight, invalidate its epoch so it converges on post-mutation state.
+        if (this.currentState === 'indexing') {
+            if (!hadDeletion) {
+                this.epoch++
+            }
+            this.needsReindex = true
+            return
+        }
+
         if (!(await this.shouldIndexWorkspace())) {
             return
         }
 
-        void this.indexer.indexFolders(folders.map(folder => folder.uri))
+        if (this.cachedWorkspaceFolderUris.length === 0) {
+            const folders = await ClientConnection.getConnection().workspace.getWorkspaceFolders()
+            this.cachedWorkspaceFolderUris = (folders ?? []).map(f => f.uri)
+        }
+
+        const config = await ConfigurationManager.getConfiguration()
+        const ignoreMatcher = new WorkspaceIgnoreMatcher({
+            ignoredPaths: config.ignoredPaths,
+            ignoredPathsBaseUri: config.ignoredPathsBaseUri,
+            workspaceFolderUris: this.cachedWorkspaceFolderUris
+        })
+
+        for (const change of params.changes) {
+            if (change.type === FileChangeType.Deleted) {
+                if (this.currentState === 'complete' || this.currentState === 'partial') {
+                    this.recomputeSettledStatus()
+                }
+                continue
+            }
+
+            if (!FileNameUtils.isMFile(change.uri)) {
+                continue
+            }
+
+            const canonicalUri = toCanonicalFileUri(change.uri)
+            const canonicalKey = canonicalFileKey(canonicalUri)
+
+            const isInWorkspace = this.cachedWorkspaceFolderUris.some(folderUri =>
+                isPathWithinFolder(canonicalUri, folderUri)
+            )
+            if (!isInWorkspace || ignoreMatcher.isFileIgnored(canonicalUri)) {
+                continue
+            }
+
+            this.epoch++
+            this.eligibleFileKeys.add(canonicalKey)
+
+            const diskToken = preInvalidatedTokens.has(canonicalKey)
+                ? preInvalidatedTokens.get(canonicalKey) ?? null
+                : this.fileInfoIndex.invalidateForDiskMutation(canonicalUri)
+
+            if (diskToken == null) {
+                // Document is open; open buffer remains authoritative — mirror its live status
+                this.reconcileSingleEntry(canonicalKey)
+                if (this.currentState === 'complete' || this.currentState === 'partial') {
+                    this.recomputeSettledStatus()
+                }
+                continue
+            }
+
+            if (this.currentState === 'complete' || this.currentState === 'partial') {
+                const res = await this.indexer.indexFileFromDisk(canonicalUri, diskToken)
+                if (res.status === 'stale') {
+                    continue
+                }
+                if (res.status === 'ok') {
+                    this.failedFilesByKey.delete(canonicalKey)
+                    this.skippedFilesByKey.delete(canonicalKey)
+                } else if (res.status === 'skippedSizeLimit') {
+                    this.failedFilesByKey.delete(canonicalKey)
+                    this.skippedFilesByKey.set(canonicalKey, canonicalUri)
+                } else if (res.status === 'error') {
+                    this.skippedFilesByKey.delete(canonicalKey)
+                    this.failedFilesByKey.set(canonicalKey, canonicalUri)
+                } else if (res.status === 'deleted') {
+                    this.eligibleFileKeys.delete(canonicalKey)
+                    this.failedFilesByKey.delete(canonicalKey)
+                    this.skippedFilesByKey.delete(canonicalKey)
+                } else if (res.status === 'unavailable') {
+                    this.skippedFilesByKey.delete(canonicalKey)
+                    this.failedFilesByKey.set(canonicalKey, canonicalUri)
+                    this.needsReindex = true
+                }
+                this.recomputeSettledStatus()
+            } else {
+                this.needsReindex = true
+            }
+        }
+    }
+
+    private trackPendingMutation (mutation: Promise<void>): Promise<void> {
+        const tracked = mutation.catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err)
+            this.epoch++
+            this.needsReindex = true
+            this.lastMutationError = msg
+            this.currentState = 'failed'
+            this.currentError = msg
+        })
+        this.pendingMutations.add(tracked)
+        const cleanup = (): void => {
+            this.pendingMutations.delete(tracked)
+        }
+        void tracked.then(cleanup, cleanup)
+        return tracked
+    }
+
+    private async drainPendingMutations (): Promise<void> {
+        while (this.pendingMutations.size > 0) {
+            const snapshot = Array.from(this.pendingMutations)
+            await Promise.all(snapshot)
+        }
+    }
+
+    private getCancelledState (barrierToken: BarrierCancellationToken): WorkspaceIndexState {
+        if (barrierToken.cancelledState != null) {
+            return {
+                state: barrierToken.cancelledState.state,
+                epoch: barrierToken.cancelledState.epoch,
+                eligibleFileKeys: new Set(barrierToken.cancelledState.eligibleFileKeys),
+                failedFiles: [...barrierToken.cancelledState.failedFiles],
+                skippedFiles: [...barrierToken.cancelledState.skippedFiles],
+                error: barrierToken.cancelledState.error
+            }
+        }
+        return {
+            state: 'failed',
+            epoch: this.epoch,
+            eligibleFileKeys: new Set(this.eligibleFileKeys),
+            failedFiles: Array.from(this.failedFilesByKey.values()).sort(),
+            skippedFiles: Array.from(this.skippedFilesByKey.values()).sort(),
+            error: barrierToken.reason ?? 'Workspace indexing cancelled'
+        }
+    }
+
+    private async runSingleFlightEnsure (barrierToken: BarrierCancellationToken): Promise<WorkspaceIndexState> {
+        try {
+            for (let pass = 0; pass < MAX_REINDEX_CONVERGENCE_PASSES; pass++) {
+                if (barrierToken.cancelled) {
+                    return this.getCancelledState(barrierToken)
+                }
+
+                await this.drainPendingMutations()
+                if (barrierToken.cancelled) {
+                    return this.getCancelledState(barrierToken)
+                }
+
+                // Never certify an older snapshot if a tracked mutation rejected
+                if (this.lastMutationError != null) {
+                    const msg = this.lastMutationError
+                    this.lastMutationError = undefined
+                    this.needsReindex = true
+                    this.currentState = 'failed'
+                    this.currentError = msg
+                    return this.getState()
+                }
+
+                const shouldIndex = await this.shouldIndexWorkspace()
+                if (barrierToken.cancelled) {
+                    return this.getCancelledState(barrierToken)
+                }
+                if (!shouldIndex) {
+                    this.currentState = 'idle'
+                    this.currentError = undefined
+                    this.discoveryErrors = []
+                    this.needsReindex = false
+                    return this.getState()
+                }
+
+                if (!this.needsReindex && (this.currentState === 'complete' || this.currentState === 'partial')) {
+                    if (this.pendingMutations.size === 0) {
+                        this.reconcileEligibleOpenEntries()
+                        return this.getState()
+                    }
+                    continue
+                }
+
+                const runEpoch = ++this.epoch
+                this.needsReindex = false
+                this.currentState = 'indexing'
+                this.currentError = undefined
+
+                const folders = await ClientConnection.getConnection().workspace.getWorkspaceFolders()
+                if (barrierToken.cancelled) {
+                    return this.getCancelledState(barrierToken)
+                }
+                if (this.epoch !== runEpoch) {
+                    this.needsReindex = true
+                    continue
+                }
+
+                const folderUris = (folders ?? []).map(folder => folder.uri)
+                this.cachedWorkspaceFolderUris = folderUris
+
+                const config = await ConfigurationManager.getConfiguration()
+                if (barrierToken.cancelled) {
+                    return this.getCancelledState(barrierToken)
+                }
+                if (this.epoch !== runEpoch) {
+                    this.needsReindex = true
+                    continue
+                }
+
+                const ignoreMatcher = new WorkspaceIgnoreMatcher({
+                    ignoredPaths: config.ignoredPaths,
+                    ignoredPathsBaseUri: config.ignoredPathsBaseUri,
+                    workspaceFolderUris: folderUris
+                })
+
+                const result = await this.indexer.indexFolders(folderUris, {
+                    ignoreMatcher,
+                    isRunActive: () => !barrierToken.cancelled && this.epoch === runEpoch
+                })
+
+                if (barrierToken.cancelled) {
+                    return this.getCancelledState(barrierToken)
+                }
+
+                if (this.lastMutationError != null) {
+                    const msg = this.lastMutationError
+                    this.lastMutationError = undefined
+                    this.needsReindex = true
+                    this.currentState = 'failed'
+                    this.currentError = msg
+                    return this.getState()
+                }
+
+                if (result.status === 'cancelled' || this.epoch !== runEpoch || this.needsReindex || this.pendingMutations.size > 0) {
+                    this.needsReindex = true
+                    continue
+                }
+
+                // Evict stale closed entries that were previously tracked in the workspace
+                // but are no longer present in the discovered eligible set.
+                for (const prevKey of Array.from(this.eligibleFileKeys)) {
+                    if (!result.discoveredFileKeys.has(prevKey)) {
+                        const prevEntry = this.fileInfoIndex.getEntryByCanonicalKey(prevKey)
+                        if (prevEntry != null && prevEntry.lifecycleState !== 'open') {
+                            this.fileInfoIndex.deleteFile(prevEntry.uri)
+                        }
+                    }
+                }
+
+                this.eligibleFileKeys.clear()
+                for (const key of result.discoveredFileKeys) {
+                    this.eligibleFileKeys.add(key)
+                }
+
+                this.failedFilesByKey.clear()
+                for (const uri of result.failedFiles) {
+                    this.failedFilesByKey.set(canonicalFileKey(uri), toCanonicalFileUri(uri))
+                }
+
+                this.skippedFilesByKey.clear()
+                for (const uri of result.skippedFiles) {
+                    this.skippedFilesByKey.set(canonicalFileKey(uri), toCanonicalFileUri(uri))
+                }
+
+                this.discoveryErrors = [...result.discoveryErrors]
+
+                if (result.status === 'failed') {
+                    this.currentState = 'failed'
+                    this.currentError = result.fatalError
+                    this.needsReindex = true
+                } else {
+                    // Reconcile every eligible open document's live authoritative status before certifying
+                    this.reconcileEligibleOpenEntries()
+                    this.recomputeSettledStatus()
+                }
+
+                return this.getState()
+            }
+
+            if (barrierToken.cancelled) {
+                return this.getCancelledState(barrierToken)
+            }
+
+            this.currentState = 'failed'
+            this.currentError = 'Workspace indexing did not converge due to continuous filesystem mutations.'
+            this.needsReindex = true
+            return this.getState()
+        } catch (err: unknown) {
+            if (barrierToken.cancelled) {
+                return this.getCancelledState(barrierToken)
+            }
+            // Never strand barrier in 'indexing' on unexpected rejection
+            const msg = err instanceof Error ? err.message : String(err)
+            this.currentState = 'failed'
+            this.currentError = msg
+            this.needsReindex = true
+            return this.getState()
+        } finally {
+            if (this.activeBarrierToken === barrierToken) {
+                this.activeBarrierToken = null
+                this.activeIndexPromise = null
+            }
+        }
+    }
+
+    private reconcileSingleEntry (canonicalKey: string): void {
+        const entry = this.fileInfoIndex.getEntryByCanonicalKey(canonicalKey)
+        if (entry == null) {
+            return
+        }
+        if (entry.lifecycleState === 'open') {
+            const isTerminalForCurrentVersion = entry.status != null && entry.indexedOpenVersion === entry.openVersion
+            if (isTerminalForCurrentVersion && entry.status === 'ok' && entry.codeInfo != null) {
+                this.failedFilesByKey.delete(canonicalKey)
+                this.skippedFilesByKey.delete(canonicalKey)
+            } else if (isTerminalForCurrentVersion && entry.status === 'skippedSizeLimit') {
+                this.failedFilesByKey.delete(canonicalKey)
+                this.skippedFilesByKey.set(canonicalKey, entry.uri)
+            } else {
+                // Open error, invalidated classdef member, or unindexed/unavailable open version
+                this.skippedFilesByKey.delete(canonicalKey)
+                this.failedFilesByKey.set(canonicalKey, entry.uri)
+            }
+        } else {
+            if (entry.status === 'ok' && entry.codeInfo != null) {
+                this.failedFilesByKey.delete(canonicalKey)
+                this.skippedFilesByKey.delete(canonicalKey)
+            } else if (entry.status === 'skippedSizeLimit') {
+                this.failedFilesByKey.delete(canonicalKey)
+                this.skippedFilesByKey.set(canonicalKey, entry.uri)
+            } else if (entry.status === 'error') {
+                this.skippedFilesByKey.delete(canonicalKey)
+                this.failedFilesByKey.set(canonicalKey, entry.uri)
+            }
+        }
+    }
+
+    private reconcileEligibleOpenEntries (): void {
+        for (const key of this.eligibleFileKeys) {
+            const entry = this.fileInfoIndex.getEntryByCanonicalKey(key)
+            if (entry != null && (entry.lifecycleState === 'open' || entry.status === 'error')) {
+                this.reconcileSingleEntry(key)
+            }
+        }
+        if (this.currentState === 'complete' || this.currentState === 'partial') {
+            this.recomputeSettledStatus()
+        }
+    }
+
+    private recomputeSettledStatus (): void {
+        if (
+            this.failedFilesByKey.size > 0 ||
+            this.skippedFilesByKey.size > 0 ||
+            this.discoveryErrors.length > 0
+        ) {
+            this.currentState = 'partial'
+            this.currentError = this.discoveryErrors.length > 0
+                ? this.discoveryErrors.join('; ')
+                : undefined
+        } else {
+            this.currentState = 'complete'
+            this.currentError = undefined
+        }
     }
 
     /**
      * Determines whether or not the workspace should be indexed.
      * The workspace should be indexed if the client supports workspaces, and if the
      * workspace indexing setting is true.
-     *
-     * @returns True if workspace indexing should occurr, false otherwise.
      */
     private async shouldIndexWorkspace (): Promise<boolean> {
         const shouldIndexWorkspace = (await ConfigurationManager.getConfiguration()).indexWorkspace

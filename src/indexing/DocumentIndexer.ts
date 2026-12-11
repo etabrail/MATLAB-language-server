@@ -1,24 +1,150 @@
-// Copyright 2022 - 2025 The MathWorks, Inc.
+// Copyright 2022 - 2026 The MathWorks, Inc.
 
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import Indexer from './Indexer'
-import FileInfoIndex from './FileInfoIndex'
+import Indexer, { IndexSingleResult } from './Indexer'
+import FileInfoIndex, { FileIndexEntry, IndexWriteToken } from './FileInfoIndex'
+import { canonicalFileKey } from '../utils/CanonicalUriUtils'
+import * as FileNameUtils from '../utils/FileNameUtils'
+import Logger from '../logging/Logger'
 
 const INDEXING_DELAY = 500 // Delay (in ms) after keystroke before attempting to re-index the document
+const MAX_FLUSH_PASSES = 10
+
+interface PendingDocumentUpdate {
+    readonly token: IndexWriteToken
+    readonly textDocument: TextDocument
+}
+
+export interface CloseReindexEvent {
+    uri: string
+    canonicalKey: string
+    promise: Promise<IndexSingleResult>
+}
+
+export interface OpenDocumentIndexedEvent {
+    uri: string
+    canonicalKey: string
+    version: number
+    entry: Readonly<FileIndexEntry> | undefined
+}
+
+export interface ClassSiblingCoordinationOptions {
+    /**
+     * When true, the caller itself is tracked inside WorkspaceIndexer's pendingMutations
+     * (e.g. close-to-disk reindexing) and MUST NEVER await activeIndexPromise.
+     */
+    readonly insidePendingMutation?: boolean
+}
+
+export type ClassSiblingCoordinator = (
+    classDefFolder: string,
+    options?: ClassSiblingCoordinationOptions
+) => Promise<void>
 
 /**
- * Handles indexing a currently open document to gather data about classes,
- * functions, and variables.
+ * Handles indexing currently open documents with canonicalized task maps,
+ * strict { token, textDocument } pairing, quiescent flushing, tracked @Class
+ * sibling coordination, and monotonic lifecycle generation tracking across
+ * open/change/close/reopen.
  */
 export default class DocumentIndexer {
-    private readonly pendingFilesToIndex = new Map<string, NodeJS.Timeout>()
+    private readonly pendingTimers = new Map<string, NodeJS.Timeout>()
+    private readonly pendingUpdates = new Map<string, PendingDocumentUpdate>()
+    private readonly latestOpenUpdates = new Map<string, PendingDocumentUpdate>()
     private readonly indexingTasks = new Map<string, Promise<void>>()
     private onIndexed?: (uri: string) => void
+    private classSiblingCoordinator?: ClassSiblingCoordinator
+    private readonly closeReindexListeners: Array<(event: CloseReindexEvent) => void> = []
+    private readonly openIndexedListeners: Array<(event: OpenDocumentIndexedEvent) => void> = []
 
     constructor (
         private readonly indexer: Indexer,
         private readonly fileInfoIndex: FileInfoIndex
     ) {}
+
+    /**
+     * Handles LSP didOpen by marking the document open (bumping generation to
+     * invalidate any close-triggered disk re-index) and indexing immediately.
+     */
+    handleDocumentOpened (textDocument: TextDocument): void {
+        const canonicalKey = canonicalFileKey(textDocument.uri)
+        this.clearPendingForKey(canonicalKey)
+        const token = this.fileInfoIndex.markDocumentOpen(textDocument.uri, textDocument.version)
+        const update: PendingDocumentUpdate = { token, textDocument }
+        this.latestOpenUpdates.set(canonicalKey, update)
+        void this.startIndexingDocument(update)
+    }
+
+    /**
+     * Handles LSP didChangeContent by immediately bumping generation (invalidating
+     * any in-flight parse of the previous version) and optionally queueing a debounced re-index
+     * paired with the exact TextDocument snapshot for that token.
+     */
+    handleDocumentChanged (textDocument: TextDocument, shouldQueueIndexing: boolean = true): void {
+        const canonicalKey = canonicalFileKey(textDocument.uri)
+        this.clearPendingForKey(canonicalKey)
+        const token = this.fileInfoIndex.markDocumentChanged(textDocument.uri, textDocument.version)
+        const update: PendingDocumentUpdate = { token, textDocument }
+        this.latestOpenUpdates.set(canonicalKey, update)
+
+        if (!shouldQueueIndexing) {
+            return
+        }
+
+        this.pendingUpdates.set(canonicalKey, update)
+        this.pendingTimers.set(
+            canonicalKey,
+            setTimeout(() => {
+                this.pendingTimers.delete(canonicalKey)
+                const queued = this.pendingUpdates.get(canonicalKey)
+                this.pendingUpdates.delete(canonicalKey)
+                if (queued != null) {
+                    void this.startIndexingDocument(queued)
+                }
+            }, INDEXING_DELAY)
+        )
+    }
+
+    /**
+     * Handles LSP didClose by cancelling debounced indexing, bumping generation to
+     * reject any in-flight open commits, and scheduling a generation-checked disk re-index
+     * (or eviction if deleted on disk).
+     */
+    handleDocumentClosed (uri: string): Promise<IndexSingleResult> {
+        const canonicalKey = canonicalFileKey(uri)
+        this.clearPendingForKey(canonicalKey)
+        this.latestOpenUpdates.delete(canonicalKey)
+        const closedToken = this.fileInfoIndex.markDocumentClosed(uri)
+
+        // Decouple close-to-disk reindexing from any earlier open-document task:
+        // markDocumentClosed() already bumped the monotonic generation token so stale open
+        // commits are rejected, and decoupling prevents a close mutation tracked in
+        // WorkspaceIndexer.pendingMutations from transitively awaiting an open task that
+        // joined activeIndexPromise.
+        const runDiskReindex = async (): Promise<IndexSingleResult> => {
+            const res = await this.indexer.indexFileFromDisk(uri, closedToken)
+            if (res.status === 'ok' && res.classDefFolder != null && this.classSiblingCoordinator != null) {
+                await this.classSiblingCoordinator(res.classDefFolder, { insidePendingMutation: true })
+            }
+            return res
+        }
+
+        const diskReindexPromise = runDiskReindex()
+
+        const trackingTask = diskReindexPromise.then(() => undefined, () => undefined)
+        this.trackTaskForKey(canonicalKey, trackingTask)
+
+        const event: CloseReindexEvent = {
+            uri,
+            canonicalKey,
+            promise: diskReindexPromise
+        }
+        for (const listener of this.closeReindexListeners) {
+            listener(event)
+        }
+
+        return diskReindexPromise
+    }
 
     /**
      * Queues a document to be indexed. This handles debouncing so that
@@ -27,91 +153,183 @@ export default class DocumentIndexer {
      * @param textDocument The document to be indexed
      */
     queueIndexingForDocument (textDocument: TextDocument): void {
-        const uri = textDocument.uri
-        this.clearTimerForDocumentUri(uri)
-        this.pendingFilesToIndex.set(
-            uri,
-            setTimeout(() => {
-                this.indexDocument(textDocument)
-            }, INDEXING_DELAY) // Specify timeout for debouncing, to avoid re-indexing every keystroke while a user types
-        )
+        this.handleDocumentChanged(textDocument, true)
     }
 
     /**
-     * Indexes the document and caches the data.
+     * Indexes the document immediately and caches the data.
      *
      * @param textDocument The document being indexed
      */
     indexDocument (textDocument: TextDocument): void {
-        this.clearTimerForDocumentUri(textDocument.uri)
-        void this.startIndexingDocument(textDocument)
-        this.onIndexed?.(textDocument.uri)
+        this.handleDocumentOpened(textDocument)
     }
 
     /**
-     * Starts indexing immediately, or queues indexing behind the current task for the same URI.
-     * Serializing tasks prevents an older parse from overwriting newer cached data.
+     * Starts indexing immediately, or queues indexing behind the current task for the same canonical key.
+     * Always parses the exact TextDocument paired with its IndexWriteToken.
      */
-    private startIndexingDocument (textDocument: TextDocument): Promise<void> {
-        const uri = textDocument.uri
-        const previousIndexingTask = this.indexingTasks.get(uri)
-        const indexingTask = previousIndexingTask == null
-            ? this.indexer.indexDocument(textDocument)
-            : previousIndexingTask.then(
-                async () => { await this.indexer.indexDocument(textDocument) },
-                async () => { await this.indexer.indexDocument(textDocument) }
-            )
+    private startIndexingDocument (update: PendingDocumentUpdate): Promise<void> {
+        const canonicalKey = canonicalFileKey(update.textDocument.uri)
+        const previousIndexingTask = this.indexingTasks.get(canonicalKey)
 
-        this.indexingTasks.set(uri, indexingTask)
+        const runIndex = async (): Promise<void> => {
+            await this.indexer.indexDocument(update.textDocument, update.token)
 
-        const clearIndexingTask = (): void => {
-            if (this.indexingTasks.get(uri) === indexingTask) {
-                this.indexingTasks.delete(uri)
+            const entry = this.fileInfoIndex.getEntry(update.textDocument.uri)
+            if (entry?.status === 'ok' && entry.codeInfo?.classDefFolder != null && this.classSiblingCoordinator != null) {
+                try {
+                    await this.classSiblingCoordinator(entry.codeInfo.classDefFolder)
+                } catch (err) {
+                    Logger.error(`@Class sibling indexing failed for ${entry.codeInfo.classDefFolder}: ${String(err)}`)
+                }
             }
-        }
-        void indexingTask.then(clearIndexingTask, clearIndexingTask)
 
+            const refreshedEntry = this.fileInfoIndex.getEntry(update.textDocument.uri)
+            for (const listener of this.openIndexedListeners) {
+                listener({
+                    uri: update.textDocument.uri,
+                    canonicalKey,
+                    version: update.textDocument.version,
+                    entry: refreshedEntry
+                })
+            }
+
+            this.onIndexed?.(update.textDocument.uri)
+        }
+
+        const indexingTask = previousIndexingTask == null
+            ? runIndex()
+            : previousIndexingTask.then(runIndex, runIndex)
+
+        this.trackTaskForKey(canonicalKey, indexingTask)
         return indexingTask
     }
 
-    /**
-     * Clears any active indexing timers for the provided document URI.
-     *
-     * @param uri The document URI
-     */
-    private clearTimerForDocumentUri (uri: string): void {
-        const timerId = this.pendingFilesToIndex.get(uri)
+    private trackTaskForKey (canonicalKey: string, task: Promise<void>): void {
+        this.indexingTasks.set(canonicalKey, task)
+
+        const clearIndexingTask = (): void => {
+            if (this.indexingTasks.get(canonicalKey) === task) {
+                this.indexingTasks.delete(canonicalKey)
+            }
+        }
+        void task.then(clearIndexingTask, clearIndexingTask)
+    }
+
+    private clearPendingForKey (canonicalKey: string): void {
+        const timerId = this.pendingTimers.get(canonicalKey)
         if (timerId != null) {
             clearTimeout(timerId)
-            this.pendingFilesToIndex.delete(uri)
+            this.pendingTimers.delete(canonicalKey)
         }
+        this.pendingUpdates.delete(canonicalKey)
     }
 
     /**
-     * Ensure that @param textDocument is fully indexed and up to date by flushing any pending indexing tasks
-     * and then forcing an index. This is intended to service requests like documentSymbols where returning
-     * stale info could be confusing.
-     *
-     * @param textDocument The document to index
+     * Returns true if textDocument's current open version has reached a terminal
+     * indexed status ('ok' | 'skippedSizeLimit' | 'error').
      */
-    async ensureDocumentIndexIsUpdated (textDocument: TextDocument): Promise<void> {
-        const uri = textDocument.uri
-        if (this.pendingFilesToIndex.has(uri)) {
-            this.clearTimerForDocumentUri(uri)
-            await this.startIndexingDocument(textDocument)
-        } else {
-            const indexingTask = this.indexingTasks.get(uri)
-            if (indexingTask != null) {
-                await indexingTask
-            } else if (!this.fileInfoIndex.codeInfoCache.has(uri)) {
-                await this.startIndexingDocument(textDocument)
+    isDocumentIndexedAtVersion (textDocument: TextDocument): boolean {
+        const entry = this.fileInfoIndex.getEntry(textDocument.uri)
+        if (entry == null) {
+            return false
+        }
+        if (entry.lifecycleState === 'open') {
+            return entry.indexedOpenVersion === textDocument.version && entry.status != null
+        }
+        return this.fileInfoIndex.hasCodeInfo(textDocument.uri)
+    }
+
+    /**
+     * Ensures that textDocument (and any newer open edit that arrives while flushing)
+     * is fully flushed to a terminal indexed state, always parsing each token's exact
+     * paired TextDocument.
+     *
+     * Returns true if the latest open version reached a terminal indexed status,
+     * or false if indexing could not complete (e.g. MVM unavailable).
+     */
+    async ensureDocumentIndexIsUpdated (textDocument: TextDocument): Promise<boolean> {
+        const canonicalKey = canonicalFileKey(textDocument.uri)
+        let attemptedUnavailableDoc: TextDocument | null = null
+
+        for (let pass = 0; pass < MAX_FLUSH_PASSES; pass++) {
+            const activeTask = this.indexingTasks.get(canonicalKey)
+            if (activeTask != null) {
+                await activeTask
+                continue
             }
+
+            const pendingUpdate = this.pendingUpdates.get(canonicalKey)
+            if (pendingUpdate != null) {
+                this.clearPendingForKey(canonicalKey)
+                await this.startIndexingDocument(pendingUpdate)
+                continue
+            }
+
+            const latestOpen = this.latestOpenUpdates.get(canonicalKey)
+            const targetDoc = (latestOpen != null && latestOpen.textDocument.version >= textDocument.version)
+                ? latestOpen.textDocument
+                : textDocument
+
+            if (this.isDocumentIndexedAtVersion(targetDoc)) {
+                return true
+            }
+
+            // Avoid spinning if MVM was unavailable on this exact document snapshot
+            if (attemptedUnavailableDoc === targetDoc) {
+                return false
+            }
+
+            const existingEntry = this.fileInfoIndex.getEntry(targetDoc.uri)
+            const token = (
+                latestOpen != null &&
+                latestOpen.textDocument === targetDoc &&
+                existingEntry != null &&
+                existingEntry.generation === latestOpen.token.generation &&
+                existingEntry.lifecycleState === 'open'
+            )
+                ? latestOpen.token
+                : this.fileInfoIndex.markDocumentOpen(targetDoc.uri, targetDoc.version)
+
+            const update: PendingDocumentUpdate = { token, textDocument: targetDoc }
+            this.latestOpenUpdates.set(canonicalKey, update)
+            attemptedUnavailableDoc = targetDoc
+            await this.startIndexingDocument(update)
         }
 
-        this.onIndexed?.(uri)
+        const finalDoc = this.latestOpenUpdates.get(canonicalKey)?.textDocument ?? textDocument
+        return this.isDocumentIndexedAtVersion(finalDoc)
+    }
+
+    /**
+     * Flushes all open MATLAB documents so workspace reference queries observe
+     * up-to-date open-buffer ASTs across every open editor tab.
+     * Returns true iff every open MATLAB document reached a terminal indexed status.
+     */
+    async ensureAllOpenDocumentsIndexed (openDocuments: TextDocument[]): Promise<boolean> {
+        const matlabDocs = openDocuments.filter(doc =>
+            doc.languageId === 'matlab' || FileNameUtils.isMFile(doc.uri)
+        )
+        const results = await Promise.all(matlabDocs.map(async doc => {
+            return await this.ensureDocumentIndexIsUpdated(doc)
+        }))
+        return results.every(Boolean)
     }
 
     setOnIndexed (callback: (uri: string) => void): void {
         this.onIndexed = callback
+    }
+
+    setClassSiblingCoordinator (coordinator: ClassSiblingCoordinator): void {
+        this.classSiblingCoordinator = coordinator
+    }
+
+    addCloseReindexListener (listener: (event: CloseReindexEvent) => void): void {
+        this.closeReindexListeners.push(listener)
+    }
+
+    addOpenIndexedListener (listener: (event: OpenDocumentIndexedEvent) => void): void {
+        this.openIndexedListeners.push(listener)
     }
 }

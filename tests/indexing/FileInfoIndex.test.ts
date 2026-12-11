@@ -67,7 +67,7 @@ describe('FileInfoIndex', () => {
             const parsedCodeData = fileInfoIndex.parseAndStoreCodeInfo('G_1.m', G_1_rawCodeData)
 
             assert.strictEqual(
-                fileInfoIndex.codeInfoCache.get('G_1.m'),
+                fileInfoIndex.getCodeInfo('G_1.m'),
                 parsedCodeData
             )
         })
@@ -78,7 +78,7 @@ describe('FileInfoIndex', () => {
             const updatedParsedCodeData = fileInfoIndex.parseAndStoreCodeInfo('G_1.m', G_2_rawCodeData)
 
             assert.strictEqual(
-                fileInfoIndex.codeInfoCache.get('G_1.m'),
+                fileInfoIndex.getCodeInfo('G_1.m'),
                 updatedParsedCodeData
             )
         })
@@ -88,11 +88,11 @@ describe('FileInfoIndex', () => {
             const G_2_pcd = fileInfoIndex.parseAndStoreCodeInfo('G_2.m', G_2_rawCodeData)
 
             assert.strictEqual(
-                fileInfoIndex.codeInfoCache.get('G_1.m'),
+                fileInfoIndex.getCodeInfo('G_1.m'),
                 G_1_pcd
             )
             assert.strictEqual(
-                fileInfoIndex.codeInfoCache.get('G_2.m'),
+                fileInfoIndex.getCodeInfo('G_2.m'),
                 G_2_pcd
             )
         })
@@ -639,6 +639,350 @@ describe('FileInfoIndex', () => {
 
             assert.ok(classdefInfo)
             assert.strictEqual(classdefInfo.classInfo, classInfo)
+        })
+    })
+
+    describe('Phase 1 canonical identity, lifecycle generations, scalar classScope, & atomic @Class aggregates', () => {
+        beforeEach(() => setup())
+
+        function createSimpleFunctionRaw (name: string): CodeInfo {
+            return {
+                package: '',
+                sections: [],
+                classReferences: [],
+                conditionalBlocks: [],
+                hasClassInfo: false,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [{
+                        declarationNameId: { name, range: [0, 9, 0, 9 + name.length] },
+                        range: [0, 0, 1, 3],
+                        isPublic: true,
+                        isPrototype: false,
+                        isConstructor: false,
+                        isStaticMethod: false,
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        nestedScopes: [],
+                        inputArgs: [],
+                        outputArgs: [],
+                        argumentsBlocks: []
+                    }]
+                }
+            }
+        }
+
+        function createAtClassdefRaw (className: string, methodProtoName: string, classDefFolder: string): CodeInfo {
+            return {
+                package: '',
+                sections: [],
+                classReferences: [{ name: className, range: [0, 9, 0, 9 + className.length] }],
+                conditionalBlocks: [],
+                hasClassInfo: true,
+                classDefFolder,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    classScope: {
+                        declarationNameId: { name: className, range: [0, 9, 0, 9 + className.length] },
+                        range: [0, 0, 5, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [{ name: 'methods (Static)', range: [1, 4, 4, 7] }],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [{
+                            declarationNameId: { name: methodProtoName, range: [2, 8, 2, 8 + methodProtoName.length] },
+                            range: [2, 8, 2, 8 + methodProtoName.length],
+                            isPublic: true,
+                            isPrototype: true,
+                            isConstructor: false,
+                            isStaticMethod: true,
+                            variableDefinitions: [],
+                            variableReferences: [],
+                            functionOrUnboundReferences: [],
+                            globals: [],
+                            nestedScopes: [],
+                            inputArgs: [],
+                            outputArgs: [],
+                            argumentsBlocks: []
+                        }]
+                    },
+                    functionScopes: []
+                }
+            }
+        }
+
+        function createAtClassMethodRaw (methodName: string, classDefFolder: string): CodeInfo {
+            // Mirrors live R2026b Phase 0 R2 schema for @AtClass/helper.m:
+            // hasClassInfo = true, classDefFolder set, globalScope.classScope OMITTED!
+            return {
+                package: '',
+                sections: [],
+                classReferences: [],
+                conditionalBlocks: [],
+                hasClassInfo: true,
+                classDefFolder,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [{
+                        declarationNameId: { name: methodName, range: [0, 9, 0, 9 + methodName.length] },
+                        range: [0, 0, 2, 3],
+                        isPublic: true,
+                        isPrototype: false,
+                        isConstructor: false,
+                        isStaticMethod: false,
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        nestedScopes: [],
+                        inputArgs: [],
+                        outputArgs: [],
+                        argumentsBlocks: []
+                    }]
+                }
+            }
+        }
+
+        it('unifies Windows file:///C:/... and file:///c%3A/... into a single canonical cache entry', () => {
+            if (process.platform !== 'win32') {
+                return
+            }
+
+            const upperUri = 'file:///C:/Repo/MyFunc.m'
+            const lowerEncodedUri = 'file:///c%3A/repo/myfunc.m'
+            const committed = fileInfoIndex.parseAndStoreCodeInfo(upperUri, createSimpleFunctionRaw('MyFunc'))
+
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(lowerEncodedUri), true)
+            assert.strictEqual(fileInfoIndex.getCodeInfo(lowerEncodedUri), committed)
+
+            const entries = Array.from(fileInfoIndex.entries())
+            assert.strictEqual(entries.length, 1)
+        })
+
+        it('rejects stale open and disk commits across open -> edit -> close -> reopen -> delete', () => {
+            const uri = 'file:///C:/repo/lifecycle.m'
+
+            const openV1 = fileInfoIndex.markDocumentOpen(uri, 1)
+            const editV2 = fileInfoIndex.markDocumentChanged(uri, 2)
+
+            // Out-of-order stale v1 commit rejected
+            assert.strictEqual(fileInfoIndex.commitCodeInfo(uri, createSimpleFunctionRaw('v1'), openV1), null)
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(uri), false)
+
+            // Current v2 commits cleanly
+            assert.ok(fileInfoIndex.commitCodeInfo(uri, createSimpleFunctionRaw('v2'), editV2) != null)
+            assert.strictEqual(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has('v2'), true)
+
+            // Disk index refused while file is open
+            assert.strictEqual(fileInfoIndex.beginDiskIndex(uri), null)
+
+            // Close bumps generation and allows closed disk re-index token
+            const closedToken = fileInfoIndex.markDocumentClosed(uri)
+            assert.strictEqual(fileInfoIndex.commitCodeInfo(uri, createSimpleFunctionRaw('lateOpen'), editV2), null)
+
+            // Immediate reopen bumps generation again -> close-triggered disk re-index rejected!
+            const reopenV1 = fileInfoIndex.markDocumentOpen(uri, 1)
+            assert.strictEqual(fileInfoIndex.commitCodeInfo(uri, createSimpleFunctionRaw('staleDisk'), closedToken), null)
+            assert.strictEqual(fileInfoIndex.deleteFileIfTokenMatches(uri, closedToken), false)
+            assert.ok(fileInfoIndex.commitCodeInfo(uri, createSimpleFunctionRaw('reopened'), reopenV1) != null)
+            assert.strictEqual(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has('reopened'), true)
+
+            // Delete evicts entry cleanly
+            assert.strictEqual(fileInfoIndex.deleteFile(uri), true)
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(uri), false)
+            assert.strictEqual(fileInfoIndex.commitCodeInfo(uri, createSimpleFunctionRaw('afterDelete'), reopenV1), null)
+        })
+
+        it('rebuilds @Class aggregates atomically, preserving open classdef edits when closed siblings update or delete', () => {
+            const classFolder = 'C:\\repo\\@AtClass'
+            const classdefUri = 'file:///C:/repo/%40AtClass/AtClass.m'
+            const helperUri = 'file:///C:/repo/@AtClass/helper.m'
+
+            // Open classdef with unsaved edit
+            const openClassdefToken = fileInfoIndex.markDocumentOpen(classdefUri, 1)
+            const classdefCode = fileInfoIndex.commitCodeInfo(
+                classdefUri,
+                createAtClassdefRaw('AtClass', 'helper', classFolder),
+                openClassdefToken
+            )
+            assert.ok(classdefCode != null)
+
+            // Closed supplementary method file (omits globalScope.classScope, sets hasClassInfo + classDefFolder)
+            const diskHelperToken = fileInfoIndex.beginDiskIndex(helperUri)
+            assert.ok(diskHelperToken != null)
+            const helperCode = fileInfoIndex.commitCodeInfo(
+                helperUri,
+                createAtClassMethodRaw('helper', classFolder),
+                diskHelperToken
+            )
+            assert.ok(helperCode != null)
+
+            // Both share rebuilt MatlabClassInfo with prototype metadata (isStaticMethod) + implementation body
+            const refreshedClassdef = fileInfoIndex.getCodeInfo(classdefUri)
+            assert.ok(refreshedClassdef?.associatedClassInfo != null)
+            assert.strictEqual(refreshedClassdef!.associatedClassInfo, helperCode!.associatedClassInfo)
+            const helperMethod = refreshedClassdef!.associatedClassInfo!.functionScopes.get('helper')
+            assert.ok(helperMethod != null)
+            assert.strictEqual(helperMethod!.hasPrototypeInfo, true)
+            assert.strictEqual(helperMethod!.isStaticMethod, true)
+            assert.ok(helperMethod!.functionScopeInfo != null)
+
+            // Deleting supplementary helper removes its implementation while preserving open classdef prototype
+            fileInfoIndex.deleteFile(helperUri)
+            const afterHelperDelete = fileInfoIndex.getCodeInfo(classdefUri)
+            assert.ok(afterHelperDelete?.associatedClassInfo != null)
+            const protoOnly = afterHelperDelete!.associatedClassInfo!.functionScopes.get('helper')
+            assert.strictEqual(protoOnly?.hasPrototypeInfo, true)
+            assert.strictEqual(protoOnly?.functionScopeInfo, undefined)
+
+            // Deleting classdef removes the last contribution and cleans up the aggregate
+            fileInfoIndex.deleteFile(classdefUri)
+            assert.strictEqual(fileInfoIndex.getClassInfo(classdefUri), undefined)
+        })
+
+        it('invalidates @Class aggregate and surviving helpers when classdef is deleted or fails while helper remains (#8)', () => {
+            const classFolder = 'C:\\repo\\@AtClass2'
+            const classdefUri = 'file:///C:/repo/@AtClass2/AtClass2.m'
+            const helperUri = 'file:///C:/repo/@AtClass2/helper.m'
+
+            fileInfoIndex.parseAndStoreCodeInfo(classdefUri, createAtClassdefRaw('AtClass2', 'helper', classFolder))
+            fileInfoIndex.parseAndStoreCodeInfo(helperUri, createAtClassMethodRaw('helper', classFolder))
+            assert.ok(fileInfoIndex.getClassInfo(classdefUri) != null)
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(helperUri), true)
+
+            // Deleting classdef while helper remains MUST invalidate aggregate and prevent helper from serving class refs
+            fileInfoIndex.deleteFile(classdefUri)
+            assert.strictEqual(fileInfoIndex.getClassInfo(classdefUri), undefined)
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(helperUri), false)
+            assert.strictEqual(fileInfoIndex.getEntry(helperUri)?.status, 'error')
+
+            // Re-committing valid classdef atomically restores aggregate and surviving helper
+            fileInfoIndex.parseAndStoreCodeInfo(classdefUri, createAtClassdefRaw('AtClass2', 'helper', classFolder))
+            assert.ok(fileInfoIndex.getClassInfo(classdefUri) != null)
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(helperUri), true)
+            assert.ok(fileInfoIndex.getClassInfo(classdefUri)?.functionScopes.get('helper')?.functionScopeInfo != null)
+
+            // Failing classdef parse while helper remains also invalidates aggregate and surviving helper
+            fileInfoIndex.markFileFailed(classdefUri, 'syntax error in classdef')
+            assert.strictEqual(fileInfoIndex.getClassInfo(classdefUri), undefined)
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(helperUri), false)
+            assert.strictEqual(fileInfoIndex.getEntry(helperUri)?.status, 'error')
+        })
+
+        it('rejects malformed non-object/array globalScope.classScope as a file error instead of non-class AST (#15)', () => {
+            const uri = 'file:///C:/repo/malformed_class_scope.m'
+            const malformed = createSimpleFunctionRaw('malformed') as any
+            malformed.globalScope.classScope = [{ bad: true }]
+
+            const token = fileInfoIndex.beginDiskIndex(uri)
+            assert.ok(token != null)
+            const committed = fileInfoIndex.commitCodeInfo(uri, malformed, token)
+
+            assert.strictEqual(committed, null)
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(uri), false)
+            assert.strictEqual(fileInfoIndex.getEntry(uri)?.status, 'error')
+            assert.match(fileInfoIndex.getEntry(uri)?.errorInfo ?? '', /Malformed globalScope\.classScope/)
+
+            // Explicit null classScope MUST also be rejected as malformed (re-review #9)
+            const nullUri = 'file:///C:/repo/null_class_scope.m'
+            const nullScope = createSimpleFunctionRaw('nullScope') as any
+            nullScope.globalScope.classScope = null
+            const nullToken = fileInfoIndex.beginDiskIndex(nullUri)
+            assert.ok(nullToken != null)
+            assert.strictEqual(fileInfoIndex.commitCodeInfo(nullUri, nullScope, nullToken), null)
+            assert.strictEqual(fileInfoIndex.getEntry(nullUri)?.status, 'error')
+        })
+
+        it('keeps @Class aggregates invalidated across fresh-batch classdef failure, classdef losing classScope, and multi-helper removal (re-review #3)', () => {
+            // Case 1: Fresh batch where classdef fails FIRST, then helper commits -> must stay invalidated!
+            const freshDir = 'C:\\repo\\@FreshFail'
+            const freshClassdef = 'file:///C:/repo/@FreshFail/FreshFail.m'
+            const freshHelper = 'file:///C:/repo/@FreshFail/helper.m'
+
+            fileInfoIndex.markFileFailed(freshClassdef, 'classdef syntax error')
+            const helperTok = fileInfoIndex.beginDiskIndex(freshHelper)
+            assert.ok(helperTok != null)
+            assert.strictEqual(
+                fileInfoIndex.commitCodeInfo(freshHelper, createAtClassMethodRaw('helper', freshDir), helperTok),
+                null
+            )
+            assert.strictEqual(fileInfoIndex.getClassInfo(freshClassdef), undefined)
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(freshHelper), false)
+            assert.strictEqual(fileInfoIndex.getEntry(freshHelper)?.status, 'error')
+
+            // Case 2: Classdef loses classScope on reparse -> invalidates aggregate and all helpers!
+            const loseDir = 'C:\\repo\\@LoseScope'
+            const loseClassdef = 'file:///C:/repo/@LoseScope/LoseScope.m'
+            const h1 = 'file:///C:/repo/@LoseScope/h1.m'
+            const h2 = 'file:///C:/repo/@LoseScope/h2.m'
+
+            fileInfoIndex.parseAndStoreCodeInfo(loseClassdef, createAtClassdefRaw('LoseScope', 'h1', loseDir))
+            fileInfoIndex.parseAndStoreCodeInfo(h1, createAtClassMethodRaw('h1', loseDir))
+            fileInfoIndex.parseAndStoreCodeInfo(h2, createAtClassMethodRaw('h2', loseDir))
+            assert.ok(fileInfoIndex.getClassInfo(loseClassdef) != null)
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(h1), true)
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(h2), true)
+
+            const reparseTok = fileInfoIndex.invalidateForDiskMutation(loseClassdef)
+            assert.ok(reparseTok != null)
+            assert.strictEqual(
+                fileInfoIndex.commitCodeInfo(loseClassdef, createAtClassMethodRaw('LoseScope', loseDir), reparseTok),
+                null
+            )
+            assert.strictEqual(fileInfoIndex.getClassInfo(loseClassdef), undefined)
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(h1), false)
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(h2), false)
+
+            // Case 3: Removing one helper while aggregate is invalidated MUST keep remaining helper invalidated!
+            fileInfoIndex.deleteFile(h1)
+            assert.strictEqual(fileInfoIndex.getClassInfo(loseClassdef), undefined)
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(h2), false)
+            assert.strictEqual(fileInfoIndex.getEntry(h2)?.status, 'error')
+
+            // Restoring valid classdef restores aggregate + surviving h2
+            fileInfoIndex.parseAndStoreCodeInfo(loseClassdef, createAtClassdefRaw('LoseScope', 'h2', loseDir))
+            assert.ok(fileInfoIndex.getClassInfo(loseClassdef) != null)
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(h2), true)
+        })
+
+        it('evicts stale CodeInfo on markFileFailed and markFileSkipped and enforces path boundaries on clearFolder', () => {
+            const fooUri = 'file:///C:/repo/foo/a.m'
+            const foobarUri = 'file:///C:/repo/foobar/b.m'
+
+            fileInfoIndex.parseAndStoreCodeInfo(fooUri, createSimpleFunctionRaw('a'))
+            fileInfoIndex.parseAndStoreCodeInfo(foobarUri, createSimpleFunctionRaw('b'))
+
+            // clearFolder('/repo/foo') MUST NOT clear '/repo/foobar/b.m'
+            const removed = fileInfoIndex.clearFolder('file:///C:/repo/foo')
+            assert.strictEqual(removed.length, 1)
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(fooUri), false)
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(foobarUri), true)
+
+            // markFileFailed / markFileSkipped evict stale cached AST
+            fileInfoIndex.markFileFailed(foobarUri, 'syntax error')
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(foobarUri), false)
+            assert.strictEqual(fileInfoIndex.getEntry(foobarUri)?.status, 'error')
+
+            fileInfoIndex.parseAndStoreCodeInfo(foobarUri, createSimpleFunctionRaw('b'))
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(foobarUri), true)
+            fileInfoIndex.markFileSkipped(foobarUri, 'exceeded limit')
+            assert.strictEqual(fileInfoIndex.hasCodeInfo(foobarUri), false)
+            assert.strictEqual(fileInfoIndex.getEntry(foobarUri)?.status, 'skippedSizeLimit')
         })
     })
 })

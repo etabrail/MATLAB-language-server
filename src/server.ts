@@ -1,7 +1,16 @@
 // Copyright 2022 - 2026 The MathWorks, Inc.
 
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import { InitializeParams, InitializeResult, TextDocuments, SemanticTokensRequest, SemanticTokensParams } from 'vscode-languageserver/node'
+import {
+    DidChangeWatchedFilesNotification,
+    DidChangeWatchedFilesRegistrationOptions,
+    InitializeParams,
+    InitializeResult,
+    TextDocuments,
+    SemanticTokensRequest,
+    SemanticTokensParams,
+    WatchKind
+} from 'vscode-languageserver/node'
 import DocumentIndexer from './indexing/DocumentIndexer'
 import WorkspaceIndexer from './indexing/WorkspaceIndexer'
 import ClientCapabilitiesManager from './lifecycle/ClientCapabilitiesManager'
@@ -60,11 +69,23 @@ export async function startServer (): Promise<void> {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const matlabDebugAdaptor = new MatlabDebugAdaptorServer(mvm, new DebugServices(mvm));
 
-    const pathResolver = new PathResolver(mvm)
+    const pathSynchronizer = new PathSynchronizer(matlabLifecycleManager, mvm)
+    pathSynchronizer.initialize()
+
+    const pathResolver = new PathResolver(mvm, pathSynchronizer)
     const fileInfoIndex = new FileInfoIndex()
     const indexer = new Indexer(matlabLifecycleManager, mvm, fileInfoIndex)
-    const workspaceIndexer = new WorkspaceIndexer(indexer)
+    const workspaceIndexer = new WorkspaceIndexer(indexer, fileInfoIndex)
     const documentIndexer = new DocumentIndexer(indexer, fileInfoIndex)
+    documentIndexer.addCloseReindexListener(event => {
+        workspaceIndexer.trackCloseReindex(event)
+    })
+    documentIndexer.addOpenIndexedListener(event => {
+        workspaceIndexer.handleOpenDocumentIndexed(event)
+    })
+    documentIndexer.setClassSiblingCoordinator(async (classDefFolder, options) => {
+        await workspaceIndexer.indexClassFolderSiblings(classDefFolder, options)
+    })
 
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const graphicsPrewarmService = new GraphicsPrewarmService(mvm, ConfigurationManager)
@@ -86,8 +107,6 @@ export async function startServer (): Promise<void> {
 
     const projectEventNotifier = new ProjectEventNotifier(matlabLifecycleManager)
 
-    let pathSynchronizer: PathSynchronizer | null
-
     // Create basic text document manager
     const documentManager: TextDocuments<TextDocument> = new TextDocuments(TextDocument)
     const pendingSyntheticOpenChanges = new Map<string, { version: number, text: string }>()
@@ -106,7 +125,9 @@ export async function startServer (): Promise<void> {
             void mvm.feval('matlabls.utils.startupHelper', 0, [])
 
             // Initiate workspace indexing
-            void workspaceIndexer.indexWorkspace()
+            void workspaceIndexer.indexWorkspace().catch(err => {
+                Logger.error(`Initial workspace indexing failed: ${String(err)}`)
+            })
 
             if (supportsPullDiagnostics && ClientCapabilitiesManager.hasDiagnosticRefresh()) {
                 connection.languages.diagnostics.refresh()
@@ -119,10 +140,12 @@ export async function startServer (): Promise<void> {
                 }
 
                 // Index the open document
-                void documentIndexer.indexDocument(textDocument)
+                documentIndexer.indexDocument(textDocument)
 
                 void navigationSupportProvider.handleDocumentSymbol(textDocument.uri, documentManager, RequestType.DocumentSymbol)
             })
+        } else if (state === MatlabMVMConnectionState.DISCONNECTED) {
+            workspaceIndexer.handleMatlabDisconnected()
         }
     })
 
@@ -205,11 +228,24 @@ export async function startServer (): Promise<void> {
         }
 
         workspaceIndexer.setupCallbacks()
+        pathSynchronizer.setupWorkspaceListeners()
 
-        if (ClientCapabilitiesManager.hasWorkspaceFolders()) {
-            // If workspace folders are supported, try to synchronize the MATLAB path with the user's workspace.
-            pathSynchronizer = new PathSynchronizer(matlabLifecycleManager, mvm)
-            pathSynchronizer.initialize()
+        connection.onDidChangeWatchedFiles(params => {
+            pathResolver.invalidateCache()
+            void workspaceIndexer.handleDidChangeWatchedFiles(params)
+        })
+
+        if (ClientCapabilitiesManager.hasDidChangeWatchedFilesDynamicRegistration()) {
+            const watcherOptions: DidChangeWatchedFilesRegistrationOptions = {
+                watchers: [
+                    { globPattern: '**/*.m' },
+                    { globPattern: '**/*.M' },
+                    { globPattern: '**', kind: WatchKind.Delete }
+                ]
+            }
+            await connection.client.register(DidChangeWatchedFilesNotification.type, watcherOptions).catch(err => {
+                Logger.warn(`Failed to register dynamic watched-file notifications: ${String(err)}`)
+            })
         }
 
         // Enable semantic token refresh if supported by client
@@ -326,18 +362,21 @@ export async function startServer (): Promise<void> {
         if (!supportsPullDiagnostics) {
             void lintingSupportProvider.lintDocument(params.document)
         }
-        void documentIndexer.indexDocument(params.document)
+        documentIndexer.handleDocumentOpened(params.document)
 
         void navigationSupportProvider.handleDocumentSymbol(params.document.uri, documentManager, RequestType.DocumentSymbol)
     })
 
     documentManager.onDidClose(params => {
         pendingSyntheticOpenChanges.delete(params.document.uri)
+        pathResolver.invalidateCache()
         lintingSupportProvider.handleDocumentClosed(params.document, !supportsPullDiagnostics)
+        void documentIndexer.handleDocumentClosed(params.document.uri)
     })
 
     // Handles files saved
     documentManager.onDidSave(params => {
+        pathResolver.invalidateCache()
         // Trigger any post-save operations
         if (mvm.isReady()) {
             const filePath = URI.parse(params.document.uri).fsPath
@@ -359,14 +398,14 @@ export async function startServer (): Promise<void> {
             }
         }
 
+        pathResolver.invalidateCache()
         lintingSupportProvider.notifyDocumentChanged(params.document)
-        if (matlabLifecycleManager.isMatlabConnected()) {
+        const isConnected = matlabLifecycleManager.isMatlabConnected()
+        if (isConnected && !supportsPullDiagnostics) {
             // Only want to lint on content changes when linting is being backed by MATLAB
-            if (!supportsPullDiagnostics) {
-                lintingSupportProvider.queueLintingForDocument(params.document)
-            }
-            documentIndexer.queueIndexingForDocument(params.document)
+            lintingSupportProvider.queueLintingForDocument(params.document)
         }
+        documentIndexer.handleDocumentChanged(params.document, isConnected)
     })
 
     // Handle execute command requests

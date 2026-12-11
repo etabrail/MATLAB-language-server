@@ -2,7 +2,12 @@
 
 import { Range } from 'vscode-languageserver'
 import Logger from '../logging/Logger'
-import { URI } from 'vscode-uri'
+import {
+    canonicalFileKey,
+    getAssociatedClassdefUriFromClassFolder,
+    isPathWithinFolder,
+    toCanonicalFileUri
+} from '../utils/CanonicalUriUtils'
 
 // NOTE: Things like "variable definitions" and "function references" refer
 // to whether the *first component* of an identifier, not the entity
@@ -40,6 +45,11 @@ interface GlobalScope {
     variableReferences: RawIdentifier[]
     functionOrUnboundReferences: RawFunctionOrUnboundIdentifier[]
     globals: string[]
+    /**
+     * Optional scalar ClassDefinition struct (NOT an array/cell).
+     * Absent on non-class files AND on @ClassFolder supplementary method files
+     * even when hasClassInfo === true.
+     */
     classScope?: ClassDefinition
     functionScopes: FunctionDefinition[]
 }
@@ -145,6 +155,54 @@ export interface SectionInfo extends NamedRange {
     isExplicit: boolean
 }
 
+export type FileIndexStatus = 'ok' | 'error' | 'skippedSizeLimit'
+export type FileLifecycleState = 'open' | 'closed'
+
+export interface IndexWriteToken {
+    readonly canonicalKey: string
+    readonly generation: number
+    readonly source: FileLifecycleState
+    readonly version?: number
+}
+
+export interface FileIndexEntry {
+    readonly canonicalKey: string
+    uri: string
+    lifecycleState: FileLifecycleState
+    generation: number
+    openVersion?: number
+    indexedOpenVersion?: number
+    status?: FileIndexStatus
+    codeInfo?: MatlabCodeInfo
+    rawCodeInfo?: CodeInfo
+    normalizedSourceText?: string
+    associatedClassKey?: string
+    errorInfo?: string
+}
+
+export interface ClearFolderOptions {
+    preserveOpen?: boolean
+}
+
+interface ClassFileContribution {
+    readonly canonicalKey: string
+    readonly uri: string
+    readonly rawCodeInfo: CodeInfo
+}
+
+interface ClassAggregateState {
+    classInfo?: MatlabClassInfo
+    readonly contributions: Map<string, ClassFileContribution>
+    readonly invalidated: boolean
+}
+
+type ClassScopeInspection =
+    | { kind: 'absent' }
+    | { kind: 'present', classScope: ClassDefinition }
+    | { kind: 'invalid', message: string }
+
+const INVALID_CLASSDEF_REASON = 'Associated classdef file is missing or invalid.'
+
 /**** Define conversion helper functions ****/
 
 // These helper functions convert from "Raw" interfaces (which use
@@ -166,7 +224,7 @@ function convertIdentifier (rawIdentifier: RawIdentifier): Identifier {
     return {
         name: rawIdentifier.name,
         range: convertRange(rawIdentifier.range),
-        components: rawIdentifier.components.map(convertNamedRange)
+        components: (rawIdentifier.components ?? []).map(convertNamedRange)
     }
 }
 
@@ -174,7 +232,7 @@ function convertFunctionOrUnboundIdentifier (rawFunctionOrUnboundIdentifier: Raw
     return {
         name: rawFunctionOrUnboundIdentifier.name,
         range: convertRange(rawFunctionOrUnboundIdentifier.range),
-        components: rawFunctionOrUnboundIdentifier.components.map(convertNamedRange),
+        components: (rawFunctionOrUnboundIdentifier.components ?? []).map(convertNamedRange),
         firstArgIdName: rawFunctionOrUnboundIdentifier.firstArgIdName
     }
 }
@@ -196,52 +254,664 @@ function convertSectionInfo (rawSectionInfo: RawSectionInfo): SectionInfo {
 }
 
 /**
- * Serves as a cache of data extracted from files
+ * Inspects optional scalar globalScope.classScope, explicitly distinguishing
+ * valid absence from malformed non-object/array payloads.
+ * Phase 0 R2 confirmed classScope is a scalar struct on classdef files and
+ * omitted completely on non-class files and supplementary @ClassFolder files.
+ */
+function inspectScalarClassScope (rawGlobalScope?: GlobalScope): ClassScopeInspection {
+    if (rawGlobalScope == null || rawGlobalScope.classScope === undefined) {
+        return { kind: 'absent' }
+    }
+    const classScope: unknown = rawGlobalScope.classScope
+    if (classScope === null || Array.isArray(classScope) || typeof classScope !== 'object') {
+        return {
+            kind: 'invalid',
+            message: 'Malformed globalScope.classScope: expected optional scalar struct object.'
+        }
+    }
+    return { kind: 'present', classScope: classScope as ClassDefinition }
+}
+
+/**
+ * Serves as a lifecycle-safe, canonically keyed cache of data extracted from MATLAB files
+ * with monotonic per-file generations and atomic @Class aggregate rebuilding.
  */
 class FileInfoIndex {
-    readonly codeInfoCache = new Map<string, MatlabCodeInfo>() // Maps URI to code info
-    private readonly classInfoMap = new Map<string, MatlabClassInfo>() // Maps URI of classdef to class info
+    private readonly entriesByKey = new Map<string, FileIndexEntry>()
+    private readonly classAggregatesByClassdefKey = new Map<string, ClassAggregateState>()
+    private nextGeneration = 1
 
-    parseAndStoreCodeInfo (uri: string, rawCodeInfo: CodeInfo): MatlabCodeInfo {
-        let associatedClassInfo: MatlabClassInfo | undefined = undefined
-        if (rawCodeInfo.hasClassInfo) {
-            try {
-                const associatedClassUri = this.getAssociatedClassUri(uri, rawCodeInfo)
-                associatedClassInfo = this.classInfoMap.get(associatedClassUri)
+    private allocateGeneration (): number {
+        return this.nextGeneration++
+    }
 
-                if (!associatedClassInfo) {
-                    associatedClassInfo = new MatlabClassInfo()
-                    this.classInfoMap.set(associatedClassUri, associatedClassInfo)
-                }
-            } catch (e) {
-                Logger.error(`Error determining associated class URI for file ${uri}: ${e}`)
+    private getOrCreateEntry (uri: string, initialLifecycle: FileLifecycleState = 'closed'): FileIndexEntry {
+        const canonicalKey = canonicalFileKey(uri)
+        const canonicalUri = toCanonicalFileUri(uri)
+        let entry = this.entriesByKey.get(canonicalKey)
+        if (entry == null) {
+            entry = {
+                canonicalKey,
+                uri: canonicalUri,
+                lifecycleState: initialLifecycle,
+                generation: this.allocateGeneration()
             }
+            this.entriesByKey.set(canonicalKey, entry)
+        } else {
+            entry.uri = canonicalUri
+        }
+        return entry
+    }
+
+    private isTokenCurrent (entry: FileIndexEntry | undefined, token: IndexWriteToken): boolean {
+        return entry != null &&
+            entry.canonicalKey === token.canonicalKey &&
+            entry.generation === token.generation &&
+            entry.lifecycleState === token.source
+    }
+
+    /**
+     * Marks a document as open in the editor, bumping its lifecycle generation so any
+     * stale in-flight disk or prior-session parse cannot commit.
+     */
+    markDocumentOpen (uri: string, version?: number): IndexWriteToken {
+        const entry = this.getOrCreateEntry(uri, 'open')
+        entry.lifecycleState = 'open'
+        entry.openVersion = version
+        entry.generation = this.allocateGeneration()
+        return {
+            canonicalKey: entry.canonicalKey,
+            generation: entry.generation,
+            source: 'open',
+            version
+        }
+    }
+
+    /**
+     * Marks an open document as changed, bumping its lifecycle generation immediately.
+     */
+    markDocumentChanged (uri: string, version?: number): IndexWriteToken {
+        const entry = this.getOrCreateEntry(uri, 'open')
+        entry.lifecycleState = 'open'
+        entry.openVersion = version
+        entry.generation = this.allocateGeneration()
+        return {
+            canonicalKey: entry.canonicalKey,
+            generation: entry.generation,
+            source: 'open',
+            version
+        }
+    }
+
+    /**
+     * Marks a document as closed in the editor, bumping its lifecycle generation so any
+     * in-flight open-buffer parse is rejected, and returns a write token for disk re-indexing.
+     */
+    markDocumentClosed (uri: string): IndexWriteToken {
+        const entry = this.getOrCreateEntry(uri, 'closed')
+        entry.lifecycleState = 'closed'
+        entry.openVersion = undefined
+        entry.indexedOpenVersion = undefined
+        entry.generation = this.allocateGeneration()
+        return {
+            canonicalKey: entry.canonicalKey,
+            generation: entry.generation,
+            source: 'closed'
+        }
+    }
+
+    /**
+     * Invalidates closed-file generation when a filesystem mutation is observed.
+     * Open documents keep their authoritative editor state and generation untouched.
+     */
+    invalidateForDiskMutation (uri: string): IndexWriteToken | null {
+        const canonicalKey = canonicalFileKey(uri)
+        const existing = this.entriesByKey.get(canonicalKey)
+        if (existing != null && existing.lifecycleState === 'open') {
+            return null
         }
 
-        const parsedCodeInfo = new MatlabCodeInfo(uri, rawCodeInfo, associatedClassInfo)
-        this.codeInfoCache.set(uri, parsedCodeInfo)
+        const entry = this.getOrCreateEntry(uri, 'closed')
+        entry.lifecycleState = 'closed'
+        entry.generation = this.allocateGeneration()
+        return {
+            canonicalKey: entry.canonicalKey,
+            generation: entry.generation,
+            source: 'closed'
+        }
+    }
+
+    /**
+     * Acquires a generation-checked write token for indexing a closed file from disk.
+     * Returns null if the file is currently open in the editor (open buffers take priority).
+     */
+    beginDiskIndex (uri: string): IndexWriteToken | null {
+        const canonicalKey = canonicalFileKey(uri)
+        const existing = this.entriesByKey.get(canonicalKey)
+        if (existing != null && existing.lifecycleState === 'open') {
+            return null
+        }
+
+        const entry = this.getOrCreateEntry(uri, 'closed')
+        return {
+            canonicalKey: entry.canonicalKey,
+            generation: entry.generation,
+            source: 'closed'
+        }
+    }
+
+    /**
+     * Commits parsed CodeInfo if the optional write token is still current.
+     * Rejected writes never mutate cache state or shared @Class aggregates.
+     */
+    commitCodeInfo (
+        uri: string,
+        rawCodeInfo: CodeInfo,
+        token?: IndexWriteToken,
+        normalizedSourceText?: string
+    ): MatlabCodeInfo | null {
+        const canonicalKey = canonicalFileKey(uri)
+        const canonicalUri = toCanonicalFileUri(uri)
+
+        let entry: FileIndexEntry
+        if (token != null) {
+            const existing = this.entriesByKey.get(canonicalKey)
+            if (!this.isTokenCurrent(existing, token)) {
+                return null
+            }
+            entry = existing as FileIndexEntry
+            entry.uri = canonicalUri
+        } else {
+            entry = this.getOrCreateEntry(uri, 'closed')
+            entry.generation = this.allocateGeneration()
+        }
+
+        const classScopeInspection = inspectScalarClassScope(rawCodeInfo.globalScope)
+        if (classScopeInspection.kind === 'invalid') {
+            Logger.error(`${classScopeInspection.message} (${canonicalUri})`)
+            this.markFileFailed(uri, classScopeInspection.message, token)
+            return null
+        }
+
+        const previousClassKey = entry.associatedClassKey
+        const nextClassKey = this.resolveAssociatedClassKey(canonicalUri, rawCodeInfo)
+
+        if (nextClassKey != null) {
+            const existingAggregate = this.classAggregatesByClassdefKey.get(nextClassKey)
+            const candidateContributions = new Map<string, ClassFileContribution>(
+                existingAggregate?.contributions ?? []
+            )
+            candidateContributions.set(canonicalKey, {
+                canonicalKey,
+                uri: canonicalUri,
+                rawCodeInfo
+            })
+
+            const lostClassdefOnReparse = canonicalKey === nextClassKey &&
+                classScopeInspection.kind !== 'present'
+            if (this.shouldInvalidateClassAggregate(nextClassKey, candidateContributions, existingAggregate, lostClassdefOnReparse)) {
+                entry.rawCodeInfo = rawCodeInfo
+                entry.normalizedSourceText = normalizedSourceText
+                entry.status = 'error'
+                entry.errorInfo = INVALID_CLASSDEF_REASON
+                entry.codeInfo = undefined
+                entry.associatedClassKey = nextClassKey
+                entry.indexedOpenVersion = entry.lifecycleState === 'open'
+                    ? (token?.version ?? entry.openVersion)
+                    : undefined
+
+                this.classAggregatesByClassdefKey.set(nextClassKey, {
+                    classInfo: undefined,
+                    contributions: candidateContributions,
+                    invalidated: true
+                })
+                for (const memberKey of candidateContributions.keys()) {
+                    const memberEntry = this.entriesByKey.get(memberKey)
+                    if (memberEntry != null) {
+                        memberEntry.codeInfo = undefined
+                        memberEntry.status = 'error'
+                        memberEntry.errorInfo = INVALID_CLASSDEF_REASON
+                    }
+                }
+
+                if (previousClassKey != null && previousClassKey !== nextClassKey) {
+                    const prevWasClassdef = previousClassKey === canonicalKey
+                    this.removeContributionAndRebuildClass(previousClassKey, canonicalKey, prevWasClassdef, INVALID_CLASSDEF_REASON)
+                }
+
+                return null
+            }
+
+            // Build into local objects first so any parse/construction error leaves live state untouched.
+            const { nextClassInfo, nextCodeInfos } = this.buildClassAggregate(candidateContributions)
+            const parsedCodeInfo = nextCodeInfos.get(canonicalKey) ?? null
+
+            entry.rawCodeInfo = rawCodeInfo
+            entry.normalizedSourceText = normalizedSourceText
+            entry.status = 'ok'
+            entry.errorInfo = undefined
+            entry.associatedClassKey = nextClassKey
+            entry.indexedOpenVersion = entry.lifecycleState === 'open'
+                ? (token?.version ?? entry.openVersion)
+                : undefined
+
+            this.classAggregatesByClassdefKey.set(nextClassKey, {
+                classInfo: nextClassInfo,
+                contributions: candidateContributions,
+                invalidated: false
+            })
+            for (const [memberKey, parsed] of nextCodeInfos.entries()) {
+                const memberEntry = this.entriesByKey.get(memberKey)
+                if (memberEntry != null) {
+                    memberEntry.codeInfo = parsed
+                    memberEntry.status = 'ok'
+                    memberEntry.errorInfo = undefined
+                }
+            }
+
+            if (previousClassKey != null && previousClassKey !== nextClassKey) {
+                const prevWasClassdef = previousClassKey === canonicalKey
+                this.removeContributionAndRebuildClass(previousClassKey, canonicalKey, prevWasClassdef, INVALID_CLASSDEF_REASON)
+            }
+
+            return parsedCodeInfo
+        }
+
+        const parsedCodeInfo = new MatlabCodeInfo(canonicalUri, rawCodeInfo, undefined)
+
+        entry.rawCodeInfo = rawCodeInfo
+        entry.normalizedSourceText = normalizedSourceText
+        entry.status = 'ok'
+        entry.errorInfo = undefined
+        entry.associatedClassKey = undefined
+        entry.indexedOpenVersion = entry.lifecycleState === 'open'
+            ? (token?.version ?? entry.openVersion)
+            : undefined
+        entry.codeInfo = parsedCodeInfo
+
+        if (previousClassKey != null) {
+            const prevWasClassdef = previousClassKey === canonicalKey
+            this.removeContributionAndRebuildClass(previousClassKey, canonicalKey, prevWasClassdef, INVALID_CLASSDEF_REASON)
+        } else if (this.classAggregatesByClassdefKey.has(canonicalKey)) {
+            this.removeContributionAndRebuildClass(canonicalKey, canonicalKey, true, INVALID_CLASSDEF_REASON)
+        }
 
         return parsedCodeInfo
     }
 
-    private getAssociatedClassUri (uri: string, rawCodeInfo: CodeInfo): string {
-        if (rawCodeInfo.globalScope.classScope) {
-            // Handle class definition
-            return uri
-        } else {
-            // Handle file in class folder
+    /**
+     * Convenience wrapper for synchronous/unconditional indexing (used by unit tests
+     * and non-tokenized callers).
+     */
+    parseAndStoreCodeInfo (uri: string, rawCodeInfo: CodeInfo, normalizedSourceText?: string): MatlabCodeInfo {
+        const committed = this.commitCodeInfo(uri, rawCodeInfo, undefined, normalizedSourceText)
+        if (committed == null) {
+            throw new Error(`Failed to commit code info for URI: ${uri}`)
+        }
+        return committed
+    }
 
-            // Find the URI of the class folder (%40 represents
-            // the @ sign)
-            const classFolderUriMatch = uri.match(/.*%40[a-zA-Z]\w*/)
-            // Find the name of the class within the part of
-            // the URI naming the class folder (%40 represents
-            // the @ sign)
-            const classNameMatch = uri.match(/%40([a-zA-Z]\w*)/)
-            if (classFolderUriMatch && classNameMatch) {
-                return `${classFolderUriMatch[0]}/${classNameMatch[1]}.m`
-            } else {
-                throw new Error(`Unable to determine associated class URI of file with URI: ${uri}`)
+    /**
+     * Marks a file parse as failed and evicts any stale cached CodeInfo (and @Class contribution).
+     */
+    markFileFailed (uri: string, errorInfo: string, token?: IndexWriteToken): boolean {
+        return this.markFileNonOk(uri, 'error', errorInfo, token)
+    }
+
+    /**
+     * Marks a file as skipped due to maxFileSizeForAnalysis and evicts any stale cached CodeInfo.
+     */
+    markFileSkipped (uri: string, reason?: string, token?: IndexWriteToken): boolean {
+        return this.markFileNonOk(uri, 'skippedSizeLimit', reason, token)
+    }
+
+    private markFileNonOk (
+        uri: string,
+        status: 'error' | 'skippedSizeLimit',
+        errorInfo: string | undefined,
+        token?: IndexWriteToken
+    ): boolean {
+        const canonicalKey = canonicalFileKey(uri)
+        let entry: FileIndexEntry
+
+        if (token != null) {
+            const existing = this.entriesByKey.get(canonicalKey)
+            if (!this.isTokenCurrent(existing, token)) {
+                return false
+            }
+            entry = existing as FileIndexEntry
+        } else {
+            entry = this.getOrCreateEntry(uri, 'closed')
+            entry.generation = this.allocateGeneration()
+        }
+
+        const previousClassKey = entry.associatedClassKey
+        const previousWasClassdef = entry.rawCodeInfo != null &&
+            inspectScalarClassScope(entry.rawCodeInfo.globalScope).kind === 'present'
+        entry.status = status
+        entry.errorInfo = errorInfo
+        entry.codeInfo = undefined
+        entry.rawCodeInfo = undefined
+        entry.normalizedSourceText = undefined
+        entry.associatedClassKey = undefined
+        if (entry.lifecycleState === 'open') {
+            entry.indexedOpenVersion = token?.version ?? entry.openVersion
+        } else {
+            entry.indexedOpenVersion = undefined
+        }
+
+        if (previousClassKey != null) {
+            this.removeContributionAndRebuildClass(
+                previousClassKey,
+                canonicalKey,
+                previousWasClassdef || previousClassKey === canonicalKey,
+                INVALID_CLASSDEF_REASON
+            )
+        } else if (this.classAggregatesByClassdefKey.has(canonicalKey)) {
+            this.removeContributionAndRebuildClass(canonicalKey, canonicalKey, true, INVALID_CLASSDEF_REASON)
+        }
+
+        return true
+    }
+
+    /**
+     * Deletes a file entry from the index and atomically rebuilds any affected @Class aggregate.
+     */
+    deleteFile (uri: string): boolean {
+        const canonicalKey = canonicalFileKey(uri)
+        const existing = this.entriesByKey.get(canonicalKey)
+        if (existing == null) {
+            return false
+        }
+
+        const previousClassKey = existing.associatedClassKey
+        const previousWasClassdef = existing.rawCodeInfo != null &&
+            inspectScalarClassScope(existing.rawCodeInfo.globalScope).kind === 'present'
+        existing.generation = this.allocateGeneration()
+        this.entriesByKey.delete(canonicalKey)
+
+        if (previousClassKey != null) {
+            this.removeContributionAndRebuildClass(
+                previousClassKey,
+                canonicalKey,
+                previousWasClassdef || previousClassKey === canonicalKey,
+                INVALID_CLASSDEF_REASON
+            )
+        } else if (this.classAggregatesByClassdefKey.has(canonicalKey)) {
+            this.removeContributionAndRebuildClass(canonicalKey, canonicalKey, true, INVALID_CLASSDEF_REASON)
+        }
+
+        return true
+    }
+
+    /**
+     * Deletes a file entry only if the provided write token is still current.
+     */
+    deleteFileIfTokenMatches (uri: string, token: IndexWriteToken): boolean {
+        const canonicalKey = canonicalFileKey(uri)
+        const existing = this.entriesByKey.get(canonicalKey)
+        if (!this.isTokenCurrent(existing, token)) {
+            return false
+        }
+        return this.deleteFile(uri)
+    }
+
+    /**
+     * Removes cached entries inside folderUriOrPath using strict path-component boundaries,
+     * atomically rebuilding any affected @Class aggregates.
+     */
+    clearFolder (folderUriOrPath: string, options: ClearFolderOptions = {}): string[] {
+        const preserveOpen = options.preserveOpen === true
+        const removedKeys: string[] = []
+        const removedSet = new Set<string>()
+        const affectedClassKeys = new Set<string>()
+        const removedClassdefKeys = new Set<string>()
+
+        for (const [key, entry] of this.entriesByKey.entries()) {
+            if (preserveOpen && entry.lifecycleState === 'open') {
+                continue
+            }
+            if (!isPathWithinFolder(entry.uri, folderUriOrPath)) {
+                continue
+            }
+            if (entry.associatedClassKey != null) {
+                affectedClassKeys.add(entry.associatedClassKey)
+                if (
+                    entry.associatedClassKey === key ||
+                    (entry.rawCodeInfo != null && inspectScalarClassScope(entry.rawCodeInfo.globalScope).kind === 'present')
+                ) {
+                    removedClassdefKeys.add(entry.associatedClassKey)
+                }
+            }
+            if (this.classAggregatesByClassdefKey.has(key)) {
+                affectedClassKeys.add(key)
+                removedClassdefKeys.add(key)
+            }
+            entry.generation = this.allocateGeneration()
+            this.entriesByKey.delete(key)
+            removedKeys.push(key)
+            removedSet.add(key)
+        }
+
+        for (const classKey of affectedClassKeys) {
+            const aggregate = this.classAggregatesByClassdefKey.get(classKey)
+            if (aggregate == null) {
+                continue
+            }
+            const candidateContributions = new Map<string, ClassFileContribution>(aggregate.contributions)
+            for (const removedKey of removedSet) {
+                candidateContributions.delete(removedKey)
+            }
+            const shouldInvalidate = this.shouldInvalidateClassAggregate(
+                classKey,
+                candidateContributions,
+                aggregate,
+                removedClassdefKeys.has(classKey)
+            )
+            const invalidateReason = shouldInvalidate ? INVALID_CLASSDEF_REASON : undefined
+            this.rebuildOrInvalidateClassAggregate(classKey, candidateContributions, invalidateReason)
+        }
+
+        return removedKeys
+    }
+
+    getCodeInfo (uri: string): MatlabCodeInfo | undefined {
+        const entry = this.entriesByKey.get(canonicalFileKey(uri))
+        if (entry == null || entry.status !== 'ok') {
+            return undefined
+        }
+        return entry.codeInfo
+    }
+
+    hasCodeInfo (uri: string): boolean {
+        return this.getCodeInfo(uri) != null
+    }
+
+    getEntry (uri: string): Readonly<FileIndexEntry> | undefined {
+        return this.entriesByKey.get(canonicalFileKey(uri))
+    }
+
+    getEntryByCanonicalKey (canonicalKey: string): Readonly<FileIndexEntry> | undefined {
+        return this.entriesByKey.get(canonicalKey)
+    }
+
+    getCurrentGeneration (uri: string): number | undefined {
+        return this.entriesByKey.get(canonicalFileKey(uri))?.generation
+    }
+
+    getClassInfo (classdefUriOrKey: string): MatlabClassInfo | undefined {
+        const aggregate = this.classAggregatesByClassdefKey.get(classdefUriOrKey) ??
+            this.classAggregatesByClassdefKey.get(canonicalFileKey(classdefUriOrKey))
+        if (aggregate == null || aggregate.invalidated) {
+            return undefined
+        }
+        return aggregate.classInfo
+    }
+
+    * entries (): IterableIterator<[string, MatlabCodeInfo]> {
+        for (const [key, entry] of this.entriesByKey.entries()) {
+            if (entry.status === 'ok' && entry.codeInfo != null) {
+                yield [key, entry.codeInfo]
+            }
+        }
+    }
+
+    * getAllEntries (): IterableIterator<Readonly<FileIndexEntry>> {
+        for (const entry of this.entriesByKey.values()) {
+            yield entry
+        }
+    }
+
+    private resolveAssociatedClassKey (canonicalUri: string, rawCodeInfo: CodeInfo): string | undefined {
+        if (!rawCodeInfo.hasClassInfo) {
+            return undefined
+        }
+
+        if (inspectScalarClassScope(rawCodeInfo.globalScope).kind === 'present') {
+            return canonicalFileKey(canonicalUri)
+        }
+
+        const classdefUri = getAssociatedClassdefUriFromClassFolder(canonicalUri, rawCodeInfo.classDefFolder)
+        if (classdefUri == null) {
+            Logger.error(`Unable to determine associated class URI of file with URI: ${canonicalUri}`)
+            return undefined
+        }
+
+        return canonicalFileKey(classdefUri)
+    }
+
+    private hasClassdefContribution (contributions: Map<string, ClassFileContribution>): boolean {
+        for (const contribution of contributions.values()) {
+            if (inspectScalarClassScope(contribution.rawCodeInfo.globalScope).kind === 'present') {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Centralized @Class validity invariant: whenever no valid classdef contribution
+     * exists in candidateContributions, prevent publication of a valid helper-only aggregate
+     * if the classdef was lost/failed/skipped, already invalidated, or previously present.
+     */
+    private shouldInvalidateClassAggregate (
+        classKey: string,
+        candidateContributions: Map<string, ClassFileContribution>,
+        existingAggregate: ClassAggregateState | undefined,
+        classdefLostOrFailed: boolean
+    ): boolean {
+        if (this.hasClassdefContribution(candidateContributions)) {
+            return false
+        }
+        if (classdefLostOrFailed) {
+            return true
+        }
+        if (existingAggregate?.invalidated === true) {
+            return true
+        }
+        if (existingAggregate != null && this.hasClassdefContribution(existingAggregate.contributions)) {
+            return true
+        }
+        const classdefEntry = this.entriesByKey.get(classKey)
+        if (classdefEntry != null && (classdefEntry.status === 'error' || classdefEntry.status === 'skippedSizeLimit')) {
+            return true
+        }
+        return false
+    }
+
+    private removeContributionAndRebuildClass (
+        classKey: string,
+        memberKey: string,
+        removedWasClassdef: boolean,
+        invalidateReason: string
+    ): void {
+        const aggregate = this.classAggregatesByClassdefKey.get(classKey)
+        if (aggregate == null) {
+            return
+        }
+        // Copy first so a build error can never mutate live aggregate contributions.
+        const candidateContributions = new Map<string, ClassFileContribution>(aggregate.contributions)
+        candidateContributions.delete(memberKey)
+        const shouldInvalidate = this.shouldInvalidateClassAggregate(
+            classKey,
+            candidateContributions,
+            aggregate,
+            removedWasClassdef
+        )
+        const reason = shouldInvalidate ? invalidateReason : undefined
+        this.rebuildOrInvalidateClassAggregate(classKey, candidateContributions, reason)
+    }
+
+    private buildClassAggregate (
+        contributions: Map<string, ClassFileContribution>
+    ): { nextClassInfo: MatlabClassInfo, nextCodeInfos: Map<string, MatlabCodeInfo> } {
+        const orderedContributions = Array.from(contributions.values()).sort((a, b) => {
+            const aIsClassdef = inspectScalarClassScope(a.rawCodeInfo.globalScope).kind === 'present' ? 0 : 1
+            const bIsClassdef = inspectScalarClassScope(b.rawCodeInfo.globalScope).kind === 'present' ? 0 : 1
+            if (aIsClassdef !== bIsClassdef) {
+                return aIsClassdef - bIsClassdef
+            }
+            return a.canonicalKey.localeCompare(b.canonicalKey)
+        })
+
+        const nextClassInfo = new MatlabClassInfo()
+        const nextCodeInfos = new Map<string, MatlabCodeInfo>()
+
+        for (const contribution of orderedContributions) {
+            const parsed = new MatlabCodeInfo(contribution.uri, contribution.rawCodeInfo, nextClassInfo)
+            nextCodeInfos.set(contribution.canonicalKey, parsed)
+        }
+
+        return { nextClassInfo, nextCodeInfos }
+    }
+
+    /**
+     * Atomically rebuilds or invalidates a MatlabClassInfo aggregate from a copied
+     * contribution map. When a classdef is removed/failed while helpers remain,
+     * the aggregate is invalidated and surviving helpers cannot serve stale class refs.
+     */
+    private rebuildOrInvalidateClassAggregate (
+        classKey: string,
+        candidateContributions: Map<string, ClassFileContribution>,
+        invalidateReasonIfNoClassdef?: string
+    ): void {
+        if (candidateContributions.size === 0) {
+            this.classAggregatesByClassdefKey.delete(classKey)
+            return
+        }
+
+        const hasValidClassdef = this.hasClassdefContribution(candidateContributions)
+        if (!hasValidClassdef && invalidateReasonIfNoClassdef != null) {
+            this.classAggregatesByClassdefKey.set(classKey, {
+                classInfo: undefined,
+                contributions: candidateContributions,
+                invalidated: true
+            })
+            for (const memberKey of candidateContributions.keys()) {
+                const memberEntry = this.entriesByKey.get(memberKey)
+                if (memberEntry != null) {
+                    memberEntry.codeInfo = undefined
+                    memberEntry.status = 'error'
+                    memberEntry.errorInfo = invalidateReasonIfNoClassdef
+                }
+            }
+            return
+        }
+
+        const { nextClassInfo, nextCodeInfos } = this.buildClassAggregate(candidateContributions)
+
+        this.classAggregatesByClassdefKey.set(classKey, {
+            classInfo: nextClassInfo,
+            contributions: candidateContributions,
+            invalidated: false
+        })
+        for (const [memberKey, parsed] of nextCodeInfos.entries()) {
+            const memberEntry = this.entriesByKey.get(memberKey)
+            if (memberEntry != null) {
+                memberEntry.codeInfo = parsed
+                memberEntry.status = 'ok'
+                memberEntry.errorInfo = undefined
             }
         }
     }
@@ -256,11 +926,13 @@ export class MatlabCodeInfo {
     readonly classDefFolder?: string
 
     constructor (readonly uri: string, rawCodeInfo: CodeInfo, readonly associatedClassInfo?: MatlabClassInfo) {
-        this.package = rawCodeInfo.package
-        this.classDefFolder = rawCodeInfo.classDefFolder ? URI.file(rawCodeInfo.classDefFolder).toString() : undefined
-        this.sections = rawCodeInfo.sections.map(convertSectionInfo)
+        this.package = rawCodeInfo.package ?? ''
+        this.classDefFolder = rawCodeInfo.classDefFolder != null && rawCodeInfo.classDefFolder.length > 0
+            ? toCanonicalFileUri(rawCodeInfo.classDefFolder)
+            : undefined
+        this.sections = (rawCodeInfo.sections ?? []).map(convertSectionInfo)
 
-        parseClassReferences(rawCodeInfo.classReferences.map(convertNamedRange), this.classReferences)
+        parseClassReferences((rawCodeInfo.classReferences ?? []).map(convertNamedRange), this.classReferences)
 
         this.globalScopeInfo = new MatlabGlobalScopeInfo(rawCodeInfo.globalScope, associatedClassInfo, this)
 
@@ -281,21 +953,24 @@ export class MatlabGlobalScopeInfo {
     readonly functionScopes = new Map<string, MatlabFunctionInfo>()
 
     constructor (rawGlobalScopeInfo: GlobalScope, associatedClassInfo: MatlabClassInfo | undefined, readonly codeInfo: MatlabCodeInfo) {
-        if (rawGlobalScopeInfo.classScope) {
-            if (!associatedClassInfo) {
+        const classScopeInspection = inspectScalarClassScope(rawGlobalScopeInfo)
+        if (classScopeInspection.kind === 'present') {
+            if (associatedClassInfo == null) {
                 Logger.error('No associated class info for a global scope containing a class scope')
             } else {
-                associatedClassInfo.addClassdefInfo(rawGlobalScopeInfo.classScope, this)
+                associatedClassInfo.addClassdefInfo(classScopeInspection.classScope, this)
                 this.classScope = associatedClassInfo
             }
+        } else if (classScopeInspection.kind === 'invalid') {
+            throw new Error(classScopeInspection.message)
         }
-        
-        this.globals = new Set(rawGlobalScopeInfo.globals)
 
-        this.parseFunctions(rawGlobalScopeInfo.functionScopes, associatedClassInfo)
-        parseVariableReferences(rawGlobalScopeInfo.variableReferences.map(convertIdentifier), this.variables)
-        parseVariableDefinitions(rawGlobalScopeInfo.variableDefinitions.map(convertIdentifier), this.variables)
-        parseFunctionOrUnboundReferences(rawGlobalScopeInfo.functionOrUnboundReferences.map(convertFunctionOrUnboundIdentifier), this.functionOrUnboundReferences)
+        this.globals = new Set(rawGlobalScopeInfo.globals ?? [])
+
+        this.parseFunctions(rawGlobalScopeInfo.functionScopes ?? [], associatedClassInfo)
+        parseVariableReferences((rawGlobalScopeInfo.variableReferences ?? []).map(convertIdentifier), this.variables)
+        parseVariableDefinitions((rawGlobalScopeInfo.variableDefinitions ?? []).map(convertIdentifier), this.variables)
+        parseFunctionOrUnboundReferences((rawGlobalScopeInfo.functionOrUnboundReferences ?? []).map(convertFunctionOrUnboundIdentifier), this.functionOrUnboundReferences)
     }
 
     private parseFunctions (rawFunctionScopes: FunctionDefinition[], associatedClassInfo?: MatlabClassInfo): void {
@@ -305,7 +980,7 @@ export class MatlabGlobalScopeInfo {
             // If this is the first function in a non-classdef file in a class folder,
             // add its info to the associated class so that the class info will hold
             // info about all the class's methods, even those outside the classdef file
-            if (index === 0 && associatedClassInfo && !this.classScope) {
+            if (index === 0 && associatedClassInfo != null && this.classScope == null) {
                 parsedFunc = associatedClassInfo.addMethodInfo(rawFunctionInfo, this)
             } else {
                 parsedFunc = new MatlabFunctionInfo(rawFunctionInfo, this)
@@ -332,15 +1007,15 @@ export class MatlabFunctionScopeInfo {
     constructor (rawFunctionInfo: FunctionDefinition, readonly parentScope: FunctionParentScope, readonly functionInfo: MatlabFunctionInfo) {
         this.declarationNameId = convertNamedRange(rawFunctionInfo.declarationNameId)
         this.range = convertRange(rawFunctionInfo.range)
-        this.globals = new Set(rawFunctionInfo.globals)
-        this.inputArgs = new Set(rawFunctionInfo.inputArgs)
-        this.outputArgs = new Set(rawFunctionInfo.outputArgs)
+        this.globals = new Set(rawFunctionInfo.globals ?? [])
+        this.inputArgs = new Set(rawFunctionInfo.inputArgs ?? [])
+        this.outputArgs = new Set(rawFunctionInfo.outputArgs ?? [])
         this.argumentsBlocks = (rawFunctionInfo.argumentsBlocks ?? []).map(b => convertRange(b.range))
 
-        this.parseFunctions(rawFunctionInfo.nestedScopes)
-        parseVariableReferences(rawFunctionInfo.variableReferences.map(convertIdentifier), this.variables)
-        parseVariableDefinitions(rawFunctionInfo.variableDefinitions.map(convertIdentifier), this.variables)
-        parseFunctionOrUnboundReferences(rawFunctionInfo.functionOrUnboundReferences.map(convertFunctionOrUnboundIdentifier), this.functionOrUnboundReferences)
+        this.parseFunctions(rawFunctionInfo.nestedScopes ?? [])
+        parseVariableReferences((rawFunctionInfo.variableReferences ?? []).map(convertIdentifier), this.variables)
+        parseVariableDefinitions((rawFunctionInfo.variableDefinitions ?? []).map(convertIdentifier), this.variables)
+        parseFunctionOrUnboundReferences((rawFunctionInfo.functionOrUnboundReferences ?? []).map(convertFunctionOrUnboundIdentifier), this.functionOrUnboundReferences)
     }
 
     private parseFunctions (rawFunctionScopes: FunctionDefinition[]): void {
@@ -374,7 +1049,7 @@ export class MatlabFunctionInfo {
         if (this.hasPrototypeInfo && rawFunctionInfo.isPrototype) {
             return
         }
-        if (this.functionScopeInfo && !rawFunctionInfo.isPrototype) {
+        if (this.functionScopeInfo != null && !rawFunctionInfo.isPrototype) {
             return
         }
 
@@ -402,10 +1077,10 @@ export class MatlabClassdefInfo {
         this.declarationNameId = convertNamedRange(rawClassDefinition.declarationNameId)
         this.range = convertRange(rawClassDefinition.range)
         this.isPublic = rawClassDefinition.isPublic
-        this.baseClasses = rawClassDefinition.baseClasses.map(convertNamedRange)
-        this.propertiesBlocks = rawClassDefinition.propertiesBlocks.map(convertNamedRange)
-        this.enumerationsBlocks = rawClassDefinition.enumerationsBlocks.map(convertNamedRange)
-        this.methodsBlocks = rawClassDefinition.methodsBlocks.map(convertNamedRange)
+        this.baseClasses = (rawClassDefinition.baseClasses ?? []).map(convertNamedRange)
+        this.propertiesBlocks = (rawClassDefinition.propertiesBlocks ?? []).map(convertNamedRange)
+        this.enumerationsBlocks = (rawClassDefinition.enumerationsBlocks ?? []).map(convertNamedRange)
+        this.methodsBlocks = (rawClassDefinition.methodsBlocks ?? []).map(convertNamedRange)
         this.eventsBlocks = (rawClassDefinition.eventsBlocks ?? []).map(convertNamedRange)
     }
 }
@@ -420,15 +1095,15 @@ export class MatlabClassInfo {
     classdefInfo?: MatlabClassdefInfo
 
     addClassdefInfo (rawClassdefInfo: ClassDefinition, parentScope: MatlabGlobalScopeInfo): void {
-        if (this.classdefInfo) {
+        if (this.classdefInfo != null) {
             return
         }
 
         const classdefInfo = new MatlabClassdefInfo(rawClassdefInfo, parentScope, this)
 
-        this.parseClassdefProperties(rawClassdefInfo.properties.map(convertScopedNamedRange))
-        this.parseClassdefEnumerations(rawClassdefInfo.enumerations.map(convertScopedNamedRange))
-        this.parseClassdefFunctions(rawClassdefInfo.nestedScopes, classdefInfo)
+        this.parseClassdefProperties((rawClassdefInfo.properties ?? []).map(convertScopedNamedRange))
+        this.parseClassdefEnumerations((rawClassdefInfo.enumerations ?? []).map(convertScopedNamedRange))
+        this.parseClassdefFunctions(rawClassdefInfo.nestedScopes ?? [], classdefInfo)
 
         this.classdefInfo = classdefInfo
     }
@@ -437,7 +1112,7 @@ export class MatlabClassInfo {
         const methodName = rawFunctionInfo.declarationNameId.name
         let methodInfo: MatlabFunctionInfo | undefined = this.functionScopes.get(methodName)
 
-        if (methodInfo) {
+        if (methodInfo != null) {
             methodInfo.addAdditionalInfo(rawFunctionInfo, parentScope)
         } else {
             methodInfo = new MatlabFunctionInfo(rawFunctionInfo, parentScope, true)
@@ -491,6 +1166,9 @@ function parseVariableReferences (
     references: Identifier[], variableMap: IdentifierMap<MatlabVariableInfo>
 ): void {
     for (const ref of references) {
+        if (ref.components.length === 0) {
+            continue
+        }
         const variableInfo = getOrCreateIdentifierInfo(
             variableMap, ref.components[0].name, MatlabVariableInfo
         )
@@ -502,6 +1180,9 @@ function parseVariableDefinitions (
     definitions: Identifier[], variableMap: IdentifierMap<MatlabVariableInfo>
 ): void {
     for (const def of definitions) {
+        if (def.components.length === 0) {
+            continue
+        }
         const variableInfo = getOrCreateIdentifierInfo(
             variableMap, def.components[0].name, MatlabVariableInfo
         )
@@ -513,6 +1194,9 @@ function parseFunctionOrUnboundReferences (
     references: FunctionOrUnboundIdentifier[], functionOrUnboundReferenceMap: IdentifierMap<MatlabFunctionOrUnboundReferenceInfo>
 ): void {
     for (const ref of references) {
+        if (ref.components.length === 0) {
+            continue
+        }
         const referenceInfo = getOrCreateIdentifierInfo(
             functionOrUnboundReferenceMap, ref.components[0].name, MatlabFunctionOrUnboundReferenceInfo
         )
@@ -537,7 +1221,7 @@ function getOrCreateIdentifierInfo<T extends ReferenceInfo<any>> (
     identifierMap: IdentifierMap<T>, key: string, IdentifierInfoFactory: Constructor<T>
 ): T {
     let identifierInfo: T | undefined = identifierMap.get(key)
-    if (!identifierInfo) {
+    if (identifierInfo == null) {
         identifierInfo = new IdentifierInfoFactory()
         identifierMap.set(key, identifierInfo)
     }

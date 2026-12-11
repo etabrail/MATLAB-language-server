@@ -1,6 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import assert from 'assert'
+import sinon from 'sinon'
 import { DocumentHighlight, DocumentHighlightKind, Position, Range } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 
@@ -18,6 +19,10 @@ describe('BlockMatchingProvider', () => {
         provider = new BlockMatchingProvider(fileInfoIndex)
     })
 
+    afterEach(() => {
+        sinon.restore()
+    })
+
     function createDocument (content: string): TextDocument {
         return TextDocument.create(FILE_URI, 'matlab', 1, content)
     }
@@ -30,7 +35,8 @@ describe('BlockMatchingProvider', () => {
                 functionScopes: new Map()
             }
         }
-        fileInfoIndex.codeInfoCache.set(FILE_URI, mockCodeInfo as any)
+        sinon.restore()
+        sinon.stub(fileInfoIndex, 'getCodeInfo').withArgs(FILE_URI).returns(mockCodeInfo as any)
     }
 
     function makeConditionalBlock (

@@ -36,6 +36,8 @@ export interface Settings {
     installPath: string
     matlabConnectionTiming: ConnectionTiming
     indexWorkspace: boolean
+    ignoredPaths: string[]
+    ignoredPathsBaseUri?: string
     telemetry: boolean
     maxFileSizeForAnalysis: number
     signIn: boolean
@@ -48,6 +50,8 @@ const DEFAULT_SETTINGS: Settings = {
     installPath: '',
     matlabConnectionTiming: ConnectionTiming.OnStart,
     indexWorkspace: false,
+    ignoredPaths: [],
+    ignoredPathsBaseUri: undefined,
     telemetry: true,
     maxFileSizeForAnalysis: 0,
     signIn: false,
@@ -55,10 +59,41 @@ const DEFAULT_SETTINGS: Settings = {
     defaultEditor: true
 }
 
+function normalizeIgnoredPaths (value: unknown): string[] {
+    if (!Array.isArray(value)) {
+        return []
+    }
+    return value.filter((item): item is string => typeof item === 'string')
+}
+
+function normalizeOptionalString (value: unknown): string | undefined {
+    return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+function areSettingValuesEqual (a: unknown, b: unknown): boolean {
+    if (a === b) {
+        return true
+    }
+    if (Array.isArray(a) && Array.isArray(b)) {
+        if (a.length !== b.length) {
+            return false
+        }
+        return a.every((val, idx) => val === b[idx])
+    }
+    return false
+}
+
+function cloneSettings (settings: Settings): Settings {
+    return {
+        ...settings,
+        ignoredPaths: [...settings.ignoredPaths]
+    }
+}
+
 export class ConfigurationManager {
     private static instance: ConfigurationManager
 
-    private settings: Settings
+    private readonly settings: Settings
     private hasFetchedInitialConfiguration = false
 
     // Holds additional command line arguments that are not part of the configuration
@@ -67,7 +102,7 @@ export class ConfigurationManager {
     private hasConfigurationCapability = false
 
     // Map to keep track of callbacks to execute when a specific setting changes
-    private readonly settingChangeCallbacks: Map<string, (configuration: Settings) => void> = new Map();
+    private readonly settingChangeCallbacks = new Map<string, Array<(configuration: Settings) => void | Promise<void>>>()
 
     constructor () {
         const cliArgs = getCliArgs()
@@ -76,6 +111,8 @@ export class ConfigurationManager {
             installPath: cliArgs[Argument.MatlabInstallationPath] ?? DEFAULT_SETTINGS.installPath,
             matlabConnectionTiming: cliArgs[Argument.MatlabConnectionTiming] as ConnectionTiming ?? DEFAULT_SETTINGS.matlabConnectionTiming,
             indexWorkspace: cliArgs[Argument.ShouldIndexWorkspace] ?? DEFAULT_SETTINGS.indexWorkspace,
+            ignoredPaths: [...DEFAULT_SETTINGS.ignoredPaths],
+            ignoredPathsBaseUri: DEFAULT_SETTINGS.ignoredPathsBaseUri,
             telemetry: DEFAULT_SETTINGS.telemetry,
             maxFileSizeForAnalysis: DEFAULT_SETTINGS.maxFileSizeForAnalysis,
             signIn: DEFAULT_SETTINGS.signIn,
@@ -118,11 +155,15 @@ export class ConfigurationManager {
      *
      * @param settingName - The setting to listen for.
      * @param onSettingChangeCallback - The callback invoked on setting change.
-     * @throws {Error} For invalid setting names.
      */
     addSettingCallback (settingName: string, onSettingChangeCallback: (configuration: Settings) => void | Promise<void>): void {
-        if (this.settingChangeCallbacks.get(settingName) == null) {
-            this.settingChangeCallbacks.set(settingName, onSettingChangeCallback)
+        let callbacks = this.settingChangeCallbacks.get(settingName)
+        if (callbacks == null) {
+            callbacks = []
+            this.settingChangeCallbacks.set(settingName, callbacks)
+        }
+        if (!callbacks.includes(onSettingChangeCallback)) {
+            callbacks.push(onSettingChangeCallback)
         }
     }
 
@@ -146,9 +187,17 @@ export class ConfigurationManager {
      */
     private async fetchConfiguration (): Promise<void> {
         const connection = ClientConnection.getConnection()
-        const configuration = await connection.workspace.getConfiguration('MATLAB') as Settings
-        Object.assign(this.settings, configuration)
+        const rawConfig = await connection.workspace.getConfiguration('MATLAB') as Partial<Settings> | null | undefined
+        this.applyRawConfiguration(rawConfig)
         this.hasFetchedInitialConfiguration = true
+    }
+
+    private applyRawConfiguration (rawConfig: Partial<Settings> | null | undefined): void {
+        const config = rawConfig ?? {}
+        Object.assign(this.settings, config)
+        // Explicitly reset collection/optional fields so removed entries are not retained by Object.assign
+        this.settings.ignoredPaths = normalizeIgnoredPaths(config.ignoredPaths)
+        this.settings.ignoredPathsBaseUri = normalizeOptionalString(config.ignoredPathsBaseUri)
     }
 
     /**
@@ -171,12 +220,12 @@ export class ConfigurationManager {
         // there are no meaningful callbacks to fire.
         const shouldCompare = !this.hasConfigurationCapability || this.hasFetchedInitialConfiguration
 
-        const oldConfig = { ...this.settings }
+        const oldConfig = cloneSettings(this.settings)
 
         if (this.hasConfigurationCapability) {
             await this.fetchConfiguration()
-        } else {
-            this.settings = params.settings?.MATLAB ?? this.settings
+        } else if (params.settings?.MATLAB != null) {
+            this.applyRawConfiguration(params.settings.MATLAB as Partial<Settings>)
         }
 
         if (shouldCompare) {
@@ -185,20 +234,28 @@ export class ConfigurationManager {
     }
 
     private compareSettingChanges (oldConfiguration: Settings, newConfiguration: Settings): void {
-        const keys = Object.keys(oldConfiguration)
+        const keys = Array.from(new Set([
+            ...Object.keys(oldConfiguration),
+            ...Object.keys(newConfiguration)
+        ]))
 
-        for (let i = 0; i < keys.length; i++) {
-            const settingName = keys[i]
+        for (const settingName of keys) {
             const oldValue = oldConfiguration[settingName]
             const newValue = newConfiguration[settingName]
 
-            if (oldValue !== newValue) {
-                reportTelemetrySettingsChange(settingName, newValue.toString(), oldValue.toString())
+            if (!areSettingValuesEqual(oldValue, newValue)) {
+                reportTelemetrySettingsChange(
+                    settingName,
+                    String(newValue ?? ''),
+                    String(oldValue ?? '')
+                )
 
-                // As the setting changed, execute the corresponding callback for it.
-                const callback = this.settingChangeCallbacks.get(settingName);
-                if (callback != null) {
-                    callback(newConfiguration)
+                // As the setting changed, execute all corresponding callbacks for it.
+                const callbacks = this.settingChangeCallbacks.get(settingName)
+                if (callbacks != null) {
+                    for (const callback of callbacks) {
+                        void callback(newConfiguration)
+                    }
                 }
             }
         }

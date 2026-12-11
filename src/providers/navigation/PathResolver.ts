@@ -1,55 +1,159 @@
-// Copyright 2022 - 2025 The MathWorks, Inc.
+// Copyright 2022 - 2026 The MathWorks, Inc.
 
-import { URI } from 'vscode-uri'
 import MVM from '../../mvm/impl/MVM'
 import Logger from '../../logging/Logger'
 import parse from '../../mvm/MdaParser'
 import * as FileNameUtils from '../../utils/FileNameUtils'
+import PathSynchronizer from '../../lifecycle/PathSynchronizer'
+import { canonicalFileKey, normalizeFileSystemPath, toCanonicalFileUri } from '../../utils/CanonicalUriUtils'
 
+export type PathResolutionResult =
+    | { status: 'resolved', uri: string, canonicalKey: string, fsPath: string }
+    | { status: 'not_found' }
+    | { status: 'error', message: string }
+
+/**
+ * Epoch-cached, source-faithful MATLAB symbol path resolver backed by
+ * matlabls.handlers.navigation.resolveNameToPath.
+ *
+ * Key invariants (verified in Phase 0 R3):
+ * - Executes through PathSynchronizer's serialized CWD/path queue when provided.
+ * - Preserves MATLAB path-precedence shadowing (on-path roots override contextFile dir).
+ * - Distinguishes genuine resolver errors from clean not_found ('').
+ * - Invalidates cache on pathEpoch changes, watched Created/Changed/Deleted events,
+ *   and open-document content changes, rejecting stale async completions from populating
+ *   a newer epoch.
+ * - Does NOT resolve MATLAB import statements or @ClassFolder supplementary member names
+ *   (e.g. 'AtClass.helper' returns ''); callers must use Scoped Import Recovery and
+ *   classdef-owner identity for those cases.
+ */
 class PathResolver {
-    constructor (private readonly mvm: MVM) {}
+    private cacheEpoch = 0
+    private readonly cache = new Map<string, PathResolutionResult>()
+
+    constructor (
+        private readonly mvm: MVM,
+        private readonly pathSynchronizer?: PathSynchronizer
+    ) {
+        this.pathSynchronizer?.onPathEpochChanged(() => {
+            this.invalidateCache()
+        })
+    }
 
     /**
-     * Attempts to resolve the given identifier to the file in which the identifier is defined.
-     * For example, 'MyClass' may be resolved to 'file:///path/to/MyClass.m'.
-     *
-     * @param identifier The identifier which should be resolved to a path
-     * @param contextFileUri The file from which the context of the path resolution should be made
-     * @param matlabConnection The connection to MATLAB®
-     *
-     * @returns The resolved URI. If a URI could not be determiend, it is denoted by an empty string.
+     * Invalidates all cached resolution entries and bumps cacheEpoch so any
+     * in-flight resolution started before invalidation cannot repopulate the cache.
      */
-    async resolvePath (identifier: string, contextFileUri: string): Promise<string | null> {
+    invalidateCache (): void {
+        this.cacheEpoch += 1
+        this.cache.clear()
+    }
+
+    getCacheEpoch (): number {
+        return this.cacheEpoch
+    }
+
+    /**
+     * Resolves an identifier in the context of contextFileUri, returning a structured
+     * result distinguishing 'resolved', 'not_found', and 'error'.
+     */
+    async resolvePathDetailed (
+        identifier: string,
+        contextFileUri: string,
+        scopeKey: string = ''
+    ): Promise<PathResolutionResult> {
         if (!this.mvm.isReady()) {
-            // MVM not yet ready
-            return null
+            return { status: 'error', message: 'MATLAB MVM is not ready.' }
         }
 
-        const contextFile = FileNameUtils.getFilePathFromUri(contextFileUri)
-
-        try {
-            const response = await this.mvm.feval(
-                'matlabls.handlers.navigation.resolveNameToPath',
-                1,
-                [identifier, contextFile]
-            )
-
-            if ('error' in response) {
-                Logger.error('Error received while resolving paths:')
-                Logger.error(response.error.msg)
-                return null
+        let pathEpoch = 0
+        if (this.pathSynchronizer != null) {
+            try {
+                pathEpoch = await this.pathSynchronizer.ensurePathReady()
+            } catch (err) {
+                const message = String(err)
+                Logger.error(`Path synchronization failed before resolving "${identifier}": ${message}`)
+                return { status: 'error', message }
             }
-
-            const path = parse(response.result[0]) as string
-
-            const uri = (path === '') ? '' : URI.file(path).toString()
-
-            return uri
-        } catch (err) {
-            Logger.error('Error caught while resolving paths:')
-            Logger.error(err as string)
-            return null
         }
+
+        const snapshotEpoch = this.cacheEpoch
+        const canonicalContextKey = contextFileUri.length > 0 ? canonicalFileKey(contextFileUri) : ''
+        const cacheKey = `${pathEpoch}|${canonicalContextKey}|${scopeKey}|${identifier}`
+
+        const cached = this.cache.get(cacheKey)
+        if (cached != null) {
+            return cached
+        }
+
+        const contextFile = contextFileUri.length > 0
+            ? FileNameUtils.getFilePathFromUri(contextFileUri)
+            : ''
+
+        const executeResolve = async (): Promise<PathResolutionResult> => {
+            try {
+                const response = await this.mvm.feval(
+                    'matlabls.handlers.navigation.resolveNameToPath',
+                    1,
+                    [identifier, contextFile]
+                )
+
+                if (response == null || 'error' in response) {
+                    const message = response?.error?.msg != null
+                        ? String(response.error.msg)
+                        : 'Unknown error received while resolving path.'
+                    Logger.error('Error received while resolving paths:')
+                    Logger.error(message)
+                    return { status: 'error', message }
+                }
+
+                const resolvedFsPath = parse(response.result[0]) as string
+                if (typeof resolvedFsPath !== 'string' || resolvedFsPath.length === 0) {
+                    return { status: 'not_found' }
+                }
+
+                const normalizedFsPath = normalizeFileSystemPath(resolvedFsPath)
+                return {
+                    status: 'resolved',
+                    uri: toCanonicalFileUri(normalizedFsPath),
+                    canonicalKey: canonicalFileKey(normalizedFsPath),
+                    fsPath: normalizedFsPath
+                }
+            } catch (err) {
+                const message = String(err)
+                Logger.error('Error caught while resolving paths:')
+                Logger.error(message)
+                return { status: 'error', message }
+            }
+        }
+
+        const result = this.pathSynchronizer != null
+            ? await this.pathSynchronizer.runSerializedPathOp(executeResolve)
+            : await executeResolve()
+
+        // Cache only resolved / not_found (never transient errors) and ONLY if epoch is unchanged
+        if (result.status !== 'error' && this.cacheEpoch === snapshotEpoch) {
+            this.cache.set(cacheKey, result)
+        }
+
+        return result
+    }
+
+    /**
+     * Backward-compatible wrapper returning:
+     * - canonical file URI when resolved
+     * - '' when not found
+     * - null on MVM/resolver error
+     */
+    async resolvePath (identifier: string, contextFileUri: string, scopeKey: string = ''): Promise<string | null> {
+        const result = await this.resolvePathDetailed(identifier, contextFileUri, scopeKey)
+        if (result.status === 'resolved') {
+            return result.uri
+        }
+        if (result.status === 'not_found') {
+            return ''
+        }
+        return null
     }
 }
 

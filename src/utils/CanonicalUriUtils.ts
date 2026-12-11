@@ -1,0 +1,376 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import path from 'path'
+import { URI } from 'vscode-uri'
+
+const FILE_SCHEME_REGEX = /^file:/i
+const URI_SCHEME_REGEX = /^[a-zA-Z][a-zA-Z0-9+.-]*:/
+const WINDOWS_DRIVE_PATH_REGEX = /^[a-zA-Z]:[\\/]/
+const WINDOWS_UNC_PATH_REGEX = /^\\\\/
+const CLASS_FOLDER_SEGMENT_REGEX = /^@([a-zA-Z]\w*)$/
+
+/**
+ * Strips at most one leading UTF-8 BOM (U+FEFF) and normalizes CRLF/CR line
+ * endings to LF so disk files and LSP TextDocument buffers agree on UTF-16
+ * length (maxFileSizeForAnalysis) and AST ranges.
+ */
+export function normalizeMatlabSourceText (text: string): string {
+    const withoutBom = text.length > 0 && text.charCodeAt(0) === 0xFEFF
+        ? text.slice(1)
+        : text
+    return withoutBom.replace(/\r\n?/g, '\n')
+}
+
+export function isFileUri (value: string): boolean {
+    return FILE_SCHEME_REGEX.test(value)
+}
+
+export function hasNonFileUriScheme (value: string): boolean {
+    return URI_SCHEME_REGEX.test(value) && !WINDOWS_DRIVE_PATH_REGEX.test(value) && !isFileUri(value)
+}
+
+function isAbsoluteFsPath (value: string, platform: NodeJS.Platform): boolean {
+    if (platform === 'win32') {
+        return WINDOWS_DRIVE_PATH_REGEX.test(value) || WINDOWS_UNC_PATH_REGEX.test(value) || value.startsWith('\\') || value.startsWith('/')
+    }
+    return value.startsWith('/')
+}
+
+function stripTrailingSeparator (normalizedPath: string, platform: NodeJS.Platform): string {
+    const pathLib = platform === 'win32' ? path.win32 : path.posix
+    const root = pathLib.parse(normalizedPath).root
+    let result = normalizedPath
+    const sep = pathLib.sep
+    while (result.length > root.length && result.endsWith(sep)) {
+        result = result.slice(0, -1)
+    }
+    return result
+}
+
+function normalizePosixAuthorityPath (authority: string, rawPath: string): string {
+    const normalizedSubPath = stripTrailingSeparator(path.posix.normalize(rawPath), 'linux')
+    const ensuredLeadingSlash = normalizedSubPath.startsWith('/') ? normalizedSubPath : `/${normalizedSubPath}`
+    return `//${authority}${ensuredLeadingSlash}`
+}
+
+function uriToNormalizedFsPathForPlatform (parsed: URI, platform: NodeJS.Platform): string {
+    const pathLib = platform === 'win32' ? path.win32 : path.posix
+
+    if (parsed.authority.length > 0 && parsed.path.length > 0) {
+        if (platform === 'win32') {
+            const rawUnc = `\\\\${parsed.authority}${parsed.path.replace(/\//g, '\\')}`
+            return stripTrailingSeparator(path.win32.normalize(rawUnc), 'win32')
+        }
+        // Preserve POSIX URI authority explicitly so file://server/share/a.m never collapses into /server/share/a.m
+        return normalizePosixAuthorityPath(parsed.authority, parsed.path)
+    }
+
+    if (platform === 'win32') {
+        const rawWin = /^\/[a-zA-Z]:(?:\/|$)/.test(parsed.path)
+            ? parsed.path.slice(1).replace(/\//g, '\\')
+            : parsed.path.replace(/\//g, '\\')
+        return stripTrailingSeparator(path.win32.normalize(rawWin), 'win32')
+    }
+
+    return stripTrailingSeparator(pathLib.normalize(parsed.path), platform)
+}
+
+/**
+ * Extracts a normalized filesystem path for file: URIs or absolute filesystem paths.
+ * Returns null for non-file URI schemes (e.g. untitled:) and bare non-absolute strings.
+ * Preserves authority prefixes (//authority/path) on POSIX instead of collapsing them.
+ */
+export function tryGetNormalizedFsPath (
+    uriOrFsPath: string,
+    platform: NodeJS.Platform = process.platform
+): string | null {
+    if (uriOrFsPath.length === 0 || hasNonFileUriScheme(uriOrFsPath)) {
+        return null
+    }
+
+    const pathLib = platform === 'win32' ? path.win32 : path.posix
+
+    if (isFileUri(uriOrFsPath)) {
+        const parsed = URI.parse(uriOrFsPath)
+        if (parsed.authority.length > 0 && parsed.path.length === 0) {
+            return null
+        }
+        return uriToNormalizedFsPathForPlatform(parsed, platform)
+    }
+
+    if (platform !== 'win32' && uriOrFsPath.startsWith('//') && !uriOrFsPath.startsWith('///')) {
+        const rest = uriOrFsPath.slice(2)
+        const slashIdx = rest.indexOf('/')
+        if (slashIdx > 0) {
+            return normalizePosixAuthorityPath(rest.slice(0, slashIdx), rest.slice(slashIdx))
+        }
+    }
+
+    if (isAbsoluteFsPath(uriOrFsPath, platform)) {
+        return stripTrailingSeparator(pathLib.normalize(uriOrFsPath), platform)
+    }
+
+    return null
+}
+
+/**
+ * Produces a stable canonical key for file: URIs, filesystem paths, non-file URIs,
+ * and bare test identifiers.
+ *
+ * - Normalizes drive-letter casing and percent-encoding on Windows (win32)
+ * - Preserves UNC paths on Windows, URI authorities on POSIX, and case sensitivity on POSIX
+ * - Passes non-file/untitled URIs through a scheme-prefixed key without crashing URI.parse
+ */
+export function canonicalFileKey (
+    uriOrFsPath: string,
+    platform: NodeJS.Platform = process.platform
+): string {
+    if (hasNonFileUriScheme(uriOrFsPath)) {
+        return `uri:${uriOrFsPath}`
+    }
+
+    if (isFileUri(uriOrFsPath)) {
+        const parsed = URI.parse(uriOrFsPath)
+        if (parsed.authority.length > 0 && parsed.path.length === 0) {
+            return `uri:${uriOrFsPath}`
+        }
+        const normalizedFsPath = uriToNormalizedFsPathForPlatform(parsed, platform)
+        if (platform !== 'win32' && parsed.authority.length > 0) {
+            return `file:${normalizedFsPath}`
+        }
+        const cased = platform === 'win32' ? normalizedFsPath.toLowerCase() : normalizedFsPath
+        return `file:${cased}`
+    }
+
+    const normalizedFsPath = tryGetNormalizedFsPath(uriOrFsPath, platform)
+    if (normalizedFsPath != null) {
+        const cased = platform === 'win32' ? normalizedFsPath.toLowerCase() : normalizedFsPath
+        return `file:${cased}`
+    }
+
+    return `raw:${uriOrFsPath}`
+}
+
+/**
+ * Converts a filesystem path or file: URI into the single canonical URI representation
+ * stored on MatlabCodeInfo.uri and returned in LSP Location objects.
+ *
+ * Preserves authority on both Windows UNC and POSIX authority-bearing file: URIs.
+ * Non-file URIs (e.g. untitled:) and bare test filenames are returned unchanged.
+ */
+export function toCanonicalFileUri (
+    uriOrFsPath: string,
+    platform: NodeJS.Platform = process.platform
+): string {
+    if (uriOrFsPath.length === 0 || hasNonFileUriScheme(uriOrFsPath)) {
+        return uriOrFsPath
+    }
+
+    if (isFileUri(uriOrFsPath)) {
+        const parsed = URI.parse(uriOrFsPath)
+        if (parsed.authority.length > 0 && parsed.path.length === 0) {
+            return uriOrFsPath
+        }
+        if (platform !== 'win32' && parsed.authority.length > 0) {
+            const normalizedPath = stripTrailingSeparator(path.posix.normalize(parsed.path), 'linux')
+            return URI.from({
+                scheme: 'file',
+                authority: parsed.authority,
+                path: normalizedPath.startsWith('/') ? normalizedPath : `/${normalizedPath}`
+            }).toString()
+        }
+        if (platform === process.platform) {
+            return URI.file(path.normalize(parsed.fsPath)).toString()
+        }
+        const normalizedPath = uriToNormalizedFsPathForPlatform(parsed, platform)
+        return URI.from({ scheme: 'file', path: normalizedPath }).toString()
+    }
+
+    if (platform !== 'win32' && uriOrFsPath.startsWith('//') && !uriOrFsPath.startsWith('///')) {
+        const rest = uriOrFsPath.slice(2)
+        const slashIdx = rest.indexOf('/')
+        if (slashIdx > 0) {
+            const authority = rest.slice(0, slashIdx)
+            const normalizedPath = stripTrailingSeparator(path.posix.normalize(rest.slice(slashIdx)), 'linux')
+            return URI.from({
+                scheme: 'file',
+                authority,
+                path: normalizedPath.startsWith('/') ? normalizedPath : `/${normalizedPath}`
+            }).toString()
+        }
+    }
+
+    if (isAbsoluteFsPath(uriOrFsPath, platform)) {
+        if (platform === process.platform) {
+            return URI.file(path.normalize(uriOrFsPath)).toString()
+        }
+        const pathLib = platform === 'win32' ? path.win32 : path.posix
+        const normalized = stripTrailingSeparator(pathLib.normalize(uriOrFsPath), platform)
+        return URI.from({ scheme: 'file', path: normalized }).toString()
+    }
+
+    return uriOrFsPath
+}
+
+/**
+ * Checks whether fileUriOrPath resides within folderUriOrPath using strict
+ * path-component boundaries (never a naive string prefix check).
+ */
+export function isPathWithinFolder (
+    fileUriOrPath: string,
+    folderUriOrPath: string,
+    platform: NodeJS.Platform = process.platform
+): boolean {
+    const fileFsPath = tryGetNormalizedFsPath(fileUriOrPath, platform)
+    const folderFsPath = tryGetNormalizedFsPath(folderUriOrPath, platform)
+    if (fileFsPath == null || folderFsPath == null) {
+        return false
+    }
+
+    const sep = platform === 'win32' ? '\\' : '/'
+    const normalizedFile = platform === 'win32' ? fileFsPath.toLowerCase() : fileFsPath
+    const normalizedFolder = platform === 'win32' ? folderFsPath.toLowerCase() : folderFsPath
+
+    if (normalizedFile === normalizedFolder) {
+        return true
+    }
+
+    // Prevent POSIX authority paths (//server/...) from ever matching local root '/'
+    if (platform !== 'win32') {
+        const fileHasAuthority = normalizedFile.startsWith('//')
+        const folderHasAuthority = normalizedFolder.startsWith('//')
+        if (fileHasAuthority !== folderHasAuthority) {
+            return false
+        }
+    }
+
+    const folderPrefix = normalizedFolder.endsWith(sep) ? normalizedFolder : `${normalizedFolder}${sep}`
+    return normalizedFile.startsWith(folderPrefix)
+}
+
+/**
+ * Normalizes a filesystem path while preserving POSIX authority prefixes (//server/share/...).
+ */
+export function normalizeFileSystemPath (
+    fsPath: string,
+    platform: NodeJS.Platform = process.platform
+): string {
+    const pathLib = platform === 'win32' ? path.win32 : path.posix
+    return tryGetNormalizedFsPath(fsPath, platform) ?? stripTrailingSeparator(pathLib.normalize(fsPath), platform)
+}
+
+/**
+ * Joins a child path segment onto a normalized directory path without collapsing
+ * POSIX authority prefixes (//server/share).
+ */
+export function joinNormalizedPath (
+    dirFsPath: string,
+    childSegment: string,
+    platform: NodeJS.Platform = process.platform
+): string {
+    if (platform !== 'win32' && dirFsPath.startsWith('//') && !dirFsPath.startsWith('///')) {
+        const rest = dirFsPath.slice(2)
+        const slashIdx = rest.indexOf('/')
+        if (slashIdx > 0) {
+            const authority = rest.slice(0, slashIdx)
+            const subPath = rest.slice(slashIdx)
+            return normalizePosixAuthorityPath(authority, path.posix.join(subPath, childSegment))
+        }
+    }
+    const pathLib = platform === 'win32' ? path.win32 : path.posix
+    return stripTrailingSeparator(pathLib.join(dirFsPath, childSegment), platform)
+}
+
+/**
+ * Computes parent directory of a normalized path without collapsing POSIX authority prefixes.
+ */
+export function dirnameNormalizedPath (
+    fsPath: string,
+    platform: NodeJS.Platform = process.platform
+): string {
+    if (platform !== 'win32' && fsPath.startsWith('//') && !fsPath.startsWith('///')) {
+        const rest = fsPath.slice(2)
+        const slashIdx = rest.indexOf('/')
+        if (slashIdx > 0) {
+            const authority = rest.slice(0, slashIdx)
+            const subPath = rest.slice(slashIdx)
+            return normalizePosixAuthorityPath(authority, path.posix.dirname(subPath))
+        }
+    }
+    const pathLib = platform === 'win32' ? path.win32 : path.posix
+    return stripTrailingSeparator(pathLib.dirname(fsPath), platform)
+}
+
+/**
+ * Derives the canonical classdef URI for a file inside an @ClassName folder
+ * using filesystem path components (never fragile %40 URI regex matching).
+ */
+export function getAssociatedClassdefUriFromClassFolder (
+    uriOrFsPath: string,
+    classDefFolder?: string,
+    platform: NodeJS.Platform = process.platform
+): string | null {
+    const pathLib = platform === 'win32' ? path.win32 : path.posix
+
+    if (classDefFolder != null && classDefFolder.length > 0) {
+        const folderPath = normalizeFileSystemPath(classDefFolder, platform)
+        const baseName = pathLib.basename(folderPath)
+        const match = CLASS_FOLDER_SEGMENT_REGEX.exec(baseName)
+        if (match != null) {
+            const classdefPath = joinNormalizedPath(folderPath, `${match[1]}.m`, platform)
+            return toCanonicalFileUri(classdefPath, platform)
+        }
+    }
+
+    const normalizedFsPath = tryGetNormalizedFsPath(uriOrFsPath, platform)
+    if (normalizedFsPath != null) {
+        let currentDir = dirnameNormalizedPath(normalizedFsPath, platform)
+        while (true) {
+            const segment = pathLib.basename(currentDir)
+            const match = CLASS_FOLDER_SEGMENT_REGEX.exec(segment)
+            if (match != null) {
+                const classdefPath = joinNormalizedPath(currentDir, `${match[1]}.m`, platform)
+                return toCanonicalFileUri(classdefPath, platform)
+            }
+            const parentDir = dirnameNormalizedPath(currentDir, platform)
+            if (parentDir === currentDir) {
+                break
+            }
+            currentDir = parentDir
+        }
+        return null
+    }
+
+    // Fallback for bare non-URI test paths such as "@MyClass/helper.m"
+    const decoded = uriOrFsPath.replace(/%40/gi, '@')
+    const segments = decoded.split(/[\\/]/)
+    for (let i = segments.length - 2; i >= 0; i--) {
+        const match = CLASS_FOLDER_SEGMENT_REGEX.exec(segments[i])
+        if (match != null) {
+            return [...segments.slice(0, i + 1), `${match[1]}.m`].join('/')
+        }
+    }
+
+    return null
+}
+
+/**
+ * Returns true if the given file path or URI resides directly in a MATLAB private/ folder.
+ */
+export function isInPrivateFolder (
+    uriOrFsPath: string,
+    platform: NodeJS.Platform = process.platform
+): boolean {
+    const pathLib = platform === 'win32' ? path.win32 : path.posix
+    const normalizedFsPath = tryGetNormalizedFsPath(uriOrFsPath, platform)
+    if (normalizedFsPath != null) {
+        const parentName = pathLib.basename(pathLib.dirname(normalizedFsPath))
+        return platform === 'win32' ? parentName.toLowerCase() === 'private' : parentName === 'private'
+    }
+    const segments = uriOrFsPath.split(/[\\/]/)
+    if (segments.length < 2) {
+        return false
+    }
+    const parentName = segments[segments.length - 2]
+    return platform === 'win32' ? parentName.toLowerCase() === 'private' : parentName === 'private'
+}

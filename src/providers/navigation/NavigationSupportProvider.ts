@@ -18,6 +18,7 @@ import NotificationService, { Notification } from '../../notifications/Notificat
 import * as SymbolSearchService from '../../indexing/SymbolSearchService'
 import { DocumentUri } from 'vscode-languageserver-types'
 import { areRangesEqual } from '../../utils/RangeUtils'
+import { canonicalFileKey } from '../../utils/CanonicalUriUtils'
 
 class NavigationSupportProvider {
     constructor (
@@ -65,7 +66,7 @@ class NavigationSupportProvider {
                     uri, params.position, this.fileInfoIndex, documentManager, requestType
                 )
                 return references.filter(reference => !definitions.some(definition =>
-                    reference.uri === definition.uri && areRangesEqual(reference.range, definition.range)
+                    canonicalFileKey(reference.uri) === canonicalFileKey(definition.uri) && areRangesEqual(reference.range, definition.range)
                 ))
             }
             return references
@@ -120,7 +121,7 @@ class NavigationSupportProvider {
 
         await this.documentIndexer.ensureDocumentIndexIsUpdated(textDocument)
 
-        const codeInfo = this.fileInfoIndex.codeInfoCache.get(uri)
+        const codeInfo = this.fileInfoIndex.getCodeInfo(uri)
         if (codeInfo == null) {
             reportTelemetry(requestType, 'No code data')
             return []

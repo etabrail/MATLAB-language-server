@@ -1,25 +1,69 @@
-// Copyright 2022 - 2025 The MathWorks, Inc.
+// Copyright 2022 - 2026 The MathWorks, Inc.
 
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import { URI } from 'vscode-uri'
-import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
-import FileInfoIndex, { CodeInfo, MatlabClassInfo } from './FileInfoIndex'
 import * as fs from 'fs/promises'
+import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
+import FileInfoIndex, { CodeInfo, IndexWriteToken } from './FileInfoIndex'
 import ConfigurationManager from '../lifecycle/ConfigurationManager'
 import MVM from '../mvm/impl/MVM'
 import Logger from '../logging/Logger'
 import parse from '../mvm/MdaParser'
 import * as FileNameUtils from '../utils/FileNameUtils'
+import {
+    canonicalFileKey,
+    joinNormalizedPath,
+    normalizeFileSystemPath,
+    normalizeMatlabSourceText,
+    toCanonicalFileUri,
+    tryGetNormalizedFsPath
+} from '../utils/CanonicalUriUtils'
+import WorkspaceIgnoreMatcher from '../utils/WorkspaceIgnoreMatcher'
 
-interface WorkspaceFileIndexedResponse {
-    isDone: boolean
+export const DEFAULT_INDEX_BATCH_SIZE = 25
+
+export interface DiscoveredFile {
+    readonly fsPath: string
+    readonly canonicalKey: string
+    readonly uri: string
+}
+
+export interface IndexSingleResult {
+    status: 'ok' | 'skippedSizeLimit' | 'error' | 'unavailable' | 'stale' | 'deleted'
+    errorInfo?: string
+    classDefFolder?: string
+}
+
+interface RawBatchFileParseResult {
     filePath: string
-    codeData: CodeInfo
+    status: 'ok' | 'skippedSizeLimit' | 'error'
+    codeData?: CodeInfo
+    normalizedSource?: string
+    errorInfo?: string
+}
+
+export interface BatchIndexResult {
+    status: 'complete' | 'partial' | 'failed' | 'cancelled'
+    indexedFiles: string[]
+    failedFiles: string[]
+    skippedFiles: string[]
+    fatalError?: string
+}
+
+export interface IndexFoldersResult extends BatchIndexResult {
+    discoveredFileKeys: Set<string>
+    discoveryErrors: string[]
+}
+
+export interface IndexFilesOptions {
+    isRunActive?: () => boolean
+    batchSize?: number
+}
+
+export interface IndexFoldersOptions extends IndexFilesOptions {
+    ignoreMatcher?: WorkspaceIgnoreMatcher
 }
 
 export default class Indexer {
-    private readonly INDEX_FOLDERS_RESPONSE_CHANNEL = '/matlabls/indexFolders/response'
-
     constructor (
         private readonly matlabLifecycleManager: MatlabLifecycleManager,
         private readonly mvm: MVM,
@@ -27,159 +71,502 @@ export default class Indexer {
     ) {}
 
     /**
-     * Indexes the given TextDocument and caches the data.
-     *
-     * @param textDocument The document being indexed
+     * Indexes the given open TextDocument and returns an explicit structured status
+     * without launching untracked fire-and-forget @Class sibling tasks.
      */
-    async indexDocument (textDocument: TextDocument): Promise<void> {
+    async indexDocumentWithResult (
+        textDocument: TextDocument,
+        writeToken?: IndexWriteToken
+    ): Promise<IndexSingleResult> {
         if (!this.mvm.isReady()) {
-            // MVM not yet ready
-            return
-        }
-
-        const codeInfo = await this.getCodeInfo(textDocument.getText(), textDocument.uri)
-
-        if (codeInfo === null) {
-            return
-        }
-
-        const existingAssociatedClassInfo: MatlabClassInfo | undefined =
-            this.fileInfoIndex.codeInfoCache.get(textDocument.uri)?.associatedClassInfo
-
-        // if this file has previously contributed its info
-        // to parsed class info
-        if (existingAssociatedClassInfo) {
-            existingAssociatedClassInfo.clear()
-
-            const parsedCodeInfo = this.fileInfoIndex.parseAndStoreCodeInfo(textDocument.uri, codeInfo)
-
-            // Queue indexing for other files in @ class directory
-            const classDefFolder = parsedCodeInfo.classDefFolder
-            if (classDefFolder) {
-                this.indexFolders([classDefFolder])
+            return {
+                status: 'unavailable',
+                errorInfo: 'MATLAB MVM is not ready.'
             }
-        } else {
-            this.fileInfoIndex.parseAndStoreCodeInfo(textDocument.uri, codeInfo)
+        }
+
+        const normalizedCode = normalizeMatlabSourceText(textDocument.getText())
+        const analysisLimit = (await ConfigurationManager.getConfiguration()).maxFileSizeForAnalysis
+
+        if (analysisLimit > 0 && normalizedCode.length > analysisLimit) {
+            const reason = `File exceeds maxFileSizeForAnalysis (${analysisLimit} UTF-16 code units).`
+            const applied = this.fileInfoIndex.markFileSkipped(textDocument.uri, reason, writeToken)
+            return applied
+                ? { status: 'skippedSizeLimit', errorInfo: reason }
+                : { status: 'stale' }
+        }
+
+        const parseResult = await this.parseCodeWithMvm(normalizedCode, textDocument.uri, analysisLimit)
+        if (parseResult.status === 'error') {
+            const applied = this.fileInfoIndex.markFileFailed(textDocument.uri, parseResult.errorInfo, writeToken)
+            return applied
+                ? { status: 'error', errorInfo: parseResult.errorInfo }
+                : { status: 'stale' }
+        }
+
+        const committed = this.fileInfoIndex.commitCodeInfo(
+            textDocument.uri,
+            parseResult.codeInfo,
+            writeToken,
+            normalizedCode
+        )
+
+        if (committed == null) {
+            const currentEntry = this.fileInfoIndex.getEntry(textDocument.uri)
+            if (writeToken != null && (currentEntry == null || currentEntry.generation !== writeToken.generation || currentEntry.lifecycleState !== writeToken.source)) {
+                return { status: 'stale' }
+            }
+            return {
+                status: 'error',
+                errorInfo: currentEntry?.errorInfo ?? 'Failed to commit parsed CodeInfo.'
+            }
+        }
+
+        return {
+            status: 'ok',
+            classDefFolder: committed.classDefFolder
         }
     }
 
     /**
-     * Indexes all M files within the given list of folders.
+     * Indexes the given open TextDocument and caches the data using generation-checked
+     * atomic commits and UTF-16 maxFileSizeForAnalysis enforcement.
      *
-     * @param folders A list of folder URIs to be indexed
+     * @param textDocument The document being indexed
+     * @param writeToken Optional generation token captured at open/change time
      */
-    async indexFolders (folders: string[]): Promise<void> {
-        const matlabConnection = await this.matlabLifecycleManager.getMatlabConnection()
+    async indexDocument (textDocument: TextDocument, writeToken?: IndexWriteToken): Promise<void> {
+        await this.indexDocumentWithResult(textDocument, writeToken)
+    }
 
-        if (matlabConnection == null || !this.mvm.isReady()) {
-            return
+    /**
+     * Discovers all eligible .m files under folderUris using Node.js filesystem traversal,
+     * applying the shared ignore matcher, skipping symlinks, using the shared FileNameUtils.isMFile
+     * predicate, and deduplicating overlapping roots canonically.
+     */
+    async discoverMFiles (
+        folderUris: string[],
+        ignoreMatcher: WorkspaceIgnoreMatcher
+    ): Promise<{ files: DiscoveredFile[], errors: string[] }> {
+        const discoveredByKey = new Map<string, DiscoveredFile>()
+        const visitedDirKeys = new Set<string>()
+        const errors: string[] = []
+
+        const walkDirectory = async (dirFsPath: string): Promise<void> => {
+            const dirKey = canonicalFileKey(dirFsPath)
+            if (visitedDirKeys.has(dirKey)) {
+                return
+            }
+            visitedDirKeys.add(dirKey)
+
+            let dirEntries
+            try {
+                dirEntries = await fs.readdir(dirFsPath, { withFileTypes: true })
+            } catch (err) {
+                const msg = `Failed to read directory ${dirFsPath}: ${String(err)}`
+                Logger.warn(msg)
+                errors.push(msg)
+                return
+            }
+
+            for (const entry of dirEntries) {
+                // Skip symlinks by default to prevent loops and out-of-workspace traversal
+                if (entry.isSymbolicLink()) {
+                    continue
+                }
+
+                const entryPath = joinNormalizedPath(dirFsPath, entry.name)
+                if (entry.isDirectory()) {
+                    if (!ignoreMatcher.shouldDescendDirectory(entryPath)) {
+                        continue
+                    }
+                    await walkDirectory(entryPath)
+                } else if (entry.isFile()) {
+                    if (!FileNameUtils.isMFile(entryPath)) {
+                        continue
+                    }
+                    if (ignoreMatcher.isFileIgnored(entryPath)) {
+                        continue
+                    }
+
+                    const normalizedPath = normalizeFileSystemPath(entryPath)
+                    const key = canonicalFileKey(normalizedPath)
+                    if (!discoveredByKey.has(key)) {
+                        discoveredByKey.set(key, {
+                            fsPath: normalizedPath,
+                            canonicalKey: key,
+                            uri: toCanonicalFileUri(normalizedPath)
+                        })
+                    }
+                }
+            }
         }
 
-        const channelId = matlabConnection.getChannelId()
-        const responseChannel = `${this.INDEX_FOLDERS_RESPONSE_CHANNEL}/${channelId}`
+        for (const folderUri of folderUris) {
+            const folderFsPath = tryGetNormalizedFsPath(folderUri)
+            if (folderFsPath == null) {
+                continue
+            }
+            await walkDirectory(folderFsPath)
+        }
+
+        const files = Array.from(discoveredByKey.values()).sort((a, b) =>
+            a.canonicalKey.localeCompare(b.canonicalKey)
+        )
+
+        return { files, errors }
+    }
+
+    /**
+     * Sequentially parses discovered closed files in bounded batches in the MATLAB MVM
+     * (never using backgroundPool / parfeval), storing normalizedSourceText alongside
+     * CodeInfo, tracking per-file ok/skippedSizeLimit/error statuses, and rejecting late
+     * writes from cancelled/superseded runs.
+     */
+    async indexFiles (files: DiscoveredFile[], options: IndexFilesOptions = {}): Promise<BatchIndexResult> {
+        const isRunActive = options.isRunActive ?? (() => true)
+        const batchSize = Math.max(1, options.batchSize ?? DEFAULT_INDEX_BATCH_SIZE)
+
+        if (files.length === 0) {
+            return {
+                status: 'complete',
+                indexedFiles: [],
+                failedFiles: [],
+                skippedFiles: []
+            }
+        }
+
+        if (!this.mvm.isReady()) {
+            return {
+                status: 'failed',
+                indexedFiles: [],
+                failedFiles: [],
+                skippedFiles: [],
+                fatalError: 'MATLAB MVM is not ready.'
+            }
+        }
 
         const analysisLimit = (await ConfigurationManager.getConfiguration()).maxFileSizeForAnalysis
+        const indexedFiles: string[] = []
+        const failedFiles: string[] = []
+        const skippedFiles: string[] = []
 
-        const responseSub = matlabConnection.subscribe(responseChannel, message => {
-            const fileResults = message as WorkspaceFileIndexedResponse
-
-            if (fileResults.isDone) {
-                // No more files being indexed - safe to unsubscribe
-                matlabConnection.unsubscribe(responseSub)
+        for (let start = 0; start < files.length; start += batchSize) {
+            if (!isRunActive()) {
+                return {
+                    status: 'cancelled',
+                    indexedFiles,
+                    failedFiles,
+                    skippedFiles
+                }
             }
 
-            if (fileResults.codeData.errorInfo === undefined) {
-                // Convert file path to URI, which is used as an index when storing the code data
-                const fileUri = URI.file(fileResults.filePath).toString()
-                this.fileInfoIndex.parseAndStoreCodeInfo(fileUri, fileResults.codeData)
-            }
-        })
+            const slice = files.slice(start, start + batchSize)
+            const closedTargets: Array<{ file: DiscoveredFile, token: IndexWriteToken }> = []
 
-        try {
-            const mdaFolders = {
+            for (const file of slice) {
+                const token = this.fileInfoIndex.beginDiskIndex(file.uri)
+                if (token == null) {
+                    // Open editor buffer is authoritative; reflect its current status if present.
+                    const openEntry = this.fileInfoIndex.getEntry(file.uri)
+                    if (openEntry?.status === 'error') {
+                        failedFiles.push(file.uri)
+                    } else if (openEntry?.status === 'skippedSizeLimit') {
+                        skippedFiles.push(file.uri)
+                    } else if (openEntry?.status === 'ok') {
+                        indexedFiles.push(file.uri)
+                    } else {
+                        // Open file has not reached a terminal indexed status yet
+                        failedFiles.push(file.uri)
+                    }
+                    continue
+                }
+                closedTargets.push({ file, token })
+            }
+
+            if (closedTargets.length === 0) {
+                continue
+            }
+
+            const mdaFilePaths = {
                 mwtype: 'string',
-                mwsize: [1, folders.length],
-                mwdata: folders
+                mwsize: [1, closedTargets.length],
+                mwdata: closedTargets.map(t => t.file.fsPath)
             }
 
-            const response = await this.mvm.feval(
-                'matlabls.handlers.indexing.parseInfoFromFolder',
-                0,
-                [mdaFolders, analysisLimit, responseChannel]
-            )
-
-            if ('error' in response) {
-                Logger.error('Error received while indexing folders:')
-                Logger.error(response.error.msg)
-                Logger.warn('Not all files may have been indexed successfully.')
-                matlabConnection.unsubscribe(responseSub)
+            let rawResponse: { result?: unknown[], error?: { msg?: unknown } } | null | undefined
+            try {
+                rawResponse = await this.mvm.feval(
+                    'matlabls.handlers.indexing.parseInfoFromFiles',
+                    1,
+                    [mdaFilePaths, analysisLimit]
+                )
+            } catch (err) {
+                const fatalError = `Error caught while indexing file batch: ${String(err)}`
+                Logger.error(fatalError)
+                return {
+                    status: 'failed',
+                    indexedFiles,
+                    failedFiles,
+                    skippedFiles,
+                    fatalError
+                }
             }
-        } catch (err) {
-            Logger.error('Error caught while indexing folders:')
-            Logger.error(err as string)
-            Logger.warn('Not all files may have been indexed successfully.')
+
+            if (!isRunActive()) {
+                return {
+                    status: 'cancelled',
+                    indexedFiles,
+                    failedFiles,
+                    skippedFiles
+                }
+            }
+
+            if (rawResponse == null || 'error' in rawResponse) {
+                const fatalError = rawResponse?.error?.msg != null
+                    ? String(rawResponse.error.msg)
+                    : 'Unknown MVM error while indexing file batch.'
+                Logger.error(`Error received while indexing file batch: ${fatalError}`)
+                return {
+                    status: 'failed',
+                    indexedFiles,
+                    failedFiles,
+                    skippedFiles,
+                    fatalError
+                }
+            }
+
+            const parsedPayload = parse(rawResponse.result?.[0])
+            const batchResults: RawBatchFileParseResult[] = Array.isArray(parsedPayload)
+                ? parsedPayload
+                : (parsedPayload != null ? [parsedPayload] : [])
+
+            const resultByKey = new Map<string, RawBatchFileParseResult>()
+            for (const item of batchResults) {
+                if (item != null && typeof item.filePath === 'string') {
+                    resultByKey.set(canonicalFileKey(item.filePath), item)
+                }
+            }
+
+            for (const { file, token } of closedTargets) {
+                const item = resultByKey.get(file.canonicalKey)
+                if (item == null) {
+                    const missingMsg = `No parse result returned for ${file.fsPath}`
+                    const applied = this.fileInfoIndex.markFileFailed(file.uri, missingMsg, token)
+                    if (applied) {
+                        failedFiles.push(file.uri)
+                    }
+                    continue
+                }
+
+                if (item.status === 'ok' && item.codeData != null && item.codeData.errorInfo == null) {
+                    if (typeof item.normalizedSource !== 'string') {
+                        const missingSourceMsg = `Missing or non-string normalizedSource in batch parse result for ${file.fsPath}`
+                        const applied = this.fileInfoIndex.markFileFailed(file.uri, missingSourceMsg, token)
+                        if (applied) {
+                            failedFiles.push(file.uri)
+                        }
+                        continue
+                    }
+                    const committed = this.fileInfoIndex.commitCodeInfo(
+                        file.uri,
+                        item.codeData,
+                        token,
+                        item.normalizedSource
+                    )
+                    if (committed != null) {
+                        indexedFiles.push(file.uri)
+                    } else {
+                        // Distinguish malformed schema failure from stale generation rejection
+                        const currentEntry = this.fileInfoIndex.getEntry(file.uri)
+                        if (currentEntry != null && currentEntry.generation === token.generation && currentEntry.status === 'error') {
+                            failedFiles.push(file.uri)
+                        }
+                    }
+                } else if (item.status === 'skippedSizeLimit') {
+                    const applied = this.fileInfoIndex.markFileSkipped(file.uri, item.errorInfo, token)
+                    if (applied) {
+                        skippedFiles.push(file.uri)
+                    }
+                } else {
+                    const errMsg = item.errorInfo ?? item.codeData?.errorInfo ?? 'Failed to parse MATLAB file.'
+                    const applied = this.fileInfoIndex.markFileFailed(file.uri, errMsg, token)
+                    if (applied) {
+                        failedFiles.push(file.uri)
+                    }
+                }
+            }
         }
+
+        const status = (failedFiles.length > 0 || skippedFiles.length > 0) ? 'partial' : 'complete'
+        return {
+            status,
+            indexedFiles,
+            failedFiles,
+            skippedFiles
+        }
+    }
+
+    /**
+     * Discovers and sequentially indexes all eligible .m files within the given list of folders.
+     * Resolves immediately as complete in TS if zero eligible files are found.
+     */
+    async indexFolders (folders: string[], options: IndexFoldersOptions = {}): Promise<IndexFoldersResult> {
+        let ignoreMatcher = options.ignoreMatcher
+        if (ignoreMatcher == null) {
+            const config = await ConfigurationManager.getConfiguration()
+            ignoreMatcher = new WorkspaceIgnoreMatcher({
+                ignoredPaths: config.ignoredPaths,
+                ignoredPathsBaseUri: config.ignoredPathsBaseUri,
+                workspaceFolderUris: folders
+            })
+        }
+
+        const { files, errors: discoveryErrors } = await this.discoverMFiles(folders, ignoreMatcher)
+        const discoveredFileKeys = new Set(files.map(f => f.canonicalKey))
+
+        if (files.length === 0) {
+            return {
+                status: discoveryErrors.length > 0 ? 'partial' : 'complete',
+                indexedFiles: [],
+                failedFiles: [],
+                skippedFiles: [],
+                discoveredFileKeys,
+                discoveryErrors
+            }
+        }
+
+        const matlabConnection = await this.matlabLifecycleManager.getMatlabConnection()
+        if (matlabConnection == null || !this.mvm.isReady()) {
+            return {
+                status: 'failed',
+                indexedFiles: [],
+                failedFiles: [],
+                skippedFiles: [],
+                fatalError: 'MATLAB connection is unavailable.',
+                discoveredFileKeys,
+                discoveryErrors
+            }
+        }
+
+        const batchResult = await this.indexFiles(files, options)
+        const finalStatus = batchResult.status === 'complete' && discoveryErrors.length > 0
+            ? 'partial'
+            : batchResult.status
+
+        return {
+            ...batchResult,
+            status: finalStatus,
+            discoveredFileKeys,
+            discoveryErrors
+        }
+    }
+
+    /**
+     * Indexes a single closed file from disk with UTF-8/BOM/LF normalization and
+     * generation-checked commits. Deletes the cache entry only if the token is still current.
+     */
+    async indexFileFromDisk (uri: string, writeToken?: IndexWriteToken): Promise<IndexSingleResult> {
+        const token = writeToken ?? this.fileInfoIndex.beginDiskIndex(uri)
+        if (token == null) {
+            return { status: 'stale' }
+        }
+
+        const filePath = FileNameUtils.getFilePathFromUri(uri)
+        let buffer: Buffer
+        try {
+            buffer = await fs.readFile(filePath)
+        } catch (err: unknown) {
+            const errCode = (err as { code?: unknown } | null)?.code
+            if (errCode === 'ENOENT' || errCode === 'ENOTDIR') {
+                const deleted = this.fileInfoIndex.deleteFileIfTokenMatches(uri, token)
+                return deleted ? { status: 'deleted' } : { status: 'stale' }
+            }
+            const errMsg = `Failed to read file ${filePath}: ${String(err)}`
+            const applied = this.fileInfoIndex.markFileFailed(uri, errMsg, token)
+            return applied
+                ? { status: 'error', errorInfo: errMsg }
+                : { status: 'stale' }
+        }
+
+        if (!this.mvm.isReady()) {
+            return { status: 'unavailable' }
+        }
+
+        const normalizedCode = normalizeMatlabSourceText(buffer.toString('utf8'))
+        const analysisLimit = (await ConfigurationManager.getConfiguration()).maxFileSizeForAnalysis
+
+        if (analysisLimit > 0 && normalizedCode.length > analysisLimit) {
+            const reason = `File exceeds maxFileSizeForAnalysis (${analysisLimit} UTF-16 code units).`
+            const applied = this.fileInfoIndex.markFileSkipped(uri, reason, token)
+            return applied
+                ? { status: 'skippedSizeLimit', errorInfo: reason }
+                : { status: 'stale' }
+        }
+
+        const parseResult = await this.parseCodeWithMvm(normalizedCode, uri, analysisLimit)
+        if (parseResult.status === 'error') {
+            const applied = this.fileInfoIndex.markFileFailed(uri, parseResult.errorInfo, token)
+            return applied
+                ? { status: 'error', errorInfo: parseResult.errorInfo }
+                : { status: 'stale' }
+        }
+
+        const committed = this.fileInfoIndex.commitCodeInfo(uri, parseResult.codeInfo, token, normalizedCode)
+        if (committed == null) {
+            const currentEntry = this.fileInfoIndex.getEntry(uri)
+            if (currentEntry != null && currentEntry.generation === token.generation && currentEntry.status === 'error') {
+                return { status: 'error', errorInfo: currentEntry.errorInfo }
+            }
+            return { status: 'stale' }
+        }
+
+        return { status: 'ok', classDefFolder: committed.classDefFolder }
     }
 
     /**
      * Indexes the file for the given URI and caches the data.
-     *
-     * @param uri The URI for the file being indexed
      */
-    async indexFile (uri: string): Promise<void> {
-        if (!this.mvm.isReady()) {
-            // MVM not yet ready
-            return
-        }
-
-        const filePath = FileNameUtils.getFilePathFromUri(uri)
-        const fileContentBuffer = await fs.readFile(filePath)
-        const code = fileContentBuffer.toString()
-        const codeInfo = await this.getCodeInfo(code, uri)
-
-        if (codeInfo === null) {
-            return
-        }
-
-        this.fileInfoIndex.parseAndStoreCodeInfo(uri, codeInfo)
+    async indexFile (uri: string, writeToken?: IndexWriteToken): Promise<void> {
+        await this.indexFileFromDisk(uri, writeToken)
     }
 
     /**
-     * Retrieves data about classes, functions, and variables from the given document.
-     *
-     * @param code The code being parsed
-     * @param uri The URI associated with the code
-     *
-     * @returns The raw data extracted from the document
+     * Retrieves data about classes, functions, and variables from the given normalized code.
      */
-    private async getCodeInfo (code: string, uri: string): Promise<CodeInfo | null> {
+    private async parseCodeWithMvm (
+        normalizedCode: string,
+        uri: string,
+        analysisLimit: number
+    ): Promise<{ status: 'ok', codeInfo: CodeInfo } | { status: 'error', errorInfo: string }> {
         const filePath = FileNameUtils.getFilePathFromUri(uri)
-        const analysisLimit = (await ConfigurationManager.getConfiguration()).maxFileSizeForAnalysis
 
         try {
             const response = await this.mvm.feval(
                 'matlabls.handlers.indexing.parseInfoFromDocument',
                 1,
-                [code, filePath, analysisLimit]
+                [normalizedCode, filePath, analysisLimit]
             )
 
-            if ('error' in response) {
+            if (response == null || 'error' in response) {
+                const msg = response?.error?.msg != null ? String(response.error.msg) : 'MVM error while parsing file'
                 Logger.error('Error received while parsing file:')
-                Logger.error(response.error.msg)
-                return null
+                Logger.error(msg)
+                return { status: 'error', errorInfo: msg }
             }
 
             const codeInfo = parse(response.result[0]) as CodeInfo
 
-            if (codeInfo.errorInfo === undefined) {
-                return codeInfo
-            } else {
-                return null
+            if (codeInfo.errorInfo != null && codeInfo.errorInfo.length > 0) {
+                return { status: 'error', errorInfo: codeInfo.errorInfo }
             }
+
+            return { status: 'ok', codeInfo }
         } catch (err) {
+            const msg = String(err)
             Logger.error('Error caught while parsing file:')
-            Logger.error(err as string)
-            return null
+            Logger.error(msg)
+            return { status: 'error', errorInfo: msg }
         }
     }
 }

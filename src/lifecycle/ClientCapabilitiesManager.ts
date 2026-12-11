@@ -52,6 +52,11 @@ class ClientCapabilitiesManager {
         return this.getCapabilities()?.textDocument?.diagnostic != null
     }
 
+    /** Whether the client supports dynamic registration of `workspace/didChangeWatchedFiles`. */
+    hasDidChangeWatchedFilesDynamicRegistration (): boolean {
+        return this.getCapabilities()?.workspace?.didChangeWatchedFiles?.dynamicRegistration === true
+    }
+
     /** Whether the client supports server-initiated `workspace/diagnostic/refresh` requests. */
     hasDiagnosticRefresh (): boolean {
         return this.getCapabilities()?.workspace?.diagnostics?.refreshSupport === true

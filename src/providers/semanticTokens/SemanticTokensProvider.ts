@@ -31,7 +31,7 @@ class SemanticTokensProvider {
         const textDocument = documentManager.get(params.textDocument.uri)
         if (textDocument == null) return null
 
-        const codeInfo = this.fileInfoIndex.codeInfoCache.get(params.textDocument.uri)
+        const codeInfo = this.fileInfoIndex.getCodeInfo(params.textDocument.uri)
         if (codeInfo == null) return null
 
         const tokens: SemanticToken[] = []

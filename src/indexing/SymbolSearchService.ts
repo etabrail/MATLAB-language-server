@@ -11,7 +11,6 @@ import { Actions, reportTelemetryAction } from '../logging/TelemetryUtils'
 import PathResolver from '../providers/navigation/PathResolver'
 import * as fs from 'fs/promises'
 import Indexer from './Indexer'
-import { URI } from 'vscode-uri'
 import { isPositionWithinRange } from '../utils/PositionUtils'
 
 export enum RequestType {
@@ -1855,13 +1854,13 @@ async function findDefinitionsOnPathWithExpansion (
 async function findDefinitionUriOnPath (
     expressionToResolve: string, sourceUri: string, pathResolver: PathResolver
 ): Promise<string | null> {
-    const resolvedUri: string | null = await pathResolver.resolvePath(expressionToResolve, sourceUri)
+    const resolved = await pathResolver.resolvePathDetailed(expressionToResolve, sourceUri)
 
-    if (resolvedUri) {
+    if (resolved.status === 'resolved') {
         // Ensure URI is not a directory. This can occur with some packages.
-        const fileStats = await fs.stat(URI.parse(resolvedUri).fsPath)
+        const fileStats = await fs.stat(resolved.fsPath)
         if (!fileStats.isDirectory()) {
-            return resolvedUri
+            return resolved.uri
         }
     }
 
@@ -1871,12 +1870,12 @@ async function findDefinitionUriOnPath (
 async function findDefinitionsFromOutsideFile (
     unqualifiedDefinitionsTarget: string, definitionUri: string, indexer: Indexer, fileInfoIndex: FileInfoIndex
 ): Promise<Location[] | null> {
-    if (!fileInfoIndex.codeInfoCache.has(definitionUri)) {
+    if (!fileInfoIndex.hasCodeInfo(definitionUri)) {
         // Index target file, if necessary
         await indexer.indexFile(definitionUri)
     }
 
-    const defFileCodeInfo = fileInfoIndex.codeInfoCache.get(definitionUri)
+    const defFileCodeInfo = fileInfoIndex.getCodeInfo(definitionUri)
 
     // Find definition location(s) within determined file
     if (defFileCodeInfo) {
@@ -1905,7 +1904,7 @@ async function findDefinitionsFromOutsideFile (
 function getScopedIdAndCodeInfo (
     uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>, requestType: RequestType
 ): [ScopedReference, MatlabCodeInfo] | null {
-    const codeInfo: MatlabCodeInfo | undefined = fileInfoIndex.codeInfoCache.get(uri)
+    const codeInfo: MatlabCodeInfo | undefined = fileInfoIndex.getCodeInfo(uri)
     if (codeInfo == null) {
         reportTelemetry(requestType, 'File not indexed')
         return null

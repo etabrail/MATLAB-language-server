@@ -12,6 +12,8 @@ import {
     CodeActionParams,
     DiagnosticSeverity,
     DidChangeTextDocumentParams,
+    DidChangeWatchedFilesNotification,
+    DidChangeWatchedFilesParams,
     DidCloseTextDocumentParams,
     DidOpenTextDocumentParams,
     DidSaveTextDocumentParams,
@@ -19,6 +21,7 @@ import {
     DocumentDiagnosticReport,
     DocumentDiagnosticReportKind,
     ExecuteCommandParams,
+    FileChangeType,
     InitializeParams,
     InitializeResult,
     TextDocumentSyncKind
@@ -36,6 +39,8 @@ import NotificationService from '../src/notifications/NotificationService'
 import LintingSupportProvider from '../src/providers/linting/LintingSupportProvider'
 import NavigationSupportProvider from '../src/providers/navigation/NavigationSupportProvider'
 import { MatlabLSCommands } from '../src/providers/lspCommands/ExecuteCommandProvider'
+import PathSynchronizer from '../src/lifecycle/PathSynchronizer'
+import PathResolver from '../src/providers/navigation/PathResolver'
 import { startServer } from '../src/server'
 
 interface MockLspConnection {
@@ -48,6 +53,7 @@ interface MockLspConnection {
     changeDocument: (uri: string, text: string, version: number) => void
     saveDocument: (uri: string) => void
     closeDocument: (uri: string) => void
+    triggerWatchedFilesChanged: (params: DidChangeWatchedFilesParams) => void
     requestCodeActions: (params: CodeActionParams) => CodeAction[]
     requestPullDiagnostics: (params: DocumentDiagnosticParams) => Promise<DocumentDiagnosticReport>
 }
@@ -57,6 +63,7 @@ function createSettings (overrides: Partial<Settings> = {}): Settings {
         installPath: '',
         matlabConnectionTiming: ConnectionTiming.Never,
         indexWorkspace: false,
+        ignoredPaths: [],
         telemetry: false,
         maxFileSizeForAnalysis: 0,
         signIn: false,
@@ -76,6 +83,7 @@ function createMockLspConnection (): MockLspConnection {
     let onDidCloseHandler: ((params: DidCloseTextDocumentParams) => void) | undefined
     let onDidSaveHandler: ((params: DidSaveTextDocumentParams) => void) | undefined
     let onExecuteCommandHandler: ((params: ExecuteCommandParams) => Promise<void> | void) | undefined
+    let onDidChangeWatchedFilesHandler: ((params: DidChangeWatchedFilesParams) => void) | undefined
 
     const sendDiagnosticsStub = sinon.stub()
     const refreshDiagnosticsStub = sinon.stub()
@@ -117,6 +125,9 @@ function createMockLspConnection (): MockLspConnection {
         onDocumentHighlight: sinon.stub(),
         onRequest: sinon.stub(),
         onDidChangeConfiguration: sinon.stub(),
+        onDidChangeWatchedFiles: (handler: (params: DidChangeWatchedFilesParams) => void) => {
+            onDidChangeWatchedFilesHandler = handler
+        },
         onDidOpenTextDocument: (handler: (params: DidOpenTextDocumentParams) => void) => {
             onDidOpenHandler = handler
             return { dispose: sinon.stub() }
@@ -197,6 +208,10 @@ function createMockLspConnection (): MockLspConnection {
             assert.ok(onDidCloseHandler != null)
             onDidCloseHandler({ textDocument: { uri } })
         },
+        triggerWatchedFilesChanged: (params: DidChangeWatchedFilesParams) => {
+            assert.ok(onDidChangeWatchedFilesHandler != null)
+            onDidChangeWatchedFilesHandler(params)
+        },
         requestCodeActions: (params: CodeActionParams) => {
             assert.ok(onCodeActionHandler != null)
             return onCodeActionHandler(params)
@@ -240,8 +255,17 @@ describe('server lifecycle and diagnostics orchestration', () => {
         sinon.stub(NotificationService, 'registerNotificationListener').returns({ dispose: sinon.stub() })
         sinon.stub(NotificationService, 'sendNotification')
         sinon.stub(WorkspaceIndexer.prototype, 'setupCallbacks')
-        sinon.stub(WorkspaceIndexer.prototype, 'indexWorkspace').resolves()
+        sinon.stub(WorkspaceIndexer.prototype, 'indexWorkspace').resolves({
+            state: 'idle',
+            epoch: 0,
+            eligibleFileKeys: new Set(),
+            failedFiles: [],
+            skippedFiles: []
+        })
         sinon.stub(DocumentIndexer.prototype, 'indexDocument')
+        sinon.stub(DocumentIndexer.prototype, 'handleDocumentOpened')
+        sinon.stub(DocumentIndexer.prototype, 'handleDocumentChanged')
+        sinon.stub(DocumentIndexer.prototype, 'handleDocumentClosed').resolves({ status: 'ok' })
         sinon.stub(DocumentIndexer.prototype, 'queueIndexingForDocument')
         sinon.stub(NavigationSupportProvider.prototype, 'handleDocumentSymbol').resolves([])
 
@@ -568,5 +592,48 @@ describe('server lifecycle and diagnostics orchestration', () => {
         resolveApplyEdit({ applied: true })
         await commandPromise
         assert.strictEqual(commandSettled, true)
+    })
+
+    it('initializes PathSynchronizer before MATLAB connects and wires watched-file and didClose invalidation (Phase 1)', async () => {
+        const lsp = createMockLspConnection()
+        ClientConnection._setConnection(lsp.connection)
+
+        const initSyncSpy = sinon.spy(PathSynchronizer.prototype, 'initialize')
+        const invalidateResolverSpy = sinon.spy(PathResolver.prototype, 'invalidateCache')
+        const handleWatchedStub = sinon.stub(WorkspaceIndexer.prototype, 'handleDidChangeWatchedFiles').resolves()
+
+        await startServer()
+        // PathSynchronizer.initialize() must already have registered before onInitialize/onInitialized or MVM connect
+        assert.strictEqual(initSyncSpy.calledOnce, true)
+
+        lsp.triggerInitialize({
+            workspace: {
+                workspaceFolders: true,
+                configuration: true,
+                didChangeWatchedFiles: { dynamicRegistration: true }
+            }
+        })
+        await lsp.triggerInitialized()
+
+        const docUri = 'file:///C:/workspace/watched_file.m'
+        lsp.openDocument(docUri, 'function watched_file()\nend\n', 1)
+
+        lsp.triggerWatchedFilesChanged({
+            changes: [{ uri: docUri, type: FileChangeType.Changed }]
+        })
+        assert.strictEqual(invalidateResolverSpy.calledOnce, true)
+        assert.strictEqual(handleWatchedStub.calledOnce, true)
+
+        lsp.closeDocument(docUri)
+        assert.strictEqual(invalidateResolverSpy.calledTwice, true)
+        assert.strictEqual((DocumentIndexer.prototype.handleDocumentClosed as sinon.SinonStub).calledWith(docUri), true)
+
+        // Dynamic DidChangeWatchedFilesNotification must be registered when client supports it (#10)
+        const registerCalls = lsp.connection.client.register.getCalls()
+        const watchedRegCall = registerCalls.find((c: any) => c.args[0] === DidChangeWatchedFilesNotification.type)
+        assert.ok(watchedRegCall != null, 'Expected dynamic DidChangeWatchedFilesNotification registration')
+        const patterns = (watchedRegCall.args[1]?.watchers ?? []).map((w: any) => w.globPattern)
+        assert.ok(patterns.includes('**/*.m'))
+        assert.ok(patterns.includes('**/*.M'))
     })
 })

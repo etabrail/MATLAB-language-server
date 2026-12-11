@@ -20,6 +20,13 @@ describe('FileNameUtils', () => {
             const uri = 'file:///path/to/file'
             assert.strictEqual(FileNameUtils.isMFile(uri), false)
         })
+
+        it('treats uppercase .M case-insensitively on Windows and case-sensitively on POSIX (#13)', () => {
+            assert.strictEqual(FileNameUtils.isMFile('file:///C:/repo/UPPER.M', 'win32'), true)
+            assert.strictEqual(FileNameUtils.isMFile('C:\\repo\\UPPER.M', 'win32'), true)
+            assert.strictEqual(FileNameUtils.isMFile('file:///repo/UPPER.M', 'linux'), false)
+            assert.strictEqual(FileNameUtils.isMFile('/repo/lower.m', 'linux'), true)
+        })
     })
     
     describe('#getFilePathFromUri', () => {

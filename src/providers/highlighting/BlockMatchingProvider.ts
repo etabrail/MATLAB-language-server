@@ -26,7 +26,7 @@ class BlockMatchingProvider {
      * or null if the cursor is not on a block keyword.
      */
     getBlockHighlights (document: TextDocument, position: Position): DocumentHighlight[] | null {
-        const codeInfo = this.fileInfoIndex.codeInfoCache.get(document.uri)
+        const codeInfo = this.fileInfoIndex.getCodeInfo(document.uri)
         if (codeInfo == null) {
             return null
         }

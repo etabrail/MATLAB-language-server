@@ -47,6 +47,7 @@ function createSettings (overrides: Partial<Settings> = {}): Settings {
         installPath: '',
         matlabConnectionTiming: ConnectionTiming.OnStart,
         indexWorkspace: false,
+        ignoredPaths: [],
         telemetry: false,
         maxFileSizeForAnalysis: 0,
         signIn: false,

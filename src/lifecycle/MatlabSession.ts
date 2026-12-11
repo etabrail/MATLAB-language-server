@@ -17,7 +17,7 @@ import { EventEmitter } from 'events'
 import { checkIfMatlabDeprecated } from '../utils/DeprecationUtils'
 import { getProxyEnvironmentVariables } from '../utils/ProxyUtils'
 import MatlabLifecycleManager from './MatlabLifecycleManager'
-import * as FileNameUtils from '../utils/FileNameUtils'
+import { normalizeFileSystemPath } from '../utils/CanonicalUriUtils'
 
 import Licensing from '../licensing'
 import { startLicensingServer } from '../licensing/server'
@@ -145,7 +145,7 @@ async function startMatlabSession (environmentVariables: NodeJS.ProcessEnv): Pro
 
         let launchDirectory: string | null = null
         if (workspaceFolders != null && workspaceFolders.length > 0) {
-            launchDirectory = path.normalize(FileNameUtils.getFilePathFromUri(workspaceFolders[0].uri))
+            launchDirectory = normalizeFileSystemPath(workspaceFolders[0].uri)
         }
 
         // Launch MATLAB process

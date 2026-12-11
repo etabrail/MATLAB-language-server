@@ -1,17 +1,22 @@
-// Copyright 2025 The MathWorks, Inc.
+// Copyright 2025 - 2026 The MathWorks, Inc.
 
-import path from 'path';
-import { URI } from 'vscode-uri';
+import path from 'path'
+import { URI } from 'vscode-uri'
+import { tryGetNormalizedFsPath } from './CanonicalUriUtils'
 
 /**
- * Checks if the given URI corresponds to a MATLAB M-file.
+ * Checks if the given URI or filesystem path corresponds to a MATLAB M-file.
+ * Case-insensitive (.m / .M) on Windows and case-sensitive (.m) on POSIX.
  *
- * @param uri The URI of the file to check
- * @returns True if the file is a MATLAB M-file (.m), false otherwise.
+ * @param uriOrFsPath The URI or filesystem path of the file to check
+ * @param platform Optional platform override (defaults to process.platform)
+ * @returns True if the file is a MATLAB M-file, false otherwise.
  */
-export function isMFile (uri: string): boolean {
-    const ext = path.extname(URI.parse(uri).fsPath)
-    return ext === '.m'
+export function isMFile (uriOrFsPath: string, platform: NodeJS.Platform = process.platform): boolean {
+    const pathLib = platform === 'win32' ? path.win32 : path.posix
+    const resolvedPath = tryGetNormalizedFsPath(uriOrFsPath, platform) ?? URI.parse(uriOrFsPath).fsPath
+    const ext = pathLib.extname(resolvedPath)
+    return platform === 'win32' ? ext.toLowerCase() === '.m' : ext === '.m'
 }
 
 /**
@@ -27,8 +32,11 @@ export function getFilePathFromUri (uri: string, shouldCoerceToMExt: boolean = f
     const filePath = URI.parse(uri).fsPath
 
     const parsedPath = path.parse(filePath)
+    const isAlreadyM = process.platform === 'win32'
+        ? parsedPath.ext.toLowerCase() === '.m'
+        : parsedPath.ext === '.m'
 
-    if (!shouldCoerceToMExt || parsedPath.ext === '.m') {
+    if (!shouldCoerceToMExt || isAlreadyM) {
         return filePath
     }
 
