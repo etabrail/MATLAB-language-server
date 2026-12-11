@@ -47,6 +47,16 @@ class ClientCapabilitiesManager {
         return this.getCapabilities()?.workspace?.semanticTokens?.refreshSupport === true
     }
 
+    /** Whether the client supports LSP 3.17 pull diagnostics (`textDocument/diagnostic`). */
+    hasPullDiagnostics (): boolean {
+        return this.getCapabilities()?.textDocument?.diagnostic != null
+    }
+
+    /** Whether the client supports server-initiated `workspace/diagnostic/refresh` requests. */
+    hasDiagnosticRefresh (): boolean {
+        return this.getCapabilities()?.workspace?.diagnostics?.refreshSupport === true
+    }
+
     /** Private getter which allows for logging a warning if not yet initialized. */
     private getCapabilities (): ClientCapabilities | null {
         if (this.clientCapabilities == null) {

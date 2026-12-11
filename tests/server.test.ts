@@ -1,0 +1,572 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import assert from 'assert'
+import childProcess from 'child_process'
+import * as fs from 'fs/promises'
+import * as os from 'os'
+import * as path from 'path'
+import sinon from 'sinon'
+import {
+    ClientCapabilities,
+    CodeAction,
+    CodeActionParams,
+    DiagnosticSeverity,
+    DidChangeTextDocumentParams,
+    DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams,
+    DocumentDiagnosticParams,
+    DocumentDiagnosticReport,
+    DocumentDiagnosticReportKind,
+    ExecuteCommandParams,
+    InitializeParams,
+    InitializeResult,
+    TextDocumentSyncKind
+} from 'vscode-languageserver'
+import { URI } from 'vscode-uri'
+
+import ClientConnection from '../src/ClientConnection'
+import DocumentIndexer from '../src/indexing/DocumentIndexer'
+import WorkspaceIndexer from '../src/indexing/WorkspaceIndexer'
+import ConfigurationManager, { ConnectionTiming, Settings } from '../src/lifecycle/ConfigurationManager'
+import { MatlabConnection } from '../src/lifecycle/MatlabCommunicationManager'
+import MatlabLifecycleManager from '../src/lifecycle/MatlabLifecycleManager'
+import MVM, { IMVM, MatlabMVMConnectionState } from '../src/mvm/impl/MVM'
+import NotificationService from '../src/notifications/NotificationService'
+import LintingSupportProvider from '../src/providers/linting/LintingSupportProvider'
+import NavigationSupportProvider from '../src/providers/navigation/NavigationSupportProvider'
+import { MatlabLSCommands } from '../src/providers/lspCommands/ExecuteCommandProvider'
+import { startServer } from '../src/server'
+
+interface MockLspConnection {
+    connection: any
+    sendDiagnosticsStub: sinon.SinonStub
+    refreshDiagnosticsStub: sinon.SinonStub
+    triggerInitialize: (capabilities: ClientCapabilities) => InitializeResult
+    triggerInitialized: () => Promise<void>
+    openDocument: (uri: string, text: string, version?: number) => void
+    changeDocument: (uri: string, text: string, version: number) => void
+    saveDocument: (uri: string) => void
+    closeDocument: (uri: string) => void
+    requestCodeActions: (params: CodeActionParams) => CodeAction[]
+    requestPullDiagnostics: (params: DocumentDiagnosticParams) => Promise<DocumentDiagnosticReport>
+}
+
+function createSettings (overrides: Partial<Settings> = {}): Settings {
+    return {
+        installPath: '',
+        matlabConnectionTiming: ConnectionTiming.Never,
+        indexWorkspace: false,
+        telemetry: false,
+        maxFileSizeForAnalysis: 0,
+        signIn: false,
+        prewarmGraphics: false,
+        defaultEditor: false,
+        ...overrides
+    }
+}
+
+function createMockLspConnection (): MockLspConnection {
+    let onInitializeHandler: ((params: InitializeParams) => InitializeResult) | undefined
+    let onInitializedHandler: (() => Promise<void> | void) | undefined
+    let onCodeActionHandler: ((params: CodeActionParams) => CodeAction[]) | undefined
+    let onPullDiagnosticHandler: ((params: DocumentDiagnosticParams) => Promise<DocumentDiagnosticReport>) | undefined
+    let onDidOpenHandler: ((params: DidOpenTextDocumentParams) => void) | undefined
+    let onDidChangeHandler: ((params: DidChangeTextDocumentParams) => void) | undefined
+    let onDidCloseHandler: ((params: DidCloseTextDocumentParams) => void) | undefined
+    let onDidSaveHandler: ((params: DidSaveTextDocumentParams) => void) | undefined
+    let onExecuteCommandHandler: ((params: ExecuteCommandParams) => Promise<void> | void) | undefined
+
+    const sendDiagnosticsStub = sinon.stub()
+    const refreshDiagnosticsStub = sinon.stub()
+
+    const connection = {
+        console: {
+            connection: {},
+            error: sinon.stub(),
+            warn: sinon.stub(),
+            info: sinon.stub(),
+            log: sinon.stub()
+        },
+        sendNotification: sinon.stub(),
+        sendDiagnostics: sendDiagnosticsStub,
+        onNotification: sinon.stub().returns({ dispose: sinon.stub() }),
+        onInitialize: (handler: (params: InitializeParams) => InitializeResult) => {
+            onInitializeHandler = handler
+        },
+        onInitialized: (handler: () => Promise<void> | void) => {
+            onInitializedHandler = handler
+        },
+        onShutdown: sinon.stub(),
+        onExecuteCommand: (handler: (params: ExecuteCommandParams) => Promise<void> | void) => {
+            onExecuteCommandHandler = handler
+        },
+        onCompletion: sinon.stub(),
+        onSignatureHelp: sinon.stub(),
+        onFoldingRanges: sinon.stub(),
+        onDocumentFormatting: sinon.stub(),
+        onDocumentRangeFormatting: sinon.stub(),
+        onCodeAction: (handler: (params: CodeActionParams) => CodeAction[]) => {
+            onCodeActionHandler = handler
+        },
+        onDefinition: sinon.stub(),
+        onReferences: sinon.stub(),
+        onDocumentSymbol: sinon.stub(),
+        onPrepareRename: sinon.stub(),
+        onRenameRequest: sinon.stub(),
+        onDocumentHighlight: sinon.stub(),
+        onRequest: sinon.stub(),
+        onDidChangeConfiguration: sinon.stub(),
+        onDidOpenTextDocument: (handler: (params: DidOpenTextDocumentParams) => void) => {
+            onDidOpenHandler = handler
+            return { dispose: sinon.stub() }
+        },
+        onDidChangeTextDocument: (handler: (params: DidChangeTextDocumentParams) => void) => {
+            onDidChangeHandler = handler
+            return { dispose: sinon.stub() }
+        },
+        onDidCloseTextDocument: (handler: (params: DidCloseTextDocumentParams) => void) => {
+            onDidCloseHandler = handler
+            return { dispose: sinon.stub() }
+        },
+        onWillSaveTextDocument: sinon.stub().returns({ dispose: sinon.stub() }),
+        onWillSaveTextDocumentWaitUntil: sinon.stub().returns({ dispose: sinon.stub() }),
+        onDidSaveTextDocument: (handler: (params: DidSaveTextDocumentParams) => void) => {
+            onDidSaveHandler = handler
+            return { dispose: sinon.stub() }
+        },
+        languages: {
+            diagnostics: {
+                on: (handler: (params: DocumentDiagnosticParams) => Promise<DocumentDiagnosticReport>) => {
+                    onPullDiagnosticHandler = handler
+                },
+                refresh: refreshDiagnosticsStub
+            }
+        },
+        workspace: {
+            applyEdit: sinon.stub().resolves({ applied: true }),
+            getConfiguration: sinon.stub().resolves(createSettings()),
+            getWorkspaceFolders: sinon.stub().resolves([]),
+            onDidChangeWorkspaceFolders: sinon.stub()
+        },
+        client: {
+            register: sinon.stub().resolves()
+        }
+    }
+
+    return {
+        connection,
+        sendDiagnosticsStub,
+        refreshDiagnosticsStub,
+        triggerInitialize: (capabilities: ClientCapabilities) => {
+            assert.ok(onInitializeHandler != null)
+            return onInitializeHandler({
+                processId: null,
+                rootUri: null,
+                capabilities
+            } as InitializeParams)
+        },
+        triggerInitialized: async () => {
+            assert.ok(onInitializedHandler != null)
+            await onInitializedHandler()
+        },
+        openDocument: (uri: string, text: string, version = 1) => {
+            assert.ok(onDidOpenHandler != null)
+            onDidOpenHandler({
+                textDocument: {
+                    uri,
+                    languageId: 'matlab',
+                    version,
+                    text
+                }
+            })
+        },
+        changeDocument: (uri: string, text: string, version: number) => {
+            assert.ok(onDidChangeHandler != null)
+            assert.strictEqual((connection as { __textDocumentSync?: number }).__textDocumentSync, TextDocumentSyncKind.Incremental)
+            onDidChangeHandler({
+                textDocument: { uri, version },
+                contentChanges: [{ text }]
+            })
+        },
+        saveDocument: (uri: string) => {
+            assert.ok(onDidSaveHandler != null)
+            onDidSaveHandler({ textDocument: { uri } })
+        },
+        closeDocument: (uri: string) => {
+            assert.ok(onDidCloseHandler != null)
+            onDidCloseHandler({ textDocument: { uri } })
+        },
+        requestCodeActions: (params: CodeActionParams) => {
+            assert.ok(onCodeActionHandler != null)
+            return onCodeActionHandler(params)
+        },
+        requestPullDiagnostics: async (params: DocumentDiagnosticParams) => {
+            assert.ok(onPullDiagnosticHandler != null)
+            return await onPullDiagnosticHandler(params)
+        },
+        executeCommand: async (params: ExecuteCommandParams) => {
+            assert.ok(onExecuteCommandHandler != null)
+            return await onExecuteCommandHandler(params)
+        }
+    }
+}
+
+async function waitForCondition (predicate: () => boolean, timeoutMs = 1000): Promise<void> {
+    const start = Date.now()
+    while (!predicate()) {
+        if (Date.now() - start > timeoutMs) {
+            throw new Error('Timed out waiting for async server condition')
+        }
+        await new Promise(resolve => setTimeout(resolve, 10))
+    }
+}
+
+async function flushMicrotasks (): Promise<void> {
+    await new Promise(resolve => setTimeout(resolve, 30))
+}
+
+describe('server lifecycle and diagnostics orchestration', () => {
+    let tempDirs: string[]
+    let capturedMvm: MVM | undefined
+
+    beforeEach(() => {
+        tempDirs = []
+        capturedMvm = undefined
+
+        sinon.stub(ConfigurationManager, 'setup')
+        sinon.stub(ConfigurationManager, 'addSettingCallback')
+        sinon.stub(ConfigurationManager, 'getConfiguration').resolves(createSettings())
+        sinon.stub(NotificationService, 'registerNotificationListener').returns({ dispose: sinon.stub() })
+        sinon.stub(NotificationService, 'sendNotification')
+        sinon.stub(WorkspaceIndexer.prototype, 'setupCallbacks')
+        sinon.stub(WorkspaceIndexer.prototype, 'indexWorkspace').resolves()
+        sinon.stub(DocumentIndexer.prototype, 'indexDocument')
+        sinon.stub(DocumentIndexer.prototype, 'queueIndexingForDocument')
+        sinon.stub(NavigationSupportProvider.prototype, 'handleDocumentSymbol').resolves([])
+
+        const originalMvmOn = MVM.prototype.on
+        sinon.stub(MVM.prototype, 'on').callsFake(function (this: MVM, event: string | symbol, listener: (...args: any[]) => void) {
+            if (event === IMVM.Events.stateChange) {
+                capturedMvm = this
+            }
+            return originalMvmOn.call(this, event, listener)
+        })
+    })
+
+    afterEach(async () => {
+        sinon.restore()
+        ClientConnection._clearConnection()
+        await Promise.all(tempDirs.map(dir => fs.rm(dir, { recursive: true, force: true })))
+    })
+
+    async function createTempMFile (fileName: string, content: string): Promise<string> {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mls-server-test-'))
+        tempDirs.push(dir)
+        const filePath = path.join(dir, fileName)
+        await fs.writeFile(filePath, content, 'utf8')
+        return URI.file(filePath).toString()
+    }
+
+    it('publishes initial disconnected mlint diagnostics on didOpen despite TextDocuments synthetic onDidChangeContent (High #2)', async () => {
+        const mockLsp = createMockLspConnection()
+        ClientConnection._setConnection(mockLsp.connection)
+
+        const fileUri = await createTempMFile('open_lint.m', 'x = 1\n')
+        sinon.stub(MatlabLifecycleManager.prototype, 'getMatlabConnection').resolves(null)
+        sinon.stub(MatlabLifecycleManager.prototype, 'isMatlabConnected').returns(false)
+        sinon.stub(LintingSupportProvider.prototype as any, 'getMlintExecutable').resolves('mlint.exe')
+        const execFileStub = sinon.stub(childProcess, 'execFile').callsFake((_exe, _args, callback: any) => {
+            callback(
+                null,
+                '',
+                'L 1 (C 1-5): NOPTS: ML1: Terminate statement with semicolon. (CAN FIX)\r\n' +
+                '----FIX MESSAGE<NOPTS> <Add semicolon>\r\n' +
+                '----CHANGE MESSAGE L 1 (C 5);  L 1 (C 5):  <;>\r\n'
+            )
+            return {} as any
+        })
+
+        await startServer()
+        const initResult = mockLsp.triggerInitialize({
+            textDocument: {
+                publishDiagnostics: { relatedInformation: true }
+            }
+        })
+        assert.strictEqual(initResult.capabilities.diagnosticProvider, undefined)
+        await mockLsp.triggerInitialized()
+
+        // Firing didOpen on real TextDocuments synchronously emits onDidOpen followed by synthetic onDidChangeContent
+        mockLsp.openDocument(fileUri, 'x = 1\n', 1)
+
+        await waitForCondition(() => mockLsp.sendDiagnosticsStub.callCount === 1)
+        assert.strictEqual(execFileStub.callCount, 1)
+        const published = mockLsp.sendDiagnosticsStub.firstCall.args[0]
+        assert.strictEqual(published.uri, fileUri)
+        assert.strictEqual(published.version, 1)
+        assert.strictEqual(published.diagnostics.length, 1)
+        assert.strictEqual(published.diagnostics[0].code, 'NOPTS')
+        assert.strictEqual(published.diagnostics[0].severity, DiagnosticSeverity.Warning)
+
+        // Quick-fix actions are populated from the initial lint run
+        const actions = mockLsp.requestCodeActions({
+            textDocument: { uri: fileUri },
+            range: published.diagnostics[0].range,
+            context: { diagnostics: published.diagnostics }
+        })
+        assert.strictEqual(actions.length, 1)
+        assert.strictEqual(actions[0].title, 'Add semicolon')
+
+        // Closing and re-opening the same URI clears any pending synthetic marker and lints cleanly again
+        mockLsp.closeDocument(fileUri)
+        assert.strictEqual(mockLsp.sendDiagnosticsStub.callCount, 2)
+        assert.deepStrictEqual(mockLsp.sendDiagnosticsStub.secondCall.args[0].diagnostics, [])
+
+        mockLsp.openDocument(fileUri, 'x = 1\n', 1)
+        await waitForCondition(() => mockLsp.sendDiagnosticsStub.callCount === 3)
+        assert.strictEqual(mockLsp.sendDiagnosticsStub.thirdCall.args[0].diagnostics.length, 1)
+    })
+
+    it('invalidates cached actions and avoids pushing stale disk diagnostics on real didChange when disconnected', async () => {
+        const mockLsp = createMockLspConnection()
+        ClientConnection._setConnection(mockLsp.connection)
+
+        const fileUri = await createTempMFile('edit_invalidate.m', 'x = 1\n')
+        sinon.stub(MatlabLifecycleManager.prototype, 'getMatlabConnection').resolves(null)
+        sinon.stub(MatlabLifecycleManager.prototype, 'isMatlabConnected').returns(false)
+        sinon.stub(LintingSupportProvider.prototype as any, 'getMlintExecutable').resolves('mlint.exe')
+        const execFileStub = sinon.stub(childProcess, 'execFile').callsFake((_exe, _args, callback: any) => {
+            callback(
+                null,
+                '',
+                'L 1 (C 1-5): NOPTS: ML1: Terminate statement with semicolon. (CAN FIX)\r\n' +
+                '----FIX MESSAGE<NOPTS> <Add semicolon>\r\n' +
+                '----CHANGE MESSAGE L 1 (C 5);  L 1 (C 5):  <;>\r\n'
+            )
+            return {} as any
+        })
+
+        await startServer()
+        mockLsp.triggerInitialize({
+            textDocument: {
+                publishDiagnostics: { relatedInformation: true }
+            }
+        })
+        await mockLsp.triggerInitialized()
+
+        mockLsp.openDocument(fileUri, 'x = 1\n', 1)
+        await waitForCondition(() => mockLsp.sendDiagnosticsStub.callCount === 1)
+        const initialDiagnostics = mockLsp.sendDiagnosticsStub.firstCall.args[0].diagnostics
+
+        execFileStub.resetHistory()
+        mockLsp.changeDocument(fileUri, 'x = 1;\n', 2)
+        await flushMicrotasks()
+
+        // Must invalidate quick fixes / suppressions and must NOT push stale disk diagnostics
+        const actionsAfterEdit = mockLsp.requestCodeActions({
+            textDocument: { uri: fileUri },
+            range: initialDiagnostics[0].range,
+            context: { diagnostics: initialDiagnostics }
+        })
+        assert.deepStrictEqual(actionsAfterEdit, [])
+        assert.strictEqual(mockLsp.sendDiagnosticsStub.callCount, 1)
+        assert.strictEqual(execFileStub.called, false)
+    })
+
+    it('advertises diagnosticProvider and suppresses push sendDiagnostics across document lifecycle when pull is enabled', async () => {
+        const mockLsp = createMockLspConnection()
+        ClientConnection._setConnection(mockLsp.connection)
+
+        const fileUri = await createTempMFile('pull_lifecycle.m', 'x = 1\n')
+        sinon.stub(MatlabLifecycleManager.prototype, 'getMatlabConnection').resolves(null)
+        sinon.stub(MatlabLifecycleManager.prototype, 'isMatlabConnected').returns(false)
+        sinon.stub(LintingSupportProvider.prototype as any, 'getMlintExecutable').resolves('mlint.exe')
+        sinon.stub(childProcess, 'execFile').callsFake((_exe, _args, callback: any) => {
+            callback(null, '', 'L 1 (C 1-5): NOPTS: ML1: Terminate statement with semicolon.\r\n')
+            return {} as any
+        })
+
+        await startServer()
+        const initResult = mockLsp.triggerInitialize({
+            textDocument: {
+                diagnostic: { dynamicRegistration: false }
+            }
+        })
+        assert.deepStrictEqual(initResult.capabilities.diagnosticProvider, {
+            interFileDependencies: false,
+            workspaceDiagnostics: false
+        })
+        await mockLsp.triggerInitialized()
+
+        mockLsp.openDocument(fileUri, 'x = 1\n', 1)
+        const report = await mockLsp.requestPullDiagnostics({ textDocument: { uri: fileUri } })
+        assert.strictEqual(report.kind, DocumentDiagnosticReportKind.Full)
+        if (report.kind === DocumentDiagnosticReportKind.Full) {
+            assert.strictEqual(report.items.length, 1)
+            assert.strictEqual(report.items[0].code, 'NOPTS')
+        }
+
+        mockLsp.changeDocument(fileUri, 'x = 1;\n', 2)
+        mockLsp.saveDocument(fileUri)
+        mockLsp.closeDocument(fileUri)
+        await flushMicrotasks()
+
+        assert.strictEqual(mockLsp.sendDiagnosticsStub.called, false)
+    })
+
+    it('handles MVM stateChange CONNECTED by refreshing pull diagnostics or linting open docs in push mode', async () => {
+        // 1. Pull mode + refreshSupport: true -> calls languages.diagnostics.refresh() and does not push sendDiagnostics
+        const pullLsp = createMockLspConnection()
+        ClientConnection._setConnection(pullLsp.connection)
+
+        sinon.stub(MatlabLifecycleManager.prototype, 'getMatlabConnection').resolves({} as MatlabConnection)
+        sinon.stub(MatlabLifecycleManager.prototype, 'isMatlabConnected').returns(true)
+        sinon.stub(MVM.prototype, 'isReady').returns(true)
+        const fevalStub = sinon.stub(MVM.prototype, 'feval').callsFake(async (fn: string) => {
+            if (fn === 'matlabls.handlers.linting.getLintData') {
+                return {
+                    result: [{
+                        mwtype: 'string',
+                        mwsize: [1, 1],
+                        mwdata: ['L 1 (C 1-5): NOPTS: ML1: Terminate statement with semicolon.']
+                    }]
+                }
+            }
+            return { result: [] }
+        })
+
+        await startServer()
+        pullLsp.triggerInitialize({
+            textDocument: {
+                diagnostic: { dynamicRegistration: false }
+            },
+            workspace: {
+                diagnostics: { refreshSupport: true }
+            }
+        })
+        await pullLsp.triggerInitialized()
+
+        const pullUri = 'file:///C:/workspace/pull_refresh.m'
+        pullLsp.openDocument(pullUri, 'x = 1\n', 1)
+        assert.ok(capturedMvm != null)
+        capturedMvm.emit(IMVM.Events.stateChange, MatlabMVMConnectionState.CONNECTED)
+        await flushMicrotasks()
+
+        assert.strictEqual(pullLsp.refreshDiagnosticsStub.callCount, 1)
+        assert.strictEqual(pullLsp.sendDiagnosticsStub.called, false)
+        assert.strictEqual(fevalStub.calledWith('matlabls.utils.startupHelper', 0, []), true)
+        assert.strictEqual(fevalStub.calledWith('matlabls.handlers.linting.getLintData'), false)
+
+        // Reset stubs & connection for non-pull push mode test
+        ClientConnection._clearConnection()
+        fevalStub.resetHistory()
+        capturedMvm = undefined
+
+        const pushLsp = createMockLspConnection()
+        ClientConnection._setConnection(pushLsp.connection)
+
+        await startServer()
+        pushLsp.triggerInitialize({
+            textDocument: {
+                publishDiagnostics: { relatedInformation: true }
+            }
+        })
+        await pushLsp.triggerInitialized()
+
+        const pushUri = 'file:///C:/workspace/push_mvm_connected.m'
+        pushLsp.openDocument(pushUri, 'x = 1\n', 1)
+        await waitForCondition(() => pushLsp.sendDiagnosticsStub.callCount === 1)
+        pushLsp.sendDiagnosticsStub.resetHistory()
+
+        assert.ok(capturedMvm != null)
+        capturedMvm.emit(IMVM.Events.stateChange, MatlabMVMConnectionState.CONNECTED)
+        await waitForCondition(() => pushLsp.sendDiagnosticsStub.callCount === 1)
+
+        assert.strictEqual(pushLsp.refreshDiagnosticsStub.called, false)
+        assert.strictEqual(pushLsp.sendDiagnosticsStub.firstCall.args[0].uri, pushUri)
+        assert.strictEqual(pushLsp.sendDiagnosticsStub.firstCall.args[0].diagnostics.length, 1)
+        assert.strictEqual(pushLsp.sendDiagnosticsStub.firstCall.args[0].diagnostics[0].code, 'NOPTS')
+    })
+
+    it('awaits suppression applyEdit completion before settling workspace/executeCommand (N3)', async () => {
+        const lsp = createMockLspConnection()
+        ClientConnection._setConnection(lsp.connection)
+
+        sinon.stub(MatlabLifecycleManager.prototype, 'getMatlabConnection').resolves({
+            subscribe: sinon.stub(),
+            unsubscribe: sinon.stub(),
+            publish: sinon.stub(),
+            getChannelId: sinon.stub().returns('chan-1')
+        } as unknown as MatlabConnection)
+        sinon.stub(MatlabLifecycleManager.prototype, 'isMatlabConnected').returns(true)
+        sinon.stub(MVM.prototype, 'isReady').returns(true)
+        sinon.stub(MVM.prototype, 'feval').callsFake(async (fn: string) => {
+            if (fn === 'matlabls.handlers.linting.getLintData') {
+                return {
+                    result: [{
+                        mwtype: 'string',
+                        mwsize: [1, 1],
+                        mwdata: ['L 1 (C 1-5): NOPTS: ML1: Terminate statement with semicolon.']
+                    }]
+                }
+            }
+            if (fn === 'matlabls.handlers.linting.getSuppressionEdits') {
+                return {
+                    result: [{
+                        mwtype: 'struct',
+                        mwsize: [1, 1],
+                        mwdata: [{
+                            range: { start: { line: 0, character: 5 }, end: { line: 0, character: 5 } },
+                            newText: ' %#ok<NOPTS>'
+                        }]
+                    }]
+                }
+            }
+            return { result: [] }
+        })
+
+        let resolveApplyEdit!: (value: { applied: boolean }) => void
+        const applyEditPromise = new Promise<{ applied: boolean }>(resolve => {
+            resolveApplyEdit = resolve
+        })
+        lsp.connection.workspace.applyEdit.returns(applyEditPromise)
+
+        await startServer()
+        lsp.triggerInitialize({
+            textDocument: {
+                diagnostic: { dynamicRegistration: false }
+            }
+        })
+        await lsp.triggerInitialized()
+
+        const docUri = 'file:///C:/workspace/suppress_await.m'
+        lsp.openDocument(docUri, 'x = 1\n', 1)
+        const report = await lsp.requestPullDiagnostics({ textDocument: { uri: docUri } })
+        assert.strictEqual(report.kind, DocumentDiagnosticReportKind.Full)
+        assert.strictEqual(report.items.length, 1)
+
+        const actions = lsp.requestCodeActions({
+            textDocument: { uri: docUri },
+            range: report.items[0].range,
+            context: { diagnostics: report.items }
+        })
+        const suppressAction = actions.find(a => a.command?.command === MatlabLSCommands.MLINT_SUPPRESS_ON_LINE)
+        assert.ok(suppressAction?.command != null)
+
+        let commandSettled = false
+        const commandPromise = lsp.executeCommand({
+            command: suppressAction.command.command,
+            arguments: suppressAction.command.arguments
+        }).then(() => {
+            commandSettled = true
+        })
+
+        await waitForCondition(() => lsp.connection.workspace.applyEdit.calledOnce)
+        await flushMicrotasks()
+        assert.strictEqual(commandSettled, false)
+
+        resolveApplyEdit({ applied: true })
+        await commandPromise
+        assert.strictEqual(commandSettled, true)
+    })
+})

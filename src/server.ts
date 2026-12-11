@@ -79,6 +79,7 @@ export async function startServer (): Promise<void> {
     const completionSupportProvider = new CompletionSupportProvider(matlabLifecycleManager, mvm)
     const navigationSupportProvider = new NavigationSupportProvider(matlabLifecycleManager, fileInfoIndex, indexer, documentIndexer, pathResolver)
     let supportsHierarchicalDocumentSymbols = false
+    let supportsPullDiagnostics = false
     const renameSymbolProvider = new RenameSymbolProvider(matlabLifecycleManager, documentIndexer, fileInfoIndex)
     const highlightSymbolProvider = new HighlightSymbolProvider(matlabLifecycleManager, documentIndexer, indexer, fileInfoIndex)
     const semanticTokensProvider = new SemanticTokensProvider(matlabLifecycleManager, documentIndexer, fileInfoIndex)
@@ -89,6 +90,7 @@ export async function startServer (): Promise<void> {
 
     // Create basic text document manager
     const documentManager: TextDocuments<TextDocument> = new TextDocuments(TextDocument)
+    const pendingSyntheticOpenChanges = new Map<string, { version: number, text: string }>()
 
     let hasMatlabBeenRequested: boolean = false
 
@@ -101,14 +103,20 @@ export async function startServer (): Promise<void> {
     mvm.on(IMVM.Events.stateChange, (state: MatlabMVMConnectionState) => {
         if (state === MatlabMVMConnectionState.CONNECTED) {
             // Handle when the MVM has connected
-            mvm.feval('matlabls.utils.startupHelper', 0, [])
+            void mvm.feval('matlabls.utils.startupHelper', 0, [])
 
             // Initiate workspace indexing
             void workspaceIndexer.indexWorkspace()
 
+            if (supportsPullDiagnostics && ClientCapabilitiesManager.hasDiagnosticRefresh()) {
+                connection.languages.diagnostics.refresh()
+            }
+
             documentManager.all().forEach(textDocument => {
-                // Lint the open documents
-                void lintingSupportProvider.lintDocument(textDocument)
+                if (!supportsPullDiagnostics) {
+                    // Lint the open documents
+                    void lintingSupportProvider.lintDocument(textDocument)
+                }
 
                 // Index the open document
                 void documentIndexer.indexDocument(textDocument)
@@ -122,6 +130,7 @@ export async function startServer (): Promise<void> {
     connection.onInitialize((params: InitializeParams) => {
         supportsHierarchicalDocumentSymbols = params.capabilities.textDocument?.documentSymbol?.hierarchicalDocumentSymbolSupport === true
         ClientCapabilitiesManager.initialize(params.capabilities)
+        supportsPullDiagnostics = ClientCapabilitiesManager.hasPullDiagnostics()
 
         // Defines the capabilities supported by this language server
         const initResult: InitializeResult = {
@@ -160,6 +169,13 @@ export async function startServer (): Promise<void> {
                     },
                     full: true
                 }
+            }
+        }
+
+        if (supportsPullDiagnostics) {
+            initResult.capabilities.diagnosticProvider = {
+                interFileDependencies: false,
+                workspaceDiagnostics: false
             }
         }
 
@@ -203,7 +219,7 @@ export async function startServer (): Promise<void> {
 
         void startMatlabIfOnStartLaunch()
 
-        matlabLifecycleManager.eventEmitter.on('connected', async ()=> {
+        matlabLifecycleManager.eventEmitter.on('connected', async () => {
             const connection = await matlabLifecycleManager.getMatlabConnection();
             // Connect to Workspace Browser
             connection?.subscribe('/MobileWSB/ServerMsg', (data) => {
@@ -302,15 +318,22 @@ export async function startServer (): Promise<void> {
 
     // Handles files opened
     documentManager.onDidOpen(params => {
+        pendingSyntheticOpenChanges.set(params.document.uri, {
+            version: params.document.version,
+            text: params.document.getText()
+        })
         reportFileOpened(params.document)
-        void lintingSupportProvider.lintDocument(params.document)
+        if (!supportsPullDiagnostics) {
+            void lintingSupportProvider.lintDocument(params.document)
+        }
         void documentIndexer.indexDocument(params.document)
-        
+
         void navigationSupportProvider.handleDocumentSymbol(params.document.uri, documentManager, RequestType.DocumentSymbol)
     })
 
     documentManager.onDidClose(params => {
-        lintingSupportProvider.clearDiagnosticsForDocument(params.document)
+        pendingSyntheticOpenChanges.delete(params.document.uri)
+        lintingSupportProvider.handleDocumentClosed(params.document, !supportsPullDiagnostics)
     })
 
     // Handles files saved
@@ -321,21 +344,34 @@ export async function startServer (): Promise<void> {
             void mvm.feval('matlabls.utils.saveHelper', 0, [filePath])
         }
 
-        void lintingSupportProvider.lintDocument(params.document)
+        if (!supportsPullDiagnostics) {
+            void lintingSupportProvider.lintDocument(params.document)
+        }
     })
 
     // Handles changes to the text document
     documentManager.onDidChangeContent(params => {
+        const pendingOpen = pendingSyntheticOpenChanges.get(params.document.uri)
+        if (pendingOpen != null) {
+            pendingSyntheticOpenChanges.delete(params.document.uri)
+            if (pendingOpen.version === params.document.version && pendingOpen.text === params.document.getText()) {
+                return
+            }
+        }
+
+        lintingSupportProvider.notifyDocumentChanged(params.document)
         if (matlabLifecycleManager.isMatlabConnected()) {
             // Only want to lint on content changes when linting is being backed by MATLAB
-            lintingSupportProvider.queueLintingForDocument(params.document)
+            if (!supportsPullDiagnostics) {
+                lintingSupportProvider.queueLintingForDocument(params.document)
+            }
             documentIndexer.queueIndexingForDocument(params.document)
         }
     })
 
     // Handle execute command requests
-    connection.onExecuteCommand(params => {
-        void executeCommandProvider.handleExecuteCommand(params, documentManager)
+    connection.onExecuteCommand(async params => {
+        return await executeCommandProvider.handleExecuteCommand(params, documentManager)
     })
 
     /** -------------------- COMPLETION SUPPORT -------------------- **/
@@ -371,6 +407,10 @@ export async function startServer (): Promise<void> {
     connection.onCodeAction(params => {
         // Retrieve a list of possible code actions to be displayed by the IDE
         return lintingSupportProvider.handleCodeActionRequest(params)
+    })
+
+    connection.languages.diagnostics.on(async params => {
+        return await lintingSupportProvider.handleDocumentDiagnosticRequest(params, documentManager)
     })
 
     /** --------------------  NAVIGATION SUPPORT   -------------------- **/
@@ -416,4 +456,3 @@ function reportFileOpened (document: TextDocument): void {
     const roughSize = Math.ceil(document.getText().length / 1024) // in KB
     reportTelemetryAction(Actions.OpenFile, roughSize.toString())
 }
-
