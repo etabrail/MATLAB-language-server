@@ -1456,21 +1456,60 @@ export function parseScopeImports (
 }
 
 // ============================================================================
-// 3. Property-Block & Method-Block Attribute Parsers
+// 3. Classdef, Property-Block, Method-Block Attributes & Events Parsers
 // ============================================================================
 
 export type AccessLevel = 'public' | 'protected' | 'private' | 'access_list' | 'unknown'
 
+export type AccessAttributeValue =
+    | 'public'
+    | 'protected'
+    | 'private'
+    | { readonly kind: 'access_list', readonly allowedClasses: readonly string[] }
+    | 'unknown'
+
+export type AllowedSubclassesValue =
+    | 'unrestricted'
+    | 'none'
+    | { readonly kind: 'restricted', readonly allowedClasses: readonly string[] }
+    | 'unknown'
+
+export interface ClassdefAttributes {
+    readonly classdefRange: Range
+    readonly isAbstract: boolean | 'unknown'
+    readonly isSealed: boolean | 'unknown'
+    readonly allowedSubclasses: AllowedSubclassesValue
+    readonly isEffectivelySealed: boolean | 'unknown'
+}
+
 export interface PropertyBlockAttributes {
     readonly blockRange: Range
+    readonly isAbstract: boolean | 'unknown'
     readonly isConstant: boolean | 'unknown'
+    readonly isTestParameter: boolean | 'unknown'
+    readonly isClassSetupParameter: boolean | 'unknown'
+    readonly isMethodSetupParameter: boolean | 'unknown'
+    readonly getAccess: AccessAttributeValue
+    readonly setAccess: AccessAttributeValue
     readonly isStrictlyPrivateAccess: boolean | 'unknown'
 }
 
 export interface MethodBlockAttributes {
     readonly blockRange: Range
+    readonly accessLevel: AccessAttributeValue
     readonly isStrictlyPrivateAccess: boolean | 'unknown'
+    readonly isAbstract: boolean | 'unknown'
+    readonly isSealed: boolean | 'unknown'
+    readonly isStatic: boolean | 'unknown'
+    readonly isTest: boolean | 'unknown'
+    readonly isTestMethodSetup: boolean | 'unknown'
+    readonly isTestClassSetup: boolean | 'unknown'
+    readonly isTestMethodTeardown: boolean | 'unknown'
+    readonly isTestClassTeardown: boolean | 'unknown'
+    readonly isTestParameterDefinition: boolean | 'unknown'
 }
+
+const META_CLASS_LITERAL_RE = /^\?\s*([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*)$/
 
 function parseSingleQuotedLiteralValue (raw: string): string | null {
     const trimmed = raw.trim()
@@ -1523,7 +1562,53 @@ function parseStringLiteralValue (raw: string): string | null {
     return null
 }
 
-function parseAccessAttributeValue (rawValue: string): AccessLevel {
+/**
+ * Parses a MATLAB meta-class list expression such as `?Sub`, `{}`, `{?Sub1, ?pkg.Sub2}`,
+ * or whitespace-separated `{?Sub1 ?pkg.Sub2}`.
+ * Returns `[]` for `{}`, a non-empty class name list for valid meta-class lists, or `null`
+ * if any entry is dynamic or malformed.
+ */
+function parseMetaClassListValue (rawValue: string): string[] | null {
+    const trimmed = rawValue.trim()
+    if (trimmed.length === 0) {
+        return null
+    }
+    const singleMatch = META_CLASS_LITERAL_RE.exec(trimmed)
+    if (singleMatch != null) {
+        return [singleMatch[1]]
+    }
+    if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) {
+        return null
+    }
+    const inner = trimmed.slice(1, -1).trim()
+    if (inner.length === 0) {
+        return []
+    }
+    // Cell arrays in MATLAB may delimit items with commas, semicolons, or whitespace
+    const tokens = inner.split(/[\s,;]+/).filter(t => t.length > 0)
+    if (tokens.length === 0) {
+        return []
+    }
+    const classes: string[] = []
+    for (let i = 0; i < tokens.length; i++) {
+        let tok = tokens[i]
+        // Handle `? ClassName` with whitespace between `?` and identifier
+        if (tok === '?' && i + 1 < tokens.length) {
+            tok = `?${tokens[i + 1]}`
+            i += 1
+        }
+        const m = META_CLASS_LITERAL_RE.exec(tok)
+        if (m == null) {
+            return null
+        }
+        if (!classes.includes(m[1])) {
+            classes.push(m[1])
+        }
+    }
+    return classes
+}
+
+function parseAccessAttributeDetail (rawValue: string): AccessAttributeValue {
     const trimmed = rawValue.trim()
     const unquoted = parseStringLiteralValue(trimmed)
     const token = (unquoted ?? trimmed).trim()
@@ -1536,15 +1621,23 @@ function parseAccessAttributeValue (rawValue: string): AccessLevel {
     if (/^public$/i.test(token)) {
         return 'public'
     }
-    if (/^\{\s*\}$/.test(trimmed)) {
-        // MathWorks defines an empty access list `{}` as equivalent to `private`
-        // for Access, GetAccess, and SetAccess.
-        return 'private'
-    }
-    if (trimmed.startsWith('?') || trimmed.startsWith('{')) {
-        return 'access_list'
+    const metaList = parseMetaClassListValue(trimmed)
+    if (metaList != null) {
+        if (metaList.length === 0) {
+            // MathWorks defines an empty access list `{}` as equivalent to `private`
+            // for Access, GetAccess, and SetAccess.
+            return 'private'
+        }
+        return { kind: 'access_list', allowedClasses: metaList }
     }
     return 'unknown'
+}
+
+export function accessDetailToLevel (val: AccessAttributeValue): AccessLevel {
+    if (typeof val === 'string') {
+        return val
+    }
+    return 'access_list'
 }
 
 /**
@@ -1659,12 +1752,143 @@ function parseBooleanAttributeValue (rawValue: string): boolean | 'unknown' {
     return 'unknown'
 }
 
+function makeUnknownClassdefAttributes (classdefRange: Range): ClassdefAttributes {
+    return {
+        classdefRange,
+        isAbstract: 'unknown',
+        isSealed: 'unknown',
+        allowedSubclasses: 'unknown',
+        isEffectivelySealed: 'unknown'
+    }
+}
+
+/**
+ * Parses a full `classdef (...)` attribute header directly from normalized source
+ * across `...` continuations and comments. Never coerces `'unknown'` to `false`.
+ */
+export function parseClassdefAttributes (
+    sourceIndex: SourceIndex,
+    classdefRange: Range
+): ClassdefAttributes {
+    const text = sourceIndex.text
+    const startOffset = sourceIndex.positionToOffset(classdefRange.start)
+    const endOffset = sourceIndex.positionToOffset(classdefRange.end)
+
+    const kw = readIdentifierAt(text, startOffset)
+    if (kw == null || kw.name !== 'classdef') {
+        return makeUnknownClassdefAttributes(classdefRange)
+    }
+
+    const ws = skipHorizontalWhitespaceAndContinuations(text, kw.endOffset)
+    if (ws.unterminatedContinuation) {
+        return makeUnknownClassdefAttributes(classdefRange)
+    }
+    if (ws.offset >= endOffset || text[ws.offset] !== '(') {
+        return {
+            classdefRange,
+            isAbstract: false,
+            isSealed: false,
+            allowedSubclasses: 'unrestricted',
+            isEffectivelySealed: false
+        }
+    }
+
+    const afterParen = skipBalancedDelimited(text, ws.offset)
+    if (afterParen < 0 || afterParen > endOffset) {
+        return makeUnknownClassdefAttributes(classdefRange)
+    }
+
+    const rawInside = text.slice(ws.offset + 1, afterParen - 1)
+    const items = splitAttributeList(rawInside)
+    let isAbstract: boolean | 'unknown' = false
+    let isSealed: boolean | 'unknown' = false
+    let allowedSubclasses: AllowedSubclassesValue = 'unrestricted'
+
+    for (const item of items) {
+        const eqIdx = item.indexOf('=')
+        if (eqIdx < 0) {
+            const compact = item.replace(/\s+/g, '')
+            if (/^~abstract$/i.test(compact)) {
+                isAbstract = false
+            } else if (/^abstract$/i.test(compact)) {
+                isAbstract = true
+            } else if (/^~sealed$/i.test(compact)) {
+                isSealed = false
+            } else if (/^sealed$/i.test(compact)) {
+                isSealed = true
+            }
+        } else {
+            const key = item.slice(0, eqIdx).trim()
+            const val = item.slice(eqIdx + 1).trim()
+            if (/^abstract$/i.test(key)) {
+                isAbstract = parseBooleanAttributeValue(val)
+            } else if (/^sealed$/i.test(key)) {
+                isSealed = parseBooleanAttributeValue(val)
+            } else if (/^allowedsubclasses$/i.test(key)) {
+                const parsedList = parseMetaClassListValue(val)
+                if (parsedList == null) {
+                    allowedSubclasses = 'unknown'
+                } else if (parsedList.length === 0) {
+                    allowedSubclasses = 'none'
+                } else {
+                    allowedSubclasses = { kind: 'restricted', allowedClasses: parsedList }
+                }
+            }
+        }
+    }
+
+    let isEffectivelySealed: boolean | 'unknown'
+    if (isSealed === true || allowedSubclasses === 'none') {
+        isEffectivelySealed = true
+    } else if (isSealed === 'unknown' || allowedSubclasses === 'unknown') {
+        isEffectivelySealed = 'unknown'
+    } else {
+        isEffectivelySealed = false
+    }
+
+    return {
+        classdefRange,
+        isAbstract,
+        isSealed,
+        allowedSubclasses,
+        isEffectivelySealed
+    }
+}
+
+function makeUnknownPropertyBlockAttributes (blockRange: Range): PropertyBlockAttributes {
+    return {
+        blockRange,
+        isAbstract: 'unknown',
+        isConstant: 'unknown',
+        isTestParameter: 'unknown',
+        isClassSetupParameter: 'unknown',
+        isMethodSetupParameter: 'unknown',
+        getAccess: 'unknown',
+        setAccess: 'unknown',
+        isStrictlyPrivateAccess: 'unknown'
+    }
+}
+
+function makeDefaultPropertyBlockAttributes (blockRange: Range): PropertyBlockAttributes {
+    return {
+        blockRange,
+        isAbstract: false,
+        isConstant: false,
+        isTestParameter: false,
+        isClassSetupParameter: false,
+        isMethodSetupParameter: false,
+        getAccess: 'public',
+        setAccess: 'public',
+        isStrictlyPrivateAccess: false
+    }
+}
+
 /**
  * Parses a full `properties (...)` attribute header directly from normalized source
  * across `...` continuations and comments (never relying on truncated `propertiesBlocks.name`).
  * Distinguishes strictly class-private (`Access = private` or both `GetAccess = private` and
- * `SetAccess = private`) from `public`, `protected`, `?Friend` access lists, and mixed
- * `GetAccess`/`SetAccess` (e.g. `GetAccess = private, SetAccess = public`).
+ * `SetAccess = private`) from `public`, `protected`, `?Friend` access lists (retaining class names),
+ * and mixed `GetAccess`/`SetAccess`, plus `Abstract`, `Constant`, and unittest parameter attributes.
  */
 export function parsePropertyBlockAttributes (
     sourceIndex: SourceIndex,
@@ -1676,50 +1900,78 @@ export function parsePropertyBlockAttributes (
 
     const kw = readIdentifierAt(text, startOffset)
     if (kw == null || kw.name !== 'properties') {
-        return { blockRange, isConstant: 'unknown', isStrictlyPrivateAccess: 'unknown' }
+        return makeUnknownPropertyBlockAttributes(blockRange)
     }
 
     const ws = skipHorizontalWhitespaceAndContinuations(text, kw.endOffset)
     if (ws.unterminatedContinuation) {
-        return { blockRange, isConstant: 'unknown', isStrictlyPrivateAccess: 'unknown' }
+        return makeUnknownPropertyBlockAttributes(blockRange)
     }
     if (ws.offset >= blockEndOffset || text[ws.offset] !== '(') {
-        return { blockRange, isConstant: false, isStrictlyPrivateAccess: false }
+        return makeDefaultPropertyBlockAttributes(blockRange)
     }
 
     const afterParen = skipBalancedDelimited(text, ws.offset)
     if (afterParen < 0 || afterParen > blockEndOffset) {
-        return { blockRange, isConstant: 'unknown', isStrictlyPrivateAccess: 'unknown' }
+        return makeUnknownPropertyBlockAttributes(blockRange)
     }
 
     const rawInside = text.slice(ws.offset + 1, afterParen - 1)
     const items = splitAttributeList(rawInside)
+    let isAbstract: boolean | 'unknown' = false
     let isConstant: boolean | 'unknown' = false
-    let getAccess: AccessLevel = 'public'
-    let setAccess: AccessLevel = 'public'
+    let isTestParameter: boolean | 'unknown' = false
+    let isClassSetupParameter: boolean | 'unknown' = false
+    let isMethodSetupParameter: boolean | 'unknown' = false
+    let getAccess: AccessAttributeValue = 'public'
+    let setAccess: AccessAttributeValue = 'public'
 
     for (const item of items) {
         const eqIdx = item.indexOf('=')
         if (eqIdx < 0) {
             const compact = item.replace(/\s+/g, '')
-            if (/^~constant$/i.test(compact)) {
+            if (/^~abstract$/i.test(compact)) {
+                isAbstract = false
+            } else if (/^abstract$/i.test(compact)) {
+                isAbstract = true
+            } else if (/^~constant$/i.test(compact)) {
                 isConstant = false
             } else if (/^constant$/i.test(compact)) {
                 isConstant = true
+            } else if (/^~testparameter$/i.test(compact)) {
+                isTestParameter = false
+            } else if (/^testparameter$/i.test(compact)) {
+                isTestParameter = true
+            } else if (/^~classsetupparameter$/i.test(compact)) {
+                isClassSetupParameter = false
+            } else if (/^classsetupparameter$/i.test(compact)) {
+                isClassSetupParameter = true
+            } else if (/^~methodsetupparameter$/i.test(compact)) {
+                isMethodSetupParameter = false
+            } else if (/^methodsetupparameter$/i.test(compact)) {
+                isMethodSetupParameter = true
             }
         } else {
             const key = item.slice(0, eqIdx).trim()
             const val = item.slice(eqIdx + 1).trim()
-            if (/^constant$/i.test(key)) {
+            if (/^abstract$/i.test(key)) {
+                isAbstract = parseBooleanAttributeValue(val)
+            } else if (/^constant$/i.test(key)) {
                 isConstant = parseBooleanAttributeValue(val)
+            } else if (/^testparameter$/i.test(key)) {
+                isTestParameter = parseBooleanAttributeValue(val)
+            } else if (/^classsetupparameter$/i.test(key)) {
+                isClassSetupParameter = parseBooleanAttributeValue(val)
+            } else if (/^methodsetupparameter$/i.test(key)) {
+                isMethodSetupParameter = parseBooleanAttributeValue(val)
             } else if (/^access$/i.test(key)) {
-                const level = parseAccessAttributeValue(val)
-                getAccess = level
-                setAccess = level
+                const detail = parseAccessAttributeDetail(val)
+                getAccess = detail
+                setAccess = detail
             } else if (/^getaccess$/i.test(key)) {
-                getAccess = parseAccessAttributeValue(val)
+                getAccess = parseAccessAttributeDetail(val)
             } else if (/^setaccess$/i.test(key)) {
-                setAccess = parseAccessAttributeValue(val)
+                setAccess = parseAccessAttributeDetail(val)
             }
         }
     }
@@ -1731,7 +1983,51 @@ export function parsePropertyBlockAttributes (
         isStrictlyPrivateAccess = getAccess === 'private' && setAccess === 'private'
     }
 
-    return { blockRange, isConstant, isStrictlyPrivateAccess }
+    return {
+        blockRange,
+        isAbstract,
+        isConstant,
+        isTestParameter,
+        isClassSetupParameter,
+        isMethodSetupParameter,
+        getAccess,
+        setAccess,
+        isStrictlyPrivateAccess
+    }
+}
+
+function makeUnknownMethodBlockAttributes (blockRange: Range): MethodBlockAttributes {
+    return {
+        blockRange,
+        accessLevel: 'unknown',
+        isStrictlyPrivateAccess: 'unknown',
+        isAbstract: 'unknown',
+        isSealed: 'unknown',
+        isStatic: 'unknown',
+        isTest: 'unknown',
+        isTestMethodSetup: 'unknown',
+        isTestClassSetup: 'unknown',
+        isTestMethodTeardown: 'unknown',
+        isTestClassTeardown: 'unknown',
+        isTestParameterDefinition: 'unknown'
+    }
+}
+
+function makeDefaultMethodBlockAttributes (blockRange: Range): MethodBlockAttributes {
+    return {
+        blockRange,
+        accessLevel: 'public',
+        isStrictlyPrivateAccess: false,
+        isAbstract: false,
+        isSealed: false,
+        isStatic: false,
+        isTest: false,
+        isTestMethodSetup: false,
+        isTestClassSetup: false,
+        isTestMethodTeardown: false,
+        isTestClassTeardown: false,
+        isTestParameterDefinition: false
+    }
 }
 
 /**
@@ -1748,64 +2044,136 @@ export function parseMethodBlockAttributes (
 
     const kw = readIdentifierAt(text, startOffset)
     if (kw == null || kw.name !== 'methods') {
-        return { blockRange, isStrictlyPrivateAccess: 'unknown' }
+        return makeUnknownMethodBlockAttributes(blockRange)
     }
 
     const ws = skipHorizontalWhitespaceAndContinuations(text, kw.endOffset)
     if (ws.unterminatedContinuation) {
-        return { blockRange, isStrictlyPrivateAccess: 'unknown' }
+        return makeUnknownMethodBlockAttributes(blockRange)
     }
     if (ws.offset >= blockEndOffset || text[ws.offset] !== '(') {
-        return { blockRange, isStrictlyPrivateAccess: false }
+        return makeDefaultMethodBlockAttributes(blockRange)
     }
 
     const afterParen = skipBalancedDelimited(text, ws.offset)
     if (afterParen < 0 || afterParen > blockEndOffset) {
-        return { blockRange, isStrictlyPrivateAccess: 'unknown' }
+        return makeUnknownMethodBlockAttributes(blockRange)
     }
 
     const rawInside = text.slice(ws.offset + 1, afterParen - 1)
     const items = splitAttributeList(rawInside)
-    let access: AccessLevel = 'public'
+    let accessLevel: AccessAttributeValue = 'public'
+    let isAbstract: boolean | 'unknown' = false
+    let isSealed: boolean | 'unknown' = false
+    let isStatic: boolean | 'unknown' = false
+    let isTest: boolean | 'unknown' = false
+    let isTestMethodSetup: boolean | 'unknown' = false
+    let isTestClassSetup: boolean | 'unknown' = false
+    let isTestMethodTeardown: boolean | 'unknown' = false
+    let isTestClassTeardown: boolean | 'unknown' = false
+    let isTestParameterDefinition: boolean | 'unknown' = false
 
     for (const item of items) {
         const eqIdx = item.indexOf('=')
-        if (eqIdx >= 0) {
+        if (eqIdx < 0) {
+            const compact = item.replace(/\s+/g, '')
+            if (/^~abstract$/i.test(compact)) {
+                isAbstract = false
+            } else if (/^abstract$/i.test(compact)) {
+                isAbstract = true
+            } else if (/^~sealed$/i.test(compact)) {
+                isSealed = false
+            } else if (/^sealed$/i.test(compact)) {
+                isSealed = true
+            } else if (/^~static$/i.test(compact)) {
+                isStatic = false
+            } else if (/^static$/i.test(compact)) {
+                isStatic = true
+            } else if (/^~test$/i.test(compact)) {
+                isTest = false
+            } else if (/^test$/i.test(compact)) {
+                isTest = true
+            } else if (/^~testmethodsetup$/i.test(compact)) {
+                isTestMethodSetup = false
+            } else if (/^testmethodsetup$/i.test(compact)) {
+                isTestMethodSetup = true
+            } else if (/^~testclasssetup$/i.test(compact)) {
+                isTestClassSetup = false
+            } else if (/^testclasssetup$/i.test(compact)) {
+                isTestClassSetup = true
+            } else if (/^~testmethodteardown$/i.test(compact)) {
+                isTestMethodTeardown = false
+            } else if (/^testmethodteardown$/i.test(compact)) {
+                isTestMethodTeardown = true
+            } else if (/^~testclassteardown$/i.test(compact)) {
+                isTestClassTeardown = false
+            } else if (/^testclassteardown$/i.test(compact)) {
+                isTestClassTeardown = true
+            } else if (/^~testparameterdefinition$/i.test(compact)) {
+                isTestParameterDefinition = false
+            } else if (/^testparameterdefinition$/i.test(compact)) {
+                isTestParameterDefinition = true
+            }
+        } else {
             const key = item.slice(0, eqIdx).trim()
             const val = item.slice(eqIdx + 1).trim()
             if (/^access$/i.test(key)) {
-                access = parseAccessAttributeValue(val)
+                accessLevel = parseAccessAttributeDetail(val)
+            } else if (/^abstract$/i.test(key)) {
+                isAbstract = parseBooleanAttributeValue(val)
+            } else if (/^sealed$/i.test(key)) {
+                isSealed = parseBooleanAttributeValue(val)
+            } else if (/^static$/i.test(key)) {
+                isStatic = parseBooleanAttributeValue(val)
+            } else if (/^test$/i.test(key)) {
+                isTest = parseBooleanAttributeValue(val)
+            } else if (/^testmethodsetup$/i.test(key)) {
+                isTestMethodSetup = parseBooleanAttributeValue(val)
+            } else if (/^testclasssetup$/i.test(key)) {
+                isTestClassSetup = parseBooleanAttributeValue(val)
+            } else if (/^testmethodteardown$/i.test(key)) {
+                isTestMethodTeardown = parseBooleanAttributeValue(val)
+            } else if (/^testclassteardown$/i.test(key)) {
+                isTestClassTeardown = parseBooleanAttributeValue(val)
+            } else if (/^testparameterdefinition$/i.test(key)) {
+                isTestParameterDefinition = parseBooleanAttributeValue(val)
             }
         }
     }
 
     return {
         blockRange,
-        isStrictlyPrivateAccess: access === 'unknown' ? 'unknown' : access === 'private'
+        accessLevel,
+        isStrictlyPrivateAccess: accessLevel === 'unknown' ? 'unknown' : accessLevel === 'private',
+        isAbstract,
+        isSealed,
+        isStatic,
+        isTest,
+        isTestMethodSetup,
+        isTestClassSetup,
+        isTestMethodTeardown,
+        isTestClassTeardown,
+        isTestParameterDefinition
     }
 }
 
 /**
- * Determines both Constant status and strictly-private access status for a class property.
+ * Returns full parsed `PropertyBlockAttributes` for a class property.
  */
 export function classifyPropertyAttributes (
     sourceIndex: SourceIndex | null,
     classdefInfo: MatlabClassdefInfo,
     prop: ScopedNamedRange
-): { isConstant: boolean | 'unknown', isStrictlyPrivateAccess: boolean | 'unknown' } {
+): PropertyBlockAttributes {
     if (sourceIndex == null) {
-        return { isConstant: 'unknown', isStrictlyPrivateAccess: 'unknown' }
+        return makeUnknownPropertyBlockAttributes(prop.range)
     }
     for (const block of classdefInfo.propertiesBlocks) {
         if (isPositionWithinRange(prop.range.start, block.range)) {
-            const attrs = parsePropertyBlockAttributes(sourceIndex, block.range)
-            return {
-                isConstant: attrs.isConstant,
-                isStrictlyPrivateAccess: attrs.isStrictlyPrivateAccess
-            }
+            return parsePropertyBlockAttributes(sourceIndex, block.range)
         }
     }
-    return { isConstant: 'unknown', isStrictlyPrivateAccess: 'unknown' }
+    return makeUnknownPropertyBlockAttributes(prop.range)
 }
 
 /**
@@ -1821,6 +2189,26 @@ export function classifyPropertyConstantStatus (
 }
 
 /**
+ * Returns full parsed `MethodBlockAttributes` for a class method defined or prototyped
+ * inside `classdefInfo`.
+ */
+export function classifyMethodAttributes (
+    sourceIndex: SourceIndex | null,
+    classdefInfo: MatlabClassdefInfo,
+    memberPos: Position
+): MethodBlockAttributes | null {
+    if (sourceIndex == null) {
+        return null
+    }
+    for (const block of classdefInfo.methodsBlocks) {
+        if (isPositionWithinRange(memberPos, block.range)) {
+            return parseMethodBlockAttributes(sourceIndex, block.range)
+        }
+    }
+    return null
+}
+
+/**
  * Determines whether a class method (defined or prototyped inside `classdefInfo`) has
  * strictly `Access = private` (as opposed to `public`, `protected`, or `?Friend` access list).
  */
@@ -1829,15 +2217,99 @@ export function classifyMethodStrictlyPrivateStatus (
     classdefInfo: MatlabClassdefInfo,
     memberPos: Position
 ): boolean | 'unknown' {
-    if (sourceIndex == null) {
-        return 'unknown'
-    }
-    for (const block of classdefInfo.methodsBlocks) {
-        if (isPositionWithinRange(memberPos, block.range)) {
-            return parseMethodBlockAttributes(sourceIndex, block.range).isStrictlyPrivateAccess
+    return classifyMethodAttributes(sourceIndex, classdefInfo, memberPos)?.isStrictlyPrivateAccess ?? 'unknown'
+}
+
+/**
+ * Scans `classdefInfo.eventsBlocks` directly from normalized source and extracts every
+ * declared event identifier with its exact UTF-16 `Range`.
+ */
+export function parseEventDeclarations (
+    sourceIndex: SourceIndex,
+    classdefInfo: MatlabClassdefInfo
+): readonly NamedRange[] {
+    const text = sourceIndex.text
+    const results: NamedRange[] = []
+
+    for (const block of classdefInfo.eventsBlocks) {
+        const blockStart = sourceIndex.positionToOffset(block.range.start)
+        const blockEnd = sourceIndex.positionToOffset(block.range.end)
+        const kw = readIdentifierAt(text, blockStart)
+        if (kw == null || kw.name !== 'events') {
+            continue
+        }
+
+        let i = kw.endOffset
+        const ws0 = skipHorizontalWhitespaceAndContinuations(text, i)
+        if (ws0.unterminatedContinuation) {
+            continue
+        }
+        i = ws0.offset
+        if (i < blockEnd && text[i] === '(') {
+            const afterParen = skipBalancedDelimited(text, i)
+            if (afterParen < 0 || afterParen > blockEnd) {
+                continue
+            }
+            i = afterParen
+        }
+
+        // Trim trailing `end` keyword at the end of the events block
+        let bodyEnd = blockEnd
+        while (bodyEnd > i && /\s/.test(text[bodyEnd - 1])) {
+            bodyEnd -= 1
+        }
+        if (bodyEnd - 3 >= i && text.slice(bodyEnd - 3, bodyEnd) === 'end') {
+            const prevCh = bodyEnd - 4 >= i ? text[bodyEnd - 4] : ' '
+            if (!isIdentifierCont(prevCh)) {
+                bodyEnd -= 3
+            }
+        }
+
+        let atStatementStart = true
+        while (i < bodyEnd && i < text.length) {
+            const ch = text[i]
+            if (isHorizontalSpace(ch)) {
+                i += 1
+                continue
+            }
+            if (ch === '\n' || ch === ';' || ch === ',') {
+                atStatementStart = true
+                i += 1
+                continue
+            }
+            if (ch === '%') {
+                const lineStart = text.lastIndexOf('\n', i - 1) + 1
+                const marker = getBlockCommentMarkerOnLine(text, lineStart)
+                if (marker?.kind === 'open') {
+                    i = Math.min(bodyEnd, skipBlockCommentFromLineStart(text, lineStart))
+                } else {
+                    i = Math.min(bodyEnd, skipLineComment(text, i))
+                }
+                continue
+            }
+            if (text.startsWith('...', i)) {
+                const ws = skipHorizontalWhitespaceAndContinuations(text, i)
+                i = Math.min(bodyEnd, ws.offset)
+                continue
+            }
+            if (atStatementStart && isIdentifierStart(ch)) {
+                const ident = readIdentifierAt(text, i)
+                if (ident != null && ident.endOffset <= bodyEnd && ident.name !== 'end') {
+                    results.push({
+                        name: ident.name,
+                        range: sourceIndex.rangeFromOffsets(i, ident.endOffset)
+                    })
+                    i = ident.endOffset
+                    atStatementStart = false
+                    continue
+                }
+            }
+            atStatementStart = false
+            i += 1
         }
     }
-    return 'unknown'
+
+    return results
 }
 
 // ============================================================================

@@ -38,6 +38,8 @@ import MVM, { IMVM, MatlabMVMConnectionState } from '../src/mvm/impl/MVM'
 import NotificationService from '../src/notifications/NotificationService'
 import LintingSupportProvider from '../src/providers/linting/LintingSupportProvider'
 import NavigationSupportProvider from '../src/providers/navigation/NavigationSupportProvider'
+import ImplementationProvider from '../src/providers/navigation/ImplementationProvider'
+import { MvmExternalClassMetadataProvider } from '../src/indexing/ClassHierarchyIndex'
 import { MatlabLSCommands } from '../src/providers/lspCommands/ExecuteCommandProvider'
 import PathSynchronizer from '../src/lifecycle/PathSynchronizer'
 import PathResolver from '../src/providers/navigation/PathResolver'
@@ -118,6 +120,7 @@ function createMockLspConnection (): MockLspConnection {
             onCodeActionHandler = handler
         },
         onDefinition: sinon.stub(),
+        onImplementation: sinon.stub(),
         onReferences: sinon.stub(),
         onDocumentSymbol: sinon.stub(),
         onPrepareRename: sinon.stub(),
@@ -691,5 +694,64 @@ describe('server lifecycle and diagnostics orchestration', () => {
         const onDefHandler = lsp.connection.onDefinition.firstCall.args[0]
         await onDefHandler({ textDocument: refParams.textDocument, position: refParams.position })
         assert.strictEqual(defStub.calledOnce, true)
+    })
+
+    it('advertises implementationProvider and experimental.matlabImplementations and routes requests (Wave 4)', async () => {
+        const lsp = createMockLspConnection()
+        ClientConnection._setConnection(lsp.connection)
+
+        const mockImplResult = {
+            locations: [],
+            status: 'complete' as const
+        }
+        const implWithStatusStub = sinon.stub(
+            ImplementationProvider.prototype,
+            'handleImplementationsWithStatusRequest'
+        ).resolves(mockImplResult)
+        const implStub = sinon.stub(
+            ImplementationProvider.prototype,
+            'handleImplementationRequest'
+        ).resolves([])
+        const invalidateExtMetaSpy = sinon.spy(
+            MvmExternalClassMetadataProvider.prototype,
+            'invalidateCache'
+        )
+
+        await startServer()
+
+        const initResult = lsp.triggerInitialize({
+            workspace: { workspaceFolders: true, configuration: true }
+        })
+        assert.strictEqual(initResult.capabilities.implementationProvider, true)
+        assert.deepStrictEqual(initResult.capabilities.experimental?.matlabImplementations, {
+            version: 1,
+            supportsImplementationStatus: true
+        })
+
+        const customReqCall = lsp.connection.onRequest.getCalls()
+            .find((call: any) => call.args[0] === 'matlab/implementationsWithStatus')
+        assert.ok(customReqCall != null, 'Expected matlab/implementationsWithStatus handler to be registered')
+
+        const implParams = {
+            textDocument: { uri: 'file:///C:/repo/Base.m' },
+            position: { line: 0, character: 10 }
+        }
+        const customRes = await customReqCall.args[1](implParams)
+        assert.deepStrictEqual(customRes, mockImplResult)
+        assert.strictEqual(implWithStatusStub.calledOnce, true)
+
+        const onImplHandler = lsp.connection.onImplementation.firstCall.args[0]
+        await onImplHandler(implParams)
+        assert.strictEqual(implStub.calledOnce, true)
+
+        await lsp.triggerInitialized()
+        lsp.triggerWatchedFilesChanged({
+            changes: [{ uri: 'file:///C:/repo/Sub.m', type: FileChangeType.Changed }]
+        })
+        assert.strictEqual(invalidateExtMetaSpy.calledOnce, true)
+
+        assert.ok(capturedMvm != null)
+        capturedMvm.emit(IMVM.Events.stateChange, MatlabMVMConnectionState.DISCONNECTED)
+        assert.strictEqual(invalidateExtMetaSpy.calledTwice, true)
     })
 })

@@ -4,10 +4,13 @@ import assert from 'assert'
 import { Position, Range } from 'vscode-languageserver'
 import FileInfoIndex, { CodeInfo, NamedRange } from '../../src/indexing/FileInfoIndex'
 import {
+    classifyMethodAttributes,
     classifyMethodStrictlyPrivateStatus,
     classifyPropertyAttributes,
     classifyPropertyConstantStatus,
     findAnonymousLambdaParamAtPosition,
+    parseClassdefAttributes,
+    parseEventDeclarations,
     parseMethodBlockAttributes,
     parsePersistentDeclarations,
     parsePropertyBlockAttributes,
@@ -610,14 +613,13 @@ describe('MatlabSourceRecovery (Phase 2.1)', () => {
             const classInfo = codeInfo.globalScopeInfo.classScope!
             const classdefInfo = classInfo.classdefInfo!
 
-            assert.deepStrictEqual(
-                classifyPropertyAttributes(idx, classdefInfo, classInfo.properties.get('PrivP')!),
-                { isConstant: false, isStrictlyPrivateAccess: true }
-            )
-            assert.deepStrictEqual(
-                classifyPropertyAttributes(idx, classdefInfo, classInfo.properties.get('WriteOnlyPubP')!),
-                { isConstant: false, isStrictlyPrivateAccess: false }
-            )
+            const privAttrs = classifyPropertyAttributes(idx, classdefInfo, classInfo.properties.get('PrivP')!)
+            assert.strictEqual(privAttrs.isConstant, false)
+            assert.strictEqual(privAttrs.isStrictlyPrivateAccess, true)
+
+            const writeOnlyAttrs = classifyPropertyAttributes(idx, classdefInfo, classInfo.properties.get('WriteOnlyPubP')!)
+            assert.strictEqual(writeOnlyAttrs.isConstant, false)
+            assert.strictEqual(writeOnlyAttrs.isStrictlyPrivateAccess, false)
             assert.strictEqual(classifyMethodStrictlyPrivateStatus(idx, classdefInfo, Position.create(20, 17)), true)
             assert.strictEqual(classifyMethodStrictlyPrivateStatus(idx, classdefInfo, Position.create(24, 17)), false)
         })
@@ -998,6 +1000,236 @@ describe('MatlabSourceRecovery (Phase 2.1)', () => {
             // Outside block comment -> detected
             assert.strictEqual(findAnonymousLambdaParamAtPosition(idx, Position.create(3, 6))?.paramName, 'z')
             assert.strictEqual(findAnonymousLambdaParamAtPosition(idx, Position.create(3, 9))?.paramName, 'z')
+        })
+    })
+
+    describe('Wave 4 Classdef, Extended Method/Property Attributes, and Events', () => {
+        it('parses classdef Abstract, Sealed, and AllowedSubclasses attributes without coercing unknown to false', () => {
+            const plainSrc = 'classdef Plain < handle\nend\n'
+            const plain = parseClassdefAttributes(new SourceIndex(plainSrc), r([0, 0, 1, 3]))
+            assert.strictEqual(plain.isAbstract, false)
+            assert.strictEqual(plain.isSealed, false)
+            assert.strictEqual(plain.allowedSubclasses, 'unrestricted')
+            assert.strictEqual(plain.isEffectivelySealed, false)
+
+            const sealedSrc = 'classdef (Sealed, Abstract = false) FinalCls < handle\nend\n'
+            const sealed = parseClassdefAttributes(new SourceIndex(sealedSrc), r([0, 0, 1, 3]))
+            assert.strictEqual(sealed.isAbstract, false)
+            assert.strictEqual(sealed.isSealed, true)
+            assert.strictEqual(sealed.isEffectivelySealed, true)
+
+            const emptyAllowedSrc = 'classdef (AllowedSubclasses = {}) NoKids\nend\n'
+            const emptyAllowed = parseClassdefAttributes(new SourceIndex(emptyAllowedSrc), r([0, 0, 1, 3]))
+            assert.strictEqual(emptyAllowed.allowedSubclasses, 'none')
+            assert.strictEqual(emptyAllowed.isEffectivelySealed, true)
+
+            const singleAllowedSrc = 'classdef (Abstract, AllowedSubclasses = ?pkg.SubA) BaseA\nend\n'
+            const singleAllowed = parseClassdefAttributes(new SourceIndex(singleAllowedSrc), r([0, 0, 1, 3]))
+            assert.strictEqual(singleAllowed.isAbstract, true)
+            assert.deepStrictEqual(singleAllowed.allowedSubclasses, { kind: 'restricted', allowedClasses: ['pkg.SubA'] })
+            assert.strictEqual(singleAllowed.isEffectivelySealed, false)
+
+            const multiAllowedSrc = [
+                'classdef (AllowedSubclasses = ... % list',
+                '    {?pkg.SubA, ?SubB}) BaseB',
+                'end'
+            ].join('\n')
+            const multiAllowed = parseClassdefAttributes(new SourceIndex(multiAllowedSrc), r([0, 0, 2, 3]))
+            assert.deepStrictEqual(multiAllowed.allowedSubclasses, { kind: 'restricted', allowedClasses: ['pkg.SubA', 'SubB'] })
+            assert.strictEqual(multiAllowed.isEffectivelySealed, false)
+
+            const unknownSrc = 'classdef (AllowedSubclasses = getAllowed()) DynamicBase\nend\n'
+            const unknown = parseClassdefAttributes(new SourceIndex(unknownSrc), r([0, 0, 1, 3]))
+            assert.strictEqual(unknown.allowedSubclasses, 'unknown')
+            assert.strictEqual(unknown.isEffectivelySealed, 'unknown')
+
+            const unknownSealedSrc = 'classdef (Sealed = getFlag()) DynamicSealed\nend\n'
+            const unknownSealed = parseClassdefAttributes(new SourceIndex(unknownSealedSrc), r([0, 0, 1, 3]))
+            assert.strictEqual(unknownSealed.isSealed, 'unknown')
+            assert.strictEqual(unknownSealed.isEffectivelySealed, 'unknown')
+        })
+
+        it('parses extended method block attributes including access lists, Abstract, Sealed, Static, and unittest flags', () => {
+            const src = [
+                'classdef Demo < matlab.unittest.TestCase',
+                '    methods (Abstract, Access = {?pkg.FriendA, ?FriendB})',
+                '        doWork(obj)',
+                '    end',
+                '    methods (Sealed, Static, Access = {})',
+                '        function helper()',
+                '        end',
+                '    end',
+                '    methods (Test, TestMethodSetup = false, TestParameterDefinition)',
+                '        function testCase(tc)',
+                '        end',
+                '    end',
+                '    methods (TestClassSetup, TestMethodTeardown, TestClassTeardown)',
+                '        function setup(tc)',
+                '        end',
+                '    end',
+                '    methods (Access = getAccess(), Sealed = unknownFlag)',
+                '        function dyn(obj)',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const idx = new SourceIndex(src)
+
+            const abstractBlock = parseMethodBlockAttributes(idx, r([1, 4, 3, 7]))
+            assert.strictEqual(abstractBlock.isAbstract, true)
+            assert.strictEqual(abstractBlock.isSealed, false)
+            assert.strictEqual(abstractBlock.isStrictlyPrivateAccess, false)
+            assert.deepStrictEqual(abstractBlock.accessLevel, {
+                kind: 'access_list',
+                allowedClasses: ['pkg.FriendA', 'FriendB']
+            })
+
+            const sealedPrivBlock = parseMethodBlockAttributes(idx, r([4, 4, 7, 7]))
+            assert.strictEqual(sealedPrivBlock.isSealed, true)
+            assert.strictEqual(sealedPrivBlock.isStatic, true)
+            assert.strictEqual(sealedPrivBlock.accessLevel, 'private')
+            assert.strictEqual(sealedPrivBlock.isStrictlyPrivateAccess, true)
+
+            const testBlock = parseMethodBlockAttributes(idx, r([8, 4, 11, 7]))
+            assert.strictEqual(testBlock.isTest, true)
+            assert.strictEqual(testBlock.isTestMethodSetup, false)
+            assert.strictEqual(testBlock.isTestParameterDefinition, true)
+
+            const setupBlock = parseMethodBlockAttributes(idx, r([12, 4, 15, 7]))
+            assert.strictEqual(setupBlock.isTestClassSetup, true)
+            assert.strictEqual(setupBlock.isTestMethodTeardown, true)
+            assert.strictEqual(setupBlock.isTestClassTeardown, true)
+
+            const unknownBlock = parseMethodBlockAttributes(idx, r([16, 4, 19, 7]))
+            assert.strictEqual(unknownBlock.accessLevel, 'unknown')
+            assert.strictEqual(unknownBlock.isStrictlyPrivateAccess, 'unknown')
+            assert.strictEqual(unknownBlock.isSealed, 'unknown')
+
+            // Verify classifyMethodAttributes locates the enclosing block
+            const index = new FileInfoIndex()
+            const ci = index.parseAndStoreCodeInfo(
+                'file:///repo/Demo.m',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'Demo', range: [0, 9, 0, 13] },
+                            range: [0, 0, 20, 3],
+                            isPublic: true,
+                            baseClasses: [{ name: 'matlab.unittest.TestCase', range: [0, 16, 0, 40] }],
+                            propertiesBlocks: [],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [
+                                { name: 'methods', range: [1, 4, 3, 7] },
+                                { name: 'methods', range: [4, 4, 7, 7] }
+                            ],
+                            eventsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: []
+                        }
+                    }
+                }),
+                src
+            )
+            const classdef = ci.globalScopeInfo.classScope!.classdefInfo!
+            const classified = classifyMethodAttributes(idx, classdef, Position.create(2, 8))
+            assert.ok(classified != null)
+            assert.strictEqual(classified.isAbstract, true)
+            assert.deepStrictEqual(classified.accessLevel, {
+                kind: 'access_list',
+                allowedClasses: ['pkg.FriendA', 'FriendB']
+            })
+        })
+
+        it('parses extended property block attributes including Abstract, unittest parameters, and access lists', () => {
+            const src = [
+                'classdef Props',
+                '    properties (Abstract, GetAccess = {?FriendA}, SetAccess = private)',
+                '        AbstractVal',
+                '    end',
+                '    properties (TestParameter, ClassSetupParameter, MethodSetupParameter)',
+                '        ParamA = {1, 2}',
+                '    end',
+                '    properties (Constant, Access = ?pkg.Helper)',
+                '        K = 42',
+                '    end',
+                'end'
+            ].join('\n')
+            const idx = new SourceIndex(src)
+
+            const absProps = parsePropertyBlockAttributes(idx, r([1, 4, 3, 7]))
+            assert.strictEqual(absProps.isAbstract, true)
+            assert.strictEqual(absProps.isConstant, false)
+            assert.deepStrictEqual(absProps.getAccess, { kind: 'access_list', allowedClasses: ['FriendA'] })
+            assert.strictEqual(absProps.setAccess, 'private')
+            assert.strictEqual(absProps.isStrictlyPrivateAccess, false)
+
+            const testProps = parsePropertyBlockAttributes(idx, r([4, 4, 6, 7]))
+            assert.strictEqual(testProps.isTestParameter, true)
+            assert.strictEqual(testProps.isClassSetupParameter, true)
+            assert.strictEqual(testProps.isMethodSetupParameter, true)
+
+            const constProps = parsePropertyBlockAttributes(idx, r([7, 4, 9, 7]))
+            assert.strictEqual(constProps.isConstant, true)
+            assert.deepStrictEqual(constProps.getAccess, { kind: 'access_list', allowedClasses: ['pkg.Helper'] })
+            assert.deepStrictEqual(constProps.setAccess, { kind: 'access_list', allowedClasses: ['pkg.Helper'] })
+        })
+
+        it('parses event declarations across multiple events blocks', () => {
+            const src = [
+                'classdef EvtClass < handle',
+                '    events (ListenAccess = public, NotifyAccess = protected)',
+                '        DataReady % inline comment',
+                '        StateChanged;',
+                '    end',
+                '    events',
+                '        Completed',
+                '    end',
+                'end'
+            ].join('\n')
+            const idx = new SourceIndex(src)
+            const index = new FileInfoIndex()
+            const ci = index.parseAndStoreCodeInfo(
+                'file:///repo/EvtClass.m',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'EvtClass', range: [0, 9, 0, 17] },
+                            range: [0, 0, 8, 3],
+                            isPublic: true,
+                            baseClasses: [{ name: 'handle', range: [0, 20, 0, 26] }],
+                            propertiesBlocks: [],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [],
+                            eventsBlocks: [
+                                { name: 'events', range: [1, 4, 4, 7] },
+                                { name: 'events', range: [5, 4, 7, 7] }
+                            ],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: []
+                        }
+                    }
+                }),
+                src
+            )
+            const events = parseEventDeclarations(idx, ci.globalScopeInfo.classScope!.classdefInfo!)
+            assert.deepStrictEqual(events.map(e => e.name), ['DataReady', 'StateChanged', 'Completed'])
+            for (const ev of events) {
+                assert.strictEqual(idx.sliceRange(ev.range), ev.name)
+            }
         })
     })
 })

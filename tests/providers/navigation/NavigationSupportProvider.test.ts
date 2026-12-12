@@ -246,6 +246,38 @@ describe('NavigationSupportProvider', () => {
             assert.deepStrictEqual(classSymbol.location.range, toRange([0, 0, 10, 3]))
             assert.ok(!('selectionRange' in classSymbol))
         })
+
+        it('emits Abstract and @Class method prototypes in hierarchical and flat document symbols (Wave 4)', async () => {
+            const protoClassInfo = createClassCodeInfo()
+            protoClassInfo.globalScope.classScope!.nestedScopes.push({
+                declarationNameId: { name: 'abstractStep', range: [3, 8, 3, 20] },
+                range: [3, 8, 3, 25],
+                isPublic: true,
+                isPrototype: true,
+                variableDefinitions: [],
+                variableReferences: [],
+                functionOrUnboundReferences: [],
+                globals: [],
+                nestedScopes: [],
+                isConstructor: false,
+                isStaticMethod: false,
+                inputArgs: ['obj'],
+                outputArgs: [],
+                argumentsBlocks: []
+            })
+            fileInfoIndex.parseAndStoreCodeInfo(URI, protoClassInfo)
+
+            const hierarchical = await provider.handleDocumentSymbol(URI, documentManager, RequestType.DocumentSymbol, true)
+            const classSym = hierarchical[0]
+            assert.ok(DocumentSymbol.is(classSym))
+            const protoSym = classSym.children?.find(c => c.name === 'abstractStep')
+            assert.ok(protoSym != null, 'Expected prototype method to appear in hierarchical documentSymbol')
+            assert.strictEqual(protoSym.kind, SymbolKind.Method)
+            assert.deepStrictEqual(protoSym.selectionRange, toRange([3, 8, 3, 20]))
+
+            const flat = await provider.handleDocumentSymbol(URI, documentManager, RequestType.DocumentSymbol, false)
+            assert.ok(flat.some(s => s.name === 'abstractStep' && s.kind === SymbolKind.Method))
+        })
     })
 
     describe('#handleDefOrRefRequest references', () => {

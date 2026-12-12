@@ -36,6 +36,7 @@ import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import PathResolver from './PathResolver'
 import NotificationService, { Notification } from '../../notifications/NotificationService'
 import * as SymbolSearchService from '../../indexing/SymbolSearchService'
+import { canonicalFileKey } from '../../utils/CanonicalUriUtils'
 import { DocumentUri } from 'vscode-languageserver-types'
 
 class NavigationSupportProvider {
@@ -239,6 +240,18 @@ class NavigationSupportProvider {
             classdef.methodsBlocks.forEach(blockInfo => pushSymbol(blockInfo.name, SymbolKind.Method, blockInfo.range))
             classdef.enumerationsBlocks.forEach(blockInfo => pushSymbol(blockInfo.name, SymbolKind.EnumMember, blockInfo.range))
             classdef.propertiesBlocks.forEach(blockInfo => pushSymbol(blockInfo.name, SymbolKind.Property, blockInfo.range))
+
+            const fileKey = canonicalFileKey(codeInfo.uri)
+            classInfo.functionScopes.forEach(functionInfo => {
+                const proto = functionInfo.prototypeDeclaration
+                if (
+                    proto != null &&
+                    canonicalFileKey(proto.uri) === fileKey &&
+                    (functionInfo.functionScopeInfo == null || functionInfo.functionScopeInfo.parentScope !== classdef)
+                ) {
+                    pushSymbol(proto.declarationNameId.name, SymbolKind.Method, proto.range)
+                }
+            })
         }
 
         this._getAllFunctionScopesInFile(codeInfo).forEach(functionScopeInfo => pushSymbol(
@@ -279,10 +292,23 @@ class NavigationSupportProvider {
             classdef.propertiesBlocks.forEach(blockInfo => children.push(
                 DocumentSymbol.create(blockInfo.name, undefined, SymbolKind.Property, blockInfo.range, blockInfo.range)
             ))
+            const fileKey = canonicalFileKey(codeInfo.uri)
             classInfo.functionScopes.forEach(functionInfo => {
                 const functionScopeInfo = functionInfo.functionScopeInfo
                 if (functionScopeInfo != null && functionScopeInfo.parentScope === classdef) {
                     children.push(this._createFunctionDocumentSymbol(functionScopeInfo))
+                } else if (
+                    functionInfo.prototypeDeclaration != null &&
+                    canonicalFileKey(functionInfo.prototypeDeclaration.uri) === fileKey
+                ) {
+                    const proto = functionInfo.prototypeDeclaration
+                    children.push(DocumentSymbol.create(
+                        proto.declarationNameId.name,
+                        undefined,
+                        SymbolKind.Method,
+                        proto.range,
+                        proto.declarationNameId.range
+                    ))
                 }
             })
 

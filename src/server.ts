@@ -4,6 +4,7 @@ import { TextDocument } from 'vscode-languageserver-textdocument'
 import {
     DidChangeWatchedFilesNotification,
     DidChangeWatchedFilesRegistrationOptions,
+    ImplementationParams,
     InitializeParams,
     InitializeResult,
     ReferenceParams,
@@ -25,6 +26,8 @@ import FormatSupportProvider from './providers/formatting/FormatSupportProvider'
 import LintingSupportProvider from './providers/linting/LintingSupportProvider'
 import ExecuteCommandProvider, { MatlabLSCommands } from './providers/lspCommands/ExecuteCommandProvider'
 import NavigationSupportProvider from './providers/navigation/NavigationSupportProvider'
+import ImplementationProvider from './providers/navigation/ImplementationProvider'
+import { MvmExternalClassMetadataProvider } from './indexing/ClassHierarchyIndex'
 import LifecycleNotificationHelper from './lifecycle/LifecycleNotificationHelper'
 import MVM, { IMVM, MatlabMVMConnectionState } from './mvm/impl/MVM'
 import FoldingSupportProvider from './providers/folding/FoldingSupportProvider'
@@ -108,6 +111,21 @@ export async function startServer (): Promise<void> {
         workspaceIndexer,
         pathSynchronizer
     )
+    const externalClassMetadataProvider = new MvmExternalClassMetadataProvider(
+        mvm,
+        pathSynchronizer,
+        pathResolver
+    )
+    const implementationProvider = new ImplementationProvider(
+        matlabLifecycleManager,
+        fileInfoIndex,
+        indexer,
+        documentIndexer,
+        pathResolver,
+        workspaceIndexer,
+        pathSynchronizer,
+        externalClassMetadataProvider
+    )
     let supportsHierarchicalDocumentSymbols = false
     let supportsPullDiagnostics = false
     const renameSymbolProvider = new RenameSymbolProvider(matlabLifecycleManager, documentIndexer, fileInfoIndex)
@@ -154,6 +172,7 @@ export async function startServer (): Promise<void> {
                 void navigationSupportProvider.handleDocumentSymbol(textDocument.uri, documentManager, RequestType.DocumentSymbol)
             })
         } else if (state === MatlabMVMConnectionState.DISCONNECTED) {
+            externalClassMetadataProvider.invalidateCache()
             workspaceIndexer.handleMatlabDisconnected()
         }
     })
@@ -185,6 +204,7 @@ export async function startServer (): Promise<void> {
                     commands: Object.values(MatlabLSCommands)
                 },
                 foldingRangeProvider: true,
+                implementationProvider: true,
                 referencesProvider: true,
                 signatureHelpProvider: {
                     triggerCharacters: ['(', ',']
@@ -205,6 +225,10 @@ export async function startServer (): Promise<void> {
                     matlabCrossFileReferences: {
                         version: 1,
                         supportsReferenceStatus: true
+                    },
+                    matlabImplementations: {
+                        version: 1,
+                        supportsImplementationStatus: true
                     }
                 }
             }
@@ -247,6 +271,7 @@ export async function startServer (): Promise<void> {
 
         connection.onDidChangeWatchedFiles(params => {
             pathResolver.invalidateCache()
+            externalClassMetadataProvider.invalidateCache()
             void workspaceIndexer.handleDidChangeWatchedFiles(params)
         })
 
@@ -385,6 +410,7 @@ export async function startServer (): Promise<void> {
     documentManager.onDidClose(params => {
         pendingSyntheticOpenChanges.delete(params.document.uri)
         pathResolver.invalidateCache()
+        externalClassMetadataProvider.invalidateCache()
         lintingSupportProvider.handleDocumentClosed(params.document, !supportsPullDiagnostics)
         void documentIndexer.handleDocumentClosed(params.document.uri)
     })
@@ -392,6 +418,7 @@ export async function startServer (): Promise<void> {
     // Handles files saved
     documentManager.onDidSave(params => {
         pathResolver.invalidateCache()
+        externalClassMetadataProvider.invalidateCache()
         // Trigger any post-save operations
         if (mvm.isReady()) {
             const filePath = URI.parse(params.document.uri).fsPath
@@ -414,6 +441,7 @@ export async function startServer (): Promise<void> {
         }
 
         pathResolver.invalidateCache()
+        externalClassMetadataProvider.invalidateCache()
         lintingSupportProvider.notifyDocumentChanged(params.document)
         const isConnected = matlabLifecycleManager.isMatlabConnected()
         if (isConnected && !supportsPullDiagnostics) {
@@ -470,6 +498,14 @@ export async function startServer (): Promise<void> {
     /** --------------------  NAVIGATION SUPPORT   -------------------- **/
     connection.onDefinition(async params => {
         return await navigationSupportProvider.handleDefinitionRequest(params, documentManager)
+    })
+
+    connection.onImplementation(async params => {
+        return await implementationProvider.handleImplementationRequest(params, documentManager)
+    })
+
+    connection.onRequest('matlab/implementationsWithStatus', async (params: ImplementationParams) => {
+        return await implementationProvider.handleImplementationsWithStatusRequest(params, documentManager)
     })
 
     connection.onReferences(async params => {
