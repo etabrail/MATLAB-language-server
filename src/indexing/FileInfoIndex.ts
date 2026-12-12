@@ -176,6 +176,7 @@ export interface FileIndexEntry {
     codeInfo?: MatlabCodeInfo
     rawCodeInfo?: CodeInfo
     normalizedSourceText?: string
+    rawByteSha256?: string
     associatedClassKey?: string
     errorInfo?: string
 }
@@ -281,9 +282,19 @@ class FileInfoIndex {
     private readonly entriesByKey = new Map<string, FileIndexEntry>()
     private readonly classAggregatesByClassdefKey = new Map<string, ClassAggregateState>()
     private nextGeneration = 1
+    private contentRevision = 0
 
     private allocateGeneration (): number {
         return this.nextGeneration++
+    }
+
+    /**
+     * Monotonic content revision incremented synchronously on every index mutation
+     * (lifecycle change, disk invalidation, token-checked commit, non-ok mark,
+     * deletion, folder clear, or @Class aggregate rebuild/invalidation).
+     */
+    getContentRevision (): number {
+        return this.contentRevision
     }
 
     private getOrCreateEntry (uri: string, initialLifecycle: FileLifecycleState = 'closed'): FileIndexEntry {
@@ -298,6 +309,7 @@ class FileInfoIndex {
                 generation: this.allocateGeneration()
             }
             this.entriesByKey.set(canonicalKey, entry)
+            this.contentRevision++
         } else {
             entry.uri = canonicalUri
         }
@@ -319,7 +331,9 @@ class FileInfoIndex {
         const entry = this.getOrCreateEntry(uri, 'open')
         entry.lifecycleState = 'open'
         entry.openVersion = version
+        entry.rawByteSha256 = undefined
         entry.generation = this.allocateGeneration()
+        this.contentRevision++
         return {
             canonicalKey: entry.canonicalKey,
             generation: entry.generation,
@@ -335,7 +349,9 @@ class FileInfoIndex {
         const entry = this.getOrCreateEntry(uri, 'open')
         entry.lifecycleState = 'open'
         entry.openVersion = version
+        entry.rawByteSha256 = undefined
         entry.generation = this.allocateGeneration()
+        this.contentRevision++
         return {
             canonicalKey: entry.canonicalKey,
             generation: entry.generation,
@@ -353,7 +369,9 @@ class FileInfoIndex {
         entry.lifecycleState = 'closed'
         entry.openVersion = undefined
         entry.indexedOpenVersion = undefined
+        entry.rawByteSha256 = undefined
         entry.generation = this.allocateGeneration()
+        this.contentRevision++
         return {
             canonicalKey: entry.canonicalKey,
             generation: entry.generation,
@@ -374,7 +392,9 @@ class FileInfoIndex {
 
         const entry = this.getOrCreateEntry(uri, 'closed')
         entry.lifecycleState = 'closed'
+        entry.rawByteSha256 = undefined
         entry.generation = this.allocateGeneration()
+        this.contentRevision++
         return {
             canonicalKey: entry.canonicalKey,
             generation: entry.generation,
@@ -409,7 +429,8 @@ class FileInfoIndex {
         uri: string,
         rawCodeInfo: CodeInfo,
         token?: IndexWriteToken,
-        normalizedSourceText?: string
+        normalizedSourceText?: string,
+        rawByteSha256?: string
     ): MatlabCodeInfo | null {
         const canonicalKey = canonicalFileKey(uri)
         const canonicalUri = toCanonicalFileUri(uri)
@@ -453,6 +474,7 @@ class FileInfoIndex {
             if (this.shouldInvalidateClassAggregate(nextClassKey, candidateContributions, existingAggregate, lostClassdefOnReparse)) {
                 entry.rawCodeInfo = rawCodeInfo
                 entry.normalizedSourceText = normalizedSourceText
+                entry.rawByteSha256 = undefined
                 entry.status = 'error'
                 entry.errorInfo = INVALID_CLASSDEF_REASON
                 entry.codeInfo = undefined
@@ -470,6 +492,7 @@ class FileInfoIndex {
                     const memberEntry = this.entriesByKey.get(memberKey)
                     if (memberEntry != null) {
                         memberEntry.codeInfo = undefined
+                        memberEntry.rawByteSha256 = undefined
                         memberEntry.status = 'error'
                         memberEntry.errorInfo = INVALID_CLASSDEF_REASON
                     }
@@ -480,6 +503,7 @@ class FileInfoIndex {
                     this.removeContributionAndRebuildClass(previousClassKey, canonicalKey, prevWasClassdef, INVALID_CLASSDEF_REASON)
                 }
 
+                this.contentRevision++
                 return null
             }
 
@@ -489,6 +513,7 @@ class FileInfoIndex {
 
             entry.rawCodeInfo = rawCodeInfo
             entry.normalizedSourceText = normalizedSourceText
+            entry.rawByteSha256 = rawByteSha256
             entry.status = 'ok'
             entry.errorInfo = undefined
             entry.associatedClassKey = nextClassKey
@@ -515,6 +540,7 @@ class FileInfoIndex {
                 this.removeContributionAndRebuildClass(previousClassKey, canonicalKey, prevWasClassdef, INVALID_CLASSDEF_REASON)
             }
 
+            this.contentRevision++
             return parsedCodeInfo
         }
 
@@ -522,6 +548,7 @@ class FileInfoIndex {
 
         entry.rawCodeInfo = rawCodeInfo
         entry.normalizedSourceText = normalizedSourceText
+        entry.rawByteSha256 = rawByteSha256
         entry.status = 'ok'
         entry.errorInfo = undefined
         entry.associatedClassKey = undefined
@@ -537,6 +564,7 @@ class FileInfoIndex {
             this.removeContributionAndRebuildClass(canonicalKey, canonicalKey, true, INVALID_CLASSDEF_REASON)
         }
 
+        this.contentRevision++
         return parsedCodeInfo
     }
 
@@ -544,8 +572,8 @@ class FileInfoIndex {
      * Convenience wrapper for synchronous/unconditional indexing (used by unit tests
      * and non-tokenized callers).
      */
-    parseAndStoreCodeInfo (uri: string, rawCodeInfo: CodeInfo, normalizedSourceText?: string): MatlabCodeInfo {
-        const committed = this.commitCodeInfo(uri, rawCodeInfo, undefined, normalizedSourceText)
+    parseAndStoreCodeInfo (uri: string, rawCodeInfo: CodeInfo, normalizedSourceText?: string, rawByteSha256?: string): MatlabCodeInfo {
+        const committed = this.commitCodeInfo(uri, rawCodeInfo, undefined, normalizedSourceText, rawByteSha256)
         if (committed == null) {
             throw new Error(`Failed to commit code info for URI: ${uri}`)
         }
@@ -594,6 +622,7 @@ class FileInfoIndex {
         entry.codeInfo = undefined
         entry.rawCodeInfo = undefined
         entry.normalizedSourceText = undefined
+        entry.rawByteSha256 = undefined
         entry.associatedClassKey = undefined
         if (entry.lifecycleState === 'open') {
             entry.indexedOpenVersion = token?.version ?? entry.openVersion
@@ -612,6 +641,7 @@ class FileInfoIndex {
             this.removeContributionAndRebuildClass(canonicalKey, canonicalKey, true, INVALID_CLASSDEF_REASON)
         }
 
+        this.contentRevision++
         return true
     }
 
@@ -642,6 +672,7 @@ class FileInfoIndex {
             this.removeContributionAndRebuildClass(canonicalKey, canonicalKey, true, INVALID_CLASSDEF_REASON)
         }
 
+        this.contentRevision++
         return true
     }
 
@@ -711,6 +742,10 @@ class FileInfoIndex {
             )
             const invalidateReason = shouldInvalidate ? INVALID_CLASSDEF_REASON : undefined
             this.rebuildOrInvalidateClassAggregate(classKey, candidateContributions, invalidateReason)
+        }
+
+        if (removedKeys.length > 0) {
+            this.contentRevision++
         }
 
         return removedKeys
@@ -904,10 +939,12 @@ class FileInfoIndex {
                 const memberEntry = this.entriesByKey.get(memberKey)
                 if (memberEntry != null) {
                     memberEntry.codeInfo = undefined
+                    memberEntry.rawByteSha256 = undefined
                     memberEntry.status = 'error'
                     memberEntry.errorInfo = invalidateReasonIfNoClassdef
                 }
             }
+            this.contentRevision++
             return
         }
 
@@ -926,6 +963,7 @@ class FileInfoIndex {
                 memberEntry.errorInfo = undefined
             }
         }
+        this.contentRevision++
     }
 }
 

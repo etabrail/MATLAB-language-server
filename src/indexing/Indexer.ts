@@ -1,6 +1,7 @@
 // Copyright 2022 - 2026 The MathWorks, Inc.
 
 import { TextDocument } from 'vscode-languageserver-textdocument'
+import * as crypto from 'crypto'
 import * as fs from 'fs/promises'
 import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
 import FileInfoIndex, { CodeInfo, IndexWriteToken } from './FileInfoIndex'
@@ -20,6 +21,7 @@ import {
 import WorkspaceIgnoreMatcher from '../utils/WorkspaceIgnoreMatcher'
 
 export const DEFAULT_INDEX_BATCH_SIZE = 25
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/
 
 export interface DiscoveredFile {
     readonly fsPath: string
@@ -38,7 +40,12 @@ interface RawBatchFileParseResult {
     status: 'ok' | 'skippedSizeLimit' | 'error'
     codeData?: CodeInfo
     normalizedSource?: string
+    rawByteSha256?: string
     errorInfo?: string
+}
+
+export function computeRawByteSha256 (data: Buffer | string): string {
+    return crypto.createHash('sha256').update(data).digest('hex')
 }
 
 export interface BatchIndexResult {
@@ -85,7 +92,9 @@ export default class Indexer {
             }
         }
 
-        const normalizedCode = normalizeMatlabSourceText(textDocument.getText())
+        const rawText = textDocument.getText()
+        const rawByteSha256 = computeRawByteSha256(Buffer.from(rawText, 'utf8'))
+        const normalizedCode = normalizeMatlabSourceText(rawText)
         const analysisLimit = (await ConfigurationManager.getConfiguration()).maxFileSizeForAnalysis
 
         if (analysisLimit > 0 && normalizedCode.length > analysisLimit) {
@@ -108,7 +117,8 @@ export default class Indexer {
             textDocument.uri,
             parseResult.codeInfo,
             writeToken,
-            normalizedCode
+            normalizedCode,
+            rawByteSha256
         )
 
         if (committed == null) {
@@ -368,11 +378,20 @@ export default class Indexer {
                         }
                         continue
                     }
+                    if (typeof item.rawByteSha256 !== 'string' || !SHA256_HEX_RE.test(item.rawByteSha256)) {
+                        const invalidHashMsg = `Missing or malformed rawByteSha256 in batch parse result for ${file.fsPath}`
+                        const applied = this.fileInfoIndex.markFileFailed(file.uri, invalidHashMsg, token)
+                        if (applied) {
+                            failedFiles.push(file.uri)
+                        }
+                        continue
+                    }
                     const committed = this.fileInfoIndex.commitCodeInfo(
                         file.uri,
                         item.codeData,
                         token,
-                        item.normalizedSource
+                        item.normalizedSource,
+                        item.rawByteSha256
                     )
                     if (committed != null) {
                         indexedFiles.push(file.uri)
@@ -493,6 +512,7 @@ export default class Indexer {
             return { status: 'unavailable' }
         }
 
+        const rawByteSha256 = computeRawByteSha256(buffer)
         const normalizedCode = normalizeMatlabSourceText(buffer.toString('utf8'))
         const analysisLimit = (await ConfigurationManager.getConfiguration()).maxFileSizeForAnalysis
 
@@ -512,7 +532,7 @@ export default class Indexer {
                 : { status: 'stale' }
         }
 
-        const committed = this.fileInfoIndex.commitCodeInfo(uri, parseResult.codeInfo, token, normalizedCode)
+        const committed = this.fileInfoIndex.commitCodeInfo(uri, parseResult.codeInfo, token, normalizedCode, rawByteSha256)
         if (committed == null) {
             const currentEntry = this.fileInfoIndex.getEntry(uri)
             if (currentEntry != null && currentEntry.generation === token.generation && currentEntry.status === 'error') {

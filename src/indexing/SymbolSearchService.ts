@@ -12,8 +12,15 @@ import PathResolver from '../providers/navigation/PathResolver'
 import * as fs from 'fs/promises'
 import Indexer from './Indexer'
 import { isPositionWithinRange } from '../utils/PositionUtils'
-import { canonicalFileKey } from '../utils/CanonicalUriUtils'
+import { canonicalFileKey, normalizeMatlabSourceText } from '../utils/CanonicalUriUtils'
 import { areRangesEqual } from '../utils/RangeUtils'
+import {
+    EMPTY_SCOPE_IMPORT_TABLE,
+    parsePersistentDeclarations,
+    parseScopeImports,
+    ScopeImportTable,
+    SourceIndex
+} from './MatlabSourceRecovery'
 export {
     CrossFileReferencesDependencies,
     findCrossFileReferences,
@@ -85,6 +92,39 @@ export interface RefsAndDefsResult {
  * Finds local (file / @Class-scoped) references of the identifier at a particular position.
  * Used by file-local features (e.g. RenameSymbolProvider) that intentionally stay file/@Class-scoped.
  */
+function getSourceIndexForSearch (
+    uri: string,
+    fileInfoIndex: FileInfoIndex,
+    documentManager: TextDocuments<TextDocument>
+): SourceIndex | null {
+    const entry = fileInfoIndex.getEntry(uri)
+    if (entry?.normalizedSourceText != null) {
+        return new SourceIndex(entry.normalizedSourceText)
+    }
+    const targetKey = canonicalFileKey(uri)
+    const openDoc = documentManager.get(uri) ??
+        documentManager.all().find(doc => canonicalFileKey(doc.uri) === targetKey)
+    if (openDoc != null) {
+        return new SourceIndex(normalizeMatlabSourceText(openDoc.getText()))
+    }
+    return null
+}
+
+function getScopeImportsForSearch (
+    sourceIndex: SourceIndex | null | undefined,
+    scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
+    parentImports?: ScopeImportTable
+): ScopeImportTable {
+    if (sourceIndex == null) {
+        return EMPTY_SCOPE_IMPORT_TABLE
+    }
+    if (!scope.functionOrUnboundReferences.has('import') && parentImports?.hasAnyImportOrAmbiguity !== true) {
+        return EMPTY_SCOPE_IMPORT_TABLE
+    }
+    const globalScope = getGlobalScope(scope)
+    return parseScopeImports(sourceIndex, scope, globalScope.codeInfo.conditionalBlocks, parentImports, globalScope.codeInfo.uri)
+}
+
 export function findLocalReferences (
     uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>,
     requestType: RequestType
@@ -98,9 +138,10 @@ export function findLocalReferences (
     }
 
     const [scopedId, codeInfo] = refsParams
+    const sourceIndex = getSourceIndexForSearch(codeInfo.uri, fileInfoIndex, documentManager)
 
     reportTelemetry(requestType)
-    return findRefsOrDefs(scopedId, codeInfo, ResultType.References)
+    return findRefsOrDefs(scopedId, codeInfo, ResultType.References, sourceIndex)
 }
 
 /**
@@ -152,12 +193,13 @@ export async function findDefinitions (
     }
 
     const [scopedId, codeInfo] = defsParams
+    const sourceIndex = getSourceIndexForSearch(codeInfo.uri, fileInfoIndex, documentManager)
     
     reportTelemetry(requestType)
 
     // First check within the current file's (and
     // associated class info's) code data
-    const defsInCodeData: Location[] = findRefsOrDefs(scopedId, codeInfo, ResultType.Definitions)
+    const defsInCodeData: Location[] = findRefsOrDefs(scopedId, codeInfo, ResultType.Definitions, sourceIndex)
     
     if (defsInCodeData.length > 0) {
         return defsInCodeData
@@ -216,9 +258,10 @@ export function findLocalReferencesAndDefinitions (
     }
 
     const [scopedId, codeInfo] = refsAndDefsParams
+    const sourceIndex = getSourceIndexForSearch(codeInfo.uri, fileInfoIndex, documentManager)
 
     reportTelemetry(requestType)
-    return findRefsOrDefs(scopedId, codeInfo, ResultType.All)
+    return findRefsOrDefs(scopedId, codeInfo, ResultType.All, sourceIndex)
 }
 
 export function findReferencesAndDefinitions (
@@ -535,19 +578,19 @@ enum ResultType {
  * @param resultType Determines whether to return references, definitions, or both
  * @returns Locations of references, definitions, or both, depending on the {@link resultType}
  */
-function findRefsOrDefs (scopedId: ScopedReference, codeInfo: MatlabCodeInfo, resultType: ResultType.References | ResultType.Definitions): Location[]
-function findRefsOrDefs (scopedId: ScopedReference, codeInfo: MatlabCodeInfo, resultType: ResultType.All): RefsAndDefsResult
+function findRefsOrDefs (scopedId: ScopedReference, codeInfo: MatlabCodeInfo, resultType: ResultType.References | ResultType.Definitions, sourceIndex?: SourceIndex | null): Location[]
+function findRefsOrDefs (scopedId: ScopedReference, codeInfo: MatlabCodeInfo, resultType: ResultType.All, sourceIndex?: SourceIndex | null): RefsAndDefsResult
 function findRefsOrDefs (
-    scopedId: ScopedReference, codeInfo: MatlabCodeInfo, resultType: ResultType
+    scopedId: ScopedReference, codeInfo: MatlabCodeInfo, resultType: ResultType, sourceIndex: SourceIndex | null = null
 ): Location[] | RefsAndDefsResult {
     if (scopedId instanceof ClassReference) {
         return findClassRefsOrDefs(scopedId.id.name, codeInfo, resultType)
     } else if (scopedId instanceof ScopedVariableReference) {
-        return findVarSourcedRefsOrDefs(scopedId, codeInfo, resultType)
+        return findVarSourcedRefsOrDefs(scopedId, codeInfo, resultType, sourceIndex)
     } else if (scopedId instanceof ScopedFunctionOrUnboundReference) {
-        return findFunctionOrUnboundRefsOrDefs(scopedId, codeInfo, resultType)
+        return findFunctionOrUnboundRefsOrDefs(scopedId, codeInfo, resultType, sourceIndex)
     } else if (scopedId instanceof ScopedFunctionDeclarationId) {
-        return findFunctionDeclarationRefsOrDefs(scopedId, codeInfo, resultType)
+        return findFunctionDeclarationRefsOrDefs(scopedId, codeInfo, resultType, sourceIndex)
     } else if (scopedId instanceof ScopedMethodPrototypeDeclarationId) {
         return findMethodPrototypeDeclarationRefsOrDefs(scopedId, codeInfo, resultType)
     } else { // ScopedPropertyDeclarationId
@@ -707,7 +750,8 @@ function findMethodPrototypeDeclarationRefsOrDefs (
 }
 
 function findFunctionDeclarationRefsOrDefs (
-    scopedId: ScopedFunctionDeclarationId, codeInfo: MatlabCodeInfo, resultType: ResultType
+    scopedId: ScopedFunctionDeclarationId, codeInfo: MatlabCodeInfo, resultType: ResultType,
+    sourceIndex: SourceIndex | null = null
 ): Location[] | RefsAndDefsResult {
     if (scopedId.declaredFunctionScope.functionInfo.isConstructor) {
         return findClassRefsOrDefs(scopedId.id.name, codeInfo, resultType)
@@ -727,12 +771,12 @@ function findFunctionDeclarationRefsOrDefs (
         if (isMethod) {
             sweepAndAccumulateFunctionlikeReferencesEntry(
                 fileScopedRefs, codeInfo.associatedClassInfo!, scopedId.id.name, FunctionlikeType.Method,
-                scopedId.declaredFunctionScope.functionInfo.isStaticMethod
+                scopedId.declaredFunctionScope.functionInfo.isStaticMethod, sourceIndex
             )
         } else {
             sweepAndAccumulateFunctionlikeReferencesEntry(
                 fileScopedRefs, functionParentScopeToFunctionContainer(scopedId.declaredFunctionScope.parentScope),
-                scopedId.id.name, FunctionlikeType.Function
+                scopedId.id.name, FunctionlikeType.Function, false, sourceIndex
             )
         }
     }
@@ -759,7 +803,8 @@ function findFunctionDeclarationRefsOrDefs (
  * @returns Locations of references, definitions, or both, depending on the {@link resultType}
  */
 function findFunctionOrUnboundRefsOrDefs (
-    scopedId: ScopedFunctionOrUnboundReference, codeInfo: MatlabCodeInfo, resultType: ResultType
+    scopedId: ScopedFunctionOrUnboundReference, codeInfo: MatlabCodeInfo, resultType: ResultType,
+    sourceIndex: SourceIndex | null = null
 ): Location[] | RefsAndDefsResult {
     const needRefs = resultType !== ResultType.Definitions
 
@@ -767,7 +812,7 @@ function findFunctionOrUnboundRefsOrDefs (
     const defs: Location[] = []
 
     const refsOrDefsType = accumulateFunctionOrUnboundRefsOrDefsNoDefFound(
-        fileScopedRefs, defs, scopedId.scope, scopedId.id, codeInfo, false, false
+        fileScopedRefs, defs, scopedId.scope, scopedId.id, codeInfo, false, false, sourceIndex
     )
 
     return dottedFunctionlikeIdentifierNarrowCombineAndFormat(
@@ -807,27 +852,49 @@ function findFunctionOrUnboundRefsOrDefs (
 function accumulateFunctionOrUnboundRefsOrDefsNoDefFound (
     fileScopedRefs: FileScopedIdentifier[] | undefined, defs: Location[], currentScope: FunctionParentScope,
     id: FunctionOrUnboundIdentifier, codeInfo: MatlabCodeInfo, firstArgIdDeclarationFound: boolean,
-    presumedClassInstanceFound: boolean
+    presumedClassInstanceFound: boolean, sourceIndex: SourceIndex | null = null,
+    hasAmbiguousImport = false
 ): FunctionlikeType {
     if (currentScope instanceof MatlabGlobalScopeInfo) {
         return accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope(
-            fileScopedRefs, defs, currentScope, id, codeInfo, presumedClassInstanceFound
+            fileScopedRefs, defs, currentScope, id, codeInfo, presumedClassInstanceFound, sourceIndex, hasAmbiguousImport
         )
     } else if (currentScope instanceof MatlabClassdefInfo) {
         return accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope(
-            fileScopedRefs, defs, currentScope.parentScope, id, codeInfo, presumedClassInstanceFound
+            fileScopedRefs, defs, currentScope.parentScope, id, codeInfo, presumedClassInstanceFound, sourceIndex, hasAmbiguousImport
         )
     } else { // MatlabFunctionScopeInfo
+        // Explicit import or ambiguous import in this scope prevents binding to outer nested/local functions
+        const scopeImports = sourceIndex != null ? getScopeImportsForSearch(sourceIndex, currentScope) : EMPTY_SCOPE_IMPORT_TABLE
+        if (scopeImports.hasOwnAmbiguity) {
+            hasAmbiguousImport = true
+        }
+        if (scopeImports.getOwnExactByAlias().has(id.components[0].name)) {
+            if (hasAmbiguousImport) {
+                return FunctionlikeType.Unbound
+            }
+            if (fileScopedRefs) {
+                sweepAndAccumulateFunctionlikeReferencesEntry(
+                    fileScopedRefs, codeInfo.globalScopeInfo, id.components[0].name, FunctionlikeType.Unbound, false, sourceIndex
+                )
+            }
+            return FunctionlikeType.Unbound
+        }
+
         const declarationId: NamedRange | undefined =
             currentScope.functionScopes.get(id.components[0].name)?.functionScopeInfo?.declarationNameId
 
         // If the function is declared in the current scope
         if (declarationId) {
+            // Do not return a definite local/nested binding across an own or intervening ambiguous import
+            if (hasAmbiguousImport) {
+                return FunctionlikeType.Unbound
+            }
             defs.push(Location.create(codeInfo.uri, declarationId.range))
 
             if (fileScopedRefs) {
                 sweepAndAccumulateFunctionlikeReferencesEntry(
-                    fileScopedRefs, currentScope, id.components[0].name, FunctionlikeType.Function
+                    fileScopedRefs, currentScope, id.components[0].name, FunctionlikeType.Function, false, sourceIndex
                 )
             }
 
@@ -863,7 +930,7 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFound (
             }
 
             return accumulateFunctionOrUnboundRefsOrDefsNoDefFound(
-                fileScopedRefs, defs, currentScope.parentScope, id, codeInfo, firstArgIdDeclarationFound, presumedClassInstanceFound
+                fileScopedRefs, defs, currentScope.parentScope, id, codeInfo, firstArgIdDeclarationFound, presumedClassInstanceFound, sourceIndex, hasAmbiguousImport
             )
         }
     }
@@ -875,10 +942,21 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFound (
  */
 function accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope (
     fileScopedRefs: FileScopedIdentifier[] | undefined, defs: Location[], currentScope: MatlabGlobalScopeInfo,
-    id: FunctionOrUnboundIdentifier, codeInfo: MatlabCodeInfo, presumedClassInstanceFound: boolean
+    id: FunctionOrUnboundIdentifier, codeInfo: MatlabCodeInfo, presumedClassInstanceFound: boolean,
+    sourceIndex: SourceIndex | null = null, hasAmbiguousImport = false
 ): FunctionlikeType {
-    const declarationId: NamedRange | undefined =
-        currentScope.functionScopes.get(id.components[0].name)?.functionScopeInfo?.declarationNameId
+    const globalImports = sourceIndex != null ? getScopeImportsForSearch(sourceIndex, currentScope) : EMPTY_SCOPE_IMPORT_TABLE
+    if (globalImports.hasOwnAmbiguity) {
+        hasAmbiguousImport = true
+    }
+    if (hasAmbiguousImport) {
+        // Do not bind to file-local functions or treat as definite local references/rename edits across ambiguity
+        return FunctionlikeType.Unbound
+    }
+    const shadowedByGlobalExplicitImport = globalImports.getOwnExactByAlias().has(id.components[0].name)
+    const declarationId: NamedRange | undefined = shadowedByGlobalExplicitImport
+        ? undefined
+        : currentScope.functionScopes.get(id.components[0].name)?.functionScopeInfo?.declarationNameId
     
     let sweepFunctionlikeType: FunctionlikeType
     
@@ -912,7 +990,7 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope (
         sweepAndAccumulateFunctionlikeReferencesEntry(
             fileScopedRefs,
             sweepFunctionlikeType === FunctionlikeType.Method ? codeInfo.associatedClassInfo! : currentScope,
-            id.components[0].name, sweepFunctionlikeType, false
+            id.components[0].name, sweepFunctionlikeType, false, sourceIndex
         )
     }
 
@@ -938,9 +1016,10 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope (
  * @returns Locations of references, definitions, or both, depending on the {@link resultType}
  */
 function findVarSourcedRefsOrDefs (
-    scopedId: ScopedVariableReference, codeInfo: MatlabCodeInfo, resultType: ResultType
+    scopedId: ScopedVariableReference, codeInfo: MatlabCodeInfo, resultType: ResultType,
+    sourceIndex: SourceIndex | null = null
 ): Location[] | RefsAndDefsResult {
-    const rawResult: VarSourcedRefsOrDefs = findVarSourcedRefsOrDefsHelper(scopedId, codeInfo, resultType)
+    const rawResult: VarSourcedRefsOrDefs = findVarSourcedRefsOrDefsHelper(scopedId, codeInfo, resultType, sourceIndex)
 
     switch (rawResult.type) {
         case VarSourcedReferenceType.Method:
@@ -1017,7 +1096,8 @@ type VarSourcedRefsOrDefs =
  *     the declaration, should be added as a reference/definition by the caller if needed.
  */
 function findVarSourcedRefsOrDefsHelper (
-    scopedId: ScopedVariableReference, codeInfo: MatlabCodeInfo, resultType: ResultType
+    scopedId: ScopedVariableReference, codeInfo: MatlabCodeInfo, resultType: ResultType,
+    sourceIndex: SourceIndex | null = null
 ): VarSourcedRefsOrDefs {
     const needRefs = resultType !== ResultType.Definitions
 
@@ -1033,7 +1113,7 @@ function findVarSourcedRefsOrDefsHelper (
 
     if (scopedId.scope instanceof MatlabGlobalScopeInfo) {
         if (scopedId.scope.globals.has(firstComponentName)) {
-            return getGlobalVarRefsOrDefs(codeInfo, firstComponentName, needRefs, needDefsVariableOrProperty)
+            return getGlobalVarRefsOrDefs(codeInfo, firstComponentName, needRefs, needDefsVariableOrProperty, sourceIndex)
         } else {
             return getScriptLevelVarRefsOrDefs(
                 scopedId.scope, firstComponentName, codeInfo.uri, needRefs, needDefsVariableOrProperty
@@ -1081,7 +1161,7 @@ function findVarSourcedRefsOrDefsHelper (
                 }
                 
                 if (currentScope.globals.has(firstComponentName)) {
-                    return getGlobalVarRefsOrDefs(codeInfo, firstComponentName, needRefs, needDefsVariableOrProperty)
+                    return getGlobalVarRefsOrDefs(codeInfo, firstComponentName, needRefs, needDefsVariableOrProperty, sourceIndex)
                 }
 
                 // If the variable is declared as a function parameter
@@ -1094,13 +1174,22 @@ function findVarSourcedRefsOrDefsHelper (
                 break
             }
 
+            const isPersistentHere = sourceIndex != null &&
+                parsePersistentDeclarations(sourceIndex, currentScope).has(firstComponentName)
+            if (isPersistentHere) {
+                // Persistent variables are strictly owned by their declaring function
+                // (never binding to an outer function's same-named variable).
+                sweepSourceScope = currentScope
+                break
+            }
+
             if ((currentScope.variables.get(firstComponentName)?.definitions.length ?? 0) > 0) {
                 sweepSourceScope = currentScope
             }
         }
 
         return getVarRefsOrDefsFromFunctionSweep(
-            sweepSourceScope, firstComponentName, codeInfo.uri, needRefs, needDefsVariableOrProperty
+            sweepSourceScope, firstComponentName, codeInfo.uri, needRefs, needDefsVariableOrProperty, sourceIndex
         )
     }
 }
@@ -1213,12 +1302,12 @@ function getScriptLevelVarRefsOrDefs (
  */
 function getVarRefsOrDefsFromFunctionSweep (
     sweepSourceScope: MatlabFunctionScopeInfo, firstComponentName: string, uri: string, needRefs: boolean,
-    needDefs: boolean
+    needDefs: boolean, sourceIndex: SourceIndex | null = null
 ): VarSourcedVariableRefsOrDefs {
     const fileScopedRefs: FileScopedIdentifier[] | undefined = needRefs ? [] : undefined
     const fileScopedDefs: FileScopedIdentifier[] | undefined = needDefs ? [] : undefined
 
-    sweepAndAccumulateVarRefsOrDefs(fileScopedRefs, fileScopedDefs, sweepSourceScope, firstComponentName, uri)
+    sweepAndAccumulateVarRefsOrDefs(fileScopedRefs, fileScopedDefs, sweepSourceScope, firstComponentName, uri, sourceIndex)
 
     return {
         type: VarSourcedReferenceType.Variable,
@@ -1240,13 +1329,14 @@ function getVarRefsOrDefsFromFunctionSweep (
  * @returns Information about the variable's references and/or definitions
  */
 function getGlobalVarRefsOrDefs (
-    codeInfo: MatlabCodeInfo, firstComponentName: string, needRefs: boolean, needDefs: boolean
+    codeInfo: MatlabCodeInfo, firstComponentName: string, needRefs: boolean, needDefs: boolean,
+    sourceIndex: SourceIndex | null = null
 ): VarSourcedVariableRefsOrDefs {
     const fileScopedRefs: FileScopedIdentifier[] | undefined = needRefs ? [] : undefined
     const fileScopedDefs: FileScopedIdentifier[] | undefined = needDefs ? [] : undefined
 
     sweepAndAccumulateGlobalVarRefsOrDefs(
-        fileScopedRefs, fileScopedDefs, codeInfo.globalScopeInfo, firstComponentName, codeInfo.uri, false
+        fileScopedRefs, fileScopedDefs, codeInfo.globalScopeInfo, firstComponentName, codeInfo.uri, false, sourceIndex
     )
 
     return {
@@ -1274,15 +1364,44 @@ function getGlobalVarRefsOrDefs (
  */
 function sweepAndAccumulateVarRefsOrDefs (
     refs: FileScopedIdentifier[] | undefined, defs: FileScopedIdentifier[] | undefined, scope: MatlabFunctionScopeInfo,
-    firstComponentName: string, uri: string
+    firstComponentName: string, uri: string, sourceIndex: SourceIndex | null = null
 ): void {
     refs?.push(...getFileScopedReferencesForFirstComponentName(scope.variables, firstComponentName, uri))
     defs?.push(...getFileScopedVariableDefinitionsForFirstComponentName(scope.variables, firstComponentName, uri))
 
+    if (sourceIndex != null) {
+        const persistentRanges = parsePersistentDeclarations(sourceIndex, scope).get(firstComponentName)
+        if (persistentRanges != null) {
+            for (const pRange of persistentRanges) {
+                const persistentId: FileScopedIdentifier = {
+                    identifier: {
+                        name: firstComponentName,
+                        range: pRange,
+                        components: [{ name: firstComponentName, range: pRange }]
+                    },
+                    uri
+                }
+                if (defs != null && !defs.some(existing => existing.uri === uri && areRangesEqual(existing.identifier.range, pRange))) {
+                    defs.push(persistentId)
+                }
+                if (refs != null && !refs.some(existing => existing.uri === uri && areRangesEqual(existing.identifier.range, pRange))) {
+                    refs.push(persistentId)
+                }
+            }
+        }
+    }
+
     for (const nestedFunction of scope.functionScopes.values()) {
         const nestedFunctionScope = nestedFunction.functionScopeInfo
-        if (nestedFunctionScope && !functionScopeHasShadowingDeclaration(nestedFunctionScope, firstComponentName, true)) {
-            sweepAndAccumulateVarRefsOrDefs(refs, defs, nestedFunctionScope, firstComponentName, uri)
+        const nestedShadowsViaPersistent = nestedFunctionScope != null &&
+            sourceIndex != null &&
+            parsePersistentDeclarations(sourceIndex, nestedFunctionScope).has(firstComponentName)
+        if (
+            nestedFunctionScope &&
+            !functionScopeHasShadowingDeclaration(nestedFunctionScope, firstComponentName, true) &&
+            !nestedShadowsViaPersistent
+        ) {
+            sweepAndAccumulateVarRefsOrDefs(refs, defs, nestedFunctionScope, firstComponentName, uri, sourceIndex)
         }
     }
 }
@@ -1308,7 +1427,8 @@ function sweepAndAccumulateVarRefsOrDefs (
  */
 function sweepAndAccumulateGlobalVarRefsOrDefs (
     refs: FileScopedIdentifier[] | undefined, defs: FileScopedIdentifier[] | undefined, scope: FunctionContainer,
-    firstComponentName: string, uri: string, declaredGlobalInFunction: boolean
+    firstComponentName: string, uri: string, declaredGlobalInFunction: boolean,
+    sourceIndex: SourceIndex | null = null
 ): void {
     if (scope instanceof MatlabGlobalScopeInfo) {
         if (scope.globals.has(firstComponentName)) {
@@ -1318,7 +1438,7 @@ function sweepAndAccumulateGlobalVarRefsOrDefs (
 
         if (scope.classScope) {
             sweepAndAccumulateGlobalVarRefsOrDefs(
-                refs, defs, scope.classScope, firstComponentName, uri, declaredGlobalInFunction
+                refs, defs, scope.classScope, firstComponentName, uri, declaredGlobalInFunction, sourceIndex
             )
         }
     } else if (scope instanceof MatlabFunctionScopeInfo) {
@@ -1327,11 +1447,11 @@ function sweepAndAccumulateGlobalVarRefsOrDefs (
                 declaredGlobalInFunction = true
             }
         } else {
-            // It is not possible to declare a variable global
-            // in a function, shadow it with a nested function
-            // parameter, and then declare it global again in
-            // a subsequent nested function
-            if (functionScopeHasShadowingDeclaration(scope, firstComponentName, false)
+            // Stop before collecting or descending if nested function shadows inherited global
+            // via function parameter OR a local `persistent` declaration without re-declaring it global here.
+            const shadowsViaPersistent = sourceIndex != null &&
+                parsePersistentDeclarations(sourceIndex, scope).has(firstComponentName)
+            if ((functionScopeHasShadowingDeclaration(scope, firstComponentName, false) || shadowsViaPersistent)
                 && !scope.globals.has(firstComponentName))
             {
                 return
@@ -1348,7 +1468,7 @@ function sweepAndAccumulateGlobalVarRefsOrDefs (
     for (const functionInfo of scope.functionScopes.values()) {
         if (functionInfo.functionScopeInfo) {
             sweepAndAccumulateGlobalVarRefsOrDefs(
-                refs, defs, functionInfo.functionScopeInfo, firstComponentName, uri, declaredGlobalInFunction
+                refs, defs, functionInfo.functionScopeInfo, firstComponentName, uri, declaredGlobalInFunction, sourceIndex
             )
         }
     }
@@ -1516,7 +1636,7 @@ type FunctionlikeTypeParams =
  */
 function sweepAndAccumulateFunctionlikeReferencesEntry (
     fileScopedRefs: FileScopedIdentifier[], scope: FunctionContainer, idFirstComponentName: string,
-    functionlikeType: FunctionlikeType, isStaticMethod?: boolean
+    functionlikeType: FunctionlikeType, isStaticMethod?: boolean, sourceIndex: SourceIndex | null = null
 ): void {
     let tp: FunctionlikeTypeParams
 
@@ -1544,11 +1664,11 @@ function sweepAndAccumulateFunctionlikeReferencesEntry (
     }
 
     if (scope instanceof MatlabGlobalScopeInfo) {
-        sweepAndAccumulateFunctionlikeReferencesGlobalScope(fileScopedRefs, scope, idFirstComponentName, tp)
+        sweepAndAccumulateFunctionlikeReferencesGlobalScope(fileScopedRefs, scope, idFirstComponentName, tp, sourceIndex)
     } else if (scope instanceof MatlabFunctionScopeInfo) {
-        sweepAndAccumulateFunctionlikeReferencesFunctionScope(fileScopedRefs, scope, idFirstComponentName, tp)
+        sweepAndAccumulateFunctionlikeReferencesFunctionScope(fileScopedRefs, scope, idFirstComponentName, tp, sourceIndex)
     } else { // MatlabClassInfo
-        sweepAndAccumulateFunctionlikeReferencesClass(fileScopedRefs, scope, idFirstComponentName, tp)
+        sweepAndAccumulateFunctionlikeReferencesClass(fileScopedRefs, scope, idFirstComponentName, tp, sourceIndex)
     }
 }
 
@@ -1565,7 +1685,7 @@ function sweepAndAccumulateFunctionlikeReferencesEntry (
  */
 function sweepAndAccumulateFunctionlikeReferencesGlobalScope (
     fileScopedRefs: FileScopedIdentifier[], scope: MatlabGlobalScopeInfo, idFirstComponentName: string,
-    tp: FunctionlikeTypeParams
+    tp: FunctionlikeTypeParams, sourceIndex: SourceIndex | null = null
 ): void {
     if (tp.type === FunctionlikeType.Unbound) {
         const potentialShadowingMethod =
@@ -1579,16 +1699,25 @@ function sweepAndAccumulateFunctionlikeReferencesGlobalScope (
     }
 
     const scopeUri = getUri(scope)
-    fileScopedRefs.push(
-        ...getFileScopedReferencesForFirstComponentName(
-            scope.functionOrUnboundReferences, idFirstComponentName, scopeUri
+    const globalImports = tp.type === FunctionlikeType.Function && sourceIndex != null
+        ? getScopeImportsForSearch(sourceIndex, scope)
+        : EMPTY_SCOPE_IMPORT_TABLE
+    const globalImportPreventsLocalMatch = globalImports.getOwnExactByAlias().has(idFirstComponentName) ||
+        globalImports.hasOwnAmbiguity
+
+    if (!globalImportPreventsLocalMatch) {
+        fileScopedRefs.push(
+            ...getFileScopedReferencesForFirstComponentName(
+                scope.functionOrUnboundReferences, idFirstComponentName, scopeUri
+            )
         )
-    )
+    }
 
     if (scope.classScope) {
         sweepAndAccumulateFunctionlikeReferencesClass(
             fileScopedRefs, scope.classScope, idFirstComponentName,
-            tp.type === FunctionlikeType.Function ? {...tp, initialCall: false} : {...tp}
+            tp.type === FunctionlikeType.Function ? {...tp, initialCall: false} : {...tp},
+            sourceIndex
         )
     }
 
@@ -1596,7 +1725,8 @@ function sweepAndAccumulateFunctionlikeReferencesGlobalScope (
         if (functionInfo.functionScopeInfo) {
             sweepAndAccumulateFunctionlikeReferencesFunctionScope(
                 fileScopedRefs, functionInfo.functionScopeInfo, idFirstComponentName,
-                tp.type === FunctionlikeType.Function ? {...tp, initialCall: false} : {...tp}
+                tp.type === FunctionlikeType.Function ? {...tp, initialCall: false} : {...tp},
+                sourceIndex
             )
         }
     }
@@ -1614,7 +1744,7 @@ function sweepAndAccumulateFunctionlikeReferencesGlobalScope (
  */
 function sweepAndAccumulateFunctionlikeReferencesFunctionScope (
     fileScopedRefs: FileScopedIdentifier[], scope: MatlabFunctionScopeInfo, idFirstComponentName: string,
-    tp: FunctionlikeTypeParams
+    tp: FunctionlikeTypeParams, sourceIndex: SourceIndex | null = null, parentImports?: ScopeImportTable
 ): void {
     // Check shadowing
     if (scope.functionScopes.has(idFirstComponentName)) {
@@ -1623,6 +1753,18 @@ function sweepAndAccumulateFunctionlikeReferencesFunctionScope (
         }
         if (tp.type === FunctionlikeType.Method) {
             tp.skipFunctionSyntaxReferences = true
+        }
+    }
+
+    // Explicit `import` or ambiguous `import` prevents definite local/nested function matching
+    let scopeImports: ScopeImportTable | undefined
+    if (tp.type === FunctionlikeType.Function && sourceIndex != null) {
+        scopeImports = getScopeImportsForSearch(sourceIndex, scope, parentImports)
+        if (scopeImports.hasOwnAmbiguity) {
+            return
+        }
+        if (!tp.initialCall && scopeImports.getOwnExactByAlias().has(idFirstComponentName)) {
+            return
         }
     }
 
@@ -1683,7 +1825,8 @@ function sweepAndAccumulateFunctionlikeReferencesFunctionScope (
         if (nestedFunction.functionScopeInfo) {
             sweepAndAccumulateFunctionlikeReferencesFunctionScope(
                 fileScopedRefs, nestedFunction.functionScopeInfo, idFirstComponentName,
-                tp.type === FunctionlikeType.Function ? {...tp, initialCall: false} : {...tp}
+                tp.type === FunctionlikeType.Function ? {...tp, initialCall: false} : {...tp},
+                sourceIndex, scopeImports
             )
         }
     }
@@ -1701,7 +1844,7 @@ function sweepAndAccumulateFunctionlikeReferencesFunctionScope (
  */
 function sweepAndAccumulateFunctionlikeReferencesClass (
     fileScopedRefs: FileScopedIdentifier[], scope: MatlabClassInfo, idFirstComponentName: string,
-    tp: FunctionlikeTypeParams
+    tp: FunctionlikeTypeParams, sourceIndex: SourceIndex | null = null
 ): void {
     for (const method of scope.functionScopes.values()) {
         const methodFunctionScopeInfo: MatlabFunctionScopeInfo | undefined = method.functionScopeInfo
@@ -1728,7 +1871,7 @@ function sweepAndAccumulateFunctionlikeReferencesClass (
             }
 
             sweepAndAccumulateFunctionlikeReferencesFunctionScope(
-                fileScopedRefs, methodFunctionScopeInfo, idFirstComponentName, {...tp}
+                fileScopedRefs, methodFunctionScopeInfo, idFirstComponentName, {...tp}, sourceIndex
             )
         }
     }

@@ -14,7 +14,7 @@ import ClientCapabilitiesManager from '../../src/lifecycle/ClientCapabilitiesMan
 import ConfigurationManager, { ConnectionTiming, Settings } from '../../src/lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
-import Indexer from '../../src/indexing/Indexer'
+import Indexer, { computeRawByteSha256 } from '../../src/indexing/Indexer'
 import DocumentIndexer from '../../src/indexing/DocumentIndexer'
 import WorkspaceIndexer from '../../src/indexing/WorkspaceIndexer'
 import { canonicalFileKey } from '../../src/utils/CanonicalUriUtils'
@@ -203,7 +203,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                     filePath: fp,
                     status: 'ok',
                     codeData: createRawCodeInfo(path.basename(fp, '.m')),
-                    normalizedSource: `function ${path.basename(fp, '.m')}()\nend\n`
+                    normalizedSource: `function ${path.basename(fp, '.m')}()\nend\n`,
+                    rawByteSha256: computeRawByteSha256(`function ${path.basename(fp, '.m')}()\nend\n`)
                 })))]
             }
         })
@@ -241,7 +242,7 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                 result: [makeMdaCell(filePaths.map(fp => {
                     const name = path.basename(fp)
                     if (name === 'good.m') {
-                        return { filePath: fp, status: 'ok', codeData: createRawCodeInfo('good'), normalizedSource: 'function good()\nend\n' }
+                        return { filePath: fp, status: 'ok', codeData: createRawCodeInfo('good'), normalizedSource: 'function good()\nend\n', rawByteSha256: computeRawByteSha256('function good()\nend\n') }
                     }
                     if (name === 'huge.m') {
                         return { filePath: fp, status: 'skippedSizeLimit', errorInfo: 'exceeded limit' }
@@ -284,7 +285,7 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
             const fp = args[0].mwdata[0]
             return new Promise(resolve => {
                 resolveBatch = () => resolve({
-                    result: [makeMdaCell([{ filePath: fp, status: 'ok', codeData: createRawCodeInfo('only'), normalizedSource: 'function only()\nend\n' }])]
+                    result: [makeMdaCell([{ filePath: fp, status: 'ok', codeData: createRawCodeInfo('only'), normalizedSource: 'function only()\nend\n', rawByteSha256: computeRawByteSha256('function only()\nend\n') }])]
                 })
             })
         })
@@ -318,7 +319,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                         filePath: fp,
                         status: 'ok',
                         codeData: createRawCodeInfo(path.basename(fp, '.m')),
-                        normalizedSource: `function ${path.basename(fp, '.m')}()\nend\n`
+                        normalizedSource: `function ${path.basename(fp, '.m')}()\nend\n`,
+                        rawByteSha256: computeRawByteSha256(`function ${path.basename(fp, '.m')}()\nend\n`)
                     })))]
                 }
             }
@@ -404,7 +406,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                 filePath: fp,
                 status: 'ok',
                 codeData: createRawCodeInfo(path.basename(fp, '.m')),
-                normalizedSource: `function ${path.basename(fp, '.m')}()\nend\n`
+                normalizedSource: `function ${path.basename(fp, '.m')}()\nend\n`,
+                rawByteSha256: computeRawByteSha256(`function ${path.basename(fp, '.m')}()\nend\n`)
             })))]
         }))
 
@@ -484,7 +487,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                 filePath: fp,
                 status: 'ok',
                 codeData: createRawCodeInfo(path.basename(fp, '.m')),
-                normalizedSource: 'function a()\nend\n'
+                normalizedSource: 'function a()\nend\n',
+                rawByteSha256: computeRawByteSha256('function a()\nend\n')
             })))]
         }))
 
@@ -527,7 +531,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                         filePath: fp,
                         status: 'ok',
                         codeData: createRawCodeInfo('good'),
-                        normalizedSource: 'function good()\nend\n'
+                        normalizedSource: 'function good()\nend\n',
+                        rawByteSha256: computeRawByteSha256('function good()\nend\n')
                     })))]
                 }
             }
@@ -592,7 +597,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                 filePath: fp,
                 status: 'ok',
                 codeData: createRawCodeInfo('a'),
-                normalizedSource: 'function a()\nend\n'
+                normalizedSource: 'function a()\nend\n',
+                rawByteSha256: computeRawByteSha256('function a()\nend\n')
             })))]
         }))
 
@@ -689,7 +695,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                                 filePath: fp,
                                 status: 'ok',
                                 codeData: helperRaw,
-                                normalizedSource: 'function helper()\nend\n'
+                                normalizedSource: 'function helper()\nend\n',
+                                rawByteSha256: computeRawByteSha256('function helper()\nend\n')
                             })))]
                         })
                     })
@@ -699,7 +706,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                         filePath: fp,
                         status: 'ok',
                         codeData: helperRaw,
-                        normalizedSource: 'function helper()\nend\n'
+                        normalizedSource: 'function helper()\nend\n',
+                        rawByteSha256: computeRawByteSha256('function helper()\nend\n')
                     })))]
                 })
             }
@@ -737,7 +745,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                         filePath: fp,
                         status: 'ok',
                         codeData: createRawCodeInfo('reopen_race'),
-                        normalizedSource: 'function reopen_race()\nend\n'
+                        normalizedSource: 'function reopen_race()\nend\n',
+                        rawByteSha256: computeRawByteSha256('function reopen_race()\nend\n')
                     })))]
                 }
             }
@@ -784,7 +793,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                         filePath: args[0].mwdata[0],
                         status: 'ok',
                         codeData: createRawCodeInfo('parity'),
-                        normalizedSource: expectedNormalized
+                        normalizedSource: expectedNormalized,
+                        rawByteSha256: computeRawByteSha256(rawBytes)
                     }])]
                 }
             }
@@ -820,7 +830,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                             filePath: fp,
                             status: 'ok',
                             codeData: createRawCodeInfo('slow_late'),
-                            normalizedSource: 'function slow_late()\nend\n'
+                            normalizedSource: 'function slow_late()\nend\n',
+                            rawByteSha256: computeRawByteSha256('function slow_late()\nend\n')
                         }])]
                     })
                 })
@@ -830,7 +841,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                     filePath: fp,
                     status: 'ok',
                     codeData: createRawCodeInfo('slow_fresh'),
-                    normalizedSource: 'function slow_fresh()\nend\n'
+                    normalizedSource: 'function slow_fresh()\nend\n',
+                    rawByteSha256: computeRawByteSha256('function slow_fresh()\nend\n')
                 }])]
             })
         })
@@ -871,7 +883,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                             filePath: fp,
                             status: 'ok',
                             codeData: createRawCodeInfo('race_v1'),
-                            normalizedSource: 'function race_v1()\nend\n'
+                            normalizedSource: 'function race_v1()\nend\n',
+                            rawByteSha256: computeRawByteSha256('function race_v1()\nend\n')
                         }])]
                     })
                 })
@@ -881,7 +894,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                     filePath: fp,
                     status: 'ok',
                     codeData: createRawCodeInfo('race_v2'),
-                    normalizedSource: 'function race_v2()\nend\n'
+                    normalizedSource: 'function race_v2()\nend\n',
+                    rawByteSha256: computeRawByteSha256('function race_v2()\nend\n')
                 }])]
             })
         })
@@ -918,9 +932,9 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
         mockMvm.feval.callsFake(async (_fn: string, _nargout: number, args: any[]) => ({
             result: [makeMdaCell(args[0].mwdata.map((fp: string) => {
                 if (path.basename(fp) === 'empty.m') {
-                    return { filePath: fp, status: 'ok', codeData: createRawCodeInfo('empty'), normalizedSource: '' }
+                    return { filePath: fp, status: 'ok', codeData: createRawCodeInfo('empty'), normalizedSource: '', rawByteSha256: computeRawByteSha256('') }
                 }
-                return { filePath: fp, status: 'ok', codeData: createRawCodeInfo('missing_src') }
+                return { filePath: fp, status: 'ok', codeData: createRawCodeInfo('missing_src'), rawByteSha256: computeRawByteSha256('function missing_src()\nend\n') }
             }))]
         }))
 
@@ -944,7 +958,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                 filePath: fp,
                 status: 'ok',
                 codeData: createRawCodeInfo('helper'),
-                normalizedSource: 'function helper()\nend\n'
+                normalizedSource: 'function helper()\nend\n',
+                rawByteSha256: computeRawByteSha256('function helper()\nend\n')
             })))]
         }))
 
@@ -981,7 +996,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                 filePath: fp,
                 status: 'ok',
                 codeData: createRawCodeInfo('a'),
-                normalizedSource: 'function a()\nend\n'
+                normalizedSource: 'function a()\nend\n',
+                rawByteSha256: computeRawByteSha256('function a()\nend\n')
             })))]
         }))
 
@@ -1018,7 +1034,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                         filePath: fp,
                         status: 'ok',
                         codeData: createRawCodeInfo(path.basename(fp, '.m')),
-                        normalizedSource: 'function x()\nend\n'
+                        normalizedSource: 'function x()\nend\n',
+                        rawByteSha256: computeRawByteSha256('function x()\nend\n')
                     })))]
                 }
             }
@@ -1119,7 +1136,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                                 filePath: fp,
                                 status: 'ok',
                                 codeData: path.basename(fp) === 'CycleClass.m' ? classdefRaw : createRawCodeInfo(path.basename(fp, '.m')),
-                                normalizedSource: `function ${path.basename(fp, '.m')}()\nend\n`
+                                normalizedSource: `function ${path.basename(fp, '.m')}()\nend\n`,
+                                rawByteSha256: computeRawByteSha256(`function ${path.basename(fp, '.m')}()\nend\n`)
                             })))]
                         })
                     })
@@ -1252,7 +1270,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                             filePath: fp,
                             status: 'ok',
                             codeData: createRawCodeInfo('v1_late'),
-                            normalizedSource: 'function v1_late()\nend\n'
+                            normalizedSource: 'function v1_late()\nend\n',
+                            rawByteSha256: computeRawByteSha256('function v1_late()\nend\n')
                         }])]
                     })
                 })
@@ -1263,7 +1282,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                         filePath: fp,
                         status: 'ok',
                         codeData: createRawCodeInfo('v2_retry'),
-                        normalizedSource: 'function v2_retry()\nend\n'
+                        normalizedSource: 'function v2_retry()\nend\n',
+                        rawByteSha256: computeRawByteSha256('function v2_retry()\nend\n')
                     }])]
                 })
             })
@@ -1343,7 +1363,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                             filePath: filePaths[0],
                             status: 'ok',
                             codeData: classdefRaw,
-                            normalizedSource: 'classdef CloseCycle\nend\n'
+                            normalizedSource: 'classdef CloseCycle\nend\n',
+                            rawByteSha256: computeRawByteSha256('classdef CloseCycle\nend\n')
                         }])]
                     })
                 }
@@ -1355,7 +1376,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                                 filePath: fp,
                                 status: 'ok',
                                 codeData: path.basename(fp) === 'CloseCycle.m' ? classdefRaw : createRawCodeInfo('helper'),
-                                normalizedSource: path.basename(fp) === 'CloseCycle.m' ? 'classdef CloseCycle\nend\n' : 'function helper()\nend\n'
+                                normalizedSource: path.basename(fp) === 'CloseCycle.m' ? 'classdef CloseCycle\nend\n' : 'function helper()\nend\n',
+                                rawByteSha256: computeRawByteSha256(path.basename(fp) === 'CloseCycle.m' ? 'classdef CloseCycle\nend\n' : 'function helper()\nend\n')
                             })))]
                         })
                     })
@@ -1365,7 +1387,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                         filePath: fp,
                         status: 'ok',
                         codeData: path.basename(fp) === 'CloseCycle.m' ? classdefRaw : createRawCodeInfo('helper'),
-                        normalizedSource: path.basename(fp) === 'CloseCycle.m' ? 'classdef CloseCycle\nend\n' : 'function helper()\nend\n'
+                        normalizedSource: path.basename(fp) === 'CloseCycle.m' ? 'classdef CloseCycle\nend\n' : 'function helper()\nend\n',
+                        rawByteSha256: computeRawByteSha256(path.basename(fp) === 'CloseCycle.m' ? 'classdef CloseCycle\nend\n' : 'function helper()\nend\n')
                     })))]
                 })
             }
@@ -1419,7 +1442,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                             filePath: fp,
                             status: 'ok',
                             codeData: createRawCodeInfo(path.basename(fp, '.m')),
-                            normalizedSource: 'function x()\nend\n'
+                            normalizedSource: 'function x()\nend\n',
+                            rawByteSha256: computeRawByteSha256('function x()\nend\n')
                         })))]
                     })
                 })
@@ -1430,7 +1454,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                         filePath: fp,
                         status: 'ok',
                         codeData: createRawCodeInfo(path.basename(fp, '.m')),
-                        normalizedSource: 'function x()\nend\n'
+                        normalizedSource: 'function x()\nend\n',
+                        rawByteSha256: computeRawByteSha256('function x()\nend\n')
                     })))]
                 })
             })
@@ -1548,7 +1573,8 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                         filePath: fp,
                         status: 'ok',
                         codeData: path.basename(fp) === 'CloseStandalone.m' ? classdefRaw : helperRaw,
-                        normalizedSource: path.basename(fp) === 'CloseStandalone.m' ? 'classdef CloseStandalone\nend\n' : 'function helper()\nend\n'
+                        normalizedSource: path.basename(fp) === 'CloseStandalone.m' ? 'classdef CloseStandalone\nend\n' : 'function helper()\nend\n',
+                        rawByteSha256: computeRawByteSha256(path.basename(fp) === 'CloseStandalone.m' ? 'classdef CloseStandalone\nend\n' : 'function helper()\nend\n')
                     })))]
                 }
             }

@@ -27,9 +27,11 @@ import { MatlabConnection } from '../../src/lifecycle/MatlabCommunicationManager
 import {
     CrossFileReferencesDependencies,
     findCrossFileReferences,
+    findLocalReferencesAndDefinitions,
     ReferencesWithStatusResult,
     RequestType
 } from '../../src/indexing/SymbolSearchService'
+import { inspectTargetLocally } from '../../src/indexing/CrossFileReferenceEngine'
 import { canonicalFileKey, toCanonicalFileUri } from '../../src/utils/CanonicalUriUtils'
 import ClientConnection from '../../src/ClientConnection'
 import getMockConnection from '../mocks/Connection.mock'
@@ -621,7 +623,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         ])
     })
 
-    it('resolves scoped imports independently across same-directory files, honors clear import, and downgrades conditional/functional/nested imports to partial', async () => {
+    it('resolves scoped imports independently across same-directory files, treats clear import as ambiguous, and downgrades conditional imports to partial', async () => {
         const h = createHarness()
 
         const fnAUri = h.addFile(
@@ -653,12 +655,11 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             'function sharedFn()\nend\n'
         )
 
-        // callerA: exact import + clear import
+        // callerA: clean whole-body exact import (including a call BEFORE the import!)
         const callerASrc = [
             'function callerA()',
-            '    import pkgA.sharedFn',
             '    sharedFn();',
-            '    clear import',
+            '    import pkgA.sharedFn',
             '    sharedFn();',
             'end'
         ].join('\n')
@@ -670,12 +671,11 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                     variableReferences: [],
                     functionOrUnboundReferences: [],
                     globals: [],
-                    functionScopes: [makeFn('callerA', [0, 9, 0, 16], [0, 0, 5, 3], {
+                    functionScopes: [makeFn('callerA', [0, 9, 0, 16], [0, 0, 4, 3], {
                         functionOrUnboundReferences: [
-                            makeRef(1, 4, 'import'),
-                            makeRef(2, 4, 'sharedFn'),
-                            makeRef(3, 4, 'clear'),
-                            makeRef(4, 4, 'sharedFn')
+                            makeRef(1, 4, 'sharedFn'),
+                            makeRef(2, 4, 'import'),
+                            makeRef(3, 4, 'sharedFn')
                         ]
                     })]
                 }
@@ -712,12 +712,13 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         h.resolveMap.set('pkgA.sharedFn', resolved(fnAUri))
         h.resolveMap.set('pkgB.sharedFn', resolved(fnBUri))
 
-        // pkgA.sharedFn matches callerA line 2 (NOT line 4 after clear import, NOT callerB!)
+        // pkgA.sharedFn matches BOTH callerA line 1 (BEFORE import) and line 3 (NOT callerB!)
         const resA = await h.query(fnAUri, 0, 12, true)
         assert.strictEqual(resA.status, 'complete')
         assert.deepStrictEqual(resA.locations, [
             Location.create(fnAUri, r([0, 9, 0, 17])),
-            Location.create(callerAUri, r([2, 4, 2, 12]))
+            Location.create(callerAUri, r([1, 4, 1, 12])),
+            Location.create(callerAUri, r([3, 4, 3, 12]))
         ])
 
         // Usage-site query on imported bare `sharedFn()` in callerB resolves to pkgB.sharedFn!
@@ -1324,7 +1325,8 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         ))
         assert.strictEqual(chainRes.unresolvedCandidates?.length, 2)
 
-        // 3. Nested-function import interaction conservatively downgrades to partial
+        // 3. Nested function cleanly inherits outer function's whole-body import (including `AdvCls.pubStatic(9)`)
+        //    without falsely fabricating unresolved ambiguity on clean parent imports!
         const nestedSrc = [
             'function outerWithImp()',
             '    import aa.internal.AdvCls',
@@ -1353,8 +1355,12 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             nestedSrc
         )
         const nestedRes = await h.query(clsUri, 2, 24, true)
-        assert.strictEqual(nestedRes.status, 'partial')
-        assert.ok((nestedRes.unresolvedCandidates ?? []).some(u =>
+        assert.strictEqual(nestedRes.status, 'partial') // still partial due to chainCaller.m above
+        assert.ok(nestedRes.locations.some(loc =>
+            canonicalFileKey(loc.uri) === canonicalFileKey(nestedUri) &&
+            loc.range.start.line === 3 && loc.range.start.character === 15
+        ))
+        assert.ok(!(nestedRes.unresolvedCandidates ?? []).some(u =>
             canonicalFileKey(u.uri) === canonicalFileKey(nestedUri)
         ))
     })
@@ -2163,7 +2169,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             assert.deepStrictEqual(withBrokenNew.locations, expected)
         })
 
-        it('handles clear -regexp import conservatively and clears prior ambiguity on unconditional clear import (#5, #10)', async () => {
+        it('handles clear -regexp import and clear import inside functions conservatively as partial (never clearing earlier imports or ambiguity)', async () => {
             const h = createHarness()
 
             const pkgFnUri = h.addFile(
@@ -2223,7 +2229,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                 regexpSrc
             )
 
-            // Unconditional `clear import` clears prior conditional ambiguity so topFn() stays complete
+            // `clear import` inside a function is invalid/unsupported in MATLAB and MUST NOT erase conditional ambiguity
             const resetSrc = [
                 'function resetCaller(flag)',
                 '    if flag',
@@ -2271,18 +2277,13 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                 u.range.start.line === 3 && u.range.start.character === 4
             ))
 
-            // 2. Unconditional `clear import` restores complete status for topFn (decl + usage)
-            const topExpected = [
-                Location.create(resetUri, r([5, 4, 5, 9])),
-                Location.create(topFnUri, r([0, 9, 0, 14]))
-            ]
+            // 2. `clear import` inside function keeps topFn search `partial` (never erases conditional ambiguity!)
             const topFromDecl = await h.query(topFnUri, 0, 10, true)
-            assert.strictEqual(topFromDecl.status, 'complete')
-            assert.deepStrictEqual(topFromDecl.locations, topExpected)
-
-            const topFromUsage = await h.query(resetUri, 5, 6, true)
-            assert.strictEqual(topFromUsage.status, 'complete')
-            assert.deepStrictEqual(topFromUsage.locations, topExpected)
+            assert.strictEqual(topFromDecl.status, 'partial')
+            assert.ok((topFromDecl.unresolvedCandidates ?? []).some(u =>
+                canonicalFileKey(u.uri) === canonicalFileKey(resetUri) &&
+                u.range.start.line === 5 && u.range.start.character === 4
+            ))
         })
 
         it('never falls back from a failed exact import to an unrelated on-path symbol (#6)', async () => {
@@ -2935,22 +2936,18 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             h.resolveMap.set('pkg.fn', resolved(pkgFnUri))
             h.resolveMap.set('fn', resolved(topFnUri))
 
-            // After `clear 'import'`, fn() resolves to top-level fn.m and NOT pkg.fn!
+            // `clear 'import'` inside a function is ambiguous -> downgrades BOTH pkg.fn and top-level fn.m to partial!
             const pkgRes1 = await h.query(pkgFnUri, 0, 10, true)
-            assert.strictEqual(pkgRes1.status, 'complete')
-            assert.deepStrictEqual(pkgRes1.locations, [Location.create(pkgFnUri, r([0, 9, 0, 11]))])
+            assert.strictEqual(pkgRes1.status, 'partial')
+            assert.ok((pkgRes1.unresolvedCandidates ?? []).some(u =>
+                canonicalFileKey(u.uri) === canonicalFileKey(quotedResetUri)
+            ))
 
-            const topExpected = [
-                Location.create(topFnUri, r([0, 9, 0, 11])),
-                Location.create(quotedResetUri, r([3, 4, 3, 6]))
-            ]
             const topFromDecl = await h.query(topFnUri, 0, 10, true)
-            assert.strictEqual(topFromDecl.status, 'complete')
-            assert.deepStrictEqual(topFromDecl.locations, topExpected)
-
-            const topFromUsage = await h.query(quotedResetUri, 3, 5, true)
-            assert.strictEqual(topFromUsage.status, 'complete')
-            assert.deepStrictEqual(topFromUsage.locations, topExpected)
+            assert.strictEqual(topFromDecl.status, 'partial')
+            assert.ok((topFromDecl.unresolvedCandidates ?? []).some(u =>
+                canonicalFileKey(u.uri) === canonicalFileKey(quotedResetUri)
+            ))
 
             // Add `clear -regexp 'import'` caller -> downgrades pkg.fn search to partial!
             const quotedRegexpSrc = [
@@ -3469,21 +3466,24 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             h2.resolveMap.set('CmdCls', resolved(cmdClsUri))
             h2.resolveMap.set('CmdCls.m', resolved(cmdClsUri))
 
-            // `clear "import"` retains pkg.fn -> matches doubleQuotedCmd.m, excludes doubleQuotedFn.m
+            // `clear "import"` retains pkg.fn cleanly in doubleQuotedCmd.m, while functional `clear("import")` in
+            // doubleQuotedFn.m marks that scope ambiguous -> pkg.fn matches doubleQuotedCmd.m + downgrades on doubleQuotedFn.m!
             const pkgFnRes = await h2.query(pkgFnUri, 0, 10, true)
-            assert.strictEqual(pkgFnRes.status, 'complete')
-            assert.deepStrictEqual(pkgFnRes.locations, [
-                Location.create(pkgFnUri, r([0, 9, 0, 11])),
-                Location.create(doubleQuotedCmdUri, r([3, 4, 3, 6]))
-            ])
+            assert.strictEqual(pkgFnRes.status, 'partial')
+            assert.ok(pkgFnRes.locations.some(loc =>
+                canonicalFileKey(loc.uri) === canonicalFileKey(doubleQuotedCmdUri) &&
+                loc.range.start.line === 3 && loc.range.start.character === 4
+            ))
+            assert.ok((pkgFnRes.unresolvedCandidates ?? []).some(u =>
+                canonicalFileKey(u.uri) === canonicalFileKey(doubleQuotedFnUri)
+            ))
 
-            // Functional `clear("import")` resets imports -> top-level fn.m matches doubleQuotedFn.m, excludes doubleQuotedCmd.m
+            // Functional `clear("import")` inside function is ambiguous -> top-level fn.m downgrades to partial
             const topFnRes = await h2.query(topFnUri, 0, 10, true)
-            assert.strictEqual(topFnRes.status, 'complete')
-            assert.deepStrictEqual(topFnRes.locations, [
-                Location.create(doubleQuotedFnUri, r([3, 4, 3, 6])),
-                Location.create(topFnUri, r([0, 9, 0, 11]))
-            ])
+            assert.strictEqual(topFnRes.status, 'partial')
+            assert.ok((topFnRes.unresolvedCandidates ?? []).some(u =>
+                canonicalFileKey(u.uri) === canonicalFileKey(doubleQuotedFnUri)
+            ))
 
             // Command-syntax `CmdCls.m '.sub'` stays `complete` (not mistaken for transpose!)
             const cmdClsRes = await h2.query(cmdClsUri, 2, 17, true)
@@ -3492,6 +3492,1027 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                 Location.create(cmdCallUri, r([0, 7, 0, 8])),
                 Location.create(cmdClsUri, r([2, 17, 2, 18]))
             ])
+        })
+    })
+
+    describe('Wave 3.1 Hardening Gate (Whole-Body Imports, Target Taxonomy, Persistent/Global/Script)', () => {
+        it('resolves whole-script and whole-function calls preceding exact, wildcard, and literal functional import(...) while preserving script/caller/local isolation', async () => {
+            const h = createHarness()
+
+            const fnUri = h.addFile(
+                'file:///repo/+pkg/alpha.m',
+                makeCodeInfo({
+                    package: 'pkg',
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('alpha', [0, 9, 0, 14], [0, 0, 1, 3])]
+                    }
+                }),
+                'function alpha()\nend\n'
+            )
+
+            // Script with call BEFORE wildcard import AND a trailing local function that MUST NOT inherit script imports!
+            const scriptSrc = [
+                'alpha(); % line 0: BEFORE import -> resolves under whole-script scope',
+                'import(\'pkg.*\');',
+                'function localHelper()',
+                '    alpha(); % line 3: isolated from script import!',
+                'end'
+            ].join('\n')
+            const scriptUri = h.addFile(
+                'file:///repo/runScript.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [
+                            makeRef(0, 0, 'alpha'),
+                            makeRef(1, 0, 'import')
+                        ],
+                        globals: [],
+                        functionScopes: [makeFn('localHelper', [2, 9, 2, 20], [2, 0, 4, 3], {
+                            isPublic: false,
+                            functionOrUnboundReferences: [makeRef(3, 4, 'alpha')]
+                        })]
+                    }
+                }),
+                scriptSrc
+            )
+
+            // Sibling script without import MUST NOT inherit imports from runScript.m
+            const otherScriptUri = h.addFile(
+                'file:///repo/otherScript.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [makeRef(0, 0, 'alpha')],
+                        globals: [],
+                        functionScopes: []
+                    }
+                }),
+                'alpha();\n'
+            )
+
+            // Function with literal functional import("pkg.alpha") AFTER nested function calling alpha()
+            const fnCallerSrc = [
+                'function outer()',
+                '    function inner()',
+                '        alpha();',
+                '    end',
+                '    import("pkg.alpha");',
+                'end'
+            ].join('\n')
+            const fnCallerUri = h.addFile(
+                'file:///repo/fnCaller.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('outer', [0, 9, 0, 14], [0, 0, 5, 3], {
+                            functionOrUnboundReferences: [makeRef(4, 4, 'import')],
+                            nestedScopes: [makeFn('inner', [1, 13, 1, 18], [1, 4, 3, 7], {
+                                isPublic: false,
+                                functionOrUnboundReferences: [makeRef(2, 8, 'alpha')]
+                            })]
+                        })]
+                    }
+                }),
+                fnCallerSrc
+            )
+
+            h.resolveMap.set('pkg.alpha', resolved(fnUri))
+            h.resolveMap.set('alpha', { status: 'not_found' })
+
+            const res = await h.query(fnUri, 0, 10, true)
+            assert.strictEqual(res.status, 'complete')
+            assert.deepStrictEqual(res.locations, [
+                Location.create(fnUri, r([0, 9, 0, 14])),
+                Location.create(fnCallerUri, r([2, 8, 2, 13])),
+                Location.create(scriptUri, r([0, 0, 0, 5]))
+            ])
+            // Confirm localHelper inside runScript.m and sibling otherScript.m were NOT falsely matched
+            assert.ok(!res.locations.some(loc =>
+                canonicalFileKey(loc.uri) === canonicalFileKey(scriptUri) && loc.range.start.line === 3
+            ))
+            assert.ok(!res.locations.some(loc =>
+                canonicalFileKey(loc.uri) === canonicalFileKey(otherScriptUri)
+            ))
+
+            // Adding a script with `clear import` downgrades to partial
+            const clearScriptUri = h.addFile(
+                'file:///repo/clearScript.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [
+                            makeRef(0, 0, 'import'),
+                            makeRef(1, 0, 'clear'),
+                            makeRef(2, 0, 'alpha')
+                        ],
+                        globals: [],
+                        functionScopes: []
+                    }
+                }),
+                'import pkg.alpha\nclear import\nalpha();\n'
+            )
+            const resWithClearScript = await h.query(fnUri, 0, 10, true)
+            assert.strictEqual(resWithClearScript.status, 'partial')
+            assert.ok((resWithClearScript.unresolvedCandidates ?? []).some(u =>
+                canonicalFileKey(u.uri) === canonicalFileKey(clearScriptUri)
+            ))
+        })
+
+        it('distinguishes selectedDeclarationKind across classdef/constructor/prototype/external_method/inline_method and splits local_file vs unsupported global_var/script_var', async () => {
+            const h = createHarness()
+
+            // 1. @TaxCls classdef with constructor, inline method, prototype, and external method
+            const classdefSrc = [
+                'classdef TaxCls',
+                '    methods',
+                '        function obj = TaxCls()',
+                '        end',
+                '        function inlinePriv(obj)',
+                '        end',
+                '    end',
+                '    methods (Static)',
+                '        extStatic()',
+                '    end',
+                'end'
+            ].join('\n')
+            const classdefUri = h.addFile(
+                'file:///repo/@TaxCls/TaxCls.m',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classDefFolder: 'file:///repo/@TaxCls',
+                    classReferences: [{ name: 'TaxCls', range: [0, 9, 0, 15] }],
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'TaxCls', range: [0, 9, 0, 15] },
+                            range: [0, 0, 10, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [
+                                { name: 'methods', range: [1, 4, 6, 7] },
+                                { name: 'methods (Static)', range: [7, 4, 9, 7] }
+                            ],
+                            eventsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('TaxCls', [2, 23, 2, 29], [2, 8, 3, 11], { isConstructor: true, outputArgs: ['obj'] }),
+                                makeFn('inlinePriv', [4, 17, 4, 27], [4, 8, 5, 11], { inputArgs: ['obj'] }),
+                                makeFn('extStatic', [8, 8, 8, 17], [8, 8, 8, 19], { isPrototype: true, isStaticMethod: true })
+                            ]
+                        }
+                    }
+                }),
+                classdefSrc
+            )
+            const extMethodUri = h.addFile(
+                'file:///repo/@TaxCls/extStatic.m',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classDefFolder: 'file:///repo/@TaxCls',
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('extStatic', [0, 9, 0, 18], [0, 0, 1, 3], { isStaticMethod: true })
+                        ]
+                    }
+                }),
+                'function extStatic()\nend\n'
+            )
+
+            const clsTarget = inspectTargetLocally(classdefUri, Position.create(0, 10), h.fileInfoIndex, h.documentManager, RequestType.References)
+            assert.strictEqual(clsTarget.kind, 'class')
+            assert.strictEqual(clsTarget.selectedDeclarationKind, 'classdef')
+
+            const ctorTarget = inspectTargetLocally(classdefUri, Position.create(2, 24), h.fileInfoIndex, h.documentManager, RequestType.References)
+            assert.strictEqual(ctorTarget.kind, 'class')
+            assert.strictEqual(ctorTarget.selectedDeclarationKind, 'constructor')
+
+            const inlineTarget = inspectTargetLocally(classdefUri, Position.create(4, 20), h.fileInfoIndex, h.documentManager, RequestType.References)
+            assert.strictEqual(inlineTarget.kind, 'unsupported')
+            assert.strictEqual(inlineTarget.selectedDeclarationKind, 'inline_method')
+
+            const protoTarget = inspectTargetLocally(classdefUri, Position.create(8, 10), h.fileInfoIndex, h.documentManager, RequestType.References)
+            assert.strictEqual(protoTarget.kind, 'static_method')
+            assert.strictEqual(protoTarget.selectedDeclarationKind, 'prototype')
+
+            const extTarget = inspectTargetLocally(extMethodUri, Position.create(0, 11), h.fileInfoIndex, h.documentManager, RequestType.References)
+            assert.strictEqual(extTarget.kind, 'static_method')
+            assert.strictEqual(extTarget.selectedDeclarationKind, 'external_method')
+
+            // 2. Variable taxonomy: function_local_var, nested_shared_var, persistent_var, global_var (unsupported), script_var (unsupported)
+            const varsFnSrc = [
+                'function varsDemo()',
+                '    global gVar',
+                '    persistent pVar',
+                '    localOnly = 1;',
+                '    sharedVar = 2;',
+                '    gVar = localOnly + pVar;',
+                '    function inner()',
+                '        sharedVar = sharedVar + pVar;',
+                '    end',
+                'end',
+                'function helperFn()',
+                'end'
+            ].join('\n')
+            const varsFnUri = h.addFile(
+                'file:///repo/varsDemo.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('varsDemo', [0, 9, 0, 17], [0, 0, 9, 3], {
+                                globals: ['gVar'],
+                                variableDefinitions: [
+                                    makeRef(1, 11, 'gVar'),
+                                    makeRef(2, 15, 'pVar'),
+                                    makeRef(3, 4, 'localOnly'),
+                                    makeRef(4, 4, 'sharedVar'),
+                                    makeRef(5, 4, 'gVar')
+                                ],
+                                variableReferences: [
+                                    makeRef(1, 11, 'gVar'),
+                                    makeRef(2, 15, 'pVar'),
+                                    makeRef(3, 4, 'localOnly'),
+                                    makeRef(4, 4, 'sharedVar'),
+                                    makeRef(5, 4, 'gVar'),
+                                    makeRef(5, 11, 'localOnly'),
+                                    makeRef(5, 23, 'pVar')
+                                ],
+                                nestedScopes: [
+                                    makeFn('inner', [6, 13, 6, 18], [6, 4, 8, 7], {
+                                        isPublic: false,
+                                        variableDefinitions: [makeRef(7, 8, 'sharedVar')],
+                                        variableReferences: [
+                                            makeRef(7, 8, 'sharedVar'),
+                                            makeRef(7, 20, 'sharedVar'),
+                                            makeRef(7, 32, 'pVar')
+                                        ]
+                                    })
+                                ]
+                            }),
+                            makeFn('helperFn', [10, 9, 10, 17], [10, 0, 11, 3], { isPublic: false })
+                        ]
+                    }
+                }),
+                varsFnSrc
+            )
+
+            const scriptVarsSrc = 'global sgVar\nsVar = 1;\nsgVar = sVar;\n'
+            const scriptVarsUri = h.addFile(
+                'file:///repo/scriptVars.m',
+                makeCodeInfo({
+                    globalScope: {
+                        globals: ['sgVar'],
+                        variableDefinitions: [
+                            makeRef(0, 7, 'sgVar'),
+                            makeRef(1, 0, 'sVar'),
+                            makeRef(2, 0, 'sgVar')
+                        ],
+                        variableReferences: [
+                            makeRef(0, 7, 'sgVar'),
+                            makeRef(1, 0, 'sVar'),
+                            makeRef(2, 0, 'sgVar'),
+                            makeRef(2, 8, 'sVar')
+                        ],
+                        functionOrUnboundReferences: [],
+                        functionScopes: []
+                    }
+                }),
+                scriptVarsSrc
+            )
+
+            // Function-local variable -> complete + function_local_var
+            const localOnlyTarget = inspectTargetLocally(varsFnUri, Position.create(3, 6), h.fileInfoIndex, h.documentManager, RequestType.References)
+            assert.strictEqual(localOnlyTarget.kind, 'local_file')
+            assert.strictEqual(localOnlyTarget.localSubtype, 'function_local_var')
+            assert.strictEqual(localOnlyTarget.selectedDeclarationKind, 'function_local_var')
+
+            // Nested-shared variable -> complete + nested_shared_var
+            const sharedTarget = inspectTargetLocally(varsFnUri, Position.create(4, 6), h.fileInfoIndex, h.documentManager, RequestType.References)
+            assert.strictEqual(sharedTarget.kind, 'local_file')
+            assert.strictEqual(sharedTarget.localSubtype, 'nested_shared_var')
+
+            // Persistent variable (both outer and nested ref) -> complete + persistent_var
+            const pTargetOuter = inspectTargetLocally(varsFnUri, Position.create(2, 16), h.fileInfoIndex, h.documentManager, RequestType.References)
+            assert.strictEqual(pTargetOuter.kind, 'local_file')
+            assert.strictEqual(pTargetOuter.localSubtype, 'persistent_var')
+            const pTargetInner = inspectTargetLocally(varsFnUri, Position.create(7, 33), h.fileInfoIndex, h.documentManager, RequestType.References)
+            assert.strictEqual(pTargetInner.kind, 'local_file')
+            assert.strictEqual(pTargetInner.localSubtype, 'persistent_var')
+            const pQueryRes = await h.query(varsFnUri, 2, 16, true)
+            assert.strictEqual(pQueryRes.status, 'complete')
+            assert.strictEqual(pQueryRes.symbolScope, 'file')
+            assert.ok(pQueryRes.locations.length >= 3)
+
+            // Local & nested function declarations
+            const helperTarget = inspectTargetLocally(varsFnUri, Position.create(10, 11), h.fileInfoIndex, h.documentManager, RequestType.References)
+            assert.strictEqual(helperTarget.kind, 'local_file')
+            assert.strictEqual(helperTarget.localSubtype, 'local_function')
+            assert.strictEqual(helperTarget.selectedDeclarationKind, 'local_function')
+
+            const nestedFnTarget = inspectTargetLocally(varsFnUri, Position.create(6, 15), h.fileInfoIndex, h.documentManager, RequestType.References)
+            assert.strictEqual(nestedFnTarget.kind, 'local_file')
+            assert.strictEqual(nestedFnTarget.localSubtype, 'nested_function')
+            assert.strictEqual(nestedFnTarget.selectedDeclarationKind, 'nested_function')
+
+            // Global variable inside function -> unsupported!
+            const gFnRes = await h.query(varsFnUri, 1, 12, true)
+            assert.strictEqual(gFnRes.status, 'unsupported')
+            assert.strictEqual(gFnRes.symbolScope, 'workspace')
+            assert.match(gFnRes.reason ?? '', /global/i)
+
+            // Global variable in script -> unsupported!
+            const gScriptRes = await h.query(scriptVarsUri, 0, 8, true)
+            assert.strictEqual(gScriptRes.status, 'unsupported')
+            assert.strictEqual(gScriptRes.symbolScope, 'workspace')
+            assert.match(gScriptRes.reason ?? '', /global/i)
+
+            // Top-level script variable -> unsupported!
+            const sVarRes = await h.query(scriptVarsUri, 1, 1, true)
+            assert.strictEqual(sVarRes.status, 'unsupported')
+            assert.strictEqual(sVarRes.symbolScope, 'workspace')
+            assert.match(sVarRes.reason ?? '', /script variable/i)
+        })
+
+        it('enforces MathWorks explicit-import vs local/nested precedence and three-level nested import winners end-to-end', async () => {
+            const h = createHarness()
+
+            const pkgAFooUri = h.addFile(
+                'file:///repo/+pkgA/foo.m',
+                makeCodeInfo({
+                    package: 'pkgA',
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('foo', [0, 9, 0, 12], [0, 0, 1, 3])]
+                    }
+                }),
+                'function foo()\nend\n'
+            )
+            const pkgBFooUri = h.addFile(
+                'file:///repo/+pkgB/foo.m',
+                makeCodeInfo({
+                    package: 'pkgB',
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('foo', [0, 9, 0, 12], [0, 0, 1, 3])]
+                    }
+                }),
+                'function foo()\nend\n'
+            )
+
+            // File 1: explicit import beats local helper `foo()`; wildcard import loses to local helper `foo()`
+            const localCompSrc = [
+                'function explicitWins()',
+                '    import pkgA.foo',
+                '    foo();',
+                'end',
+                'function wildcardLoses()',
+                '    import pkgA.*',
+                '    foo();',
+                'end',
+                'function foo()',
+                'end'
+            ].join('\n')
+            const localCompUri = h.addFile(
+                'file:///repo/localComp.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('explicitWins', [0, 9, 0, 21], [0, 0, 3, 3], {
+                                functionOrUnboundReferences: [
+                                    makeRef(1, 4, 'import'),
+                                    makeRef(2, 4, 'foo')
+                                ]
+                            }),
+                            makeFn('wildcardLoses', [4, 9, 4, 22], [4, 0, 7, 3], {
+                                isPublic: false,
+                                functionOrUnboundReferences: [
+                                    makeRef(5, 4, 'import'),
+                                    makeRef(6, 4, 'foo')
+                                ]
+                            }),
+                            makeFn('foo', [8, 9, 8, 12], [8, 0, 9, 3], { isPublic: false })
+                        ]
+                    }
+                }),
+                localCompSrc
+            )
+
+            // File 2: inner explicit import beats outer sibling nested `foo()`, while direct nested `foo()` beats outer inherited import
+            const nestedPrecSrc = [
+                'function nestedPrec()',
+                '    import pkgA.foo',
+                '    foo();',
+                '    function checkInner()',
+                '        foo();',
+                '        function foo()',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const nestedPrecUri = h.addFile(
+                'file:///repo/nestedPrec.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('nestedPrec', [0, 9, 0, 19], [0, 0, 8, 3], {
+                                functionOrUnboundReferences: [
+                                    makeRef(1, 4, 'import'),
+                                    makeRef(2, 4, 'foo')
+                                ],
+                                nestedScopes: [
+                                    makeFn('checkInner', [3, 13, 3, 23], [3, 4, 7, 7], {
+                                        isPublic: false,
+                                        functionOrUnboundReferences: [makeRef(4, 8, 'foo')],
+                                        nestedScopes: [
+                                            makeFn('foo', [5, 17, 5, 20], [5, 8, 6, 11], { isPublic: false })
+                                        ]
+                                    })
+                                ]
+                            })
+                        ]
+                    }
+                }),
+                nestedPrecSrc
+            )
+
+            // File 3: inner explicit import beats outer sibling nested function `foo()`
+            const innerVsSiblingSrc = [
+                'function outerSib()',
+                '    foo();',
+                '    function inner()',
+                '        import pkgB.foo',
+                '        foo();',
+                '    end',
+                '    function foo()',
+                '    end',
+                'end'
+            ].join('\n')
+            const innerVsSiblingUri = h.addFile(
+                'file:///repo/outerSib.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('outerSib', [0, 9, 0, 17], [0, 0, 8, 3], {
+                                functionOrUnboundReferences: [makeRef(1, 4, 'foo')],
+                                nestedScopes: [
+                                    makeFn('inner', [2, 13, 2, 18], [2, 4, 5, 7], {
+                                        isPublic: false,
+                                        functionOrUnboundReferences: [
+                                            makeRef(3, 8, 'import'),
+                                            makeRef(4, 8, 'foo')
+                                        ]
+                                    }),
+                                    makeFn('foo', [6, 13, 6, 16], [6, 4, 7, 7], { isPublic: false })
+                                ]
+                            })
+                        ]
+                    }
+                }),
+                innerVsSiblingSrc
+            )
+
+            // File 4: three-level nested override (`pkgA.foo` -> `pkgB.foo` -> `inner` calls `foo()`)
+            const threeLevelSrc = [
+                'function threeLvl()',
+                '    import pkgA.foo',
+                '    foo();',
+                '    function middle()',
+                '        import pkgB.foo',
+                '        foo();',
+                '        function inner()',
+                '            foo();',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const threeLevelUri = h.addFile(
+                'file:///repo/threeLvl.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('threeLvl', [0, 9, 0, 17], [0, 0, 10, 3], {
+                                functionOrUnboundReferences: [
+                                    makeRef(1, 4, 'import'),
+                                    makeRef(2, 4, 'foo')
+                                ],
+                                nestedScopes: [
+                                    makeFn('middle', [3, 13, 3, 19], [3, 4, 9, 7], {
+                                        isPublic: false,
+                                        functionOrUnboundReferences: [
+                                            makeRef(4, 8, 'import'),
+                                            makeRef(5, 8, 'foo')
+                                        ],
+                                        nestedScopes: [
+                                            makeFn('inner', [6, 17, 6, 22], [6, 8, 8, 11], {
+                                                isPublic: false,
+                                                functionOrUnboundReferences: [makeRef(7, 12, 'foo')]
+                                            })
+                                        ]
+                                    })
+                                ]
+                            })
+                        ]
+                    }
+                }),
+                threeLevelSrc
+            )
+
+            h.resolveMap.set('pkgA.foo', resolved(pkgAFooUri))
+            h.resolveMap.set('pkgB.foo', resolved(pkgBFooUri))
+
+            // 1. Querying `+pkgA/foo.m` finds explicitWins:2, nestedPrec:2, threeLvl:2 — NOT wildcardLoses:6, checkInner:4, middle:5, or inner:7!
+            const pkgARes = await h.query(pkgAFooUri, 0, 10, false)
+            assert.strictEqual(pkgARes.status, 'complete')
+            assert.deepStrictEqual(pkgARes.locations, [
+                Location.create(localCompUri, r([2, 4, 2, 7])),
+                Location.create(nestedPrecUri, r([2, 4, 2, 7])),
+                Location.create(threeLevelUri, r([2, 4, 2, 7]))
+            ])
+
+            // 2. Querying at usage site `explicitWins` line 2 resolves to `+pkgA/foo.m` (NOT local helper `foo()`!)
+            const usageExplicit = await h.query(localCompUri, 2, 5, true)
+            assert.strictEqual(usageExplicit.status, 'complete')
+            assert.strictEqual(usageExplicit.symbolScope, 'workspace')
+            assert.ok(usageExplicit.locations.some(loc => loc.uri === pkgAFooUri))
+
+            // 3. Querying at usage site `wildcardLoses` line 6 resolves to local helper `foo()` (NOT `+pkgA/foo.m`!)
+            const usageWildcard = await h.query(localCompUri, 6, 5, true)
+            assert.strictEqual(usageWildcard.status, 'complete')
+            assert.strictEqual(usageWildcard.symbolScope, 'file')
+            assert.deepStrictEqual(usageWildcard.locations, [
+                Location.create(localCompUri, r([6, 4, 6, 7])),
+                Location.create(localCompUri, r([8, 9, 8, 12]))
+            ])
+
+            // 4. Querying local helper `foo()` declaration at line 8 includes ONLY `wildcardLoses:6` + declaration (NOT `explicitWins:2`!)
+            const localHelperRes = await h.query(localCompUri, 8, 10, true)
+            assert.strictEqual(localHelperRes.status, 'complete')
+            assert.strictEqual(localHelperRes.symbolScope, 'file')
+            assert.deepStrictEqual(localHelperRes.locations, [
+                Location.create(localCompUri, r([6, 4, 6, 7])),
+                Location.create(localCompUri, r([8, 9, 8, 12]))
+            ])
+
+            // 5. Querying `+pkgB/foo.m` finds innerVsSibling:4, threeLvl middle:5, and threeLvl inner:7 cleanly (`complete`)!
+            const pkgBRes = await h.query(pkgBFooUri, 0, 10, false)
+            assert.strictEqual(pkgBRes.status, 'complete')
+            assert.deepStrictEqual(pkgBRes.locations, [
+                Location.create(innerVsSiblingUri, r([4, 8, 4, 11])),
+                Location.create(threeLevelUri, r([5, 8, 5, 11])),
+                Location.create(threeLevelUri, r([7, 12, 7, 15]))
+            ])
+
+            // 6. Querying at usage site in three-level `inner()` (line 7) resolves directly to `+pkgB/foo.m`
+            const usageThreeInner = await h.query(threeLevelUri, 7, 13, true)
+            assert.strictEqual(usageThreeInner.status, 'complete')
+            assert.strictEqual(usageThreeInner.symbolScope, 'workspace')
+            assert.ok(usageThreeInner.locations.some(loc => loc.uri === pkgBFooUri))
+
+            // 7. Querying at usage site `checkInner` line 4 resolves to nested `foo()` (line 5), NOT inherited `pkgA.foo`
+            const usageCheckInner = await h.query(nestedPrecUri, 4, 9, true)
+            assert.strictEqual(usageCheckInner.status, 'complete')
+            assert.strictEqual(usageCheckInner.symbolScope, 'file')
+            assert.deepStrictEqual(usageCheckInner.locations, [
+                Location.create(nestedPrecUri, r([4, 8, 4, 11])),
+                Location.create(nestedPrecUri, r([5, 17, 5, 20]))
+            ])
+        })
+
+        it('isolates nested persistent shadowing from enclosing variables in references, definitions, and RenameSymbolProvider', async () => {
+            const h = createHarness()
+            const src = [
+                'function outer()',
+                '    x = 1;',
+                '    disp(x);',
+                '    function inner()',
+                '        persistent x',
+                '        x = 2;',
+                '        disp(x);',
+                '    end',
+                'end'
+            ].join('\n')
+            const fileUri = h.addFile(
+                'file:///repo/persistShadow.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('outer', [0, 9, 0, 14], [0, 0, 8, 3], {
+                                variableDefinitions: [makeVar(1, 4, 'x')],
+                                variableReferences: [
+                                    makeVar(1, 4, 'x'),
+                                    makeVar(2, 9, 'x')
+                                ],
+                                nestedScopes: [
+                                    makeFn('inner', [3, 13, 3, 18], [3, 4, 7, 7], {
+                                        isPublic: false,
+                                        variableDefinitions: [makeVar(5, 8, 'x')],
+                                        variableReferences: [
+                                            makeVar(4, 19, 'x'),
+                                            makeVar(5, 8, 'x'),
+                                            makeVar(6, 13, 'x')
+                                        ]
+                                    })
+                                ]
+                            })
+                        ]
+                    }
+                }),
+                src
+            )
+
+            // 1. Outer `x` is disjoint from inner `persistent x`
+            const outerRes = await h.query(fileUri, 1, 4, true)
+            assert.strictEqual(outerRes.status, 'complete')
+            assert.strictEqual(outerRes.symbolScope, 'file')
+            assert.deepStrictEqual(outerRes.locations, [
+                Location.create(fileUri, r([1, 4, 1, 5])),
+                Location.create(fileUri, r([2, 9, 2, 10]))
+            ])
+
+            // 2. Inner `persistent x` includes persistent declaration + inner refs ONLY (never outer `x`!)
+            const innerRes = await h.query(fileUri, 5, 8, true)
+            assert.strictEqual(innerRes.status, 'complete')
+            assert.strictEqual(innerRes.symbolScope, 'file')
+            assert.deepStrictEqual(innerRes.locations, [
+                Location.create(fileUri, r([4, 19, 4, 20])),
+                Location.create(fileUri, r([5, 8, 5, 9])),
+                Location.create(fileUri, r([6, 13, 6, 14]))
+            ])
+
+            // 3. Local definitions of inner `persistent x` include the `persistent x` declaration range
+            const innerLocal = findLocalReferencesAndDefinitions(
+                fileUri, Position.create(5, 8), h.fileInfoIndex, h.documentManager, RequestType.Definition
+            )
+            assert.ok(innerLocal.definitions.some(d => d.range.start.line === 4 && d.range.start.character === 19))
+            assert.ok(innerLocal.definitions.every(d => d.range.start.line >= 4))
+
+            // 4. RenameSymbolProvider edits outer `x` and inner `persistent x` independently
+            const doc = TextDocument.create(fileUri, 'matlab', 1, src)
+            h.openDocs.set(fileUri, doc)
+            const renameProvider = new RenameSymbolProvider(
+                { getMatlabConnection: sinon.stub().resolves({}) } as unknown as MatlabLifecycleManager,
+                { ensureDocumentIndexIsUpdated: sinon.stub().resolves(true) } as unknown as DocumentIndexer,
+                h.fileInfoIndex
+            )
+
+            const outerRename = await renameProvider.handleRenameRequest(
+                { textDocument: { uri: fileUri }, position: Position.create(1, 4), newName: 'outerX' },
+                h.documentManager
+            )
+            assert.ok(outerRename?.changes != null)
+            const outerEdits = outerRename.changes[fileUri] ?? []
+            assert.strictEqual(outerEdits.length, 2)
+            assert.ok(outerEdits.every(e => e.range.start.line <= 2))
+
+            const innerRename = await renameProvider.handleRenameRequest(
+                { textDocument: { uri: fileUri }, position: Position.create(4, 19), newName: 'innerPersistX' },
+                h.documentManager
+            )
+            assert.ok(innerRename?.changes != null)
+            const innerEdits = innerRename.changes[fileUri] ?? []
+            assert.strictEqual(innerEdits.length, 3)
+            assert.ok(innerEdits.every(e => e.range.start.line >= 4))
+
+            // 5. Outer `global x` vs nested `persistent x` MUST also stay disjoint in SymbolSearchService and RenameSymbolProvider
+            const globalPersistSrc = [
+                'function outer()',
+                '    global x',
+                '    x = 1;',
+                '    function inner()',
+                '        persistent x',
+                '        x = 2;',
+                '    end',
+                'end'
+            ].join('\n')
+            const globalPersistUri = h.addFile(
+                'file:///repo/globalPersistShadow.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('outer', [0, 9, 0, 14], [0, 0, 7, 3], {
+                                globals: ['x'],
+                                variableDefinitions: [makeVar(1, 11, 'x'), makeVar(2, 4, 'x')],
+                                variableReferences: [makeVar(1, 11, 'x'), makeVar(2, 4, 'x')],
+                                nestedScopes: [
+                                    makeFn('inner', [3, 13, 3, 18], [3, 4, 6, 7], {
+                                        isPublic: false,
+                                        variableDefinitions: [makeVar(4, 19, 'x'), makeVar(5, 8, 'x')],
+                                        variableReferences: [makeVar(4, 19, 'x'), makeVar(5, 8, 'x')]
+                                    })
+                                ]
+                            })
+                        ]
+                    }
+                }),
+                globalPersistSrc
+            )
+
+            const outerGlobalLocal = findLocalReferencesAndDefinitions(
+                globalPersistUri, Position.create(2, 4), h.fileInfoIndex, h.documentManager, RequestType.References
+            )
+            assert.strictEqual(outerGlobalLocal.references.length, 2)
+            assert.ok(outerGlobalLocal.references.every(loc => loc.range.start.line <= 2))
+            assert.strictEqual(outerGlobalLocal.definitions.length, 2)
+            assert.ok(outerGlobalLocal.definitions.every(loc => loc.range.start.line <= 2))
+
+            const innerPersistLocal = findLocalReferencesAndDefinitions(
+                globalPersistUri, Position.create(5, 8), h.fileInfoIndex, h.documentManager, RequestType.References
+            )
+            assert.strictEqual(innerPersistLocal.references.length, 2)
+            assert.ok(innerPersistLocal.references.every(loc => loc.range.start.line >= 4))
+
+            const gpDoc = TextDocument.create(globalPersistUri, 'matlab', 1, globalPersistSrc)
+            h.openDocs.set(globalPersistUri, gpDoc)
+            const outerGlobalRename = await renameProvider.handleRenameRequest(
+                { textDocument: { uri: globalPersistUri }, position: Position.create(2, 4), newName: 'gRenamed' },
+                h.documentManager
+            )
+            const outerGlobalEdits = outerGlobalRename?.changes?.[globalPersistUri] ?? []
+            assert.strictEqual(outerGlobalEdits.length, 2)
+            assert.ok(outerGlobalEdits.every(e => e.range.start.line <= 2))
+
+            const innerPersistRename = await renameProvider.handleRenameRequest(
+                { textDocument: { uri: globalPersistUri }, position: Position.create(5, 8), newName: 'pRenamed' },
+                h.documentManager
+            )
+            const innerPersistEdits = innerPersistRename?.changes?.[globalPersistUri] ?? []
+            assert.strictEqual(innerPersistEdits.length, 2)
+            assert.ok(innerPersistEdits.every(e => e.range.start.line >= 4))
+        })
+
+        it('fails closed across dynamic/conditional ambiguous imports for file-local, outer-nested, script-local, and same-scope nested functions', async () => {
+            const h = createHarness()
+            const pkgAFooUri = h.addFile(
+                'file:///repo/+pkgA/foo.m',
+                makeCodeInfo({
+                    package: 'pkgA',
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('foo', [0, 9, 0, 12], [0, 0, 1, 3])]
+                    }
+                }),
+                'function foo()\nend\n'
+            )
+
+            // Case 1: nested `inner` has dynamic `import(pkg)` competing with file-local `function foo()`
+            const fileLocalAmbSrc = [
+                'function outer()',
+                '    function inner()',
+                '        pkg = "pkgA.foo";',
+                '        import(pkg);',
+                '        foo();',
+                '    end',
+                'end',
+                'function foo()',
+                'end'
+            ].join('\n')
+            const fileLocalAmbUri = h.addFile(
+                'file:///repo/fileLocalAmb.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('outer', [0, 9, 0, 14], [0, 0, 6, 3], {
+                                nestedScopes: [
+                                    makeFn('inner', [1, 13, 1, 18], [1, 4, 5, 7], {
+                                        isPublic: false,
+                                        variableDefinitions: [makeVar(2, 8, 'pkg')],
+                                        variableReferences: [makeVar(2, 8, 'pkg'), makeVar(3, 15, 'pkg')],
+                                        functionOrUnboundReferences: [
+                                            makeRef(3, 8, 'import'),
+                                            makeRef(4, 8, 'foo')
+                                        ]
+                                    })
+                                ]
+                            }),
+                            makeFn('foo', [7, 9, 7, 12], [7, 0, 8, 3], { isPublic: false })
+                        ]
+                    }
+                }),
+                fileLocalAmbSrc
+            )
+
+            // Case 2: nested `inner` has dynamic `import(pkg)` competing with outer sibling nested `function foo()`
+            const outerNestedAmbSrc = [
+                'function outerN()',
+                '    function inner()',
+                '        import(pkg);',
+                '        foo();',
+                '    end',
+                '    function foo()',
+                '    end',
+                'end'
+            ].join('\n')
+            const outerNestedAmbUri = h.addFile(
+                'file:///repo/outerNestedAmb.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('outerN', [0, 9, 0, 15], [0, 0, 7, 3], {
+                                nestedScopes: [
+                                    makeFn('inner', [1, 13, 1, 18], [1, 4, 4, 7], {
+                                        isPublic: false,
+                                        functionOrUnboundReferences: [
+                                            makeRef(2, 8, 'import'),
+                                            makeRef(3, 8, 'foo')
+                                        ]
+                                    }),
+                                    makeFn('foo', [5, 13, 5, 16], [5, 4, 6, 7], { isPublic: false })
+                                ]
+                            })
+                        ]
+                    }
+                }),
+                outerNestedAmbSrc
+            )
+
+            // Case 3: top-level script has conditional `import pkgA.foo` competing with script-local `function foo()`
+            const scriptLocalAmbSrc = [
+                'if flag',
+                '    import pkgA.foo',
+                'end',
+                'foo();',
+                'function foo()',
+                'end'
+            ].join('\n')
+            const scriptLocalAmbUri = h.addFile(
+                'file:///repo/scriptLocalAmb.m',
+                makeCodeInfo({
+                    conditionalBlocks: [{
+                        range: [0, 0, 2, 3],
+                        startKeywordRange: [0, 0, 0, 2],
+                        endKeywordRange: [2, 0, 2, 3],
+                        middleKeywordRanges: []
+                    }],
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [makeVar(0, 3, 'flag')],
+                        functionOrUnboundReferences: [
+                            makeRef(1, 4, 'import'),
+                            makeRef(3, 0, 'foo')
+                        ],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('foo', [4, 9, 4, 12], [4, 0, 5, 3], { isPublic: false })
+                        ]
+                    }
+                }),
+                scriptLocalAmbSrc
+            )
+
+            // Case 4: same-scope dynamic `import(pkg)` + direct nested `function foo()`
+            const sameScopeAmbSrc = [
+                'function sameAmb()',
+                '    import(pkg);',
+                '    foo();',
+                '    function foo()',
+                '    end',
+                'end'
+            ].join('\n')
+            const sameScopeAmbUri = h.addFile(
+                'file:///repo/sameScopeAmb.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('sameAmb', [0, 9, 0, 16], [0, 0, 5, 3], {
+                                functionOrUnboundReferences: [
+                                    makeRef(1, 4, 'import'),
+                                    makeRef(2, 4, 'foo')
+                                ],
+                                nestedScopes: [
+                                    makeFn('foo', [3, 13, 3, 16], [3, 4, 4, 7], { isPublic: false })
+                                ]
+                            })
+                        ]
+                    }
+                }),
+                sameScopeAmbSrc
+            )
+
+            h.resolveMap.set('pkgA.foo', resolved(pkgAFooUri))
+
+            // Usage sites inside ALL 4 ambiguous scopes MUST NOT resolve as complete local_file
+            for (const [uri, line, col] of [
+                [fileLocalAmbUri, 4, 9],
+                [outerNestedAmbUri, 3, 9],
+                [scriptLocalAmbUri, 3, 1],
+                [sameScopeAmbUri, 2, 5]
+            ] as const) {
+                const usageRes = await h.query(uri, line, col, true)
+                assert.strictEqual(usageRes.status, 'unsupported', `Expected unsupported at ${uri}:${line}`)
+                assert.match(usageRes.reason ?? '', /ambiguous import/i)
+            }
+
+            // Declaration sites of local/nested `function foo()` MUST degrade to `partial` (not false-complete)
+            for (const [uri, declLine, declCol, ambCallLine] of [
+                [fileLocalAmbUri, 7, 10, 4],
+                [outerNestedAmbUri, 5, 14, 3],
+                [scriptLocalAmbUri, 4, 10, 3],
+                [sameScopeAmbUri, 3, 14, 2]
+            ] as const) {
+                const declRes = await h.query(uri, declLine, declCol, true)
+                assert.strictEqual(declRes.status, 'partial', `Expected partial at declaration ${uri}:${declLine}`)
+                assert.ok(declRes.unresolvedCandidates?.some(c => c.range.start.line === ambCallLine))
+                assert.ok(!declRes.locations.some(loc => loc.range.start.line === ambCallLine))
+            }
+
+            // Workspace query at `+pkgA/foo.m` MUST report `partial` with ALL 4 ambiguous call sites as unresolved candidates
+            const wsRes = await h.query(pkgAFooUri, 0, 10, false)
+            assert.strictEqual(wsRes.status, 'partial')
+            assert.ok(wsRes.unresolvedCandidates?.some(c => c.uri === fileLocalAmbUri && c.range.start.line === 4))
+            assert.ok(wsRes.unresolvedCandidates?.some(c => c.uri === outerNestedAmbUri && c.range.start.line === 3))
+            assert.ok(wsRes.unresolvedCandidates?.some(c => c.uri === scriptLocalAmbUri && c.range.start.line === 3))
+            assert.ok(wsRes.unresolvedCandidates?.some(c => c.uri === sameScopeAmbUri && c.range.start.line === 2))
+
+            // RenameSymbolProvider MUST NOT classify ambiguous-import occurrences as local references/edits
+            const renameProvider = new RenameSymbolProvider(
+                { getMatlabConnection: sinon.stub().resolves({}) } as unknown as MatlabLifecycleManager,
+                { ensureDocumentIndexIsUpdated: sinon.stub().resolves(true) } as unknown as DocumentIndexer,
+                h.fileInfoIndex
+            )
+            h.openDocs.set(fileLocalAmbUri, TextDocument.create(fileLocalAmbUri, 'matlab', 1, fileLocalAmbSrc))
+            const declRename = await renameProvider.handleRenameRequest(
+                { textDocument: { uri: fileLocalAmbUri }, position: Position.create(7, 10), newName: 'localFoo2' },
+                h.documentManager
+            )
+            assert.deepStrictEqual(
+                (declRename?.changes?.[fileLocalAmbUri] ?? []).map(e => e.range.start.line),
+                [7]
+            )
+            const ambCallRename = await renameProvider.handleRenameRequest(
+                { textDocument: { uri: fileLocalAmbUri }, position: Position.create(4, 9), newName: 'localFoo2' },
+                h.documentManager
+            )
+            assert.strictEqual((ambCallRename?.changes?.[fileLocalAmbUri] ?? []).length, 0)
         })
     })
 })

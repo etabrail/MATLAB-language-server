@@ -9,6 +9,7 @@ import {
     classifyPropertyConstantStatus,
     findAnonymousLambdaParamAtPosition,
     parseMethodBlockAttributes,
+    parsePersistentDeclarations,
     parsePropertyBlockAttributes,
     parseScopeImports,
     recoverClassRefMember,
@@ -144,14 +145,15 @@ describe('MatlabSourceRecovery (Phase 2.1)', () => {
     })
 
     describe('Scoped Import Recovery Parser', () => {
-        it('parses exact, wildcard, multi-item, multiline ... continuations, and order-sensitive clear import', () => {
+        it('parses whole-body exact, wildcard, multi-item, multiline ... continuations, and literal functional import(...) with exact component ranges', () => {
             const src = [
+                'fn1(); % call BEFORE import resolves under MATLAB whole-body scope',
                 'import pkgA.fn1 pkgB.* % comment',
                 'import pkgC.fn2 ...',
                 '    pkgD.ClassD',
+                'import(\'pkgE.fn3\', "pkgF.*");',
                 'L = import; % query only',
-                'fn1();',
-                'clear import;',
+                'M = import(); % query only',
                 'fn1();'
             ].join('\n')
             const idx = new SourceIndex(src)
@@ -163,36 +165,52 @@ describe('MatlabSourceRecovery (Phase 2.1)', () => {
                     globals: [],
                     functionScopes: [],
                     functionOrUnboundReferences: [
-                        { name: 'import', range: [0, 0, 0, 6], components: [{ name: 'import', range: [0, 0, 0, 6] }] },
                         { name: 'import', range: [1, 0, 1, 6], components: [{ name: 'import', range: [1, 0, 1, 6] }] },
-                        { name: 'import', range: [3, 4, 3, 10], components: [{ name: 'import', range: [3, 4, 3, 10] }] },
-                        { name: 'clear', range: [5, 0, 5, 5], components: [{ name: 'clear', range: [5, 0, 5, 5] }] }
+                        { name: 'import', range: [2, 0, 2, 6], components: [{ name: 'import', range: [2, 0, 2, 6] }] },
+                        { name: 'import', range: [4, 0, 4, 6], components: [{ name: 'import', range: [4, 0, 4, 6] }] },
+                        { name: 'import', range: [5, 4, 5, 10], components: [{ name: 'import', range: [5, 4, 5, 10] }] },
+                        { name: 'import', range: [6, 4, 6, 10], components: [{ name: 'import', range: [6, 4, 6, 10] }] }
                     ]
                 }
             })
             const codeInfo = fileInfoIndex.parseAndStoreCodeInfo('file:///imp.m', raw, src)
-            const table = parseScopeImports(idx, codeInfo.globalScopeInfo, codeInfo.conditionalBlocks)
+            const table = parseScopeImports(idx, codeInfo.globalScopeInfo, codeInfo.conditionalBlocks, undefined, 'file:///imp.m')
 
-            const beforeClear = table.getActiveImportsAt(Position.create(4, 0))
-            assert.strictEqual(beforeClear.isAmbiguous, false)
-            assert.strictEqual(beforeClear.exactByAlias.get('fn1'), 'pkgA.fn1')
-            assert.strictEqual(beforeClear.exactByAlias.get('fn2'), 'pkgC.fn2')
-            assert.strictEqual(beforeClear.exactByAlias.get('ClassD'), 'pkgD.ClassD')
-            assert.deepStrictEqual(beforeClear.wildcardPrefixes, ['pkgB'])
+            // Line 0 (BEFORE any import) sees the exact same whole-body imports as line 7!
+            const beforeImport = table.getActiveImportsAt(Position.create(0, 0))
+            const afterImport = table.getActiveImportsAt(Position.create(7, 0))
+            assert.strictEqual(beforeImport, afterImport)
+            assert.strictEqual(beforeImport.isAmbiguous, false)
+            assert.strictEqual(beforeImport.exactByAlias.get('fn1'), 'pkgA.fn1')
+            assert.strictEqual(beforeImport.exactByAlias.get('fn2'), 'pkgC.fn2')
+            assert.strictEqual(beforeImport.exactByAlias.get('ClassD'), 'pkgD.ClassD')
+            assert.strictEqual(beforeImport.exactByAlias.get('fn3'), 'pkgE.fn3')
+            assert.deepStrictEqual(beforeImport.wildcardPrefixes, ['pkgB', 'pkgF'])
 
-            const afterClear = table.getActiveImportsAt(Position.create(6, 0))
-            assert.strictEqual(afterClear.isAmbiguous, false)
-            assert.strictEqual(afterClear.exactByAlias.size, 0)
-            assert.deepStrictEqual(afterClear.wildcardPrefixes, [])
+            // Verify physical statement identity and exact UTF-16 component slices (excluding quotes)
+            const physical = table.getPhysicalImportItems()
+            assert.strictEqual(physical.length, 6)
+            assert.ok(physical.every(item => !item.isInherited && item.uri === 'file:///imp.m'))
+
+            const fn3Item = physical.find(item => item.kind === 'exact' && item.alias === 'fn3')
+            assert.ok(fn3Item != null && fn3Item.kind === 'exact')
+            assert.strictEqual(fn3Item.syntax, 'function_string')
+            assert.deepStrictEqual(fn3Item.components.map(c => idx.sliceRange(c.range)), ['pkgE', 'fn3'])
+
+            const pkgFItem = physical.find(item => item.kind === 'wildcard' && item.prefix === 'pkgF')
+            assert.ok(pkgFItem != null && pkgFItem.kind === 'wildcard')
+            assert.strictEqual(pkgFItem.syntax, 'function_string')
+            assert.deepStrictEqual(pkgFItem.components.map(c => idx.sliceRange(c.range)), ['pkgF'])
+            assert.strictEqual(idx.sliceRange(pkgFItem.wildcardRange), '*')
         })
 
-        it('downgrades functional import(...), conditional import, and nested-function import interaction to ambiguous', () => {
+        it('downgrades non-literal functional import(...) and conditional import to ambiguous, while inheriting whole-body parent imports into nested functions without duplicating physical statements', () => {
             const src = [
-                'function outer()',
+                'function outer(pkgVar)',
                 '    if cond',
                 '        import pkgA.fn',
                 '    end',
-                '    import(\'pkgB.fn\');',
+                '    import(pkgVar);',
                 '    fn();',
                 'end'
             ].join('\n')
@@ -217,7 +235,7 @@ describe('MatlabSourceRecovery (Phase 2.1)', () => {
                         variableDefinitions: [],
                         variableReferences: [],
                         globals: [],
-                        inputArgs: [],
+                        inputArgs: ['pkgVar'],
                         outputArgs: [],
                         argumentsBlocks: [],
                         nestedScopes: [],
@@ -230,12 +248,202 @@ describe('MatlabSourceRecovery (Phase 2.1)', () => {
             })
             const codeInfo = fileInfoIndex.parseAndStoreCodeInfo('file:///cond_imp.m', raw, src)
             const outerScope = codeInfo.globalScopeInfo.functionScopes.get('outer')!.functionScopeInfo!
-            const table = parseScopeImports(idx, outerScope, codeInfo.conditionalBlocks)
+            const table = parseScopeImports(idx, outerScope, codeInfo.conditionalBlocks, undefined, 'file:///cond_imp.m')
 
-            const snap = table.getActiveImportsAt(Position.create(5, 4))
+            const snap = table.getScopeImports()
             assert.strictEqual(snap.isAmbiguous, true)
             assert.ok(snap.ambiguityReasons.some(msg => /Conditional/i.test(msg)))
-            assert.ok(snap.ambiguityReasons.some(msg => /Functional/i.test(msg)))
+            assert.ok(snap.ambiguityReasons.some(msg => /Non-literal|functional/i.test(msg)))
+
+            // Clean nested-function inheritance (including parent import written AFTER nested function!)
+            const nestedSrc = [
+                'function outer()',
+                '    function inner()',
+                '        fn1();',
+                '    end',
+                '    import pkgA.fn1',
+                'end'
+            ].join('\n')
+            const nestedIdx = new SourceIndex(nestedSrc)
+            const nestedRaw = makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    globals: [],
+                    functionOrUnboundReferences: [],
+                    functionScopes: [{
+                        declarationNameId: { name: 'outer', range: [0, 9, 0, 14] },
+                        range: [0, 0, 5, 3],
+                        isPublic: true,
+                        isPrototype: false,
+                        isConstructor: false,
+                        isStaticMethod: false,
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        globals: [],
+                        inputArgs: [],
+                        outputArgs: [],
+                        argumentsBlocks: [],
+                        functionOrUnboundReferences: [
+                            { name: 'import', range: [4, 4, 4, 10], components: [{ name: 'import', range: [4, 4, 4, 10] }] }
+                        ],
+                        nestedScopes: [{
+                            declarationNameId: { name: 'inner', range: [1, 13, 1, 18] },
+                            range: [1, 4, 3, 7],
+                            isPublic: false,
+                            isPrototype: false,
+                            isConstructor: false,
+                            isStaticMethod: false,
+                            variableDefinitions: [],
+                            variableReferences: [],
+                            globals: [],
+                            inputArgs: [],
+                            outputArgs: [],
+                            argumentsBlocks: [],
+                            nestedScopes: [],
+                            functionOrUnboundReferences: [
+                                { name: 'fn1', range: [2, 8, 2, 11], components: [{ name: 'fn1', range: [2, 8, 2, 11] }] }
+                            ]
+                        }]
+                    }]
+                }
+            })
+            const nestedCi = fileInfoIndex.parseAndStoreCodeInfo('file:///nested_imp.m', nestedRaw, nestedSrc)
+            const nOuter = nestedCi.globalScopeInfo.functionScopes.get('outer')!.functionScopeInfo!
+            const nInner = nOuter.functionScopes.get('inner')!.functionScopeInfo!
+            const outerTable = parseScopeImports(nestedIdx, nOuter, nestedCi.conditionalBlocks)
+            const innerTable = parseScopeImports(nestedIdx, nInner, nestedCi.conditionalBlocks, outerTable)
+
+            assert.strictEqual(outerTable.getPhysicalImportItems().length, 1)
+            // URI is automatically derived from the function's enclosing global scope even without explicit uri argument
+            assert.strictEqual(outerTable.getPhysicalImportItems()[0].uri, nestedCi.uri)
+            assert.strictEqual(innerTable.getPhysicalImportItems().length, 0)
+            assert.strictEqual(innerTable.getScopeImports().isAmbiguous, false)
+            assert.strictEqual(innerTable.getScopeImports().exactByAlias.get('fn1'), 'pkgA.fn1')
+        })
+
+        it('preserves effective import winners and wildcard ordering across three-level nested functions and flags same-scope nested conflict', () => {
+            const makeFnScope = (
+                name: string,
+                declRange: [number, number, number, number],
+                range: [number, number, number, number],
+                overrides: Record<string, unknown> = {}
+            ): any => ({
+                declarationNameId: { name, range: declRange },
+                range,
+                isPublic: true,
+                isPrototype: false,
+                isConstructor: false,
+                isStaticMethod: false,
+                variableDefinitions: [],
+                variableReferences: [],
+                functionOrUnboundReferences: [],
+                globals: [],
+                inputArgs: [],
+                outputArgs: [],
+                argumentsBlocks: [],
+                nestedScopes: [],
+                ...overrides
+            })
+            const src = [
+                'function outer()',
+                '    import pkgA.foo pkgA.*',
+                '    function middle()',
+                '        import pkgB.foo pkgB.*',
+                '        function inner()',
+                '            foo();',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const idx = new SourceIndex(src)
+            const fileInfoIndex = new FileInfoIndex()
+            const raw = makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFnScope('outer', [0, 9, 0, 14], [0, 0, 8, 3], {
+                            functionOrUnboundReferences: [
+                                { name: 'import', range: [1, 4, 1, 10], components: [{ name: 'import', range: [1, 4, 1, 10] }] }
+                            ],
+                            nestedScopes: [
+                                makeFnScope('middle', [2, 13, 2, 19], [2, 4, 7, 7], {
+                                    isPublic: false,
+                                    functionOrUnboundReferences: [
+                                        { name: 'import', range: [3, 8, 3, 14], components: [{ name: 'import', range: [3, 8, 3, 14] }] }
+                                    ],
+                                    nestedScopes: [
+                                        makeFnScope('inner', [4, 17, 4, 22], [4, 8, 6, 11], {
+                                            isPublic: false,
+                                            functionOrUnboundReferences: [
+                                                { name: 'foo', range: [5, 12, 5, 15], components: [{ name: 'foo', range: [5, 12, 5, 15] }] }
+                                            ]
+                                        })
+                                    ]
+                                })
+                            ]
+                        })
+                    ]
+                }
+            })
+            const ci = fileInfoIndex.parseAndStoreCodeInfo('file:///three_level.m', raw, src)
+            const outerScope = ci.globalScopeInfo.functionScopes.get('outer')!.functionScopeInfo!
+            const middleScope = outerScope.functionScopes.get('middle')!.functionScopeInfo!
+            const innerScope = middleScope.functionScopes.get('inner')!.functionScopeInfo!
+
+            const outerTable = parseScopeImports(idx, outerScope, ci.conditionalBlocks)
+            const middleTable = parseScopeImports(idx, middleScope, ci.conditionalBlocks, outerTable)
+            const innerTable = parseScopeImports(idx, innerScope, ci.conditionalBlocks, middleTable)
+
+            assert.strictEqual(outerTable.getScopeImports().exactByAlias.get('foo'), 'pkgA.foo')
+            assert.strictEqual(middleTable.getScopeImports().isAmbiguous, false)
+            assert.strictEqual(middleTable.getScopeImports().exactByAlias.get('foo'), 'pkgB.foo')
+            assert.deepStrictEqual(middleTable.getScopeImports().wildcardPrefixes, ['pkgB', 'pkgA'])
+
+            // Inner inherits ONLY middle's effective winners (pkgB.foo + ['pkgB', 'pkgA']), NO false conflict!
+            assert.strictEqual(innerTable.getScopeImports().isAmbiguous, false)
+            assert.strictEqual(innerTable.getScopeImports().exactByAlias.get('foo'), 'pkgB.foo')
+            assert.deepStrictEqual(innerTable.getScopeImports().wildcardPrefixes, ['pkgB', 'pkgA'])
+            assert.strictEqual(innerTable.getPhysicalImportItems().length, 0)
+            const inheritedExact = innerTable.getEffectiveExactItems().find(i => i.alias === 'foo')!
+            assert.strictEqual(inheritedExact.isInherited, true)
+            assert.strictEqual(inheritedExact.uri, ci.uri)
+            assert.strictEqual(inheritedExact.statementId, `${ci.uri}:3:8`)
+
+            // Same-scope conflict: explicit `import pkgA.foo` + direct nested `function foo()`
+            const conflictSrc = [
+                'function bad()',
+                '    import pkgA.foo',
+                '    function foo()',
+                '    end',
+                'end'
+            ].join('\n')
+            const conflictRaw = makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFnScope('bad', [0, 9, 0, 12], [0, 0, 4, 3], {
+                            functionOrUnboundReferences: [
+                                { name: 'import', range: [1, 4, 1, 10], components: [{ name: 'import', range: [1, 4, 1, 10] }] }
+                            ],
+                            nestedScopes: [
+                                makeFnScope('foo', [2, 13, 2, 16], [2, 4, 3, 7], { isPublic: false })
+                            ]
+                        })
+                    ]
+                }
+            })
+            const conflictCi = fileInfoIndex.parseAndStoreCodeInfo('file:///conflict_nested.m', conflictRaw, conflictSrc)
+            const conflictScope = conflictCi.globalScopeInfo.functionScopes.get('bad')!.functionScopeInfo!
+            const conflictTable = parseScopeImports(new SourceIndex(conflictSrc), conflictScope, conflictCi.conditionalBlocks)
+            assert.strictEqual(conflictTable.getScopeImports().isAmbiguous, true)
+            assert.ok(conflictTable.getScopeImports().ambiguityReasons.some(msg => msg.includes('nested function "foo"')))
         })
     })
 
@@ -552,7 +760,7 @@ describe('MatlabSourceRecovery (Phase 2.1)', () => {
             assert.strictEqual(recoverClassRefMember(cmdIdx, { name: 'C', range: r([0, 0, 0, 1]) }).hasChainedAccessAfterCallOrIndex, false)
         })
 
-        it('normalizes single-quoted command clear while retaining double-quoted command clear and decoding functional clear("import")', () => {
+        it('keeps non-import clear forms clean while marking clear import / clear \'import\' / clear("import") ambiguous in functions and scripts', () => {
             const makeScopeCodeInfo = (
                 refs: Array<{ name: string, line: number, col: number }>
             ): CodeInfo => makeCodeInfo({
@@ -570,158 +778,65 @@ describe('MatlabSourceRecovery (Phase 2.1)', () => {
             })
 
             const fileInfoIndex = new FileInfoIndex()
-            const src = [
+
+            // 1. Safe no-op clear forms (`clear -regexp '^import$'`, `clear "import"`, `clear -regexp "import"`, `clear x`, `clear('-regexp', '^import$')`)
+            const safeSrc = [
                 'import pkg.fn',
                 'clear -regexp \'^import$\'',
                 'clear "import"',
                 'clear -regexp "import"',
-                'fn();',
-                'clear \'import\'',
-                'fn();',
-                'import pkg.fn',
-                'clear -regexp \'import\'',
-                'fn();',
-                'clear("import")',
-                'fn();',
-                'import pkg.fn',
-                'clear \'a b\' \'import\'',
+                'clear x',
+                'clear(\'-regexp\', \'^import$\')',
                 'fn();'
             ].join('\n')
-            const idx = new SourceIndex(src)
-            const ci = fileInfoIndex.parseAndStoreCodeInfo(
-                'file:///clear_quoted_cmd.m',
+            const safeIdx = new SourceIndex(safeSrc)
+            const safeCi = fileInfoIndex.parseAndStoreCodeInfo(
+                'file:///clear_safe.m',
                 makeScopeCodeInfo([
                     { name: 'import', line: 0, col: 0 },
                     { name: 'clear', line: 1, col: 0 },
                     { name: 'clear', line: 2, col: 0 },
                     { name: 'clear', line: 3, col: 0 },
-                    { name: 'clear', line: 5, col: 0 },
-                    { name: 'import', line: 7, col: 0 },
-                    { name: 'clear', line: 8, col: 0 },
-                    { name: 'clear', line: 10, col: 0 },
-                    { name: 'import', line: 12, col: 0 },
-                    { name: 'clear', line: 13, col: 0 }
+                    { name: 'clear', line: 4, col: 0 },
+                    { name: 'clear', line: 5, col: 0 }
                 ]),
-                src
+                safeSrc
             )
-            const table = parseScopeImports(idx, ci.globalScopeInfo, ci.conditionalBlocks)
+            const safeTable = parseScopeImports(safeIdx, safeCi.globalScopeInfo, safeCi.conditionalBlocks)
+            assert.strictEqual(safeTable.getScopeImports().exactByAlias.get('fn'), 'pkg.fn')
+            assert.strictEqual(safeTable.getScopeImports().isAmbiguous, false)
 
-            // Line 4: after `clear -regexp '^import$'`, `clear "import"`, and `clear -regexp "import"` ->
-            // all are no-ops in MATLAB (verified live R2026b); pkg.fn stays active and unambiguous!
-            const s4 = table.getActiveImportsAt(Position.create(4, 0))
-            assert.strictEqual(s4.exactByAlias.get('fn'), 'pkg.fn')
-            assert.strictEqual(s4.isAmbiguous, false)
-
-            // Line 6: after command `clear 'import'` -> unconditionally cleared
-            const s6 = table.getActiveImportsAt(Position.create(6, 0))
-            assert.strictEqual(s6.exactByAlias.size, 0)
-            assert.strictEqual(s6.isAmbiguous, false)
-
-            // Line 9: after `clear -regexp 'import'` -> ambiguous (keeps exact mapping for conservative downgrade)
-            const s9 = table.getActiveImportsAt(Position.create(9, 0))
-            assert.strictEqual(s9.exactByAlias.get('fn'), 'pkg.fn')
-            assert.strictEqual(s9.isAmbiguous, true)
-
-            // Line 11: after functional `clear("import")` -> unconditionally cleared including prior ambiguity
-            const s11 = table.getActiveImportsAt(Position.create(11, 0))
-            assert.strictEqual(s11.exactByAlias.size, 0)
-            assert.strictEqual(s11.isAmbiguous, false)
-
-            // Line 14: after `clear 'a b' 'import'` -> multi-arg with single-quoted space + 'import' -> ambiguous
-            const s14 = table.getActiveImportsAt(Position.create(14, 0))
-            assert.strictEqual(s14.isAmbiguous, true)
+            // 2. Single-quoted command `clear 'import'`, functional `clear("import")`, `clear -regexp 'import'`, and `clear 'a b' 'import'`
+            //    all mark the scope ambiguous (never wiping earlier imports or clearing prior ambiguity)
+            for (const clearStmt of [
+                'clear import',
+                'clear \'import\'',
+                'clear("import")',
+                'clear(\'import\')',
+                'clear -regexp import',
+                'clear -regexp \'import\'',
+                'clear \'a b\' \'import\'',
+                'clear(varName)'
+            ]) {
+                const ambSrc = ['import pkg.fn', clearStmt, 'fn();'].join('\n')
+                const ambIdx = new SourceIndex(ambSrc)
+                const ambCi = fileInfoIndex.parseAndStoreCodeInfo(
+                    'file:///clear_amb.m',
+                    makeScopeCodeInfo([
+                        { name: 'import', line: 0, col: 0 },
+                        { name: 'clear', line: 1, col: 0 }
+                    ]),
+                    ambSrc
+                )
+                const ambTable = parseScopeImports(ambIdx, ambCi.globalScopeInfo, ambCi.conditionalBlocks)
+                const snap = ambTable.getScopeImports()
+                assert.strictEqual(snap.exactByAlias.get('fn'), 'pkg.fn', `Expected pkg.fn retained for: ${clearStmt}`)
+                assert.strictEqual(snap.isAmbiguous, true, `Expected ambiguity for: ${clearStmt}`)
+            }
         })
 
-        it('handles clear -regexp import, functional clear(...), and ambiguity reset on unconditional clear import (#5, #10)', () => {
-            const makeScopeCodeInfo = (
-                refs: Array<{ name: string, line: number, col: number }>,
-                condBlocks: CodeInfo['conditionalBlocks'] = []
-            ): CodeInfo => makeCodeInfo({
-                conditionalBlocks: condBlocks,
-                globalScope: {
-                    variableDefinitions: [],
-                    variableReferences: [],
-                    globals: [],
-                    functionScopes: [],
-                    functionOrUnboundReferences: refs.map(({ name, line, col }) => ({
-                        name,
-                        range: [line, col, line, col + name.length] as RangeTuple,
-                        components: [{ name, range: [line, col, line, col + name.length] as RangeTuple }]
-                    }))
-                }
-            })
-
+        it('never allows clear import to erase prior conditional ambiguity', () => {
             const fileInfoIndex = new FileInfoIndex()
-
-            // 1. `clear -regexp import` is ambiguous (clears imports in R2026b base workspace, errors in functions),
-            //    and MUST NOT silently wipe imports as an unconditional clear_import.
-            //    `clear -regexp ^import$` and `clear x` are no-ops.
-            const src1 = [
-                'import pkg.fn',
-                'clear -regexp ^import$',
-                'clear x',
-                'fn();',
-                'clear -regexp import',
-                'fn();'
-            ].join('\n')
-            const idx1 = new SourceIndex(src1)
-            const ci1 = fileInfoIndex.parseAndStoreCodeInfo(
-                'file:///clear_regexp.m',
-                makeScopeCodeInfo([
-                    { name: 'import', line: 0, col: 0 },
-                    { name: 'clear', line: 1, col: 0 },
-                    { name: 'clear', line: 2, col: 0 },
-                    { name: 'clear', line: 4, col: 0 }
-                ]),
-                src1
-            )
-            const table1 = parseScopeImports(idx1, ci1.globalScopeInfo, ci1.conditionalBlocks)
-
-            const beforeAmbig = table1.getActiveImportsAt(Position.create(3, 0))
-            assert.strictEqual(beforeAmbig.exactByAlias.get('fn'), 'pkg.fn')
-            assert.strictEqual(beforeAmbig.isAmbiguous, false)
-
-            const afterRegexpImport = table1.getActiveImportsAt(Position.create(5, 0))
-            assert.strictEqual(afterRegexpImport.exactByAlias.get('fn'), 'pkg.fn')
-            assert.strictEqual(afterRegexpImport.isAmbiguous, true)
-
-            // 2. Functional clear(...) cases
-            const src2 = [
-                'import pkg.fn',
-                'clear(\'-regexp\', \'^import$\')',
-                'fn();',
-                'clear(\'import\')',
-                'fn();',
-                'import pkg.fn',
-                'clear(varName)',
-                'fn();'
-            ].join('\n')
-            const idx2 = new SourceIndex(src2)
-            const ci2 = fileInfoIndex.parseAndStoreCodeInfo(
-                'file:///clear_func.m',
-                makeScopeCodeInfo([
-                    { name: 'import', line: 0, col: 0 },
-                    { name: 'clear', line: 1, col: 0 },
-                    { name: 'clear', line: 3, col: 0 },
-                    { name: 'import', line: 5, col: 0 },
-                    { name: 'clear', line: 6, col: 0 }
-                ]),
-                src2
-            )
-            const table2 = parseScopeImports(idx2, ci2.globalScopeInfo, ci2.conditionalBlocks)
-
-            const afterSafeFnClear = table2.getActiveImportsAt(Position.create(2, 0))
-            assert.strictEqual(afterSafeFnClear.exactByAlias.get('fn'), 'pkg.fn')
-            assert.strictEqual(afterSafeFnClear.isAmbiguous, false)
-
-            const afterFnClearImport = table2.getActiveImportsAt(Position.create(4, 0))
-            assert.strictEqual(afterFnClearImport.exactByAlias.size, 0)
-            assert.strictEqual(afterFnClearImport.isAmbiguous, false)
-
-            const afterDynClear = table2.getActiveImportsAt(Position.create(7, 0))
-            assert.strictEqual(afterDynClear.isAmbiguous, true)
-
-            // 3. Unconditional `clear import` clears prior conditional ambiguity (#10)
             const src3 = [
                 'if flag',
                 '    import pkg.foo',
@@ -732,31 +847,113 @@ describe('MatlabSourceRecovery (Phase 2.1)', () => {
             ].join('\n')
             const idx3 = new SourceIndex(src3)
             const ci3 = fileInfoIndex.parseAndStoreCodeInfo(
-                'file:///clear_reset.m',
-                makeScopeCodeInfo(
-                    [
-                        { name: 'import', line: 1, col: 4 },
-                        { name: 'clear', line: 4, col: 0 }
-                    ],
-                    [{
+                'file:///clear_no_reset.m',
+                makeCodeInfo({
+                    conditionalBlocks: [{
                         range: [0, 0, 2, 3],
                         startKeywordRange: [0, 0, 0, 2],
                         endKeywordRange: [2, 0, 2, 3],
                         middleKeywordRanges: []
-                    }]
-                ),
+                    }],
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        functionOrUnboundReferences: [
+                            { name: 'import', range: [1, 4, 1, 10], components: [{ name: 'import', range: [1, 4, 1, 10] }] },
+                            { name: 'clear', range: [4, 0, 4, 5], components: [{ name: 'clear', range: [4, 0, 4, 5] }] }
+                        ]
+                    }
+                }),
                 src3
             )
             const table3 = parseScopeImports(idx3, ci3.globalScopeInfo, ci3.conditionalBlocks)
+            const snap = table3.getScopeImports()
+            assert.strictEqual(snap.isAmbiguous, true)
+            assert.ok(snap.ambiguityReasons.some(r => /Conditional/i.test(r)))
+            assert.ok(snap.ambiguityReasons.some(r => /clear import/i.test(r)))
+        })
 
-            const beforeReset = table3.getActiveImportsAt(Position.create(3, 0))
-            assert.strictEqual(beforeReset.isAmbiguous, true)
+        it('recovers persistent variable declarations with exact ranges while ignoring comments, strings, fields, and nested functions', () => {
+            const src = [
+                'function out = cacheFn(action)',
+                '    % persistent ignoredComment',
+                '    %{',
+                '    persistent ignoredBlock',
+                '    %}',
+                '    s.persistent = 1;',
+                '    msg = "persistent ignoredString";',
+                '    persistent store',
+                '    persistent cacheA cacheB ...',
+                '        cacheC;',
+                '    function inner()',
+                '        persistent innerOnly',
+                '        innerOnly = 1;',
+                '    end',
+                '    out = store;',
+                'end'
+            ].join('\n')
+            const idx = new SourceIndex(src)
+            const fileInfoIndex = new FileInfoIndex()
+            const ci = fileInfoIndex.parseAndStoreCodeInfo(
+                'file:///cacheFn.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [{
+                            declarationNameId: { name: 'cacheFn', range: [0, 15, 0, 22] },
+                            range: [0, 0, 15, 3],
+                            isPublic: true,
+                            isPrototype: false,
+                            isConstructor: false,
+                            isStaticMethod: false,
+                            variableDefinitions: [],
+                            variableReferences: [],
+                            functionOrUnboundReferences: [],
+                            globals: [],
+                            inputArgs: ['action'],
+                            outputArgs: ['out'],
+                            argumentsBlocks: [],
+                            nestedScopes: [{
+                                declarationNameId: { name: 'inner', range: [10, 13, 10, 18] },
+                                range: [10, 4, 13, 7],
+                                isPublic: false,
+                                isPrototype: false,
+                                isConstructor: false,
+                                isStaticMethod: false,
+                                variableDefinitions: [],
+                                variableReferences: [],
+                                functionOrUnboundReferences: [],
+                                globals: [],
+                                inputArgs: [],
+                                outputArgs: [],
+                                argumentsBlocks: [],
+                                nestedScopes: []
+                            }]
+                        }]
+                    }
+                }),
+                src
+            )
+            const outerScope = ci.globalScopeInfo.functionScopes.get('cacheFn')!.functionScopeInfo!
+            const innerScope = outerScope.functionScopes.get('inner')!.functionScopeInfo!
 
-            const afterReset = table3.getActiveImportsAt(Position.create(5, 0))
-            assert.strictEqual(afterReset.exactByAlias.size, 0)
-            assert.strictEqual(afterReset.wildcardPrefixes.length, 0)
-            assert.strictEqual(afterReset.isAmbiguous, false)
-            assert.strictEqual(afterReset.ambiguityReasons.length, 0)
+            const outerPersistent = parsePersistentDeclarations(idx, outerScope)
+            assert.deepStrictEqual(
+                Array.from(outerPersistent.keys()).sort(),
+                ['cacheA', 'cacheB', 'cacheC', 'store']
+            )
+            assert.strictEqual(idx.sliceRange(outerPersistent.get('store')![0]), 'store')
+            assert.strictEqual(idx.sliceRange(outerPersistent.get('cacheC')![0]), 'cacheC')
+            assert.strictEqual(outerPersistent.has('innerOnly'), false)
+
+            const innerPersistent = parsePersistentDeclarations(idx, innerScope)
+            assert.deepStrictEqual(Array.from(innerPersistent.keys()), ['innerOnly'])
+            assert.strictEqual(idx.sliceRange(innerPersistent.get('innerOnly')![0]), 'innerOnly')
         })
     })
 

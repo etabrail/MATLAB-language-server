@@ -24,6 +24,7 @@ export type WorkspaceIndexStatus = 'idle' | 'indexing' | 'complete' | 'partial' 
 export interface WorkspaceIndexState {
     state: WorkspaceIndexStatus
     epoch: number
+    mutationEpoch?: number
     eligibleFileKeys: Set<string>
     failedFiles: string[]
     skippedFiles: string[]
@@ -71,6 +72,7 @@ type ActiveSiblingTaskEntry =
 export default class WorkspaceIndexer {
     private isWorkspaceIndexingSupported = false
     private epoch = 0
+    private mutationEpoch = 0
     private needsReindex = true
     private activeIndexPromise: Promise<WorkspaceIndexState> | null = null
     private activeBarrierToken: BarrierCancellationToken | null = null
@@ -117,12 +119,22 @@ export default class WorkspaceIndexer {
     }
 
     /**
+     * Returns the monotonic mutation epoch, incremented synchronously upon every
+     * accepted filesystem, workspace-folder, configuration, or lifecycle mutation
+     * before any async await.
+     */
+    getMutationEpoch (): number {
+        return this.mutationEpoch
+    }
+
+    /**
      * Returns an immutable snapshot of the current workspace index state.
      */
     getState (): WorkspaceIndexState {
         return {
             state: this.currentState,
             epoch: this.epoch,
+            mutationEpoch: this.mutationEpoch,
             eligibleFileKeys: new Set(this.eligibleFileKeys),
             failedFiles: Array.from(this.failedFilesByKey.values()).sort(),
             skippedFiles: Array.from(this.skippedFilesByKey.values()).sort(),
@@ -249,6 +261,7 @@ export default class WorkspaceIndexer {
      */
     handleMatlabDisconnected (): void {
         this.epoch++
+        this.mutationEpoch++
         this.needsReindex = true
         this.lastMutationError = undefined
         this.discoveryErrors = []
@@ -457,6 +470,9 @@ export default class WorkspaceIndexer {
     }
 
     private startStandaloneSiblingTask (folderKey: string, classDefFolder: string): Promise<void> {
+        // Advance mutationEpoch synchronously upon accepting standalone sibling work
+        // so concurrent snapshots observe the in-flight rebuild before any await.
+        this.mutationEpoch++
         // Standalone tracked sibling task: NEVER switches to awaiting activeIndexPromise on retries!
         const runTask = (async () => {
             for (let pass = 0; pass < MAX_REINDEX_CONVERGENCE_PASSES; pass++) {
@@ -524,6 +540,7 @@ export default class WorkspaceIndexer {
                 }
 
                 this.epoch++
+                this.mutationEpoch++
                 return
             }
 
@@ -559,6 +576,7 @@ export default class WorkspaceIndexer {
         if (!this.eligibleFileKeys.has(event.canonicalKey)) {
             return
         }
+        this.mutationEpoch++
         this.reconcileSingleEntry(event.canonicalKey)
         if (this.currentState === 'complete' || this.currentState === 'partial') {
             this.recomputeSettledStatus()
@@ -570,6 +588,7 @@ export default class WorkspaceIndexer {
      * so ensureWorkspaceIndexed awaits close transitions and tracks failed/skipped status.
      */
     trackCloseReindex (event: CloseReindexEvent): void {
+        this.mutationEpoch++
         const mutation = (async () => {
             const result = await event.promise
             // Ignore stale outcomes so an older close-read cannot corrupt a reopened document
@@ -604,6 +623,7 @@ export default class WorkspaceIndexer {
                 this.recomputeSettledStatus()
             }
             this.epoch++
+            this.mutationEpoch++
         })()
 
         void this.trackPendingMutation(mutation)
@@ -613,6 +633,7 @@ export default class WorkspaceIndexer {
      * Handles runtime configuration changes to indexWorkspace or ignoredPaths.
      */
     handleConfigurationChanged (config: Settings): Promise<void> {
+        this.mutationEpoch++
         const mutation = (async () => {
             this.epoch++
             if (!config.indexWorkspace) {
@@ -666,6 +687,7 @@ export default class WorkspaceIndexer {
     }
 
     private handleWorkspaceFoldersChanged (event: WorkspaceFoldersChangeEvent): Promise<void> {
+        this.mutationEpoch++
         const mutation = (async () => {
             this.epoch++
 
@@ -740,9 +762,12 @@ export default class WorkspaceIndexer {
         }
 
         // Phase A (SYNCHRONOUS — runs before any await, even mid-indexing):
-        // 1. Evict deleted files AND descendants of deleted directories (including dirs ending in .m),
+        // 1. Advance mutationEpoch synchronously so any concurrent read/hierarchy/mutation
+        //    snapshot immediately detects this watched-file event before async work runs.
+        // 2. Evict deleted files AND descendants of deleted directories (including dirs ending in .m),
         //    and advance epoch immediately so no in-flight sibling/workspace parse can re-add them.
-        // 2. Bump closed-file generations for every watched create/change immediately.
+        // 3. Bump closed-file generations for every watched create/change immediately.
+        this.mutationEpoch++
         const preInvalidatedTokens = new Map<string, ReturnType<FileInfoIndex['invalidateForDiskMutation']>>()
         let hadDeletion = false
         for (const change of params.changes) {
@@ -872,6 +897,7 @@ export default class WorkspaceIndexer {
         const tracked = mutation.catch((err: unknown) => {
             const msg = err instanceof Error ? err.message : String(err)
             this.epoch++
+            this.mutationEpoch++
             this.needsReindex = true
             this.lastMutationError = msg
             this.currentState = 'failed'
@@ -897,6 +923,7 @@ export default class WorkspaceIndexer {
             return {
                 state: barrierToken.cancelledState.state,
                 epoch: barrierToken.cancelledState.epoch,
+                mutationEpoch: barrierToken.cancelledState.mutationEpoch,
                 eligibleFileKeys: new Set(barrierToken.cancelledState.eligibleFileKeys),
                 failedFiles: [...barrierToken.cancelledState.failedFiles],
                 skippedFiles: [...barrierToken.cancelledState.skippedFiles],
@@ -906,6 +933,7 @@ export default class WorkspaceIndexer {
         return {
             state: 'failed',
             epoch: this.epoch,
+            mutationEpoch: this.mutationEpoch,
             eligibleFileKeys: new Set(this.eligibleFileKeys),
             failedFiles: Array.from(this.failedFilesByKey.values()).sort(),
             skippedFiles: Array.from(this.skippedFilesByKey.values()).sort(),

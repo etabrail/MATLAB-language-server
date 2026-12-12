@@ -3,13 +3,14 @@
 import { Position, Range } from 'vscode-languageserver'
 import {
     ConditionalBlockInfo,
+    FunctionParentScope,
     MatlabClassdefInfo,
     MatlabFunctionScopeInfo,
     MatlabGlobalScopeInfo,
     NamedRange,
     ScopedNamedRange
 } from './FileInfoIndex'
-import { isPositionLessThanOrEqualTo, isPositionWithinRange } from '../utils/PositionUtils'
+import { isPositionWithinRange } from '../utils/PositionUtils'
 
 const IDENT_START_RE = /[A-Za-z]/
 const IDENT_CONT_RE = /[A-Za-z0-9_]/
@@ -598,17 +599,51 @@ export function splitClassRefComponents (
 }
 
 // ============================================================================
-// 2. Scoped Import Recovery Parser
+// 2. Scoped Import Recovery Parser (Whole-Body Function & Script Semantics)
 // ============================================================================
 
-export type ImportStatementItem =
-    | { readonly kind: 'exact', readonly qualifiedName: string, readonly alias: string }
-    | { readonly kind: 'wildcard', readonly prefix: string }
+export type ImportSyntaxKind = 'command' | 'function_string'
+
+export interface ExactImportStatementItem {
+    readonly kind: 'exact'
+    readonly qualifiedName: string
+    readonly alias: string
+    readonly components: readonly NamedRange[]
+    readonly syntax: ImportSyntaxKind
+    readonly statementId: string
+    readonly uri: string
+    readonly isInherited: boolean
+}
+
+export interface WildcardImportStatementItem {
+    readonly kind: 'wildcard'
+    readonly prefix: string
+    readonly components: readonly NamedRange[]
+    readonly wildcardRange: Range
+    readonly syntax: ImportSyntaxKind
+    readonly statementId: string
+    readonly uri: string
+    readonly isInherited: boolean
+}
+
+export type ImportStatementItem = ExactImportStatementItem | WildcardImportStatementItem
 
 export type ScopeImportEvent =
-    | { readonly kind: 'import', readonly position: Position, readonly items: readonly ImportStatementItem[] }
-    | { readonly kind: 'clear_import', readonly position: Position }
-    | { readonly kind: 'ambiguous', readonly position: Position, readonly reason: string }
+    | {
+        readonly kind: 'import'
+        readonly position: Position
+        readonly statementId: string
+        readonly uri: string
+        readonly syntax: ImportSyntaxKind
+        readonly isInherited: boolean
+        readonly items: readonly ImportStatementItem[]
+    }
+    | {
+        readonly kind: 'ambiguous'
+        readonly position: Position
+        readonly reason: string
+        readonly isInherited?: boolean
+    }
 
 export interface ActiveImportsSnapshot {
     readonly exactByAlias: ReadonlyMap<string, string>
@@ -620,6 +655,12 @@ export interface ActiveImportsSnapshot {
 export class ScopeImportTable {
     readonly events: readonly ScopeImportEvent[]
     readonly hasAnyImportOrAmbiguity: boolean
+    readonly hasOwnAmbiguity: boolean
+    private readonly physicalImportItems: readonly ImportStatementItem[]
+    private readonly ownExactByAlias: ReadonlyMap<string, string>
+    private readonly effectiveExactItems: readonly ExactImportStatementItem[]
+    private readonly effectiveWildcardItems: readonly WildcardImportStatementItem[]
+    private readonly scopeSnapshot: ActiveImportsSnapshot
 
     constructor (events: ScopeImportEvent[]) {
         this.events = [...events].sort((a, b) => {
@@ -629,56 +670,174 @@ export class ScopeImportTable {
             return a.position.character - b.position.character
         })
         this.hasAnyImportOrAmbiguity = this.events.length > 0
-    }
 
-    getActiveImportsAt (position: Position): ActiveImportsSnapshot {
-        const exactByAlias = new Map<string, string>()
-        const wildcardPrefixes: string[] = []
+        const inheritedExactItemsByAlias = new Map<string, ExactImportStatementItem>()
+        const ownExactItemsByAlias = new Map<string, ExactImportStatementItem>()
+        const ownWildcardItems: WildcardImportStatementItem[] = []
+        const ownWildcardPrefixSet = new Set<string>()
+        const inheritedWildcardItems: WildcardImportStatementItem[] = []
+        const inheritedWildcardPrefixSet = new Set<string>()
         const ambiguityReasons: string[] = []
+        const physicalItems: ImportStatementItem[] = []
+        let hasOwnAmbiguity = false
+
+        const pushAmbiguity = (reason: string, isOwn: boolean): void => {
+            if (isOwn) {
+                hasOwnAmbiguity = true
+            }
+            if (!ambiguityReasons.includes(reason)) {
+                ambiguityReasons.push(reason)
+            }
+        }
 
         for (const event of this.events) {
-            if (!isPositionLessThanOrEqualTo(event.position, position)) {
-                break
+            if (event.kind === 'ambiguous') {
+                pushAmbiguity(event.reason, event.isInherited !== true)
+                continue
             }
-            if (event.kind === 'clear_import') {
-                exactByAlias.clear()
-                wildcardPrefixes.length = 0
-                ambiguityReasons.length = 0
-            } else if (event.kind === 'ambiguous') {
-                if (!ambiguityReasons.includes(event.reason)) {
-                    ambiguityReasons.push(event.reason)
+
+            for (const item of event.items) {
+                if (!item.isInherited) {
+                    physicalItems.push(item)
                 }
-            } else {
-                for (const item of event.items) {
-                    if (item.kind === 'exact') {
-                        exactByAlias.set(item.alias, item.qualifiedName)
-                    } else if (!wildcardPrefixes.includes(item.prefix)) {
-                        wildcardPrefixes.push(item.prefix)
+                if (item.kind === 'exact') {
+                    if (item.isInherited) {
+                        const existing = inheritedExactItemsByAlias.get(item.alias)
+                        if (existing != null && existing.qualifiedName !== item.qualifiedName) {
+                            pushAmbiguity(`Conflicting inherited exact imports for alias "${item.alias}".`, false)
+                        } else if (existing == null) {
+                            inheritedExactItemsByAlias.set(item.alias, item)
+                        }
+                    } else {
+                        const existing = ownExactItemsByAlias.get(item.alias)
+                        if (existing != null && existing.qualifiedName !== item.qualifiedName) {
+                            pushAmbiguity(`Conflicting exact imports for alias "${item.alias}" in the same scope.`, true)
+                        } else if (existing == null) {
+                            ownExactItemsByAlias.set(item.alias, item)
+                        }
+                    }
+                } else {
+                    if (item.isInherited) {
+                        if (!inheritedWildcardPrefixSet.has(item.prefix)) {
+                            inheritedWildcardPrefixSet.add(item.prefix)
+                            inheritedWildcardItems.push(item)
+                        }
+                    } else {
+                        if (!ownWildcardPrefixSet.has(item.prefix)) {
+                            ownWildcardPrefixSet.add(item.prefix)
+                            ownWildcardItems.push(item)
+                        }
                     }
                 }
             }
         }
 
-        return {
+        const effectiveExactMap = new Map<string, ExactImportStatementItem>(inheritedExactItemsByAlias)
+        const ownExactByAlias = new Map<string, string>()
+        for (const [alias, item] of ownExactItemsByAlias.entries()) {
+            effectiveExactMap.set(alias, item)
+            ownExactByAlias.set(alias, item.qualifiedName)
+        }
+
+        const exactByAlias = new Map<string, string>()
+        const effectiveExactItems: ExactImportStatementItem[] = []
+        for (const [alias, item] of effectiveExactMap.entries()) {
+            exactByAlias.set(alias, item.qualifiedName)
+            effectiveExactItems.push(item)
+        }
+
+        const effectiveWildcardItems: WildcardImportStatementItem[] = [...ownWildcardItems]
+        const wildcardPrefixes: string[] = ownWildcardItems.map(item => item.prefix)
+        const seenWildcards = new Set<string>(wildcardPrefixes)
+        for (const item of inheritedWildcardItems) {
+            if (!seenWildcards.has(item.prefix)) {
+                seenWildcards.add(item.prefix)
+                effectiveWildcardItems.push(item)
+                wildcardPrefixes.push(item.prefix)
+            }
+        }
+
+        this.hasOwnAmbiguity = hasOwnAmbiguity
+        this.physicalImportItems = physicalItems
+        this.ownExactByAlias = ownExactByAlias
+        this.effectiveExactItems = effectiveExactItems
+        this.effectiveWildcardItems = effectiveWildcardItems
+        this.scopeSnapshot = {
             exactByAlias,
             wildcardPrefixes,
             isAmbiguous: ambiguityReasons.length > 0,
             ambiguityReasons
         }
     }
+
+    /**
+     * Returns the whole-scope effective imports for this function/method or script body.
+     * Per MathWorks semantics, imports apply across the entire function or script body,
+     * including code preceding the `import` statement.
+     */
+    getScopeImports (): ActiveImportsSnapshot {
+        return this.scopeSnapshot
+    }
+
+    /**
+     * Returns the whole-scope effective imports (position-independent under MATLAB's
+     * whole-body function and script import semantics).
+     */
+    getActiveImportsAt (_position?: Position): ActiveImportsSnapshot {
+        return this.scopeSnapshot
+    }
+
+    /**
+     * Returns exact imports declared directly in this scope (excluding inherited ones),
+     * used for exact lexical precedence between explicit imports and nested/local functions.
+     */
+    getOwnExactByAlias (): ReadonlyMap<string, string> {
+        return this.ownExactByAlias
+    }
+
+    /**
+     * Returns effective winning exact import items (own overrides inherited), preserving
+     * original statementId, URI, ranges, and syntax for child nested-function inheritance.
+     */
+    getEffectiveExactItems (): readonly ExactImportStatementItem[] {
+        return this.effectiveExactItems
+    }
+
+    /**
+     * Returns effective ordered wildcard import items (own before inherited, deduplicated),
+     * preserving original statementId, URI, ranges, and syntax for child inheritance.
+     */
+    getEffectiveWildcardItems (): readonly WildcardImportStatementItem[] {
+        return this.effectiveWildcardItems
+    }
+
+    /**
+     * Returns ONLY the physical `ImportStatementItem`s written directly in this scope
+     * (excluding inherited nested-function items), each carrying exact UTF-16 component ranges
+     * and canonical statement identity.
+     */
+    getPhysicalImportItems (): readonly ImportStatementItem[] {
+        return this.physicalImportItems
+    }
 }
 
 export const EMPTY_SCOPE_IMPORT_TABLE = new ScopeImportTable([])
 
+interface CommandSyntaxToken {
+    readonly text: string
+    readonly startOffset: number
+    readonly endOffset: number
+}
+
 /**
- * Extracts raw command-syntax argument tokens after a MATLAB command keyword
- * (such as `import` or `clear`), continuing across `...` and stopping at `,`, `;`,
- * `%` comments, or uncontinued `\n`.
+ * Extracts raw command-syntax argument tokens with exact source offsets after a MATLAB
+ * command keyword (such as `import` or `clear`), continuing across `...` and stopping at
+ * `,`, `;`, `%` comments, or uncontinued `\n`.
  */
 function readCommandSyntaxArgs (
     text: string,
     afterKeywordOffset: number
-): { kind: 'functional', openParenOffset: number } | { kind: 'command', tokens: string[], unterminatedContinuation: boolean } {
+): { kind: 'functional', openParenOffset: number } | { kind: 'command', tokens: CommandSyntaxToken[], unterminatedContinuation: boolean } {
     const ws0 = skipHorizontalWhitespaceAndContinuations(text, afterKeywordOffset)
     if (ws0.unterminatedContinuation) {
         return { kind: 'command', tokens: [], unterminatedContinuation: true }
@@ -687,7 +846,7 @@ function readCommandSyntaxArgs (
         return { kind: 'functional', openParenOffset: ws0.offset }
     }
 
-    const tokens: string[] = []
+    const tokens: CommandSyntaxToken[] = []
     let i = ws0.offset
 
     while (i < text.length) {
@@ -729,11 +888,231 @@ function readCommandSyntaxArgs (
             }
         }
         if (i > tokenStart) {
-            tokens.push(text.slice(tokenStart, i))
+            tokens.push({
+                text: text.slice(tokenStart, i),
+                startOffset: tokenStart,
+                endOffset: i
+            })
         }
     }
 
     return { kind: 'command', tokens, unterminatedContinuation: false }
+}
+
+/**
+ * Splits top-level comma-separated arguments inside `(...)` while preserving exact
+ * trimmed source offsets `[startOffset, endOffset]` in `text`.
+ */
+function splitFunctionalArgSpans (
+    text: string,
+    innerStart: number,
+    innerEnd: number
+): { spans: Array<{ startOffset: number, endOffset: number }>, hasEmptyArgument: boolean } {
+    const rawSlices: Array<{ start: number, end: number }> = []
+    let depth = 0
+    let sliceStart = innerStart
+    let i = innerStart
+
+    while (i < innerEnd) {
+        const ch = text[i]
+        if (ch === '"') {
+            i = Math.min(innerEnd, skipDoubleQuotedString(text, i))
+            continue
+        }
+        if (ch === '\'' && !isTransposeQuote(text, i)) {
+            i = Math.min(innerEnd, skipSingleQuotedCharVector(text, i))
+            continue
+        }
+        if (ch === '%') {
+            const lineStart = text.lastIndexOf('\n', i - 1) + 1
+            const marker = getBlockCommentMarkerOnLine(text, lineStart)
+            if (marker?.kind === 'open') {
+                i = Math.min(innerEnd, skipBlockCommentFromLineStart(text, lineStart))
+            } else {
+                i = Math.min(innerEnd, skipLineComment(text, i))
+            }
+            continue
+        }
+        if (text.startsWith('...', i)) {
+            i = Math.min(innerEnd, skipLineComment(text, i + 3))
+            if (i < innerEnd && text[i] === '\n') {
+                i += 1
+            }
+            continue
+        }
+        if (ch === '(' || ch === '[' || ch === '{') {
+            depth += 1
+        } else if (ch === ')' || ch === ']' || ch === '}') {
+            depth = Math.max(0, depth - 1)
+        } else if (ch === ',' && depth === 0) {
+            rawSlices.push({ start: sliceStart, end: i })
+            sliceStart = i + 1
+        }
+        i += 1
+    }
+    rawSlices.push({ start: sliceStart, end: innerEnd })
+
+    const trimArgSpan = (start: number, end: number): { startOffset: number, endOffset: number } | null => {
+        let s = start
+        while (s < end) {
+            const ch = text[s]
+            if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+                s += 1
+                continue
+            }
+            if (text.startsWith('...', s)) {
+                s = Math.min(end, skipLineComment(text, s + 3))
+                if (s < end && text[s] === '\n') {
+                    s += 1
+                }
+                continue
+            }
+            if (ch === '%') {
+                const lineStart = text.lastIndexOf('\n', s - 1) + 1
+                const marker = getBlockCommentMarkerOnLine(text, lineStart)
+                if (marker?.kind === 'open') {
+                    s = Math.min(end, skipBlockCommentFromLineStart(text, lineStart))
+                } else {
+                    s = Math.min(end, skipLineComment(text, s))
+                }
+                continue
+            }
+            break
+        }
+        let e = end
+        while (e > s) {
+            const prev = text[e - 1]
+            if (prev === ' ' || prev === '\t' || prev === '\n' || prev === '\r') {
+                e -= 1
+                continue
+            }
+            break
+        }
+        // Strip trailing line comment / continuation inside the slice if present at top level
+        let scan = s
+        let lastCodeEnd = s
+        while (scan < e) {
+            const ch = text[scan]
+            if (ch === '"') {
+                scan = Math.min(e, skipDoubleQuotedString(text, scan))
+                lastCodeEnd = scan
+                continue
+            }
+            if (ch === '\'' && !isTransposeQuote(text, scan)) {
+                scan = Math.min(e, skipSingleQuotedCharVector(text, scan))
+                lastCodeEnd = scan
+                continue
+            }
+            if (text.startsWith('...', scan)) {
+                scan = Math.min(e, skipLineComment(text, scan + 3))
+                if (scan < e && text[scan] === '\n') {
+                    scan += 1
+                }
+                continue
+            }
+            if (ch === '%') {
+                const lineStart = text.lastIndexOf('\n', scan - 1) + 1
+                const marker = getBlockCommentMarkerOnLine(text, lineStart)
+                if (marker?.kind === 'open') {
+                    scan = Math.min(e, skipBlockCommentFromLineStart(text, lineStart))
+                } else {
+                    scan = Math.min(e, skipLineComment(text, scan))
+                }
+                continue
+            }
+            if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r') {
+                lastCodeEnd = scan + 1
+            }
+            scan += 1
+        }
+        if (lastCodeEnd <= s) {
+            return null
+        }
+        return { startOffset: s, endOffset: lastCodeEnd }
+    }
+
+    // Bare `import()` with only whitespace/comments has 0 arguments (query form)
+    if (rawSlices.length === 1) {
+        const single = trimArgSpan(rawSlices[0].start, rawSlices[0].end)
+        return single == null
+            ? { spans: [], hasEmptyArgument: false }
+            : { spans: [single], hasEmptyArgument: false }
+    }
+
+    const spans: Array<{ startOffset: number, endOffset: number }> = []
+    let hasEmptyArgument = false
+    for (const raw of rawSlices) {
+        const trimmed = trimArgSpan(raw.start, raw.end)
+        if (trimmed == null) {
+            hasEmptyArgument = true
+        } else {
+            spans.push(trimmed)
+        }
+    }
+    return { spans, hasEmptyArgument }
+}
+
+/**
+ * Builds an `ImportStatementItem` with exact UTF-16 component ranges from an import
+ * specification string `rawSpec` starting at `innerStartOffset` in `sourceIndex.text`.
+ */
+function buildImportItemFromSpan (
+    sourceIndex: SourceIndex,
+    rawSpec: string,
+    innerStartOffset: number,
+    syntax: ImportSyntaxKind,
+    statementId: string,
+    uri: string
+): ImportStatementItem | null {
+    if (WILDCARD_IMPORT_RE.test(rawSpec)) {
+        const prefix = rawSpec.slice(0, -2)
+        const parts = prefix.split('.')
+        const components: NamedRange[] = []
+        let cur = innerStartOffset
+        for (const part of parts) {
+            components.push({
+                name: part,
+                range: sourceIndex.rangeFromOffsets(cur, cur + part.length)
+            })
+            cur += part.length + 1
+        }
+        const wildcardOffset = innerStartOffset + rawSpec.length - 1
+        return {
+            kind: 'wildcard',
+            prefix,
+            components,
+            wildcardRange: sourceIndex.rangeFromOffsets(wildcardOffset, wildcardOffset + 1),
+            syntax,
+            statementId,
+            uri,
+            isInherited: false
+        }
+    }
+
+    if (EXACT_IMPORT_RE.test(rawSpec)) {
+        const parts = rawSpec.split('.')
+        const components: NamedRange[] = []
+        let cur = innerStartOffset
+        for (const part of parts) {
+            components.push({
+                name: part,
+                range: sourceIndex.rangeFromOffsets(cur, cur + part.length)
+            })
+            cur += part.length + 1
+        }
+        return {
+            kind: 'exact',
+            qualifiedName: rawSpec,
+            alias: parts[parts.length - 1],
+            components,
+            syntax,
+            statementId,
+            uri,
+            isInherited: false
+        }
+    }
+
+    return null
 }
 
 function isPositionInsideConditionalBlock (
@@ -749,50 +1128,74 @@ function isPositionInsideConditionalBlock (
 }
 
 /**
- * Parses all `import` and `clear import` statements owned by `scope`.
+ * Parses all `import` and `clear import` statements owned by `scope` under MATLAB's
+ * whole-body scope semantics for BOTH functions/methods AND scripts.
  *
  * Scope ownership rules:
- * - File/script (`MatlabGlobalScopeInfo`), primary functions, and sibling local
- *   functions do NOT pass `parentImports` and resolve completely independently.
+ * - File/script (`MatlabGlobalScopeInfo`), primary functions, class methods, and sibling
+ *   local functions (including local functions at the end of scripts) do NOT pass
+ *   `parentImports` and resolve completely independently.
  * - Nested functions (`parentScope instanceof MatlabFunctionScopeInfo`) pass their
- *   enclosing function's `ScopeImportTable`; any nested-function import interaction
- *   conservatively marks ambiguity so plausible candidates downgrade to `partial`
- *   (never falsely claiming `complete`).
+ *   enclosing function's whole-body `ScopeImportTable`; inherited items are tagged with
+ *   `isInherited: true` (preserving original `statementId` & `uri`) so Pass 3 never
+ *   manufactures duplicate or phantom physical edits.
+ * - `clear import` inside either a function or a script is invalid/unsupported per MathWorks
+ *   documentation and is always marked ambiguous (never erasing earlier imports or ambiguity).
  */
+function getScopeUriFromScope (scope: FunctionParentScope): string {
+    let cur: FunctionParentScope = scope
+    while (!(cur instanceof MatlabGlobalScopeInfo)) {
+        cur = cur.parentScope
+    }
+    return cur.codeInfo.uri
+}
+
 export function parseScopeImports (
     sourceIndex: SourceIndex,
     scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
     conditionalBlocks: readonly ConditionalBlockInfo[],
-    parentImports?: ScopeImportTable
+    parentImports?: ScopeImportTable,
+    uri?: string
 ): ScopeImportTable {
     const events: ScopeImportEvent[] = []
     const text = sourceIndex.text
+    const effectiveUri = uri ?? getScopeUriFromScope(scope)
 
     const importRefs = scope.functionOrUnboundReferences.get('import')?.references ?? []
     const clearRefs = scope.functionOrUnboundReferences.get('clear')?.references ?? []
 
-    // Conservative nested-function import handling
+    // Inherit enclosing function's EFFECTIVE whole-body import winners (not raw overridden
+    // events) into nested functions without manufacturing physical editable statements.
     if (parentImports?.hasAnyImportOrAmbiguity === true && scope instanceof MatlabFunctionScopeInfo) {
-        const inherited = parentImports.getActiveImportsAt(scope.range.start)
-        const inheritedItems: ImportStatementItem[] = []
-        for (const [alias, qualifiedName] of inherited.exactByAlias.entries()) {
-            inheritedItems.push({ kind: 'exact', qualifiedName, alias })
+        const parentSnapshot = parentImports.getScopeImports()
+        for (const reason of parentSnapshot.ambiguityReasons) {
+            events.push({
+                kind: 'ambiguous',
+                position: scope.range.start,
+                reason,
+                isInherited: true
+            })
         }
-        for (const prefix of inherited.wildcardPrefixes) {
-            inheritedItems.push({ kind: 'wildcard', prefix })
-        }
-        if (inheritedItems.length > 0) {
+
+        const inheritedItems: ImportStatementItem[] = [
+            ...parentImports.getEffectiveExactItems(),
+            ...parentImports.getEffectiveWildcardItems()
+        ]
+        for (const item of inheritedItems) {
+            const clonedItem: ImportStatementItem = {
+                ...item,
+                isInherited: true
+            }
             events.push({
                 kind: 'import',
                 position: scope.range.start,
-                items: inheritedItems
+                statementId: item.statementId,
+                uri: item.uri,
+                syntax: item.syntax,
+                isInherited: true,
+                items: [clonedItem]
             })
         }
-        events.push({
-            kind: 'ambiguous',
-            position: scope.range.start,
-            reason: 'Nested-function import scoping is conservatively downgraded to partial.'
-        })
     }
 
     for (const ref of importRefs) {
@@ -800,16 +1203,94 @@ export function parseScopeImports (
             continue
         }
 
+        const statementId = `${effectiveUri}:${ref.range.start.line}:${ref.range.start.character}`
         const inConditional = isPositionInsideConditionalBlock(ref.range.start, conditionalBlocks)
         const afterKeyword = sourceIndex.positionToOffset(ref.range.end)
         const parsed = readCommandSyntaxArgs(text, afterKeyword)
 
         if (parsed.kind === 'functional') {
-            events.push({
-                kind: 'ambiguous',
-                position: ref.range.start,
-                reason: 'Functional import(...) form cannot be statically verified as complete.'
-            })
+            const closeOffset = skipBalancedDelimited(text, parsed.openParenOffset)
+            if (closeOffset < 0) {
+                events.push({
+                    kind: 'ambiguous',
+                    position: ref.range.start,
+                    reason: 'Unbalanced functional import(...) cannot be statically verified as complete.'
+                })
+                continue
+            }
+
+            const { spans, hasEmptyArgument } = splitFunctionalArgSpans(text, parsed.openParenOffset + 1, closeOffset - 1)
+            if (spans.length === 0 && !hasEmptyArgument) {
+                // Bare `import()` with 0 arguments only queries current imports
+                continue
+            }
+            if (inConditional) {
+                events.push({
+                    kind: 'ambiguous',
+                    position: ref.range.start,
+                    reason: 'Conditional or loop-scoped import statement cannot be statically verified as complete.'
+                })
+                continue
+            }
+            if (hasEmptyArgument) {
+                events.push({
+                    kind: 'ambiguous',
+                    position: ref.range.start,
+                    reason: 'Malformed functional import(...) argument list cannot be statically verified as complete.'
+                })
+                continue
+            }
+
+            const items: ImportStatementItem[] = []
+            let nonLiteralOrMalformed = false
+            for (const span of spans) {
+                const rawArg = text.slice(span.startOffset, span.endOffset)
+                const quote = rawArg[0]
+                if (
+                    rawArg.length < 2 ||
+                    (quote !== '\'' && quote !== '"') ||
+                    rawArg[rawArg.length - 1] !== quote
+                ) {
+                    nonLiteralOrMalformed = true
+                    break
+                }
+                const inner = rawArg.slice(1, -1)
+                if (inner.includes(quote)) {
+                    nonLiteralOrMalformed = true
+                    break
+                }
+                const item = buildImportItemFromSpan(
+                    sourceIndex,
+                    inner,
+                    span.startOffset + 1,
+                    'function_string',
+                    statementId,
+                    effectiveUri
+                )
+                if (item == null) {
+                    nonLiteralOrMalformed = true
+                    break
+                }
+                items.push(item)
+            }
+
+            if (nonLiteralOrMalformed) {
+                events.push({
+                    kind: 'ambiguous',
+                    position: ref.range.start,
+                    reason: 'Non-literal or malformed functional import(...) form cannot be statically verified as complete.'
+                })
+            } else if (items.length > 0) {
+                events.push({
+                    kind: 'import',
+                    position: ref.range.start,
+                    statementId,
+                    uri: effectiveUri,
+                    syntax: 'function_string',
+                    isInherited: false,
+                    items
+                })
+            }
             continue
         }
 
@@ -839,19 +1320,30 @@ export function parseScopeImports (
         const items: ImportStatementItem[] = []
         let malformed = false
         for (const token of parsed.tokens) {
-            if (WILDCARD_IMPORT_RE.test(token)) {
-                items.push({ kind: 'wildcard', prefix: token.slice(0, -2) })
-            } else if (EXACT_IMPORT_RE.test(token)) {
-                const lastDot = token.lastIndexOf('.')
-                items.push({
-                    kind: 'exact',
-                    qualifiedName: token,
-                    alias: token.slice(lastDot + 1)
-                })
-            } else {
+            let rawSpec = token.text
+            let innerStart = token.startOffset
+            if (rawSpec.length >= 2 && rawSpec.startsWith('\'') && rawSpec.endsWith('\'')) {
+                const inner = rawSpec.slice(1, -1)
+                if (inner.includes('\'')) {
+                    malformed = true
+                    break
+                }
+                rawSpec = inner
+                innerStart = token.startOffset + 1
+            }
+            const item = buildImportItemFromSpan(
+                sourceIndex,
+                rawSpec,
+                innerStart,
+                'command',
+                statementId,
+                effectiveUri
+            )
+            if (item == null) {
                 malformed = true
                 break
             }
+            items.push(item)
         }
 
         if (malformed) {
@@ -864,6 +1356,10 @@ export function parseScopeImports (
             events.push({
                 kind: 'import',
                 position: ref.range.start,
+                statementId,
+                uri: effectiveUri,
+                syntax: 'command',
+                isInherited: false,
                 items
             })
         }
@@ -875,7 +1371,6 @@ export function parseScopeImports (
         }
         const afterKeyword = sourceIndex.positionToOffset(ref.range.end)
         const parsed = readCommandSyntaxArgs(text, afterKeyword)
-        const inConditional = isPositionInsideConditionalBlock(ref.range.start, conditionalBlocks)
 
         if (parsed.kind === 'functional') {
             const closeOffset = skipBalancedDelimited(text, parsed.openParenOffset)
@@ -903,18 +1398,11 @@ export function parseScopeImports (
                     reason: 'Dynamic functional clear(...) cannot be statically verified.'
                 })
             } else if (hasImportLiteral) {
-                if (parsedLiterals.length === 1 && !inConditional) {
-                    events.push({
-                        kind: 'clear_import',
-                        position: ref.range.start
-                    })
-                } else {
-                    events.push({
-                        kind: 'ambiguous',
-                        position: ref.range.start,
-                        reason: 'Multi-argument or conditional functional clear(...) affecting imports cannot be statically verified.'
-                    })
-                }
+                events.push({
+                    kind: 'ambiguous',
+                    position: ref.range.start,
+                    reason: 'clear("import") inside a function or script is invalid/unsupported under MATLAB import scoping rules.'
+                })
             }
             continue
         }
@@ -931,30 +1419,33 @@ export function parseScopeImports (
         // Normalize ONLY single-quoted command-syntax arguments (e.g. `clear 'import'` == `clear('import')`,
         // `clear -regexp 'import'` == `clear -regexp import`). Double-quoted command arguments retain their
         // quotes in MATLAB (`clear "import"` passes `'"import"'` and does NOT clear imports, verified R2026b).
-        const normalizedTokens = parsed.tokens.map(tok => parseSingleQuotedLiteralValue(tok) ?? tok)
+        const normalizedTokens = parsed.tokens.map(tok => parseSingleQuotedLiteralValue(tok.text) ?? tok.text)
 
-        if (normalizedTokens.length === 1 && normalizedTokens[0] === 'import') {
-            if (inConditional) {
-                events.push({
-                    kind: 'ambiguous',
-                    position: ref.range.start,
-                    reason: 'Conditional clear import cannot be statically verified.'
-                })
-            } else {
-                events.push({
-                    kind: 'clear_import',
-                    position: ref.range.start
-                })
-            }
-        } else if (normalizedTokens.includes('import')) {
-            // e.g. `clear -regexp import`, `clear -regexp 'import'`, or `clear vars import`:
-            // MATLAB R2026b clears imports in base workspace and throws in functions —
-            // never silently treat as complete reset or no-op.
+        if (normalizedTokens.includes('import')) {
             events.push({
                 kind: 'ambiguous',
                 position: ref.range.start,
-                reason: 'Multi-argument clear statement mentioning "import" cannot be statically verified.'
+                reason: 'clear import inside a function or script is invalid/unsupported under MATLAB import scoping rules.'
             })
+        }
+    }
+
+    // MATLAB forbids importing an exact symbol with the same alias as a direct nested function
+    // in the same scope (`MATLAB:lang:ImportedFunctionAndNestedFunctionHaveSameName`).
+    if (scope instanceof MatlabFunctionScopeInfo && scope.functionScopes.size > 0) {
+        for (const event of events) {
+            if (event.kind !== 'import' || event.isInherited) {
+                continue
+            }
+            for (const item of event.items) {
+                if (item.kind === 'exact' && scope.functionScopes.has(item.alias)) {
+                    events.push({
+                        kind: 'ambiguous',
+                        position: event.position,
+                        reason: `Explicit import "${item.qualifiedName}" conflicts with nested function "${item.alias}" in the same scope.`
+                    })
+                }
+            }
         }
     }
 
@@ -1541,4 +2032,142 @@ export function findAnonymousLambdaParamAtPosition (
     }
 
     return null
+}
+
+// ============================================================================
+// 5. Persistent Variable Declaration Recovery Parser
+// ============================================================================
+
+/**
+ * Recovers all `persistent v1 v2 ...` declarations owned directly by `fnScope`
+ * (excluding nested functions, comments, block comments, and string/char literals).
+ *
+ * Returns a map from variable name to the exact UTF-16 declaration identifier ranges
+ * within `fnScope`.
+ */
+export function parsePersistentDeclarations (
+    sourceIndex: SourceIndex,
+    fnScope: MatlabFunctionScopeInfo
+): ReadonlyMap<string, readonly Range[]> {
+    const text = sourceIndex.text
+    const scopeStart = sourceIndex.positionToOffset(fnScope.range.start)
+    const scopeEnd = sourceIndex.positionToOffset(fnScope.range.end)
+
+    // Collect sorted direct nested-function offset intervals to skip cleanly
+    const nestedRanges: Array<{ start: number, end: number }> = []
+    for (const nestedInfo of fnScope.functionScopes.values()) {
+        if (nestedInfo.functionScopeInfo != null) {
+            nestedRanges.push({
+                start: sourceIndex.positionToOffset(nestedInfo.functionScopeInfo.range.start),
+                end: sourceIndex.positionToOffset(nestedInfo.functionScopeInfo.range.end)
+            })
+        }
+    }
+    nestedRanges.sort((a, b) => a.start - b.start)
+
+    const declarations = new Map<string, Range[]>()
+    let i = scopeStart
+    let nestedIdx = 0
+    let atStatementStart = true
+
+    while (i < scopeEnd && i < text.length) {
+        // Skip any nested function body whose range starts at or before i
+        while (nestedIdx < nestedRanges.length && nestedRanges[nestedIdx].end <= i) {
+            nestedIdx += 1
+        }
+        if (nestedIdx < nestedRanges.length && i >= nestedRanges[nestedIdx].start && i < nestedRanges[nestedIdx].end) {
+            i = nestedRanges[nestedIdx].end
+            atStatementStart = true
+            continue
+        }
+
+        const ch = text[i]
+        if (isHorizontalSpace(ch)) {
+            i += 1
+            continue
+        }
+        if (ch === '\n' || ch === ';' || ch === ',') {
+            atStatementStart = true
+            i += 1
+            continue
+        }
+        if (ch === '"') {
+            i = Math.min(scopeEnd, skipDoubleQuotedString(text, i))
+            atStatementStart = false
+            continue
+        }
+        if (ch === '\'' && !isTransposeQuote(text, i)) {
+            i = Math.min(scopeEnd, skipSingleQuotedCharVector(text, i))
+            atStatementStart = false
+            continue
+        }
+        if (ch === '%') {
+            const lineStart = text.lastIndexOf('\n', i - 1) + 1
+            const marker = getBlockCommentMarkerOnLine(text, lineStart)
+            if (marker?.kind === 'open') {
+                i = Math.min(scopeEnd, skipBlockCommentFromLineStart(text, lineStart))
+            } else {
+                i = Math.min(scopeEnd, skipLineComment(text, i))
+            }
+            continue
+        }
+        if (text.startsWith('...', i)) {
+            const ws = skipHorizontalWhitespaceAndContinuations(text, i)
+            i = Math.min(scopeEnd, ws.offset)
+            continue
+        }
+
+        if (atStatementStart && isIdentifierStart(ch)) {
+            const kw = readIdentifierAt(text, i)
+            if (kw != null && kw.name === 'persistent') {
+                const wsAfterKw = skipHorizontalWhitespaceAndContinuations(text, kw.endOffset)
+                const nextCh = text[wsAfterKw.offset]
+                // Ensure `persistent` is actually the declaration keyword (not `persistent = ...`, `persistent(...)`, or `persistent.x`)
+                if (!wsAfterKw.unterminatedContinuation && nextCh !== '=' && nextCh !== '(' && nextCh !== '.') {
+                    let cur = wsAfterKw.offset
+                    while (cur < scopeEnd && cur < text.length) {
+                        const ws = skipHorizontalWhitespaceAndContinuations(text, cur)
+                        if (ws.unterminatedContinuation) {
+                            cur = ws.offset
+                            break
+                        }
+                        cur = ws.offset
+                        if (cur >= scopeEnd || cur >= text.length) {
+                            break
+                        }
+                        const c = text[cur]
+                        if (c === '\n' || c === ';' || c === ',' || c === '%' || c === ')' || c === ']' || c === '}') {
+                            break
+                        }
+                        const ident = readIdentifierAt(text, cur)
+                        if (ident == null || ident.endOffset > scopeEnd) {
+                            break
+                        }
+                        const range = sourceIndex.rangeFromOffsets(cur, ident.endOffset)
+                        const existing = declarations.get(ident.name)
+                        if (existing != null) {
+                            existing.push(range)
+                        } else {
+                            declarations.set(ident.name, [range])
+                        }
+                        cur = ident.endOffset
+                    }
+                    i = cur
+                    atStatementStart = false
+                    continue
+                }
+            }
+            if (kw != null) {
+                // Control-flow introducers like `else`, `try`, `otherwise` can precede another statement on the same line
+                atStatementStart = kw.name === 'else' || kw.name === 'try' || kw.name === 'otherwise'
+                i = kw.endOffset
+                continue
+            }
+        }
+
+        atStatementStart = false
+        i += 1
+    }
+
+    return declarations
 }

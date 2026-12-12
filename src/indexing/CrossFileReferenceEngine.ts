@@ -34,7 +34,6 @@ import {
     canonicalFileKey,
     dirnameNormalizedPath,
     isInPrivateFolder,
-    joinNormalizedPath,
     normalizeMatlabSourceText,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
@@ -48,6 +47,7 @@ import {
     classifyPropertyAttributes,
     EMPTY_SCOPE_IMPORT_TABLE,
     findAnonymousLambdaParamAtPosition,
+    parsePersistentDeclarations,
     parseScopeImports,
     recoverClassRefMember,
     recoverDottedChainAt,
@@ -55,6 +55,12 @@ import {
     SourceIndex,
     splitClassRefComponents
 } from './MatlabSourceRecovery'
+import {
+    captureWorkspaceAnalysisSnapshot,
+    classifyClassFolderRelation,
+    ClassFolderRelation,
+    isWorkspaceAnalysisSnapshotUnchanged
+} from './WorkspaceAnalysisSnapshot'
 import {
     findLocalReferencesAndDefinitions,
     RequestType,
@@ -93,6 +99,33 @@ export interface CrossFileReferencesDependencies {
     readonly workspaceIndexTimeoutMs?: number
 }
 
+export type SelectedDeclarationKind =
+    | 'classdef'
+    | 'constructor'
+    | 'prototype'
+    | 'external_method'
+    | 'inline_method'
+    | 'property'
+    | 'property_accessor'
+    | 'primary_function'
+    | 'local_function'
+    | 'nested_function'
+    | 'function_local_var'
+    | 'nested_shared_var'
+    | 'persistent_var'
+    | 'global_var'
+    | 'script_var'
+    | 'enum_member'
+    | 'lambda_param'
+    | 'usage'
+
+export type LocalFileTargetSubtype =
+    | 'function_local_var'
+    | 'nested_shared_var'
+    | 'persistent_var'
+    | 'local_function'
+    | 'nested_function'
+
 export type TargetDescriptor =
     | {
         readonly kind: 'none'
@@ -100,12 +133,17 @@ export type TargetDescriptor =
     | {
         readonly kind: 'local_file'
         readonly symbolScope: 'file'
+        readonly localSubtype: LocalFileTargetSubtype
+        readonly selectedDeclarationKind: SelectedDeclarationKind
+        readonly symbolName?: string
         readonly localLocations: Location[]
         readonly localDeclarations: Location[]
+        readonly unresolvedLocalCandidates?: readonly UnresolvedCandidateInfo[]
     }
     | {
         readonly kind: 'local_class'
         readonly symbolScope: 'class'
+        readonly selectedDeclarationKind: SelectedDeclarationKind
         readonly canonicalClassDefKey: string
         readonly classDefFolder?: string
         readonly memberName: string
@@ -116,6 +154,7 @@ export type TargetDescriptor =
     | {
         readonly kind: 'private_static_method'
         readonly symbolScope: 'class'
+        readonly selectedDeclarationKind: SelectedDeclarationKind
         readonly canonicalClassDefKey: string
         readonly classDefUri: string
         readonly classDefFolder?: string
@@ -128,6 +167,7 @@ export type TargetDescriptor =
     | {
         readonly kind: 'unsupported'
         readonly symbolScope: ReferenceSymbolScope
+        readonly selectedDeclarationKind: SelectedDeclarationKind
         readonly reason: string
         readonly localLocations: Location[]
         readonly localDeclarations: Location[]
@@ -135,6 +175,7 @@ export type TargetDescriptor =
     | {
         readonly kind: 'public_function'
         readonly symbolScope: 'workspace'
+        readonly selectedDeclarationKind: SelectedDeclarationKind
         readonly canonicalDefKey: string
         readonly defUri: string
         readonly name: string
@@ -145,6 +186,7 @@ export type TargetDescriptor =
     | {
         readonly kind: 'class'
         readonly symbolScope: 'workspace'
+        readonly selectedDeclarationKind: SelectedDeclarationKind
         readonly canonicalDefKey: string
         readonly defUri: string
         readonly name: string
@@ -155,6 +197,7 @@ export type TargetDescriptor =
     | {
         readonly kind: 'static_method'
         readonly symbolScope: 'workspace'
+        readonly selectedDeclarationKind: SelectedDeclarationKind
         readonly canonicalClassDefKey: string
         readonly classDefUri: string
         readonly className: string
@@ -183,23 +226,17 @@ interface ExternalUsageProbe {
     readonly sitePosition: Position
     readonly isFromClassReference: boolean
     readonly isAmbiguousSyntax: boolean
+    readonly ambiguousImportReason?: string
 }
 
 type LocalTargetInspection = TargetDescriptor | ExternalUsageProbe
-
-interface ConsistencySnapshot {
-    readonly workspaceEpoch: number
-    readonly pathEpoch: number
-    readonly openFileGenerations: Map<string, number>
-    readonly classDefFolder?: string
-    readonly classFileGenerations?: Map<string, number>
-}
 
 interface ScopedVisitContext {
     readonly scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo
     readonly scopeKey: string
     readonly importTable: ScopeImportTable
     readonly parentFunctionScopes: readonly MatlabFunctionScopeInfo[]
+    readonly parentImportTables: readonly ScopeImportTable[]
 }
 
 const DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS = 60_000
@@ -331,44 +368,49 @@ function collectOwnedScopes (
     const fileKey = canonicalFileKey(codeInfo.uri)
 
     const globalImports = sourceIndex != null
-        ? parseScopeImports(sourceIndex, codeInfo.globalScopeInfo, codeInfo.conditionalBlocks)
+        ? parseScopeImports(sourceIndex, codeInfo.globalScopeInfo, codeInfo.conditionalBlocks, undefined, codeInfo.uri)
         : EMPTY_SCOPE_IMPORT_TABLE
 
     contexts.push({
         scope: codeInfo.globalScopeInfo,
         scopeKey: 'global',
         importTable: globalImports,
-        parentFunctionScopes: []
+        parentFunctionScopes: [],
+        parentImportTables: []
     })
 
     const visitFunctionScope = (
         fnScope: MatlabFunctionScopeInfo,
         scopeKey: string,
         parentFunctionScopes: readonly MatlabFunctionScopeInfo[],
+        parentImportTables: readonly ScopeImportTable[],
         parentImports?: ScopeImportTable
     ): void => {
         if (canonicalFileKey(getScopeUri(fnScope)) !== fileKey) {
             return
         }
         const imports = sourceIndex != null
-            ? parseScopeImports(sourceIndex, fnScope, codeInfo.conditionalBlocks, parentImports)
+            ? parseScopeImports(sourceIndex, fnScope, codeInfo.conditionalBlocks, parentImports, codeInfo.uri)
             : EMPTY_SCOPE_IMPORT_TABLE
 
         contexts.push({
             scope: fnScope,
             scopeKey,
             importTable: imports,
-            parentFunctionScopes
+            parentFunctionScopes,
+            parentImportTables
         })
 
         const nextParents = [...parentFunctionScopes, fnScope]
+        const nextParentImports = [...parentImportTables, imports]
         for (const [nestedName, nestedInfo] of fnScope.functionScopes.entries()) {
             if (nestedInfo.functionScopeInfo != null) {
-                // Nested functions receive parentImports for conservative nested-import handling
+                // Nested functions inherit effective parent imports
                 visitFunctionScope(
                     nestedInfo.functionScopeInfo,
                     `${scopeKey}>${nestedName}`,
                     nextParents,
+                    nextParentImports,
                     imports
                 )
             }
@@ -381,7 +423,7 @@ function collectOwnedScopes (
             const methodScope = methodInfo.functionScopeInfo
             if (methodScope != null && methodScope.parentScope === classdefInfo) {
                 // Class methods are independent scopes (do NOT inherit global imports)
-                visitFunctionScope(methodScope, `method:${methodName}`, [])
+                visitFunctionScope(methodScope, `method:${methodName}`, [], [])
             }
         }
     }
@@ -389,7 +431,7 @@ function collectOwnedScopes (
     for (const [fnName, fnInfo] of codeInfo.globalScopeInfo.functionScopes.entries()) {
         if (fnInfo.functionScopeInfo != null) {
             // Primary & sibling local functions are independent scopes
-            visitFunctionScope(fnInfo.functionScopeInfo, `fn:${fnName}`, [])
+            visitFunctionScope(fnInfo.functionScopeInfo, `fn:${fnName}`, [], [])
         }
     }
 
@@ -471,6 +513,7 @@ function collectMethodDeclarations (methodInfo: MatlabFunctionInfo): Location[] 
 function buildClassTarget (
     classdefCodeInfo: MatlabCodeInfo,
     classInfo: MatlabClassInfo,
+    selectedDeclarationKind: SelectedDeclarationKind,
     localLocations: Location[] = [],
     localDeclarations: Location[] = []
 ): TargetDescriptor {
@@ -479,6 +522,7 @@ function buildClassTarget (
         return {
             kind: 'unsupported',
             symbolScope: 'class',
+            selectedDeclarationKind,
             reason: 'Associated classdef declaration is missing or invalid.',
             localLocations,
             localDeclarations
@@ -490,6 +534,7 @@ function buildClassTarget (
         return {
             kind: 'unsupported',
             symbolScope: 'class',
+            selectedDeclarationKind,
             reason: 'Cross-file references for classes inside private/ folders are not supported.',
             localLocations: localLocations.length > 0 ? localLocations : declarations,
             localDeclarations: localDeclarations.length > 0 ? localDeclarations : declarations
@@ -503,6 +548,7 @@ function buildClassTarget (
     return {
         kind: 'class',
         symbolScope: 'workspace',
+        selectedDeclarationKind,
         canonicalDefKey: canonicalFileKey(classdefCodeInfo.uri),
         defUri: classdefCodeInfo.uri,
         name,
@@ -515,6 +561,7 @@ function buildClassTarget (
 function buildPublicFunctionTarget (
     defCodeInfo: MatlabCodeInfo,
     fnScope: MatlabFunctionScopeInfo,
+    selectedDeclarationKind: SelectedDeclarationKind,
     localLocations: Location[] = [],
     localDeclarations: Location[] = []
 ): TargetDescriptor {
@@ -523,6 +570,7 @@ function buildPublicFunctionTarget (
         return {
             kind: 'unsupported',
             symbolScope: 'file',
+            selectedDeclarationKind,
             reason: 'Cross-file references for functions inside private/ folders are not supported.',
             localLocations: localLocations.length > 0 ? localLocations : [declLoc],
             localDeclarations: localDeclarations.length > 0 ? localDeclarations : [declLoc]
@@ -536,6 +584,7 @@ function buildPublicFunctionTarget (
     return {
         kind: 'public_function',
         symbolScope: 'workspace',
+        selectedDeclarationKind,
         canonicalDefKey: canonicalFileKey(defCodeInfo.uri),
         defUri: defCodeInfo.uri,
         name,
@@ -560,38 +609,6 @@ function deriveClassDefFolder (classdefCodeInfo: MatlabCodeInfo): string | undef
     return undefined
 }
 
-type ClassFolderRelation = 'direct_method' | 'private_helper' | 'none'
-
-/**
- * Classifies how `uri` relates to an `@ClassName` folder under MATLAB OOP rules:
- * - `'direct_method'`: `.m` file directly inside `@ClassName/`
- * - `'private_helper'`: `.m` file directly inside `@ClassName/private/` (has access to
- *   private static methods, private instance methods, and private properties of `@ClassName`)
- * - `'none'`: unrelated nested descendants (e.g. `@ClassName/nested/foo.m`) or outside files
- */
-function classifyClassFolderRelation (uri: string, classDefFolder: string): ClassFolderRelation {
-    if (!FileNameUtils.isMFile(uri)) {
-        return 'none'
-    }
-    const fileFs = tryGetNormalizedFsPath(uri)
-    const folderFs = tryGetNormalizedFsPath(classDefFolder)
-    if (fileFs == null || folderFs == null) {
-        return 'none'
-    }
-    const fileDir = dirnameNormalizedPath(fileFs)
-    const normalizeCase = (p: string): string => process.platform === 'win32' ? p.toLowerCase() : p
-    const normFileDir = normalizeCase(fileDir)
-    const normFolder = normalizeCase(folderFs)
-    if (normFileDir === normFolder) {
-        return 'direct_method'
-    }
-    const normPrivateDir = normalizeCase(joinNormalizedPath(folderFs, 'private'))
-    if (normFileDir === normPrivateDir) {
-        return 'private_helper'
-    }
-    return 'none'
-}
-
 function classifyMethodTarget (
     methodInfo: MatlabFunctionInfo,
     methodName: string,
@@ -599,13 +616,15 @@ function classifyMethodTarget (
     fileInfoIndex: FileInfoIndex,
     documentManager: TextDocuments<TextDocument>,
     localLocations: Location[],
-    localDeclarations: Location[]
+    localDeclarations: Location[],
+    selectedDeclarationKind: SelectedDeclarationKind
 ): TargetDescriptor {
     const classdefInfo = associatedClassInfo?.classdefInfo
     if (associatedClassInfo == null || classdefInfo == null) {
         return {
             kind: 'unsupported',
             symbolScope: 'class',
+            selectedDeclarationKind,
             reason: 'Associated classdef declaration is missing or invalid.',
             localLocations,
             localDeclarations
@@ -614,7 +633,8 @@ function classifyMethodTarget (
 
     const classdefCodeInfo = classdefInfo.parentScope.codeInfo
     if (methodInfo.isConstructor) {
-        return buildClassTarget(classdefCodeInfo, associatedClassInfo, localLocations, localDeclarations)
+        const ctorKind: SelectedDeclarationKind = selectedDeclarationKind === 'usage' ? 'usage' : 'constructor'
+        return buildClassTarget(classdefCodeInfo, associatedClassInfo, ctorKind, localLocations, localDeclarations)
     }
 
     const declarations = collectMethodDeclarations(methodInfo)
@@ -647,6 +667,7 @@ function classifyMethodTarget (
             return {
                 kind: 'unsupported',
                 symbolScope: 'class',
+                selectedDeclarationKind,
                 reason: 'Cross-file references for static methods inside private/ folders are not supported.',
                 localLocations: localLocations.length > 0 ? localLocations : declarations,
                 localDeclarations: localDeclarations.length > 0 ? localDeclarations : declarations
@@ -661,6 +682,7 @@ function classifyMethodTarget (
             return {
                 kind: 'private_static_method',
                 symbolScope: 'class',
+                selectedDeclarationKind,
                 canonicalClassDefKey,
                 classDefUri: classdefCodeInfo.uri,
                 classDefFolder,
@@ -677,6 +699,7 @@ function classifyMethodTarget (
         return {
             kind: 'static_method',
             symbolScope: 'workspace',
+            selectedDeclarationKind,
             canonicalClassDefKey,
             classDefUri: classdefCodeInfo.uri,
             className,
@@ -694,6 +717,7 @@ function classifyMethodTarget (
         return {
             kind: 'local_class',
             symbolScope: 'class',
+            selectedDeclarationKind,
             canonicalClassDefKey,
             classDefFolder,
             memberName: methodName,
@@ -710,6 +734,7 @@ function classifyMethodTarget (
     return {
         kind: 'unsupported',
         symbolScope: 'class',
+        selectedDeclarationKind,
         reason,
         localLocations: localLocations.length > 0 ? localLocations : declarations,
         localDeclarations: localDeclarations.length > 0 ? localDeclarations : declarations
@@ -722,7 +747,8 @@ function classifyPropertyTarget (
     classdefEntry: Readonly<FileIndexEntry> | undefined,
     documentManager: TextDocuments<TextDocument>,
     localLocations: Location[],
-    localDeclarations: Location[]
+    localDeclarations: Location[],
+    selectedDeclarationKind: SelectedDeclarationKind
 ): TargetDescriptor {
     const classdefSourceIndex = getSourceIndexForEntry(classdefEntry, documentManager)
     const { isConstant, isStrictlyPrivateAccess } = classifyPropertyAttributes(classdefSourceIndex, classdefInfo, prop)
@@ -735,6 +761,7 @@ function classifyPropertyTarget (
         return {
             kind: 'unsupported',
             symbolScope: 'class',
+            selectedDeclarationKind,
             reason: 'Cross-file references for class constant properties are not supported.',
             localLocations: locs,
             localDeclarations: decls
@@ -744,6 +771,7 @@ function classifyPropertyTarget (
         return {
             kind: 'unsupported',
             symbolScope: 'class',
+            selectedDeclarationKind,
             reason: 'Cross-file references for class properties with undetermined attributes are not supported.',
             localLocations: locs,
             localDeclarations: decls
@@ -756,6 +784,7 @@ function classifyPropertyTarget (
         return {
             kind: 'unsupported',
             symbolScope: 'class',
+            selectedDeclarationKind,
             reason: 'Cross-file references for public, protected, or externally accessible instance properties are not supported because MATLAB receiver types are dynamic.',
             localLocations: locs,
             localDeclarations: decls
@@ -765,12 +794,138 @@ function classifyPropertyTarget (
     return {
         kind: 'local_class',
         symbolScope: 'class',
+        selectedDeclarationKind,
         canonicalClassDefKey: canonicalFileKey(classdefCodeInfo.uri),
         classDefFolder: deriveClassDefFolder(classdefCodeInfo),
         memberName: prop.name,
         memberKind: 'property',
         localLocations: locs,
         localDeclarations: decls
+    }
+}
+
+function hasDescendantNestedReferenceToVar (
+    parentScope: MatlabFunctionScopeInfo,
+    varName: string,
+    sourceIndex: SourceIndex | null
+): boolean {
+    for (const nestedInfo of parentScope.functionScopes.values()) {
+        const nestedScope = nestedInfo.functionScopeInfo
+        if (nestedScope == null) {
+            continue
+        }
+        if (functionScopeHasShadowingDeclaration(nestedScope, varName, true)) {
+            continue
+        }
+        if (sourceIndex != null && parsePersistentDeclarations(sourceIndex, nestedScope).has(varName)) {
+            continue
+        }
+        const varInfo = nestedScope.variables.get(varName)
+        if (varInfo != null && (varInfo.references.length > 0 || varInfo.definitions.length > 0)) {
+            return true
+        }
+        if (hasDescendantNestedReferenceToVar(nestedScope, varName, sourceIndex)) {
+            return true
+        }
+    }
+    return false
+}
+
+function classifyVariableTarget (
+    varName: string,
+    enclosingScope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
+    sourceIndex: SourceIndex | null,
+    localLocations: Location[],
+    localDeclarations: Location[]
+): TargetDescriptor {
+    if (enclosingScope instanceof MatlabGlobalScopeInfo) {
+        if (enclosingScope.globals.has(varName)) {
+            return {
+                kind: 'unsupported',
+                symbolScope: 'workspace',
+                selectedDeclarationKind: 'global_var',
+                reason: `Cross-file references for global variable "${varName}" are not supported because MATLAB globals are shared across all functions and scripts declaring the same name.`,
+                localLocations,
+                localDeclarations
+            }
+        }
+        return {
+            kind: 'unsupported',
+            symbolScope: 'workspace',
+            selectedDeclarationKind: 'script_var',
+            reason: `Cross-file references for top-level script variable "${varName}" are not supported because MATLAB scripts share their caller or base workspace.`,
+            localLocations,
+            localDeclarations
+        }
+    }
+
+    // Function scope: mirror MATLAB lexical/global/persistent binding across nested function chains
+    let ownerScope: MatlabFunctionScopeInfo = enclosingScope
+    for (
+        let cur: FunctionParentScope = enclosingScope;
+        cur instanceof MatlabFunctionScopeInfo;
+        cur = cur.parentScope
+    ) {
+        if (cur.inputArgs.has(varName) || cur.outputArgs.has(varName)) {
+            ownerScope = cur
+            break
+        }
+        if (cur.globals.has(varName)) {
+            return {
+                kind: 'unsupported',
+                symbolScope: 'workspace',
+                selectedDeclarationKind: 'global_var',
+                reason: `Cross-file references for global variable "${varName}" are not supported because MATLAB globals are shared across all functions and scripts declaring the same name.`,
+                localLocations,
+                localDeclarations
+            }
+        }
+        const hasDef = (cur.variables.get(varName)?.definitions.length ?? 0) > 0
+        const isPersistentHere = sourceIndex != null && parsePersistentDeclarations(sourceIndex, cur).has(varName)
+        if (hasDef || isPersistentHere) {
+            ownerScope = cur
+            if (isPersistentHere) {
+                break
+            }
+        }
+    }
+
+    const isPersistent = sourceIndex != null && parsePersistentDeclarations(sourceIndex, ownerScope).has(varName)
+    if (isPersistent) {
+        return {
+            kind: 'local_file',
+            symbolScope: 'file',
+            localSubtype: 'persistent_var',
+            selectedDeclarationKind: 'persistent_var',
+            symbolName: varName,
+            localLocations,
+            localDeclarations
+        }
+    }
+
+    const isNestedShared = ownerScope !== enclosingScope ||
+        hasDescendantNestedReferenceToVar(ownerScope, varName, sourceIndex)
+
+    if (isNestedShared) {
+        return {
+            kind: 'local_file',
+            symbolScope: 'file',
+            localSubtype: 'nested_shared_var',
+            selectedDeclarationKind: 'nested_shared_var',
+            symbolName: varName,
+            localLocations,
+            localDeclarations
+        }
+    }
+
+    return {
+        kind: 'local_file',
+        symbolScope: 'file',
+        localSubtype: 'function_local_var',
+        selectedDeclarationKind: 'function_local_var',
+        symbolName: varName,
+        localLocations,
+        localDeclarations
     }
 }
 
@@ -805,13 +960,14 @@ function resolveVarMemberInClass (
                             return {
                                 kind: 'unsupported',
                                 symbolScope: 'file',
+                                selectedDeclarationKind: 'usage',
                                 reason: 'Cross-file references for nested member access on properties are not supported because receiver types are dynamic.',
                                 localLocations,
                                 localDeclarations
                             }
                         }
                         const classdefEntry = fileInfoIndex.getEntry(classdefInfo.parentScope.codeInfo.uri)
-                        return classifyPropertyTarget(prop, classdefInfo, classdefEntry, documentManager, localLocations, localDeclarations)
+                        return classifyPropertyTarget(prop, classdefInfo, classdefEntry, documentManager, localLocations, localDeclarations, 'usage')
                     }
                     const method = classInfo.functionScopes.get(memberName)
                     if (method != null && !method.isConstructor) {
@@ -819,12 +975,13 @@ function resolveVarMemberInClass (
                             return {
                                 kind: 'unsupported',
                                 symbolScope: 'file',
+                                selectedDeclarationKind: 'usage',
                                 reason: 'Cross-file references for chained member access are not supported because receiver types are dynamic.',
                                 localLocations,
                                 localDeclarations
                             }
                         }
-                        return classifyMethodTarget(method, memberName, classInfo, fileInfoIndex, documentManager, localLocations, localDeclarations)
+                        return classifyMethodTarget(method, memberName, classInfo, fileInfoIndex, documentManager, localLocations, localDeclarations, 'usage')
                     }
                 }
             }
@@ -836,26 +993,73 @@ function resolveVarMemberInClass (
 
 /**
  * Checks whether a bare function/unbound name is bound locally in `scope` (either
- * by a local/nested function declaration or by a function-syntax instance method call).
+ * by a local/nested function declaration or by a function-syntax instance method call),
+ * respecting MathWorks Function Precedence Order:
+ * explicit `import` > outer nested / file-local functions > wildcard `import` > object methods,
+ * while a direct nested function inside an inner scope overrides an outer inherited `import`.
+ *
+ * Returns `{ kind: 'ambiguous_import', reason }` whenever an own or intervening
+ * ambiguous `import` (e.g. dynamic `import(pkg)`, conditional `import`, or `clear import`)
+ * prevents definite local/nested binding.
  */
 function findLocalFunctionOrMethodBinding (
     name: string,
     firstArgIdName: string | undefined,
     ctx: ScopedVisitContext,
     codeInfo: MatlabCodeInfo
-): { kind: 'function', fnInfo: MatlabFunctionInfo } | { kind: 'method', methodInfo: MatlabFunctionInfo, name: string } | null {
-    // 1. Check current function scope and ancestor function scopes for nested functions
+):
+    | { kind: 'function', fnInfo: MatlabFunctionInfo }
+    | { kind: 'method', methodInfo: MatlabFunctionInfo, name: string }
+    | { kind: 'ambiguous_import', reason: string }
+    | null {
+    // Top-level script: explicit import (or own ambiguous import) prevents definite local binding
+    if (ctx.scope instanceof MatlabGlobalScopeInfo) {
+        if (ctx.importTable.getOwnExactByAlias().has(name)) {
+            return null
+        }
+        const globalFn = codeInfo.globalScopeInfo.functionScopes.get(name)
+        if (ctx.importTable.hasOwnAmbiguity) {
+            return {
+                kind: 'ambiguous_import',
+                reason: ctx.importTable.getScopeImports().ambiguityReasons.join(' ')
+            }
+        }
+        if (globalFn?.functionScopeInfo != null) {
+            return { kind: 'function', fnInfo: globalFn }
+        }
+        return null
+    }
+
+    // 1. Walk innermost -> outermost function scopes: at each lexical level, check own
+    //    explicit import AND own ambiguity BEFORE accepting a direct or outer nested/local binding.
     let firstArgDeclared = false
     let presumedClassInstance = false
+    let ambiguousImportReason: string | null = null
 
-    const scopeChain: MatlabFunctionScopeInfo[] = ctx.scope instanceof MatlabFunctionScopeInfo
-        ? [...ctx.parentFunctionScopes, ctx.scope]
-        : []
+    const scopeChain: MatlabFunctionScopeInfo[] = [...ctx.parentFunctionScopes, ctx.scope]
+    const importChain: ScopeImportTable[] = [...ctx.parentImportTables, ctx.importTable]
 
     for (let i = scopeChain.length - 1; i >= 0; i--) {
         const fnScope = scopeChain[i]
+        const fnImports = importChain[i]
+        if (fnImports.getOwnExactByAlias().has(name)) {
+            if (ambiguousImportReason != null) {
+                return { kind: 'ambiguous_import', reason: ambiguousImportReason }
+            }
+            // Same-scope conflict with a direct nested function is already flagged in fnImports.hasOwnAmbiguity
+            if (fnImports.hasOwnAmbiguity && fnScope.functionScopes.has(name)) {
+                return { kind: 'ambiguous_import', reason: fnImports.getScopeImports().ambiguityReasons.join(' ') }
+            }
+            return null
+        }
+        if (fnImports.hasOwnAmbiguity && ambiguousImportReason == null) {
+            ambiguousImportReason = fnImports.getScopeImports().ambiguityReasons.join(' ')
+        }
         const nested = fnScope.functionScopes.get(name)
         if (nested?.functionScopeInfo != null) {
+            if (ambiguousImportReason != null) {
+                return { kind: 'ambiguous_import', reason: ambiguousImportReason }
+            }
             return { kind: 'function', fnInfo: nested }
         }
         if (firstArgIdName != null && !firstArgDeclared) {
@@ -871,6 +1075,9 @@ function findLocalFunctionOrMethodBinding (
     // 2. Check global scope functions (primary + local helpers in this file)
     const globalFn = codeInfo.globalScopeInfo.functionScopes.get(name)
     if (globalFn?.functionScopeInfo != null) {
+        if (ambiguousImportReason != null) {
+            return { kind: 'ambiguous_import', reason: ambiguousImportReason }
+        }
         return { kind: 'function', fnInfo: globalFn }
     }
 
@@ -878,6 +1085,9 @@ function findLocalFunctionOrMethodBinding (
     if (presumedClassInstance) {
         const method = codeInfo.associatedClassInfo?.functionScopes.get(name)
         if (method != null && !method.isStaticMethod && !method.isConstructor) {
+            if (ambiguousImportReason != null) {
+                return { kind: 'ambiguous_import', reason: ambiguousImportReason }
+            }
             return { kind: 'method', methodInfo: method, name }
         }
     }
@@ -886,12 +1096,61 @@ function findLocalFunctionOrMethodBinding (
 }
 
 /**
+ * Collects bare calls to `fnName` within scopes reachable from `containerScope` that
+ * could resolve to the local/nested function `fnName` at runtime but cannot be statically
+ * confirmed because of an own or intervening ambiguous `import` statement.
+ */
+function collectAmbiguousLocalFunctionCandidates (
+    fnName: string,
+    containerScope: FunctionParentScope,
+    ownedScopes: readonly ScopedVisitContext[],
+    codeInfo: MatlabCodeInfo
+): UnresolvedCandidateInfo[] {
+    const unresolved: UnresolvedCandidateInfo[] = []
+
+    for (const ctx of ownedScopes) {
+        if (!(containerScope instanceof MatlabGlobalScopeInfo) && !(containerScope instanceof MatlabClassdefInfo)) {
+            if (!(ctx.scope instanceof MatlabFunctionScopeInfo)) {
+                continue
+            }
+            const inContainer = ctx.scope === containerScope ||
+                ctx.parentFunctionScopes.includes(containerScope)
+            if (!inContainer) {
+                continue
+            }
+        }
+
+        const refs = ctx.scope.functionOrUnboundReferences.get(fnName)?.references ?? []
+        if (refs.length === 0) {
+            continue
+        }
+
+        for (const ref of refs) {
+            if (ref.components.length !== 1 || ref.components[0].name !== fnName) {
+                continue
+            }
+            const binding = findLocalFunctionOrMethodBinding(fnName, ref.firstArgIdName, ctx, codeInfo)
+            if (binding?.kind === 'ambiguous_import') {
+                unresolved.push({
+                    uri: codeInfo.uri,
+                    range: ref.components[0].range,
+                    expression: fnName,
+                    reason: binding.reason
+                })
+            }
+        }
+    }
+
+    return unresolved
+}
+
+/**
  * Inspects the cursor position in `uri` using ONLY the already-indexed file AST
  * and normalized source (no workspace barrier or PathResolver calls yet).
  * Returns either a finalized `TargetDescriptor` (for local/class/declaration/unsupported
  * targets) or an `ExternalUsageProbe` that requires PathResolver + workspace resolution.
  */
-function inspectTargetLocally (
+export function inspectTargetLocally (
     uri: string,
     position: Position,
     fileInfoIndex: FileInfoIndex,
@@ -915,7 +1174,7 @@ function inspectTargetLocally (
     // 1. Inside classdef block: check classdef name, prototypes, enumerations, properties
     if (classScope != null && classdefInfo != null && isPositionWithinRange(position, classdefInfo.range)) {
         if (isPositionWithinRange(position, classdefInfo.declarationNameId.range)) {
-            return buildClassTarget(codeInfo, classScope, localLocations, localDeclarations)
+            return buildClassTarget(codeInfo, classScope, 'classdef', localLocations, localDeclarations)
         }
 
         // Check method prototypes declared in this classdef file
@@ -926,7 +1185,7 @@ function inspectTargetLocally (
                 canonicalFileKey(proto.uri) === canonicalFileKey(codeInfo.uri) &&
                 isPositionWithinRange(position, proto.declarationNameId.range)
             ) {
-                return classifyMethodTarget(methodInfo, methodName, classScope, fileInfoIndex, documentManager, localLocations, localDeclarations)
+                return classifyMethodTarget(methodInfo, methodName, classScope, fileInfoIndex, documentManager, localLocations, localDeclarations, 'prototype')
             }
         }
 
@@ -937,6 +1196,7 @@ function inspectTargetLocally (
                 return {
                     kind: 'unsupported',
                     symbolScope: 'class',
+                    selectedDeclarationKind: 'enum_member',
                     reason: 'Cross-file references for class enumeration members are not supported.',
                     localLocations: [declLoc],
                     localDeclarations: [declLoc]
@@ -947,7 +1207,7 @@ function inspectTargetLocally (
         // Check properties (constant / public / protected / access-list -> unsupported; strictly private non-constant -> local_class)
         for (const prop of classScope.properties.values()) {
             if (isPositionWithinRange(position, prop.range)) {
-                return classifyPropertyTarget(prop, classdefInfo, entry, documentManager, localLocations, localDeclarations)
+                return classifyPropertyTarget(prop, classdefInfo, entry, documentManager, localLocations, localDeclarations, 'property')
             }
         }
     }
@@ -967,6 +1227,7 @@ function inspectTargetLocally (
             return {
                 kind: 'unsupported',
                 symbolScope: 'class',
+                selectedDeclarationKind: 'property_accessor',
                 reason: 'Cross-file references for property access or converter methods are not supported.',
                 localLocations: [declLoc],
                 localDeclarations: [declLoc]
@@ -974,6 +1235,9 @@ function inspectTargetLocally (
         }
 
         if (fnScope.functionInfo.isMethod) {
+            const methodDeclKind: SelectedDeclarationKind = fnScope.functionInfo.isConstructor
+                ? 'constructor'
+                : (fnScope.parentScope instanceof MatlabClassdefInfo ? 'inline_method' : 'external_method')
             return classifyMethodTarget(
                 fnScope.functionInfo,
                 fnName,
@@ -981,19 +1245,31 @@ function inspectTargetLocally (
                 fileInfoIndex,
                 documentManager,
                 localLocations,
-                localDeclarations
+                localDeclarations,
+                methodDeclKind
             )
         }
 
         if (fnScope.functionInfo.isPublic) {
-            return buildPublicFunctionTarget(codeInfo, fnScope, localLocations, localDeclarations)
+            return buildPublicFunctionTarget(codeInfo, fnScope, 'primary_function', localLocations, localDeclarations)
         }
 
+        const isNestedFn = fnScope.parentScope instanceof MatlabFunctionScopeInfo
+        const unresolvedLocalCandidates = collectAmbiguousLocalFunctionCandidates(
+            fnName,
+            fnScope.parentScope,
+            ownedScopes,
+            codeInfo
+        )
         return {
             kind: 'local_file',
             symbolScope: 'file',
+            localSubtype: isNestedFn ? 'nested_function' : 'local_function',
+            selectedDeclarationKind: isNestedFn ? 'nested_function' : 'local_function',
+            symbolName: fnName,
             localLocations,
-            localDeclarations
+            localDeclarations,
+            unresolvedLocalCandidates: unresolvedLocalCandidates.length > 0 ? unresolvedLocalCandidates : undefined
         }
     }
 
@@ -1008,12 +1284,13 @@ function inspectTargetLocally (
                 continue
             }
             if (selectedIdx === 0) {
-                return {
-                    kind: 'local_file',
-                    symbolScope: 'file',
+                return classifyVariableTarget(
+                    varRef.components[0].name,
+                    enclosingCtx.scope,
+                    sourceIndex,
                     localLocations,
                     localDeclarations
-                }
+                )
             }
             if (enclosingCtx.scope instanceof MatlabFunctionScopeInfo) {
                 const resolvedMember = resolveVarMemberInClass(
@@ -1033,6 +1310,7 @@ function inspectTargetLocally (
             return {
                 kind: 'unsupported',
                 symbolScope: 'file',
+                selectedDeclarationKind: 'usage',
                 reason: 'Cross-file references for untyped dotted member access are not supported because MATLAB receiver types are dynamic.',
                 localLocations,
                 localDeclarations
@@ -1102,7 +1380,7 @@ function inspectTargetLocally (
                     classdefInfo.declarationNameId.name === classRef.name &&
                     codeInfo.package.length === 0
                 ) {
-                    return buildClassTarget(codeInfo, classScope, localLocations, localDeclarations)
+                    return buildClassTarget(codeInfo, classScope, 'usage', localLocations, localDeclarations)
                 }
 
                 const prefixComponents = sourceIndex != null
@@ -1152,31 +1430,44 @@ function inspectTargetLocally (
             }
 
             // Bare single-component identifier: check local/nested function or method binding FIRST
+            let ambiguousImportReason: string | undefined
             if (recovered.components.length === 1 && selectedIdx === 0) {
                 const bareName = recovered.components[0].name
                 const localBinding = findLocalFunctionOrMethodBinding(bareName, ref.firstArgIdName, enclosingCtx, codeInfo)
                 if (localBinding != null) {
-                    if (localBinding.kind === 'function') {
+                    if (localBinding.kind === 'ambiguous_import') {
+                        ambiguousImportReason = localBinding.reason
+                    } else if (localBinding.kind === 'function') {
                         const fnScope = localBinding.fnInfo.functionScopeInfo
                         if (localBinding.fnInfo.isPublic && fnScope != null) {
-                            return buildPublicFunctionTarget(codeInfo, fnScope, localLocations, localDeclarations)
+                            return buildPublicFunctionTarget(codeInfo, fnScope, 'usage', localLocations, localDeclarations)
                         }
+                        const isNestedFn = fnScope != null && fnScope.parentScope instanceof MatlabFunctionScopeInfo
+                        const unresolvedLocalCandidates = fnScope != null
+                            ? collectAmbiguousLocalFunctionCandidates(bareName, fnScope.parentScope, ownedScopes, codeInfo)
+                            : []
                         return {
                             kind: 'local_file',
                             symbolScope: 'file',
+                            localSubtype: isNestedFn ? 'nested_function' : 'local_function',
+                            selectedDeclarationKind: 'usage',
+                            symbolName: bareName,
                             localLocations,
-                            localDeclarations
+                            localDeclarations,
+                            unresolvedLocalCandidates: unresolvedLocalCandidates.length > 0 ? unresolvedLocalCandidates : undefined
                         }
+                    } else {
+                        return classifyMethodTarget(
+                            localBinding.methodInfo,
+                            localBinding.name,
+                            codeInfo.associatedClassInfo,
+                            fileInfoIndex,
+                            documentManager,
+                            localLocations,
+                            localDeclarations,
+                            'usage'
+                        )
                     }
-                    return classifyMethodTarget(
-                        localBinding.methodInfo,
-                        localBinding.name,
-                        codeInfo.associatedClassInfo,
-                        fileInfoIndex,
-                        documentManager,
-                        localLocations,
-                        localDeclarations
-                    )
                 }
             }
 
@@ -1190,7 +1481,9 @@ function inspectTargetLocally (
                 isFromClassReference: false,
                 isAmbiguousSyntax: recovered.hasChainedAccessAfterCallOrIndex ||
                     recovered.hasDynamicMemberAccess ||
-                    recovered.parseAmbiguous
+                    recovered.parseAmbiguous ||
+                    ambiguousImportReason != null,
+                ambiguousImportReason
             }
         }
     }
@@ -1202,6 +1495,7 @@ function inspectTargetLocally (
             return {
                 kind: 'unsupported',
                 symbolScope: 'file',
+                selectedDeclarationKind: 'lambda_param',
                 reason: `Anonymous function lambda parameter "${lambdaHit.paramName}" is not supported for reference search.`,
                 localLocations: [],
                 localDeclarations: []
@@ -1315,13 +1609,13 @@ function classifyMemberInDefinitionFile (
 
     const method = classInfo.functionScopes.get(memberName)
     if (method != null) {
-        return classifyMethodTarget(method, memberName, classInfo, fileInfoIndex, documentManager, localLocations, localDeclarations)
+        return classifyMethodTarget(method, memberName, classInfo, fileInfoIndex, documentManager, localLocations, localDeclarations, 'usage')
     }
 
     const prop = classInfo.properties.get(memberName)
     if (prop != null) {
         const classdefEntry = fileInfoIndex.getEntry(classdefInfo.parentScope.codeInfo.uri)
-        return classifyPropertyTarget(prop, classdefInfo, classdefEntry, documentManager, localLocations, localDeclarations)
+        return classifyPropertyTarget(prop, classdefInfo, classdefEntry, documentManager, localLocations, localDeclarations, 'usage')
     }
 
     const enumMember = classInfo.enumerations.get(memberName)
@@ -1330,6 +1624,7 @@ function classifyMemberInDefinitionFile (
         return {
             kind: 'unsupported',
             symbolScope: 'class',
+            selectedDeclarationKind: 'usage',
             reason: 'Cross-file references for class enumeration members are not supported.',
             localLocations: localLocations.length > 0 ? localLocations : [declLoc],
             localDeclarations: localDeclarations.length > 0 ? localDeclarations : [declLoc]
@@ -1358,6 +1653,16 @@ async function resolveExternalUsageToTarget (
         .slice(0, probe.selectedComponentIndex + 1)
         .map(c => c.name)
     const selectedName = selectedSlice[selectedSlice.length - 1]
+    if (probe.ambiguousImportReason != null) {
+        return {
+            kind: 'unsupported',
+            symbolScope: 'file',
+            selectedDeclarationKind: 'usage',
+            reason: `Ambiguous import prevents static resolution of "${selectedSlice.join('.')}": ${probe.ambiguousImportReason}`,
+            localLocations: [],
+            localDeclarations: []
+        }
+    }
     const activeImports = probe.scopeImports.getActiveImportsAt(probe.sitePosition)
     const candidateExprs = buildImportExpandedExpressions(selectedSlice, activeImports)
 
@@ -1382,13 +1687,13 @@ async function resolveExternalUsageToTarget (
             // 1. Does the resolved file define a class whose name matches selectedName?
             const classScope = defCodeInfo.globalScopeInfo.classScope
             if (classScope?.classdefInfo?.declarationNameId.name === selectedName) {
-                return buildClassTarget(defCodeInfo, classScope, localLocations, localDeclarations)
+                return buildClassTarget(defCodeInfo, classScope, 'usage', localLocations, localDeclarations)
             }
 
             // 2. Does the resolved file define a primary public function matching selectedName?
             const primaryFn = defCodeInfo.globalScopeInfo.functionScopes.get(selectedName)
             if (primaryFn?.isPublic === true && primaryFn.functionScopeInfo != null && !primaryFn.isMethod) {
-                return buildPublicFunctionTarget(defCodeInfo, primaryFn.functionScopeInfo, localLocations, localDeclarations)
+                return buildPublicFunctionTarget(defCodeInfo, primaryFn.functionScopeInfo, 'usage', localLocations, localDeclarations)
             }
 
             // 3. `resolveNameToPath('Calculator.power')` resolves to `Calculator.m` -> inspect member!
@@ -1464,6 +1769,7 @@ async function resolveExternalUsageToTarget (
             return {
                 kind: 'unsupported',
                 symbolScope: 'workspace',
+                selectedDeclarationKind: 'usage',
                 reason: 'Cross-file references for package namespace segments are not supported; place cursor on a function, class, or static method.',
                 localLocations,
                 localDeclarations
@@ -1474,6 +1780,7 @@ async function resolveExternalUsageToTarget (
     return {
         kind: 'unsupported',
         symbolScope: 'file',
+        selectedDeclarationKind: 'usage',
         reason: `Could not resolve symbol "${selectedSlice.join('.')}" to a declaration on the MATLAB path.`,
         localLocations,
         localDeclarations
@@ -1497,17 +1804,45 @@ function isLocallyShadowedBareName (
     codeInfo: MatlabCodeInfo,
     targetDefKey: string
 ): boolean {
-    // 1. Nested function in current or ancestor function scopes ALWAYS shadows external symbols
-    const scopeChain: MatlabFunctionScopeInfo[] = ctx.scope instanceof MatlabFunctionScopeInfo
-        ? [...ctx.parentFunctionScopes, ctx.scope]
-        : []
+    // Top-level script: explicit imports (and own ambiguous imports) beat script-local functions
+    if (ctx.scope instanceof MatlabGlobalScopeInfo) {
+        if (ctx.importTable.getOwnExactByAlias().has(name) || ctx.importTable.hasOwnAmbiguity) {
+            return false
+        }
+        const globalFn = codeInfo.globalScopeInfo.functionScopes.get(name)
+        if (globalFn?.functionScopeInfo != null) {
+            const isTargetSelfPrimary = canonicalFileKey(codeInfo.uri) === targetDefKey && globalFn.isPublic && !globalFn.isMethod
+            if (!isTargetSelfPrimary) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // 1. Walk innermost -> outermost function scopes:
+    //    - An explicit import in `fnScope` beats outer nested functions and file-local functions.
+    //    - A direct nested function in `fnScope` beats outer inherited imports, wildcards, and path symbols
+    //      (unless a deeper inner scope had an own ambiguous import that could explicitly import `name`).
+    const scopeChain: MatlabFunctionScopeInfo[] = [...ctx.parentFunctionScopes, ctx.scope]
+    const importChain: ScopeImportTable[] = [...ctx.parentImportTables, ctx.importTable]
     let firstArgDeclared = false
     let presumedClassInstance = false
+    let hasInnerAmbiguousImport = false
 
     for (let i = scopeChain.length - 1; i >= 0; i--) {
         const fnScope = scopeChain[i]
+        const fnImports = importChain[i]
+        if (fnImports.getOwnExactByAlias().has(name)) {
+            return false
+        }
+        // Record same-scope ambiguity BEFORE checking direct nested functions so
+        // `import(pkg)` or `import pkgA.foo` in the same scope as `function foo()` never
+        // falsely claims definite local shadowing.
+        if (fnImports.hasOwnAmbiguity) {
+            hasInnerAmbiguousImport = true
+        }
         if (fnScope.functionScopes.has(name)) {
-            return true
+            return !hasInnerAmbiguousImport
         }
         if (firstArgIdName != null && !firstArgDeclared) {
             if (getDirectPresumedClassInstanceName(fnScope) === firstArgIdName) {
@@ -1519,7 +1854,11 @@ function isLocallyShadowedBareName (
         }
     }
 
-    // 2. Local helper function in globalScope shadows external symbols
+    if (hasInnerAmbiguousImport) {
+        return false
+    }
+
+    // 2. Local helper function in globalScope shadows wildcard imports and external symbols
     //    (Note: in target's OWN file, the primary public function is NOT shadowing itself!)
     const globalFn = codeInfo.globalScopeInfo.functionScopes.get(name)
     if (globalFn?.functionScopeInfo != null) {
@@ -2091,75 +2430,6 @@ async function verifyAndScanEntries (
 // Snapshot Consistency & Main Cross-File Orchestrator
 // ============================================================================
 
-function captureConsistencySnapshot (
-    workspaceEpoch: number,
-    pathEpoch: number,
-    fileInfoIndex: FileInfoIndex,
-    documentManager: TextDocuments<TextDocument>,
-    classDefFolder?: string
-): ConsistencySnapshot {
-    const openFileGenerations = new Map<string, number>()
-    for (const doc of documentManager.all()) {
-        const key = canonicalFileKey(doc.uri)
-        const gen = fileInfoIndex.getEntryByCanonicalKey(key)?.generation ?? -1
-        openFileGenerations.set(key, gen)
-    }
-    let classFileGenerations: Map<string, number> | undefined
-    if (classDefFolder != null) {
-        classFileGenerations = new Map<string, number>()
-        for (const entry of fileInfoIndex.getAllEntries()) {
-            if (classifyClassFolderRelation(entry.uri, classDefFolder) !== 'none') {
-                classFileGenerations.set(entry.canonicalKey, entry.generation)
-            }
-        }
-    }
-    return { workspaceEpoch, pathEpoch, openFileGenerations, classDefFolder, classFileGenerations }
-}
-
-function isConsistencySnapshotUnchanged (
-    snapshot: ConsistencySnapshot,
-    workspaceIndexer: WorkspaceIndexer,
-    pathSynchronizer: PathSynchronizer,
-    fileInfoIndex: FileInfoIndex,
-    documentManager: TextDocuments<TextDocument>
-): boolean {
-    if (workspaceIndexer.getState().epoch !== snapshot.workspaceEpoch) {
-        return false
-    }
-    if (pathSynchronizer.getPathEpoch() !== snapshot.pathEpoch) {
-        return false
-    }
-    const currentDocs = documentManager.all()
-    if (currentDocs.length !== snapshot.openFileGenerations.size) {
-        return false
-    }
-    for (const doc of currentDocs) {
-        const key = canonicalFileKey(doc.uri)
-        const expectedGen = snapshot.openFileGenerations.get(key)
-        const actualGen = fileInfoIndex.getEntryByCanonicalKey(key)?.generation ?? -1
-        if (expectedGen !== actualGen) {
-            return false
-        }
-    }
-    if (snapshot.classDefFolder != null && snapshot.classFileGenerations != null) {
-        let matchedCount = 0
-        for (const entry of fileInfoIndex.getAllEntries()) {
-            if (classifyClassFolderRelation(entry.uri, snapshot.classDefFolder) === 'none') {
-                continue
-            }
-            matchedCount += 1
-            const expectedGen = snapshot.classFileGenerations.get(entry.canonicalKey)
-            if (expectedGen !== entry.generation) {
-                return false
-            }
-        }
-        if (matchedCount !== snapshot.classFileGenerations.size) {
-            return false
-        }
-    }
-    return true
-}
-
 function buildPartialReason (
     failedFiles: readonly string[],
     skippedFiles: readonly string[],
@@ -2195,7 +2465,29 @@ function finalizeTargetOnlyResult (
             symbolScope: 'file'
         }
     }
-    if (target.kind === 'local_file' || target.kind === 'local_class') {
+    if (target.kind === 'local_file') {
+        const locations = filterDeclarationsIfExcluded(
+            target.localLocations,
+            target.localDeclarations,
+            includeDeclaration
+        )
+        const unresolvedCandidates = target.unresolvedLocalCandidates
+        if (unresolvedCandidates != null && unresolvedCandidates.length > 0) {
+            return {
+                locations,
+                status: 'partial',
+                reason: buildPartialReason([], [], unresolvedCandidates),
+                unresolvedCandidates: [...unresolvedCandidates],
+                symbolScope: target.symbolScope
+            }
+        }
+        return {
+            locations,
+            status: 'complete',
+            symbolScope: target.symbolScope
+        }
+    }
+    if (target.kind === 'local_class') {
         const locations = filterDeclarationsIfExcluded(
             target.localLocations,
             target.localDeclarations,
@@ -2409,7 +2701,7 @@ function collectUnresolvedPrivateHelperCandidates (
                     for (const ref of refInfo.references) {
                         if (ref.components.length === 1 && ref.components[0].name === memberName) {
                             const localBinding = findLocalFunctionOrMethodBinding(memberName, ref.firstArgIdName, ctx, codeInfo)
-                            if (localBinding == null) {
+                            if (localBinding == null || localBinding.kind === 'ambiguous_import') {
                                 unresolved.push({
                                     uri: codeInfo.uri,
                                     range: ref.components[0].range,
@@ -2615,13 +2907,11 @@ async function tryRunLocalClassSearch (
         }
 
         const pathEpoch = deps.pathSynchronizer.getPathEpoch()
-        const snapshot = captureConsistencySnapshot(
-            wsState.epoch,
+        const snapshot = captureWorkspaceAnalysisSnapshot(deps, {
+            workspaceEpoch: wsState.epoch,
             pathEpoch,
-            deps.fileInfoIndex,
-            deps.documentManager,
-            initialTarget.classDefFolder
-        )
+            classDefFolder: initialTarget.classDefFolder
+        })
 
         const refreshed = inspectTargetLocally(
             canonicalUri,
@@ -2631,7 +2921,7 @@ async function tryRunLocalClassSearch (
             deps.requestType
         )
 
-        if (!isConsistencySnapshotUnchanged(snapshot, deps.workspaceIndexer, deps.pathSynchronizer, deps.fileInfoIndex, deps.documentManager)) {
+        if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
             continue
         }
 
@@ -2688,13 +2978,11 @@ async function tryRunPrivateStaticMethodSearch (
         }
 
         // 4. Capture consistency snapshot including closed @Class & @Class/private file generations
-        const snapshot = captureConsistencySnapshot(
-            wsState.epoch,
+        const snapshot = captureWorkspaceAnalysisSnapshot(deps, {
+            workspaceEpoch: wsState.epoch,
             pathEpoch,
-            deps.fileInfoIndex,
-            deps.documentManager,
-            initialTarget.classDefFolder
-        )
+            classDefFolder: initialTarget.classDefFolder
+        })
 
         // 5. Re-inspect target after flushing all open docs
         const refreshed = inspectTargetLocally(
@@ -2706,7 +2994,7 @@ async function tryRunPrivateStaticMethodSearch (
         )
 
         if (refreshed.kind !== 'private_static_method') {
-            if (!isConsistencySnapshotUnchanged(snapshot, deps.workspaceIndexer, deps.pathSynchronizer, deps.fileInfoIndex, deps.documentManager)) {
+            if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
                 continue
             }
             if (refreshed.kind === 'none' || refreshed.kind === 'local_file' || refreshed.kind === 'unsupported') {
@@ -2726,7 +3014,7 @@ async function tryRunPrivateStaticMethodSearch (
 
         // 7. Validate consistency snapshot and ensure no indexing pass started mid-query
         if (
-            !isConsistencySnapshotUnchanged(snapshot, deps.workspaceIndexer, deps.pathSynchronizer, deps.fileInfoIndex, deps.documentManager) ||
+            !isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps) ||
             resolveClassFolderErrorState(refreshed.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing'
         ) {
             continue
@@ -2898,12 +3186,10 @@ export async function findCrossFileReferences (
         }
 
         // 4. Capture consistency snapshot before any async resolution
-        const snapshot = captureConsistencySnapshot(
-            wsState.epoch,
-            pathEpoch,
-            deps.fileInfoIndex,
-            deps.documentManager
-        )
+        const snapshot = captureWorkspaceAnalysisSnapshot(deps, {
+            workspaceEpoch: wsState.epoch,
+            pathEpoch
+        })
 
         // 5. Resolve canonical TargetDescriptor (handles both declaration and usage sites)
         const target = await resolveTargetDescriptor(canonicalUri, position, deps)
@@ -2913,7 +3199,7 @@ export async function findCrossFileReferences (
             target.kind === 'local_file' ||
             target.kind === 'unsupported'
         ) {
-            if (!isConsistencySnapshotUnchanged(snapshot, deps.workspaceIndexer, deps.pathSynchronizer, deps.fileInfoIndex, deps.documentManager)) {
+            if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
                 continue
             }
             reportTelemetry(deps.requestType)
@@ -2922,7 +3208,7 @@ export async function findCrossFileReferences (
 
         if (target.kind === 'local_class') {
             if (
-                !isConsistencySnapshotUnchanged(snapshot, deps.workspaceIndexer, deps.pathSynchronizer, deps.fileInfoIndex, deps.documentManager) ||
+                !isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps) ||
                 resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing'
             ) {
                 continue
@@ -2935,16 +3221,14 @@ export async function findCrossFileReferences (
             if (resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing') {
                 continue
             }
-            const classSnapshot = captureConsistencySnapshot(
-                wsState.epoch,
+            const classSnapshot = captureWorkspaceAnalysisSnapshot(deps, {
+                workspaceEpoch: wsState.epoch,
                 pathEpoch,
-                deps.fileInfoIndex,
-                deps.documentManager,
-                target.classDefFolder
-            )
+                classDefFolder: target.classDefFolder
+            })
             const privateResult = await executePrivateStaticMethodSearch(target, includeDeclaration, deps, wsState)
             if (
-                !isConsistencySnapshotUnchanged(classSnapshot, deps.workspaceIndexer, deps.pathSynchronizer, deps.fileInfoIndex, deps.documentManager) ||
+                !isWorkspaceAnalysisSnapshotUnchanged(classSnapshot, deps) ||
                 resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing'
             ) {
                 continue
@@ -2992,7 +3276,7 @@ export async function findCrossFileReferences (
             : target.canonicalDefKey
 
         if (!effectiveEligibleKeys.has(targetFileKey)) {
-            if (!isConsistencySnapshotUnchanged(snapshot, deps.workspaceIndexer, deps.pathSynchronizer, deps.fileInfoIndex, deps.documentManager)) {
+            if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
                 continue
             }
             const localRes = findLocalReferencesAndDefinitions(
@@ -3023,7 +3307,7 @@ export async function findCrossFileReferences (
         const scan = await verifyAndScanEntries(effectiveEligibleKeys, target, deps, skippedKeySet)
 
         // 8. Validate snapshot consistency (retry once on concurrent mutation)
-        if (!isConsistencySnapshotUnchanged(snapshot, deps.workspaceIndexer, deps.pathSynchronizer, deps.fileInfoIndex, deps.documentManager)) {
+        if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
             continue
         }
 
