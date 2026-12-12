@@ -6,6 +6,7 @@ import {
     DidChangeWatchedFilesRegistrationOptions,
     InitializeParams,
     InitializeResult,
+    ReferenceParams,
     TextDocuments,
     SemanticTokensRequest,
     SemanticTokensParams,
@@ -98,7 +99,15 @@ export async function startServer (): Promise<void> {
     const lintingSupportProvider = new LintingSupportProvider(matlabLifecycleManager, mvm)
     const executeCommandProvider = new ExecuteCommandProvider(lintingSupportProvider)
     const completionSupportProvider = new CompletionSupportProvider(matlabLifecycleManager, mvm)
-    const navigationSupportProvider = new NavigationSupportProvider(matlabLifecycleManager, fileInfoIndex, indexer, documentIndexer, pathResolver)
+    const navigationSupportProvider = new NavigationSupportProvider(
+        matlabLifecycleManager,
+        fileInfoIndex,
+        indexer,
+        documentIndexer,
+        pathResolver,
+        workspaceIndexer,
+        pathSynchronizer
+    )
     let supportsHierarchicalDocumentSymbols = false
     let supportsPullDiagnostics = false
     const renameSymbolProvider = new RenameSymbolProvider(matlabLifecycleManager, documentIndexer, fileInfoIndex)
@@ -191,6 +200,12 @@ export async function startServer (): Promise<void> {
                         tokenModifiers: SEMANTIC_TOKEN_MODIFIERS
                     },
                     full: true
+                },
+                experimental: {
+                    matlabCrossFileReferences: {
+                        version: 1,
+                        supportsReferenceStatus: true
+                    }
                 }
             }
         }
@@ -454,11 +469,15 @@ export async function startServer (): Promise<void> {
 
     /** --------------------  NAVIGATION SUPPORT   -------------------- **/
     connection.onDefinition(async params => {
-        return await navigationSupportProvider.handleDefOrRefRequest(params, documentManager, RequestType.Definition)
+        return await navigationSupportProvider.handleDefinitionRequest(params, documentManager)
     })
 
     connection.onReferences(async params => {
-        return await navigationSupportProvider.handleDefOrRefRequest(params, documentManager, RequestType.References)
+        return await navigationSupportProvider.handleReferencesRequest(params, documentManager)
+    })
+
+    connection.onRequest('matlab/referencesWithStatus', async (params: ReferenceParams) => {
+        return await navigationSupportProvider.handleReferencesWithStatusRequest(params, documentManager)
     })
 
     connection.onDocumentSymbol(async params => {

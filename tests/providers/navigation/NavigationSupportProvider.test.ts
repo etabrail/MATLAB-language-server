@@ -10,13 +10,19 @@ import { TextDocument } from 'vscode-languageserver-textdocument'
 import DocumentIndexer from '../../../src/indexing/DocumentIndexer'
 import FileInfoIndex, { CodeInfo } from '../../../src/indexing/FileInfoIndex'
 import Indexer from '../../../src/indexing/Indexer'
+import WorkspaceIndexer from '../../../src/indexing/WorkspaceIndexer'
 import { RequestType } from '../../../src/indexing/SymbolSearchService'
+import ConfigurationManager, { ConnectionTiming, Settings } from '../../../src/lifecycle/ConfigurationManager'
 import { MatlabConnection } from '../../../src/lifecycle/MatlabCommunicationManager'
 import MatlabLifecycleManager from '../../../src/lifecycle/MatlabLifecycleManager'
+import PathSynchronizer from '../../../src/lifecycle/PathSynchronizer'
+import Logger from '../../../src/logging/Logger'
 import NotificationService from '../../../src/notifications/NotificationService'
 import NavigationSupportProvider from '../../../src/providers/navigation/NavigationSupportProvider'
 import PathResolver from '../../../src/providers/navigation/PathResolver'
+import { canonicalFileKey } from '../../../src/utils/CanonicalUriUtils'
 import { assertDeepStrictEqualIgnoringOrder } from '../../TestUtils'
+import { ErrorCodes, LSPErrorCodes, ResponseError } from 'vscode-languageserver'
 
 type RangeTuple = [startLine: number, startCharacter: number, endLine: number, endCharacter: number]
 type RawFunctionInfo = CodeInfo['globalScope']['functionScopes'][number]
@@ -102,6 +108,9 @@ describe('NavigationSupportProvider', () => {
     let fileInfoIndex: FileInfoIndex
     let matlabLifecycleManager: MatlabLifecycleManager
     let documentIndexer: DocumentIndexer
+    let workspaceIndexer: WorkspaceIndexer
+    let pathSynchronizer: PathSynchronizer
+    let pathResolver: PathResolver
     let documentManager: TextDocuments<TextDocument>
     let provider: NavigationSupportProvider
 
@@ -109,17 +118,65 @@ describe('NavigationSupportProvider', () => {
         fileInfoIndex = new FileInfoIndex()
         matlabLifecycleManager = new MatlabLifecycleManager()
         documentIndexer = {
-            ensureDocumentIndexIsUpdated: sinon.stub().resolves()
+            ensureDocumentIndexIsUpdated: sinon.stub().resolves(true),
+            ensureAllOpenDocumentsIndexed: sinon.stub().resolves(true)
         } as unknown as DocumentIndexer
+        workspaceIndexer = {
+            ensureWorkspaceIndexed: sinon.stub().resolves({
+                state: 'complete',
+                epoch: 1,
+                eligibleFileKeys: new Set([canonicalFileKey(URI)]),
+                failedFiles: [],
+                skippedFiles: []
+            }),
+            getState: sinon.stub().returns({
+                state: 'complete',
+                epoch: 1,
+                eligibleFileKeys: new Set([canonicalFileKey(URI)]),
+                failedFiles: [],
+                skippedFiles: []
+            })
+        } as unknown as WorkspaceIndexer
+        pathSynchronizer = {
+            ensurePathReady: sinon.stub().resolves(1),
+            getPathEpoch: sinon.stub().returns(1)
+        } as unknown as PathSynchronizer
+        pathResolver = {
+            resolvePathDetailed: sinon.stub().resolves({
+                status: 'resolved',
+                uri: URI,
+                canonicalKey: canonicalFileKey(URI),
+                fsPath: '/test.m'
+            })
+        } as unknown as PathResolver
         documentManager = new TextDocuments(TextDocument)
+        const openDoc = TextDocument.create(URI, 'matlab', 1, 'function foo\nfoo()\nend')
 
         sinon.stub(matlabLifecycleManager, 'getMatlabConnection').resolves({} as MatlabConnection)
         sinon.stub(matlabLifecycleManager, 'isMatlabConnected').returns(true)
-        sinon.stub(documentManager, 'get').returns(TextDocument.create(URI, 'matlab', 1, 'function foo\nend'))
+        sinon.stub(documentManager, 'get').returns(openDoc)
+        sinon.stub(documentManager, 'all').returns([openDoc])
         sinon.stub(NotificationService, 'sendNotification')
+        sinon.stub(ConfigurationManager, 'getConfiguration').resolves({
+            installPath: '',
+            matlabConnectionTiming: ConnectionTiming.Never,
+            indexWorkspace: true,
+            ignoredPaths: [],
+            telemetry: false,
+            maxFileSizeForAnalysis: 0,
+            signIn: false,
+            prewarmGraphics: false,
+            defaultEditor: false
+        } as Settings)
 
         provider = new NavigationSupportProvider(
-            matlabLifecycleManager, fileInfoIndex, {} as Indexer, documentIndexer, {} as PathResolver
+            matlabLifecycleManager,
+            fileInfoIndex,
+            {} as Indexer,
+            documentIndexer,
+            pathResolver,
+            workspaceIndexer,
+            pathSynchronizer
         )
     })
 
@@ -230,6 +287,71 @@ describe('NavigationSupportProvider', () => {
             const references = await findReferences(false)
 
             assert.deepStrictEqual(references, [Location.create(URI, toRange(FUNCTION_CALL_RANGE))])
+        })
+
+        it('returns structured tri-state status from handleReferencesWithStatusRequest and preserves empty [] for definition when MATLAB is unavailable', async () => {
+            const withStatus = await provider.handleReferencesWithStatusRequest(createReferenceParams(true), documentManager)
+            assert.strictEqual(withStatus.status, 'complete')
+            assert.strictEqual(withStatus.symbolScope, 'workspace')
+            assert.strictEqual(withStatus.locations.length, 2)
+
+            // When MATLAB is unavailable: definitions return [], references throw ResponseError
+            ;(matlabLifecycleManager.getMatlabConnection as sinon.SinonStub).resolves(null)
+            const defs = await provider.handleDefinitionRequest(
+                { textDocument: { uri: URI }, position: Position.create(0, 10) },
+                documentManager
+            )
+            assert.deepStrictEqual(defs, [])
+
+            await assert.rejects(
+                async () => { await provider.handleReferencesWithStatusRequest(createReferenceParams(true), documentManager) },
+                (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.RequestFailed
+            )
+        })
+
+        it('logs a warning on standard textDocument/references when result status is partial or unsupported', async () => {
+            const warnStub = sinon.stub(Logger, 'warn')
+            ;(workspaceIndexer.ensureWorkspaceIndexed as sinon.SinonStub).resolves({
+                state: 'partial',
+                epoch: 1,
+                eligibleFileKeys: new Set([canonicalFileKey(URI)]),
+                failedFiles: ['file:///broken.m'],
+                skippedFiles: []
+            })
+
+            const locs = await provider.handleReferencesRequest(createReferenceParams(true), documentManager)
+            assert.strictEqual(locs.length, 2)
+            assert.strictEqual(warnStub.calledOnce, true)
+            assert.match(String(warnStub.firstCall.args[0]), /partial/)
+        })
+
+        it('throws ServerCancelled when MATLAB.indexWorkspace is disabled for workspace targets', async () => {
+            ;(ConfigurationManager.getConfiguration as sinon.SinonStub).resolves({
+                installPath: '',
+                matlabConnectionTiming: ConnectionTiming.Never,
+                indexWorkspace: false,
+                ignoredPaths: [],
+                telemetry: false,
+                maxFileSizeForAnalysis: 0,
+                signIn: false,
+                prewarmGraphics: false,
+                defaultEditor: false
+            } as Settings)
+
+            await assert.rejects(
+                async () => { await provider.handleReferencesWithStatusRequest(createReferenceParams(true), documentManager) },
+                (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ServerCancelled
+            )
+        })
+
+        it('throws InternalError when target document fails to index', async () => {
+            fileInfoIndex.markFileFailed(URI, 'Syntax error in target file')
+            ;(documentIndexer.ensureDocumentIndexIsUpdated as sinon.SinonStub).resolves(true)
+
+            await assert.rejects(
+                async () => { await provider.handleReferencesWithStatusRequest(createReferenceParams(true), documentManager) },
+                (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InternalError
+            )
         })
     })
 })

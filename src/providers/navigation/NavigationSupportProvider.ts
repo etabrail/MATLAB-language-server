@@ -1,6 +1,18 @@
 // Copyright 2022 - 2025 The MathWorks, Inc.
 
-import { DefinitionParams, DocumentSymbol, Location, Range, ReferenceParams, SymbolInformation, SymbolKind, TextDocuments } from 'vscode-languageserver'
+import {
+    DefinitionParams,
+    DocumentSymbol,
+    ErrorCodes,
+    Location,
+    LSPErrorCodes,
+    Range,
+    ReferenceParams,
+    ResponseError,
+    SymbolInformation,
+    SymbolKind,
+    TextDocuments
+} from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex, {
     FunctionContainer, MatlabClassdefInfo, MatlabClassInfo, MatlabCodeInfo, MatlabFunctionScopeInfo,
@@ -9,16 +21,22 @@ import FileInfoIndex, {
 import { MatlabConnection } from '../../lifecycle/MatlabCommunicationManager'
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
 import { ActionErrorConditions } from '../../logging/TelemetryUtils'
+import Logger from '../../logging/Logger'
 import { RequestType, reportTelemetry } from '../../indexing/SymbolSearchService'
+import {
+    findCrossFileReferences,
+    findOpenDocumentByUri,
+    ReferencesWithStatusResult
+} from '../../indexing/CrossFileReferenceEngine'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import Indexer from '../../indexing/Indexer'
 import DocumentIndexer from '../../indexing/DocumentIndexer'
+import WorkspaceIndexer from '../../indexing/WorkspaceIndexer'
+import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import PathResolver from './PathResolver'
 import NotificationService, { Notification } from '../../notifications/NotificationService'
 import * as SymbolSearchService from '../../indexing/SymbolSearchService'
 import { DocumentUri } from 'vscode-languageserver-types'
-import { areRangesEqual } from '../../utils/RangeUtils'
-import { canonicalFileKey } from '../../utils/CanonicalUriUtils'
 
 class NavigationSupportProvider {
     constructor (
@@ -26,51 +44,118 @@ class NavigationSupportProvider {
         protected fileInfoIndex: FileInfoIndex,
         protected indexer: Indexer,
         protected documentIndexer: DocumentIndexer,
-        protected pathResolver: PathResolver
+        protected pathResolver: PathResolver,
+        protected workspaceIndexer?: WorkspaceIndexer,
+        protected pathSynchronizer?: PathSynchronizer
     ) {}
 
     /**
-     * Handles requests for definitions or references.
-     *
-     * @param params Parameters for the definition or references request
-     * @param documentManager The text document manager
-     * @param requestType The type of request (definition or references)
-     * @returns An array of locations
+     * Handles standard LSP `textDocument/definition` requests, preserving existing
+     * graceful empty-array behavior when MATLAB or the document is unavailable.
      */
-    async handleDefOrRefRequest (params: DefinitionParams | ReferenceParams, documentManager: TextDocuments<TextDocument>, requestType: RequestType): Promise<Location[]> {
+    async handleDefinitionRequest (
+        params: DefinitionParams,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<Location[]> {
         const matlabConnection = await this.matlabLifecycleManager.getMatlabConnection(true)
         if (matlabConnection == null) {
             LifecycleNotificationHelper.notifyMatlabRequirement()
-            reportTelemetry(requestType, ActionErrorConditions.MatlabUnavailable)
+            reportTelemetry(RequestType.Definition, ActionErrorConditions.MatlabUnavailable)
             return []
         }
 
         const uri = params.textDocument.uri
-        const textDocument = documentManager.get(uri)
-
+        const textDocument = findOpenDocumentByUri(documentManager, uri)
         if (textDocument == null) {
-            reportTelemetry(requestType, 'No document')
+            reportTelemetry(RequestType.Definition, 'No document')
             return []
         }
 
         await this.documentIndexer.ensureDocumentIndexIsUpdated(textDocument)
 
-        if (requestType === RequestType.Definition) {
-            return await SymbolSearchService.findDefinitions(
-                uri, params.position, this.fileInfoIndex, documentManager, this.pathResolver, this.indexer, requestType
-            )
-        } else {
-            const references = SymbolSearchService.findReferences(uri, params.position, this.fileInfoIndex, documentManager, requestType)
-            if (!((params as ReferenceParams).context?.includeDeclaration ?? true)) {
-                const { definitions } = SymbolSearchService.findReferencesAndDefinitions(
-                    uri, params.position, this.fileInfoIndex, documentManager, requestType
-                )
-                return references.filter(reference => !definitions.some(definition =>
-                    canonicalFileKey(reference.uri) === canonicalFileKey(definition.uri) && areRangesEqual(reference.range, definition.range)
-                ))
-            }
-            return references
+        return await SymbolSearchService.findDefinitions(
+            textDocument.uri,
+            params.position,
+            this.fileInfoIndex,
+            documentManager,
+            this.pathResolver,
+            this.indexer,
+            RequestType.Definition
+        )
+    }
+
+    /**
+     * Handles custom `matlab/referencesWithStatus` requests returning tri-state
+     * completeness metadata (`complete | partial | unsupported`).
+     * Hard failures (MVM unavailable, indexing failed/disabled/timeout, target parse
+     * failure, PathResolver error, repeated mid-query mutation) throw LSP ResponseError.
+     */
+    async handleReferencesWithStatusRequest (
+        params: ReferenceParams,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<ReferencesWithStatusResult> {
+        const matlabConnection = await this.matlabLifecycleManager.getMatlabConnection(true)
+        if (matlabConnection == null) {
+            LifecycleNotificationHelper.notifyMatlabRequirement()
+            reportTelemetry(RequestType.References, ActionErrorConditions.MatlabUnavailable)
+            throw new ResponseError(LSPErrorCodes.RequestFailed, 'MATLAB is unavailable.')
         }
+
+        if (this.workspaceIndexer == null || this.pathSynchronizer == null) {
+            throw new ResponseError(
+                ErrorCodes.InternalError,
+                'Workspace cross-file indexing services are not initialized.'
+            )
+        }
+
+        return await findCrossFileReferences(
+            params.textDocument.uri,
+            params.position,
+            params.context?.includeDeclaration ?? true,
+            {
+                fileInfoIndex: this.fileInfoIndex,
+                documentManager,
+                documentIndexer: this.documentIndexer,
+                workspaceIndexer: this.workspaceIndexer,
+                pathSynchronizer: this.pathSynchronizer,
+                pathResolver: this.pathResolver,
+                indexer: this.indexer,
+                requestType: RequestType.References
+            }
+        )
+    }
+
+    /**
+     * Handles standard LSP `textDocument/references` requests using cross-file search,
+     * throwing ResponseError on hard failures and logging a clear warning when completeness
+     * status is `partial` or `unsupported` (since standard LSP has no status channel).
+     */
+    async handleReferencesRequest (
+        params: ReferenceParams,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<Location[]> {
+        const result = await this.handleReferencesWithStatusRequest(params, documentManager)
+        if (result.status === 'partial' || result.status === 'unsupported') {
+            Logger.warn(
+                `textDocument/references returned ${result.status} results` +
+                (result.reason != null ? `: ${result.reason}` : '')
+            )
+        }
+        return result.locations
+    }
+
+    /**
+     * Backward-compatible dispatcher delegating to dedicated definition or reference handlers.
+     */
+    async handleDefOrRefRequest (
+        params: DefinitionParams | ReferenceParams,
+        documentManager: TextDocuments<TextDocument>,
+        requestType: RequestType
+    ): Promise<Location[]> {
+        if (requestType === RequestType.Definition) {
+            return await this.handleDefinitionRequest(params, documentManager)
+        }
+        return await this.handleReferencesRequest(params as ReferenceParams, documentManager)
     }
 
     /**

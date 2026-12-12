@@ -749,6 +749,18 @@ class FileInfoIndex {
         return aggregate.classInfo
     }
 
+    /**
+     * Returns canonical file keys of all valid contributions belonging to a classdef/@Class aggregate.
+     */
+    getClassContributionKeys (classdefUriOrKey: string): string[] {
+        const aggregate = this.classAggregatesByClassdefKey.get(classdefUriOrKey) ??
+            this.classAggregatesByClassdefKey.get(canonicalFileKey(classdefUriOrKey))
+        if (aggregate == null || aggregate.invalidated) {
+            return []
+        }
+        return Array.from(aggregate.contributions.keys())
+    }
+
     * entries (): IterableIterator<[string, MatlabCodeInfo]> {
         for (const [key, entry] of this.entriesByKey.entries()) {
             if (entry.status === 'ok' && entry.codeInfo != null) {
@@ -1026,6 +1038,22 @@ export class MatlabFunctionScopeInfo {
     }
 }
 
+export interface PrototypeDeclarationInfo {
+    readonly uri: string
+    readonly declarationNameId: NamedRange
+    readonly range: Range
+}
+
+function getParentScopeUri (scope: FunctionParentScope): string {
+    if (scope instanceof MatlabGlobalScopeInfo) {
+        return scope.codeInfo.uri
+    }
+    if (scope instanceof MatlabClassdefInfo) {
+        return scope.parentScope.codeInfo.uri
+    }
+    return getParentScopeUri(scope.parentScope)
+}
+
 export class MatlabFunctionInfo {
     isPublic: boolean
     hasPrototypeInfo: boolean
@@ -1033,6 +1061,7 @@ export class MatlabFunctionInfo {
     isConstructor: boolean
 
     functionScopeInfo?: MatlabFunctionScopeInfo
+    prototypeDeclaration?: PrototypeDeclarationInfo
 
     constructor (rawFunctionInfo: FunctionDefinition, parentScope: FunctionParentScope, readonly isMethod = false) {
         this.isPublic = rawFunctionInfo.isPublic
@@ -1040,7 +1069,13 @@ export class MatlabFunctionInfo {
         this.isStaticMethod = rawFunctionInfo.isStaticMethod
         this.isConstructor = rawFunctionInfo.isConstructor
 
-        if (!rawFunctionInfo.isPrototype) {
+        if (rawFunctionInfo.isPrototype) {
+            this.prototypeDeclaration = {
+                uri: getParentScopeUri(parentScope),
+                declarationNameId: convertNamedRange(rawFunctionInfo.declarationNameId),
+                range: convertRange(rawFunctionInfo.range)
+            }
+        } else {
             this.functionScopeInfo = new MatlabFunctionScopeInfo(rawFunctionInfo, parentScope, this)
         }
     }
@@ -1057,6 +1092,11 @@ export class MatlabFunctionInfo {
             this.isPublic = rawFunctionInfo.isPublic
             this.isStaticMethod = rawFunctionInfo.isStaticMethod
             this.hasPrototypeInfo = true
+            this.prototypeDeclaration = {
+                uri: getParentScopeUri(parentScope),
+                declarationNameId: convertNamedRange(rawFunctionInfo.declarationNameId),
+                range: convertRange(rawFunctionInfo.range)
+            }
         } else {
             this.functionScopeInfo = new MatlabFunctionScopeInfo(rawFunctionInfo, parentScope, this)
         }

@@ -30,6 +30,18 @@ export interface WorkspaceIndexState {
     error?: string
 }
 
+export interface ClassFolderErrorState {
+    readonly status: 'ok' | 'indexing' | 'partial' | 'failed'
+    readonly error?: string
+}
+
+interface StoredClassFolderError {
+    readonly folderUri: string
+    readonly status: 'partial' | 'failed'
+    readonly error: string
+    readonly discoveryErrors?: readonly string[]
+}
+
 const MAX_REINDEX_CONVERGENCE_PASSES = 5
 
 interface BarrierCancellationToken {
@@ -68,6 +80,7 @@ export default class WorkspaceIndexer {
     private readonly failedFilesByKey = new Map<string, string>()
     private readonly skippedFilesByKey = new Map<string, string>()
     private readonly eligibleFileKeys = new Set<string>()
+    private readonly classFolderErrorsByKey = new Map<string, StoredClassFolderError>()
     private discoveryErrors: string[] = []
     private lastMutationError?: string
     private currentState: WorkspaceIndexStatus = 'idle'
@@ -118,6 +131,120 @@ export default class WorkspaceIndexer {
     }
 
     /**
+     * Checks whether a file URI is an eligible `.m` file inside the current workspace
+     * folders and not excluded by workspace ignore rules.
+     */
+    isUriEligibleForWorkspace (uri: string, config: Settings): boolean {
+        if (!FileNameUtils.isMFile(uri) || this.cachedWorkspaceFolderUris.length === 0) {
+            return false
+        }
+        const canonicalUri = toCanonicalFileUri(uri)
+        const isInWorkspace = this.cachedWorkspaceFolderUris.some(folderUri =>
+            isPathWithinFolder(canonicalUri, folderUri)
+        )
+        if (!isInWorkspace) {
+            return false
+        }
+        const ignoreMatcher = new WorkspaceIgnoreMatcher({
+            ignoredPaths: config.ignoredPaths,
+            ignoredPathsBaseUri: config.ignoredPathsBaseUri,
+            workspaceFolderUris: this.cachedWorkspaceFolderUris
+        })
+        return !ignoreMatcher.isFileIgnored(canonicalUri)
+    }
+
+    /**
+     * Reports whether indexing/discovery for `classDefFolder` (or its covering workspace
+     * index run) is currently in progress, encountered a non-file discovery error, or
+     * encountered a fatal indexing failure.
+     */
+    getClassFolderErrorState (classDefFolder: string): ClassFolderErrorState {
+        const folderKey = canonicalFileKey(classDefFolder)
+        const coveredByWorkspace = this.cachedWorkspaceFolderUris.length === 0 ||
+            this.cachedWorkspaceFolderUris.some(root => isPathWithinFolder(classDefFolder, root))
+
+        if (
+            this.activeSiblingFolderTasks.has(folderKey) ||
+            (coveredByWorkspace && this.currentState === 'indexing')
+        ) {
+            return {
+                status: 'indexing',
+                error: `Indexing is still in progress for ${classDefFolder}.`
+            }
+        }
+
+        const direct = this.classFolderErrorsByKey.get(folderKey)
+        if (direct != null) {
+            return { status: direct.status, error: direct.error }
+        }
+
+        if (coveredByWorkspace) {
+            if (this.currentState === 'failed') {
+                return {
+                    status: 'failed',
+                    error: this.currentError ?? 'Workspace indexing failed.'
+                }
+            }
+            if (this.discoveryErrors.length > 0) {
+                return {
+                    status: 'partial',
+                    error: this.discoveryErrors.join('; ')
+                }
+            }
+            if (this.currentState === 'partial' && this.currentError != null && this.currentError.length > 0) {
+                return {
+                    status: 'partial',
+                    error: this.currentError
+                }
+            }
+        }
+
+        return { status: 'ok' }
+    }
+
+    /**
+     * Awaits any in-flight `@Class` sibling indexing task, pending workspace mutation, or
+     * covering workspace indexing run for `classDefFolder` without triggering a full workspace
+     * index when workspace indexing is disabled/idle.
+     */
+    async ensureClassFolderReady (classDefFolder: string, timeoutMs?: number): Promise<void> {
+        const folderKey = canonicalFileKey(classDefFolder)
+
+        for (let pass = 0; pass < MAX_REINDEX_CONVERGENCE_PASSES; pass++) {
+            const activeSibling = this.activeSiblingFolderTasks.get(folderKey)
+            if (activeSibling != null) {
+                await activeSibling.promise
+                continue
+            }
+
+            const coveredByWorkspace = this.cachedWorkspaceFolderUris.length === 0 ||
+                this.cachedWorkspaceFolderUris.some(root => isPathWithinFolder(classDefFolder, root))
+            if (coveredByWorkspace && this.currentState === 'indexing' && this.activeIndexPromise != null) {
+                await this.ensureWorkspaceIndexed(timeoutMs)
+                continue
+            }
+
+            if (this.pendingMutations.size > 0) {
+                await this.drainPendingMutations()
+                continue
+            }
+
+            return
+        }
+
+        const stillActiveSibling = this.activeSiblingFolderTasks.has(folderKey)
+        const coveredByWorkspace = this.cachedWorkspaceFolderUris.length === 0 ||
+            this.cachedWorkspaceFolderUris.some(root => isPathWithinFolder(classDefFolder, root))
+        if (
+            stillActiveSibling ||
+            this.pendingMutations.size > 0 ||
+            (coveredByWorkspace && this.currentState === 'indexing')
+        ) {
+            throw new Error(`Class folder indexing for ${classDefFolder} did not settle due to continuous mutations.`)
+        }
+    }
+
+    /**
      * Resets workspace index state when MATLAB disconnects so reconnect triggers a clean index.
      */
     handleMatlabDisconnected (): void {
@@ -125,6 +252,7 @@ export default class WorkspaceIndexer {
         this.needsReindex = true
         this.lastMutationError = undefined
         this.discoveryErrors = []
+        this.classFolderErrorsByKey.clear()
         this.currentState = 'idle'
         this.currentError = undefined
     }
@@ -347,14 +475,33 @@ export default class WorkspaceIndexer {
                 }
 
                 if (result.status === 'failed') {
-                    throw new Error(result.fatalError ?? `Failed indexing @Class folder ${classDefFolder}`)
+                    const errMsg = result.fatalError ?? `Failed indexing @Class folder ${classDefFolder}`
+                    this.classFolderErrorsByKey.set(folderKey, {
+                        folderUri: toCanonicalFileUri(classDefFolder),
+                        status: 'failed',
+                        error: errMsg
+                    })
+                    throw new Error(errMsg)
                 }
 
                 if (result.discoveryErrors.length > 0) {
+                    this.classFolderErrorsByKey.set(folderKey, {
+                        folderUri: toCanonicalFileUri(classDefFolder),
+                        status: 'partial',
+                        error: result.discoveryErrors.join('; '),
+                        discoveryErrors: [...result.discoveryErrors]
+                    })
                     for (const errMsg of result.discoveryErrors) {
                         if (!this.discoveryErrors.includes(errMsg)) {
                             this.discoveryErrors.push(errMsg)
                         }
+                    }
+                } else {
+                    const prevErr = this.classFolderErrorsByKey.get(folderKey)
+                    this.classFolderErrorsByKey.delete(folderKey)
+                    const prevDiscovery = prevErr?.discoveryErrors
+                    if (prevDiscovery != null) {
+                        this.discoveryErrors = this.discoveryErrors.filter(e => !prevDiscovery.includes(e))
                     }
                 }
 
@@ -376,11 +523,18 @@ export default class WorkspaceIndexer {
                     this.recomputeSettledStatus()
                 }
 
+                this.epoch++
                 return
             }
 
+            const convMsg = `@Class sibling indexing for ${classDefFolder} did not converge due to continuous mutations.`
+            this.classFolderErrorsByKey.set(folderKey, {
+                folderUri: toCanonicalFileUri(classDefFolder),
+                status: 'failed',
+                error: convMsg
+            })
             this.needsReindex = true
-            throw new Error(`@Class sibling indexing for ${classDefFolder} did not converge due to continuous mutations.`)
+            throw new Error(convMsg)
         })()
 
         const tracked = this.trackPendingMutation(runTask)
@@ -468,6 +622,11 @@ export default class WorkspaceIndexer {
                 this.eligibleFileKeys.clear()
                 this.failedFilesByKey.clear()
                 this.skippedFilesByKey.clear()
+                for (const [fKey, fErr] of Array.from(this.classFolderErrorsByKey.entries())) {
+                    if (this.cachedWorkspaceFolderUris.some(root => isPathWithinFolder(fErr.folderUri, root))) {
+                        this.classFolderErrorsByKey.delete(fKey)
+                    }
+                }
                 this.discoveryErrors = []
                 this.lastMutationError = undefined
                 this.currentState = 'idle'
@@ -532,6 +691,16 @@ export default class WorkspaceIndexer {
                         this.skippedFilesByKey.delete(entry.canonicalKey)
                     }
                 }
+                for (const [fKey, fErr] of Array.from(this.classFolderErrorsByKey.entries())) {
+                    const wasInRemoved = event.removed.some(f => isPathWithinFolder(fErr.folderUri, f.uri))
+                    if (!wasInRemoved) {
+                        continue
+                    }
+                    const stillInRemaining = remainingUris.some(uri => isPathWithinFolder(fErr.folderUri, uri))
+                    if (!stillInRemaining) {
+                        this.clearStoredClassFolderError(fKey, fErr)
+                    }
+                }
             }
 
             this.needsReindex = true
@@ -544,6 +713,25 @@ export default class WorkspaceIndexer {
             }
         })
         return tracked
+    }
+
+    private clearStoredClassFolderError (folderKey: string, folderError: StoredClassFolderError): void {
+        this.classFolderErrorsByKey.delete(folderKey)
+        const folderDiscovery = folderError.discoveryErrors
+        if (folderDiscovery != null) {
+            this.discoveryErrors = this.discoveryErrors.filter(e => !folderDiscovery.includes(e))
+            if (this.currentState === 'partial') {
+                this.recomputeSettledStatus()
+            }
+        }
+        if (this.currentState === 'failed' && this.currentError === folderError.error) {
+            this.currentState = 'idle'
+            this.currentError = undefined
+            if (this.lastMutationError === folderError.error) {
+                this.lastMutationError = undefined
+            }
+            this.needsReindex = true
+        }
     }
 
     private async applyWatchedFilesMutation (params: DidChangeWatchedFilesParams): Promise<void> {
@@ -573,6 +761,11 @@ export default class WorkspaceIndexer {
                 this.eligibleFileKeys.delete(canonicalKey)
                 this.failedFilesByKey.delete(canonicalKey)
                 this.skippedFilesByKey.delete(canonicalKey)
+                for (const [fKey, fErr] of Array.from(this.classFolderErrorsByKey.entries())) {
+                    if (fKey === canonicalKey || isPathWithinFolder(fErr.folderUri, canonicalUri)) {
+                        this.clearStoredClassFolderError(fKey, fErr)
+                    }
+                }
                 // Advance epoch synchronously BEFORE any await so concurrent sibling completions cannot race
                 this.epoch++
             } else if (FileNameUtils.isMFile(canonicalUri)) {
@@ -850,6 +1043,12 @@ export default class WorkspaceIndexer {
                     this.currentError = result.fatalError
                     this.needsReindex = true
                 } else {
+                    // Clear stale standalone errors for @Class folders covered by this fresh workspace pass
+                    for (const [fKey, fErr] of Array.from(this.classFolderErrorsByKey.entries())) {
+                        if (folderUris.some(root => isPathWithinFolder(fErr.folderUri, root))) {
+                            this.classFolderErrorsByKey.delete(fKey)
+                        }
+                    }
                     // Reconcile every eligible open document's live authoritative status before certifying
                     this.reconcileEligibleOpenEntries()
                     this.recomputeSettledStatus()

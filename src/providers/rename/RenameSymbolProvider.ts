@@ -5,7 +5,7 @@ import { TextDocument } from 'vscode-languageserver-textdocument'
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
 import FileInfoIndex, { NamedRange } from '../../indexing/FileInfoIndex'
 import { ActionErrorConditions } from '../../logging/TelemetryUtils'
-import { RequestType, findSelectedIdentifierComponent, reportTelemetry } from '../../indexing/SymbolSearchService'
+import { RequestType, findOpenDocumentByUri, findSelectedIdentifierComponent, reportTelemetry } from '../../indexing/SymbolSearchService'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import DocumentIndexer from '../../indexing/DocumentIndexer'
 import * as SymbolSearchService from '../../indexing/SymbolSearchService'
@@ -34,7 +34,7 @@ class RenameSymbolProvider {
 
         const uri = params.textDocument.uri
 
-        const textDocument = documentManager.get(uri)
+        const textDocument = findOpenDocumentByUri(documentManager, uri)
         if (textDocument == null) {
             reportTelemetry(RequestType.RenameSymbol, 'No document')
             return null
@@ -43,7 +43,7 @@ class RenameSymbolProvider {
         await this.documentIndexer.ensureDocumentIndexIsUpdated(textDocument)
 
         const selectedIdentifierComponent: NamedRange | null = findSelectedIdentifierComponent(
-            uri, params.position, this.fileInfoIndex, documentManager, RequestType.RenameSymbol
+            textDocument.uri, params.position, this.fileInfoIndex, documentManager, RequestType.RenameSymbol
         )
         if (selectedIdentifierComponent == null) {
             return null
@@ -69,7 +69,7 @@ class RenameSymbolProvider {
 
         const uri = params.textDocument.uri
 
-        const textDocument = documentManager.get(uri)
+        const textDocument = findOpenDocumentByUri(documentManager, uri)
         if (textDocument == null) {
             reportTelemetry(RequestType.RenameSymbol, 'No document')
             return null
@@ -77,8 +77,8 @@ class RenameSymbolProvider {
 
         await this.documentIndexer.ensureDocumentIndexIsUpdated(textDocument)
 
-        const refs: Location[] = SymbolSearchService.findReferences(
-            uri, params.position, this.fileInfoIndex, documentManager, RequestType.RenameSymbol
+        const refs: Location[] = SymbolSearchService.findLocalReferences(
+            textDocument.uri, params.position, this.fileInfoIndex, documentManager, RequestType.RenameSymbol
         )
 
         // uri -> edits

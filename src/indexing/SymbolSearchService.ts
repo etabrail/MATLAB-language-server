@@ -12,6 +12,19 @@ import PathResolver from '../providers/navigation/PathResolver'
 import * as fs from 'fs/promises'
 import Indexer from './Indexer'
 import { isPositionWithinRange } from '../utils/PositionUtils'
+import { canonicalFileKey } from '../utils/CanonicalUriUtils'
+import { areRangesEqual } from '../utils/RangeUtils'
+export {
+    CrossFileReferencesDependencies,
+    findCrossFileReferences,
+    findOpenDocumentByUri,
+    ReferenceCompletenessStatus,
+    ReferenceSymbolScope,
+    ReferencesWithStatusResult,
+    resolveTargetDescriptor,
+    TargetDescriptor,
+    UnresolvedCandidateInfo
+} from './CrossFileReferenceEngine'
 
 export enum RequestType {
     Definition,
@@ -68,7 +81,11 @@ export interface RefsAndDefsResult {
  * @param requestType The type of request being made (used for telemetry reporting)
  * @returns Locations of the references for the identifier at the given position
  */
-export function findReferences (
+/**
+ * Finds local (file / @Class-scoped) references of the identifier at a particular position.
+ * Used by file-local features (e.g. RenameSymbolProvider) that intentionally stay file/@Class-scoped.
+ */
+export function findLocalReferences (
     uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>,
     requestType: RequestType
 ): Location[] {
@@ -84,6 +101,17 @@ export function findReferences (
 
     reportTelemetry(requestType)
     return findRefsOrDefs(scopedId, codeInfo, ResultType.References)
+}
+
+/**
+ * Backward-compatible alias for {@link findLocalReferences}.
+ * Cross-file reference requests should use {@link findCrossFileReferences}.
+ */
+export function findReferences (
+    uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>,
+    requestType: RequestType
+): Location[] {
+    return findLocalReferences(uri, position, fileInfoIndex, documentManager, requestType)
 }
 
 /**
@@ -172,7 +200,10 @@ export async function findDefinitions (
  * @param requestType The type of request being made (used for telemetry reporting)
  * @returns References and definitions for the identifier at the given position
  */
-export function findReferencesAndDefinitions (
+/**
+ * Finds local (file / @Class-scoped) references and definitions of the identifier at a position.
+ */
+export function findLocalReferencesAndDefinitions (
     uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>,
     requestType: RequestType
 ): RefsAndDefsResult {
@@ -188,6 +219,13 @@ export function findReferencesAndDefinitions (
 
     reportTelemetry(requestType)
     return findRefsOrDefs(scopedId, codeInfo, ResultType.All)
+}
+
+export function findReferencesAndDefinitions (
+    uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>,
+    requestType: RequestType
+): RefsAndDefsResult {
+    return findLocalReferencesAndDefinitions(uri, position, fileInfoIndex, documentManager, requestType)
 }
 
 /**
@@ -281,6 +319,18 @@ class ScopedFunctionDeclarationId {
 }
 
 /**
+ * Represents a method prototype declaration identifier inside a classdef
+ * `methods` block (e.g., for `@Class` supplementary methods).
+ */
+class ScopedMethodPrototypeDeclarationId {
+    constructor (
+        readonly id: NamedRange,
+        readonly methodInfo: MatlabFunctionInfo,
+        readonly classdefInfo: MatlabClassdefInfo
+    ) {}
+}
+
+/**
  * Represents a property declaration identifier (in a properties
  * block of a class).
  */
@@ -295,6 +345,7 @@ type ScopedReference =
     | ScopedVariableReference
     | ScopedFunctionOrUnboundReference
     | ScopedFunctionDeclarationId
+    | ScopedMethodPrototypeDeclarationId
     | ScopedPropertyDeclarationId
 
 type IdentifierScope =
@@ -340,6 +391,18 @@ function getIdentifierAtPosition (scope: IdentifierScope | undefined, position: 
                 && isPositionWithinRange(position, functionScope.range)
             ) {
                 return getIdentifierAtPosition(functionScope, position)
+            }
+
+            const proto = functionInfo.prototypeDeclaration
+            if (
+                proto != null &&
+                canonicalFileKey(proto.uri) === canonicalFileKey(scope.parentScope.codeInfo.uri) &&
+                isPositionWithinRange(position, proto.declarationNameId.range)
+            ) {
+                if (proto.declarationNameId.name.includes('.')) {
+                    return null
+                }
+                return new ScopedMethodPrototypeDeclarationId(proto.declarationNameId, functionInfo, scope)
             }
         }
 
@@ -485,6 +548,8 @@ function findRefsOrDefs (
         return findFunctionOrUnboundRefsOrDefs(scopedId, codeInfo, resultType)
     } else if (scopedId instanceof ScopedFunctionDeclarationId) {
         return findFunctionDeclarationRefsOrDefs(scopedId, codeInfo, resultType)
+    } else if (scopedId instanceof ScopedMethodPrototypeDeclarationId) {
+        return findMethodPrototypeDeclarationRefsOrDefs(scopedId, codeInfo, resultType)
     } else { // ScopedPropertyDeclarationId
         return findPropertyDeclarationRefsOrDefs(scopedId, codeInfo, resultType)
     }
@@ -528,6 +593,14 @@ function findClassRefsOrDefs (
         const probableConstructor: MatlabFunctionInfo | undefined = classScope!.functionScopes.get(idName)
 
         if (probableConstructor?.isConstructor) {
+            if (
+                probableConstructor.prototypeDeclaration != null &&
+                canonicalFileKey(probableConstructor.prototypeDeclaration.uri) === canonicalFileKey(codeInfo.uri)
+            ) {
+                const protoId = probableConstructor.prototypeDeclaration.declarationNameId
+                refs?.push(protoId)
+                defs?.push(protoId)
+            }
             const constructorDeclarationId: NamedRange | undefined = probableConstructor.functionScopeInfo?.declarationNameId
             if (constructorDeclarationId) {
                 // Constructor declaration names are not recorded
@@ -590,6 +663,49 @@ function findPropertyDeclarationRefsOrDefs (
  * @param resultType Determines whether to return references, definitions, or both
  * @returns Locations of references, definitions, or both, depending on the {@link resultType}
  */
+function collectMethodDeclarationLocations (methodInfo: MatlabFunctionInfo): Location[] {
+    const defs: Location[] = []
+    const pushUnique = (loc: Location): void => {
+        const alreadyPresent = defs.some(existing =>
+            canonicalFileKey(existing.uri) === canonicalFileKey(loc.uri) &&
+            areRangesEqual(existing.range, loc.range)
+        )
+        if (!alreadyPresent) {
+            defs.push(loc)
+        }
+    }
+    const proto = methodInfo.prototypeDeclaration
+    if (proto != null) {
+        pushUnique(Location.create(proto.uri, proto.declarationNameId.range))
+    }
+    const methodScopeInfo = methodInfo.functionScopeInfo
+    if (methodScopeInfo != null) {
+        pushUnique(Location.create(getUri(methodScopeInfo), methodScopeInfo.declarationNameId.range))
+    }
+    return defs
+}
+
+function findMethodPrototypeDeclarationRefsOrDefs (
+    scopedId: ScopedMethodPrototypeDeclarationId, codeInfo: MatlabCodeInfo, resultType: ResultType
+): Location[] | RefsAndDefsResult {
+    if (scopedId.methodInfo.isConstructor) {
+        return findClassRefsOrDefs(scopedId.id.name, codeInfo, resultType)
+    }
+
+    const needRefs = resultType !== ResultType.Definitions
+    const fileScopedRefs: FileScopedIdentifier[] | undefined = needRefs ? [] : undefined
+    const defs: Location[] = collectMethodDeclarationLocations(scopedId.methodInfo)
+
+    if (fileScopedRefs != null) {
+        sweepAndAccumulateFunctionlikeReferencesEntry(
+            fileScopedRefs, scopedId.classdefInfo.classInfo, scopedId.id.name, FunctionlikeType.Method,
+            scopedId.methodInfo.isStaticMethod
+        )
+    }
+
+    return dottedFunctionlikeIdentifierNarrowCombineAndFormat(fileScopedRefs, defs, scopedId, true, resultType)
+}
+
 function findFunctionDeclarationRefsOrDefs (
     scopedId: ScopedFunctionDeclarationId, codeInfo: MatlabCodeInfo, resultType: ResultType
 ): Location[] | RefsAndDefsResult {
@@ -603,7 +719,9 @@ function findFunctionDeclarationRefsOrDefs (
 
     const fileScopedRefs: FileScopedIdentifier[] | undefined = needRefs ? [] : undefined
 
-    const defs: Location[] = [Location.create(codeInfo.uri, scopedId.id.range)]
+    const defs: Location[] = isMethod
+        ? collectMethodDeclarationLocations(scopedId.declaredFunctionScope.functionInfo)
+        : [Location.create(codeInfo.uri, scopedId.id.range)]
 
     if (fileScopedRefs) {
         if (isMethod) {
@@ -782,11 +900,8 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope (
         // in the classdef file, but should be treated as unbound
         // references if in a supplementary method file.
         if (referencedMethod && !referencedMethod.isStaticMethod && !referencedMethod.isConstructor) {
-            const methodScopeInfo: MatlabFunctionScopeInfo | undefined = referencedMethod.functionScopeInfo
-            if (methodScopeInfo) {
-                defs.push(Location.create(getUri(methodScopeInfo), methodScopeInfo.declarationNameId.range))
-            }
-            
+            defs.push(...collectMethodDeclarationLocations(referencedMethod))
+
             sweepFunctionlikeType = FunctionlikeType.Method
         } else {
             sweepFunctionlikeType = FunctionlikeType.Unbound
@@ -1036,13 +1151,7 @@ function getVarSourcedMethodRefsOrDefs (
     needRefs: boolean
 ): VarSourcedMethodRefsOrDefs {
     const fileScopedRefs: FileScopedIdentifier[] | undefined = needRefs ? [] : undefined
-    const defs: Location[] = []
-
-    const methodScopeInfo = methodInfo.functionScopeInfo
-
-    if (methodScopeInfo) {
-        defs.push(Location.create(getUri(methodScopeInfo), methodScopeInfo.declarationNameId.range))
-    }
+    const defs: Location[] = collectMethodDeclarationLocations(methodInfo)
 
     if (fileScopedRefs) {
         sweepAndAccumulateFunctionlikeReferencesEntry(
@@ -1694,7 +1803,7 @@ function dottedIdentifierNarrow (
  */
 function dottedFunctionlikeIdentifierNarrowCombineAndFormat (
     refs: FileScopedIdentifier[] | undefined, defs: Location[],
-    scopedId: ScopedVariableReference | ScopedFunctionOrUnboundReference | ScopedFunctionDeclarationId,
+    scopedId: ScopedVariableReference | ScopedFunctionOrUnboundReference | ScopedFunctionDeclarationId | ScopedMethodPrototypeDeclarationId,
     areForMethod: boolean, resultType: ResultType
 ): Location[] | RefsAndDefsResult {
     let finalRefs: Location[] | undefined
@@ -1703,7 +1812,7 @@ function dottedFunctionlikeIdentifierNarrowCombineAndFormat (
     let adjustedScopedIdComponents: NamedRange[]
     let adjustedSelectedComponentIndex: number
 
-    if (scopedId instanceof ScopedFunctionDeclarationId) {
+    if (scopedId instanceof ScopedFunctionDeclarationId || scopedId instanceof ScopedMethodPrototypeDeclarationId) {
         adjustedScopedIdComponents = [scopedId.id]
         adjustedSelectedComponentIndex = 0
     } else if (areForMethod && scopedId.id.components.length > 1) {
@@ -1910,7 +2019,8 @@ function getScopedIdAndCodeInfo (
         return null
     }
 
-    const textDocument = documentManager.get(uri)
+    const textDocument = documentManager.get(uri) ??
+        documentManager.all().find(doc => canonicalFileKey(doc.uri) === canonicalFileKey(uri))
     if (textDocument == null) {
         reportTelemetry(requestType, 'No document')
         return null

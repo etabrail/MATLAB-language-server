@@ -636,4 +636,60 @@ describe('server lifecycle and diagnostics orchestration', () => {
         assert.ok(patterns.includes('**/*.m'))
         assert.ok(patterns.includes('**/*.M'))
     })
+
+    it('advertises experimental.matlabCrossFileReferences and routes matlab/referencesWithStatus (Phase 2)', async () => {
+        const lsp = createMockLspConnection()
+        ClientConnection._setConnection(lsp.connection)
+
+        const mockStatusResult = {
+            locations: [],
+            status: 'complete' as const,
+            symbolScope: 'workspace' as const
+        }
+        const refsWithStatusStub = sinon.stub(
+            NavigationSupportProvider.prototype,
+            'handleReferencesWithStatusRequest'
+        ).resolves(mockStatusResult)
+        const refsStub = sinon.stub(
+            NavigationSupportProvider.prototype,
+            'handleReferencesRequest'
+        ).resolves([])
+        const defStub = sinon.stub(
+            NavigationSupportProvider.prototype,
+            'handleDefinitionRequest'
+        ).resolves([])
+
+        await startServer()
+
+        const initResult = lsp.triggerInitialize({
+            workspace: { workspaceFolders: true, configuration: true }
+        })
+        assert.deepStrictEqual(initResult.capabilities.experimental?.matlabCrossFileReferences, {
+            version: 1,
+            supportsReferenceStatus: true
+        })
+
+        // Verify custom `matlab/referencesWithStatus` request handler is registered and dispatches
+        const customReqCall = lsp.connection.onRequest.getCalls()
+            .find((call: any) => call.args[0] === 'matlab/referencesWithStatus')
+        assert.ok(customReqCall != null, 'Expected matlab/referencesWithStatus handler to be registered')
+
+        const refParams = {
+            textDocument: { uri: 'file:///C:/repo/foo.m' },
+            position: { line: 0, character: 10 },
+            context: { includeDeclaration: true }
+        }
+        const customRes = await customReqCall.args[1](refParams)
+        assert.deepStrictEqual(customRes, mockStatusResult)
+        assert.strictEqual(refsWithStatusStub.calledOnce, true)
+
+        // Verify standard textDocument/references and textDocument/definition handlers dispatch cleanly
+        const onRefsHandler = lsp.connection.onReferences.firstCall.args[0]
+        await onRefsHandler(refParams)
+        assert.strictEqual(refsStub.calledOnce, true)
+
+        const onDefHandler = lsp.connection.onDefinition.firstCall.args[0]
+        await onDefHandler({ textDocument: refParams.textDocument, position: refParams.position })
+        assert.strictEqual(defStub.calledOnce, true)
+    })
 })

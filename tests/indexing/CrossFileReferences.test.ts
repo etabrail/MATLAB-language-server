@@ -1,0 +1,3497 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import assert from 'assert'
+import sinon from 'sinon'
+import {
+    ErrorCodes,
+    FileChangeType,
+    Location,
+    LSPErrorCodes,
+    Position,
+    Range,
+    ResponseError,
+    TextDocuments
+} from 'vscode-languageserver'
+import { TextDocument } from 'vscode-languageserver-textdocument'
+import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
+import DocumentIndexer from '../../src/indexing/DocumentIndexer'
+import WorkspaceIndexer, { WorkspaceIndexState } from '../../src/indexing/WorkspaceIndexer'
+import Indexer from '../../src/indexing/Indexer'
+import PathSynchronizer from '../../src/lifecycle/PathSynchronizer'
+import ConfigurationManager, { ConnectionTiming, Settings } from '../../src/lifecycle/ConfigurationManager'
+import ClientCapabilitiesManager from '../../src/lifecycle/ClientCapabilitiesManager'
+import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
+import RenameSymbolProvider from '../../src/providers/rename/RenameSymbolProvider'
+import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
+import { MatlabConnection } from '../../src/lifecycle/MatlabCommunicationManager'
+import {
+    CrossFileReferencesDependencies,
+    findCrossFileReferences,
+    ReferencesWithStatusResult,
+    RequestType
+} from '../../src/indexing/SymbolSearchService'
+import { canonicalFileKey, toCanonicalFileUri } from '../../src/utils/CanonicalUriUtils'
+import ClientConnection from '../../src/ClientConnection'
+import getMockConnection from '../mocks/Connection.mock'
+
+type RangeTuple = [number, number, number, number]
+type RawFn = CodeInfo['globalScope']['functionScopes'][number]
+type RawRef = CodeInfo['globalScope']['functionOrUnboundReferences'][number]
+type RawVar = CodeInfo['globalScope']['variableReferences'][number]
+type RawNamed = { name: string, range: RangeTuple }
+
+function r (tuple: RangeTuple): Range {
+    return Range.create(...tuple)
+}
+
+function makeFn (
+    name: string,
+    nameRange: RangeTuple,
+    range: RangeTuple,
+    overrides: Partial<RawFn> = {}
+): RawFn {
+    return {
+        declarationNameId: { name, range: nameRange },
+        range,
+        isPublic: true,
+        isPrototype: false,
+        isConstructor: false,
+        isStaticMethod: false,
+        variableDefinitions: [],
+        variableReferences: [],
+        functionOrUnboundReferences: [],
+        globals: [],
+        nestedScopes: [],
+        inputArgs: [],
+        outputArgs: [],
+        argumentsBlocks: [],
+        ...overrides
+    }
+}
+
+function makeRef (
+    line: number,
+    startCol: number,
+    dottedName: string,
+    firstArgIdName?: string
+): RawRef {
+    const parts = dottedName.split('.')
+    const components: RawNamed[] = []
+    let col = startCol
+    for (const part of parts) {
+        components.push({ name: part, range: [line, col, line, col + part.length] })
+        col += part.length + 1
+    }
+    return {
+        name: dottedName,
+        range: [line, startCol, line, startCol + dottedName.length],
+        components,
+        firstArgIdName
+    }
+}
+
+function makeVar (line: number, startCol: number, dottedName: string): RawVar {
+    const parts = dottedName.split('.')
+    const components: RawNamed[] = []
+    let col = startCol
+    for (const part of parts) {
+        components.push({ name: part, range: [line, col, line, col + part.length] })
+        col += part.length + 1
+    }
+    return {
+        name: dottedName,
+        range: [line, startCol, line, startCol + dottedName.length],
+        components
+    }
+}
+
+function makeCodeInfo (overrides: Partial<CodeInfo> = {}): CodeInfo {
+    return {
+        package: '',
+        sections: [],
+        classReferences: [],
+        conditionalBlocks: [],
+        hasClassInfo: false,
+        globalScope: {
+            variableDefinitions: [],
+            variableReferences: [],
+            functionOrUnboundReferences: [],
+            globals: [],
+            functionScopes: []
+        },
+        ...overrides
+    }
+}
+
+interface Harness {
+    fileInfoIndex: FileInfoIndex
+    openDocs: Map<string, TextDocument>
+    documentManager: TextDocuments<TextDocument>
+    documentIndexer: DocumentIndexer
+    workspaceIndexer: WorkspaceIndexer
+    pathSynchronizer: PathSynchronizer
+    pathResolver: PathResolver
+    indexer: Indexer
+    wsState: WorkspaceIndexState
+    pathEpoch: number
+    resolveMap: Map<string, PathResolutionResult>
+    customResolver?: (expr: string, contextUri: string, scopeKey: string) => Promise<PathResolutionResult> | PathResolutionResult
+    deps: CrossFileReferencesDependencies
+    addFile: (uri: string, raw: CodeInfo, source: string, options?: { open?: boolean, eligible?: boolean, version?: number }) => string
+    query: (uri: string, line: number, character: number, includeDeclaration?: boolean) => Promise<ReferencesWithStatusResult>
+}
+
+function createHarness (): Harness {
+    const fileInfoIndex = new FileInfoIndex()
+    const openDocs = new Map<string, TextDocument>()
+    const eligibleFileKeys = new Set<string>()
+    const resolveMap = new Map<string, PathResolutionResult>()
+
+    const wsState: WorkspaceIndexState = {
+        state: 'complete',
+        epoch: 1,
+        eligibleFileKeys,
+        failedFiles: [],
+        skippedFiles: []
+    }
+
+    const harness: Harness = {
+        fileInfoIndex,
+        openDocs,
+        documentManager: null as unknown as TextDocuments<TextDocument>,
+        documentIndexer: null as unknown as DocumentIndexer,
+        workspaceIndexer: null as unknown as WorkspaceIndexer,
+        pathSynchronizer: null as unknown as PathSynchronizer,
+        pathResolver: null as unknown as PathResolver,
+        indexer: null as unknown as Indexer,
+        wsState,
+        pathEpoch: 1,
+        resolveMap,
+        deps: null as unknown as CrossFileReferencesDependencies,
+        addFile: (uri, raw, source, options = {}) => {
+            const canonicalUri = toCanonicalFileUri(uri)
+            const key = canonicalFileKey(canonicalUri)
+            if (options.open !== false) {
+                const ver = options.version ?? 1
+                const doc = TextDocument.create(canonicalUri, 'matlab', ver, source)
+                openDocs.set(key, doc)
+                const tok = fileInfoIndex.markDocumentOpen(canonicalUri, ver)
+                fileInfoIndex.commitCodeInfo(canonicalUri, raw, tok, source)
+            } else {
+                const tok = fileInfoIndex.beginDiskIndex(canonicalUri)
+                assert.ok(tok != null)
+                fileInfoIndex.commitCodeInfo(canonicalUri, raw, tok, source)
+            }
+            if (options.eligible !== false) {
+                eligibleFileKeys.add(key)
+            }
+            return canonicalUri
+        },
+        query: async (uri, line, character, includeDeclaration = true) => {
+            return await findCrossFileReferences(
+                uri,
+                Position.create(line, character),
+                includeDeclaration,
+                harness.deps
+            )
+        }
+    }
+
+    harness.documentManager = {
+        get: (u: string) => openDocs.get(canonicalFileKey(u)),
+        all: () => Array.from(openDocs.values())
+    } as unknown as TextDocuments<TextDocument>
+
+    harness.documentIndexer = {
+        ensureDocumentIndexIsUpdated: sinon.stub().resolves(true),
+        ensureAllOpenDocumentsIndexed: sinon.stub().resolves(true)
+    } as unknown as DocumentIndexer
+
+    harness.workspaceIndexer = {
+        ensureWorkspaceIndexed: sinon.stub().callsFake(async () => ({
+            ...harness.wsState,
+            eligibleFileKeys: new Set(harness.wsState.eligibleFileKeys),
+            failedFiles: [...harness.wsState.failedFiles],
+            skippedFiles: [...harness.wsState.skippedFiles]
+        })),
+        getState: sinon.stub().callsFake(() => ({
+            ...harness.wsState,
+            eligibleFileKeys: new Set(harness.wsState.eligibleFileKeys),
+            failedFiles: [...harness.wsState.failedFiles],
+            skippedFiles: [...harness.wsState.skippedFiles]
+        }))
+    } as unknown as WorkspaceIndexer
+
+    harness.pathSynchronizer = {
+        ensurePathReady: sinon.stub().callsFake(async () => harness.pathEpoch),
+        getPathEpoch: sinon.stub().callsFake(() => harness.pathEpoch)
+    } as unknown as PathSynchronizer
+
+    harness.pathResolver = {
+        resolvePathDetailed: sinon.stub().callsFake(async (expr: string, contextUri: string, scopeKey = '') => {
+            if (harness.customResolver != null) {
+                return await harness.customResolver(expr, contextUri, scopeKey)
+            }
+            const contextSpecific = resolveMap.get(`${canonicalFileKey(contextUri)}|${expr}`)
+            if (contextSpecific != null) {
+                return contextSpecific
+            }
+            const globalHit = resolveMap.get(expr)
+            if (globalHit != null) {
+                return globalHit
+            }
+            return { status: 'not_found' as const }
+        })
+    } as unknown as PathResolver
+
+    harness.indexer = {
+        indexFile: sinon.stub().resolves()
+    } as unknown as Indexer
+
+    harness.deps = {
+        fileInfoIndex,
+        documentManager: harness.documentManager,
+        documentIndexer: harness.documentIndexer,
+        workspaceIndexer: harness.workspaceIndexer,
+        pathSynchronizer: harness.pathSynchronizer,
+        pathResolver: harness.pathResolver,
+        indexer: harness.indexer,
+        requestType: RequestType.References
+    }
+
+    return harness
+}
+
+function resolved (uri: string): PathResolutionResult {
+    const canonicalUri = toCanonicalFileUri(uri)
+    return {
+        status: 'resolved',
+        uri: canonicalUri,
+        canonicalKey: canonicalFileKey(canonicalUri),
+        fsPath: `/nonexistent_mock_path/${canonicalFileKey(canonicalUri)}`
+    }
+}
+
+describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
+    beforeEach(() => {
+        ClientConnection._setConnection(getMockConnection())
+        sinon.stub(ConfigurationManager, 'getConfiguration').resolves({
+            installPath: '',
+            matlabConnectionTiming: ConnectionTiming.Never,
+            indexWorkspace: true,
+            ignoredPaths: [],
+            telemetry: false,
+            maxFileSizeForAnalysis: 0,
+            signIn: false,
+            prewarmGraphics: false,
+            defaultEditor: false
+        } as Settings)
+    })
+
+    afterEach(() => {
+        sinon.restore()
+        ClientConnection._clearConnection()
+    })
+
+    it('finds exact cross-file references for primary functions, +package functions, named handles, and @() callbacks from both declaration and usage sites', async () => {
+        const h = createHarness()
+
+        const genSrc = 'function batch = generateJammerBatch(cfg)\n    batch = cfg;\nend\n'
+        const genUri = h.addFile(
+            'file:///repo/matlab/src/+aa/generateJammerBatch.m',
+            makeCodeInfo({
+                package: 'aa',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('generateJammerBatch', [0, 17, 0, 36], [0, 0, 2, 3])]
+                }
+            }),
+            genSrc
+        )
+
+        const callerSrc = [
+            'function testJammer(tc)',
+            '    b = aa.generateJammerBatch(cfg);',
+            '    h = @aa.generateJammerBatch;',
+            '    verifyError(tc, @() aa.generateJammerBatch(bad), "err");',
+            '    f = @(z) aa.generateJammerBatch(z);',
+            'end'
+        ].join('\n')
+        const callerUri = h.addFile(
+            'file:///repo/matlab/tests/TestJammerGenerator.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('testJammer', [0, 9, 0, 19], [0, 0, 5, 3], {
+                        functionOrUnboundReferences: [
+                            makeRef(1, 8, 'aa.generateJammerBatch'),
+                            makeRef(2, 9, 'aa.generateJammerBatch'),
+                            makeRef(3, 24, 'aa.generateJammerBatch'),
+                            makeRef(4, 13, 'aa.generateJammerBatch')
+                        ]
+                    })]
+                }
+            }),
+            callerSrc
+        )
+
+        h.resolveMap.set('aa.generateJammerBatch', resolved(genUri))
+
+        const expectedAll = [
+            Location.create(genUri, r([0, 17, 0, 36])),
+            Location.create(callerUri, r([1, 11, 1, 30])),
+            Location.create(callerUri, r([2, 12, 2, 31])),
+            Location.create(callerUri, r([3, 27, 3, 46])),
+            Location.create(callerUri, r([4, 16, 4, 35]))
+        ]
+
+        // 1. Declaration-site query (includeDeclaration=true)
+        const fromDecl = await h.query(genUri, 0, 20, true)
+        assert.strictEqual(fromDecl.status, 'complete')
+        assert.strictEqual(fromDecl.symbolScope, 'workspace')
+        assert.deepStrictEqual(fromDecl.locations, expectedAll)
+
+        // 2. Usage-site query inside `@(z)` callback (includeDeclaration=false)
+        const fromUsage = await h.query(callerUri, 4, 20, false)
+        assert.strictEqual(fromUsage.status, 'complete')
+        assert.strictEqual(fromUsage.symbolScope, 'workspace')
+        assert.strictEqual(fromUsage.locations.length, 4)
+        assert.deepStrictEqual(fromUsage.locations, expectedAll.slice(1))
+
+        // 3. Cursor on `@(z)` lambda param `z` itself -> unsupported (strictly target-specific)
+        const fromLambdaParam = await h.query(callerUri, 4, 10, true)
+        assert.strictEqual(fromLambdaParam.status, 'unsupported')
+        assert.strictEqual(fromLambdaParam.symbolScope, 'file')
+        assert.match(fromLambdaParam.reason ?? '', /lambda parameter "z"/i)
+
+        // 4. Cursor on package namespace segment `aa` -> unsupported
+        const fromPkgSegment = await h.query(callerUri, 1, 9, true)
+        assert.strictEqual(fromPkgSegment.status, 'unsupported')
+        assert.match(fromPkgSegment.reason ?? '', /package namespace/i)
+    })
+
+    it('handles classdef/constructor normalization and removes BOTH classdef and constructor when includeDeclaration=false', async () => {
+        const h = createHarness()
+
+        const calcSrc = [
+            'classdef Calculator',
+            '    methods',
+            '        function obj = Calculator()',
+            '        end',
+            '    end',
+            '    methods (Static)',
+            '        function y = power(a, b)',
+            '            y = a ^ b;',
+            '        end',
+            '    end',
+            'end'
+        ].join('\n')
+        const calcUri = h.addFile(
+            'file:///repo/Calculator.m',
+            makeCodeInfo({
+                hasClassInfo: true,
+                classReferences: [{ name: 'Calculator', range: [0, 9, 0, 19] }],
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'Calculator', range: [0, 9, 0, 19] },
+                        range: [0, 0, 10, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [
+                            { name: 'methods', range: [1, 4, 4, 7] },
+                            { name: 'methods (Static)', range: [5, 4, 9, 7] }
+                        ],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('Calculator', [2, 23, 2, 33], [2, 8, 3, 11], { isConstructor: true, outputArgs: ['obj'] }),
+                            makeFn('power', [6, 21, 6, 26], [6, 8, 8, 11], { isStaticMethod: true })
+                        ]
+                    }
+                }
+            }),
+            calcSrc
+        )
+
+        const mainSrc = [
+            'calc = Calculator();',
+            'p = Calculator.power(2, 3);'
+        ].join('\n')
+        const mainUri = h.addFile(
+            'file:///repo/main.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    functionOrUnboundReferences: [
+                        makeRef(0, 7, 'Calculator'),
+                        makeRef(1, 4, 'Calculator.power')
+                    ]
+                }
+            }),
+            mainSrc
+        )
+
+        h.resolveMap.set('Calculator', resolved(calcUri))
+        h.resolveMap.set('Calculator.power', resolved(calcUri))
+
+        // Query from classdef, from constructor, and from usage site -> identical canonical results!
+        const fromClassdef = await h.query(calcUri, 0, 12, true)
+        const fromCtor = await h.query(calcUri, 2, 26, true)
+        const fromUsage = await h.query(mainUri, 0, 10, true)
+
+        const expectedWithDecl = [
+            Location.create(calcUri, r([0, 9, 0, 19])),
+            Location.create(calcUri, r([2, 23, 2, 33])),
+            Location.create(mainUri, r([0, 7, 0, 17])),
+            Location.create(mainUri, r([1, 4, 1, 14]))
+        ]
+        assert.strictEqual(fromClassdef.status, 'complete')
+        assert.deepStrictEqual(fromClassdef.locations, expectedWithDecl)
+        assert.deepStrictEqual(fromCtor.locations, expectedWithDecl)
+        assert.deepStrictEqual(fromUsage.locations, expectedWithDecl)
+
+        // includeDeclaration=false MUST remove BOTH classdef AND constructor
+        const withoutDecl = await h.query(calcUri, 0, 12, false)
+        assert.strictEqual(withoutDecl.status, 'complete')
+        assert.deepStrictEqual(withoutDecl.locations, [
+            Location.create(mainUri, r([0, 7, 0, 17])),
+            Location.create(mainUri, r([1, 4, 1, 14]))
+        ])
+    })
+
+    it('recovers static methods across classReferences, @handles, whitespace dots, multiline continuations, and @ClassFolder prototype+implementation', async () => {
+        const h = createHarness()
+
+        const classFolder = '/repo/@LocalClass'
+        const classdefSrc = [
+            'classdef LocalClass',
+            '    methods (Static)',
+            '        y = staticMethod(x)',
+            '        function selfCall()',
+            '            LocalClass.staticMethod(1);',
+            '            h = @LocalClass.staticMethod;',
+            '        end',
+            '    end',
+            'end'
+        ].join('\n')
+        const classdefUri = h.addFile(
+            'file:///repo/@LocalClass/LocalClass.m',
+            makeCodeInfo({
+                hasClassInfo: true,
+                classDefFolder: classFolder,
+                classReferences: [
+                    { name: 'LocalClass', range: [0, 9, 0, 19] },
+                    // ComputeCodeData drops `.staticMethod` when LocalClass is in classReferences!
+                    { name: 'LocalClass', range: [4, 12, 4, 22] },
+                    { name: 'LocalClass', range: [5, 17, 5, 27] }
+                ],
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'LocalClass', range: [0, 9, 0, 19] },
+                        range: [0, 0, 8, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [{ name: 'methods (Static)', range: [1, 4, 7, 7] }],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('staticMethod', [2, 12, 2, 24], [2, 8, 2, 27], { isPrototype: true, isStaticMethod: true }),
+                            makeFn('selfCall', [3, 17, 3, 25], [3, 8, 6, 11], { isStaticMethod: true })
+                        ]
+                    }
+                }
+            }),
+            classdefSrc
+        )
+
+        const implSrc = 'function y = staticMethod(x)\n    y = x + 1;\nend\n'
+        const implUri = h.addFile(
+            'file:///repo/@LocalClass/staticMethod.m',
+            makeCodeInfo({
+                hasClassInfo: true,
+                classDefFolder: classFolder,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('staticMethod', [0, 13, 0, 25], [0, 0, 2, 3], { isStaticMethod: true })
+                    ]
+                }
+            }),
+            implSrc
+        )
+
+        // Typed caller (`LocalClass` in classReferences) + whitespace dot + multiline `...` dot
+        const callerSrc = [
+            'function useLocal(p)',
+            '    arguments; p (1,1) LocalClass; end',
+            '    h = @LocalClass.staticMethod;',
+            '    a = LocalClass . staticMethod(2);',
+            '    b = LocalClass ...',
+            '        .staticMethod(3);',
+            'end'
+        ].join('\n')
+        const callerUri = h.addFile(
+            'file:///repo/useLocal.m',
+            makeCodeInfo({
+                classReferences: [
+                    { name: 'LocalClass', range: [1, 23, 1, 33] },
+                    // Handle dropped `.staticMethod` because LocalClass is in classReferences
+                    { name: 'LocalClass', range: [2, 9, 2, 19] }
+                ],
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('useLocal', [0, 9, 0, 17], [0, 0, 6, 3], {
+                        functionOrUnboundReferences: [
+                            // Whitespace/continuation before `.` drops `.staticMethod` in computeCodeData
+                            makeRef(3, 8, 'LocalClass'),
+                            makeRef(4, 8, 'LocalClass')
+                        ]
+                    })]
+                }
+            }),
+            callerSrc
+        )
+
+        // Phase 0 R3 behavior: 'LocalClass.staticMethod' returns not_found for @ClassFolder, 'LocalClass' returns @LocalClass/LocalClass.m
+        h.resolveMap.set('LocalClass', resolved(classdefUri))
+
+        const expectedAll = [
+            Location.create(classdefUri, r([2, 12, 2, 24])), // prototype
+            Location.create(classdefUri, r([4, 23, 4, 35])), // in-class self-call recovered from classReferences
+            Location.create(classdefUri, r([5, 28, 5, 40])), // in-class @handle recovered from classReferences
+            Location.create(implUri, r([0, 13, 0, 25])),     // supplementary @Class implementation
+            Location.create(callerUri, r([2, 20, 2, 32])),   // external @handle recovered from classReferences
+            Location.create(callerUri, r([3, 21, 3, 33])),   // whitespace before `.`
+            Location.create(callerUri, r([5, 9, 5, 21]))     // multiline `...` continuation
+        ]
+
+        // Query from prototype, from supplementary implementation, AND from recovered external @handle usage!
+        const fromProto = await h.query(classdefUri, 2, 15, true)
+        const fromImpl = await h.query(implUri, 0, 16, true)
+        const fromHandleUsage = await h.query(callerUri, 2, 24, true)
+        const fromWsUsage = await h.query(callerUri, 3, 25, true)
+
+        assert.strictEqual(fromProto.status, 'complete')
+        assert.deepStrictEqual(fromProto.locations, expectedAll)
+        assert.deepStrictEqual(fromImpl.locations, expectedAll)
+        assert.deepStrictEqual(fromHandleUsage.locations, expectedAll)
+        assert.deepStrictEqual(fromWsUsage.locations, expectedAll)
+
+        // includeDeclaration=false removes BOTH prototype AND implementation!
+        const withoutDecl = await h.query(implUri, 0, 16, false)
+        assert.strictEqual(withoutDecl.status, 'complete')
+        assert.strictEqual(withoutDecl.locations.length, 5)
+        assert.deepStrictEqual(withoutDecl.locations, [
+            Location.create(classdefUri, r([4, 23, 4, 35])),
+            Location.create(classdefUri, r([5, 28, 5, 40])),
+            Location.create(callerUri, r([2, 20, 2, 32])),
+            Location.create(callerUri, r([3, 21, 3, 33])),
+            Location.create(callerUri, r([5, 9, 5, 21]))
+        ])
+    })
+
+    it('resolves scoped imports independently across same-directory files, honors clear import, and downgrades conditional/functional/nested imports to partial', async () => {
+        const h = createHarness()
+
+        const fnAUri = h.addFile(
+            'file:///repo/+pkgA/sharedFn.m',
+            makeCodeInfo({
+                package: 'pkgA',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('sharedFn', [0, 9, 0, 17], [0, 0, 1, 3])]
+                }
+            }),
+            'function sharedFn()\nend\n'
+        )
+        const fnBUri = h.addFile(
+            'file:///repo/+pkgB/sharedFn.m',
+            makeCodeInfo({
+                package: 'pkgB',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('sharedFn', [0, 9, 0, 17], [0, 0, 1, 3])]
+                }
+            }),
+            'function sharedFn()\nend\n'
+        )
+
+        // callerA: exact import + clear import
+        const callerASrc = [
+            'function callerA()',
+            '    import pkgA.sharedFn',
+            '    sharedFn();',
+            '    clear import',
+            '    sharedFn();',
+            'end'
+        ].join('\n')
+        const callerAUri = h.addFile(
+            'file:///repo/dir/callerA.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('callerA', [0, 9, 0, 16], [0, 0, 5, 3], {
+                        functionOrUnboundReferences: [
+                            makeRef(1, 4, 'import'),
+                            makeRef(2, 4, 'sharedFn'),
+                            makeRef(3, 4, 'clear'),
+                            makeRef(4, 4, 'sharedFn')
+                        ]
+                    })]
+                }
+            }),
+            callerASrc
+        )
+
+        // callerB in the SAME directory: wildcard import pkgB.*
+        const callerBSrc = [
+            'function callerB()',
+            '    import pkgB.*',
+            '    sharedFn();',
+            'end'
+        ].join('\n')
+        const callerBUri = h.addFile(
+            'file:///repo/dir/callerB.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('callerB', [0, 9, 0, 16], [0, 0, 3, 3], {
+                        functionOrUnboundReferences: [
+                            makeRef(1, 4, 'import'),
+                            makeRef(2, 4, 'sharedFn')
+                        ]
+                    })]
+                }
+            }),
+            callerBSrc
+        )
+
+        h.resolveMap.set('pkgA.sharedFn', resolved(fnAUri))
+        h.resolveMap.set('pkgB.sharedFn', resolved(fnBUri))
+
+        // pkgA.sharedFn matches callerA line 2 (NOT line 4 after clear import, NOT callerB!)
+        const resA = await h.query(fnAUri, 0, 12, true)
+        assert.strictEqual(resA.status, 'complete')
+        assert.deepStrictEqual(resA.locations, [
+            Location.create(fnAUri, r([0, 9, 0, 17])),
+            Location.create(callerAUri, r([2, 4, 2, 12]))
+        ])
+
+        // Usage-site query on imported bare `sharedFn()` in callerB resolves to pkgB.sharedFn!
+        const resBFromUsage = await h.query(callerBUri, 2, 6, true)
+        assert.strictEqual(resBFromUsage.status, 'complete')
+        assert.deepStrictEqual(resBFromUsage.locations, [
+            Location.create(fnBUri, r([0, 9, 0, 17])),
+            Location.create(callerBUri, r([2, 4, 2, 12]))
+        ])
+
+        // Adding a file with conditional import of pkgA.sharedFn MUST downgrade to partial (never complete)
+        const condSrc = [
+            'function condCaller(flag)',
+            '    if flag',
+            '        import pkgA.sharedFn',
+            '    end',
+            '    sharedFn();',
+            'end'
+        ].join('\n')
+        const condUri = h.addFile(
+            'file:///repo/dir/condCaller.m',
+            makeCodeInfo({
+                conditionalBlocks: [
+                    { range: [1, 4, 3, 7], startKeywordRange: [1, 4, 1, 6], endKeywordRange: [3, 4, 3, 7], middleKeywordRanges: [] }
+                ],
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('condCaller', [0, 9, 0, 19], [0, 0, 5, 3], {
+                        functionOrUnboundReferences: [
+                            makeRef(2, 8, 'import'),
+                            makeRef(4, 4, 'sharedFn')
+                        ]
+                    })]
+                }
+            }),
+            condSrc
+        )
+
+        const resACond = await h.query(fnAUri, 0, 12, true)
+        assert.strictEqual(resACond.status, 'partial')
+        assert.ok((resACond.unresolvedCandidates ?? []).some(u => canonicalFileKey(u.uri) === canonicalFileKey(condUri)))
+    })
+
+    it('respects local function shadowing and MATLAB path precedence across same-named targets', async () => {
+        const h = createHarness()
+
+        const root1DupUri = h.addFile(
+            'file:///repo/root1/dupFn.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('dupFn', [0, 9, 0, 14], [0, 0, 1, 3])]
+                }
+            }),
+            'function dupFn()\nend\n'
+        )
+        const root2DupUri = h.addFile(
+            'file:///repo/root2/dupFn.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('dupFn', [0, 9, 0, 14], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'dupFn')]
+                    })]
+                }
+            }),
+            'function dupFn()\n    dupFn();\nend\n'
+        )
+        const shadowedCallerUri = h.addFile(
+            'file:///repo/shadowedCaller.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('shadowedCaller', [0, 9, 0, 23], [0, 0, 2, 3], {
+                            functionOrUnboundReferences: [makeRef(1, 4, 'dupFn')]
+                        }),
+                        makeFn('dupFn', [3, 9, 3, 14], [3, 0, 4, 3], { isPublic: false })
+                    ]
+                }
+            }),
+            'function shadowedCaller()\n    dupFn();\nend\nfunction dupFn()\nend\n'
+        )
+        const normalCallerUri = h.addFile(
+            'file:///repo/root2/caller.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('caller', [0, 9, 0, 15], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'dupFn')]
+                    })]
+                }
+            }),
+            'function caller()\n    dupFn();\nend\n'
+        )
+
+        // Path precedence: root1/dupFn.m shadows root2/dupFn.m even for root2/caller.m
+        h.resolveMap.set('dupFn', resolved(root1DupUri))
+
+        const resRoot1 = await h.query(root1DupUri, 0, 11, true)
+        assert.strictEqual(resRoot1.status, 'complete')
+        assert.deepStrictEqual(resRoot1.locations, [
+            Location.create(root1DupUri, r([0, 9, 0, 14])),
+            Location.create(normalCallerUri, r([1, 4, 1, 9]))
+        ])
+
+        // root2/dupFn.m gets its own recursive self-call, NOT normalCaller (resolved to root1), NOT shadowedCaller (local helper)
+        const resRoot2 = await h.query(root2DupUri, 0, 11, true)
+        assert.strictEqual(resRoot2.status, 'complete')
+        assert.deepStrictEqual(resRoot2.locations, [
+            Location.create(root2DupUri, r([0, 9, 0, 14])),
+            Location.create(root2DupUri, r([1, 4, 1, 9]))
+        ])
+
+        // Local helper dupFn in shadowedCaller stays strictly file-scoped & complete
+        const resLocalHelper = await h.query(shadowedCallerUri, 3, 11, true)
+        assert.strictEqual(resLocalHelper.status, 'complete')
+        assert.strictEqual(resLocalHelper.symbolScope, 'file')
+        assert.deepStrictEqual(resLocalHelper.locations, [
+            Location.create(shadowedCallerUri, r([1, 4, 1, 9])),
+            Location.create(shadowedCallerUri, r([3, 9, 3, 14]))
+        ])
+    })
+
+    it('downgrades ALL unresolved candidate categories to partial and throws InternalError on PathResolver error', async () => {
+        const h = createHarness()
+
+        const fnUri = h.addFile(
+            'file:///repo/+aa/myFunc.m',
+            makeCodeInfo({
+                package: 'aa',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('myFunc', [0, 9, 0, 15], [0, 0, 1, 3])]
+                }
+            }),
+            'function myFunc()\nend\n'
+        )
+        const unqualFnUri = h.addFile(
+            'file:///repo/topFunc.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('topFunc', [0, 9, 0, 16], [0, 0, 1, 3])]
+                }
+            }),
+            'function topFunc()\nend\n'
+        )
+        const clsUri = h.addFile(
+            'file:///repo/MyCls.m',
+            makeCodeInfo({
+                hasClassInfo: true,
+                classReferences: [{ name: 'MyCls', range: [0, 9, 0, 14] }],
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'MyCls', range: [0, 9, 0, 14] },
+                        range: [0, 0, 4, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [{ name: 'methods (Static)', range: [1, 4, 3, 7] }],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [makeFn('run', [2, 17, 2, 20], [2, 8, 2, 24], { isStaticMethod: true })]
+                    }
+                }
+            }),
+            'classdef MyCls\n    methods (Static)\n        function run(); end\n    end\nend\n'
+        )
+
+        const callerSrc = [
+            'function missCaller()',
+            '    import aa.*',
+            '    aa.myFunc();',
+            '    myFunc();',
+            '    topFunc();',
+            '    MyCls.run();',
+            'end'
+        ].join('\n')
+        h.addFile(
+            'file:///repo/missCaller.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('missCaller', [0, 9, 0, 19], [0, 0, 6, 3], {
+                        functionOrUnboundReferences: [
+                            makeRef(1, 4, 'import'),
+                            makeRef(2, 4, 'aa.myFunc'),
+                            makeRef(3, 4, 'myFunc'),
+                            makeRef(4, 4, 'topFunc'),
+                            makeRef(5, 4, 'MyCls.run')
+                        ]
+                    })]
+                }
+            }),
+            callerSrc
+        )
+
+        // All PathResolver calls return not_found -> every category MUST downgrade to partial!
+        const qualifiedAndImportMiss = await h.query(fnUri, 0, 11, true)
+        assert.strictEqual(qualifiedAndImportMiss.status, 'partial')
+        assert.strictEqual(qualifiedAndImportMiss.unresolvedCandidates?.length, 2)
+
+        const unqualMiss = await h.query(unqualFnUri, 0, 11, true)
+        assert.strictEqual(unqualMiss.status, 'partial')
+        assert.strictEqual(unqualMiss.unresolvedCandidates?.length, 1)
+
+        const staticMiss = await h.query(clsUri, 2, 18, true)
+        assert.strictEqual(staticMiss.status, 'partial')
+        assert.strictEqual(staticMiss.unresolvedCandidates?.length, 1)
+
+        // Genuine PathResolver error MUST throw InternalError
+        h.customResolver = () => ({ status: 'error', message: 'MATLAB:cd:NonExistentFolder' })
+        await assert.rejects(
+            async () => { await h.query(unqualFnUri, 0, 11, true) },
+            (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InternalError
+        )
+    })
+
+    it('classifies public instance methods, constant/public properties, enums, private/ folder functions, and untyped obj.member as unsupported, while keeping private class members complete', async () => {
+        const h = createHarness()
+
+        const clsSrc = [
+            'classdef Probe',
+            '    properties (Constant)',
+            '        CONST_A = 1',
+            '    end',
+            '    properties (Constant = false, Access = private)',
+            '        PrivMut = 2',
+            '    end',
+            '    properties (Constant = false)',
+            '        PubMut = 3',
+            '    end',
+            '    enumeration',
+            '        Red',
+            '    end',
+            '    methods',
+            '        function add(obj, x)',
+            '            obj.updateState(x);',
+            '            y = obj.PrivMut;',
+            '        end',
+            '    end',
+            '    methods (Access = private)',
+            '        function updateState(obj, x)',
+            '        end',
+            '    end',
+            'end'
+        ].join('\n')
+        const clsUri = h.addFile(
+            'file:///repo/Probe.m',
+            makeCodeInfo({
+                hasClassInfo: true,
+                classReferences: [{ name: 'Probe', range: [0, 9, 0, 14] }],
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'Probe', range: [0, 9, 0, 14] },
+                        range: [0, 0, 23, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [
+                            { name: 'properties (Constant)', range: [1, 4, 3, 7] },
+                            { name: 'properties (Constant = false, Access = private)', range: [4, 4, 6, 7] },
+                            { name: 'properties (Constant = false)', range: [7, 4, 9, 7] }
+                        ],
+                        enumerationsBlocks: [{ name: 'enumeration', range: [10, 4, 12, 7] }],
+                        methodsBlocks: [
+                            { name: 'methods', range: [13, 4, 18, 7] },
+                            { name: 'methods (Access = private)', range: [19, 4, 22, 7] }
+                        ],
+                        eventsBlocks: [],
+                        properties: [
+                            { name: 'CONST_A', range: [2, 8, 2, 15], isPublic: true },
+                            { name: 'PrivMut', range: [5, 8, 5, 15], isPublic: false },
+                            { name: 'PubMut', range: [8, 8, 8, 14], isPublic: true }
+                        ],
+                        enumerations: [
+                            { name: 'Red', range: [11, 8, 11, 11], isPublic: true }
+                        ],
+                        nestedScopes: [
+                            makeFn('add', [14, 17, 14, 20], [14, 8, 17, 11], {
+                                isPublic: true,
+                                inputArgs: ['obj', 'x'],
+                                variableReferences: [
+                                    makeVar(15, 12, 'obj.updateState'),
+                                    makeVar(16, 16, 'obj.PrivMut')
+                                ]
+                            }),
+                            makeFn('updateState', [20, 17, 20, 28], [20, 8, 21, 11], {
+                                isPublic: false,
+                                inputArgs: ['obj', 'x']
+                            })
+                        ]
+                    }
+                }
+            }),
+            clsSrc
+        )
+
+        const privUri = h.addFile(
+            'file:///repo/parent/private/secretHelper.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('secretHelper', [0, 9, 0, 21], [0, 0, 1, 3])]
+                }
+            }),
+            'function secretHelper()\nend\n'
+        )
+
+        const extCallerUri = h.addFile(
+            'file:///repo/parent/useAll.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [makeVar(0, 0, 'calc')],
+                    variableReferences: [makeVar(0, 0, 'calc'), makeVar(1, 0, 'calc.add')],
+                    functionOrUnboundReferences: [makeRef(2, 0, 'secretHelper')],
+                    globals: [],
+                    functionScopes: []
+                }
+            }),
+            'calc = Probe();\ncalc.add(1);\nsecretHelper();\n'
+        )
+
+        h.resolveMap.set('secretHelper', resolved(privUri))
+
+        // Unsupported targets:
+        assert.strictEqual((await h.query(clsUri, 2, 10)).status, 'unsupported')        // CONST_A
+        assert.strictEqual((await h.query(clsUri, 8, 10)).status, 'unsupported')        // PubMut (Constant = false, public)
+        assert.strictEqual((await h.query(clsUri, 11, 9)).status, 'unsupported')        // ColorEnum Red
+        assert.strictEqual((await h.query(clsUri, 14, 18)).status, 'unsupported')       // public instance method add
+        assert.strictEqual((await h.query(extCallerUri, 1, 6)).status, 'unsupported')   // untyped calc.add
+        assert.strictEqual((await h.query(privUri, 0, 12)).status, 'unsupported')       // private/ folder decl
+        assert.strictEqual((await h.query(extCallerUri, 2, 4)).status, 'unsupported')   // private/ folder caller
+
+        // Supported class-private targets -> complete & symbolScope === 'class'
+        const privPropRes = await h.query(clsUri, 5, 10)
+        assert.strictEqual(privPropRes.status, 'complete')
+        assert.strictEqual(privPropRes.symbolScope, 'class')
+        assert.strictEqual(privPropRes.locations.length, 2)
+
+        const privMethodRes = await h.query(clsUri, 20, 20)
+        assert.strictEqual(privMethodRes.status, 'complete')
+        assert.strictEqual(privMethodRes.symbolScope, 'class')
+        assert.strictEqual(privMethodRes.locations.length, 2)
+    })
+
+    it('flushes all open documents, retries once on mid-query snapshot mutation, throws ContentModified on repeated mutation, and keeps RenameSymbolProvider file-scoped', async () => {
+        const h = createHarness()
+
+        const fnUri = h.addFile(
+            'file:///repo/targetFn.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('targetFn', [0, 9, 0, 17], [0, 0, 1, 3])]
+                }
+            }),
+            'function targetFn()\nend\n'
+        )
+        const otherOpenUri = h.addFile(
+            'file:///repo/otherOpen.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [makeRef(0, 0, 'targetFn')],
+                    globals: [],
+                    functionScopes: []
+                }
+            }),
+            'targetFn();\n'
+        )
+        h.resolveMap.set('targetFn', resolved(fnUri))
+
+        // 1. Single mid-query workspaceEpoch bump -> retries once and succeeds cleanly
+        let resolveCall = 0
+        h.customResolver = () => {
+            resolveCall += 1
+            if (resolveCall === 1) {
+                h.wsState.epoch += 1
+            }
+            return resolved(fnUri)
+        }
+        const retryOk = await h.query(fnUri, 0, 11, true)
+        assert.strictEqual(retryOk.status, 'complete')
+        assert.strictEqual((h.documentIndexer.ensureAllOpenDocumentsIndexed as sinon.SinonStub).callCount, 2)
+        assert.strictEqual(retryOk.locations.length, 2)
+
+        // 2. Continuous mid-query mutation across both attempts -> throws ContentModified
+        h.customResolver = () => {
+            h.pathEpoch += 1
+            return resolved(fnUri)
+        }
+        await assert.rejects(
+            async () => { await h.query(fnUri, 0, 11, true) },
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+        )
+
+        // 3. Target outside eligible workspace files -> unsupported
+        h.customResolver = undefined
+        h.wsState.eligibleFileKeys.delete(canonicalFileKey(fnUri))
+        const outsideRes = await h.query(fnUri, 0, 11, true)
+        assert.strictEqual(outsideRes.status, 'unsupported')
+        assert.match(outsideRes.reason ?? '', /outside the indexed workspace/i)
+        h.wsState.eligibleFileKeys.add(canonicalFileKey(fnUri))
+
+        // 4. RenameSymbolProvider stays strictly file/@Class-scoped (does NOT edit otherOpen.m!)
+        const lifecycleManager = new MatlabLifecycleManager()
+        sinon.stub(lifecycleManager, 'getMatlabConnection').resolves({} as MatlabConnection)
+        const renameProvider = new RenameSymbolProvider(lifecycleManager, h.documentIndexer, h.fileInfoIndex)
+        const edit = await renameProvider.handleRenameRequest(
+            {
+                textDocument: { uri: fnUri },
+                position: Position.create(0, 11),
+                newName: 'renamedFn'
+            },
+            h.documentManager
+        )
+        assert.ok(edit?.changes != null)
+        assert.deepStrictEqual(Object.keys(edit.changes), [fnUri])
+        assert.ok(!(otherOpenUri in edit.changes))
+    })
+
+    it('downgrades chained/dynamic member access and nested-function imports to partial, supports imported & private static methods', async () => {
+        const h = createHarness()
+
+        const clsSrc = [
+            'classdef AdvCls',
+            '    methods (Static)',
+            '        function y = pubStatic(x)',
+            '            y = AdvCls.privStatic(x);',
+            '        end',
+            '    end',
+            '    methods (Static, Access = private)',
+            '        function y = privStatic(x)',
+            '            y = x + 1;',
+            '        end',
+            '    end',
+            'end'
+        ].join('\n')
+        const clsUri = h.addFile(
+            'file:///repo/+aa/+internal/AdvCls.m',
+            makeCodeInfo({
+                package: 'aa.internal',
+                hasClassInfo: true,
+                classReferences: [
+                    { name: 'AdvCls', range: [0, 9, 0, 15] },
+                    { name: 'AdvCls', range: [3, 16, 3, 22] }
+                ],
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'AdvCls', range: [0, 9, 0, 15] },
+                        range: [0, 0, 11, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [
+                            { name: 'methods (Static)', range: [1, 4, 5, 7] },
+                            { name: 'methods (Static, Access = private)', range: [6, 4, 10, 7] }
+                        ],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('pubStatic', [2, 21, 2, 30], [2, 8, 4, 11], { isStaticMethod: true, isPublic: true }),
+                            makeFn('privStatic', [7, 21, 7, 31], [7, 8, 9, 11], { isStaticMethod: true, isPublic: false })
+                        ]
+                    }
+                }
+            }),
+            clsSrc
+        )
+
+        // Caller with exact imported static method, imported class static call, AND chained/dynamic access
+        const impCallerSrc = [
+            'function impStaticCaller()',
+            '    import aa.internal.AdvCls.pubStatic',
+            '    pubStatic(1);',
+            'end',
+            'function impClassCaller()',
+            '    import aa.internal.*',
+            '    AdvCls.pubStatic(2);',
+            'end'
+        ].join('\n')
+        const impCallerUri = h.addFile(
+            'file:///repo/impStaticCaller.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('impStaticCaller', [0, 9, 0, 24], [0, 0, 3, 3], {
+                            functionOrUnboundReferences: [
+                                makeRef(1, 4, 'import'),
+                                makeRef(2, 4, 'pubStatic')
+                            ]
+                        }),
+                        makeFn('impClassCaller', [4, 9, 4, 23], [4, 0, 7, 3], {
+                            isPublic: false,
+                            functionOrUnboundReferences: [
+                                makeRef(5, 4, 'import'),
+                                makeRef(6, 4, 'AdvCls.pubStatic')
+                            ]
+                        })
+                    ]
+                }
+            }),
+            impCallerSrc
+        )
+
+        h.resolveMap.set('aa.internal.AdvCls', resolved(clsUri))
+
+        // 1. Imported static methods resolve cleanly as complete
+        const impRes = await h.query(clsUri, 2, 24, true)
+        assert.strictEqual(impRes.status, 'complete')
+        assert.deepStrictEqual(impRes.locations, [
+            Location.create(clsUri, r([2, 21, 2, 30])),
+            Location.create(impCallerUri, r([2, 4, 2, 13])),
+            Location.create(impCallerUri, r([6, 11, 6, 20]))
+        ])
+
+        // 2. Add chained indexing (`aa.internal.AdvCls.pubStatic(1).sub`) and dynamic access (`aa.internal.AdvCls.(k)`) -> partial
+        const chainSrc = [
+            'a = aa.internal.AdvCls.pubStatic(1).sub;',
+            'b = aa.internal.AdvCls.(k);'
+        ].join('\n')
+        const chainUri = h.addFile(
+            'file:///repo/chainCaller.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    functionOrUnboundReferences: [
+                        makeRef(0, 4, 'aa.internal.AdvCls.pubStatic'),
+                        makeRef(1, 4, 'aa.internal.AdvCls')
+                    ]
+                }
+            }),
+            chainSrc
+        )
+
+        const chainRes = await h.query(clsUri, 2, 24, true)
+        assert.strictEqual(chainRes.status, 'partial')
+        // Confirmed pubStatic in line 0 is included; dynamic .(k) on line 1 is NOT falsely included
+        assert.ok(chainRes.locations.some(loc =>
+            canonicalFileKey(loc.uri) === canonicalFileKey(chainUri) &&
+            loc.range.start.line === 0 && loc.range.start.character === 23
+        ))
+        assert.ok(!chainRes.locations.some(loc =>
+            canonicalFileKey(loc.uri) === canonicalFileKey(chainUri) &&
+            loc.range.start.line === 1
+        ))
+        assert.strictEqual(chainRes.unresolvedCandidates?.length, 2)
+
+        // 3. Nested-function import interaction conservatively downgrades to partial
+        const nestedSrc = [
+            'function outerWithImp()',
+            '    import aa.internal.AdvCls',
+            '    function inner()',
+            '        AdvCls.pubStatic(9);',
+            '    end',
+            'end'
+        ].join('\n')
+        const nestedUri = h.addFile(
+            'file:///repo/nestedImp.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('outerWithImp', [0, 9, 0, 21], [0, 0, 5, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'import')],
+                        nestedScopes: [makeFn('inner', [2, 13, 2, 18], [2, 4, 4, 7], {
+                            isPublic: false,
+                            functionOrUnboundReferences: [makeRef(3, 8, 'AdvCls.pubStatic')]
+                        })]
+                    })]
+                }
+            }),
+            nestedSrc
+        )
+        const nestedRes = await h.query(clsUri, 2, 24, true)
+        assert.strictEqual(nestedRes.status, 'partial')
+        assert.ok((nestedRes.unresolvedCandidates ?? []).some(u =>
+            canonicalFileKey(u.uri) === canonicalFileKey(nestedUri)
+        ))
+    })
+
+    it('finds private static method self-calls in class scope without workspace scan and rejects private/ callers across script, function, and package files', async () => {
+        const h = createHarness()
+
+        // Non-packaged class with private static method called via Class.privStatic() (dropped from classReferences!)
+        const privClsSrc = [
+            'classdef PrivStaticCls',
+            '    methods (Static)',
+            '        function y = pub(x)',
+            '            y = PrivStaticCls.privHelper(x);',
+            '        end',
+            '    end',
+            '    methods (Static, Access = private)',
+            '        function y = privHelper(x)',
+            '            y = x * 2;',
+            '        end',
+            '    end',
+            'end'
+        ].join('\n')
+        const privClsUri = h.addFile(
+            'file:///repo/PrivStaticCls.m',
+            makeCodeInfo({
+                hasClassInfo: true,
+                classReferences: [
+                    { name: 'PrivStaticCls', range: [0, 9, 0, 22] },
+                    { name: 'PrivStaticCls', range: [3, 16, 3, 29] }
+                ],
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'PrivStaticCls', range: [0, 9, 0, 22] },
+                        range: [0, 0, 11, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [
+                            { name: 'methods (Static)', range: [1, 4, 5, 7] },
+                            { name: 'methods (Static, Access = private)', range: [6, 4, 10, 7] }
+                        ],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('pub', [2, 21, 2, 24], [2, 8, 4, 11], { isStaticMethod: true, isPublic: true }),
+                            makeFn('privHelper', [7, 21, 7, 31], [7, 8, 9, 11], { isStaticMethod: true, isPublic: false })
+                        ]
+                    }
+                }
+            }),
+            privClsSrc
+        )
+
+        const privStaticFromDecl = await h.query(privClsUri, 7, 24, true)
+        assert.strictEqual(privStaticFromDecl.status, 'complete')
+        assert.strictEqual(privStaticFromDecl.symbolScope, 'class')
+        assert.deepStrictEqual(privStaticFromDecl.locations, [
+            Location.create(privClsUri, r([3, 30, 3, 40])),
+            Location.create(privClsUri, r([7, 21, 7, 31]))
+        ])
+
+        // Also query from recovered usage site `PrivStaticCls.privHelper` on line 3!
+        const privStaticFromUsage = await h.query(privClsUri, 3, 33, false)
+        assert.strictEqual(privStaticFromUsage.status, 'complete')
+        assert.strictEqual(privStaticFromUsage.symbolScope, 'class')
+        assert.deepStrictEqual(privStaticFromUsage.locations, [
+            Location.create(privClsUri, r([3, 30, 3, 40]))
+        ])
+
+        // private/ folder callers across script, function, and +package files -> all unsupported
+        const privFnUri = h.addFile(
+            'file:///repo/mod/private/privUtil.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('privUtil', [0, 9, 0, 17], [0, 0, 1, 3])]
+                }
+            }),
+            'function privUtil()\nend\n'
+        )
+        const scriptCallerUri = h.addFile(
+            'file:///repo/mod/scriptCaller.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [makeRef(0, 0, 'privUtil')],
+                    globals: [],
+                    functionScopes: []
+                }
+            }),
+            'privUtil();\n'
+        )
+        const fnCallerUri = h.addFile(
+            'file:///repo/mod/fnCaller.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('fnCaller', [0, 9, 0, 17], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'privUtil')]
+                    })]
+                }
+            }),
+            'function fnCaller()\n    privUtil();\nend\n'
+        )
+        const pkgPrivUri = h.addFile(
+            'file:///repo/+pkg/private/pkgPriv.m',
+            makeCodeInfo({
+                package: 'pkg',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('pkgPriv', [0, 9, 0, 16], [0, 0, 1, 3])]
+                }
+            }),
+            'function pkgPriv()\nend\n'
+        )
+        const pkgCallerUri = h.addFile(
+            'file:///repo/+pkg/pkgCaller.m',
+            makeCodeInfo({
+                package: 'pkg',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('pkgCaller', [0, 9, 0, 18], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'pkgPriv')]
+                    })]
+                }
+            }),
+            'function pkgCaller()\n    pkgPriv();\nend\n'
+        )
+        h.resolveMap.set('privUtil', resolved(privFnUri))
+        h.resolveMap.set('pkgPriv', resolved(pkgPrivUri))
+
+        assert.strictEqual((await h.query(scriptCallerUri, 0, 2)).status, 'unsupported')
+        assert.strictEqual((await h.query(fnCallerUri, 1, 6)).status, 'unsupported')
+        assert.strictEqual((await h.query(pkgCallerUri, 1, 6)).status, 'unsupported')
+    })
+
+    describe('Phase 2 Review Regressions (#1–#13)', () => {
+        it('does not falsely match unqualified same-package calls (verified illegal in MATLAB R2026b, #1)', async () => {
+            const h = createHarness()
+
+            // +pkg/b.m
+            const bUri = h.addFile(
+                'file:///repo/+pkg/b.m',
+                makeCodeInfo({
+                    package: 'pkg',
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('b', [0, 13, 0, 14], [0, 0, 2, 3])]
+                    }
+                }),
+                'function y = b()\n    y = 1;\nend\n'
+            )
+
+            // +pkg/a.m calls bare `b()` WITHOUT import (illegal in MATLAB; throws UndefinedFunction)
+            const aUri = h.addFile(
+                'file:///repo/+pkg/a.m',
+                makeCodeInfo({
+                    package: 'pkg',
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('a', [0, 13, 0, 14], [0, 0, 2, 3], {
+                            functionOrUnboundReferences: [makeRef(1, 8, 'b')]
+                        })]
+                    }
+                }),
+                'function y = a()\n    y = b();\nend\n'
+            )
+
+            // +pkg/c.m calls qualified `pkg.b()`
+            const cUri = h.addFile(
+                'file:///repo/+pkg/c.m',
+                makeCodeInfo({
+                    package: 'pkg',
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('c', [0, 13, 0, 14], [0, 0, 2, 3], {
+                            functionOrUnboundReferences: [makeRef(1, 8, 'pkg.b')]
+                        })]
+                    }
+                }),
+                'function y = c()\n    y = pkg.b();\nend\n'
+            )
+
+            // +pkg/d.m imports `pkg.b` and calls `b()`
+            const dUri = h.addFile(
+                'file:///repo/+pkg/d.m',
+                makeCodeInfo({
+                    package: 'pkg',
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('d', [0, 13, 0, 14], [0, 0, 3, 3], {
+                            functionOrUnboundReferences: [
+                                makeRef(1, 4, 'import'),
+                                makeRef(2, 8, 'b')
+                            ]
+                        })]
+                    }
+                }),
+                'function y = d()\n    import pkg.b\n    y = b();\nend\n'
+            )
+
+            // Match MATLAB R2026b: `resolveNameToPath('pkg.b', ...)` resolves, `resolveNameToPath('b', ...)` returns ''
+            h.resolveMap.set('pkg.b', resolved(bUri))
+
+            const expectedLocations = [
+                Location.create(bUri, r([0, 13, 0, 14])),
+                Location.create(cUri, r([1, 12, 1, 13])),
+                Location.create(dUri, r([2, 8, 2, 9]))
+            ]
+
+            // Declaration site: exact 3 locations (excludes illegal bare `b()` in +pkg/a.m)
+            const fromDecl = await h.query(bUri, 0, 13, true)
+            assert.strictEqual(fromDecl.status, 'complete')
+            assert.deepStrictEqual(fromDecl.locations, expectedLocations)
+
+            // Usage site on qualified `pkg.b()` in +pkg/c.m
+            const fromQualified = await h.query(cUri, 1, 12, true)
+            assert.strictEqual(fromQualified.status, 'complete')
+            assert.deepStrictEqual(fromQualified.locations, expectedLocations)
+
+            // Usage site on imported `b()` in +pkg/d.m
+            const fromImported = await h.query(dUri, 2, 8, true)
+            assert.strictEqual(fromImported.status, 'complete')
+            assert.deepStrictEqual(fromImported.locations, expectedLocations)
+
+            // Usage site on bare `b()` in +pkg/a.m -> unsupported (unresolved on MATLAB path)
+            const fromBare = await h.query(aUri, 1, 8, true)
+            assert.strictEqual(fromBare.status, 'unsupported')
+        })
+
+        it('flushes dirty open @Class siblings for local_class and reports failed/skipped @Class siblings as partial (#2A, #2B)', async () => {
+            const h = createHarness()
+
+            const clsFolderUri = toCanonicalFileUri('file:///repo/@AtPriv')
+            const clsSrc = [
+                'classdef AtPriv',
+                '    properties (Access = private)',
+                '        PrivProp = 0',
+                '    end',
+                '    methods (Access = private)',
+                '        function privInst(obj)',
+                '        end',
+                '    end',
+                '    methods (Static, Access = private)',
+                '        function privStat()',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+
+            const clsUri = h.addFile(
+                'file:///repo/@AtPriv/AtPriv.m',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classDefFolder: clsFolderUri,
+                    classReferences: [{ name: 'AtPriv', range: [0, 9, 0, 15] }],
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'AtPriv', range: [0, 9, 0, 15] },
+                            range: [0, 0, 12, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [
+                                { name: 'properties (Access = private)', range: [1, 4, 3, 7] }
+                            ],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [
+                                { name: 'methods (Access = private)', range: [4, 4, 7, 7] },
+                                { name: 'methods (Static, Access = private)', range: [8, 4, 11, 7] }
+                            ],
+                            eventsBlocks: [],
+                            properties: [
+                                { name: 'PrivProp', range: [2, 8, 2, 16], isPublic: false }
+                            ],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('privInst', [5, 17, 5, 25], [5, 8, 6, 11], { isPublic: false, inputArgs: ['obj'] }),
+                                makeFn('privStat', [9, 17, 9, 25], [9, 8, 10, 11], { isStaticMethod: true, isPublic: false })
+                            ]
+                        }
+                    }
+                }),
+                clsSrc
+            )
+
+            // `@AtPriv/other.m` starts at v1 WITHOUT calls, then becomes dirty v2 in documentManager
+            const otherV1Src = 'function other(obj)\nend\n'
+            const otherUri = h.addFile(
+                'file:///repo/@AtPriv/other.m',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classDefFolder: clsFolderUri,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('other', [0, 9, 0, 14], [0, 0, 1, 3], { inputArgs: ['obj'] })
+                        ]
+                    }
+                }),
+                otherV1Src,
+                { open: true, version: 1 }
+            )
+
+            const otherV2Src = [
+                'function other(obj)',
+                '    obj.privInst();',
+                '    x = obj.PrivProp;',
+                '    AtPriv.privStat();',
+                'end'
+            ].join('\n')
+            const otherV2Doc = TextDocument.create(otherUri, 'matlab', 2, otherV2Src)
+            h.openDocs.set(canonicalFileKey(otherUri), otherV2Doc)
+            const v2Token = h.fileInfoIndex.markDocumentChanged(otherUri, 2)
+
+            // Simulate flush committing v2 ONLY when ensureAllOpenDocumentsIndexed runs
+            let flushedV2 = false
+            ;(h.documentIndexer.ensureAllOpenDocumentsIndexed as sinon.SinonStub).callsFake(async () => {
+                if (!flushedV2) {
+                    flushedV2 = true
+                    h.fileInfoIndex.commitCodeInfo(
+                        otherUri,
+                        makeCodeInfo({
+                            hasClassInfo: true,
+                            classDefFolder: clsFolderUri,
+                            classReferences: [{ name: 'AtPriv', range: [3, 4, 3, 10] }],
+                            globalScope: {
+                                variableDefinitions: [],
+                                variableReferences: [],
+                                functionOrUnboundReferences: [],
+                                globals: [],
+                                functionScopes: [
+                                    makeFn('other', [0, 9, 0, 14], [0, 0, 4, 3], {
+                                        inputArgs: ['obj'],
+                                        variableDefinitions: [makeVar(2, 4, 'x')],
+                                        variableReferences: [
+                                            makeVar(1, 4, 'obj.privInst'),
+                                            makeVar(2, 8, 'obj.PrivProp')
+                                        ]
+                                    })
+                                ]
+                            }
+                        }),
+                        v2Token,
+                        otherV2Src
+                    )
+                }
+                return true
+            })
+
+            // 1. Private instance method declaration site: flushes dirty @AtPriv/other.m and finds call!
+            const instDecl = await h.query(clsUri, 5, 19, true)
+            assert.strictEqual(instDecl.status, 'complete')
+            assert.strictEqual(instDecl.symbolScope, 'class')
+            assert.deepStrictEqual(instDecl.locations, [
+                Location.create(clsUri, r([5, 17, 5, 25])),
+                Location.create(otherUri, r([1, 8, 1, 16]))
+            ])
+
+            // 2. Private property declaration & usage sites both find the flushed v2 reference
+            const propDecl = await h.query(clsUri, 2, 10, true)
+            assert.strictEqual(propDecl.status, 'complete')
+            assert.deepStrictEqual(propDecl.locations, [
+                Location.create(clsUri, r([2, 8, 2, 16])),
+                Location.create(otherUri, r([2, 12, 2, 20]))
+            ])
+            const propUsage = await h.query(otherUri, 2, 14, false)
+            assert.strictEqual(propUsage.status, 'complete')
+            assert.deepStrictEqual(propUsage.locations, [
+                Location.create(otherUri, r([2, 12, 2, 20]))
+            ])
+
+            // 3. Private static method declaration & usage sites both find the flushed v2 call
+            const statDecl = await h.query(clsUri, 9, 19, true)
+            assert.strictEqual(statDecl.status, 'complete')
+            assert.strictEqual(statDecl.symbolScope, 'class')
+            assert.deepStrictEqual(statDecl.locations, [
+                Location.create(clsUri, r([9, 17, 9, 25])),
+                Location.create(otherUri, r([3, 11, 3, 19]))
+            ])
+            const statUsage = await h.query(otherUri, 3, 14, false)
+            assert.strictEqual(statUsage.status, 'complete')
+            assert.deepStrictEqual(statUsage.locations, [
+                Location.create(otherUri, r([3, 11, 3, 19]))
+            ])
+
+            // 4. Now add a failed sibling `@AtPriv/broken.m` AND skipped sibling `@AtPriv/oversized.m`
+            const brokenUri = toCanonicalFileUri('file:///repo/@AtPriv/broken.m')
+            const oversizedUri = toCanonicalFileUri('file:///repo/@AtPriv/oversized.m')
+            h.fileInfoIndex.markFileFailed(brokenUri, 'Syntax error')
+            h.fileInfoIndex.markFileSkipped(oversizedUri, 'Exceeds maxFileSizeForAnalysis')
+
+            // BOTH local_class (instance method & property) AND private_static_method MUST downgrade to partial!
+            const instPartial = await h.query(clsUri, 5, 19, true)
+            assert.strictEqual(instPartial.status, 'partial')
+            assert.deepStrictEqual(instPartial.failedFiles, [brokenUri])
+            assert.deepStrictEqual(instPartial.skippedFiles, [oversizedUri])
+            assert.strictEqual(instPartial.locations.length, 2)
+
+            const propPartial = await h.query(otherUri, 2, 14, true)
+            assert.strictEqual(propPartial.status, 'partial')
+            assert.deepStrictEqual(propPartial.failedFiles, [brokenUri])
+            assert.deepStrictEqual(propPartial.skippedFiles, [oversizedUri])
+
+            const statDeclPartial = await h.query(clsUri, 9, 19, true)
+            assert.strictEqual(statDeclPartial.status, 'partial')
+            assert.deepStrictEqual(statDeclPartial.failedFiles, [brokenUri])
+            assert.deepStrictEqual(statDeclPartial.skippedFiles, [oversizedUri])
+            assert.strictEqual(statDeclPartial.locations.length, 2)
+
+            const statUsagePartial = await h.query(otherUri, 3, 14, true)
+            assert.strictEqual(statUsagePartial.status, 'partial')
+            assert.deepStrictEqual(statUsagePartial.failedFiles, [brokenUri])
+            assert.deepStrictEqual(statUsagePartial.skippedFiles, [oversizedUri])
+            assert.strictEqual(statUsagePartial.locations.length, 2)
+        })
+
+        it('handles protected, ?Friend access-list, and GetAccess=private/SetAccess=public members accurately (#3)', async () => {
+            const h = createHarness()
+
+            const baseSrc = [
+                'classdef Base',
+                '    properties (Access = protected)',
+                '        ProtProp = 1',
+                '    end',
+                '    properties (GetAccess = private, SetAccess = public)',
+                '        WriteOnlyPubProp = 2',
+                '    end',
+                '    methods (Static, Access = protected)',
+                '        function protStatic()',
+                '        end',
+                '    end',
+                '    methods (Static, Access = ?FriendCls)',
+                '        function friendStatic()',
+                '        end',
+                '    end',
+                '    methods (Access = protected)',
+                '        function protInst(obj)',
+                '            obj.ProtProp = obj.WriteOnlyPubProp;',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+
+            const baseUri = h.addFile(
+                'file:///repo/Base.m',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classReferences: [{ name: 'Base', range: [0, 9, 0, 13] }],
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'Base', range: [0, 9, 0, 13] },
+                            range: [0, 0, 20, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [
+                                { name: 'properties (Access = protected)', range: [1, 4, 3, 7] },
+                                { name: 'properties (GetAccess = private, SetAccess = public)', range: [4, 4, 6, 7] }
+                            ],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [
+                                { name: 'methods (Static, Access = protected)', range: [7, 4, 10, 7] },
+                                { name: 'methods (Static, Access = ?FriendCls)', range: [11, 4, 14, 7] },
+                                { name: 'methods (Access = protected)', range: [15, 4, 19, 7] }
+                            ],
+                            eventsBlocks: [],
+                            properties: [
+                                // Reproduces live R2026b `isPublic = 0` for GetAccess = private, SetAccess = public
+                                // AND conservative `isPublic = false` for protected properties
+                                { name: 'ProtProp', range: [2, 8, 2, 16], isPublic: false },
+                                { name: 'WriteOnlyPubProp', range: [5, 8, 5, 24], isPublic: false }
+                            ],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('protStatic', [8, 17, 8, 27], [8, 8, 9, 11], { isStaticMethod: true, isPublic: false }),
+                                makeFn('friendStatic', [12, 17, 12, 29], [12, 8, 13, 11], { isStaticMethod: true, isPublic: false }),
+                                makeFn('protInst', [16, 17, 16, 25], [16, 8, 18, 11], {
+                                    isPublic: false,
+                                    inputArgs: ['obj'],
+                                    variableReferences: [
+                                        makeVar(17, 12, 'obj.ProtProp'),
+                                        makeVar(17, 27, 'obj.WriteOnlyPubProp')
+                                    ]
+                                })
+                            ]
+                        }
+                    }
+                }),
+                baseSrc
+            )
+
+            const derivedSrc = [
+                'classdef Derived < Base',
+                '    methods',
+                '        function run(obj)',
+                '            Base.protStatic();',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const derivedUri = h.addFile(
+                'file:///repo/Derived.m',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classReferences: [
+                        { name: 'Derived', range: [0, 9, 0, 16] },
+                        { name: 'Base', range: [0, 19, 0, 23] }
+                    ],
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'Derived', range: [0, 9, 0, 16] },
+                            range: [0, 0, 6, 3],
+                            isPublic: true,
+                            baseClasses: [{ name: 'Base', range: [0, 19, 0, 23] }],
+                            propertiesBlocks: [],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [{ name: 'methods', range: [1, 4, 5, 7] }],
+                            eventsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('run', [2, 17, 2, 20], [2, 8, 4, 11], {
+                                    inputArgs: ['obj'],
+                                    functionOrUnboundReferences: [makeRef(3, 12, 'Base.protStatic')]
+                                })
+                            ]
+                        }
+                    }
+                }),
+                derivedSrc
+            )
+
+            const friendSrc = [
+                'classdef FriendCls',
+                '    methods',
+                '        function callFriend(obj)',
+                '            Base.friendStatic();',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const friendUri = h.addFile(
+                'file:///repo/FriendCls.m',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classReferences: [{ name: 'FriendCls', range: [0, 9, 0, 18] }],
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'FriendCls', range: [0, 9, 0, 18] },
+                            range: [0, 0, 6, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [{ name: 'methods', range: [1, 4, 5, 7] }],
+                            eventsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('callFriend', [2, 17, 2, 27], [2, 8, 4, 11], {
+                                    inputArgs: ['obj'],
+                                    functionOrUnboundReferences: [makeRef(3, 12, 'Base.friendStatic')]
+                                })
+                            ]
+                        }
+                    }
+                }),
+                friendSrc
+            )
+
+            h.resolveMap.set('Base', resolved(baseUri))
+            h.resolveMap.set('Base.protStatic', resolved(baseUri))
+            h.resolveMap.set('Base.friendStatic', resolved(baseUri))
+
+            // 1. Protected static method scans workspace and finds subclass caller (decl + usage)
+            const protStaticExpected = [
+                Location.create(baseUri, r([8, 17, 8, 27])),
+                Location.create(derivedUri, r([3, 17, 3, 27]))
+            ]
+            const protStatFromDecl = await h.query(baseUri, 8, 20, true)
+            assert.strictEqual(protStatFromDecl.status, 'complete')
+            assert.strictEqual(protStatFromDecl.symbolScope, 'workspace')
+            assert.deepStrictEqual(protStatFromDecl.locations, protStaticExpected)
+
+            const protStatFromUsage = await h.query(derivedUri, 3, 20, true)
+            assert.strictEqual(protStatFromUsage.status, 'complete')
+            assert.strictEqual(protStatFromUsage.symbolScope, 'workspace')
+            assert.deepStrictEqual(protStatFromUsage.locations, protStaticExpected)
+
+            // 2. Access-list (?FriendCls) static method scans workspace and finds friend caller (decl + usage)
+            const friendStaticExpected = [
+                Location.create(baseUri, r([12, 17, 12, 29])),
+                Location.create(friendUri, r([3, 17, 3, 29]))
+            ]
+            const friendFromDecl = await h.query(baseUri, 12, 20, true)
+            assert.strictEqual(friendFromDecl.status, 'complete')
+            assert.strictEqual(friendFromDecl.symbolScope, 'workspace')
+            assert.deepStrictEqual(friendFromDecl.locations, friendStaticExpected)
+
+            const friendFromUsage = await h.query(friendUri, 3, 20, true)
+            assert.strictEqual(friendFromUsage.status, 'complete')
+            assert.strictEqual(friendFromUsage.symbolScope, 'workspace')
+            assert.deepStrictEqual(friendFromUsage.locations, friendStaticExpected)
+
+            // 3. Protected instance method, protected property, AND GetAccess=private/SetAccess=public property -> unsupported!
+            assert.strictEqual((await h.query(baseUri, 16, 20, true)).status, 'unsupported')
+            assert.strictEqual((await h.query(baseUri, 2, 10, true)).status, 'unsupported')
+            assert.strictEqual((await h.query(baseUri, 17, 18, true)).status, 'unsupported')
+            assert.strictEqual((await h.query(baseUri, 5, 12, true)).status, 'unsupported')
+            assert.strictEqual((await h.query(baseUri, 17, 35, true)).status, 'unsupported')
+        })
+
+        it('scans newly opened undiscovered workspace callers via real WorkspaceIndexer.isUriEligibleForWorkspace while respecting ignore rules and workspace bounds (#4)', async () => {
+            const h = createHarness()
+
+            // Wire a real WorkspaceIndexer with workspace folder `file:///repo` and `ignoredPaths: ['ignored_dir/**']`
+            const realWsConfig: Settings = {
+                installPath: '',
+                matlabConnectionTiming: ConnectionTiming.Never,
+                indexWorkspace: true,
+                ignoredPaths: ['ignored_dir/**'],
+                ignoredPathsBaseUri: toCanonicalFileUri('file:///repo'),
+                telemetry: false,
+                maxFileSizeForAnalysis: 0,
+                signIn: false,
+                prewarmGraphics: false,
+                defaultEditor: false
+            }
+            ;(ConfigurationManager.getConfiguration as sinon.SinonStub).resolves(realWsConfig)
+            sinon.stub(ClientCapabilitiesManager, 'hasWorkspaceFolders').returns(true)
+
+            const mockConn = getMockConnection() as any
+            mockConn.workspace = {
+                getWorkspaceFolders: sinon.stub().resolves([
+                    { uri: toCanonicalFileUri('file:///repo'), name: 'repo' }
+                ]),
+                onDidChangeWorkspaceFolders: sinon.stub()
+            }
+            ClientConnection._setConnection(mockConn)
+
+            const fooUri = h.addFile(
+                'file:///repo/foo.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('foo', [0, 9, 0, 12], [0, 0, 1, 3])]
+                    }
+                }),
+                'function foo()\nend\n',
+                { open: true, eligible: false }
+            )
+
+            const stubIndexer = {
+                indexFolders: sinon.stub().resolves({
+                    status: 'complete',
+                    indexedFiles: [fooUri],
+                    failedFiles: [],
+                    skippedFiles: [],
+                    discoveredFileKeys: new Set([canonicalFileKey(fooUri)]),
+                    discoveryErrors: []
+                }),
+                indexFile: sinon.stub().resolves()
+            } as unknown as Indexer
+
+            const realWorkspaceIndexer = new WorkspaceIndexer(stubIndexer, h.fileInfoIndex)
+            realWorkspaceIndexer.setupCallbacks()
+            const initialWsState = await realWorkspaceIndexer.ensureWorkspaceIndexed()
+            assert.strictEqual(initialWsState.state, 'complete')
+            assert.deepStrictEqual(Array.from(initialWsState.eligibleFileKeys), [canonicalFileKey(fooUri)])
+
+            h.deps = {
+                ...h.deps,
+                workspaceIndexer: realWorkspaceIndexer
+            }
+
+            // Open 3 NEW buffers NOT in `initialWsState.eligibleFileKeys`:
+            // 1. Inside workspace, NOT ignored -> MUST be scanned!
+            const newCallerUri = h.addFile(
+                'file:///repo/newCaller.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [makeRef(0, 0, 'foo')],
+                        globals: [],
+                        functionScopes: []
+                    }
+                }),
+                'foo();\n',
+                { open: true, eligible: false }
+            )
+            // 2. Inside workspace, IGNORED -> MUST NOT be scanned!
+            h.addFile(
+                'file:///repo/ignored_dir/skipCaller.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [makeRef(0, 0, 'foo')],
+                        globals: [],
+                        functionScopes: []
+                    }
+                }),
+                'foo();\n',
+                { open: true, eligible: false }
+            )
+            // 3. Outside workspace -> MUST NOT be scanned!
+            h.addFile(
+                'file:///outside/extCaller.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [makeRef(0, 0, 'foo')],
+                        globals: [],
+                        functionScopes: []
+                    }
+                }),
+                'foo();\n',
+                { open: true, eligible: false }
+            )
+
+            h.resolveMap.set('foo', resolved(fooUri))
+
+            const expected = [
+                Location.create(fooUri, r([0, 9, 0, 12])),
+                Location.create(newCallerUri, r([0, 0, 0, 3]))
+            ]
+
+            // Declaration site AND usage site BOTH include newCaller.m and exclude ignored/outside files
+            const fromDecl = await h.query(fooUri, 0, 10, true)
+            assert.strictEqual(fromDecl.status, 'complete')
+            assert.deepStrictEqual(fromDecl.locations, expected)
+
+            const fromUsage = await h.query(newCallerUri, 0, 1, true)
+            assert.strictEqual(fromUsage.status, 'complete')
+            assert.deepStrictEqual(fromUsage.locations, expected)
+
+            // 4. Open a newly opened eligible file with parse error -> downgrades to partial!
+            const brokenNewUri = toCanonicalFileUri('file:///repo/brokenNew.m')
+            const brokenDoc = TextDocument.create(brokenNewUri, 'matlab', 1, 'function broken(\n')
+            h.openDocs.set(canonicalFileKey(brokenNewUri), brokenDoc)
+            const brokenTok = h.fileInfoIndex.markDocumentOpen(brokenNewUri, 1)
+            h.fileInfoIndex.markFileFailed(brokenNewUri, 'Syntax error', brokenTok)
+
+            const withBrokenNew = await h.query(fooUri, 0, 10, true)
+            assert.strictEqual(withBrokenNew.status, 'partial')
+            assert.deepStrictEqual(withBrokenNew.failedFiles, [brokenNewUri])
+            assert.deepStrictEqual(withBrokenNew.locations, expected)
+        })
+
+        it('handles clear -regexp import conservatively and clears prior ambiguity on unconditional clear import (#5, #10)', async () => {
+            const h = createHarness()
+
+            const pkgFnUri = h.addFile(
+                'file:///repo/+pkg/fn.m',
+                makeCodeInfo({
+                    package: 'pkg',
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('fn', [0, 9, 0, 11], [0, 0, 1, 3])]
+                    }
+                }),
+                'function fn()\nend\n'
+            )
+
+            const topFnUri = h.addFile(
+                'file:///repo/topFn.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('topFn', [0, 9, 0, 14], [0, 0, 1, 3])]
+                    }
+                }),
+                'function topFn()\nend\n'
+            )
+
+            // `clear -regexp import` must NOT silently wipe imports as complete
+            const regexpSrc = [
+                'function regexpCaller()',
+                '    import pkg.fn',
+                '    clear -regexp import',
+                '    fn();',
+                'end'
+            ].join('\n')
+            const regexpUri = h.addFile(
+                'file:///repo/regexpCaller.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('regexpCaller', [0, 9, 0, 21], [0, 0, 4, 3], {
+                            functionOrUnboundReferences: [
+                                makeRef(1, 4, 'import'),
+                                makeRef(2, 4, 'clear'),
+                                makeRef(3, 4, 'fn')
+                            ]
+                        })]
+                    }
+                }),
+                regexpSrc
+            )
+
+            // Unconditional `clear import` clears prior conditional ambiguity so topFn() stays complete
+            const resetSrc = [
+                'function resetCaller(flag)',
+                '    if flag',
+                '        import pkg.topFn',
+                '    end',
+                '    clear import',
+                '    topFn();',
+                'end'
+            ].join('\n')
+            const resetUri = h.addFile(
+                'file:///repo/resetCaller.m',
+                makeCodeInfo({
+                    conditionalBlocks: [{
+                        range: [1, 4, 3, 7],
+                        startKeywordRange: [1, 4, 1, 6],
+                        endKeywordRange: [3, 4, 3, 7],
+                        middleKeywordRanges: []
+                    }],
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('resetCaller', [0, 9, 0, 20], [0, 0, 6, 3], {
+                            inputArgs: ['flag'],
+                            functionOrUnboundReferences: [
+                                makeRef(2, 8, 'import'),
+                                makeRef(4, 4, 'clear'),
+                                makeRef(5, 4, 'topFn')
+                            ]
+                        })]
+                    }
+                }),
+                resetSrc
+            )
+
+            h.resolveMap.set('pkg.fn', resolved(pkgFnUri))
+            h.resolveMap.set('topFn', resolved(topFnUri))
+
+            // 1. `clear -regexp import` downgrades pkg.fn search to partial (never silently drops fn() as complete)
+            const pkgRes = await h.query(pkgFnUri, 0, 10, true)
+            assert.strictEqual(pkgRes.status, 'partial')
+            assert.ok((pkgRes.unresolvedCandidates ?? []).some(u =>
+                canonicalFileKey(u.uri) === canonicalFileKey(regexpUri) &&
+                u.range.start.line === 3 && u.range.start.character === 4
+            ))
+
+            // 2. Unconditional `clear import` restores complete status for topFn (decl + usage)
+            const topExpected = [
+                Location.create(resetUri, r([5, 4, 5, 9])),
+                Location.create(topFnUri, r([0, 9, 0, 14]))
+            ]
+            const topFromDecl = await h.query(topFnUri, 0, 10, true)
+            assert.strictEqual(topFromDecl.status, 'complete')
+            assert.deepStrictEqual(topFromDecl.locations, topExpected)
+
+            const topFromUsage = await h.query(resetUri, 5, 6, true)
+            assert.strictEqual(topFromUsage.status, 'complete')
+            assert.deepStrictEqual(topFromUsage.locations, topExpected)
+        })
+
+        it('never falls back from a failed exact import to an unrelated on-path symbol (#6)', async () => {
+            const h = createHarness()
+
+            const fooUri = h.addFile(
+                'file:///repo/foo.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('foo', [0, 9, 0, 12], [0, 0, 1, 3])]
+                    }
+                }),
+                'function foo()\nend\n'
+            )
+
+            const badImpSrc = [
+                'function badImpCaller()',
+                '    import missing.foo',
+                '    foo();',
+                'end'
+            ].join('\n')
+            const badImpUri = h.addFile(
+                'file:///repo/badImpCaller.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('badImpCaller', [0, 9, 0, 21], [0, 0, 3, 3], {
+                            functionOrUnboundReferences: [
+                                makeRef(1, 4, 'import'),
+                                makeRef(2, 4, 'foo')
+                            ]
+                        })]
+                    }
+                }),
+                badImpSrc
+            )
+
+            // `foo` resolves on path, while `missing.foo` does NOT exist
+            h.resolveMap.set('foo', resolved(fooUri))
+
+            // 1. Usage-site query on `foo()` under failed `import missing.foo` -> unsupported (NOT foo.m!)
+            const fromUsage = await h.query(badImpUri, 2, 5, true)
+            assert.strictEqual(fromUsage.status, 'unsupported')
+
+            // 2. Declaration-site query on unrelated `foo.m` -> complete, excludes shadowed badImpCaller.m!
+            const fromDecl = await h.query(fooUri, 0, 10, true)
+            assert.strictEqual(fromDecl.status, 'complete')
+            assert.deepStrictEqual(fromDecl.locations, [
+                Location.create(fooUri, r([0, 9, 0, 12]))
+            ])
+        })
+
+        it('validates snapshot consistency on declaration-site private_static_method (retry-once & ContentModified, #7)', async () => {
+            const h = createHarness()
+
+            const pkgClsSrc = [
+                'classdef SecretCls',
+                '    methods (Static)',
+                '        function run()',
+                '            pkg.SecretCls.privHelper();',
+                '        end',
+                '    end',
+                '    methods (Static, Access = private)',
+                '        function privHelper()',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const pkgClsUri = h.addFile(
+                'file:///repo/+pkg/SecretCls.m',
+                makeCodeInfo({
+                    package: 'pkg',
+                    hasClassInfo: true,
+                    classReferences: [{ name: 'SecretCls', range: [0, 9, 0, 18] }],
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'SecretCls', range: [0, 9, 0, 18] },
+                            range: [0, 0, 10, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [
+                                { name: 'methods (Static)', range: [1, 4, 5, 7] },
+                                { name: 'methods (Static, Access = private)', range: [6, 4, 9, 7] }
+                            ],
+                            eventsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('run', [2, 17, 2, 20], [2, 8, 4, 11], {
+                                    isStaticMethod: true,
+                                    isPublic: true,
+                                    functionOrUnboundReferences: [makeRef(3, 12, 'pkg.SecretCls.privHelper')]
+                                }),
+                                makeFn('privHelper', [7, 17, 7, 27], [7, 8, 8, 11], {
+                                    isStaticMethod: true,
+                                    isPublic: false
+                                })
+                            ]
+                        }
+                    }
+                }),
+                pkgClsSrc
+            )
+
+            // 1. Single mid-query path mutation during declaration-site private_static_method verification -> retries once and succeeds!
+            let resolveCalls = 0
+            h.customResolver = (expr) => {
+                resolveCalls += 1
+                if (resolveCalls === 1) {
+                    h.pathEpoch += 1
+                }
+                if (expr === 'pkg.SecretCls') {
+                    return resolved(pkgClsUri)
+                }
+                return { status: 'not_found' }
+            }
+
+            const retryRes = await h.query(pkgClsUri, 7, 20, true)
+            assert.strictEqual(retryRes.status, 'complete')
+            assert.strictEqual(retryRes.symbolScope, 'class')
+            assert.strictEqual(resolveCalls, 2)
+            assert.deepStrictEqual(retryRes.locations, [
+                Location.create(pkgClsUri, r([3, 26, 3, 36])),
+                Location.create(pkgClsUri, r([7, 17, 7, 27]))
+            ])
+
+            // 2. Repeated mid-query path mutation -> throws LSPErrorCodes.ContentModified!
+            h.customResolver = (expr) => {
+                h.pathEpoch += 1
+                if (expr === 'pkg.SecretCls') {
+                    return resolved(pkgClsUri)
+                }
+                return { status: 'not_found' }
+            }
+
+            await assert.rejects(
+                async () => await h.query(pkgClsUri, 7, 20, true),
+                (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+            )
+        })
+
+        it('throws InternalError in @Class fallback when resolved classdef file failed or was skipped (#8)', async () => {
+            const h = createHarness()
+
+            const callerUri = h.addFile(
+                'file:///repo/callAtBroken.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [makeRef(0, 0, 'AtBroken.helper')],
+                        globals: [],
+                        functionScopes: []
+                    }
+                }),
+                'AtBroken.helper();\n'
+            )
+
+            const brokenClassUri = toCanonicalFileUri('file:///repo/@AtBroken/AtBroken.m')
+            h.fileInfoIndex.markFileFailed(brokenClassUri, 'Syntax error in @AtBroken')
+            // `AtBroken.helper` -> not_found; fallback `AtBroken` -> resolved(brokenClassUri)
+            h.resolveMap.set('AtBroken', resolved(brokenClassUri))
+
+            await assert.rejects(
+                async () => await h.query(callerUri, 0, 11, true),
+                (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InternalError
+            )
+
+            // Also verify skippedSizeLimit throws InternalError
+            h.fileInfoIndex.markFileSkipped(brokenClassUri, 'Exceeds maxFileSizeForAnalysis')
+            await assert.rejects(
+                async () => await h.query(callerUri, 0, 11, true),
+                (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InternalError
+            )
+        })
+
+        it('renames @Class method prototypes + implementations and resolves canonical Windows URIs in RenameSymbolProvider (#11, #13)', async () => {
+            const h = createHarness()
+
+            const clsFolderUri = toCanonicalFileUri('file:///C:/repo/@RenCls')
+            const clsSrc = [
+                'classdef RenCls',
+                '    methods',
+                '        y = myMethod(obj, x)',
+                '    end',
+                'end'
+            ].join('\n')
+            const clsUri = h.addFile(
+                'file:///C:/repo/@RenCls/RenCls.m',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classDefFolder: clsFolderUri,
+                    classReferences: [{ name: 'RenCls', range: [0, 9, 0, 15] }],
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'RenCls', range: [0, 9, 0, 15] },
+                            range: [0, 0, 4, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [{ name: 'methods', range: [1, 4, 3, 7] }],
+                            eventsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('myMethod', [2, 12, 2, 20], [2, 8, 2, 28], { isPrototype: true })
+                            ]
+                        }
+                    }
+                }),
+                clsSrc
+            )
+
+            const methodSrc = [
+                'function y = myMethod(obj, x)',
+                '    y = obj.myMethod(x);',
+                'end'
+            ].join('\n')
+            const methodUri = h.addFile(
+                'file:///C:/repo/@RenCls/myMethod.m',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classDefFolder: clsFolderUri,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('myMethod', [0, 13, 0, 21], [0, 0, 2, 3], {
+                                inputArgs: ['obj', 'x'],
+                                outputArgs: ['y'],
+                                variableReferences: [makeVar(1, 8, 'obj.myMethod')]
+                            })
+                        ]
+                    }
+                }),
+                methodSrc
+            )
+
+            const mockLifecycle = {
+                getMatlabConnection: sinon.stub().resolves({} as MatlabConnection)
+            } as unknown as MatlabLifecycleManager
+            const renameProvider = new RenameSymbolProvider(mockLifecycle, h.documentIndexer, h.fileInfoIndex)
+
+            // Use alternate Windows URI casing (`file:///C:/...` vs canonical `file:///c%3A/...`) to verify #13
+            const altClsUri = 'file:///C:/repo/@RenCls/RenCls.m'
+            const altMethodUri = 'file:///C:/repo/@RenCls/myMethod.m'
+
+            // Create a documentManager whose `.get()` does exact-key matching only (like real TextDocuments)
+            const exactDocs = new Map<string, TextDocument>([
+                [clsUri, h.openDocs.get(canonicalFileKey(clsUri))!],
+                [methodUri, h.openDocs.get(canonicalFileKey(methodUri))!]
+            ])
+            const strictDocManager = {
+                get: (u: string) => exactDocs.get(u),
+                all: () => Array.from(exactDocs.values())
+            } as unknown as TextDocuments<TextDocument>
+
+            // 1. prepareRename on prototype using alternate Windows URI casing (#11 + #13)
+            const prep = await renameProvider.prepareRename(
+                { textDocument: { uri: altClsUri }, position: Position.create(2, 14) },
+                strictDocManager
+            )
+            assert.deepStrictEqual(prep, {
+                range: r([2, 12, 2, 20]),
+                placeholder: 'myMethod'
+            })
+
+            // 2. handleRenameRequest from prototype updates prototype, implementation, AND call site
+            const editFromProto = await renameProvider.handleRenameRequest(
+                { textDocument: { uri: altClsUri }, position: Position.create(2, 14), newName: 'renamedMethod' },
+                strictDocManager
+            )
+            assert.ok(editFromProto?.changes != null)
+            assert.deepStrictEqual(editFromProto.changes[clsUri], [
+                { range: r([2, 12, 2, 20]), newText: 'renamedMethod' }
+            ])
+            assert.strictEqual(editFromProto.changes[methodUri]?.length, 2)
+            assert.ok(editFromProto.changes[methodUri].some(e =>
+                e.range.start.line === 0 && e.range.start.character === 13 && e.range.end.character === 21
+            ))
+            assert.ok(editFromProto.changes[methodUri].some(e =>
+                e.range.start.line === 1 && e.range.start.character === 12 && e.range.end.character === 20
+            ))
+
+            // 3. handleRenameRequest from implementation using alternate URI casing ALSO updates prototype + impl + call site
+            const editFromImpl = await renameProvider.handleRenameRequest(
+                { textDocument: { uri: altMethodUri }, position: Position.create(0, 15), newName: 'renamedMethod' },
+                strictDocManager
+            )
+            assert.ok(editFromImpl?.changes != null)
+            assert.deepStrictEqual(editFromImpl.changes[clsUri], [
+                { range: r([2, 12, 2, 20]), newText: 'renamedMethod' }
+            ])
+            assert.strictEqual(editFromImpl.changes[methodUri]?.length, 2)
+        })
+
+        it('includes legal @Class/private helpers, excludes unrelated @Class/nested descendants, and flags dynamic private-helper accesses', async () => {
+            const h = createHarness()
+
+            const clsFolderUri = toCanonicalFileUri('file:///repo/@AtC')
+            const clsSrc = [
+                'classdef AtC',
+                '    properties (Access = private)',
+                '        PrivProp = 10',
+                '        UnusedPrivProp = 20',
+                '    end',
+                '    methods (Static, Access = private)',
+                '        function y = privStatic()',
+                '            y = 100;',
+                '        end',
+                '    end',
+                '    methods (Access = private)',
+                '        function y = privInst(obj)',
+                '            y = 200;',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+
+            const clsUri = h.addFile(
+                'file:///repo/@AtC/AtC.m',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classDefFolder: clsFolderUri,
+                    classReferences: [{ name: 'AtC', range: [0, 9, 0, 12] }],
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'AtC', range: [0, 9, 0, 12] },
+                            range: [0, 0, 15, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [
+                                { name: 'properties (Access = private)', range: [1, 4, 4, 7] }
+                            ],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [
+                                { name: 'methods (Static, Access = private)', range: [5, 4, 9, 7] },
+                                { name: 'methods (Access = private)', range: [10, 4, 14, 7] }
+                            ],
+                            eventsBlocks: [],
+                            properties: [
+                                { name: 'PrivProp', range: [2, 8, 2, 16], isPublic: false },
+                                { name: 'UnusedPrivProp', range: [3, 8, 3, 22], isPublic: false }
+                            ],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('privStatic', [6, 21, 6, 31], [6, 8, 8, 11], { isStaticMethod: true, isPublic: false }),
+                                makeFn('privInst', [11, 21, 11, 29], [11, 8, 13, 11], { isPublic: false, inputArgs: ['obj'] })
+                            ]
+                        }
+                    }
+                }),
+                clsSrc
+            )
+
+            // `@AtC/private/privHelper.m` (live R2026b emits hasClassInfo=false, classDefFolder=undefined!)
+            const privHelperSrc = [
+                'function out = privHelper(obj)',
+                '    a = AtC.privStatic();',
+                '    b = obj.privInst();',
+                '    c = obj.PrivProp;',
+                '    out = a + b + c;',
+                'end'
+            ].join('\n')
+            const privHelperUri = h.addFile(
+                'file:///repo/@AtC/private/privHelper.m',
+                makeCodeInfo({
+                    hasClassInfo: false,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('privHelper', [0, 15, 0, 25], [0, 0, 5, 3], {
+                                inputArgs: ['obj'],
+                                outputArgs: ['out'],
+                                variableDefinitions: [makeVar(1, 4, 'a'), makeVar(2, 4, 'b'), makeVar(3, 4, 'c'), makeVar(4, 4, 'out')],
+                                variableReferences: [
+                                    makeVar(2, 8, 'obj.privInst'),
+                                    makeVar(3, 8, 'obj.PrivProp')
+                                ],
+                                functionOrUnboundReferences: [makeRef(1, 8, 'AtC.privStatic')]
+                            })
+                        ]
+                    }
+                }),
+                privHelperSrc
+            )
+
+            // Unrelated nested descendants under `@AtC/nested/` MUST NOT be scanned OR taint class status!
+            h.addFile(
+                'file:///repo/@AtC/nested/unrelated.m',
+                makeCodeInfo({
+                    hasClassInfo: false,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [makeRef(0, 0, 'AtC.privStatic')],
+                        globals: [],
+                        functionScopes: []
+                    }
+                }),
+                'AtC.privStatic();\n'
+            )
+            h.fileInfoIndex.markFileFailed(toCanonicalFileUri('file:///repo/@AtC/nested/brokenNested.m'), 'Syntax error')
+
+            h.resolveMap.set('AtC', resolved(clsUri))
+            h.resolveMap.set('AtC.privStatic', resolved(clsUri))
+
+            // 1. private_static_method scans `@AtC/private/privHelper.m` (both decl and usage sites!)
+            //    and ignores `@AtC/nested/unrelated.m` + `@AtC/nested/brokenNested.m`!
+            const expectedPrivStat = [
+                Location.create(clsUri, r([6, 21, 6, 31])),
+                Location.create(privHelperUri, r([1, 12, 1, 22]))
+            ]
+            const statFromDecl = await h.query(clsUri, 6, 24, true)
+            assert.strictEqual(statFromDecl.status, 'complete')
+            assert.strictEqual(statFromDecl.symbolScope, 'class')
+            assert.deepStrictEqual(statFromDecl.locations, expectedPrivStat)
+
+            const statFromUsage = await h.query(privHelperUri, 1, 15, true)
+            assert.strictEqual(statFromUsage.status, 'complete')
+            assert.strictEqual(statFromUsage.symbolScope, 'class')
+            assert.deepStrictEqual(statFromUsage.locations, expectedPrivStat)
+
+            // 2. private instance method & private property downgrade to `partial` when `@AtC/private/privHelper.m` accesses them
+            const instRes = await h.query(clsUri, 11, 24, true)
+            assert.strictEqual(instRes.status, 'partial')
+            assert.strictEqual(instRes.symbolScope, 'class')
+            assert.strictEqual(instRes.unresolvedCandidates?.length, 1)
+            assert.strictEqual(canonicalFileKey(instRes.unresolvedCandidates![0].uri), canonicalFileKey(privHelperUri))
+            assert.deepStrictEqual(instRes.unresolvedCandidates![0].range, r([2, 12, 2, 20]))
+
+            const propRes = await h.query(clsUri, 2, 10, true)
+            assert.strictEqual(propRes.status, 'partial')
+            assert.strictEqual(propRes.symbolScope, 'class')
+            assert.strictEqual(propRes.unresolvedCandidates?.length, 1)
+            assert.strictEqual(canonicalFileKey(propRes.unresolvedCandidates![0].uri), canonicalFileKey(privHelperUri))
+            assert.deepStrictEqual(propRes.unresolvedCandidates![0].range, r([3, 12, 3, 20]))
+
+            // 3. UnusedPrivProp (not referenced in privHelper.m, unaffected by @AtC/nested/brokenNested.m) stays complete
+            const unusedPropRes = await h.query(clsUri, 3, 12, true)
+            assert.strictEqual(unusedPropRes.status, 'complete')
+            assert.deepStrictEqual(unusedPropRes.locations, [Location.create(clsUri, r([3, 8, 3, 22]))])
+
+            // 4. Failed/skipped file directly inside `@AtC/private/` downgrades BOTH private_static_method and local_class
+            const brokenHelperUri = toCanonicalFileUri('file:///repo/@AtC/private/brokenHelper.m')
+            const hugeHelperUri = toCanonicalFileUri('file:///repo/@AtC/private/hugeHelper.m')
+            h.fileInfoIndex.markFileFailed(brokenHelperUri, 'Syntax error')
+            h.fileInfoIndex.markFileSkipped(hugeHelperUri, 'Too large')
+
+            const statWithBrokenPriv = await h.query(clsUri, 6, 24, true)
+            assert.strictEqual(statWithBrokenPriv.status, 'partial')
+            assert.deepStrictEqual(statWithBrokenPriv.failedFiles, [brokenHelperUri])
+            assert.deepStrictEqual(statWithBrokenPriv.skippedFiles, [hugeHelperUri])
+
+            const unusedWithBrokenPriv = await h.query(clsUri, 3, 12, true)
+            assert.strictEqual(unusedWithBrokenPriv.status, 'partial')
+            assert.deepStrictEqual(unusedWithBrokenPriv.failedFiles, [brokenHelperUri])
+            assert.deepStrictEqual(unusedWithBrokenPriv.skippedFiles, [hugeHelperUri])
+        })
+
+        it('propagates class-folder discovery errors to partial and fatal sibling indexing errors to InternalError', async () => {
+            const h = createHarness()
+
+            sinon.stub(ClientCapabilitiesManager, 'hasWorkspaceFolders').returns(true)
+            const mockConn = getMockConnection() as any
+            mockConn.workspace = {
+                getWorkspaceFolders: sinon.stub().resolves([
+                    { uri: toCanonicalFileUri('file:///repo'), name: 'repo' }
+                ]),
+                onDidChangeWorkspaceFolders: sinon.stub()
+            }
+            ClientConnection._setConnection(mockConn)
+
+            const clsFolderUri = toCanonicalFileUri('file:///repo/@ErrCls')
+            const clsSrc = [
+                'classdef ErrCls',
+                '    properties (Access = private)',
+                '        P = 1',
+                '    end',
+                '    methods (Static, Access = private)',
+                '        function s()',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const clsUri = h.addFile(
+                'file:///repo/@ErrCls/ErrCls.m',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classDefFolder: clsFolderUri,
+                    classReferences: [{ name: 'ErrCls', range: [0, 9, 0, 15] }],
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'ErrCls', range: [0, 9, 0, 15] },
+                            range: [0, 0, 8, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [{ name: 'properties (Access = private)', range: [1, 4, 3, 7] }],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [{ name: 'methods (Static, Access = private)', range: [4, 4, 7, 7] }],
+                            eventsBlocks: [],
+                            properties: [{ name: 'P', range: [2, 8, 2, 9], isPublic: false }],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('s', [5, 17, 5, 18], [5, 8, 6, 11], { isStaticMethod: true, isPublic: false })
+                            ]
+                        }
+                    }
+                }),
+                clsSrc
+            )
+
+            // 1. Discovery error (EACCES reading @ErrCls/sub) -> MUST downgrade BOTH local_class and private_static_method to partial!
+            const indexFoldersStub = sinon.stub().resolves({
+                status: 'partial',
+                indexedFiles: [clsUri],
+                failedFiles: [],
+                skippedFiles: [],
+                discoveredFileKeys: new Set([canonicalFileKey(clsUri)]),
+                discoveryErrors: ['Failed to read directory /repo/@ErrCls/sub: EACCES']
+            })
+            const realWs = new WorkspaceIndexer({ indexFolders: indexFoldersStub } as unknown as Indexer, h.fileInfoIndex)
+            realWs.setupCallbacks()
+            await realWs.indexClassFolderSiblings(clsFolderUri)
+            h.deps = { ...h.deps, workspaceIndexer: realWs }
+
+            const propDiscoveryPartial = await h.query(clsUri, 2, 8, true)
+            assert.strictEqual(propDiscoveryPartial.status, 'partial')
+            assert.ok(propDiscoveryPartial.reason?.includes('EACCES'))
+
+            const statDiscoveryPartial = await h.query(clsUri, 5, 17, true)
+            assert.strictEqual(statDiscoveryPartial.status, 'partial')
+            assert.ok(statDiscoveryPartial.reason?.includes('EACCES'))
+
+            // 2. Fatal sibling indexing failure -> MUST throw InternalError for BOTH local_class and private_static_method!
+            indexFoldersStub.resolves({
+                status: 'failed',
+                indexedFiles: [],
+                failedFiles: [],
+                skippedFiles: [],
+                discoveredFileKeys: new Set(),
+                discoveryErrors: [],
+                fatalError: 'MATLAB MVM is not ready.'
+            })
+            await realWs.indexClassFolderSiblings(clsFolderUri)
+
+            await assert.rejects(
+                async () => await h.query(clsUri, 2, 8, true),
+                (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InternalError
+            )
+            await assert.rejects(
+                async () => await h.query(clsUri, 5, 17, true),
+                (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InternalError
+            )
+        })
+
+        it('handles quoted command clear, empty access lists {}, and bare transpose chaining end-to-end', async () => {
+            const h = createHarness()
+
+            // A. Quoted command-form clear (`clear 'import'` vs `clear -regexp 'import'`)
+            const pkgFnUri = h.addFile(
+                'file:///repo/+pkg/fn.m',
+                makeCodeInfo({
+                    package: 'pkg',
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('fn', [0, 9, 0, 11], [0, 0, 1, 3])]
+                    }
+                }),
+                'function fn()\nend\n'
+            )
+            const topFnUri = h.addFile(
+                'file:///repo/fn.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('fn', [0, 9, 0, 11], [0, 0, 1, 3])]
+                    }
+                }),
+                'function fn()\nend\n'
+            )
+            const quotedResetSrc = [
+                'function quotedReset()',
+                '    import pkg.fn',
+                '    clear \'import\'',
+                '    fn();',
+                'end'
+            ].join('\n')
+            const quotedResetUri = h.addFile(
+                'file:///repo/quotedReset.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('quotedReset', [0, 9, 0, 20], [0, 0, 4, 3], {
+                            functionOrUnboundReferences: [
+                                makeRef(1, 4, 'import'),
+                                makeRef(2, 4, 'clear'),
+                                makeRef(3, 4, 'fn')
+                            ]
+                        })]
+                    }
+                }),
+                quotedResetSrc
+            )
+
+            h.resolveMap.set('pkg.fn', resolved(pkgFnUri))
+            h.resolveMap.set('fn', resolved(topFnUri))
+
+            // After `clear 'import'`, fn() resolves to top-level fn.m and NOT pkg.fn!
+            const pkgRes1 = await h.query(pkgFnUri, 0, 10, true)
+            assert.strictEqual(pkgRes1.status, 'complete')
+            assert.deepStrictEqual(pkgRes1.locations, [Location.create(pkgFnUri, r([0, 9, 0, 11]))])
+
+            const topExpected = [
+                Location.create(topFnUri, r([0, 9, 0, 11])),
+                Location.create(quotedResetUri, r([3, 4, 3, 6]))
+            ]
+            const topFromDecl = await h.query(topFnUri, 0, 10, true)
+            assert.strictEqual(topFromDecl.status, 'complete')
+            assert.deepStrictEqual(topFromDecl.locations, topExpected)
+
+            const topFromUsage = await h.query(quotedResetUri, 3, 5, true)
+            assert.strictEqual(topFromUsage.status, 'complete')
+            assert.deepStrictEqual(topFromUsage.locations, topExpected)
+
+            // Add `clear -regexp 'import'` caller -> downgrades pkg.fn search to partial!
+            const quotedRegexpSrc = [
+                'function quotedRegexp()',
+                '    import pkg.fn',
+                '    clear -regexp \'import\'',
+                '    fn();',
+                'end'
+            ].join('\n')
+            const quotedRegexpUri = h.addFile(
+                'file:///repo/quotedRegexp.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('quotedRegexp', [0, 9, 0, 21], [0, 0, 4, 3], {
+                            functionOrUnboundReferences: [
+                                makeRef(1, 4, 'import'),
+                                makeRef(2, 4, 'clear'),
+                                makeRef(3, 4, 'fn')
+                            ]
+                        })]
+                    }
+                }),
+                quotedRegexpSrc
+            )
+            const pkgRes2 = await h.query(pkgFnUri, 0, 10, true)
+            assert.strictEqual(pkgRes2.status, 'partial')
+            assert.ok((pkgRes2.unresolvedCandidates ?? []).some(u =>
+                canonicalFileKey(u.uri) === canonicalFileKey(quotedRegexpUri) &&
+                u.range.start.line === 3 && u.range.start.character === 4
+            ))
+
+            // B. Empty access lists `{}` (reproducing live R2026b `isPublic = true` on all 5 members!)
+            const empSrc = [
+                'classdef EmptyAcc',
+                '    properties (Access = {})',
+                '        EmpProp = 1',
+                '    end',
+                '    properties (GetAccess = {}, SetAccess = {})',
+                '        EmpGetSetProp = 2',
+                '    end',
+                '    properties (GetAccess = {}, SetAccess = public)',
+                '        EmpGetPubSetProp = 3',
+                '    end',
+                '    methods (Static, Access = {})',
+                '        function empStatic()',
+                '        end',
+                '    end',
+                '    methods (Access = {})',
+                '        function empInst(obj)',
+                '            EmptyAcc.empStatic();',
+                '            obj.EmpProp = obj.EmpGetSetProp;',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const empUri = h.addFile(
+                'file:///repo/EmptyAcc.m',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classReferences: [
+                        { name: 'EmptyAcc', range: [0, 9, 0, 17] },
+                        { name: 'EmptyAcc', range: [16, 12, 16, 20] }
+                    ],
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'EmptyAcc', range: [0, 9, 0, 17] },
+                            range: [0, 0, 20, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [
+                                { name: 'properties (Access = {})', range: [1, 4, 3, 7] },
+                                { name: 'properties (GetAccess = {}, SetAccess = {})', range: [4, 4, 6, 7] },
+                                { name: 'properties (GetAccess = {}, SetAccess = public)', range: [7, 4, 9, 7] }
+                            ],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [
+                                { name: 'methods (Static, Access = {})', range: [10, 4, 13, 7] },
+                                { name: 'methods (Access = {})', range: [14, 4, 19, 7] }
+                            ],
+                            eventsBlocks: [],
+                            properties: [
+                                // Reproduces live R2026b computeCodeData.p emitting isPublic: true for Access = {}!
+                                { name: 'EmpProp', range: [2, 8, 2, 15], isPublic: true },
+                                { name: 'EmpGetSetProp', range: [5, 8, 5, 21], isPublic: true },
+                                { name: 'EmpGetPubSetProp', range: [8, 8, 8, 24], isPublic: true }
+                            ],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('empStatic', [11, 17, 11, 26], [11, 8, 12, 11], { isStaticMethod: true, isPublic: true }),
+                                makeFn('empInst', [15, 17, 15, 24], [15, 8, 18, 11], {
+                                    isPublic: true,
+                                    inputArgs: ['obj'],
+                                    variableReferences: [
+                                        makeVar(17, 12, 'obj.EmpProp'),
+                                        makeVar(17, 26, 'obj.EmpGetSetProp')
+                                    ]
+                                })
+                            ]
+                        }
+                    }
+                }),
+                empSrc
+            )
+
+            const empStatRes = await h.query(empUri, 11, 20, true)
+            assert.strictEqual(empStatRes.status, 'complete')
+            assert.strictEqual(empStatRes.symbolScope, 'class')
+            assert.deepStrictEqual(empStatRes.locations, [
+                Location.create(empUri, r([11, 17, 11, 26])),
+                Location.create(empUri, r([16, 21, 16, 30]))
+            ])
+
+            const empPropRes = await h.query(empUri, 2, 10, true)
+            assert.strictEqual(empPropRes.status, 'complete')
+            assert.strictEqual(empPropRes.symbolScope, 'class')
+            assert.deepStrictEqual(empPropRes.locations, [
+                Location.create(empUri, r([2, 8, 2, 15])),
+                Location.create(empUri, r([17, 16, 17, 23]))
+            ])
+
+            const empBothPropRes = await h.query(empUri, 5, 10, true)
+            assert.strictEqual(empBothPropRes.status, 'complete')
+            assert.strictEqual(empBothPropRes.symbolScope, 'class')
+            assert.strictEqual(empBothPropRes.locations.length, 2)
+
+            const empInstRes = await h.query(empUri, 15, 20, true)
+            assert.strictEqual(empInstRes.status, 'complete')
+            assert.strictEqual(empInstRes.symbolScope, 'class')
+
+            // GetAccess = {}, SetAccess = public -> MUST be unsupported!
+            assert.strictEqual((await h.query(empUri, 8, 12, true)).status, 'unsupported')
+
+            // C. Bare transpose chaining `TrCls.m'.sub` and `TrCls.m.'.sub` -> partial!
+            const trClsSrc = [
+                'classdef TrCls',
+                '    methods (Static)',
+                '        function s = m()',
+                '            s = struct();',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const trClsUri = h.addFile(
+                'file:///repo/TrCls.m',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classReferences: [{ name: 'TrCls', range: [0, 9, 0, 14] }],
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'TrCls', range: [0, 9, 0, 14] },
+                            range: [0, 0, 6, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [{ name: 'methods (Static)', range: [1, 4, 5, 7] }],
+                            eventsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('m', [2, 21, 2, 22], [2, 8, 4, 11], { isStaticMethod: true, isPublic: true })
+                            ]
+                        }
+                    }
+                }),
+                trClsSrc
+            )
+            const trCallerSrc = [
+                'a = TrCls.m\'.sub;',
+                'b = TrCls.m.\'.sub;'
+            ].join('\n')
+            h.addFile(
+                'file:///repo/trCaller.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [
+                            makeRef(0, 4, 'TrCls.m'),
+                            makeRef(1, 4, 'TrCls.m')
+                        ],
+                        globals: [],
+                        functionScopes: []
+                    }
+                }),
+                trCallerSrc
+            )
+            h.resolveMap.set('TrCls', resolved(trClsUri))
+            h.resolveMap.set('TrCls.m', resolved(trClsUri))
+
+            const trRes = await h.query(trClsUri, 2, 21, true)
+            assert.strictEqual(trRes.status, 'partial')
+            assert.strictEqual(trRes.unresolvedCandidates?.length, 2)
+        })
+
+        it('awaits in-flight class indexing, detects closed @Class/private snapshot changes, clears deleted folder errors, and handles clear "import" & command-syntax args', async () => {
+            const h = createHarness()
+
+            sinon.stub(ClientCapabilitiesManager, 'hasWorkspaceFolders').returns(true)
+            const mockConn = getMockConnection() as any
+            mockConn.workspace = {
+                getWorkspaceFolders: sinon.stub().resolves([
+                    { uri: toCanonicalFileUri('file:///repo'), name: 'repo' }
+                ]),
+                onDidChangeWorkspaceFolders: sinon.stub()
+            }
+            ClientConnection._setConnection(mockConn)
+
+            // 1. In-flight @Class sibling indexing MUST be awaited by declaration-site class queries
+            const clsFolderUri = toCanonicalFileUri('file:///repo/@RaceCls')
+            const clsSrc = [
+                'classdef RaceCls',
+                '    properties (Access = private)',
+                '        PrivProp = 1',
+                '    end',
+                '    methods (Static, Access = private)',
+                '        function privStat()',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const clsUri = h.addFile(
+                'file:///repo/@RaceCls/RaceCls.m',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classDefFolder: clsFolderUri,
+                    classReferences: [{ name: 'RaceCls', range: [0, 9, 0, 16] }],
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'RaceCls', range: [0, 9, 0, 16] },
+                            range: [0, 0, 8, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [{ name: 'properties (Access = private)', range: [1, 4, 3, 7] }],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [{ name: 'methods (Static, Access = private)', range: [4, 4, 7, 7] }],
+                            eventsBlocks: [],
+                            properties: [{ name: 'PrivProp', range: [2, 8, 2, 16], isPublic: false }],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('privStat', [5, 17, 5, 25], [5, 8, 6, 11], { isStaticMethod: true, isPublic: false })
+                            ]
+                        }
+                    }
+                }),
+                clsSrc
+            )
+
+            const helperUri = toCanonicalFileUri('file:///repo/@RaceCls/private/helper.m')
+            const helperSrc = [
+                'function helper(obj)',
+                '    RaceCls.privStat();',
+                '    x = obj.PrivProp;',
+                'end'
+            ].join('\n')
+
+            let finishSiblingIndex!: () => void
+            const siblingGate = new Promise<void>(resolve => {
+                finishSiblingIndex = resolve
+            })
+
+            const indexFoldersStub = sinon.stub().callsFake(async () => {
+                await siblingGate
+                // Commit closed `@RaceCls/private/helper.m` right before sibling indexing completes
+                const tok = h.fileInfoIndex.beginDiskIndex(helperUri)
+                assert.ok(tok != null)
+                h.fileInfoIndex.commitCodeInfo(
+                    helperUri,
+                    makeCodeInfo({
+                        hasClassInfo: false,
+                        globalScope: {
+                            variableDefinitions: [],
+                            variableReferences: [],
+                            functionOrUnboundReferences: [],
+                            globals: [],
+                            functionScopes: [
+                                makeFn('helper', [0, 9, 0, 15], [0, 0, 3, 3], {
+                                    inputArgs: ['obj'],
+                                    variableDefinitions: [makeVar(2, 4, 'x')],
+                                    variableReferences: [makeVar(2, 8, 'obj.PrivProp')],
+                                    functionOrUnboundReferences: [makeRef(1, 4, 'RaceCls.privStat')]
+                                })
+                            ]
+                        }
+                    }),
+                    tok,
+                    helperSrc
+                )
+                return {
+                    status: 'complete',
+                    indexedFiles: [clsUri, helperUri],
+                    failedFiles: [],
+                    skippedFiles: [],
+                    discoveredFileKeys: new Set([canonicalFileKey(clsUri), canonicalFileKey(helperUri)]),
+                    discoveryErrors: []
+                }
+            })
+
+            const realWs = new WorkspaceIndexer({ indexFolders: indexFoldersStub } as unknown as Indexer, h.fileInfoIndex)
+            realWs.setupCallbacks()
+            h.deps = { ...h.deps, workspaceIndexer: realWs }
+            h.resolveMap.set('RaceCls', resolved(clsUri))
+
+            // Start sibling indexing (still in flight!), then immediately launch BOTH queries
+            const siblingPromise = realWs.indexClassFolderSiblings(clsFolderUri)
+            assert.strictEqual(realWs.getClassFolderErrorState(clsFolderUri).status, 'indexing')
+
+            const statQueryPromise = h.query(clsUri, 5, 20, true)
+            const propQueryPromise = h.query(clsUri, 2, 10, true)
+
+            // Let sibling indexing finish and commit closed helper.m
+            finishSiblingIndex()
+            await siblingPromise
+
+            const [statRes, propRes] = await Promise.all([statQueryPromise, propQueryPromise])
+            // Queries MUST have awaited sibling indexing and observed the closed helper!
+            assert.strictEqual(statRes.status, 'complete')
+            assert.deepStrictEqual(statRes.locations, [
+                Location.create(helperUri, r([1, 12, 1, 20])),
+                Location.create(clsUri, r([5, 17, 5, 25]))
+            ])
+            assert.strictEqual(propRes.status, 'partial')
+            assert.strictEqual(propRes.unresolvedCandidates?.length, 1)
+            assert.strictEqual(canonicalFileKey(propRes.unresolvedCandidates![0].uri), canonicalFileKey(helperUri))
+
+            // 2. Closed `@Class/private` file inserted mid-query WITHOUT advancing workspaceEpoch or openFileGenerations
+            const lateHelperUri = toCanonicalFileUri('file:///repo/@RaceCls/private/lateHelper.m')
+            const lateHelperSrc = 'function lateHelper()\n    RaceCls.privStat();\nend\n'
+            let insertedLate = false
+            h.customResolver = (expr) => {
+                if (!insertedLate) {
+                    insertedLate = true
+                    const tok = h.fileInfoIndex.beginDiskIndex(lateHelperUri)
+                    assert.ok(tok != null)
+                    h.fileInfoIndex.commitCodeInfo(
+                        lateHelperUri,
+                        makeCodeInfo({
+                            hasClassInfo: false,
+                            globalScope: {
+                                variableDefinitions: [],
+                                variableReferences: [],
+                                functionOrUnboundReferences: [],
+                                globals: [],
+                                functionScopes: [
+                                    makeFn('lateHelper', [0, 9, 0, 19], [0, 0, 2, 3], {
+                                        functionOrUnboundReferences: [makeRef(1, 4, 'RaceCls.privStat')]
+                                    })
+                                ]
+                            }
+                        }),
+                        tok,
+                        lateHelperSrc
+                    )
+                }
+                return expr === 'RaceCls' ? resolved(clsUri) : { status: 'not_found' }
+            }
+
+            const retryOnClosedInsert = await h.query(clsUri, 5, 20, true)
+            assert.strictEqual(retryOnClosedInsert.status, 'complete')
+            assert.deepStrictEqual(retryOnClosedInsert.locations, [
+                Location.create(helperUri, r([1, 12, 1, 20])),
+                Location.create(lateHelperUri, r([1, 12, 1, 20])),
+                Location.create(clsUri, r([5, 17, 5, 25]))
+            ])
+            h.customResolver = undefined
+
+            // 3. Deleted class folder clears stale per-folder error state
+            const delFolderUri = toCanonicalFileUri('file:///repo/@DelCls')
+            indexFoldersStub.callsFake(async () => ({
+                status: 'failed',
+                indexedFiles: [],
+                failedFiles: [],
+                skippedFiles: [],
+                discoveredFileKeys: new Set(),
+                discoveryErrors: [],
+                fatalError: 'Disk read error in @DelCls'
+            }))
+            await realWs.indexClassFolderSiblings(delFolderUri)
+            assert.strictEqual(realWs.getClassFolderErrorState(delFolderUri).status, 'failed')
+            await realWs.handleDidChangeWatchedFiles({
+                changes: [{ uri: delFolderUri, type: FileChangeType.Deleted }]
+            })
+            assert.notStrictEqual(realWs.getClassFolderErrorState(delFolderUri).error, 'Disk read error in @DelCls')
+
+            // 4. Command `clear "import"` retains pkg.fn (verified R2026b), while functional `clear("import")` resets it,
+            //    and command-syntax `CmdCls.m '.sub'` stays complete!
+            const h2 = createHarness()
+            const pkgFnUri = h2.addFile(
+                'file:///repo/+pkg/fn.m',
+                makeCodeInfo({
+                    package: 'pkg',
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('fn', [0, 9, 0, 11], [0, 0, 1, 3])]
+                    }
+                }),
+                'function fn()\nend\n'
+            )
+            const topFnUri = h2.addFile(
+                'file:///repo/fn.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('fn', [0, 9, 0, 11], [0, 0, 1, 3])]
+                    }
+                }),
+                'function fn()\nend\n'
+            )
+            const doubleQuotedCmdUri = h2.addFile(
+                'file:///repo/doubleQuotedCmd.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('doubleQuotedCmd', [0, 9, 0, 24], [0, 0, 4, 3], {
+                            functionOrUnboundReferences: [
+                                makeRef(1, 4, 'import'),
+                                makeRef(2, 4, 'clear'),
+                                makeRef(3, 4, 'fn')
+                            ]
+                        })]
+                    }
+                }),
+                'function doubleQuotedCmd()\n    import pkg.fn\n    clear "import"\n    fn();\nend\n'
+            )
+            const doubleQuotedFnUri = h2.addFile(
+                'file:///repo/doubleQuotedFn.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('doubleQuotedFn', [0, 9, 0, 23], [0, 0, 4, 3], {
+                            functionOrUnboundReferences: [
+                                makeRef(1, 4, 'import'),
+                                makeRef(2, 4, 'clear'),
+                                makeRef(3, 4, 'fn')
+                            ]
+                        })]
+                    }
+                }),
+                'function doubleQuotedFn()\n    import pkg.fn\n    clear("import")\n    fn();\nend\n'
+            )
+            const cmdClsUri = h2.addFile(
+                'file:///repo/CmdCls.m',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classReferences: [{ name: 'CmdCls', range: [0, 9, 0, 15] }],
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'CmdCls', range: [0, 9, 0, 15] },
+                            range: [0, 0, 5, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [{ name: 'methods (Static)', range: [1, 4, 4, 7] }],
+                            eventsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: [makeFn('m', [2, 17, 2, 18], [2, 8, 3, 11], { isStaticMethod: true, isPublic: true })]
+                        }
+                    }
+                }),
+                'classdef CmdCls\n    methods (Static)\n        function m(arg)\n        end\n    end\nend\n'
+            )
+            const cmdCallUri = h2.addFile(
+                'file:///repo/cmdCall.m',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [makeRef(0, 0, 'CmdCls.m')],
+                        globals: [],
+                        functionScopes: []
+                    }
+                }),
+                'CmdCls.m \'.sub\';\n'
+            )
+
+            h2.resolveMap.set('pkg.fn', resolved(pkgFnUri))
+            h2.resolveMap.set('fn', resolved(topFnUri))
+            h2.resolveMap.set('CmdCls', resolved(cmdClsUri))
+            h2.resolveMap.set('CmdCls.m', resolved(cmdClsUri))
+
+            // `clear "import"` retains pkg.fn -> matches doubleQuotedCmd.m, excludes doubleQuotedFn.m
+            const pkgFnRes = await h2.query(pkgFnUri, 0, 10, true)
+            assert.strictEqual(pkgFnRes.status, 'complete')
+            assert.deepStrictEqual(pkgFnRes.locations, [
+                Location.create(pkgFnUri, r([0, 9, 0, 11])),
+                Location.create(doubleQuotedCmdUri, r([3, 4, 3, 6]))
+            ])
+
+            // Functional `clear("import")` resets imports -> top-level fn.m matches doubleQuotedFn.m, excludes doubleQuotedCmd.m
+            const topFnRes = await h2.query(topFnUri, 0, 10, true)
+            assert.strictEqual(topFnRes.status, 'complete')
+            assert.deepStrictEqual(topFnRes.locations, [
+                Location.create(doubleQuotedFnUri, r([3, 4, 3, 6])),
+                Location.create(topFnUri, r([0, 9, 0, 11]))
+            ])
+
+            // Command-syntax `CmdCls.m '.sub'` stays `complete` (not mistaken for transpose!)
+            const cmdClsRes = await h2.query(cmdClsUri, 2, 17, true)
+            assert.strictEqual(cmdClsRes.status, 'complete')
+            assert.deepStrictEqual(cmdClsRes.locations, [
+                Location.create(cmdCallUri, r([0, 7, 0, 8])),
+                Location.create(cmdClsUri, r([2, 17, 2, 18]))
+            ])
+        })
+    })
+})
