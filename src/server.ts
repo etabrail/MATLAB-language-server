@@ -27,6 +27,11 @@ import LintingSupportProvider from './providers/linting/LintingSupportProvider'
 import ExecuteCommandProvider, { MatlabLSCommands } from './providers/lspCommands/ExecuteCommandProvider'
 import NavigationSupportProvider from './providers/navigation/NavigationSupportProvider'
 import ImplementationProvider from './providers/navigation/ImplementationProvider'
+import SafeDeleteProvider, { SafeDeleteParams } from './providers/refactoring/SafeDeleteProvider'
+import MutationPlanManager, {
+    SyncAfterWorkspaceMutationParams,
+    ValidatePlanFreshnessParams
+} from './refactoring/MutationPlanManager'
 import { MvmExternalClassMetadataProvider } from './indexing/ClassHierarchyIndex'
 import LifecycleNotificationHelper from './lifecycle/LifecycleNotificationHelper'
 import MVM, { IMVM, MatlabMVMConnectionState } from './mvm/impl/MVM'
@@ -102,6 +107,11 @@ export async function startServer (): Promise<void> {
     const lintingSupportProvider = new LintingSupportProvider(matlabLifecycleManager, mvm)
     const executeCommandProvider = new ExecuteCommandProvider(lintingSupportProvider)
     const completionSupportProvider = new CompletionSupportProvider(matlabLifecycleManager, mvm)
+    const externalClassMetadataProvider = new MvmExternalClassMetadataProvider(
+        mvm,
+        pathSynchronizer,
+        pathResolver
+    )
     const navigationSupportProvider = new NavigationSupportProvider(
         matlabLifecycleManager,
         fileInfoIndex,
@@ -109,12 +119,8 @@ export async function startServer (): Promise<void> {
         documentIndexer,
         pathResolver,
         workspaceIndexer,
-        pathSynchronizer
-    )
-    const externalClassMetadataProvider = new MvmExternalClassMetadataProvider(
-        mvm,
         pathSynchronizer,
-        pathResolver
+        externalClassMetadataProvider
     )
     const implementationProvider = new ImplementationProvider(
         matlabLifecycleManager,
@@ -126,6 +132,28 @@ export async function startServer (): Promise<void> {
         pathSynchronizer,
         externalClassMetadataProvider
     )
+    const documentManager: TextDocuments<TextDocument> = new TextDocuments(TextDocument)
+    const mutationPlanManager = new MutationPlanManager({
+        fileInfoIndex,
+        documentManager,
+        documentIndexer,
+        workspaceIndexer,
+        indexer,
+        pathSynchronizer,
+        pathResolver,
+        externalMetadataProvider: externalClassMetadataProvider
+    })
+    const safeDeleteProvider = new SafeDeleteProvider({
+        matlabLifecycleManager,
+        fileInfoIndex,
+        indexer,
+        documentIndexer,
+        pathResolver,
+        workspaceIndexer,
+        pathSynchronizer,
+        mutationPlanManager,
+        externalMetadataProvider: externalClassMetadataProvider
+    })
     let supportsHierarchicalDocumentSymbols = false
     let supportsPullDiagnostics = false
     const renameSymbolProvider = new RenameSymbolProvider(matlabLifecycleManager, documentIndexer, fileInfoIndex)
@@ -134,8 +162,6 @@ export async function startServer (): Promise<void> {
 
     const projectEventNotifier = new ProjectEventNotifier(matlabLifecycleManager)
 
-    // Create basic text document manager
-    const documentManager: TextDocuments<TextDocument> = new TextDocuments(TextDocument)
     const pendingSyntheticOpenChanges = new Map<string, { version: number, text: string }>()
 
     let hasMatlabBeenRequested: boolean = false
@@ -172,6 +198,7 @@ export async function startServer (): Promise<void> {
                 void navigationSupportProvider.handleDocumentSymbol(textDocument.uri, documentManager, RequestType.DocumentSymbol)
             })
         } else if (state === MatlabMVMConnectionState.DISCONNECTED) {
+            mutationPlanManager.clearAllPlans()
             externalClassMetadataProvider.invalidateCache()
             workspaceIndexer.handleMatlabDisconnected()
         }
@@ -229,6 +256,12 @@ export async function startServer (): Promise<void> {
                     matlabImplementations: {
                         version: 1,
                         supportsImplementationStatus: true
+                    },
+                    matlabSafeDelete: {
+                        version: 1,
+                        supportsDeletePlan: true,
+                        supportsFreshnessValidation: true,
+                        supportsMutationBarrier: true
                     }
                 }
             }
@@ -525,13 +558,25 @@ export async function startServer (): Promise<void> {
     // Start listening to open/change/close text document events
     documentManager.listen(connection)
 
-    /** --------------------  RENAME SUPPORT   -------------------- **/
+    /** --------------------  RENAME & SAFE DELETE SUPPORT   -------------------- **/
     connection.onPrepareRename(async params => {
         return await renameSymbolProvider.prepareRename(params, documentManager)
     })
 
     connection.onRenameRequest(async params => {
         return await renameSymbolProvider.handleRenameRequest(params, documentManager)
+    })
+
+    connection.onRequest('matlab/safeDelete', async (params: SafeDeleteParams) => {
+        return await safeDeleteProvider.handleSafeDeleteRequest(params, documentManager)
+    })
+
+    connection.onRequest('matlab/validatePlanFreshness', async (params: ValidatePlanFreshnessParams) => {
+        return await mutationPlanManager.validatePlanFreshness(params)
+    })
+
+    connection.onRequest('matlab/syncAfterWorkspaceMutation', async (params: SyncAfterWorkspaceMutationParams) => {
+        return await mutationPlanManager.syncAfterWorkspaceMutation(params)
     })
 
     /** -------------- VARIABLE HIGHLIGHTING SUPPORT --------------- **/

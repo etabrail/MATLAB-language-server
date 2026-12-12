@@ -633,6 +633,40 @@ describe('ImplementationProvider (Wave 4)', () => {
                         }
                     }
                 }
+                if (className === 'matlab.unittest.TestCase') {
+                    return {
+                        status: 'ok',
+                        metadata: {
+                            name: 'matlab.unittest.TestCase',
+                            isAbstract: true,
+                            isSealed: false,
+                            restrictsSubclassing: false,
+                            directSuperclasses: ['handle'],
+                            transitiveSuperclasses: ['handle'],
+                            abstractMethods: [],
+                            abstractProperties: [],
+                            methods: [],
+                            properties: []
+                        }
+                    }
+                }
+                if (className === 'handle') {
+                    return {
+                        status: 'ok',
+                        metadata: {
+                            name: 'handle',
+                            isAbstract: true,
+                            isSealed: false,
+                            restrictsSubclassing: false,
+                            directSuperclasses: [],
+                            transitiveSuperclasses: [],
+                            abstractMethods: [],
+                            abstractProperties: [],
+                            methods: [],
+                            properties: []
+                        }
+                    }
+                }
                 return { status: 'not_found', className }
             }
         }

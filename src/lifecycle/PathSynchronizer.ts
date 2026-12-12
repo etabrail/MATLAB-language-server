@@ -47,6 +47,10 @@ export default class PathSynchronizer {
     private readonly desiredPaths = new Map<string, string>()
     private readonly appliedPaths = new Map<string, string>()
     private readonly pathEpochListeners = new Set<(epoch: number) => void>()
+    private cachedActivePathEpoch = -1
+    private cachedActivePaths: readonly string[] | null = null
+    private cachedMatlabRootGeneration = -1
+    private cachedMatlabRoot: string | null = null
 
     constructor (
         private readonly matlabLifecycleManager: MatlabLifecycleManager,
@@ -211,6 +215,160 @@ export default class PathSynchronizer {
         return this.enqueue(operation)
     }
 
+    /**
+     * Returns the current ordered MATLAB search path folders (cached per pathEpoch).
+     * Queries MATLAB's live `path` via MVM on the serialized path queue, returning null
+     * if MATLAB is unavailable or the query fails.
+     */
+    async getOrderedActivePaths (): Promise<readonly string[] | null> {
+        if (!this.mvm.isReady()) {
+            return null
+        }
+
+        const currentEpoch = this.pathEpoch
+        if (this.cachedActivePathEpoch === currentEpoch && this.cachedActivePaths != null) {
+            return this.cachedActivePaths
+        }
+
+        const capturedGeneration = this.connectionGeneration
+        try {
+            return await this.runSerializedPathOp(async () => {
+                if (!this.isGenerationCurrent(capturedGeneration)) {
+                    return null
+                }
+                if (this.cachedActivePathEpoch === this.pathEpoch && this.cachedActivePaths != null) {
+                    return this.cachedActivePaths
+                }
+                const response = await this.mvm.feval('path', 1, [])
+                if (response == null || 'error' in response) {
+                    return null
+                }
+                const rawPath = parse(response.result?.[0])
+                if (typeof rawPath !== 'string') {
+                    return null
+                }
+                const dirs = rawPath
+                    .split(path.delimiter)
+                    .map(segment => segment.trim())
+                    .filter(segment => segment.length > 0)
+                    .map(segment => normalizeFileSystemPath(segment))
+                if (this.isGenerationCurrent(capturedGeneration) && this.pathEpoch === currentEpoch) {
+                    this.cachedActivePathEpoch = currentEpoch
+                    this.cachedActivePaths = dirs
+                }
+                return dirs
+            })
+        } catch {
+            return null
+        }
+    }
+
+    /**
+     * Returns MATLAB's current working directory (`pwd`) via MVM on the serialized path queue,
+     * returning null if MATLAB is unavailable, path sync has an error, or the query fails.
+     */
+    async getSynchronizedWorkingDirectory (): Promise<string | null> {
+        if (!this.mvm.isReady() || this.lastPathSyncError != null) {
+            return null
+        }
+
+        const capturedGeneration = this.connectionGeneration
+        try {
+            return await this.runSerializedPathOp(async () => {
+                if (!this.isGenerationCurrent(capturedGeneration) || this.lastPathSyncError != null) {
+                    return null
+                }
+                const response = await this.mvm.feval('pwd', 1, [])
+                if (response == null || 'error' in response) {
+                    return null
+                }
+                const rawCwd = parse(response.result?.[0])
+                if (typeof rawCwd !== 'string' || rawCwd.trim().length === 0) {
+                    return null
+                }
+                return normalizeFileSystemPath(rawCwd.trim())
+            })
+        } catch {
+            return null
+        }
+    }
+
+    /**
+     * Returns MATLAB's installation root (`matlabroot`) via MVM on the serialized path queue,
+     * cached per connection generation. Returns null if MATLAB is unavailable or the query fails.
+     */
+    async getMatlabRoot (): Promise<string | null> {
+        if (!this.mvm.isReady()) {
+            return null
+        }
+
+        const capturedGeneration = this.connectionGeneration
+        if (this.cachedMatlabRootGeneration === capturedGeneration && this.cachedMatlabRoot != null) {
+            return this.cachedMatlabRoot
+        }
+
+        try {
+            return await this.runSerializedPathOp(async () => {
+                if (!this.isGenerationCurrent(capturedGeneration)) {
+                    return null
+                }
+                if (this.cachedMatlabRootGeneration === capturedGeneration && this.cachedMatlabRoot != null) {
+                    return this.cachedMatlabRoot
+                }
+                const response = await this.mvm.feval('matlabroot', 1, [])
+                if (response == null || typeof response !== 'object' || Array.isArray(response) || 'error' in response) {
+                    return null
+                }
+                const rawRoot = parse(response.result?.[0])
+                if (typeof rawRoot !== 'string' || rawRoot.trim().length === 0) {
+                    return null
+                }
+                const normalized = normalizeFileSystemPath(rawRoot.trim())
+                if (this.isGenerationCurrent(capturedGeneration)) {
+                    this.cachedMatlabRootGeneration = capturedGeneration
+                    this.cachedMatlabRoot = normalized
+                }
+                return normalized
+            })
+        } catch {
+            return null
+        }
+    }
+
+    /**
+     * Runs MATLAB `rehash` on the serialized path queue after workspace filesystem
+     * mutations (file/folder deletion or rename) and advances `pathEpoch` so dependent
+     * caches (`PathResolver`, external metadata, active path snapshot) invalidate cleanly.
+     */
+    async runRehash (): Promise<number> {
+        // Reconcile path readiness first so a known path synchronization failure cannot be masked.
+        await this.ensurePathReady()
+        if (!this.mvm.isReady()) {
+            throw new Error('MATLAB MVM is not ready for rehash.')
+        }
+        const capturedGeneration = this.connectionGeneration
+        return await this.runSerializedPathOp(async () => {
+            this.assertGenerationCurrent(capturedGeneration)
+            if (this.lastPathSyncError != null) {
+                throw this.lastPathSyncError
+            }
+            const response = await this.mvm.feval('rehash', 0, [])
+            if (response == null || typeof response !== 'object' || Array.isArray(response)) {
+                throw new Error('MATLAB rehash returned a malformed MVM response.')
+            }
+            if ('error' in response) {
+                const msg = String(response.error?.msg ?? 'Unknown error')
+                throw new Error(`MATLAB rehash failed: ${msg}`)
+            }
+            const resultVal = (response as { result?: unknown }).result
+            if (!('result' in response) || !Array.isArray(resultVal) || resultVal.length !== 0) {
+                throw new Error('MATLAB rehash returned a malformed MVM response (expected empty result array).')
+            }
+            this.assertGenerationCurrent(capturedGeneration)
+            return this.advanceEpoch()
+        })
+    }
+
     private enqueue<T> (operation: () => Promise<T>): Promise<T> {
         const resultPromise = this.queue.then(operation, operation)
         this.queue = resultPromise.then(() => undefined, () => undefined)
@@ -233,6 +391,8 @@ export default class PathSynchronizer {
 
     private advanceEpoch (): number {
         this.pathEpoch += 1
+        this.cachedActivePathEpoch = -1
+        this.cachedActivePaths = null
         for (const listener of this.pathEpochListeners) {
             listener(this.pathEpoch)
         }
@@ -256,6 +416,8 @@ export default class PathSynchronizer {
         this.hasSeededDesiredPaths = false
         this.connectSyncPromise = null
         this.lastPathSyncError = null
+        this.cachedActivePathEpoch = -1
+        this.cachedActivePaths = null
         this.desiredPaths.clear()
         this.appliedPaths.clear()
         this.startConnectSync(true, true)

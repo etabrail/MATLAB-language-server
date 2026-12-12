@@ -34,6 +34,7 @@ import DocumentIndexer from '../../indexing/DocumentIndexer'
 import WorkspaceIndexer from '../../indexing/WorkspaceIndexer'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import PathResolver from './PathResolver'
+import { ExternalClassMetadataProvider } from '../../indexing/ClassHierarchyIndex'
 import NotificationService, { Notification } from '../../notifications/NotificationService'
 import * as SymbolSearchService from '../../indexing/SymbolSearchService'
 import { canonicalFileKey } from '../../utils/CanonicalUriUtils'
@@ -47,7 +48,8 @@ class NavigationSupportProvider {
         protected documentIndexer: DocumentIndexer,
         protected pathResolver: PathResolver,
         protected workspaceIndexer?: WorkspaceIndexer,
-        protected pathSynchronizer?: PathSynchronizer
+        protected pathSynchronizer?: PathSynchronizer,
+        protected externalClassMetadataProvider?: ExternalClassMetadataProvider
     ) {}
 
     /**
@@ -121,7 +123,8 @@ class NavigationSupportProvider {
                 pathSynchronizer: this.pathSynchronizer,
                 pathResolver: this.pathResolver,
                 indexer: this.indexer,
-                requestType: RequestType.References
+                requestType: RequestType.References,
+                externalMetadataProvider: this.externalClassMetadataProvider
             }
         )
     }

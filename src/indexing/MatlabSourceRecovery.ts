@@ -80,15 +80,33 @@ export class SourceIndex {
     }
 
     /**
-     * Checks whether the identifier at range is immediately preceded by '@'
-     * (named function handle syntax such as @foo, @pkg.foo, @LocalClass.staticMethod).
+     * Returns the character offset of the `'@'` operator immediately preceding `range`
+     * (named function handle syntax such as `@foo`, `@ foo`, or `@ ... % comment\n foo`),
+     * handling arbitrary horizontal whitespace and MATLAB `...` line continuations (LF/CRLF,
+     * trailing comments, blank lines, `%` comment lines, and `%{ ... %}` block comments).
+     * Returns `null` if `range` is not preceded by a named-handle `'@'`.
      */
-    isPrecededByAtSign (range: Range): boolean {
-        let idx = this.positionToOffset(range.start) - 1
-        while (idx >= 0 && (this.text[idx] === ' ' || this.text[idx] === '\t')) {
+    findPrecedingAtSignOffset (range: Range): number | null {
+        const targetOffset = this.positionToOffset(range.start)
+        let idx = targetOffset - 1
+        while (idx >= 0 && isHorizontalSpace(this.text[idx])) {
             idx -= 1
         }
-        return idx >= 0 && this.text[idx] === '@'
+        if (idx >= 0 && this.text[idx] === '@') {
+            return idx
+        }
+        if (idx < 0 || (this.text[idx] !== '\n' && this.text[idx] !== '\r')) {
+            return null
+        }
+        return findContinuationPrecedingAtSignOffset(this.text, targetOffset, idx + 1)
+    }
+
+    /**
+     * Checks whether the identifier at range is immediately preceded by '@'
+     * (named function handle syntax such as @foo, @ foo, @pkg.foo, or @ ...\n foo).
+     */
+    isPrecededByAtSign (range: Range): boolean {
+        return this.findPrecedingAtSignOffset(range) != null
     }
 }
 
@@ -183,7 +201,7 @@ function skipLineComment (text: string, offset: number): number {
  * Checks if a line starting at `lineStart` is a MATLAB block comment opener (`%{`)
  * or closer (`%}`) — per MATLAB syntax, only whitespace may surround `%{` / `%}` on its line.
  */
-function getBlockCommentMarkerOnLine (text: string, lineStart: number): { kind: 'open' | 'close', lineEnd: number } | null {
+export function getBlockCommentMarkerOnLine (text: string, lineStart: number): { kind: 'open' | 'close', lineEnd: number } | null {
     let i = lineStart
     while (i < text.length && isHorizontalSpace(text[i])) {
         i += 1
@@ -201,6 +219,9 @@ function getBlockCommentMarkerOnLine (text: string, lineStart: number): { kind: 
     while (i < text.length && isHorizontalSpace(text[i])) {
         i += 1
     }
+    if (i < text.length && text[i] === '\r') {
+        i += 1
+    }
     if (i < text.length && text[i] !== '\n') {
         return null
     }
@@ -212,7 +233,7 @@ function getBlockCommentMarkerOnLine (text: string, lineStart: number): { kind: 
  * supporting nested `%{ ... %}` blocks. Returns the offset immediately after the closing
  * line's `\n` (or `text.length`).
  */
-function skipBlockCommentFromLineStart (text: string, lineStart: number): number {
+export function skipBlockCommentFromLineStart (text: string, lineStart: number): number {
     const first = getBlockCommentMarkerOnLine(text, lineStart)
     if (first == null || first.kind !== 'open') {
         return lineStart
@@ -244,7 +265,7 @@ function skipBlockCommentFromLineStart (text: string, lineStart: number): number
  * Skips MATLAB horizontal whitespace and `...` line continuations (including
  * full-line `%` comments or `%{ ... %}` block comments appearing on continued lines).
  */
-function skipHorizontalWhitespaceAndContinuations (text: string, startOffset: number): WhitespaceSkipResult {
+export function skipHorizontalWhitespaceAndContinuations (text: string, startOffset: number): WhitespaceSkipResult {
     let i = startOffset
     let hadContinuation = false
 
@@ -281,6 +302,10 @@ function skipHorizontalWhitespaceAndContinuations (text: string, startOffset: nu
                     i = nl + 1
                     continue
                 }
+                if (j < text.length && text[j] === '\r' && text[j + 1] === '\n') {
+                    i = j + 2
+                    continue
+                }
                 if (j < text.length && text[j] === '\n') {
                     i = j + 1
                     continue
@@ -298,6 +323,178 @@ function skipHorizontalWhitespaceAndContinuations (text: string, startOffset: nu
     }
 
     return { offset: i, hadContinuation, unterminatedContinuation: false }
+}
+
+function previousLineBounds (text: string, currentLineStart: number): { lineStart: number, lineEnd: number } | null {
+    if (currentLineStart <= 0) {
+        return null
+    }
+    let lineEnd = currentLineStart - 1
+    if (text[lineEnd] === '\n' && lineEnd > 0 && text[lineEnd - 1] === '\r') {
+        lineEnd -= 1
+    }
+    const prevNl = lineEnd > 0 ? text.lastIndexOf('\n', lineEnd - 1) : -1
+    return { lineStart: prevNl + 1, lineEnd }
+}
+
+/**
+ * Scans backward across MATLAB `...` line continuations (plus blank lines, `%` comment lines,
+ * and `%{ ... %}` block comments on LF or CRLF) to locate a preceding unquoted, uncommented `'@'`
+ * whose forward continuation skip reaches `targetOffset` exactly.
+ */
+function findContinuationPrecedingAtSignOffset (
+    text: string,
+    targetOffset: number,
+    initialLineStart: number
+): number | null {
+    let curLineStart = initialLineStart
+    let blockCommentDepth = 0
+
+    while (curLineStart > 0) {
+        const bounds = previousLineBounds(text, curLineStart)
+        if (bounds == null) {
+            return null
+        }
+        const { lineStart, lineEnd } = bounds
+        curLineStart = lineStart
+
+        const blockMarker = getBlockCommentMarkerOnLine(text, lineStart)
+        if (blockMarker?.kind === 'close') {
+            blockCommentDepth += 1
+            continue
+        }
+        if (blockMarker?.kind === 'open') {
+            if (blockCommentDepth > 0) {
+                blockCommentDepth -= 1
+                continue
+            }
+            return null
+        }
+        if (blockCommentDepth > 0) {
+            continue
+        }
+
+        let k = lineStart
+        while (k < lineEnd && isHorizontalSpace(text[k])) {
+            k += 1
+        }
+        if (k >= lineEnd || text[k] === '%') {
+            continue
+        }
+
+        // Scan code line forward respecting MATLAB string/char literals, `%` comments, and `...`
+        let i = lineStart
+        let lastNonSpaceIdx = -1
+        let foundEllipsis = false
+        while (i < lineEnd) {
+            const ch = text[i]
+            if (isHorizontalSpace(ch)) {
+                i += 1
+                continue
+            }
+            if (ch === '%') {
+                break
+            }
+            if (text.startsWith('...', i)) {
+                foundEllipsis = true
+                break
+            }
+            if (ch === '"') {
+                i = Math.min(lineEnd, skipDoubleQuotedString(text, i))
+                lastNonSpaceIdx = i - 1
+                continue
+            }
+            if (ch === '\'' && !isTransposeQuote(text, i)) {
+                i = Math.min(lineEnd, skipSingleQuotedCharVector(text, i))
+                lastNonSpaceIdx = i - 1
+                continue
+            }
+            lastNonSpaceIdx = i
+            i += 1
+        }
+
+        if (!foundEllipsis) {
+            return null
+        }
+        if (lastNonSpaceIdx < 0) {
+            // Continuation-only line (`... % comment`), continue walking backward
+            continue
+        }
+        if (text[lastNonSpaceIdx] === '@') {
+            const fwd = skipHorizontalWhitespaceAndContinuations(text, lastNonSpaceIdx + 1)
+            return fwd.offset === targetOffset ? lastNonSpaceIdx : null
+        }
+        return null
+    }
+
+    return null
+}
+
+/**
+ * Parses a named function handle operand (`@foo`, `@ foo`, `@ ... % comment\n pkg.foo`) from
+ * `text.slice(startOffset, endOffset)` using MATLAB's horizontal-whitespace and `...` continuation
+ * lexer. Returns the canonical dotted identifier or `null` for anonymous handles (`@(x)...`) or
+ * non-handle expressions.
+ */
+export function isAnonymousHandleSpan (
+    text: string,
+    startOffset: number,
+    endOffset: number
+): boolean {
+    let i = skipHorizontalWhitespaceAndContinuations(text, startOffset).offset
+    if (i >= endOffset || text[i] !== '@') {
+        return false
+    }
+    i = skipHorizontalWhitespaceAndContinuations(text, i + 1).offset
+    return i < endOffset && text[i] === '('
+}
+
+export function extractNamedHandleWithAtOffset (
+    text: string,
+    startOffset: number,
+    endOffset: number
+): { target: string, atOffset: number } | null {
+    const atOffset = skipHorizontalWhitespaceAndContinuations(text, startOffset).offset
+    if (atOffset >= endOffset || text[atOffset] !== '@') {
+        return null
+    }
+    let i = skipHorizontalWhitespaceAndContinuations(text, atOffset + 1).offset
+    if (i >= endOffset || !isIdentifierStart(text[i])) {
+        return null
+    }
+    const parts: string[] = []
+    while (i < endOffset) {
+        const segStart = i
+        if (!isIdentifierStart(text[i])) {
+            return null
+        }
+        i += 1
+        while (i < endOffset && isIdentifierCont(text[i])) {
+            i += 1
+        }
+        parts.push(text.slice(segStart, i))
+        const afterSeg = skipHorizontalWhitespaceAndContinuations(text, i).offset
+        if (afterSeg >= endOffset) {
+            return { target: parts.join('.'), atOffset }
+        }
+        if (isMemberDotAt(text, afterSeg)) {
+            i = skipHorizontalWhitespaceAndContinuations(text, afterSeg + 1).offset
+            if (i >= endOffset) {
+                return null
+            }
+            continue
+        }
+        return null
+    }
+    return parts.length > 0 ? { target: parts.join('.'), atOffset } : null
+}
+
+export function extractNamedHandleTargetFromSpan (
+    text: string,
+    startOffset: number,
+    endOffset: number
+): string | null {
+    return extractNamedHandleWithAtOffset(text, startOffset, endOffset)?.target ?? null
 }
 
 function isMemberDotAt (text: string, offset: number): boolean {

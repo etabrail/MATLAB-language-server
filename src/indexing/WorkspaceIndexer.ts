@@ -1,13 +1,15 @@
 // Copyright 2022 - 2026 The MathWorks, Inc.
 
+import * as fs from 'fs/promises'
 import {
     DidChangeWatchedFilesParams,
     FileChangeType,
+    FileEvent,
     WorkspaceFoldersChangeEvent
 } from 'vscode-languageserver'
 import ClientCapabilitiesManager from '../lifecycle/ClientCapabilitiesManager'
 import ConfigurationManager, { Settings } from '../lifecycle/ConfigurationManager'
-import Indexer from './Indexer'
+import Indexer, { computeRawByteSha256 } from './Indexer'
 import FileInfoIndex from './FileInfoIndex'
 import ClientConnection from '../ClientConnection'
 import {
@@ -15,7 +17,12 @@ import {
     CloseReindexEvent,
     OpenDocumentIndexedEvent
 } from './DocumentIndexer'
-import { canonicalFileKey, isPathWithinFolder, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
+import {
+    canonicalFileKey,
+    isPathWithinFolder,
+    toCanonicalFileUri,
+    tryGetNormalizedFsPath
+} from '../utils/CanonicalUriUtils'
 import WorkspaceIgnoreMatcher from '../utils/WorkspaceIgnoreMatcher'
 import * as FileNameUtils from '../utils/FileNameUtils'
 
@@ -125,6 +132,243 @@ export default class WorkspaceIndexer {
      */
     getMutationEpoch (): number {
         return this.mutationEpoch
+    }
+
+    /**
+     * Returns a snapshot of the configured workspace folder URIs known to WorkspaceIndexer.
+     */
+    getWorkspaceFolderUris (): readonly string[] {
+        return [...this.cachedWorkspaceFolderUris]
+    }
+
+    /**
+     * Awaits all currently tracked pending mutations (watched files, close-to-disk
+     * re-indexing, sibling tasks, folder/config changes).
+     */
+    async awaitPendingMutations (): Promise<void> {
+        await this.drainPendingMutations()
+    }
+
+    protected async lstatPath (fsPath: string): Promise<Awaited<ReturnType<typeof fs.lstat>>> {
+        return await fs.lstat(fsPath)
+    }
+
+    /**
+     * Reconciles a set of mutated URIs directly against current disk state so that
+     * deleted files/directories are evicted and modified/created closed `.m` files
+     * are re-indexed even if a client watcher notification was delayed or omitted.
+     */
+    async syncChangedUrisFromDisk (changedUris: readonly string[]): Promise<void> {
+        if (changedUris.length === 0) {
+            return
+        }
+        await this.drainPendingMutations()
+
+        const events: FileEvent[] = []
+        const seenKeys = new Set<string>()
+        const config = await ConfigurationManager.getConfiguration()
+        const ignoreMatcher = new WorkspaceIgnoreMatcher({
+            ignoredPaths: config.ignoredPaths,
+            ignoredPathsBaseUri: config.ignoredPathsBaseUri,
+            workspaceFolderUris: this.cachedWorkspaceFolderUris
+        })
+        const workspaceRootKeys = new Set<string>(
+            this.cachedWorkspaceFolderUris.map(folderUri => canonicalFileKey(toCanonicalFileUri(folderUri)))
+        )
+
+        try {
+            for (const rawUri of changedUris) {
+                const canonicalUri = toCanonicalFileUri(rawUri)
+                const canonicalKey = canonicalFileKey(canonicalUri)
+                if (seenKeys.has(canonicalKey)) {
+                    continue
+                }
+                seenKeys.add(canonicalKey)
+
+                const fsPath = tryGetNormalizedFsPath(canonicalUri)
+                if (fsPath == null) {
+                    throw new Error(`Cannot reconcile non-file or invalid URI "${rawUri}" against disk.`)
+                }
+
+                const enqueueFormerDeletions = (includeExact: boolean): void => {
+                    const seenDel = new Set<string>()
+                    for (const tracked of this.fileInfoIndex.getAllEntries()) {
+                        if (
+                            tracked.canonicalKey !== canonicalKey &&
+                            isPathWithinFolder(tracked.uri, canonicalUri) &&
+                            !seenDel.has(tracked.canonicalKey)
+                        ) {
+                            seenDel.add(tracked.canonicalKey)
+                            events.push({ uri: tracked.uri, type: FileChangeType.Deleted })
+                        }
+                    }
+                    if (
+                        includeExact &&
+                        (this.fileInfoIndex.getEntryByCanonicalKey(canonicalKey) != null || this.eligibleFileKeys.has(canonicalKey))
+                    ) {
+                        events.push({ uri: canonicalUri, type: FileChangeType.Deleted })
+                    }
+                }
+
+                const isWorkspaceRoot = workspaceRootKeys.has(canonicalKey)
+                let stat: Awaited<ReturnType<typeof fs.stat>> | null = null
+                try {
+                    const lstat = await this.lstatPath(fsPath)
+                    if (lstat.isSymbolicLink()) {
+                        if (!isWorkspaceRoot) {
+                            enqueueFormerDeletions(true)
+                            throw new Error(`Refusing to follow symbolic link "${fsPath}" during disk reconciliation.`)
+                        }
+                        stat = await fs.stat(fsPath)
+                    } else {
+                        stat = lstat
+                    }
+                } catch (err: unknown) {
+                    const code = (err as NodeJS.ErrnoException)?.code
+                    if (code === 'ENOENT' || code === 'ENOTDIR') {
+                        stat = null
+                    } else if (err instanceof Error && err.message.startsWith('Refusing to follow symbolic link')) {
+                        throw err
+                    } else {
+                        throw new Error(`Failed to inspect "${fsPath}" during disk reconciliation: ${String(err)}`)
+                    }
+                }
+
+                if (stat == null) {
+                    const hasTrackedEntry = this.fileInfoIndex.getEntryByCanonicalKey(canonicalKey) != null ||
+                    this.eligibleFileKeys.has(canonicalKey) ||
+                    Array.from(this.fileInfoIndex.getAllEntries()).some(e => isPathWithinFolder(e.uri, canonicalUri)) ||
+                    Array.from(this.eligibleFileKeys).some(k => {
+                        const e = this.fileInfoIndex.getEntryByCanonicalKey(k)
+                        return e != null && isPathWithinFolder(e.uri, canonicalUri)
+                    })
+                    if (hasTrackedEntry) {
+                        events.push({ uri: canonicalUri, type: FileChangeType.Deleted })
+                    }
+                    continue
+                }
+
+                if (stat.isDirectory()) {
+                // File-to-directory replacement (e.g. `foo.m` replaced by `foo.m/`): explicitly
+                // evict any exact former file entry or eligibility key before reconciling children.
+                    if (this.fileInfoIndex.getEntryByCanonicalKey(canonicalKey) != null || this.eligibleFileKeys.has(canonicalKey)) {
+                        events.push({ uri: canonicalUri, type: FileChangeType.Deleted })
+                    }
+                    const discovered = await this.indexer.discoverMFiles(
+                        [canonicalUri],
+                        ignoreMatcher,
+                        { rejectRootSymlinks: !isWorkspaceRoot }
+                    )
+                    if (discovered.errors.length > 0 || (discovered.skippedSymlinks?.length ?? 0) > 0) {
+                        const firstErr = discovered.errors[0] ?? discovered.skippedSymlinks?.[0] ?? 'Directory discovery failed'
+                        throw new Error(`Failed to reconcile directory "${canonicalUri}": ${firstErr}`)
+                    }
+                    const discoveredKeys = new Set<string>()
+                    for (const file of discovered.files) {
+                        discoveredKeys.add(file.canonicalKey)
+                        const entry = this.fileInfoIndex.getEntryByCanonicalKey(file.canonicalKey)
+                        const isEligible = this.isUriEligibleForWorkspace(file.uri, config)
+                        if (entry?.lifecycleState === 'open') {
+                            if (isEligible && !this.eligibleFileKeys.has(file.canonicalKey)) {
+                                this.eligibleFileKeys.add(file.canonicalKey)
+                            }
+                            continue
+                        }
+                        let diskHash: string | null = null
+                        try {
+                            diskHash = computeRawByteSha256(await fs.readFile(file.fsPath))
+                        } catch (err: unknown) {
+                            const code = (err as NodeJS.ErrnoException)?.code
+                            if (code === 'ENOENT' || code === 'ENOTDIR') {
+                                if (entry != null || this.eligibleFileKeys.has(file.canonicalKey)) {
+                                    events.push({ uri: file.uri, type: FileChangeType.Deleted })
+                                }
+                                continue
+                            }
+                            throw new Error(`Failed to read "${file.fsPath}" during disk reconciliation: ${String(err)}`)
+                        }
+                        if (
+                            entry == null ||
+                        entry.status !== 'ok' ||
+                        entry.rawByteSha256 !== diskHash ||
+                        (isEligible && !this.eligibleFileKeys.has(file.canonicalKey))
+                        ) {
+                            events.push({ uri: file.uri, type: FileChangeType.Changed })
+                        }
+                    }
+                    // Reconcile tracked descendants that no longer exist on disk under this directory
+                    const deletedDescendantKeys = new Set<string>()
+                    for (const tracked of this.fileInfoIndex.getAllEntries()) {
+                        if (
+                            tracked.lifecycleState !== 'open' &&
+                        isPathWithinFolder(tracked.uri, canonicalUri) &&
+                        !discoveredKeys.has(tracked.canonicalKey) &&
+                        !deletedDescendantKeys.has(tracked.canonicalKey)
+                        ) {
+                            deletedDescendantKeys.add(tracked.canonicalKey)
+                            events.push({ uri: tracked.uri, type: FileChangeType.Deleted })
+                        }
+                    }
+                    continue
+                }
+
+                // Non-directory path on disk (regular file or non-regular filesystem entry):
+                // First evict ANY former tracked descendants if this path used to be an indexed directory
+                // (e.g. `pkg/` replaced by regular file `pkg` or `pkg.m/` replaced by file `pkg.m`).
+                enqueueFormerDeletions(false)
+
+                if (!stat.isFile()) {
+                    if (this.fileInfoIndex.getEntryByCanonicalKey(canonicalKey) != null || this.eligibleFileKeys.has(canonicalKey)) {
+                        events.push({ uri: canonicalUri, type: FileChangeType.Deleted })
+                    }
+                    throw new Error(`Unexpected non-regular filesystem entry "${fsPath}" during disk reconciliation.`)
+                }
+
+                if (!FileNameUtils.isMFile(canonicalUri)) {
+                    if (this.fileInfoIndex.getEntryByCanonicalKey(canonicalKey) != null || this.eligibleFileKeys.has(canonicalKey)) {
+                        events.push({ uri: canonicalUri, type: FileChangeType.Deleted })
+                    }
+                    continue
+                }
+
+                const entry = this.fileInfoIndex.getEntryByCanonicalKey(canonicalKey)
+                const isEligible = this.isUriEligibleForWorkspace(canonicalUri, config)
+                if (entry?.lifecycleState === 'open') {
+                    if (isEligible && !this.eligibleFileKeys.has(canonicalKey)) {
+                        this.eligibleFileKeys.add(canonicalKey)
+                    }
+                    continue
+                }
+                let diskHash: string | null = null
+                try {
+                    diskHash = computeRawByteSha256(await fs.readFile(fsPath))
+                } catch (err: unknown) {
+                    const code = (err as NodeJS.ErrnoException)?.code
+                    if (code === 'ENOENT' || code === 'ENOTDIR') {
+                        if (entry != null || this.eligibleFileKeys.has(canonicalKey)) {
+                            events.push({ uri: canonicalUri, type: FileChangeType.Deleted })
+                        }
+                        continue
+                    }
+                    throw new Error(`Failed to read "${fsPath}" during disk reconciliation: ${String(err)}`)
+                }
+                if (
+                    entry == null ||
+                entry.status !== 'ok' ||
+                entry.rawByteSha256 !== diskHash ||
+                (isEligible && !this.eligibleFileKeys.has(canonicalKey))
+                ) {
+                    events.push({ uri: canonicalUri, type: FileChangeType.Changed })
+                }
+            }
+        } finally {
+            // Always flush accumulated deletion/change events BEFORE propagating any error
+            // (e.g. non-regular FIFO/device rejection after a former directory was replaced)
+            // so stale descendants are never left cached in the index.
+            if (events.length > 0) {
+                await this.handleDidChangeWatchedFiles({ changes: events })
+            }
+        }
     }
 
     /**
@@ -591,13 +835,45 @@ export default class WorkspaceIndexer {
         this.mutationEpoch++
         const mutation = (async () => {
             const result = await event.promise
-            // Ignore stale outcomes so an older close-read cannot corrupt a reopened document
+            // Ignore stale close writes so an older close-read cannot corrupt a reopened document,
+            // EXCEPT if a previously unsaved file was saved, closed, and immediately reopened before
+            // the close-read settled: verify regular-file disk existence & eligibility and admit it!
             if (result.status === 'stale') {
+                if (!this.eligibleFileKeys.has(event.canonicalKey)) {
+                    const openEntry = this.fileInfoIndex.getEntryByCanonicalKey(event.canonicalKey)
+                    const fsPath = tryGetNormalizedFsPath(event.uri)
+                    if (openEntry?.lifecycleState === 'open' && fsPath != null) {
+                        const config = await ConfigurationManager.getConfiguration()
+                        if (this.isUriEligibleForWorkspace(event.uri, config)) {
+                            try {
+                                const lstat = await fs.lstat(fsPath)
+                                if (lstat.isFile() && !lstat.isSymbolicLink()) {
+                                    this.eligibleFileKeys.add(event.canonicalKey)
+                                    this.reconcileSingleEntry(event.canonicalKey)
+                                    if (this.currentState === 'complete' || this.currentState === 'partial') {
+                                        this.recomputeSettledStatus()
+                                    }
+                                    this.epoch++
+                                    this.mutationEpoch++
+                                }
+                            } catch {
+                                // Not an existing regular file on disk; remain excluded from eligibleFileKeys
+                            }
+                        }
+                    }
+                }
                 return
             }
 
             if (!this.eligibleFileKeys.has(event.canonicalKey)) {
-                return
+                if (result.status === 'deleted') {
+                    return
+                }
+                const config = await ConfigurationManager.getConfiguration()
+                if (!this.isUriEligibleForWorkspace(event.uri, config)) {
+                    return
+                }
+                this.eligibleFileKeys.add(event.canonicalKey)
             }
 
             if (result.status === 'deleted') {

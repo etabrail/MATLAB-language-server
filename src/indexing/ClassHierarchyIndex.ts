@@ -1301,24 +1301,26 @@ export async function buildClassHierarchyIndex (
                     }
                 } else {
                     const parentExt = ensureExternalNode(directParentName, null)
+                    const unresolvedReason = parentMetaRes.status === 'error'
+                        ? parentMetaRes.message
+                        : `External superclass "${directParentName}" metadata could not be found.`
                     addEdge({
                         childKey: curExt.canonicalKey,
                         parentKey: parentExt.canonicalKey,
                         rawBaseName: directParentName,
-                        legality: 'legal'
+                        legality: 'unknown',
+                        reason: unresolvedReason
                     })
-                    if (parentMetaRes.status === 'error') {
-                        trackedUnresolvedSuperclasses.push({
-                            subclassKey: curExt.canonicalKey,
-                            kind: 'error',
-                            info: {
-                                subclassUri: contextUri,
-                                subclassName: curExt.qualifiedName,
-                                superclassName: directParentName,
-                                reason: parentMetaRes.message
-                            }
-                        })
-                    }
+                    trackedUnresolvedSuperclasses.push({
+                        subclassKey: curExt.canonicalKey,
+                        kind: parentMetaRes.status === 'error' ? 'error' : 'not_found',
+                        info: {
+                            subclassUri: contextUri,
+                            subclassName: curExt.qualifiedName,
+                            superclassName: directParentName,
+                            reason: unresolvedReason
+                        }
+                    })
                 }
             }
         }

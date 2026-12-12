@@ -718,6 +718,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         assert.deepStrictEqual(resA.locations, [
             Location.create(fnAUri, r([0, 9, 0, 17])),
             Location.create(callerAUri, r([1, 4, 1, 12])),
+            Location.create(callerAUri, r([2, 16, 2, 24])),
             Location.create(callerAUri, r([3, 4, 3, 12]))
         ])
 
@@ -1286,6 +1287,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         assert.strictEqual(impRes.status, 'complete')
         assert.deepStrictEqual(impRes.locations, [
             Location.create(clsUri, r([2, 21, 2, 30])),
+            Location.create(impCallerUri, r([1, 30, 1, 39])),
             Location.create(impCallerUri, r([2, 4, 2, 13])),
             Location.create(impCallerUri, r([6, 11, 6, 20]))
         ])
@@ -1600,6 +1602,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             const expectedLocations = [
                 Location.create(bUri, r([0, 13, 0, 14])),
                 Location.create(cUri, r([1, 12, 1, 13])),
+                Location.create(dUri, r([1, 15, 1, 16])),
                 Location.create(dUri, r([2, 8, 2, 9]))
             ]
 
@@ -3090,6 +3093,9 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             assert.strictEqual((await h.query(empUri, 8, 12, true)).status, 'unsupported')
 
             // C. Bare transpose chaining `TrCls.m'.sub` and `TrCls.m.'.sub` -> partial!
+            //    Use a fresh harness so `clear 'import'` files from Section A (which now emit
+            //    blanket `clear import` ambiguity under Wave 5 Pass 3) are tested independently.
+            const hTr = createHarness()
             const trClsSrc = [
                 'classdef TrCls',
                 '    methods (Static)',
@@ -3099,7 +3105,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                 '    end',
                 'end'
             ].join('\n')
-            const trClsUri = h.addFile(
+            const trClsUri = hTr.addFile(
                 'file:///repo/TrCls.m',
                 makeCodeInfo({
                     hasClassInfo: true,
@@ -3133,7 +3139,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                 'a = TrCls.m\'.sub;',
                 'b = TrCls.m.\'.sub;'
             ].join('\n')
-            h.addFile(
+            hTr.addFile(
                 'file:///repo/trCaller.m',
                 makeCodeInfo({
                     globalScope: {
@@ -3149,10 +3155,10 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                 }),
                 trCallerSrc
             )
-            h.resolveMap.set('TrCls', resolved(trClsUri))
-            h.resolveMap.set('TrCls.m', resolved(trClsUri))
+            hTr.resolveMap.set('TrCls', resolved(trClsUri))
+            hTr.resolveMap.set('TrCls.m', resolved(trClsUri))
 
-            const trRes = await h.query(trClsUri, 2, 21, true)
+            const trRes = await hTr.query(trClsUri, 2, 21, true)
             assert.strictEqual(trRes.status, 'partial')
             assert.strictEqual(trRes.unresolvedCandidates?.length, 2)
         })
@@ -3419,7 +3425,8 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                 }),
                 'function doubleQuotedFn()\n    import pkg.fn\n    clear("import")\n    fn();\nend\n'
             )
-            const cmdClsUri = h2.addFile(
+            const h3 = createHarness()
+            const cmdClsUri = h3.addFile(
                 'file:///repo/CmdCls.m',
                 makeCodeInfo({
                     hasClassInfo: true,
@@ -3447,7 +3454,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                 }),
                 'classdef CmdCls\n    methods (Static)\n        function m(arg)\n        end\n    end\nend\n'
             )
-            const cmdCallUri = h2.addFile(
+            const cmdCallUri = h3.addFile(
                 'file:///repo/cmdCall.m',
                 makeCodeInfo({
                     globalScope: {
@@ -3463,8 +3470,8 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
 
             h2.resolveMap.set('pkg.fn', resolved(pkgFnUri))
             h2.resolveMap.set('fn', resolved(topFnUri))
-            h2.resolveMap.set('CmdCls', resolved(cmdClsUri))
-            h2.resolveMap.set('CmdCls.m', resolved(cmdClsUri))
+            h3.resolveMap.set('CmdCls', resolved(cmdClsUri))
+            h3.resolveMap.set('CmdCls.m', resolved(cmdClsUri))
 
             // `clear "import"` retains pkg.fn cleanly in doubleQuotedCmd.m, while functional `clear("import")` in
             // doubleQuotedFn.m marks that scope ambiguous -> pkg.fn matches doubleQuotedCmd.m + downgrades on doubleQuotedFn.m!
@@ -3486,7 +3493,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             ))
 
             // Command-syntax `CmdCls.m '.sub'` stays `complete` (not mistaken for transpose!)
-            const cmdClsRes = await h2.query(cmdClsUri, 2, 17, true)
+            const cmdClsRes = await h3.query(cmdClsUri, 2, 17, true)
             assert.strictEqual(cmdClsRes.status, 'complete')
             assert.deepStrictEqual(cmdClsRes.locations, [
                 Location.create(cmdCallUri, r([0, 7, 0, 8])),
@@ -3594,6 +3601,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             assert.deepStrictEqual(res.locations, [
                 Location.create(fnUri, r([0, 9, 0, 14])),
                 Location.create(fnCallerUri, r([2, 8, 2, 13])),
+                Location.create(fnCallerUri, r([4, 16, 4, 21])),
                 Location.create(scriptUri, r([0, 0, 0, 5]))
             ])
             // Confirm localHelper inside runScript.m and sibling otherScript.m were NOT falsely matched
@@ -4071,8 +4079,11 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             const pkgARes = await h.query(pkgAFooUri, 0, 10, false)
             assert.strictEqual(pkgARes.status, 'complete')
             assert.deepStrictEqual(pkgARes.locations, [
+                Location.create(localCompUri, r([1, 16, 1, 19])),
                 Location.create(localCompUri, r([2, 4, 2, 7])),
+                Location.create(nestedPrecUri, r([1, 16, 1, 19])),
                 Location.create(nestedPrecUri, r([2, 4, 2, 7])),
+                Location.create(threeLevelUri, r([1, 16, 1, 19])),
                 Location.create(threeLevelUri, r([2, 4, 2, 7]))
             ])
 
@@ -4104,7 +4115,9 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             const pkgBRes = await h.query(pkgBFooUri, 0, 10, false)
             assert.strictEqual(pkgBRes.status, 'complete')
             assert.deepStrictEqual(pkgBRes.locations, [
+                Location.create(innerVsSiblingUri, r([3, 20, 3, 23])),
                 Location.create(innerVsSiblingUri, r([4, 8, 4, 11])),
+                Location.create(threeLevelUri, r([4, 20, 4, 23])),
                 Location.create(threeLevelUri, r([5, 8, 5, 11])),
                 Location.create(threeLevelUri, r([7, 12, 7, 15]))
             ])

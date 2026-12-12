@@ -52,6 +52,7 @@ export default class DocumentIndexer {
     private readonly pendingUpdates = new Map<string, PendingDocumentUpdate>()
     private readonly latestOpenUpdates = new Map<string, PendingDocumentUpdate>()
     private readonly indexingTasks = new Map<string, Promise<void>>()
+    private readonly closeReindexTasks = new Map<string, Promise<IndexSingleResult>>()
     private onIndexed?: (uri: string) => void
     private classSiblingCoordinator?: ClassSiblingCoordinator
     private readonly closeReindexListeners: Array<(event: CloseReindexEvent) => void> = []
@@ -130,6 +131,13 @@ export default class DocumentIndexer {
         }
 
         const diskReindexPromise = runDiskReindex()
+        this.closeReindexTasks.set(canonicalKey, diskReindexPromise)
+        const clearCloseTask = (): void => {
+            if (this.closeReindexTasks.get(canonicalKey) === diskReindexPromise) {
+                this.closeReindexTasks.delete(canonicalKey)
+            }
+        }
+        void diskReindexPromise.then(clearCloseTask, clearCloseTask)
 
         const trackingTask = diskReindexPromise.then(() => undefined, () => undefined)
         this.trackTaskForKey(canonicalKey, trackingTask)
@@ -315,6 +323,23 @@ export default class DocumentIndexer {
             return await this.ensureDocumentIndexIsUpdated(doc)
         }))
         return results.every(Boolean)
+    }
+
+    /**
+     * Awaits any in-flight close-to-disk re-index or open indexing tasks for the given URIs.
+     */
+    async awaitCloseReindexForUris (uris: readonly string[]): Promise<void> {
+        for (const uri of uris) {
+            const key = canonicalFileKey(uri)
+            const closeTask = this.closeReindexTasks.get(key)
+            if (closeTask != null) {
+                await closeTask.catch(() => undefined)
+            }
+            const indexingTask = this.indexingTasks.get(key)
+            if (indexingTask != null) {
+                await indexingTask.catch(() => undefined)
+            }
+        }
     }
 
     setOnIndexed (callback: (uri: string) => void): void {

@@ -1,0 +1,2282 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import assert from 'assert'
+import * as fs from 'fs/promises'
+import * as os from 'os'
+import * as path from 'path'
+import sinon from 'sinon'
+import {
+    DeleteFile,
+    ErrorCodes,
+    Position,
+    ResponseError,
+    TextDocumentEdit,
+    TextDocuments
+} from 'vscode-languageserver'
+import { TextDocument } from 'vscode-languageserver-textdocument'
+import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
+import Indexer, { computeRawByteSha256 } from '../../src/indexing/Indexer'
+import WorkspaceIgnoreMatcher from '../../src/utils/WorkspaceIgnoreMatcher'
+import DocumentIndexer from '../../src/indexing/DocumentIndexer'
+import WorkspaceIndexer from '../../src/indexing/WorkspaceIndexer'
+import PathSynchronizer from '../../src/lifecycle/PathSynchronizer'
+import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
+import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
+import ConfigurationManager from '../../src/lifecycle/ConfigurationManager'
+import ClientCapabilitiesManager from '../../src/lifecycle/ClientCapabilitiesManager'
+import { ExternalClassMetadataProvider } from '../../src/indexing/ClassHierarchyIndex'
+import MutationPlanManager, { computeWorkspaceEditDigest } from '../../src/refactoring/MutationPlanManager'
+import SafeDeleteProvider, { SafeDeleteResult } from '../../src/providers/refactoring/SafeDeleteProvider'
+import { captureWorkspaceAnalysisSnapshot } from '../../src/indexing/WorkspaceAnalysisSnapshot'
+import {
+    canonicalFileKey,
+    normalizeMatlabSourceText,
+    toCanonicalFileUri,
+    tryGetNormalizedFsPath
+} from '../../src/utils/CanonicalUriUtils'
+import ClientConnection from '../../src/ClientConnection'
+import getMockConnection from '../mocks/Connection.mock'
+
+type RawRange = [number, number, number, number]
+
+function makeRef (line: number, startChar: number, expr: string): any {
+    const parts = expr.split('.')
+    const components: any[] = []
+    let cur = startChar
+    for (const part of parts) {
+        components.push({
+            name: part,
+            range: [line, cur, line, cur + part.length]
+        })
+        cur += part.length + 1
+    }
+    return {
+        name: expr,
+        range: [line, startChar, line, startChar + expr.length],
+        components
+    }
+}
+
+function makeFn (
+    name: string,
+    declRange: RawRange,
+    bodyRange: RawRange,
+    opts: {
+        isPublic?: boolean
+        isConstructor?: boolean
+        isStaticMethod?: boolean
+        isPrototype?: boolean
+        inputArgs?: string[]
+        outputArgs?: string[]
+        variableDefinitions?: any[]
+        variableReferences?: any[]
+        functionOrUnboundReferences?: any[]
+        nestedScopes?: any[]
+    } = {}
+): any {
+    return {
+        declarationNameId: { name, range: declRange },
+        range: bodyRange,
+        isPublic: opts.isPublic ?? true,
+        isConstructor: opts.isConstructor ?? false,
+        isStaticMethod: opts.isStaticMethod ?? false,
+        isPrototype: opts.isPrototype ?? false,
+        inputArgs: opts.inputArgs ?? [],
+        outputArgs: opts.outputArgs ?? [],
+        variableDefinitions: opts.variableDefinitions ?? [],
+        variableReferences: opts.variableReferences ?? [],
+        functionOrUnboundReferences: opts.functionOrUnboundReferences ?? [],
+        argumentsBlocks: [],
+        globals: [],
+        nestedScopes: opts.nestedScopes ?? []
+    }
+}
+
+function makeCodeInfo (partial: Partial<CodeInfo>): CodeInfo {
+    return {
+        package: partial.package ?? '',
+        sections: partial.sections ?? [],
+        classReferences: partial.classReferences ?? [],
+        conditionalBlocks: partial.conditionalBlocks ?? [],
+        hasClassInfo: partial.hasClassInfo ?? false,
+        classDefFolder: partial.classDefFolder,
+        globalScope: partial.globalScope ?? {
+            variableDefinitions: [],
+            variableReferences: [],
+            functionOrUnboundReferences: [],
+            globals: [],
+            functionScopes: []
+        }
+    }
+}
+
+interface DiskTestHarness {
+    readonly rootDir: string
+    readonly rootUri: string
+    readonly fileInfoIndex: FileInfoIndex
+    readonly eligibleFileKeys: Set<string>
+    readonly documentManager: TextDocuments<TextDocument>
+    readonly openDocs: Map<string, TextDocument>
+    readonly resolveMap: Map<string, PathResolutionResult>
+    readonly externalMetaMap: Map<string, any>
+    readonly mutationPlanManager: MutationPlanManager
+    readonly safeDeleteProvider: SafeDeleteProvider
+    readonly pathSynchronizer: PathSynchronizer
+    readonly workspaceIndexer: WorkspaceIndexer
+    readonly addDiskFile: (relPath: string, rawContent: string, codeInfo: CodeInfo) => Promise<string>
+    readonly openDoc: (uri: string, overrideText?: string, version?: number) => Promise<TextDocument>
+    readonly closeDoc: (uri: string) => Promise<void>
+    readonly setWsState: (state: 'complete' | 'partial' | 'failed', extras?: { failedFiles?: string[], skippedFiles?: string[] }) => void
+    readonly cleanup: () => Promise<void>
+}
+
+async function createDiskHarness (): Promise<DiskTestHarness> {
+    const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mls-safedelete-'))
+    const rootUri = toCanonicalFileUri(rootDir)
+    const fileInfoIndex = new FileInfoIndex()
+    const openDocs = new Map<string, TextDocument>()
+    const eligibleKeys = new Set<string>()
+    const diskCodeInfoByKey = new Map<string, CodeInfo>()
+    const resolveMap = new Map<string, PathResolutionResult>()
+    const externalMetaMap = new Map<string, any>()
+
+    let wsEpoch = 1
+    let mutEpoch = 1
+    let pathEpoch = 1
+    let resolverCacheEpoch = 1
+    let wsStatus: 'complete' | 'partial' | 'failed' = 'complete'
+    let failedFiles: string[] = []
+    let skippedFiles: string[] = []
+
+    const documentManager = {
+        get: (u: string) => openDocs.get(canonicalFileKey(u)),
+        all: () => Array.from(openDocs.values())
+    } as unknown as TextDocuments<TextDocument>
+
+    const realIndexer = new Indexer({} as any, { isReady: () => true } as any, fileInfoIndex)
+    const indexer = {
+        discoverMFiles: async (roots: string[], matcher: any, opts?: any) => await realIndexer.discoverMFiles(roots, matcher, opts),
+        indexDocument: async () => undefined,
+        indexFileFromDisk: async (uri: string) => {
+            const key = canonicalFileKey(uri)
+            const fsPath = tryGetNormalizedFsPath(uri)
+            if (fsPath == null) {
+                return { status: 'error', errorInfo: 'Invalid URI.' }
+            }
+            try {
+                const buf = await fs.readFile(fsPath)
+                const rawHash = computeRawByteSha256(buf)
+                const normText = normalizeMatlabSourceText(buf.toString('utf8'))
+                const ci = diskCodeInfoByKey.get(key)
+                if (ci != null) {
+                    const tok = fileInfoIndex.beginDiskIndex(uri)
+                    if (tok != null) {
+                        fileInfoIndex.commitCodeInfo(uri, ci, tok, normText, rawHash)
+                    }
+                    return { status: 'ok' }
+                }
+                return { status: 'error', errorInfo: 'No mock CodeInfo registered.' }
+            } catch {
+                fileInfoIndex.deleteFile(uri)
+                eligibleKeys.delete(key)
+                return { status: 'deleted' }
+            }
+        }
+    } as unknown as Indexer
+
+    const documentIndexer = {
+        ensureDocumentIndexIsUpdated: async () => true,
+        ensureAllOpenDocumentsIndexed: async () => true,
+        awaitCloseReindexForUris: async () => undefined
+    } as unknown as DocumentIndexer
+
+    const workspaceIndexer = {
+        getState: () => ({
+            state: wsStatus,
+            epoch: wsEpoch,
+            mutationEpoch: mutEpoch,
+            eligibleFileKeys: new Set(eligibleKeys),
+            failedFiles: [...failedFiles],
+            skippedFiles: [...skippedFiles]
+        }),
+        getMutationEpoch: () => mutEpoch,
+        getWorkspaceFolderUris: () => [rootUri],
+        ensureWorkspaceIndexed: async () => ({
+            state: wsStatus,
+            epoch: wsEpoch,
+            mutationEpoch: mutEpoch,
+            eligibleFileKeys: new Set(eligibleKeys),
+            failedFiles: [...failedFiles],
+            skippedFiles: [...skippedFiles]
+        }),
+        ensureClassFolderReady: async () => undefined,
+        getClassFolderErrorState: () => ({ status: 'ok' as const }),
+        isUriEligibleForWorkspace: () => true,
+        awaitPendingMutations: async () => undefined,
+        syncChangedUrisFromDisk: async (changedUris: readonly string[]) => {
+            for (const uri of changedUris) {
+                const key = canonicalFileKey(uri)
+                const fsPath = tryGetNormalizedFsPath(uri)
+                if (fsPath == null) {
+                    continue
+                }
+                try {
+                    const st = await fs.stat(fsPath)
+                    if (st.isFile()) {
+                        const buf = await fs.readFile(fsPath)
+                        const ci = diskCodeInfoByKey.get(key)
+                        if (ci != null) {
+                            const tok = fileInfoIndex.invalidateForDiskMutation(uri)
+                            if (tok != null) {
+                                fileInfoIndex.commitCodeInfo(uri, ci, tok, normalizeMatlabSourceText(buf.toString('utf8')), computeRawByteSha256(buf))
+                            }
+                        }
+                    }
+                } catch {
+                    fileInfoIndex.deleteFile(uri)
+                    eligibleKeys.delete(key)
+                }
+            }
+            wsEpoch += 1
+            mutEpoch += 1
+        }
+    } as unknown as WorkspaceIndexer
+
+    const pathSynchronizer = {
+        getPathEpoch: () => pathEpoch,
+        ensurePathReady: async () => pathEpoch,
+        getOrderedActivePaths: async () => [rootDir],
+        runRehash: async () => {
+            pathEpoch += 1
+            return pathEpoch
+        }
+    } as unknown as PathSynchronizer
+
+    const pathResolver = {
+        getCacheEpoch: () => resolverCacheEpoch,
+        invalidateCache: () => { resolverCacheEpoch += 1 },
+        resolveNameToPathWithStatus: async (name: string) => {
+            return resolveMap.get(name) ?? { status: 'not_found' as const }
+        },
+        resolvePathDetailed: async (name: string) => {
+            const hit = resolveMap.get(name)
+            if (hit != null) {
+                return hit
+            }
+            if (externalMetaMap.has(name)) {
+                return {
+                    status: 'resolved' as const,
+                    uri: `file:///matlab_toolbox/${name.replace(/\./g, '/')}.m`,
+                    canonicalKey: `file:///matlab_toolbox/${name.replace(/\./g, '/')}.m`,
+                    fsPath: `/matlab_toolbox/${name.replace(/\./g, '/')}.m`
+                }
+            }
+            return { status: 'not_found' as const }
+        }
+    } as unknown as PathResolver
+
+    const externalMetadataProvider: ExternalClassMetadataProvider & { invalidateCache: () => void } = {
+        getMetadata: async (className: string) => {
+            const meta = externalMetaMap.get(className)
+            if (meta != null) {
+                return { status: 'ok' as const, metadata: meta }
+            }
+            return { status: 'not_found' as const, className }
+        },
+        invalidateCache: () => undefined
+    }
+
+    const matlabLifecycleManager = {
+        isMatlabConnected: () => true
+    } as unknown as MatlabLifecycleManager
+
+    const mutationPlanManager = new MutationPlanManager({
+        fileInfoIndex,
+        eligibleFileKeys: eligibleKeys,
+        documentManager,
+        documentIndexer,
+        workspaceIndexer,
+        indexer,
+        pathSynchronizer,
+        pathResolver,
+        externalMetadataProvider
+    })
+
+    const safeDeleteProvider = new SafeDeleteProvider({
+        matlabLifecycleManager,
+        fileInfoIndex,
+        indexer,
+        documentIndexer,
+        pathResolver,
+        workspaceIndexer,
+        pathSynchronizer,
+        mutationPlanManager,
+        externalMetadataProvider
+    })
+
+    const addDiskFile = async (relPath: string, rawContent: string, codeInfo: CodeInfo): Promise<string> => {
+        const absPath = path.join(rootDir, relPath)
+        await fs.mkdir(path.dirname(absPath), { recursive: true })
+        await fs.writeFile(absPath, rawContent, 'utf8')
+        const uri = toCanonicalFileUri(absPath)
+        const key = canonicalFileKey(uri)
+        const buf = await fs.readFile(absPath)
+        const rawSha = computeRawByteSha256(buf)
+        diskCodeInfoByKey.set(key, codeInfo)
+        const tok = fileInfoIndex.beginDiskIndex(uri)
+        if (tok != null) {
+            fileInfoIndex.commitCodeInfo(uri, codeInfo, tok, normalizeMatlabSourceText(rawContent), rawSha)
+        }
+        eligibleKeys.add(key)
+        return uri
+    }
+
+    const openDoc = async (uri: string, overrideText?: string, version: number = 1): Promise<TextDocument> => {
+        const canonical = toCanonicalFileUri(uri)
+        const key = canonicalFileKey(canonical)
+        const absPath = tryGetNormalizedFsPath(canonical) as string
+        const text = overrideText ?? (await fs.readFile(absPath, 'utf8')).replace(/\r\n/g, '\n')
+        const doc = TextDocument.create(canonical, 'matlab', version, text)
+        openDocs.set(key, doc)
+        const tok = fileInfoIndex.markDocumentOpen(canonical, version)
+        const ci = diskCodeInfoByKey.get(key)
+        if (ci != null) {
+            fileInfoIndex.commitCodeInfo(
+                canonical,
+                ci,
+                tok,
+                normalizeMatlabSourceText(text),
+                computeRawByteSha256(Buffer.from(text, 'utf8'))
+            )
+        }
+        return doc
+    }
+
+    const closeDoc = async (uri: string): Promise<void> => {
+        const canonical = toCanonicalFileUri(uri)
+        const key = canonicalFileKey(canonical)
+        openDocs.delete(key)
+        const closedTok = fileInfoIndex.markDocumentClosed(canonical)
+        resolverCacheEpoch += 1
+        wsEpoch += 1
+        mutEpoch += 1
+        const absPath = tryGetNormalizedFsPath(canonical) as string
+        const buf = await fs.readFile(absPath)
+        const ci = diskCodeInfoByKey.get(key)
+        if (ci != null) {
+            fileInfoIndex.commitCodeInfo(
+                canonical,
+                ci,
+                closedTok,
+                normalizeMatlabSourceText(buf.toString('utf8')),
+                computeRawByteSha256(buf)
+            )
+        }
+    }
+
+    return {
+        rootDir,
+        rootUri,
+        fileInfoIndex,
+        eligibleFileKeys: eligibleKeys,
+        documentManager,
+        openDocs,
+        resolveMap,
+        externalMetaMap,
+        mutationPlanManager,
+        safeDeleteProvider,
+        pathSynchronizer,
+        workspaceIndexer,
+        addDiskFile,
+        openDoc,
+        closeDoc,
+        setWsState: (state, extras) => {
+            wsStatus = state
+            failedFiles = extras?.failedFiles ?? []
+            skippedFiles = extras?.skippedFiles ?? []
+        },
+        cleanup: async () => {
+            await fs.rm(rootDir, { recursive: true, force: true })
+        }
+    }
+}
+
+function assertSafeDeleteResultInvariants (res: SafeDeleteResult): void {
+    if (res.canDelete) {
+        assert.strictEqual(res.status, 'complete')
+        assert.ok(res.workspaceEdit != null, 'canDelete=true must provide workspaceEdit')
+        assert.ok(res.planToken != null, 'canDelete=true must provide planToken')
+        assert.strictEqual(res.blockingReferences, undefined)
+    } else {
+        assert.notStrictEqual(res.status, 'complete', 'canDelete=false must carry non-complete status')
+        assert.strictEqual(res.workspaceEdit, undefined)
+        assert.strictEqual(res.planToken, undefined)
+        assert.ok(res.reason != null && res.reason.length > 0, 'canDelete=false must provide reason')
+    }
+}
+
+describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager', () => {
+    beforeEach(() => {
+        ClientConnection._setConnection(getMockConnection())
+        ClientCapabilitiesManager.initialize({
+            workspace: {
+                workspaceEdit: {
+                    documentChanges: true,
+                    resourceOperations: ['delete']
+                }
+            }
+        })
+        sinon.stub(ConfigurationManager, 'getConfiguration').resolves({
+            installPath: '',
+            matlabConnectionTiming: 'onStart',
+            indexWorkspace: true,
+            telemetry: false,
+            signIn: false,
+            maxFileSizeForAnalysis: 0,
+            ignoredPaths: [],
+            ignoredPathsBaseUri: ''
+        } as any)
+    })
+
+    afterEach(() => {
+        sinon.restore()
+        ClientConnection._clearConnection()
+    })
+
+    it('plans sole primary function deletion, refuses referenced/multi-function/functiontests/local-var targets, and enforces client capabilities', async () => {
+        const h = await createDiskHarness()
+        try {
+            const unusedUri = await h.addDiskFile(
+                '+aa/unusedFn.m',
+                'function y = unusedFn(x)\r\n    y = x + 1;\r\nend\r\n',
+                makeCodeInfo({
+                    package: 'aa',
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('unusedFn', [0, 13, 0, 21], [0, 0, 2, 3], {
+                            inputArgs: ['x'],
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(0, 22, 'x'), makeRef(1, 4, 'y')],
+                            variableReferences: [makeRef(0, 9, 'y'), makeRef(0, 22, 'x'), makeRef(1, 4, 'y'), makeRef(1, 8, 'x')]
+                        })]
+                    }
+                })
+            )
+            h.resolveMap.set('aa.unusedFn', {
+                status: 'resolved',
+                uri: unusedUri,
+                canonicalKey: canonicalFileKey(unusedUri),
+                fsPath: path.join(h.rootDir, '+aa', 'unusedFn.m')
+            })
+
+            await h.openDoc(unusedUri)
+
+            // 1. Clean sole primary function deletion
+            const okRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: unusedUri }, position: Position.create(0, 15) },
+                h.documentManager
+            )
+            assertSafeDeleteResultInvariants(okRes)
+            assert.strictEqual(okRes.canDelete, true)
+            assert.strictEqual(okRes.status, 'complete')
+            assert.strictEqual(okRes.blockingReferences, undefined)
+            assert.ok(okRes.planToken != null)
+            assert.deepStrictEqual(okRes.workspaceEdit?.documentChanges, [
+                {
+                    kind: 'delete',
+                    uri: unusedUri,
+                    options: { recursive: false, ignoreIfNotExists: false }
+                }
+            ])
+
+            // 1b. Referenced primary function -> refused with non-complete status + blockingReferences (#14)
+            const usedUri = await h.addDiskFile(
+                '+aa/usedFn.m',
+                'function y = usedFn(x)\n    y = x + 1;\nend\n',
+                makeCodeInfo({
+                    package: 'aa',
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('usedFn', [0, 13, 0, 19], [0, 0, 2, 3])]
+                    }
+                })
+            )
+            h.resolveMap.set('aa.usedFn', {
+                status: 'resolved',
+                uri: usedUri,
+                canonicalKey: canonicalFileKey(usedUri),
+                fsPath: path.join(h.rootDir, '+aa', 'usedFn.m')
+            })
+            const callerUri = await h.addDiskFile(
+                'callerOfUsed.m',
+                'function callerOfUsed()\n    aa.usedFn(1);\nend\n',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('callerOfUsed', [0, 9, 0, 21], [0, 0, 2, 3], {
+                            functionOrUnboundReferences: [makeRef(1, 4, 'aa.usedFn')]
+                        })]
+                    }
+                })
+            )
+            await h.openDoc(usedUri)
+            const referencedRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: usedUri }, position: Position.create(0, 15) },
+                h.documentManager
+            )
+            assertSafeDeleteResultInvariants(referencedRes)
+            assert.strictEqual(referencedRes.canDelete, false)
+            assert.strictEqual(referencedRes.status, 'unsupported')
+            assert.strictEqual(referencedRes.blockingReferences?.length, 1)
+            assert.strictEqual(canonicalFileKey(referencedRes.blockingReferences[0].uri), canonicalFileKey(callerUri))
+            await h.closeDoc(usedUri)
+
+            // 2. Local variable inside unusedFn -> refused ('unsupported')
+            const localVarRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: unusedUri }, position: Position.create(1, 4) },
+                h.documentManager
+            )
+            assertSafeDeleteResultInvariants(localVarRes)
+            assert.strictEqual(localVarRes.canDelete, false)
+            assert.strictEqual(localVarRes.status, 'unsupported')
+            assert.strictEqual(localVarRes.workspaceEdit, undefined)
+            assert.strictEqual(localVarRes.planToken, undefined)
+
+            // 3. Primary function WITH local helper -> refused; unreferenced local helper -> allowed!
+            const withHelperUri = await h.addDiskFile(
+                'withHelper.m',
+                'function y = withHelper(x)\n    y = x;\nend\n\nfunction z = deadHelper(w)\n    z = w;\nend\n',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('withHelper', [0, 13, 0, 23], [0, 0, 2, 3]),
+                            makeFn('deadHelper', [4, 13, 4, 23], [4, 0, 6, 3], { isPublic: false })
+                        ]
+                    }
+                })
+            )
+            h.resolveMap.set('withHelper', {
+                status: 'resolved',
+                uri: withHelperUri,
+                canonicalKey: canonicalFileKey(withHelperUri),
+                fsPath: path.join(h.rootDir, 'withHelper.m')
+            })
+            await h.openDoc(withHelperUri)
+
+            const primaryWithHelperRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: withHelperUri }, position: Position.create(0, 15) },
+                h.documentManager
+            )
+            assert.strictEqual(primaryWithHelperRes.canDelete, false)
+            assert.strictEqual(primaryWithHelperRes.status, 'unsupported')
+            assert.ok(primaryWithHelperRes.reason?.includes('local helper'))
+
+            const deadHelperRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: withHelperUri }, position: Position.create(4, 15) },
+                h.documentManager
+            )
+            assert.strictEqual(deadHelperRes.canDelete, true)
+            assert.strictEqual(deadHelperRes.status, 'complete')
+            const docEdit = deadHelperRes.workspaceEdit?.documentChanges?.[0] as TextDocumentEdit
+            assert.strictEqual(docEdit.textDocument.uri, withHelperUri)
+            assert.strictEqual(docEdit.edits.length, 1)
+
+            // 4. Indirect functiontests(localfunctions) protects primary AND local test functions!
+            const fnTestUri = await h.addDiskFile(
+                'indirectTest.m',
+                'function tests = indirectTest\n    f = localfunctions;\n    tests = functiontests(f);\nend\n\nfunction testAlpha(tc)\n    disp(tc);\nend\n',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('indirectTest', [0, 17, 0, 29], [0, 0, 3, 3], {
+                                functionOrUnboundReferences: [
+                                    makeRef(1, 8, 'localfunctions'),
+                                    makeRef(2, 12, 'functiontests')
+                                ]
+                            }),
+                            makeFn('testAlpha', [5, 9, 5, 18], [5, 0, 7, 3], { isPublic: false })
+                        ]
+                    }
+                })
+            )
+            h.resolveMap.set('indirectTest', {
+                status: 'resolved',
+                uri: fnTestUri,
+                canonicalKey: canonicalFileKey(fnTestUri),
+                fsPath: path.join(h.rootDir, 'indirectTest.m')
+            })
+            await h.openDoc(fnTestUri)
+
+            const fnTestPrimaryRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: fnTestUri }, position: Position.create(0, 20) },
+                h.documentManager
+            )
+            assertSafeDeleteResultInvariants(fnTestPrimaryRes)
+            assert.strictEqual(fnTestPrimaryRes.canDelete, false)
+            assert.strictEqual(fnTestPrimaryRes.status, 'unsupported')
+            assert.ok(fnTestPrimaryRes.reason?.includes('function-based test'))
+
+            const fnTestLocalRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: fnTestUri }, position: Position.create(5, 11) },
+                h.documentManager
+            )
+            assertSafeDeleteResultInvariants(fnTestLocalRes)
+            assert.strictEqual(fnTestLocalRes.canDelete, false)
+            assert.strictEqual(fnTestLocalRes.status, 'unsupported')
+            assert.ok(fnTestLocalRes.reason?.includes('function-based test'))
+
+            // 5. Missing DeleteFile client capability -> refused cleanly
+            ClientCapabilitiesManager.initialize({ workspace: { workspaceEdit: { documentChanges: true } } })
+            const noCapRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: unusedUri }, position: Position.create(0, 15) },
+                h.documentManager
+            )
+            assert.strictEqual(noCapRes.canDelete, false)
+            assert.strictEqual(noCapRes.status, 'unsupported')
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('enforces @Class folder child-before-parent deletion, external method prototype removal, private property+accessor co-deletion, and OOP/TestCase/special-method guards', async () => {
+        const h = await createDiskHarness()
+        try {
+            // 1. @SoloClass/SoloClass.m with an EMPTY @SoloClass/private/ subdir -> child-before-parent DeleteFile!
+            const soloClassUri = await h.addDiskFile(
+                '@SoloClass/SoloClass.m',
+                'classdef SoloClass\n    methods\n        function obj = SoloClass()\n        end\n    end\nend\n',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classDefFolder: toCanonicalFileUri(path.join(h.rootDir, '@SoloClass')),
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'SoloClass', range: [0, 9, 0, 18] },
+                            range: [0, 0, 5, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [{ name: 'methods', range: [1, 4, 4, 7] }],
+                            eventsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('SoloClass', [2, 23, 2, 32], [2, 8, 3, 11], { isConstructor: true })
+                            ]
+                        }
+                    }
+                })
+            )
+            const emptyPrivDir = path.join(h.rootDir, '@SoloClass', 'private')
+            await fs.mkdir(emptyPrivDir, { recursive: true })
+            h.resolveMap.set('SoloClass', {
+                status: 'resolved',
+                uri: soloClassUri,
+                canonicalKey: canonicalFileKey(soloClassUri),
+                fsPath: path.join(h.rootDir, '@SoloClass', 'SoloClass.m')
+            })
+            await h.openDoc(soloClassUri)
+
+            // Constructor-only deletion is REFUSED
+            const ctorRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: soloClassUri }, position: Position.create(2, 25) },
+                h.documentManager
+            )
+            assert.strictEqual(ctorRes.canDelete, false)
+            assert.strictEqual(ctorRes.status, 'unsupported')
+            assert.ok(ctorRes.reason?.toLowerCase().includes('constructor'))
+
+            // Whole classdef deletion succeeds with child-before-parent DeleteFile order!
+            const classRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: soloClassUri }, position: Position.create(0, 11) },
+                h.documentManager
+            )
+            assert.strictEqual(classRes.canDelete, true)
+            assert.strictEqual(classRes.status, 'complete')
+            const delOps = (classRes.workspaceEdit?.documentChanges ?? []) as DeleteFile[]
+            assert.deepStrictEqual(
+                delOps.map(op => op.uri),
+                [
+                    soloClassUri,
+                    toCanonicalFileUri(emptyPrivDir),
+                    toCanonicalFileUri(path.join(h.rootDir, '@SoloClass'))
+                ]
+            )
+
+            // Adding a non-.m file inside @SoloClass/private/ blocks deletion!
+            const strayFile = path.join(emptyPrivDir, 'README.txt')
+            await fs.writeFile(strayFile, 'notes', 'utf8')
+            const blockedByStray = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: soloClassUri }, position: Position.create(0, 11) },
+                h.documentManager
+            )
+            assert.strictEqual(blockedByStray.canDelete, false)
+            assert.strictEqual(blockedByStray.status, 'unsupported')
+            await fs.unlink(strayFile)
+            await h.closeDoc(soloClassUri)
+
+            // 2. Strictly-private inline property WITH get.Val & set.Val accessors + multi-property line + special method `loadobj`
+            const propSrc = [
+                'classdef PropClass',
+                '    properties (Access = private)',
+                '        Val (1,1) double = 0',
+                '        A = 1; B = 2',
+                '    end',
+                '    methods',
+                '        function v = get.Val(obj)',
+                '            v = obj.Val;',
+                '        end',
+                '        function obj = set.Val(obj, v)',
+                '            obj.Val = v;',
+                '        end',
+                '    end',
+                '    methods (Static)',
+                '        function obj = loadobj(s)',
+                '            obj = s;',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n') + '\n'
+
+            const propClassUri = await h.addDiskFile(
+                'PropClass.m',
+                propSrc,
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'PropClass', range: [0, 9, 0, 18] },
+                            range: [0, 0, 18, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [{ name: 'properties (Access = private)', range: [1, 4, 4, 7] }],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [
+                                { name: 'methods', range: [5, 4, 12, 7] },
+                                { name: 'methods (Static)', range: [13, 4, 17, 7] }
+                            ],
+                            eventsBlocks: [],
+                            properties: [
+                                { name: 'Val', range: [2, 8, 2, 11], isPublic: false },
+                                { name: 'A', range: [3, 8, 3, 9], isPublic: false },
+                                { name: 'B', range: [3, 15, 3, 16], isPublic: false }
+                            ],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('get.Val', [6, 21, 6, 28], [6, 8, 8, 11], {
+                                    inputArgs: ['obj'],
+                                    variableDefinitions: [makeRef(6, 17, 'v'), makeRef(6, 29, 'obj')],
+                                    variableReferences: [makeRef(6, 17, 'v'), makeRef(6, 29, 'obj'), makeRef(7, 12, 'v'), makeRef(7, 16, 'obj.Val')]
+                                }),
+                                makeFn('set.Val', [9, 23, 9, 30], [9, 8, 11, 11], {
+                                    inputArgs: ['obj', 'v'],
+                                    variableDefinitions: [makeRef(9, 17, 'obj'), makeRef(9, 31, 'obj'), makeRef(9, 36, 'v')],
+                                    variableReferences: [makeRef(9, 17, 'obj'), makeRef(9, 31, 'obj'), makeRef(9, 36, 'v'), makeRef(10, 12, 'obj.Val'), makeRef(10, 22, 'v')]
+                                }),
+                                makeFn('loadobj', [14, 23, 14, 30], [14, 8, 16, 11], { isStaticMethod: true })
+                            ]
+                        }
+                    }
+                })
+            )
+            h.resolveMap.set('PropClass', {
+                status: 'resolved',
+                uri: propClassUri,
+                canonicalKey: canonicalFileKey(propClassUri),
+                fsPath: path.join(h.rootDir, 'PropClass.m')
+            })
+            await h.openDoc(propClassUri)
+
+            // Deleting `Val` co-deletes `Val`, `get.Val`, and `set.Val` atomically (3 non-overlapping edits)!
+            const propRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: propClassUri }, position: Position.create(2, 9) },
+                h.documentManager
+            )
+            assert.strictEqual(propRes.canDelete, true)
+            const propDocEdit = propRes.workspaceEdit?.documentChanges?.[0] as TextDocumentEdit
+            assert.strictEqual(propDocEdit.edits.length, 3)
+
+            // Multi-property line `A = 1; B = 2` -> REFUSED fail-closed!
+            const multiPropRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: propClassUri }, position: Position.create(3, 8) },
+                h.documentManager
+            )
+            assert.strictEqual(multiPropRes.canDelete, false)
+            assert.strictEqual(multiPropRes.status, 'unsupported')
+
+            // Special static lifecycle method `loadobj` -> REFUSED by MatlabContractGuards!
+            const loadobjRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: propClassUri }, position: Position.create(14, 25) },
+                h.documentManager
+            )
+            assert.strictEqual(loadobjRes.canDelete, false)
+            assert.strictEqual(loadobjRes.status, 'unsupported')
+            assert.ok(loadobjRes.reason?.includes('loadobj'))
+            await h.closeDoc(propClassUri)
+
+            // 3. Class inheriting from matlab.unittest.TestCase -> REFUSED by MatlabContractGuards!
+            h.externalMetaMap.set('handle', {
+                name: 'handle',
+                isAbstract: true,
+                isSealed: false,
+                restrictsSubclassing: false,
+                directSuperclasses: [],
+                transitiveSuperclasses: [],
+                abstractMethods: [],
+                abstractProperties: [],
+                methods: [],
+                properties: []
+            })
+            h.externalMetaMap.set('matlab.unittest.TestCase', {
+                name: 'matlab.unittest.TestCase',
+                isAbstract: false,
+                isSealed: false,
+                restrictsSubclassing: false,
+                directSuperclasses: ['handle'],
+                transitiveSuperclasses: ['handle'],
+                abstractMethods: [],
+                abstractProperties: [],
+                methods: [],
+                properties: []
+            })
+            const testClassUri = await h.addDiskFile(
+                'MyUnitTest.m',
+                'classdef MyUnitTest < matlab.unittest.TestCase\n    methods (Test)\n        function verifyThing(tc)\n        end\n    end\nend\n',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'MyUnitTest', range: [0, 9, 0, 19] },
+                            range: [0, 0, 5, 3],
+                            isPublic: true,
+                            baseClasses: [{ name: 'matlab.unittest.TestCase', range: [0, 22, 0, 46] }],
+                            propertiesBlocks: [],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [{ name: 'methods (Test)', range: [1, 4, 4, 7] }],
+                            eventsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('verifyThing', [2, 17, 2, 28], [2, 8, 3, 11])
+                            ]
+                        }
+                    }
+                })
+            )
+            h.resolveMap.set('MyUnitTest', {
+                status: 'resolved',
+                uri: testClassUri,
+                canonicalKey: canonicalFileKey(testClassUri),
+                fsPath: path.join(h.rootDir, 'MyUnitTest.m')
+            })
+            await h.openDoc(testClassUri)
+            const testClassRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: testClassUri }, position: Position.create(0, 12) },
+                h.documentManager
+            )
+            assert.strictEqual(testClassRes.canDelete, false)
+            assert.strictEqual(testClassRes.status, 'unsupported')
+            assert.ok(testClassRes.reason?.includes('matlab.unittest.TestCase'))
+            await h.closeDoc(testClassUri)
+
+            // 4. External @ExtCls/staticExt.m (prototyped Static) -> TextDocumentEdit on ExtCls.m + DeleteFile!
+            //    External @ExtCls/unproto.m (unprototyped default-public) -> REFUSED!
+            const extFolderUri = toCanonicalFileUri(path.join(h.rootDir, '@ExtCls'))
+            const extClsSrc = [
+                'classdef ExtCls',
+                '    methods (Static)',
+                '        y = staticExt(x)',
+                '    end',
+                'end'
+            ].join('\n') + '\n'
+            const extClsUri = await h.addDiskFile(
+                '@ExtCls/ExtCls.m',
+                extClsSrc,
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classDefFolder: extFolderUri,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'ExtCls', range: [0, 9, 0, 15] },
+                            range: [0, 0, 4, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [{ name: 'methods (Static)', range: [1, 4, 3, 7] }],
+                            eventsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('staticExt', [2, 12, 2, 21], [2, 8, 2, 24], {
+                                    isStaticMethod: true,
+                                    isPrototype: true
+                                })
+                            ]
+                        }
+                    }
+                })
+            )
+            const staticExtUri = await h.addDiskFile(
+                '@ExtCls/staticExt.m',
+                'function y = staticExt(x)\n    y = x;\nend\n',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classDefFolder: extFolderUri,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('staticExt', [0, 13, 0, 22], [0, 0, 2, 3], { isStaticMethod: true })
+                        ]
+                    }
+                })
+            )
+            const unprotoUri = await h.addDiskFile(
+                '@ExtCls/unproto.m',
+                'function y = unproto(obj)\n    y = obj;\nend\n',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classDefFolder: extFolderUri,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('unproto', [0, 13, 0, 20], [0, 0, 2, 3], { inputArgs: ['obj'] })
+                        ]
+                    }
+                })
+            )
+            h.resolveMap.set('ExtCls', {
+                status: 'resolved',
+                uri: extClsUri,
+                canonicalKey: canonicalFileKey(extClsUri),
+                fsPath: path.join(h.rootDir, '@ExtCls', 'ExtCls.m')
+            })
+
+            await h.openDoc(staticExtUri)
+            const staticExtRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: staticExtUri }, position: Position.create(0, 15) },
+                h.documentManager
+            )
+            assert.strictEqual(staticExtRes.canDelete, true)
+            assert.strictEqual(staticExtRes.workspaceEdit?.documentChanges?.length, 2)
+            assert.strictEqual((staticExtRes.workspaceEdit?.documentChanges?.[0] as TextDocumentEdit).textDocument.uri, extClsUri)
+            assert.strictEqual((staticExtRes.workspaceEdit?.documentChanges?.[1] as DeleteFile).uri, staticExtUri)
+            await h.closeDoc(staticExtUri)
+
+            await h.openDoc(unprotoUri)
+            const unprotoRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: unprotoUri }, position: Position.create(0, 15) },
+                h.documentManager
+            )
+            assert.strictEqual(unprotoRes.canDelete, false)
+            assert.strictEqual(unprotoRes.status, 'unsupported')
+            await h.closeDoc(unprotoUri)
+
+            // 5. OOP inheritance contracts: Abstract method, overridden superclass static method, and subclass implementing Abstract method -> REFUSED!
+            const baseOopUri = await h.addDiskFile(
+                'BaseOop.m',
+                'classdef BaseOop\n    methods (Abstract, Static)\n        mustImpl()\n    end\n    methods (Static)\n        function overridable()\n        end\n    end\nend\n',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'BaseOop', range: [0, 9, 0, 16] },
+                            range: [0, 0, 8, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [
+                                { name: 'methods (Abstract, Static)', range: [1, 4, 3, 7] },
+                                { name: 'methods (Static)', range: [4, 4, 7, 7] }
+                            ],
+                            eventsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('mustImpl', [2, 8, 2, 16], [2, 8, 2, 18], { isStaticMethod: true, isPrototype: true }),
+                                makeFn('overridable', [5, 17, 5, 28], [5, 8, 6, 11], { isStaticMethod: true })
+                            ]
+                        }
+                    }
+                })
+            )
+            const subOopUri = await h.addDiskFile(
+                'SubOop.m',
+                'classdef SubOop < BaseOop\n    methods (Static)\n        function mustImpl()\n        end\n        function overridable()\n        end\n    end\nend\n',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'SubOop', range: [0, 9, 0, 15] },
+                            range: [0, 0, 7, 3],
+                            isPublic: true,
+                            baseClasses: [{ name: 'BaseOop', range: [0, 18, 0, 25] }],
+                            propertiesBlocks: [],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [{ name: 'methods (Static)', range: [1, 4, 6, 7] }],
+                            eventsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('mustImpl', [2, 17, 2, 25], [2, 8, 3, 11], { isStaticMethod: true }),
+                                makeFn('overridable', [4, 17, 4, 28], [4, 8, 5, 11], { isStaticMethod: true })
+                            ]
+                        }
+                    }
+                })
+            )
+            h.resolveMap.set('BaseOop', {
+                status: 'resolved',
+                uri: baseOopUri,
+                canonicalKey: canonicalFileKey(baseOopUri),
+                fsPath: path.join(h.rootDir, 'BaseOop.m')
+            })
+            h.resolveMap.set('SubOop', {
+                status: 'resolved',
+                uri: subOopUri,
+                canonicalKey: canonicalFileKey(subOopUri),
+                fsPath: path.join(h.rootDir, 'SubOop.m')
+            })
+
+            await h.openDoc(baseOopUri)
+            const absMethodRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: baseOopUri }, position: Position.create(2, 10) },
+                h.documentManager
+            )
+            assert.strictEqual(absMethodRes.canDelete, false)
+            assert.strictEqual(absMethodRes.status, 'unsupported')
+
+            const overriddenBaseRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: baseOopUri }, position: Position.create(5, 19) },
+                h.documentManager
+            )
+            assert.strictEqual(overriddenBaseRes.canDelete, false)
+            assert.strictEqual(overriddenBaseRes.status, 'unsupported')
+            assert.ok(overriddenBaseRes.reason?.includes('SubOop'))
+            await h.closeDoc(baseOopUri)
+
+            await h.openDoc(subOopUri)
+            const implAbsRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: subOopUri }, position: Position.create(2, 19) },
+                h.documentManager
+            )
+            assert.strictEqual(implAbsRes.canDelete, false)
+            assert.strictEqual(implAbsRes.status, 'unsupported')
+            assert.ok(implAbsRes.reason?.includes('Abstract'))
+            await h.closeDoc(subOopUri)
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('MutationPlanManager seals clean Windows CRLF open->closed transitions, catches unobserved disk creations/edits/tampered digests, and runs rehash sync barrier', async () => {
+        const h = await createDiskHarness()
+        try {
+            // Write CRLF file on disk (simulating Windows checkout)
+            const crlfContent = 'function y = crlfTarget(x)\r\n    y = x * 2;\r\nend\r\n'
+            const targetUri = await h.addDiskFile(
+                'crlfTarget.m',
+                crlfContent,
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('crlfTarget', [0, 13, 0, 23], [0, 0, 2, 3])]
+                    }
+                })
+            )
+            h.resolveMap.set('crlfTarget', {
+                status: 'resolved',
+                uri: targetUri,
+                canonicalKey: canonicalFileKey(targetUri),
+                fsPath: path.join(h.rootDir, 'crlfTarget.m')
+            })
+
+            // Serena opens with universal-newline LF text!
+            await h.openDoc(targetUri, crlfContent.replace(/\r\n/g, '\n'), 1)
+
+            const planRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: targetUri }, position: Position.create(0, 15) },
+                h.documentManager
+            )
+            assert.strictEqual(planRes.canDelete, true)
+            assert.ok(planRes.planToken != null)
+            assert.ok(planRes.workspaceEdit != null)
+
+            // touchedFileHashes MUST match exact raw bytes on disk (CRLF), NOT LF-normalized open text!
+            const actualDiskHash = computeRawByteSha256(await fs.readFile(path.join(h.rootDir, 'crlfTarget.m')))
+            assert.strictEqual(planRes.planToken.touchedFileHashes[targetUri], actualDiskHash)
+
+            // 1. Tampered editDigest -> rejected
+            const badDigest = await h.mutationPlanManager.validatePlanFreshness({
+                planId: planRes.planToken.planId,
+                editDigest: '0'.repeat(64),
+                closedPlanningUris: []
+            })
+            assert.strictEqual(badDigest.fresh, false)
+
+            // 2. Close planning buffer (`didClose`) and seal plan -> MUST succeed!
+            await h.closeDoc(targetUri)
+            const sealOk = await h.mutationPlanManager.validatePlanFreshness({
+                planId: planRes.planToken.planId,
+                editDigest: computeWorkspaceEditDigest(planRes.workspaceEdit),
+                closedPlanningUris: [targetUri]
+            })
+            assert.strictEqual(sealOk.fresh, true)
+            assert.strictEqual(sealOk.sealedPlanId, planRes.planToken.planId)
+
+            // 3. Unobserved external `.m` file created on disk (no watcher!) -> MUST fail closed!
+            const sneakyPath = path.join(h.rootDir, 'sneakyCaller.m')
+            await fs.writeFile(sneakyPath, 'function sneakyCaller()\n    crlfTarget(1);\nend\n', 'utf8')
+            const sealWithNewFile = await h.mutationPlanManager.validatePlanFreshness({
+                planId: planRes.planToken.planId,
+                editDigest: planRes.planToken.editDigest,
+                closedPlanningUris: [targetUri]
+            })
+            assert.strictEqual(sealWithNewFile.fresh, false)
+            assert.ok((sealWithNewFile.staleUris ?? []).some(u => canonicalFileKey(u) === canonicalFileKey(sneakyPath)))
+            await fs.unlink(sneakyPath)
+
+            // 4. External byte modification on disk -> MUST fail closed!
+            await fs.writeFile(path.join(h.rootDir, 'crlfTarget.m'), crlfContent.replace(/\r\n/g, '\n'), 'utf8')
+            const sealWithByteDrift = await h.mutationPlanManager.validatePlanFreshness({
+                planId: planRes.planToken.planId,
+                editDigest: planRes.planToken.editDigest,
+                closedPlanningUris: [targetUri]
+            })
+            assert.strictEqual(sealWithByteDrift.fresh, false)
+
+            // 5. Simulate deleting file on disk and running syncAfterWorkspaceMutation barrier
+            await fs.unlink(path.join(h.rootDir, 'crlfTarget.m'))
+            const pathBefore = h.pathSynchronizer.getPathEpoch()
+            const syncRes = await h.mutationPlanManager.syncAfterWorkspaceMutation({
+                changedUris: [targetUri]
+            })
+            assert.strictEqual(syncRes.synced, true)
+            assert.strictEqual(syncRes.pathEpoch, pathBefore + 1)
+            assert.strictEqual(h.fileInfoIndex.getEntry(targetUri), undefined)
+
+            // Plan was cleared by syncAfterWorkspaceMutation
+            const afterSyncValidate = await h.mutationPlanManager.validatePlanFreshness({
+                planId: planRes.planToken.planId,
+                editDigest: planRes.planToken.editDigest,
+                closedPlanningUris: [targetUri]
+            })
+            assert.strictEqual(afterSyncValidate.fresh, false)
+
+            // 6. Non-complete terminal index state -> syncAfterWorkspaceMutation returns synced: false!
+            h.setWsState('partial', { failedFiles: ['file:///repo/broken.m'] })
+            const failedSync = await h.mutationPlanManager.syncAfterWorkspaceMutation({
+                changedUris: [targetUri]
+            })
+            assert.strictEqual(failedSync.synced, false)
+            assert.ok((failedSync.failedUris ?? []).includes('file:///repo/broken.m'))
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('Round-1 Regressions (#3, #6, #8, #9, #13, #15, #18, #19, #20, #21, #23)', async () => {
+        const h = await createDiskHarness()
+        try {
+            // --- #6: Function-based test reached via literal `feval('localfunctions')` / `feval('functiontests', f)` ---
+            const fevalTestUri = await h.addDiskFile(
+                'fevalFnTest.m',
+                'function tests = fevalFnTest\n    f = feval(\'localfunctions\');\n    tests = feval(\'functiontests\', f);\nend\n\nfunction testOne(tc)\n    disp(tc);\nend\n',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('fevalFnTest', [0, 17, 0, 28], [0, 0, 3, 3], {
+                                functionOrUnboundReferences: [makeRef(1, 8, 'feval'), makeRef(2, 12, 'feval')]
+                            }),
+                            makeFn('testOne', [5, 9, 5, 16], [5, 0, 7, 3], { isPublic: false })
+                        ]
+                    }
+                })
+            )
+            h.resolveMap.set('fevalFnTest', {
+                status: 'resolved',
+                uri: fevalTestUri,
+                canonicalKey: canonicalFileKey(fevalTestUri),
+                fsPath: path.join(h.rootDir, 'fevalFnTest.m')
+            })
+            await h.openDoc(fevalTestUri)
+            const fevalPrimary = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: fevalTestUri }, position: Position.create(0, 20) },
+                h.documentManager
+            )
+            assertSafeDeleteResultInvariants(fevalPrimary)
+            assert.strictEqual(fevalPrimary.canDelete, false)
+            assert.strictEqual(fevalPrimary.status, 'unsupported')
+            const fevalLocal = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: fevalTestUri }, position: Position.create(5, 11) },
+                h.documentManager
+            )
+            assertSafeDeleteResultInvariants(fevalLocal)
+            assert.strictEqual(fevalLocal.canDelete, false)
+            assert.strictEqual(fevalLocal.status, 'unsupported')
+            await h.closeDoc(fevalTestUri)
+
+            // --- #8: Unresolved indirect external superclass (`ExtA` -> missing `ExtB`) degrades class deletion to `partial` ---
+            h.externalMetaMap.set('ExtA', {
+                name: 'ExtA',
+                isAbstract: false,
+                isSealed: false,
+                restrictsSubclassing: false,
+                directSuperclasses: ['ExtMissingIndirect'],
+                transitiveSuperclasses: ['ExtMissingIndirect'],
+                abstractMethods: [],
+                abstractProperties: [],
+                methods: [],
+                properties: []
+            })
+            const indirectExtClsUri = await h.addDiskFile(
+                'SubOfExtA.m',
+                'classdef SubOfExtA < ExtA\nend\n',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'SubOfExtA', range: [0, 9, 0, 18] },
+                            range: [0, 0, 1, 3],
+                            isPublic: true,
+                            baseClasses: [{ name: 'ExtA', range: [0, 21, 0, 25] }],
+                            propertiesBlocks: [],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [],
+                            eventsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: []
+                        }
+                    }
+                })
+            )
+            h.resolveMap.set('SubOfExtA', {
+                status: 'resolved',
+                uri: indirectExtClsUri,
+                canonicalKey: canonicalFileKey(indirectExtClsUri),
+                fsPath: path.join(h.rootDir, 'SubOfExtA.m')
+            })
+            await h.openDoc(indirectExtClsUri)
+            const indirectExtRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: indirectExtClsUri }, position: Position.create(0, 11) },
+                h.documentManager
+            )
+            assertSafeDeleteResultInvariants(indirectExtRes)
+            assert.strictEqual(indirectExtRes.canDelete, false)
+            assert.strictEqual(indirectExtRes.status, 'partial')
+            await h.closeDoc(indirectExtClsUri)
+
+            // --- #21: Unknown `Static` attribute degrades method deletion to `partial` ---
+            const unkStaticUri = await h.addDiskFile(
+                'UnkStaticCls.m',
+                'classdef UnkStaticCls\n    methods (Static = unknownExpr)\n        function m()\n        end\n    end\nend\n',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'UnkStaticCls', range: [0, 9, 0, 21] },
+                            range: [0, 0, 5, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [{ name: 'methods (Static = unknownExpr)', range: [1, 4, 4, 7] }],
+                            eventsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('m', [2, 17, 2, 18], [2, 8, 3, 11], { isStaticMethod: true, isPublic: true })
+                            ]
+                        }
+                    }
+                })
+            )
+            h.resolveMap.set('UnkStaticCls', {
+                status: 'resolved',
+                uri: unkStaticUri,
+                canonicalKey: canonicalFileKey(unkStaticUri),
+                fsPath: path.join(h.rootDir, 'UnkStaticCls.m')
+            })
+            await h.openDoc(unkStaticUri)
+            const unkStaticRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: unkStaticUri }, position: Position.create(2, 17) },
+                h.documentManager
+            )
+            assertSafeDeleteResultInvariants(unkStaticRes)
+            assert.strictEqual(unkStaticRes.canDelete, false)
+            assert.strictEqual(unkStaticRes.status, 'partial')
+            await h.closeDoc(unkStaticUri)
+
+            // --- #3, #15, #18, #20, #23: Disk drift behind open doc, mandatory close of declared planning URI,
+            //     @Class directory-tree seal, strict RPC params, and hard I/O ResponseError ---
+            const stayOpenUri = await h.addDiskFile(
+                'stayOpen.m',
+                'function stayOpen()\nend\n',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('stayOpen', [0, 9, 0, 17], [0, 0, 1, 3])]
+                    }
+                })
+            )
+            const atFolderDir = path.join(h.rootDir, '@SealCls')
+            await fs.mkdir(path.join(atFolderDir, 'private'), { recursive: true })
+            const sealClsUri = await h.addDiskFile(
+                '@SealCls/SealCls.m',
+                'classdef SealCls\nend\n',
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    classDefFolder: toCanonicalFileUri(atFolderDir),
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'SealCls', range: [0, 9, 0, 16] },
+                            range: [0, 0, 1, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [],
+                            eventsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: []
+                        }
+                    }
+                })
+            )
+            h.resolveMap.set('SealCls', {
+                status: 'resolved',
+                uri: sealClsUri,
+                canonicalKey: canonicalFileKey(sealClsUri),
+                fsPath: path.join(atFolderDir, 'SealCls.m')
+            })
+            await h.openDoc(stayOpenUri)
+            await h.openDoc(sealClsUri)
+
+            const sealPlan = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: sealClsUri }, position: Position.create(0, 11) },
+                h.documentManager
+            )
+            assertSafeDeleteResultInvariants(sealPlan)
+            assert.strictEqual(sealPlan.canDelete, true)
+            assert.ok(sealPlan.planToken != null)
+
+            // #15: Omitting declared planning URI (`closedPlanningUris: []`) MUST NOT seal!
+            const omitCloseRes = await h.mutationPlanManager.validatePlanFreshness({
+                planId: sealPlan.planToken.planId,
+                editDigest: sealPlan.planToken.editDigest,
+                closedPlanningUris: []
+            })
+            assert.strictEqual(omitCloseRes.fresh, false)
+
+            // #15 & #20: Malformed `closedPlanningUris` and `changedUris` throw ResponseError(InvalidParams)
+            await assert.rejects(
+                async () => await h.mutationPlanManager.validatePlanFreshness({
+                    planId: sealPlan.planToken!.planId,
+                    editDigest: sealPlan.planToken!.editDigest,
+                    closedPlanningUris: 'not-an-array' as any
+                }),
+                (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InvalidParams
+            )
+            await assert.rejects(
+                async () => await h.mutationPlanManager.syncAfterWorkspaceMutation({
+                    changedUris: [123 as any]
+                }),
+                (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InvalidParams
+            )
+
+            // Close declared planning doc while `stayOpen.m` REMAINS open
+            await h.closeDoc(sealClsUri)
+
+            // #3: External disk modification behind `stayOpen.m` (which remains open!) -> MUST fail freshness!
+            const stayOpenPath = path.join(h.rootDir, 'stayOpen.m')
+            const origStayOpen = await fs.readFile(stayOpenPath, 'utf8')
+            await fs.writeFile(stayOpenPath, 'function stayOpen()\n    SealCls();\nend\n', 'utf8')
+            const openDiskDriftRes = await h.mutationPlanManager.validatePlanFreshness({
+                planId: sealPlan.planToken.planId,
+                editDigest: sealPlan.planToken.editDigest,
+                closedPlanningUris: [sealClsUri]
+            })
+            assert.strictEqual(openDiskDriftRes.fresh, false)
+            assert.ok((openDiskDriftRes.staleUris ?? []).some(u => canonicalFileKey(u) === canonicalFileKey(stayOpenUri)))
+            // Restore stayOpen.m
+            await fs.writeFile(stayOpenPath, origStayOpen, 'utf8')
+
+            // #18: Adding a non-`.m` file (`private/README.txt`) inside `@SealCls/` after planning -> MUST fail freshness!
+            const extraNonM = path.join(atFolderDir, 'private', 'README.txt')
+            await fs.writeFile(extraNonM, 'do not delete', 'utf8')
+            const treeDriftRes = await h.mutationPlanManager.validatePlanFreshness({
+                planId: sealPlan.planToken.planId,
+                editDigest: sealPlan.planToken.editDigest,
+                closedPlanningUris: [sealClsUri]
+            })
+            assert.strictEqual(treeDriftRes.fresh, false)
+            await fs.unlink(extraNonM)
+
+            // Clean state now seals!
+            const sealOk2 = await h.mutationPlanManager.validatePlanFreshness({
+                planId: sealPlan.planToken.planId,
+                editDigest: sealPlan.planToken.editDigest,
+                closedPlanningUris: [sealClsUri]
+            })
+            assert.strictEqual(sealOk2.fresh, true)
+
+            // #23: Hard discovery error during validatePlanFreshness throws ResponseError(InternalError)
+            const origDiscover = (h.mutationPlanManager as any).deps.indexer.discoverMFiles
+            ;(h.mutationPlanManager as any).deps.indexer.discoverMFiles = async () => ({
+                files: [],
+                errors: ['EACCES: permission denied'],
+                skippedSymlinks: []
+            })
+            await assert.rejects(
+                async () => await h.mutationPlanManager.validatePlanFreshness({
+                    planId: sealPlan.planToken!.planId,
+                    editDigest: sealPlan.planToken!.editDigest,
+                    closedPlanningUris: [sealClsUri]
+                }),
+                (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InternalError
+            )
+            ;(h.mutationPlanManager as any).deps.indexer.discoverMFiles = origDiscover
+            await h.closeDoc(stayOpenUri)
+
+            // --- #9: Symlink / directory junction fail-closed in Indexer.discoverMFiles AND SafeDeleteProvider ---
+            const externalDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mls-ext-link-'))
+            try {
+                await fs.writeFile(path.join(externalDir, 'LinkedCls.m'), 'classdef LinkedCls\nend\n', 'utf8')
+                const junctionAtCls = path.join(h.rootDir, '@LinkedCls')
+                await fs.symlink(externalDir, junctionAtCls, process.platform === 'win32' ? 'junction' : 'dir')
+
+                const realIndexer = new Indexer(
+                    {} as unknown as MatlabLifecycleManager,
+                    {} as any,
+                    h.fileInfoIndex
+                )
+                const matcher = new WorkspaceIgnoreMatcher({
+                    ignoredPaths: [],
+                    ignoredPathsBaseUri: '',
+                    workspaceFolderUris: [h.rootUri]
+                })
+                const discWithLink = await realIndexer.discoverMFiles([h.rootUri], matcher)
+                assert.ok(discWithLink.skippedSymlinks.length > 0, 'Skipped directory symlink/junction must be reported')
+
+                // SafeDeleteProvider must refuse deleting through a symlinked/junctioned `@LinkedCls` root!
+                const hSym = await createDiskHarness()
+                try {
+                    const symAtCls = path.join(hSym.rootDir, '@LinkedCls')
+                    await fs.symlink(externalDir, symAtCls, process.platform === 'win32' ? 'junction' : 'dir')
+                    const linkedClsUri = toCanonicalFileUri(path.join(symAtCls, 'LinkedCls.m'))
+                    const linkedCodeInfo = makeCodeInfo({
+                        hasClassInfo: true,
+                        classDefFolder: toCanonicalFileUri(symAtCls),
+                        globalScope: {
+                            variableDefinitions: [],
+                            variableReferences: [],
+                            functionOrUnboundReferences: [],
+                            globals: [],
+                            functionScopes: [],
+                            classScope: {
+                                declarationNameId: { name: 'LinkedCls', range: [0, 9, 0, 18] },
+                                range: [0, 0, 1, 3],
+                                isPublic: true,
+                                baseClasses: [],
+                                propertiesBlocks: [],
+                                enumerationsBlocks: [],
+                                methodsBlocks: [],
+                                eventsBlocks: [],
+                                properties: [],
+                                enumerations: [],
+                                nestedScopes: []
+                            }
+                        }
+                    })
+                    const linkedDoc = TextDocument.create(linkedClsUri, 'matlab', 1, 'classdef LinkedCls\nend\n')
+                    hSym.openDocs.set(canonicalFileKey(linkedClsUri), linkedDoc)
+                    const tokLink = hSym.fileInfoIndex.markDocumentOpen(linkedClsUri, 1)
+                    hSym.fileInfoIndex.commitCodeInfo(
+                        linkedClsUri,
+                        linkedCodeInfo,
+                        tokLink,
+                        'classdef LinkedCls\nend\n',
+                        computeRawByteSha256(Buffer.from('classdef LinkedCls\nend\n', 'utf8'))
+                    )
+                    hSym.eligibleFileKeys.add(canonicalFileKey(linkedClsUri))
+                    hSym.resolveMap.set('LinkedCls', {
+                        status: 'resolved',
+                        uri: linkedClsUri,
+                        canonicalKey: canonicalFileKey(linkedClsUri),
+                        fsPath: path.join(symAtCls, 'LinkedCls.m')
+                    })
+                    const symlinkDelRes = await hSym.safeDeleteProvider.handleSafeDeleteRequest(
+                        { textDocument: { uri: linkedClsUri }, position: Position.create(0, 11) },
+                        hSym.documentManager
+                    )
+                    assertSafeDeleteResultInvariants(symlinkDelRes)
+                    assert.strictEqual(symlinkDelRes.canDelete, false)
+                    assert.strictEqual(symlinkDelRes.status, 'unsupported')
+                    assert.ok(symlinkDelRes.reason?.toLowerCase().includes('symbolic link'))
+                } finally {
+                    await hSym.cleanup()
+                }
+                await fs.rm(junctionAtCls, { recursive: true, force: true })
+            } finally {
+                await fs.rm(externalDir, { recursive: true, force: true })
+            }
+
+            // --- #19: PathSynchronizer.runRehash rejects null MVM response & MutationPlanManager invalidates caches on failure ---
+            const fakeMvm = {
+                isReady: () => true,
+                on: () => {},
+                feval: async () => null
+            } as any
+            const ps = new PathSynchronizer({} as unknown as MatlabLifecycleManager, fakeMvm)
+            ;(ps as any).isSynchronized = true
+            await assert.rejects(
+                async () => await ps.runRehash(),
+                /(?:empty|malformed) MVM response/
+            )
+
+            // When runRehash throws inside syncAfterWorkspaceMutation, resolver cache MUST still be invalidated!
+            let resolverInvalidations = 0
+            const origInvalidate = (h.mutationPlanManager as any).deps.pathResolver.invalidateCache
+            ;(h.mutationPlanManager as any).deps.pathResolver.invalidateCache = () => {
+                resolverInvalidations += 1
+                origInvalidate()
+            }
+            const origRehash = (h.mutationPlanManager as any).deps.pathSynchronizer.runRehash
+            ;(h.mutationPlanManager as any).deps.pathSynchronizer.runRehash = async () => {
+                throw new Error('simulated rehash failure')
+            }
+            const failedSyncRes = await h.mutationPlanManager.syncAfterWorkspaceMutation({ changedUris: [] })
+            assert.strictEqual(failedSyncRes.synced, false)
+            assert.strictEqual(resolverInvalidations, 1)
+            ;(h.mutationPlanManager as any).deps.pathSynchronizer.runRehash = origRehash
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('Round-2 Regressions (C1 builtin guard, C3 mid-scan open-doc TOCTOU, H8 root-realpath & symlink sync, H9 eligibleFileKeys, M2-M8)', async () => {
+        // --- C1: `builtin('functiontests', ...)` triggers function-based test guard ---
+        const builtinTestSrc =
+            'function tests = builtinFnTest\n' +
+            '    tests = builtin(\'functiontests\', localfunctions);\n' +
+            'end\n' +
+            'function testCaseB(tc)\n' +
+            'end\n'
+        const builtinTestCode = makeCodeInfo({
+            globalScope: {
+                variableDefinitions: [],
+                variableReferences: [],
+                functionOrUnboundReferences: [],
+                globals: [],
+                functionScopes: [
+                    makeFn('builtinFnTest', [0, 17, 0, 30], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 12, 'builtin')]
+                    }),
+                    makeFn('testCaseB', [3, 9, 3, 18], [3, 0, 4, 3])
+                ]
+            }
+        })
+        const hGuard = await createDiskHarness()
+        try {
+            const btUri = await hGuard.addDiskFile('builtinFnTest.m', builtinTestSrc, builtinTestCode)
+            await hGuard.openDoc(btUri, builtinTestSrc, 1)
+            const btRes = await hGuard.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: btUri }, position: Position.create(3, 11) },
+                hGuard.documentManager
+            )
+            assertSafeDeleteResultInvariants(btRes)
+            assert.strictEqual(btRes.canDelete, false)
+            assert.strictEqual(btRes.status, 'unsupported')
+        } finally {
+            await hGuard.cleanup()
+        }
+
+        // --- M2 & Round-3 #8: PathSynchronizer.runRehash rejects `{}`, `[]`, and nonempty `{ result: ['unexpected'] }` without advancing pathEpoch ---
+        for (const badPayload of [{}, [], 'ok', { result: null }, { result: ['unexpected'] }]) {
+            const badMvm = {
+                isReady: () => true,
+                on: () => {},
+                feval: async () => badPayload
+            } as any
+            const ps = new PathSynchronizer({} as unknown as MatlabLifecycleManager, badMvm)
+            ;(ps as any).isSynchronized = true
+            const epochBefore = ps.getPathEpoch()
+            await assert.rejects(async () => await ps.runRehash(), /malformed MVM response/)
+            assert.strictEqual(ps.getPathEpoch(), epochBefore)
+        }
+
+        const h = await createDiskHarness()
+        try {
+            // --- C3: Remaining-open caller changes on disk MID-SCAN (after pre-scan check, during discoverMFiles) -> MUST fail closed ---
+            const tgtSrc = 'function r2Tgt()\nend\n'
+            const openCallerSrc = 'function r2Open()\nend\n'
+            const tgtUri = await h.addDiskFile('r2Tgt.m', tgtSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('r2Tgt', [0, 9, 0, 14], [0, 0, 1, 3])]
+                }
+            }))
+            const openCallerUri = await h.addDiskFile('r2Open.m', openCallerSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('r2Open', [0, 9, 0, 15], [0, 0, 1, 3])]
+                }
+            }))
+            h.resolveMap.set('r2Tgt', {
+                status: 'resolved',
+                uri: tgtUri,
+                canonicalKey: canonicalFileKey(tgtUri),
+                fsPath: path.join(h.rootDir, 'r2Tgt.m')
+            })
+            await h.openDoc(tgtUri, tgtSrc, 1)
+            await h.openDoc(openCallerUri, openCallerSrc, 1)
+
+            const planRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: tgtUri }, position: Position.create(0, 10) },
+                h.documentManager
+            )
+            assert.strictEqual(planRes.canDelete, true)
+            assert.ok(planRes.planToken != null)
+
+            await h.closeDoc(tgtUri)
+            // Intercept discoverMFiles to silently mutate r2Open.m on disk MID-SCAN!
+            const origDiscover = (h.mutationPlanManager as any).deps.indexer.discoverMFiles.bind((h.mutationPlanManager as any).deps.indexer)
+            let injectedMidScan = false
+            ;(h.mutationPlanManager as any).deps.indexer.discoverMFiles = async (...args: any[]) => {
+                const res = await origDiscover(...args)
+                if (!injectedMidScan) {
+                    injectedMidScan = true
+                    await fs.writeFile(path.join(h.rootDir, 'r2Open.m'), 'function r2Open()\n    r2Tgt();\nend\n', 'utf8')
+                }
+                return res
+            }
+            const midScanSeal = await h.mutationPlanManager.validatePlanFreshness({
+                planId: planRes.planToken.planId,
+                editDigest: planRes.planToken.editDigest,
+                closedPlanningUris: [tgtUri]
+            })
+            ;(h.mutationPlanManager as any).deps.indexer.discoverMFiles = origDiscover
+            assert.strictEqual(injectedMidScan, true)
+            assert.strictEqual(midScanSeal.fresh, false)
+            assert.ok(midScanSeal.reason?.includes('Disk content behind open document'))
+            // Restore r2Open.m on disk for subsequent checks
+            await fs.writeFile(path.join(h.rootDir, 'r2Open.m'), openCallerSrc, 'utf8')
+
+            // --- M6: Clean close of normalized-equivalent planned buffer (CRLF on disk -> LF saved on close for untouched open file) ---
+            const crlfCallerSrc = 'function crlfCaller()\r\n    x = 1;\r\nend\r\n'
+            const crlfCallerUri = await h.addDiskFile('crlfCaller.m', crlfCallerSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('crlfCaller', [0, 9, 0, 19], [0, 0, 2, 3])]
+                }
+            }))
+            await h.closeDoc(openCallerUri)
+            await h.openDoc(tgtUri, tgtSrc, 1)
+            await h.openDoc(crlfCallerUri, crlfCallerSrc.replace(/\r\n/g, '\n'), 1)
+            const planM6 = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: tgtUri }, position: Position.create(0, 10) },
+                h.documentManager
+            )
+            assert.strictEqual(planM6.canDelete, true)
+            assert.ok(planM6.planToken != null)
+            // Save crlfCaller.m in LF (normalized-equivalent to planned buffer) and close both!
+            await fs.writeFile(path.join(h.rootDir, 'crlfCaller.m'), crlfCallerSrc.replace(/\r\n/g, '\n'), 'utf8')
+            await h.closeDoc(tgtUri)
+            await h.closeDoc(crlfCallerUri)
+            const sealM6 = await h.mutationPlanManager.validatePlanFreshness({
+                planId: planM6.planToken.planId,
+                editDigest: planM6.planToken.editDigest,
+                closedPlanningUris: [tgtUri, crlfCallerUri]
+            })
+            assert.strictEqual(sealM6.fresh, true, `Expected normalized clean close to seal, got: ${sealM6.reason ?? ''}`)
+
+            // --- M7: Open unsaved file (absent on disk at planning) removed from eligibleDiskKeys ---
+            const unsavedPath = path.join(h.rootDir, 'unsavedM7.m')
+            const unsavedUri = toCanonicalFileUri(unsavedPath)
+            const unsavedCode = makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('unsavedM7', [0, 9, 0, 18], [0, 0, 1, 3])]
+                }
+            })
+            const unsavedText = 'function unsavedM7()\nend\n'
+            h.openDocs.set(canonicalFileKey(unsavedUri), TextDocument.create(unsavedUri, 'matlab', 1, unsavedText))
+            const tokUnsaved = h.fileInfoIndex.markDocumentOpen(unsavedUri, 1)
+            h.fileInfoIndex.commitCodeInfo(
+                unsavedUri,
+                unsavedCode,
+                tokUnsaved,
+                unsavedText,
+                computeRawByteSha256(Buffer.from(unsavedText, 'utf8'))
+            )
+            // Force unsaved key into eligibleFileKeys to prove createPlan strips absent open files from eligibleDiskKeys!
+            h.eligibleFileKeys.add(canonicalFileKey(unsavedUri))
+            await h.openDoc(tgtUri, tgtSrc, 2)
+            const planM7 = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: tgtUri }, position: Position.create(0, 10) },
+                h.documentManager
+            )
+            assert.strictEqual(planM7.canDelete, true)
+            assert.ok(planM7.planToken != null)
+            await h.closeDoc(tgtUri)
+            const sealM7 = await h.mutationPlanManager.validatePlanFreshness({
+                planId: planM7.planToken.planId,
+                editDigest: planM7.planToken.editDigest,
+                closedPlanningUris: [tgtUri]
+            })
+            assert.strictEqual(sealM7.fresh, true, `Expected absent open file not to fail eligibleDiskKeys check: ${sealM7.reason ?? ''}`)
+            h.eligibleFileKeys.delete(canonicalFileKey(unsavedUri))
+            h.openDocs.delete(canonicalFileKey(unsavedUri))
+            h.fileInfoIndex.deleteFile(unsavedUri)
+
+            // --- M4: Non-file URI rejected by syncAfterWorkspaceMutation with ResponseError(InvalidParams) ---
+            await assert.rejects(
+                async () => await h.mutationPlanManager.syncAfterWorkspaceMutation({ changedUris: ['untitled:Untitled-1'] }),
+                (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InvalidParams
+            )
+
+            // --- M3: Failure BEFORE runRehash still invalidates resolver cache ---
+            let earlyInvalidations = 0
+            const origInv2 = (h.mutationPlanManager as any).deps.pathResolver.invalidateCache
+            ;(h.mutationPlanManager as any).deps.pathResolver.invalidateCache = () => {
+                earlyInvalidations += 1
+                origInv2()
+            }
+            const origSyncDisk = (h.mutationPlanManager as any).deps.workspaceIndexer.syncChangedUrisFromDisk
+            ;(h.mutationPlanManager as any).deps.workspaceIndexer.syncChangedUrisFromDisk = async () => {
+                throw new Error('pre-rehash disk sync failure')
+            }
+            const earlyFail = await h.mutationPlanManager.syncAfterWorkspaceMutation({ changedUris: [tgtUri] })
+            assert.strictEqual(earlyFail.synced, false)
+            assert.strictEqual(earlyInvalidations, 1)
+            ;(h.mutationPlanManager as any).deps.workspaceIndexer.syncChangedUrisFromDisk = origSyncDisk
+            ;(h.mutationPlanManager as any).deps.pathResolver.invalidateCache = origInv2
+
+            // --- H9: syncAfterWorkspaceMutation rejects surviving eligible file missing from eligibleFileKeys ---
+            h.eligibleFileKeys.delete(canonicalFileKey(tgtUri))
+            const h9Sync = await h.mutationPlanManager.syncAfterWorkspaceMutation({ changedUris: [tgtUri] })
+            assert.strictEqual(h9Sync.synced, false)
+            assert.ok((h9Sync.failedUris ?? []).some(u => canonicalFileKey(u) === canonicalFileKey(tgtUri)))
+            h.eligibleFileKeys.add(canonicalFileKey(tgtUri))
+
+            // --- M5: Ignored `.m` directory symlink with negation rule is NOT silently skipped ---
+            const targetMDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mls-mdir-target-'))
+            const linkMDir = path.join(h.rootDir, 'ignoredDir.m')
+            try {
+                await fs.writeFile(path.join(targetMDir, 'kept.m'), 'function kept\nend\n', 'utf8')
+                await fs.symlink(targetMDir, linkMDir, 'junction')
+                const matcher = new WorkspaceIgnoreMatcher({
+                    ignoredPaths: ['ignoredDir.m', '!ignoredDir.m/kept.m'],
+                    ignoredPathsBaseUri: h.rootUri,
+                    workspaceFolderUris: [h.rootUri]
+                })
+                const discM5 = await new Indexer({} as any, { isReady: () => true } as any, h.fileInfoIndex).discoverMFiles([h.rootUri], matcher)
+                assert.ok(discM5.skippedSymlinks.length > 0, 'Expected ignored .m directory symlink with negation rule to be recorded in skippedSymlinks')
+                // Also H8: directly supplied symlink dir in syncAfterWorkspaceMutation fails closed!
+                const symSync = await h.mutationPlanManager.syncAfterWorkspaceMutation({ changedUris: [toCanonicalFileUri(linkMDir)] })
+                assert.strictEqual(symSync.synced, false)
+            } finally {
+                await fs.rm(linkMDir, { recursive: true, force: true })
+                await fs.rm(targetMDir, { recursive: true, force: true })
+            }
+        } finally {
+            await h.cleanup()
+        }
+
+        // --- H8: Workspace-root symlink retargeted to a byte-identical tree fails freshness sealing ---
+        const rootParent = await fs.mkdtemp(path.join(os.tmpdir(), 'mls-root-retarget-'))
+        try {
+            const treeA = path.join(rootParent, 'treeA')
+            const treeB = path.join(rootParent, 'treeB')
+            const rootLink = path.join(rootParent, 'activeRoot')
+            await fs.mkdir(treeA, { recursive: true })
+            await fs.mkdir(treeB, { recursive: true })
+            const identicalSrc = 'function identicalFn()\nend\n'
+            await fs.writeFile(path.join(treeA, 'identicalFn.m'), identicalSrc, 'utf8')
+            await fs.writeFile(path.join(treeB, 'identicalFn.m'), identicalSrc, 'utf8')
+            await fs.symlink(treeA, rootLink, 'junction')
+
+            const hRoot = await createDiskHarness()
+            try {
+                const linkRootUri = toCanonicalFileUri(rootLink)
+                ;(hRoot.mutationPlanManager as any).deps.workspaceIndexer.getWorkspaceFolderUris = () => [linkRootUri]
+                const fnUri = toCanonicalFileUri(path.join(rootLink, 'identicalFn.m'))
+                const fnCode = makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('identicalFn', [0, 9, 0, 20], [0, 0, 1, 3])]
+                    }
+                })
+                hRoot.openDocs.set(canonicalFileKey(fnUri), TextDocument.create(fnUri, 'matlab', 1, identicalSrc))
+                const tokRoot = hRoot.fileInfoIndex.markDocumentOpen(fnUri, 1)
+                hRoot.fileInfoIndex.commitCodeInfo(
+                    fnUri,
+                    fnCode,
+                    tokRoot,
+                    identicalSrc,
+                    computeRawByteSha256(Buffer.from(identicalSrc, 'utf8'))
+                )
+                hRoot.eligibleFileKeys.clear()
+                hRoot.eligibleFileKeys.add(canonicalFileKey(fnUri))
+                hRoot.resolveMap.set('identicalFn', {
+                    status: 'resolved',
+                    uri: fnUri,
+                    canonicalKey: canonicalFileKey(fnUri),
+                    fsPath: path.join(rootLink, 'identicalFn.m')
+                })
+                const rootPlan = await hRoot.safeDeleteProvider.handleSafeDeleteRequest(
+                    { textDocument: { uri: fnUri }, position: Position.create(0, 11) },
+                    hRoot.documentManager
+                )
+                assert.strictEqual(rootPlan.canDelete, true)
+                assert.ok(rootPlan.planToken != null)
+                hRoot.openDocs.delete(canonicalFileKey(fnUri))
+                const tokRootClosed = hRoot.fileInfoIndex.markDocumentClosed(fnUri)
+                hRoot.fileInfoIndex.commitCodeInfo(
+                    fnUri,
+                    fnCode,
+                    tokRootClosed,
+                    identicalSrc,
+                    computeRawByteSha256(Buffer.from(identicalSrc, 'utf8'))
+                )
+                // Retarget workspace root junction from treeA -> byte-identical treeB!
+                await fs.rm(rootLink, { recursive: true, force: true })
+                await fs.symlink(treeB, rootLink, 'junction')
+                const retargetSeal = await hRoot.mutationPlanManager.validatePlanFreshness({
+                    planId: rootPlan.planToken.planId,
+                    editDigest: rootPlan.planToken.editDigest,
+                    closedPlanningUris: [fnUri]
+                })
+                assert.strictEqual(retargetSeal.fresh, false)
+                assert.ok(retargetSeal.reason?.includes('symlink target changed'))
+            } finally {
+                await hRoot.cleanup()
+            }
+        } finally {
+            await fs.rm(rootParent, { recursive: true, force: true })
+        }
+
+        // --- Round-3 #3: Directory-to-file replacement (`pkg/` -> regular non-`.m` file `pkg`) rejects residual descendants & evicts them ---
+        const hDir2File = await createDiskHarness()
+        try {
+            const pkgDir = path.join(hDir2File.rootDir, 'pkg')
+            await fs.mkdir(pkgDir, { recursive: true })
+            const childUri = await hDir2File.addDiskFile('pkg/a.m', 'function a()\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('a', [0, 9, 0, 10], [0, 0, 1, 3])]
+                }
+            }))
+            // Replace directory `pkg/` with regular non-`.m` file `pkg` on disk!
+            await fs.rm(pkgDir, { recursive: true, force: true })
+            await fs.writeFile(pkgDir, 'plain text file', 'utf8')
+            const pkgUri = toCanonicalFileUri(pkgDir)
+
+            // Terminal check MUST reject if stale `pkg/a.m` remains in index
+            const origSyncDisk = (hDir2File.mutationPlanManager as any).deps.workspaceIndexer.syncChangedUrisFromDisk
+            ;(hDir2File.mutationPlanManager as any).deps.workspaceIndexer.syncChangedUrisFromDisk = async () => {}
+            const staleDir2FileRes = await hDir2File.mutationPlanManager.syncAfterWorkspaceMutation({ changedUris: [pkgUri] })
+            assert.strictEqual(staleDir2FileRes.synced, false)
+            assert.ok((staleDir2FileRes.failedUris ?? []).some(u => canonicalFileKey(u) === canonicalFileKey(pkgUri)))
+            ;(hDir2File.mutationPlanManager as any).deps.workspaceIndexer.syncChangedUrisFromDisk = origSyncDisk
+
+            // Real WorkspaceIndexer.syncChangedUrisFromDisk MUST emit Deleted for `pkg/a.m` when `pkg/` becomes a regular file!
+            const realWs = new WorkspaceIndexer(
+                new Indexer({} as any, { isReady: () => true } as any, hDir2File.fileInfoIndex),
+                hDir2File.fileInfoIndex
+            )
+            ;(realWs as any).cachedWorkspaceFolderUris = [hDir2File.rootUri]
+            ;(realWs as any).eligibleFileKeys.add(canonicalFileKey(childUri))
+            const emittedEvents: any[] = []
+            ;(realWs as any).handleDidChangeWatchedFiles = async (p: any) => {
+                emittedEvents.push(...p.changes)
+            }
+            await realWs.syncChangedUrisFromDisk([pkgUri])
+            assert.ok(emittedEvents.some(ev => canonicalFileKey(ev.uri) === canonicalFileKey(childUri) && ev.type === 3))
+
+            // --- Round-3 #4: Stale close-after-immediate-reopen of a newly saved file admits it into eligibleFileKeys ---
+            const newlySavedPath = path.join(hDir2File.rootDir, 'freshSaved.m')
+            await fs.writeFile(newlySavedPath, 'function freshSaved()\nend\n', 'utf8')
+            const newlySavedUri = toCanonicalFileUri(newlySavedPath)
+            const newlySavedKey = canonicalFileKey(newlySavedUri)
+            const tokOpen = hDir2File.fileInfoIndex.markDocumentOpen(newlySavedUri, 1)
+            hDir2File.fileInfoIndex.commitCodeInfo(
+                newlySavedUri,
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('freshSaved', [0, 9, 0, 19], [0, 0, 1, 3])]
+                    }
+                }),
+                tokOpen,
+                'function freshSaved()\nend\n',
+                computeRawByteSha256(Buffer.from('function freshSaved()\nend\n', 'utf8'))
+            )
+            assert.strictEqual(realWs.getState().eligibleFileKeys.has(newlySavedKey), false)
+            realWs.trackCloseReindex({
+                uri: newlySavedUri,
+                canonicalKey: newlySavedKey,
+                promise: Promise.resolve({ status: 'stale' })
+            })
+            await realWs.awaitPendingMutations()
+            assert.strictEqual(realWs.getState().eligibleFileKeys.has(newlySavedKey), true)
+
+            // --- Round-3 #9: Touched CRLF file rewritten to LF fails sealing with explicit touchedFileHashes raw-byte reason ---
+            const crlfTargetSrc = 'function crlfOnly()\r\nend\r\n'
+            const crlfTargetUri = await hDir2File.addDiskFile('crlfOnly.m', crlfTargetSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('crlfOnly', [0, 9, 0, 17], [0, 0, 1, 3])]
+                }
+            }))
+            hDir2File.resolveMap.set('crlfOnly', {
+                status: 'resolved',
+                uri: crlfTargetUri,
+                canonicalKey: canonicalFileKey(crlfTargetUri),
+                fsPath: path.join(hDir2File.rootDir, 'crlfOnly.m')
+            })
+            await hDir2File.openDoc(crlfTargetUri, crlfTargetSrc.replace(/\r\n/g, '\n'), 1)
+            const planR3_9 = await hDir2File.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: crlfTargetUri }, position: Position.create(0, 11) },
+                hDir2File.documentManager
+            )
+            assert.strictEqual(planR3_9.canDelete, true)
+            assert.ok(planR3_9.planToken != null)
+            await fs.writeFile(path.join(hDir2File.rootDir, 'crlfOnly.m'), crlfTargetSrc.replace(/\r\n/g, '\n'), 'utf8')
+            await hDir2File.closeDoc(crlfTargetUri)
+            const sealR3_9 = await hDir2File.mutationPlanManager.validatePlanFreshness({
+                planId: planR3_9.planToken.planId,
+                editDigest: planR3_9.planToken.editDigest,
+                closedPlanningUris: [crlfTargetUri]
+            })
+            assert.strictEqual(sealR3_9.fresh, false)
+            assert.ok(sealR3_9.reason?.includes('planToken.touchedFileHashes'))
+
+            // --- Round-4 #1: Closing a DIRTY planning buffer WITHOUT saving MUST NOT seal against pre-edit disk hash! ---
+            const dTargetSrc = 'function dTgt()\nend\n'
+            const dCallerDiskSrc = 'function dCaller()\n    dTgt();\nend\n'
+            const dCallerCleanBuf = 'function dCaller()\nend\n'
+            const dTgtUri = await hDir2File.addDiskFile('dTgt.m', dTargetSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('dTgt', [0, 9, 0, 13], [0, 0, 1, 3])]
+                }
+            }))
+            const dCallerUri = await hDir2File.addDiskFile('dCaller.m', dCallerDiskSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('dCaller', [0, 9, 0, 16], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'dTgt')]
+                    })]
+                }
+            }))
+            hDir2File.resolveMap.set('dTgt', {
+                status: 'resolved',
+                uri: dTgtUri,
+                canonicalKey: canonicalFileKey(dTgtUri),
+                fsPath: path.join(hDir2File.rootDir, 'dTgt.m')
+            })
+            await hDir2File.openDoc(dTgtUri, dTargetSrc, 1)
+            // Edit dCaller buffer in memory to remove the call to dTgt() WITHOUT saving to disk!
+            hDir2File.openDocs.set(canonicalFileKey(dCallerUri), TextDocument.create(dCallerUri, 'matlab', 2, dCallerCleanBuf))
+            const tokDirty = hDir2File.fileInfoIndex.markDocumentOpen(dCallerUri, 2)
+            hDir2File.fileInfoIndex.commitCodeInfo(
+                dCallerUri,
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('dCaller', [0, 9, 0, 16], [0, 0, 1, 3])]
+                    }
+                }),
+                tokDirty,
+                dCallerCleanBuf,
+                computeRawByteSha256(Buffer.from(dCallerCleanBuf, 'utf8'))
+            )
+            const dirtyPlan = await hDir2File.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: dTgtUri }, position: Position.create(0, 10) },
+                hDir2File.documentManager
+            )
+            assert.strictEqual(dirtyPlan.canDelete, true)
+            assert.ok(dirtyPlan.planToken != null)
+            // Close BOTH dTgt AND dCaller WITHOUT saving dCaller -> disk still has `dTgt()` call!
+            await hDir2File.closeDoc(dTgtUri)
+            await hDir2File.closeDoc(dCallerUri)
+            const dirtySeal = await hDir2File.mutationPlanManager.validatePlanFreshness({
+                planId: dirtyPlan.planToken.planId,
+                editDigest: dirtyPlan.planToken.editDigest,
+                closedPlanningUris: [dTgtUri, dCallerUri]
+            })
+            assert.strictEqual(dirtySeal.fresh, false)
+            assert.ok(dirtySeal.reason?.includes('drifted from the planned buffer content'))
+
+            // --- Round-4 #4: File-to-directory replacement (`foo2dir.m` -> empty dir `foo2dir.m/`) evicts exact file key ---
+            const f2dUri = await hDir2File.addDiskFile('foo2dir.m', 'function foo2dir()\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('foo2dir', [0, 9, 0, 16], [0, 0, 1, 3])]
+                }
+            }))
+            const f2dPath = path.join(hDir2File.rootDir, 'foo2dir.m')
+            await fs.unlink(f2dPath)
+            await fs.mkdir(f2dPath)
+            // Terminal check MUST reject if exact former file key stays indexed/eligible!
+            ;(hDir2File.mutationPlanManager as any).deps.workspaceIndexer.syncChangedUrisFromDisk = async () => {}
+            const f2dFail = await hDir2File.mutationPlanManager.syncAfterWorkspaceMutation({ changedUris: [f2dUri] })
+            assert.strictEqual(f2dFail.synced, false)
+            ;(hDir2File.mutationPlanManager as any).deps.workspaceIndexer.syncChangedUrisFromDisk = origSyncDisk
+            // Real WorkspaceIndexer.syncChangedUrisFromDisk emits Deleted for exact key `foo2dir.m`!
+            emittedEvents.length = 0
+            ;(realWs as any).eligibleFileKeys.add(canonicalFileKey(f2dUri))
+            await realWs.syncChangedUrisFromDisk([f2dUri])
+            assert.ok(emittedEvents.some(ev => canonicalFileKey(ev.uri) === canonicalFileKey(f2dUri) && ev.type === 3))
+            await fs.rmdir(f2dPath)
+            hDir2File.fileInfoIndex.deleteFile(f2dUri)
+            hDir2File.eligibleFileKeys.delete(canonicalFileKey(f2dUri))
+
+            // --- Round-4 #5: Open dirty touched file left open MUST fail validatePlanFreshness ---
+            const dirtyOpenTgtUri = await hDir2File.addDiskFile('dirtyOpenTgt.m', 'function dirtyOpenTgt()\n    x = 1;\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('dirtyOpenTgt', [0, 9, 0, 21], [0, 0, 2, 3])]
+                }
+            }))
+            // Open with dirty buffer content while disk retains original content; create plan with empty declaredPlanningUris
+            // so dirtyOpenTgt remains open and verifyOpenBuffersAndDisk checks touchedFileHashesByKey against disk!
+            const dirtyBuf = 'function dirtyOpenTgt()\n    x = 999;\nend\n'
+            hDir2File.openDocs.set(canonicalFileKey(dirtyOpenTgtUri), TextDocument.create(dirtyOpenTgtUri, 'matlab', 2, dirtyBuf))
+            const tokDo = hDir2File.fileInfoIndex.markDocumentOpen(dirtyOpenTgtUri, 2)
+            hDir2File.fileInfoIndex.commitCodeInfo(
+                dirtyOpenTgtUri,
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('dirtyOpenTgt', [0, 9, 0, 21], [0, 0, 2, 3])]
+                    }
+                }),
+                tokDo,
+                dirtyBuf,
+                computeRawByteSha256(Buffer.from(dirtyBuf, 'utf8'))
+            )
+            const snapDo = captureWorkspaceAnalysisSnapshot(
+                {
+                    workspaceIndexer: hDir2File.workspaceIndexer,
+                    fileInfoIndex: hDir2File.fileInfoIndex,
+                    pathSynchronizer: hDir2File.pathSynchronizer,
+                    pathResolver: (hDir2File.mutationPlanManager as any).deps.pathResolver,
+                    documentManager: hDir2File.documentManager
+                },
+                {
+                    includeContentHashes: true,
+                    scannedFileKeys: hDir2File.eligibleFileKeys
+                }
+            )
+            const doToken = await hDir2File.mutationPlanManager.createPlan({
+                operation: 'safe_delete',
+                targetKey: canonicalFileKey(dirtyOpenTgtUri),
+                operationParams: 'dirtyOpenTgt',
+                workspaceEdit: { documentChanges: [{ kind: 'delete', uri: dirtyOpenTgtUri }] },
+                snapshot: snapDo,
+                eligibleWorkspaceKeys: hDir2File.eligibleFileKeys,
+                openedForPlanningUris: []
+            })
+            assert.ok(doToken != null)
+            const doSeal = await hDir2File.mutationPlanManager.validatePlanFreshness({
+                planId: doToken.planId,
+                editDigest: doToken.editDigest,
+                closedPlanningUris: []
+            })
+            assert.strictEqual(doSeal.fresh, false)
+            assert.ok(doSeal.reason?.includes('planToken.touchedFileHashes'))
+            await hDir2File.closeDoc(dirtyOpenTgtUri)
+
+            // --- Round-4 #6: Concurrent epoch drift during Step 5 of syncAfterWorkspaceMutation returns synced: false ---
+            const origGetState = (hDir2File.mutationPlanManager as any).deps.workspaceIndexer.getState
+            ;(hDir2File.mutationPlanManager as any).deps.workspaceIndexer.getState = () => {
+                const st = origGetState()
+                return { ...st, epoch: st.epoch + 1 }
+            }
+            const driftSync = await hDir2File.mutationPlanManager.syncAfterWorkspaceMutation({ changedUris: [dTgtUri] })
+            assert.strictEqual(driftSync.synced, false)
+            assert.ok(driftSync.reason?.includes('Concurrent workspace or index mutation'))
+            ;(hDir2File.mutationPlanManager as any).deps.workspaceIndexer.getState = origGetState
+
+            // --- Round-5 #2: Terminal sync MUST reject stale open-document AST (`indexedOpenVersion !== openVersion`) ---
+            const staleOpenUri = await hDir2File.addDiskFile('staleOpenAst.m', 'function staleOpenAst()\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('staleOpenAst', [0, 9, 0, 21], [0, 0, 1, 3])]
+                }
+            }))
+            await hDir2File.openDoc(staleOpenUri, 'function staleOpenAst()\n    x = 1;\nend\n', 1)
+            // Deliver version 2 through markDocumentChanged WITHOUT committing version-2 AST (`status` stays `'ok'`, `indexedOpenVersion === 1`, `openVersion === 2`)
+            hDir2File.openDocs.set(
+                canonicalFileKey(staleOpenUri),
+                TextDocument.create(staleOpenUri, 'matlab', 2, 'function staleOpenAst()\n    x = 2;\nend\n')
+            )
+            hDir2File.fileInfoIndex.markDocumentChanged(staleOpenUri, 2)
+            const staleOpenSync = await hDir2File.mutationPlanManager.syncAfterWorkspaceMutation({ changedUris: [staleOpenUri] })
+            assert.strictEqual(staleOpenSync.synced, false)
+            assert.ok(staleOpenSync.failedUris?.includes(staleOpenUri))
+            await hDir2File.closeDoc(staleOpenUri)
+
+            // --- Round-5 #3: Non-regular filesystem replacement flushes BOTH exact former file AND descendant deletions ---
+            const nonRegUri = await hDir2File.addDiskFile('nonRegTarget.m', 'function nonRegTarget()\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('nonRegTarget', [0, 9, 0, 21], [0, 0, 1, 3])]
+                }
+            }))
+            emittedEvents.length = 0
+            ;(realWs as any).eligibleFileKeys.add(canonicalFileKey(nonRegUri))
+            const origLstatPath = (realWs as any).lstatPath
+            ;(realWs as any).lstatPath = async () => ({
+                isSymbolicLink: () => false,
+                isDirectory: () => false,
+                isFile: () => false
+            })
+            try {
+                let threw = false
+                try {
+                    await realWs.syncChangedUrisFromDisk([nonRegUri])
+                } catch {
+                    threw = true
+                }
+                assert.strictEqual(threw, true)
+                assert.ok(emittedEvents.some(ev => canonicalFileKey(ev.uri) === canonicalFileKey(nonRegUri) && ev.type === 3))
+            } finally {
+                ;(realWs as any).lstatPath = origLstatPath
+            }
+        } finally {
+            await hDir2File.cleanup()
+        }
+    })
+})
