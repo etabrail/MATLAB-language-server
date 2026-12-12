@@ -8,6 +8,7 @@ import {
     InitializeParams,
     InitializeResult,
     ReferenceParams,
+    RenameParams,
     TextDocuments,
     SemanticTokensRequest,
     SemanticTokensParams,
@@ -32,6 +33,7 @@ import MutationPlanManager, {
     SyncAfterWorkspaceMutationParams,
     ValidatePlanFreshnessParams
 } from './refactoring/MutationPlanManager'
+import MatlabRenameEnvironmentService from './refactoring/MatlabRenameEnvironmentService'
 import { MvmExternalClassMetadataProvider } from './indexing/ClassHierarchyIndex'
 import LifecycleNotificationHelper from './lifecycle/LifecycleNotificationHelper'
 import MVM, { IMVM, MatlabMVMConnectionState } from './mvm/impl/MVM'
@@ -112,6 +114,7 @@ export async function startServer (): Promise<void> {
         pathSynchronizer,
         pathResolver
     )
+    const renameEnvironmentService = new MatlabRenameEnvironmentService(mvm, pathSynchronizer)
     const navigationSupportProvider = new NavigationSupportProvider(
         matlabLifecycleManager,
         fileInfoIndex,
@@ -120,7 +123,8 @@ export async function startServer (): Promise<void> {
         pathResolver,
         workspaceIndexer,
         pathSynchronizer,
-        externalClassMetadataProvider
+        externalClassMetadataProvider,
+        renameEnvironmentService
     )
     const implementationProvider = new ImplementationProvider(
         matlabLifecycleManager,
@@ -130,7 +134,8 @@ export async function startServer (): Promise<void> {
         pathResolver,
         workspaceIndexer,
         pathSynchronizer,
-        externalClassMetadataProvider
+        externalClassMetadataProvider,
+        renameEnvironmentService
     )
     const documentManager: TextDocuments<TextDocument> = new TextDocuments(TextDocument)
     const mutationPlanManager = new MutationPlanManager({
@@ -141,7 +146,8 @@ export async function startServer (): Promise<void> {
         indexer,
         pathSynchronizer,
         pathResolver,
-        externalMetadataProvider: externalClassMetadataProvider
+        externalMetadataProvider: externalClassMetadataProvider,
+        renameEnvProvider: renameEnvironmentService
     })
     const safeDeleteProvider = new SafeDeleteProvider({
         matlabLifecycleManager,
@@ -152,11 +158,25 @@ export async function startServer (): Promise<void> {
         workspaceIndexer,
         pathSynchronizer,
         mutationPlanManager,
-        externalMetadataProvider: externalClassMetadataProvider
+        externalMetadataProvider: externalClassMetadataProvider,
+        renameEnvProvider: renameEnvironmentService
     })
     let supportsHierarchicalDocumentSymbols = false
     let supportsPullDiagnostics = false
-    const renameSymbolProvider = new RenameSymbolProvider(matlabLifecycleManager, documentIndexer, fileInfoIndex)
+    const renameSymbolProvider = new RenameSymbolProvider(
+        matlabLifecycleManager,
+        documentIndexer,
+        fileInfoIndex,
+        {
+            indexer,
+            pathResolver,
+            workspaceIndexer,
+            pathSynchronizer,
+            mutationPlanManager,
+            renameEnvProvider: renameEnvironmentService,
+            externalMetadataProvider: externalClassMetadataProvider
+        }
+    )
     const highlightSymbolProvider = new HighlightSymbolProvider(matlabLifecycleManager, documentIndexer, indexer, fileInfoIndex)
     const semanticTokensProvider = new SemanticTokensProvider(matlabLifecycleManager, documentIndexer, fileInfoIndex)
 
@@ -200,6 +220,7 @@ export async function startServer (): Promise<void> {
         } else if (state === MatlabMVMConnectionState.DISCONNECTED) {
             mutationPlanManager.clearAllPlans()
             externalClassMetadataProvider.invalidateCache()
+            renameEnvironmentService.invalidateSessionCache()
             workspaceIndexer.handleMatlabDisconnected()
         }
     })
@@ -262,6 +283,13 @@ export async function startServer (): Promise<void> {
                         supportsDeletePlan: true,
                         supportsFreshnessValidation: true,
                         supportsMutationBarrier: true
+                    },
+                    matlabCrossFileRename: {
+                        version: 1,
+                        supportsFileAndClassFolderRename: true,
+                        supportsRenameStatus: true,
+                        supportsFreshnessValidation: true,
+                        supportsMutationBarrier: true
                     }
                 }
             }
@@ -305,6 +333,7 @@ export async function startServer (): Promise<void> {
         connection.onDidChangeWatchedFiles(params => {
             pathResolver.invalidateCache()
             externalClassMetadataProvider.invalidateCache()
+            renameEnvironmentService.invalidatePathCache()
             void workspaceIndexer.handleDidChangeWatchedFiles(params)
         })
 
@@ -444,6 +473,7 @@ export async function startServer (): Promise<void> {
         pendingSyntheticOpenChanges.delete(params.document.uri)
         pathResolver.invalidateCache()
         externalClassMetadataProvider.invalidateCache()
+        renameEnvironmentService.invalidatePathCache()
         lintingSupportProvider.handleDocumentClosed(params.document, !supportsPullDiagnostics)
         void documentIndexer.handleDocumentClosed(params.document.uri)
     })
@@ -452,6 +482,7 @@ export async function startServer (): Promise<void> {
     documentManager.onDidSave(params => {
         pathResolver.invalidateCache()
         externalClassMetadataProvider.invalidateCache()
+        renameEnvironmentService.invalidatePathCache()
         // Trigger any post-save operations
         if (mvm.isReady()) {
             const filePath = URI.parse(params.document.uri).fsPath
@@ -475,6 +506,7 @@ export async function startServer (): Promise<void> {
 
         pathResolver.invalidateCache()
         externalClassMetadataProvider.invalidateCache()
+        renameEnvironmentService.invalidatePathCache()
         lintingSupportProvider.notifyDocumentChanged(params.document)
         const isConnected = matlabLifecycleManager.isMatlabConnected()
         if (isConnected && !supportsPullDiagnostics) {
@@ -565,6 +597,10 @@ export async function startServer (): Promise<void> {
 
     connection.onRenameRequest(async params => {
         return await renameSymbolProvider.handleRenameRequest(params, documentManager)
+    })
+
+    connection.onRequest('matlab/renameWithStatus', async (params: RenameParams) => {
+        return await renameSymbolProvider.handleRenameWithStatusRequest(params, documentManager)
     })
 
     connection.onRequest('matlab/safeDelete', async (params: SafeDeleteParams) => {

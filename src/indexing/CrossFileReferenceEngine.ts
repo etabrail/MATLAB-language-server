@@ -48,11 +48,14 @@ import {
     classifyPropertyAttributes,
     EMPTY_SCOPE_IMPORT_TABLE,
     findAnonymousLambdaParamAtPosition,
+    getBlockCommentMarkerOnLine,
     parsePersistentDeclarations,
     parseScopeImports,
     recoverClassRefMember,
     recoverDottedChainAt,
     ScopeImportTable,
+    skipBlockCommentFromLineStart,
+    skipHorizontalWhitespaceAndContinuations,
     SourceIndex,
     splitClassRefComponents
 } from './MatlabSourceRecovery'
@@ -118,10 +121,27 @@ export interface CrossFileReferencesDependencies {
     readonly activePathDirs?: readonly string[]
     readonly matlabCwd?: string | null
     readonly workspaceIndexTimeoutMs?: number
+    /** True on MATLAB R2019b+ (nested functions inherit enclosing imports); false on pre-R2019b. Defaults to true. */
+    readonly inheritNestedImports?: boolean
 }
 
 export interface CrossFileReferencesDetailedOptions {
     readonly includeContentHashes?: boolean
+}
+
+export type ReferenceMatchSource = 'identifier' | 'import' | 'metaclass' | 'string_dispatch' | 'run_script'
+
+export interface NonIdentifierReferenceMatch {
+    readonly location: Location
+    readonly source: 'string_dispatch' | 'run_script'
+    readonly expression: string
+}
+
+export interface MatchedReferenceSiteMetadata {
+    readonly location: Location
+    readonly source: ReferenceMatchSource
+    readonly scopeKey: string
+    readonly rawExpression: string
 }
 
 export interface CrossFileReferencesDetailedResult {
@@ -130,6 +150,8 @@ export interface CrossFileReferencesDetailedResult {
     readonly snapshot?: WorkspaceAnalysisSnapshot
     readonly effectiveEligibleKeys?: ReadonlySet<string>
     readonly hierarchy?: ClassHierarchyIndex
+    readonly nonIdentifierMatches?: readonly NonIdentifierReferenceMatch[]
+    readonly matchedSites?: readonly MatchedReferenceSiteMetadata[]
 }
 
 export type SelectedDeclarationKind =
@@ -395,13 +417,14 @@ function getSourceIndexForEntry (
  */
 function collectOwnedScopes (
     codeInfo: MatlabCodeInfo,
-    sourceIndex: SourceIndex | null
+    sourceIndex: SourceIndex | null,
+    inheritNestedImports: boolean = true
 ): ScopedVisitContext[] {
     const contexts: ScopedVisitContext[] = []
     const fileKey = canonicalFileKey(codeInfo.uri)
 
     const globalImports = sourceIndex != null
-        ? parseScopeImports(sourceIndex, codeInfo.globalScopeInfo, codeInfo.conditionalBlocks, undefined, codeInfo.uri)
+        ? parseScopeImports(sourceIndex, codeInfo.globalScopeInfo, codeInfo.conditionalBlocks, undefined, codeInfo.uri, inheritNestedImports)
         : EMPTY_SCOPE_IMPORT_TABLE
 
     contexts.push({
@@ -423,7 +446,7 @@ function collectOwnedScopes (
             return
         }
         const imports = sourceIndex != null
-            ? parseScopeImports(sourceIndex, fnScope, codeInfo.conditionalBlocks, parentImports, codeInfo.uri)
+            ? parseScopeImports(sourceIndex, fnScope, codeInfo.conditionalBlocks, parentImports, codeInfo.uri, inheritNestedImports)
             : EMPTY_SCOPE_IMPORT_TABLE
 
         contexts.push({
@@ -435,16 +458,16 @@ function collectOwnedScopes (
         })
 
         const nextParents = [...parentFunctionScopes, fnScope]
-        const nextParentImports = [...parentImportTables, imports]
+        // Under pre-R2019b (`inheritNestedImports === false`), nested functions do NOT inherit enclosing imports.
+        const nextParentImports = [...parentImportTables, inheritNestedImports ? imports : EMPTY_SCOPE_IMPORT_TABLE]
         for (const [nestedName, nestedInfo] of fnScope.functionScopes.entries()) {
             if (nestedInfo.functionScopeInfo != null) {
-                // Nested functions inherit effective parent imports
                 visitFunctionScope(
                     nestedInfo.functionScopeInfo,
                     `${scopeKey}>${nestedName}`,
                     nextParents,
                     nextParentImports,
-                    imports
+                    inheritNestedImports ? imports : undefined
                 )
             }
         }
@@ -864,12 +887,262 @@ function hasDescendantNestedReferenceToVar (
     return false
 }
 
+function mergeUniqueLocations (
+    base: readonly Location[],
+    extra: readonly Location[]
+): Location[] {
+    if (extra.length === 0) {
+        return [...base]
+    }
+    const merged: Location[] = []
+    const seen = new Set<string>()
+    for (const loc of [...base, ...extra]) {
+        const key = `${canonicalFileKey(loc.uri)}:${loc.range.start.line}:${loc.range.start.character}-${loc.range.end.line}:${loc.range.end.character}`
+        if (!seen.has(key)) {
+            seen.add(key)
+            merged.push(loc)
+        }
+    }
+    return merged
+}
+
+function isRangeInImportStatement (
+    ctx: ScopedVisitContext,
+    range: Range,
+    sourceIndex: SourceIndex | null
+): boolean {
+    for (const item of ctx.importTable.getPhysicalImportItems()) {
+        for (const comp of item.components) {
+            if (isPositionWithinRange(range.start, comp.range)) {
+                return true
+            }
+        }
+    }
+    if (sourceIndex == null) {
+        return false
+    }
+    const importRefs = ctx.scope.functionOrUnboundReferences.get('import')?.references
+    if (importRefs == null || importRefs.length === 0) {
+        return false
+    }
+    const targetOffset = sourceIndex.positionToOffset(range.start)
+    for (const impRef of importRefs) {
+        if (impRef.components.length !== 1 || impRef.components[0].name !== 'import') {
+            continue
+        }
+        const impEnd = sourceIndex.positionToOffset(impRef.range.end)
+        if (impEnd > targetOffset) {
+            continue
+        }
+        let isTerminated = false
+        for (let idx = impEnd; idx < targetOffset; idx++) {
+            const ch = sourceIndex.text[idx]
+            if (ch === ';' || ch === ',' || ch === '%' || ch === '(') {
+                isTerminated = true
+                break
+            }
+            if (sourceIndex.text.startsWith('...', idx)) {
+                const nl = sourceIndex.text.indexOf('\n', idx + 3)
+                if (nl < 0 || nl >= targetOffset) {
+                    isTerminated = true
+                    break
+                }
+                idx = nl
+                continue
+            }
+            if (ch === '\n') {
+                isTerminated = true
+                break
+            }
+        }
+        if (!isTerminated) {
+            return true
+        }
+    }
+    return false
+}
+
+function scopeHasDirectVariableBinding (
+    scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
+    varName: string,
+    sourceIndex: SourceIndex | null
+): boolean {
+    if (scope instanceof MatlabGlobalScopeInfo) {
+        return scope.variables.has(varName) || scope.globals.has(varName)
+    }
+    return (
+        scope.variables.has(varName) ||
+        scope.globals.has(varName) ||
+        scope.inputArgs.has(varName) ||
+        scope.outputArgs.has(varName) ||
+        (sourceIndex != null && parsePersistentDeclarations(sourceIndex, scope).has(varName))
+    )
+}
+
+function hasEnclosingVariableBinding (
+    varName: string,
+    ctx: ScopedVisitContext,
+    sourceIndex: SourceIndex | null,
+    inheritNestedImports: boolean
+): boolean {
+    if (ctx.scope instanceof MatlabGlobalScopeInfo) {
+        return scopeHasDirectVariableBinding(ctx.scope, varName, sourceIndex)
+    }
+    const scopeChain: MatlabFunctionScopeInfo[] = [...ctx.parentFunctionScopes, ctx.scope]
+    const importChain: ScopeImportTable[] = [...ctx.parentImportTables, ctx.importTable]
+    for (let i = scopeChain.length - 1; i >= 0; i--) {
+        if (scopeHasDirectVariableBinding(scopeChain[i], varName, sourceIndex)) {
+            return true
+        }
+        // On R2019b+, an own exact import suppresses unshared outer variables.
+        // On pre-R2019b (`!inheritNestedImports`), enclosing variables/params/globals/persistents
+        // ALWAYS outrank nested exact and wildcard imports.
+        if (inheritNestedImports && importChain[i].getOwnExactByAlias().has(varName)) {
+            return false
+        }
+    }
+    return false
+}
+
+function collectReleaseAwareVariableLocations (
+    varName: string,
+    enclosingScope: MatlabFunctionScopeInfo,
+    ownedScopes: readonly ScopedVisitContext[],
+    codeInfo: MatlabCodeInfo,
+    sourceIndex: SourceIndex | null,
+    inheritNestedImports: boolean
+): { locations: Location[], declarations: Location[], hasDescendantUnboundRef: boolean } {
+    let ownerScope: MatlabFunctionScopeInfo = enclosingScope
+    for (
+        let cur: FunctionParentScope = enclosingScope;
+        cur instanceof MatlabFunctionScopeInfo;
+        cur = cur.parentScope
+    ) {
+        if (cur.inputArgs.has(varName) || cur.outputArgs.has(varName)) {
+            ownerScope = cur
+            break
+        }
+        if (cur.globals.has(varName)) {
+            return { locations: [], declarations: [], hasDescendantUnboundRef: false }
+        }
+        const hasDef = (cur.variables.get(varName)?.definitions.length ?? 0) > 0
+        const isPersistentHere = sourceIndex != null && parsePersistentDeclarations(sourceIndex, cur).has(varName)
+        if (hasDef || isPersistentHere) {
+            ownerScope = cur
+            if (isPersistentHere) {
+                break
+            }
+        } else if (cur.variables.has(varName)) {
+            ownerScope = cur
+        }
+    }
+
+    const ctxByScope = new Map<MatlabFunctionScopeInfo, ScopedVisitContext>()
+    for (const ctx of ownedScopes) {
+        if (ctx.scope instanceof MatlabFunctionScopeInfo) {
+            ctxByScope.set(ctx.scope, ctx)
+        }
+    }
+
+    const locations: Location[] = []
+    const declarations: Location[] = []
+    const seenLocs = new Set<string>()
+    const seenDecls = new Set<string>()
+    let hasDescendantUnboundRef = false
+
+    const addLoc = (r: Range): void => {
+        const k = `${r.start.line}:${r.start.character}-${r.end.line}:${r.end.character}`
+        if (!seenLocs.has(k)) {
+            seenLocs.add(k)
+            locations.push(Location.create(codeInfo.uri, r))
+        }
+    }
+    const addDecl = (r: Range): void => {
+        const k = `${r.start.line}:${r.start.character}-${r.end.line}:${r.end.character}`
+        if (!seenDecls.has(k)) {
+            seenDecls.add(k)
+            declarations.push(Location.create(codeInfo.uri, r))
+        }
+        addLoc(r)
+    }
+
+    const sweep = (scope: MatlabFunctionScopeInfo, isRoot: boolean, suppressedByExactImport: boolean): void => {
+        if (!isRoot) {
+            if (scope.inputArgs.has(varName) || scope.outputArgs.has(varName) || scope.globals.has(varName)) {
+                return
+            }
+            if (sourceIndex != null && parsePersistentDeclarations(sourceIndex, scope).has(varName)) {
+                return
+            }
+        }
+
+        const varInfo = scope.variables.get(varName)
+        if (varInfo != null) {
+            for (const def of varInfo.definitions) {
+                if (def.components.length > 0 && def.components[0].name === varName) {
+                    addDecl(def.components[0].range)
+                }
+            }
+            for (const ref of varInfo.references) {
+                if (ref.components.length > 0 && ref.components[0].name === varName) {
+                    addLoc(ref.components[0].range)
+                }
+            }
+        }
+
+        if (sourceIndex != null) {
+            const pRanges = parsePersistentDeclarations(sourceIndex, scope).get(varName)
+            if (pRanges != null) {
+                for (const pRange of pRanges) {
+                    addDecl(pRange)
+                }
+            }
+        }
+
+        const scopeCtx = ctxByScope.get(scope)
+        const suppressedHere =
+            !isRoot &&
+            inheritNestedImports &&
+            (suppressedByExactImport || scopeCtx?.importTable.getOwnExactByAlias().has(varName) === true) &&
+            !scope.variables.has(varName)
+
+        if (!suppressedHere) {
+            const unboundRefs = scope.functionOrUnboundReferences.get(varName)?.references ?? []
+            for (const ref of unboundRefs) {
+                if (ref.components.length === 0 || ref.components[0].name !== varName) {
+                    continue
+                }
+                if (scopeCtx != null && isRangeInImportStatement(scopeCtx, ref.components[0].range, sourceIndex)) {
+                    continue
+                }
+                if (sourceIndex != null && recoverDottedChainAt(sourceIndex, ref.components).isFunctionHandle) {
+                    continue
+                }
+                addLoc(ref.components[0].range)
+                if (!isRoot) {
+                    hasDescendantUnboundRef = true
+                }
+            }
+        }
+
+        for (const nestedFn of scope.functionScopes.values()) {
+            if (nestedFn.functionScopeInfo != null) {
+                sweep(nestedFn.functionScopeInfo, false, suppressedHere)
+            }
+        }
+    }
+
+    sweep(ownerScope, true, false)
+    return { locations, declarations, hasDescendantUnboundRef }
+}
+
 function classifyVariableTarget (
     varName: string,
     enclosingScope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
     sourceIndex: SourceIndex | null,
     localLocations: Location[],
-    localDeclarations: Location[]
+    localDeclarations: Location[],
+    hasDescendantUnboundRef: boolean = false
 ): TargetDescriptor {
     if (enclosingScope instanceof MatlabGlobalScopeInfo) {
         if (enclosingScope.globals.has(varName)) {
@@ -920,6 +1193,8 @@ function classifyVariableTarget (
             if (isPersistentHere) {
                 break
             }
+        } else if (cur.variables.has(varName)) {
+            ownerScope = cur
         }
     }
 
@@ -937,6 +1212,7 @@ function classifyVariableTarget (
     }
 
     const isNestedShared = ownerScope !== enclosingScope ||
+        hasDescendantUnboundRef ||
         hasDescendantNestedReferenceToVar(ownerScope, varName, sourceIndex)
 
     if (isNestedShared) {
@@ -1039,13 +1315,14 @@ function findLocalFunctionOrMethodBinding (
     name: string,
     firstArgIdName: string | undefined,
     ctx: ScopedVisitContext,
-    codeInfo: MatlabCodeInfo
+    codeInfo: MatlabCodeInfo,
+    inheritNestedImports: boolean = true
 ):
     | { kind: 'function', fnInfo: MatlabFunctionInfo }
     | { kind: 'method', methodInfo: MatlabFunctionInfo, name: string }
     | { kind: 'ambiguous_import', reason: string }
     | null {
-    // Top-level script: explicit import (or own ambiguous import) prevents definite local binding
+    // Top-level script: explicit import (or own ambiguous import, or pre-R2019b wildcard) prevents definite local binding
     if (ctx.scope instanceof MatlabGlobalScopeInfo) {
         if (ctx.importTable.getOwnExactByAlias().has(name)) {
             return null
@@ -1057,6 +1334,12 @@ function findLocalFunctionOrMethodBinding (
                 reason: ctx.importTable.getScopeImports().ambiguityReasons.join(' ')
             }
         }
+        if (!inheritNestedImports && ctx.importTable.getScopeImports().wildcardPrefixes.length > 0 && globalFn?.functionScopeInfo != null) {
+            return {
+                kind: 'ambiguous_import',
+                reason: `Pre-R2019b wildcard import (${ctx.importTable.getScopeImports().wildcardPrefixes.map(p => `${p}.*`).join(', ')}) outranks local function "${name}".`
+            }
+        }
         if (globalFn?.functionScopeInfo != null) {
             return { kind: 'function', fnInfo: globalFn }
         }
@@ -1064,7 +1347,8 @@ function findLocalFunctionOrMethodBinding (
     }
 
     // 1. Walk innermost -> outermost function scopes: at each lexical level, check own
-    //    explicit import AND own ambiguity BEFORE accepting a direct or outer nested/local binding.
+    //    explicit import AND own ambiguity (and pre-R2019b own wildcard imports) BEFORE accepting
+    //    a direct or outer nested/local binding.
     let firstArgDeclared = false
     let presumedClassInstance = false
     let ambiguousImportReason: string | null = null
@@ -1084,6 +1368,9 @@ function findLocalFunctionOrMethodBinding (
                 return { kind: 'ambiguous_import', reason: fnImports.getScopeImports().ambiguityReasons.join(' ') }
             }
             return null
+        }
+        if (!inheritNestedImports && i === scopeChain.length - 1 && fnImports.getScopeImports().wildcardPrefixes.length > 0 && ambiguousImportReason == null) {
+            ambiguousImportReason = `Pre-R2019b wildcard import (${fnImports.getScopeImports().wildcardPrefixes.map(p => `${p}.*`).join(', ')}) outranks nested/local function "${name}".`
         }
         if (fnImports.hasOwnAmbiguity && ambiguousImportReason == null) {
             ambiguousImportReason = fnImports.getScopeImports().ambiguityReasons.join(' ')
@@ -1137,7 +1424,8 @@ function collectAmbiguousLocalFunctionCandidates (
     fnName: string,
     containerScope: FunctionParentScope,
     ownedScopes: readonly ScopedVisitContext[],
-    codeInfo: MatlabCodeInfo
+    codeInfo: MatlabCodeInfo,
+    inheritNestedImports: boolean = true
 ): UnresolvedCandidateInfo[] {
     const unresolved: UnresolvedCandidateInfo[] = []
 
@@ -1162,7 +1450,7 @@ function collectAmbiguousLocalFunctionCandidates (
             if (ref.components.length !== 1 || ref.components[0].name !== fnName) {
                 continue
             }
-            const binding = findLocalFunctionOrMethodBinding(fnName, ref.firstArgIdName, ctx, codeInfo)
+            const binding = findLocalFunctionOrMethodBinding(fnName, ref.firstArgIdName, ctx, codeInfo, inheritNestedImports)
             if (binding?.kind === 'ambiguous_import') {
                 unresolved.push({
                     uri: codeInfo.uri,
@@ -1177,6 +1465,51 @@ function collectAmbiguousLocalFunctionCandidates (
     return unresolved
 }
 
+function collectReleaseAwareLocalFunctionLocations (
+    fnScope: MatlabFunctionScopeInfo,
+    fnName: string,
+    ownedScopes: readonly ScopedVisitContext[],
+    codeInfo: MatlabCodeInfo,
+    inheritNestedImports: boolean = true
+): Location[] {
+    const locations: Location[] = [Location.create(codeInfo.uri, fnScope.declarationNameId.range)]
+    const seen = new Set<string>([
+        `${fnScope.declarationNameId.range.start.line}:${fnScope.declarationNameId.range.start.character}-${fnScope.declarationNameId.range.end.line}:${fnScope.declarationNameId.range.end.character}`
+    ])
+    const containerScope = fnScope.parentScope
+
+    for (const ctx of ownedScopes) {
+        if (!(containerScope instanceof MatlabGlobalScopeInfo) && !(containerScope instanceof MatlabClassdefInfo)) {
+            if (!(ctx.scope instanceof MatlabFunctionScopeInfo)) {
+                continue
+            }
+            const inContainer = ctx.scope === containerScope ||
+                ctx.parentFunctionScopes.includes(containerScope)
+            if (!inContainer) {
+                continue
+            }
+        }
+
+        const refs = ctx.scope.functionOrUnboundReferences.get(fnName)?.references ?? []
+        for (const ref of refs) {
+            if (ref.components.length !== 1 || ref.components[0].name !== fnName) {
+                continue
+            }
+            const binding = findLocalFunctionOrMethodBinding(fnName, ref.firstArgIdName, ctx, codeInfo, inheritNestedImports)
+            if (binding?.kind === 'function' && binding.fnInfo.functionScopeInfo === fnScope) {
+                const r = ref.components[0].range
+                const rk = `${r.start.line}:${r.start.character}-${r.end.line}:${r.end.character}`
+                if (!seen.has(rk)) {
+                    seen.add(rk)
+                    locations.push(Location.create(codeInfo.uri, r))
+                }
+            }
+        }
+    }
+
+    return locations
+}
+
 /**
  * Inspects the cursor position in `uri` using ONLY the already-indexed file AST
  * and normalized source (no workspace barrier or PathResolver calls yet).
@@ -1188,7 +1521,8 @@ export function inspectTargetLocally (
     position: Position,
     fileInfoIndex: FileInfoIndex,
     documentManager: TextDocuments<TextDocument>,
-    requestType: RequestType
+    requestType: RequestType,
+    inheritNestedImports: boolean = true
 ): LocalTargetInspection {
     const entry = fileInfoIndex.getEntry(uri)
     const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
@@ -1245,7 +1579,7 @@ export function inspectTargetLocally (
         }
     }
 
-    const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex)
+    const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
     const enclosingCtx = findEnclosingScopeContext(ownedScopes, position)
 
     // 2. Check function / method declaration name in the enclosing function scope
@@ -1292,42 +1626,69 @@ export function inspectTargetLocally (
             fnName,
             fnScope.parentScope,
             ownedScopes,
-            codeInfo
+            codeInfo,
+            inheritNestedImports
         )
+        const releaseAwareLocalLocations = collectReleaseAwareLocalFunctionLocations(
+            fnScope,
+            fnName,
+            ownedScopes,
+            codeInfo,
+            inheritNestedImports
+        )
+        const declLoc = Location.create(codeInfo.uri, fnScope.declarationNameId.range)
         return {
             kind: 'local_file',
             symbolScope: 'file',
             localSubtype: isNestedFn ? 'nested_function' : 'local_function',
             selectedDeclarationKind: isNestedFn ? 'nested_function' : 'local_function',
             symbolName: fnName,
-            localLocations,
-            localDeclarations,
+            localLocations: releaseAwareLocalLocations,
+            localDeclarations: [declLoc],
             unresolvedLocalCandidates: unresolvedLocalCandidates.length > 0 ? unresolvedLocalCandidates : undefined
         }
     }
 
-    // 3. Check variables in enclosing scope
+    // 3. Check variables in enclosing scope (definitions, references, and `persistent` declarations)
     for (const varInfo of enclosingCtx.scope.variables.values()) {
-        for (const varRef of varInfo.references) {
-            if (!isPositionWithinRange(position, varRef.range)) {
+        for (const varOccurrence of [...varInfo.definitions, ...varInfo.references]) {
+            if (!isPositionWithinRange(position, varOccurrence.range)) {
                 continue
             }
-            const selectedIdx = varRef.components.findIndex(c => isPositionWithinRange(position, c.range))
+            const selectedIdx = varOccurrence.components.findIndex(c => isPositionWithinRange(position, c.range))
             if (selectedIdx < 0) {
                 continue
             }
             if (selectedIdx === 0) {
+                const varName = varOccurrence.components[0].name
+                let effectiveLocations = localLocations
+                let effectiveDeclarations = localDeclarations
+                let hasDescendantUnboundRef = false
+                if (enclosingCtx.scope instanceof MatlabFunctionScopeInfo) {
+                    const releaseAware = collectReleaseAwareVariableLocations(
+                        varName,
+                        enclosingCtx.scope,
+                        ownedScopes,
+                        codeInfo,
+                        sourceIndex,
+                        inheritNestedImports
+                    )
+                    effectiveLocations = mergeUniqueLocations(localLocations, releaseAware.locations)
+                    effectiveDeclarations = mergeUniqueLocations(localDeclarations, releaseAware.declarations)
+                    hasDescendantUnboundRef = releaseAware.hasDescendantUnboundRef
+                }
                 return classifyVariableTarget(
-                    varRef.components[0].name,
+                    varName,
                     enclosingCtx.scope,
                     sourceIndex,
-                    localLocations,
-                    localDeclarations
+                    effectiveLocations,
+                    effectiveDeclarations,
+                    hasDescendantUnboundRef
                 )
             }
             if (enclosingCtx.scope instanceof MatlabFunctionScopeInfo) {
                 const resolvedMember = resolveVarMemberInClass(
-                    varRef,
+                    varOccurrence,
                     selectedIdx,
                     enclosingCtx.scope,
                     codeInfo,
@@ -1347,6 +1708,30 @@ export function inspectTargetLocally (
                 reason: 'Cross-file references for untyped dotted member access are not supported because MATLAB receiver types are dynamic.',
                 localLocations,
                 localDeclarations
+            }
+        }
+    }
+
+    if (sourceIndex != null && enclosingCtx.scope instanceof MatlabFunctionScopeInfo) {
+        const persistentDecls = parsePersistentDeclarations(sourceIndex, enclosingCtx.scope)
+        for (const [pName, pRanges] of persistentDecls.entries()) {
+            if (pRanges.some(r => isPositionWithinRange(position, r))) {
+                const releaseAware = collectReleaseAwareVariableLocations(
+                    pName,
+                    enclosingCtx.scope,
+                    ownedScopes,
+                    codeInfo,
+                    sourceIndex,
+                    inheritNestedImports
+                )
+                return classifyVariableTarget(
+                    pName,
+                    enclosingCtx.scope,
+                    sourceIndex,
+                    mergeUniqueLocations(localLocations, releaseAware.locations),
+                    mergeUniqueLocations(localDeclarations, releaseAware.declarations),
+                    releaseAware.hasDescendantUnboundRef
+                )
             }
         }
     }
@@ -1462,11 +1847,81 @@ export function inspectTargetLocally (
                 return { kind: 'none' }
             }
 
+            // Before nested exact-import / local-function / external-usage resolution, check
+            // whether the leading identifier binds to an enclosing variable, parameter, global,
+            // or persistent declaration (excluding `@fn` handles and `import` statement items).
+            const leadingComp = recovered.components[0]
+            if (
+                leadingComp != null &&
+                !recovered.isFunctionHandle &&
+                !isRangeInImportStatement(enclosingCtx, leadingComp.range, sourceIndex) &&
+                hasEnclosingVariableBinding(leadingComp.name, enclosingCtx, sourceIndex, inheritNestedImports)
+            ) {
+                if (selectedIdx === 0) {
+                    if (enclosingCtx.scope instanceof MatlabFunctionScopeInfo) {
+                        const releaseAware = collectReleaseAwareVariableLocations(
+                            leadingComp.name,
+                            enclosingCtx.scope,
+                            ownedScopes,
+                            codeInfo,
+                            sourceIndex,
+                            inheritNestedImports
+                        )
+                        return classifyVariableTarget(
+                            leadingComp.name,
+                            enclosingCtx.scope,
+                            sourceIndex,
+                            releaseAware.locations,
+                            releaseAware.declarations,
+                            releaseAware.hasDescendantUnboundRef
+                        )
+                    }
+                    return classifyVariableTarget(
+                        leadingComp.name,
+                        enclosingCtx.scope,
+                        sourceIndex,
+                        localLocations,
+                        localDeclarations
+                    )
+                }
+                if (enclosingCtx.scope instanceof MatlabFunctionScopeInfo) {
+                    const syntheticVarOccurrence: Identifier = {
+                        name: recovered.components.map(c => c.name).join('.'),
+                        range: {
+                            start: recovered.components[0].range.start,
+                            end: recovered.components[recovered.components.length - 1].range.end
+                        },
+                        components: [...recovered.components]
+                    }
+                    const resolvedMember = resolveVarMemberInClass(
+                        syntheticVarOccurrence,
+                        selectedIdx,
+                        enclosingCtx.scope,
+                        codeInfo,
+                        fileInfoIndex,
+                        documentManager,
+                        localLocations,
+                        localDeclarations
+                    )
+                    if (resolvedMember != null) {
+                        return resolvedMember
+                    }
+                }
+                return {
+                    kind: 'unsupported',
+                    symbolScope: 'file',
+                    selectedDeclarationKind: 'usage',
+                    reason: 'Cross-file references for untyped dotted member access are not supported because MATLAB receiver types are dynamic.',
+                    localLocations,
+                    localDeclarations
+                }
+            }
+
             // Bare single-component identifier: check local/nested function or method binding FIRST
             let ambiguousImportReason: string | undefined
             if (recovered.components.length === 1 && selectedIdx === 0) {
                 const bareName = recovered.components[0].name
-                const localBinding = findLocalFunctionOrMethodBinding(bareName, ref.firstArgIdName, enclosingCtx, codeInfo)
+                const localBinding = findLocalFunctionOrMethodBinding(bareName, ref.firstArgIdName, enclosingCtx, codeInfo, inheritNestedImports)
                 if (localBinding != null) {
                     if (localBinding.kind === 'ambiguous_import') {
                         ambiguousImportReason = localBinding.reason
@@ -1477,16 +1932,22 @@ export function inspectTargetLocally (
                         }
                         const isNestedFn = fnScope != null && fnScope.parentScope instanceof MatlabFunctionScopeInfo
                         const unresolvedLocalCandidates = fnScope != null
-                            ? collectAmbiguousLocalFunctionCandidates(bareName, fnScope.parentScope, ownedScopes, codeInfo)
+                            ? collectAmbiguousLocalFunctionCandidates(bareName, fnScope.parentScope, ownedScopes, codeInfo, inheritNestedImports)
                             : []
+                        const releaseAwareLocalLocations = fnScope != null
+                            ? collectReleaseAwareLocalFunctionLocations(fnScope, bareName, ownedScopes, codeInfo, inheritNestedImports)
+                            : localLocations
+                        const releaseAwareLocalDecls = fnScope != null
+                            ? [Location.create(codeInfo.uri, fnScope.declarationNameId.range)]
+                            : localDeclarations
                         return {
                             kind: 'local_file',
                             symbolScope: 'file',
                             localSubtype: isNestedFn ? 'nested_function' : 'local_function',
                             selectedDeclarationKind: 'usage',
                             symbolName: bareName,
-                            localLocations,
-                            localDeclarations,
+                            localLocations: releaseAwareLocalLocations,
+                            localDeclarations: releaseAwareLocalDecls,
                             unresolvedLocalCandidates: unresolvedLocalCandidates.length > 0 ? unresolvedLocalCandidates : undefined
                         }
                     } else {
@@ -1828,6 +2289,8 @@ interface ScanResult {
     readonly matchedLocations: Location[]
     readonly unresolvedCandidates: UnresolvedCandidateInfo[]
     readonly extraFailedFiles: string[]
+    readonly nonIdentifierMatches: NonIdentifierReferenceMatch[]
+    readonly matchedSites: MatchedReferenceSiteMetadata[]
 }
 
 function isLocallyShadowedBareName (
@@ -1835,11 +2298,31 @@ function isLocallyShadowedBareName (
     firstArgIdName: string | undefined,
     ctx: ScopedVisitContext,
     codeInfo: MatlabCodeInfo,
-    targetDefKey: string
+    targetDefKey: string,
+    inheritNestedImports: boolean = true,
+    sourceIndex: SourceIndex | null = null,
+    isFunctionHandle: boolean = false
 ): boolean {
-    // Top-level script: explicit imports (and own ambiguous imports) beat script-local functions
+    const scopeHasVariableBinding = (fnScope: MatlabFunctionScopeInfo): boolean => (
+        !isFunctionHandle && (
+            fnScope.variables.has(name) ||
+            fnScope.globals.has(name) ||
+            fnScope.inputArgs.has(name) ||
+            fnScope.outputArgs.has(name) ||
+            (sourceIndex != null && parsePersistentDeclarations(sourceIndex, fnScope).has(name))
+        )
+    )
+
+    // Top-level script: explicit imports (and own ambiguous imports, or pre-R2019b wildcards) beat script-local functions
     if (ctx.scope instanceof MatlabGlobalScopeInfo) {
-        if (ctx.importTable.getOwnExactByAlias().has(name) || ctx.importTable.hasOwnAmbiguity) {
+        if (!isFunctionHandle && (ctx.scope.variables.has(name) || ctx.scope.globals.has(name))) {
+            return true
+        }
+        if (
+            ctx.importTable.getOwnExactByAlias().has(name) ||
+            ctx.importTable.hasOwnAmbiguity ||
+            (!inheritNestedImports && ctx.importTable.getScopeImports().wildcardPrefixes.length > 0)
+        ) {
             return false
         }
         const globalFn = codeInfo.globalScopeInfo.functionScopes.get(name)
@@ -1853,11 +2336,19 @@ function isLocallyShadowedBareName (
     }
 
     // 1. Walk innermost -> outermost function scopes:
-    //    - An explicit import in `fnScope` beats outer nested functions and file-local functions.
-    //    - A direct nested function in `fnScope` beats outer inherited imports, wildcards, and path symbols
-    //      (unless a deeper inner scope had an own ambiguous import that could explicitly import `name`).
+    //    - Pre-R2019b (`!inheritNestedImports`): enclosing variables/parameters/globals/persistents
+    //      ALWAYS shadow nested exact & wildcard imports (checked across all enclosing scopes first).
+    //    - R2019b+: own-scope variable beats own exact import, while own exact import suppresses
+    //      unshared outer variables, outer nested functions, and file-local functions.
     const scopeChain: MatlabFunctionScopeInfo[] = [...ctx.parentFunctionScopes, ctx.scope]
     const importChain: ScopeImportTable[] = [...ctx.parentImportTables, ctx.importTable]
+    if (!inheritNestedImports) {
+        for (const fnScope of scopeChain) {
+            if (scopeHasVariableBinding(fnScope)) {
+                return true
+            }
+        }
+    }
     let firstArgDeclared = false
     let presumedClassInstance = false
     let hasInnerAmbiguousImport = false
@@ -1865,7 +2356,13 @@ function isLocallyShadowedBareName (
     for (let i = scopeChain.length - 1; i >= 0; i--) {
         const fnScope = scopeChain[i]
         const fnImports = importChain[i]
+        if (scopeHasVariableBinding(fnScope)) {
+            return true
+        }
         if (fnImports.getOwnExactByAlias().has(name)) {
+            return false
+        }
+        if (!inheritNestedImports && i === scopeChain.length - 1 && fnImports.getScopeImports().wildcardPrefixes.length > 0) {
             return false
         }
         // Record same-scope ambiguity BEFORE checking direct nested functions so
@@ -1922,6 +2419,7 @@ interface CandidateToVerify {
     readonly directSameFileMatch: boolean
     readonly includeMatchWhenAmbiguous: boolean
     readonly ambiguousReason?: string
+    readonly matchSource?: ReferenceMatchSource
 }
 
 /**
@@ -1952,11 +2450,22 @@ interface StaticMatchClassDescriptor {
     readonly qualifiedClassName: string
 }
 
+interface ExternalStaticMatchClassDescriptor {
+    readonly className: string
+    readonly packageName: string
+    readonly qualifiedClassName: string
+}
+
 interface StaticInheritanceContext {
     readonly matchClasses: readonly StaticMatchClassDescriptor[]
+    readonly externalMatchClasses: readonly ExternalStaticMatchClassDescriptor[]
     readonly inheritingSubclassKeys: ReadonlySet<string>
     readonly hierarchy: ClassHierarchyIndex | null
     readonly hierarchyIssues: readonly UnresolvedCandidateInfo[]
+    /** True iff the target static method authoritatively declares zero outputs (`function m(...)`). */
+    readonly targetHasZeroDeclaredOutputs: boolean
+    /** True if the defining class or any inheriting subclass overrides `subsref`/`subsasgn`/`dotReference`/`dotAssign`. */
+    readonly hasCustomIndexingOverload: boolean
 }
 
 interface RunBindingSuppressionContext {
@@ -2246,95 +2755,16 @@ function inspectChainedOrDynamicReceiverAccess (
     let sawCallOrBrace = false
 
     const skipWsAndCont = (pos: number): { offset: number, unterminated: boolean } => {
-        let cur = pos
-        while (cur < len) {
-            const ch = text[cur]
-            if (ch === ' ' || ch === '\t') {
-                cur += 1
-                continue
-            }
-            if (text.startsWith('...', cur)) {
-                const nl = text.indexOf('\n', cur + 3)
-                if (nl < 0) {
-                    return { offset: len, unterminated: true }
-                }
-                cur = nl + 1
-                continue
-            }
-            break
-        }
-        return { offset: cur, unterminated: false }
+        const res = skipHorizontalWhitespaceAndContinuations(text, pos)
+        return { offset: res.offset, unterminated: res.unterminatedContinuation }
     }
 
-    const skipBalanced = (openPos: number): number => {
-        const openCh = text[openPos]
-        const closeCh = openCh === '(' ? ')' : (openCh === '{' ? '}' : ']')
-        let depth = 1
-        let cur = openPos + 1
-        while (cur < len && depth > 0) {
-            const ch = text[cur]
-            if (ch === '"') {
-                cur += 1
-                while (cur < len) {
-                    if (text[cur] === '"') {
-                        if (text[cur + 1] === '"') {
-                            cur += 2
-                            continue
-                        }
-                        cur += 1
-                        break
-                    }
-                    if (text[cur] === '\n') {
-                        return -1
-                    }
-                    cur += 1
-                }
-                continue
-            }
-            if (ch === '\'') {
-                const prev = text[cur - 1]
-                const isTranspose = cur > 0 && (/[A-Za-z0-9_)\]}]/.test(prev) || prev === '.' || prev === '\'')
-                if (!isTranspose) {
-                    cur += 1
-                    while (cur < len) {
-                        if (text[cur] === '\'') {
-                            if (text[cur + 1] === '\'') {
-                                cur += 2
-                                continue
-                            }
-                            cur += 1
-                            break
-                        }
-                        if (text[cur] === '\n') {
-                            return -1
-                        }
-                        cur += 1
-                    }
-                    continue
-                }
-            }
-            if (ch === '%') {
-                const nl = text.indexOf('\n', cur)
-                cur = nl < 0 ? len : nl + 1
-                continue
-            }
-            if (text.startsWith('...', cur)) {
-                const nl = text.indexOf('\n', cur + 3)
-                if (nl < 0) {
-                    return -1
-                }
-                cur = nl + 1
-                continue
-            }
-            if (ch === openCh) {
-                depth += 1
-            } else if (ch === closeCh) {
-                depth -= 1
-            }
-            cur += 1
-        }
-        return depth === 0 ? cur : -1
-    }
+    const skipBalanced = (openPos: number): number => skipBalancedGroupForward(text, openPos)
+
+    let sawDynamic = false
+    let dynamicCount = 0
+    let lastDynamicEndOffset = afterOffset
+    let dynamicSawCallOrBrace = false
 
     for (let step = 0; step < 32; step++) {
         const ws = skipWsAndCont(i)
@@ -2343,6 +2773,13 @@ function inspectChainedOrDynamicReceiverAccess (
         }
         const cur = ws.offset
         if (cur >= len) {
+            if (sawDynamic) {
+                return {
+                    kind: dynamicCount === 1 ? 'dynamic' : 'ambiguous',
+                    endOffset: lastDynamicEndOffset,
+                    sawCallOrBrace: dynamicSawCallOrBrace
+                }
+            }
             return { kind: 'no_match' }
         }
         const ch = text[cur]
@@ -2376,6 +2813,13 @@ function inspectChainedOrDynamicReceiverAccess (
             }
             // Element-wise operators `.*`, `./`, `.\\`, `.^` terminate the chain cleanly
             if (nextCh === '*' || nextCh === '/' || nextCh === '\\' || nextCh === '^') {
+                if (sawDynamic) {
+                    return {
+                        kind: dynamicCount === 1 ? 'dynamic' : 'ambiguous',
+                        endOffset: lastDynamicEndOffset,
+                        sawCallOrBrace: dynamicSawCallOrBrace
+                    }
+                }
                 return { kind: 'no_match' }
             }
             const afterDotWs = skipWsAndCont(cur + 1)
@@ -2384,11 +2828,18 @@ function inspectChainedOrDynamicReceiverAccess (
             }
             if (text[afterDotWs.offset] === '(') {
                 const afterDyn = skipBalanced(afterDotWs.offset)
-                return {
-                    kind: 'dynamic',
-                    endOffset: afterDyn > 0 ? afterDyn : Math.min(len, afterDotWs.offset + 1),
-                    sawCallOrBrace
+                if (afterDyn < 0) {
+                    return { kind: 'ambiguous', endOffset: Math.min(len, afterDotWs.offset + 1), sawCallOrBrace: true }
                 }
+                // Continue scanning the FULL suffix chain so a later literal `.targetMemberName`
+                // (e.g. `s.(m).ping()`) or second dynamic `s.(m).(n)()` is NEVER silently dropped!
+                sawDynamic = true
+                dynamicCount += 1
+                lastDynamicEndOffset = afterDyn
+                dynamicSawCallOrBrace = sawCallOrBrace
+                sawCallOrBrace = true
+                i = afterDyn
+                continue
             }
             if (/[A-Za-z]/.test(text[afterDotWs.offset])) {
                 let endIdent = afterDotWs.offset + 1
@@ -2411,6 +2862,13 @@ function inspectChainedOrDynamicReceiverAccess (
             return { kind: 'ambiguous', endOffset: afterDotWs.offset, sawCallOrBrace }
         }
 
+        if (sawDynamic) {
+            return {
+                kind: dynamicCount === 1 ? 'dynamic' : 'ambiguous',
+                endOffset: lastDynamicEndOffset,
+                sawCallOrBrace: dynamicSawCallOrBrace
+            }
+        }
         return { kind: 'no_match' }
     }
 
@@ -2418,9 +2876,608 @@ function inspectChainedOrDynamicReceiverAccess (
     return { kind: 'ambiguous', endOffset: i, sawCallOrBrace: true }
 }
 
+const CUSTOM_INDEXING_METHOD_NAMES: ReadonlySet<string> = new Set([
+    'subsref',
+    'subsasgn',
+    'dotReference',
+    'dotAssign'
+])
+
+const VALUE_PRODUCING_CONTROL_KEYWORDS: ReadonlySet<string> = new Set([
+    'if',
+    'elseif',
+    'while',
+    'switch',
+    'case'
+])
+
+function skipForwardWsAndContinuations (text: string, startOffset: number): number {
+    return skipHorizontalWhitespaceAndContinuations(text, startOffset).offset
+}
+
+function skipBalancedGroupForward (text: string, openPos: number): number {
+    const len = text.length
+    const openCh = text[openPos]
+    const closeCh = openCh === '(' ? ')' : (openCh === '{' ? '}' : ']')
+    let depth = 1
+    let cur = openPos + 1
+    while (cur < len && depth > 0) {
+        const ch = text[cur]
+        if (ch === '"') {
+            cur += 1
+            while (cur < len) {
+                if (text[cur] === '"') {
+                    if (text[cur + 1] === '"') {
+                        cur += 2
+                        continue
+                    }
+                    cur += 1
+                    break
+                }
+                if (text[cur] === '\n') {
+                    return -1
+                }
+                cur += 1
+            }
+            continue
+        }
+        if (ch === '\'') {
+            const prev = cur > 0 ? text[cur - 1] : ''
+            const isTranspose = /[A-Za-z0-9_)\]}."']/.test(prev)
+            if (!isTranspose) {
+                cur += 1
+                while (cur < len) {
+                    if (text[cur] === '\'') {
+                        if (text[cur + 1] === '\'') {
+                            cur += 2
+                            continue
+                        }
+                        cur += 1
+                        break
+                    }
+                    if (text[cur] === '\n') {
+                        return -1
+                    }
+                    cur += 1
+                }
+                continue
+            }
+        }
+        if (ch === '%') {
+            const lineStart = text.lastIndexOf('\n', cur - 1) + 1
+            const blockMarker = getBlockCommentMarkerOnLine(text, lineStart)
+            if (blockMarker?.kind === 'open') {
+                cur = skipBlockCommentFromLineStart(text, lineStart)
+                continue
+            }
+            const nl = text.indexOf('\n', cur)
+            cur = nl < 0 ? len : nl + 1
+            continue
+        }
+        if (text.startsWith('...', cur)) {
+            const skip = skipHorizontalWhitespaceAndContinuations(text, cur)
+            if (skip.unterminatedContinuation || skip.offset <= cur) {
+                return -1
+            }
+            cur = skip.offset
+            continue
+        }
+        if (ch === openCh) {
+            depth += 1
+        } else if (ch === closeCh) {
+            depth -= 1
+        }
+        cur += 1
+    }
+    return depth === 0 ? cur : -1
+}
+
+/**
+ * Returns `true` iff `exprEndOffset` is an unconditional dynamic-field LHS assignment
+ * (`obj.(expr) = rhs`, `obj.(expr)(...) = rhs`, or `obj.(expr){...} = rhs`), ignoring
+ * spaces, tabs, `...` line continuations, and `%{ ... %}` block comments.
+ *
+ * Intentionally excludes `.prop = rhs` after `.(expr)` / `.(expr)()` because a
+ * value-returning static method returning a handle object CAN be invoked via `Cls.(m)().prop = 1`.
+ */
+function isDirectDynamicLhsAssignment (sourceIndex: SourceIndex, exprEndOffset: number): boolean {
+    const text = sourceIndex.text
+    const len = text.length
+    let cur = skipForwardWsAndContinuations(text, exprEndOffset)
+    if (cur >= len) {
+        return false
+    }
+    if (text[cur] === '=' && text[cur + 1] !== '=') {
+        return true
+    }
+    let sawIndex = false
+    for (let steps = 0; steps < 8 && cur < len; steps++) {
+        const c = text[cur]
+        if (c === '(' || c === '{') {
+            const afterGroup = skipBalancedGroupForward(text, cur)
+            if (afterGroup < 0) {
+                return false
+            }
+            sawIndex = true
+            cur = skipForwardWsAndContinuations(text, afterGroup)
+            continue
+        }
+        break
+    }
+    return sawIndex && cur < len && text[cur] === '=' && text[cur + 1] !== '='
+}
+
+function lineEndsWithContinuation (lineText: string): boolean {
+    let i = 0
+    const len = lineText.length
+    while (i < len) {
+        const ch = lineText[i]
+        if (ch === '%') {
+            return false
+        }
+        if (lineText.startsWith('...', i)) {
+            return true
+        }
+        if (ch === '"') {
+            i += 1
+            while (i < len) {
+                if (lineText[i] === '"') {
+                    if (lineText[i + 1] === '"') {
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if (ch === '\'') {
+            const prev = i > 0 ? lineText[i - 1] : ''
+            const isTranspose = /[A-Za-z0-9_)\]}."']/.test(prev)
+            if (!isTranspose) {
+                i += 1
+                while (i < len) {
+                    if (lineText[i] === '\'') {
+                        if (lineText[i + 1] === '\'') {
+                            i += 2
+                            continue
+                        }
+                        i += 1
+                        break
+                    }
+                    i += 1
+                }
+                continue
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+/**
+ * Returns `true` iff the dynamic expression `[exprStartOffset, exprEndOffset]` is strictly in a
+ * value-producing MATLAB context (where `nargout >= 1` is required by the MATLAB runtime, so a
+ * zero-output static method unconditionally throws `MATLAB:TooManyOutputs`).
+ *
+ * Carefully preserves fail-closed (`false`) for standalone void calls (`v.(m)(...)`), inline
+ * comma-separated statements (`if cond, v.(m); end`), and anonymous-function bodies
+ * (`onCleanup(@() v.(m)())`).
+ */
+function isProvablyValueProducingExpression (
+    sourceIndex: SourceIndex,
+    exprStartOffset: number,
+    exprEndOffset: number
+): boolean {
+    const text = sourceIndex.text
+    const len = text.length
+
+    // 1. Forward check: followed immediately by `.field`, `{...}` brace indexing, `:` colon,
+    //    transpose `'`, binary value operator, or indexed LHS/chained access
+    let forwardCur = skipForwardWsAndContinuations(text, exprEndOffset)
+    if (forwardCur < len) {
+        const nextCh = text[forwardCur]
+        if ((nextCh === '.' && !text.startsWith('...', forwardCur)) || nextCh === '{' || nextCh === ':') {
+            return true
+        }
+        if (
+            nextCh === '\'' ||
+            nextCh === '+' || nextCh === '-' || nextCh === '*' || nextCh === '/' || nextCh === '\\' || nextCh === '^' ||
+            nextCh === '<' || nextCh === '>' || nextCh === '&' || nextCh === '|' ||
+            text.startsWith('==', forwardCur) || text.startsWith('~=', forwardCur)
+        ) {
+            return true
+        }
+        // Check indexed LHS writes or chained access after indexing: `s.(k)(1) = val`, `s.(k)(1).prop`, `s.(k)(1):10`
+        if (nextCh === '(') {
+            let sawIndex = false
+            for (let steps = 0; steps < 8 && forwardCur < len; steps++) {
+                const c = text[forwardCur]
+                if (c === '(' || c === '{') {
+                    const afterGroup = skipBalancedGroupForward(text, forwardCur)
+                    if (afterGroup < 0) {
+                        break
+                    }
+                    sawIndex = true
+                    forwardCur = skipForwardWsAndContinuations(text, afterGroup)
+                    continue
+                }
+                break
+            }
+            if (sawIndex && forwardCur < len) {
+                const afterIndexCh = text[forwardCur]
+                if (
+                    (afterIndexCh === '=' && text[forwardCur + 1] !== '=') ||
+                    (afterIndexCh === '.' && !text.startsWith('...', forwardCur)) ||
+                    afterIndexCh === ':' ||
+                    afterIndexCh === '\'' ||
+                    afterIndexCh === '+' || afterIndexCh === '-' || afterIndexCh === '*' || afterIndexCh === '/' ||
+                    afterIndexCh === '\\' || afterIndexCh === '^' || afterIndexCh === '<' || afterIndexCh === '>' ||
+                    afterIndexCh === '&' || afterIndexCh === '|' ||
+                    text.startsWith('==', forwardCur) || text.startsWith('~=', forwardCur)
+                ) {
+                    return true
+                }
+            }
+        }
+    }
+
+    // 2. Find start of the logical statement by walking back across `...` continuation lines
+    //    (including blank lines, `%` comment lines, and balanced `%{ ... %}` block comments!)
+    let startLine = sourceIndex.offsetToPosition(exprStartOffset).line
+    while (startLine > 0) {
+        let probeLine = startLine - 1
+        let blockCommentDepth = 0
+        while (probeLine > 0) {
+            const pStart = sourceIndex.lineStarts[probeLine]
+            const marker = getBlockCommentMarkerOnLine(text, pStart)
+            if (marker?.kind === 'close') {
+                blockCommentDepth += 1
+                probeLine -= 1
+                continue
+            }
+            if (marker?.kind === 'open') {
+                if (blockCommentDepth > 0) {
+                    blockCommentDepth -= 1
+                }
+                probeLine -= 1
+                continue
+            }
+            if (blockCommentDepth > 0) {
+                probeLine -= 1
+                continue
+            }
+            const pEnd = sourceIndex.lineStarts[probeLine + 1] - 1
+            const pTrimmed = text.slice(pStart, Math.max(pStart, pEnd)).trim()
+            if (pTrimmed.length === 0 || pTrimmed.startsWith('%')) {
+                probeLine -= 1
+                continue
+            }
+            break
+        }
+        if (blockCommentDepth > 0) {
+            break
+        }
+        const prevStart = sourceIndex.lineStarts[probeLine]
+        const prevEnd = probeLine + 1 < sourceIndex.lineStarts.length
+            ? sourceIndex.lineStarts[probeLine + 1] - 1
+            : len
+        const prevLine = text.slice(prevStart, Math.max(prevStart, prevEnd))
+        if (!lineEndsWithContinuation(prevLine)) {
+            break
+        }
+        startLine = probeLine
+    }
+
+    // 3. Scan forward from logical statement start to `exprStartOffset` tracking delimiters & `@(...)` lambdas.
+    //    Grouping parentheses `(...)` (not preceded by a callable/indexable token) propagate `hasActiveLambda`
+    //    so `onCleanup(@() (obj.(m)()))` stays fail-closed!
+    const openStack: Array<{ ch: '(' | '[' | '{', hasActiveLambda: boolean }> = []
+    let topLevelHasActiveLambda = false
+    let lastTokenIsValueOp = false
+    let prevTokenCanStartCall = false
+    let i = sourceIndex.lineStarts[startLine]
+
+    while (i < exprStartOffset) {
+        const ch = text[i]
+        if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+            i += 1
+            continue
+        }
+        if (ch === '%') {
+            const lineStart = text.lastIndexOf('\n', i - 1) + 1
+            const marker = getBlockCommentMarkerOnLine(text, lineStart)
+            if (marker?.kind === 'open') {
+                i = Math.min(skipBlockCommentFromLineStart(text, lineStart), exprStartOffset)
+                continue
+            }
+            const nl = text.indexOf('\n', i)
+            i = nl < 0 ? exprStartOffset : Math.min(nl + 1, exprStartOffset)
+            continue
+        }
+        if (text.startsWith('...', i)) {
+            const skip = skipHorizontalWhitespaceAndContinuations(text, i)
+            i = skip.offset <= i ? exprStartOffset : Math.min(skip.offset, exprStartOffset)
+            continue
+        }
+        if (ch === '"') {
+            i += 1
+            while (i < exprStartOffset) {
+                if (text[i] === '"') {
+                    if (text[i + 1] === '"') {
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            lastTokenIsValueOp = false
+            prevTokenCanStartCall = false
+            continue
+        }
+        if (ch === '\'') {
+            const prev = i > 0 ? text[i - 1] : ''
+            const isTranspose = /[A-Za-z0-9_)\]}."']/.test(prev)
+            if (!isTranspose) {
+                i += 1
+                while (i < exprStartOffset) {
+                    if (text[i] === '\'') {
+                        if (text[i + 1] === '\'') {
+                            i += 2
+                            continue
+                        }
+                        i += 1
+                        break
+                    }
+                    i += 1
+                }
+                lastTokenIsValueOp = false
+                prevTokenCanStartCall = false
+                continue
+            }
+            i += 1
+            lastTokenIsValueOp = false
+            prevTokenCanStartCall = true
+            continue
+        }
+        if (ch === '@') {
+            const afterAt = skipForwardWsAndContinuations(text, i + 1)
+            if (afterAt < exprStartOffset && text[afterAt] === '(') {
+                // Skip anonymous function parameter list `@(...)` and mark current frame as inside a lambda body
+                let depth = 1
+                let cur = afterAt + 1
+                while (cur < exprStartOffset && depth > 0) {
+                    if (text[cur] === '(') {
+                        depth += 1
+                    } else if (text[cur] === ')') {
+                        depth -= 1
+                    }
+                    cur += 1
+                }
+                if (depth === 0) {
+                    if (openStack.length > 0) {
+                        openStack[openStack.length - 1].hasActiveLambda = true
+                    } else {
+                        topLevelHasActiveLambda = true
+                    }
+                    lastTokenIsValueOp = false
+                    prevTokenCanStartCall = false
+                    i = cur
+                    continue
+                }
+            }
+            i += 1
+            lastTokenIsValueOp = false
+            prevTokenCanStartCall = false
+            continue
+        }
+        if (ch === '(' || ch === '[' || ch === '{') {
+            const enclosingHasLambda = openStack.length > 0
+                ? openStack[openStack.length - 1].hasActiveLambda
+                : topLevelHasActiveLambda
+            // Grouping parentheses `(...)` propagate enclosing lambda void context ONLY when not
+            // already in a value-demanding operator context (e.g. `@() (1 + (obj.(m)()))` demands a value)
+            const propagateLambda = ch === '(' && !prevTokenCanStartCall && !lastTokenIsValueOp && enclosingHasLambda
+            openStack.push({ ch, hasActiveLambda: propagateLambda })
+            lastTokenIsValueOp = false
+            prevTokenCanStartCall = false
+            i += 1
+            continue
+        }
+        if (ch === ')' || ch === ']' || ch === '}') {
+            if (openStack.length > 0) {
+                openStack.pop()
+            }
+            lastTokenIsValueOp = false
+            prevTokenCanStartCall = true
+            i += 1
+            continue
+        }
+        if (ch === ',' || ch === ';') {
+            if (openStack.length === 0) {
+                topLevelHasActiveLambda = false
+            } else {
+                openStack[openStack.length - 1].hasActiveLambda = false
+            }
+            lastTokenIsValueOp = false
+            prevTokenCanStartCall = false
+            i += 1
+            continue
+        }
+        if (
+            ch === '=' || ch === '~' || ch === '+' || ch === '-' || ch === '*' || ch === '/' ||
+            ch === '\\' || ch === '^' || ch === '&' || ch === '|' || ch === '<' || ch === '>' || ch === ':'
+        ) {
+            lastTokenIsValueOp = true
+            prevTokenCanStartCall = false
+            i += 1
+            continue
+        }
+        // Identifiers / numbers / keywords
+        if (/[A-Za-z0-9_.]/.test(ch)) {
+            const tokStart = i
+            while (i < exprStartOffset && /[A-Za-z0-9_.]/.test(text[i])) {
+                i += 1
+            }
+            const tok = text.slice(tokStart, i)
+            if (VALUE_PRODUCING_CONTROL_KEYWORDS.has(tok)) {
+                lastTokenIsValueOp = true
+                prevTokenCanStartCall = false
+            } else {
+                lastTokenIsValueOp = false
+                prevTokenCanStartCall = true
+            }
+            continue
+        }
+        prevTokenCanStartCall = false
+        i += 1
+    }
+
+    if (openStack.length > 0) {
+        return !openStack[openStack.length - 1].hasActiveLambda || lastTokenIsValueOp
+    }
+    return lastTokenIsValueOp
+}
+
+function hasZeroDeclaredOutputsForStaticTarget (
+    target: StaticMethodTargetDescriptor,
+    fileInfoIndex: FileInfoIndex,
+    documentManager: TextDocuments<TextDocument>
+): boolean {
+    const classEntry = fileInfoIndex.getEntryByCanonicalKey(target.canonicalClassDefKey)
+    const classInfo = classEntry?.status === 'ok' ? classEntry.codeInfo?.globalScopeInfo.classScope : undefined
+    const methodInfo = classInfo?.functionScopes.get(target.memberName)
+    const fnScope = methodInfo?.functionScopeInfo
+    if (fnScope == null || fnScope.outputArgs.size > 0) {
+        return false
+    }
+    let parent = fnScope.parentScope
+    while ('parentScope' in parent) {
+        parent = parent.parentScope
+    }
+    const defEntry = fileInfoIndex.getEntry(parent.codeInfo.uri)
+    const defSource = getSourceIndexForEntry(defEntry, documentManager)
+    if (defSource == null) {
+        return false
+    }
+    const startOffset = defSource.positionToOffset(fnScope.range.start)
+    const nameOffset = defSource.positionToOffset(fnScope.declarationNameId.range.start)
+    if (startOffset < 0 || nameOffset <= startOffset || nameOffset > defSource.text.length) {
+        return false
+    }
+    const headerPrefix = defSource.text.slice(startOffset, nameOffset)
+    return /\bfunction\b/.test(headerPrefix) && !headerPrefix.includes('=')
+}
+
+function classHasCustomIndexingOverload (
+    classKey: string,
+    fileInfoIndex: FileInfoIndex
+): boolean {
+    const entry = fileInfoIndex.getEntryByCanonicalKey(classKey)
+    if (entry?.status !== 'ok' || entry.codeInfo == null) {
+        return true
+    }
+    const classInfo = entry.codeInfo.globalScopeInfo.classScope
+    if (classInfo == null) {
+        return true
+    }
+    for (const mName of CUSTOM_INDEXING_METHOD_NAMES) {
+        if (classInfo.functionScopes.has(mName)) {
+            return true
+        }
+    }
+    const classDefFolder = deriveClassDefFolder(entry.codeInfo)
+    if (classDefFolder != null) {
+        for (const otherEntry of fileInfoIndex.getAllEntries()) {
+            if (classifyClassFolderRelation(otherEntry.uri, classDefFolder) !== 'direct_method') {
+                continue
+            }
+            if (otherEntry.status !== 'ok') {
+                return true
+            }
+            const fileBaseName = path.parse(FileNameUtils.getFilePathFromUri(otherEntry.uri)).name
+            if (CUSTOM_INDEXING_METHOD_NAMES.has(fileBaseName)) {
+                return true
+            }
+            const fnName = otherEntry.codeInfo?.globalScopeInfo.functionScopes.keys().next().value
+            if (typeof fnName === 'string' && CUSTOM_INDEXING_METHOD_NAMES.has(fnName)) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+function classOrAncestorsHaveCustomIndexingOverload (
+    startNodeKey: string,
+    hierarchy: ClassHierarchyIndex | null,
+    fileInfoIndex: FileInfoIndex
+): boolean {
+    if (hierarchy == null) {
+        if (classHasCustomIndexingOverload(startNodeKey, fileInfoIndex)) {
+            return true
+        }
+        // Without a class hierarchy, fail closed if the class declares any superclass!
+        const entry = fileInfoIndex.getEntryByCanonicalKey(startNodeKey)
+        const baseClasses = entry?.status === 'ok' ? entry.codeInfo?.globalScopeInfo.classScope?.classdefInfo?.baseClasses : undefined
+        return (baseClasses?.length ?? 0) > 0
+    }
+    const startNode = hierarchy.getNode(startNodeKey)
+    if (startNode == null) {
+        return true
+    }
+    const visited = new Set<string>([startNodeKey])
+    const queue: string[] = [startNodeKey]
+
+    while (queue.length > 0) {
+        const curKey = queue.shift() as string
+        const curNode = hierarchy.getNode(curKey)
+        if (curNode == null) {
+            return true
+        }
+        const parentEdges = hierarchy.getDirectParentEdges(curKey)
+        if (curNode.kind === 'workspace') {
+            if (classHasCustomIndexingOverload(curNode.canonicalKey, fileInfoIndex)) {
+                return true
+            }
+            if (parentEdges.length < curNode.directBaseNames.length) {
+                // At least one direct superclass failed to resolve -> fail closed.
+                return true
+            }
+        } else {
+            if (curNode.qualifiedName.startsWith('matlab.mixin.indexing.')) {
+                return true
+            }
+            const meta = curNode.metadata
+            if (meta == null) {
+                return true
+            }
+            if (meta.methods.some(m => CUSTOM_INDEXING_METHOD_NAMES.has(m.name))) {
+                return true
+            }
+            if (parentEdges.length < meta.directSuperclasses.length) {
+                return true
+            }
+        }
+        for (const edge of parentEdges) {
+            if (!visited.has(edge.parentKey)) {
+                visited.add(edge.parentKey)
+                queue.push(edge.parentKey)
+            }
+        }
+    }
+    return false
+}
+
 function computeStaticInheritanceContext (
     target: StaticMethodTargetDescriptor,
-    hierarchy: ClassHierarchyIndex | null
+    hierarchy: ClassHierarchyIndex | null,
+    fileInfoIndex: FileInfoIndex,
+    documentManager: TextDocuments<TextDocument>
 ): StaticInheritanceContext {
     const baseDesc: StaticMatchClassDescriptor = {
         canonicalClassDefKey: target.canonicalClassDefKey,
@@ -2428,13 +3485,22 @@ function computeStaticInheritanceContext (
         packageName: target.packageName,
         qualifiedClassName: target.qualifiedClassName
     }
+    const targetHasZeroDeclaredOutputs = hasZeroDeclaredOutputsForStaticTarget(target, fileInfoIndex, documentManager)
+    let hasCustomIndexingOverload = classOrAncestorsHaveCustomIndexingOverload(
+        target.canonicalClassDefKey,
+        hierarchy,
+        fileInfoIndex
+    )
 
     if (target.kind === 'private_static_method' || hierarchy == null) {
         return {
             matchClasses: [baseDesc],
+            externalMatchClasses: [],
             inheritingSubclassKeys: new Set(),
             hierarchy,
-            hierarchyIssues: []
+            hierarchyIssues: [],
+            targetHasZeroDeclaredOutputs,
+            hasCustomIndexingOverload
         }
     }
 
@@ -2486,8 +3552,11 @@ function computeStaticInheritanceContext (
         })
     }
 
-    // Walk direct legal child edges from base; exclude subclasses redefining/shadowing memberName (and their descendants)
+    // Walk direct legal child edges from base across BOTH workspace and external descendants;
+    // exclude subclasses redefining/shadowing memberName (and their descendants) while checking
+    // ancestor-aware custom indexing overloads on every inheriting workspace and external descendant.
     const matchClasses: StaticMatchClassDescriptor[] = [baseDesc]
+    const externalMatchClasses: ExternalStaticMatchClassDescriptor[] = []
     const inheritingSubclassKeys = new Set<string>()
     const visitedInheriting = new Set<string>([target.canonicalClassDefKey])
     const queue: string[] = [target.canonicalClassDefKey]
@@ -2500,13 +3569,54 @@ function computeStaticInheritanceContext (
                 continue
             }
             const childKey = edge.childKey
-            if (visitedInheriting.has(childKey) || !reachableKeys.has(childKey)) {
+            if (visitedInheriting.has(childKey)) {
                 continue
             }
-            const childNode = hierarchy.getWorkspaceClass(childKey)
-            if (childNode == null) {
+            const rawChildNode = hierarchy.getNode(childKey)
+            if (rawChildNode == null) {
+                hasCustomIndexingOverload = true
                 continue
             }
+
+            if (rawChildNode.kind === 'external') {
+                const extMeta = rawChildNode.metadata
+                const lastDot = rawChildNode.qualifiedName.lastIndexOf('.')
+                const extClassName = lastDot >= 0 ? rawChildNode.qualifiedName.slice(lastDot + 1) : rawChildNode.qualifiedName
+                const extPkgName = lastDot >= 0 ? rawChildNode.qualifiedName.slice(0, lastDot) : ''
+                if (extMeta == null) {
+                    hasCustomIndexingOverload = true
+                    externalMatchClasses.push({
+                        className: extClassName,
+                        packageName: extPkgName,
+                        qualifiedClassName: rawChildNode.qualifiedName
+                    })
+                    visitedInheriting.add(childKey)
+                    queue.push(childKey)
+                    continue
+                }
+                const shadowsExternally =
+                    extMeta.methods.some(m => m.name === target.memberName && m.definingClass === rawChildNode.qualifiedName) ||
+                    extMeta.properties.some(p => p.name === target.memberName && p.definingClass === rawChildNode.qualifiedName)
+                if (shadowsExternally) {
+                    continue
+                }
+                externalMatchClasses.push({
+                    className: extClassName,
+                    packageName: extPkgName,
+                    qualifiedClassName: rawChildNode.qualifiedName
+                })
+                visitedInheriting.add(childKey)
+                if (!hasCustomIndexingOverload && classOrAncestorsHaveCustomIndexingOverload(childKey, hierarchy, fileInfoIndex)) {
+                    hasCustomIndexingOverload = true
+                }
+                queue.push(childKey)
+                continue
+            }
+
+            if (!reachableKeys.has(childKey)) {
+                continue
+            }
+            const childNode = rawChildNode
 
             // Check whether childNode redefines or shadows target.memberName
             let shadowsMember = false
@@ -2543,15 +3653,21 @@ function computeStaticInheritanceContext (
                 packageName: childNode.packageName,
                 qualifiedClassName: childNode.qualifiedName
             })
+            if (!hasCustomIndexingOverload && classOrAncestorsHaveCustomIndexingOverload(childNode.canonicalKey, hierarchy, fileInfoIndex)) {
+                hasCustomIndexingOverload = true
+            }
             queue.push(childKey)
         }
     }
 
     return {
         matchClasses,
+        externalMatchClasses,
         inheritingSubclassKeys,
         hierarchy,
-        hierarchyIssues
+        hierarchyIssues,
+        targetHasZeroDeclaredOutputs,
+        hasCustomIndexingOverload
     }
 }
 
@@ -2560,7 +3676,8 @@ function collectCandidatesForFile (
     target: WorkspaceTargetDescriptor | StaticMethodTargetDescriptor,
     documentManager: TextDocuments<TextDocument>,
     staticInheritance?: StaticInheritanceContext,
-    runSuppression?: RunBindingSuppressionContext
+    runSuppression?: RunBindingSuppressionContext,
+    inheritNestedImports: boolean = true
 ): { candidates: CandidateToVerify[], unresolved: UnresolvedCandidateInfo[], ownedScopes: ScopedVisitContext[], sourceIndex: SourceIndex | null } {
     const candidates: CandidateToVerify[] = []
     const unresolved: UnresolvedCandidateInfo[] = []
@@ -2570,7 +3687,7 @@ function collectCandidatesForFile (
     }
 
     const sourceIndex = getSourceIndexForEntry(entry, documentManager)
-    const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex)
+    const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
     const fileKey = canonicalFileKey(codeInfo.uri)
 
     const targetExpectedKey = target.kind === 'static_method' || target.kind === 'private_static_method'
@@ -2591,11 +3708,32 @@ function collectCandidatesForFile (
                     qualifiedClassName: target.qualifiedClassName
                 }])
             : []
+    const externalStaticMatchClasses: readonly ExternalStaticMatchClassDescriptor[] =
+        target.kind === 'static_method' || target.kind === 'private_static_method'
+            ? (staticInheritance?.externalMatchClasses ?? [])
+            : []
 
     /**
      * Evaluates a dotted reference `prefixComponents` against `expectedQualifiedName`
      * considering direct matching, active scope imports, and scope import ambiguity.
      */
+    const matchesExternalSubclassPrefix = (
+        prefixNames: readonly string[],
+        ctx: ScopedVisitContext,
+        sitePosition: Position,
+        extDesc: ExternalStaticMatchClassDescriptor
+    ): boolean => {
+        if (prefixNames.length === 0 || prefixNames[prefixNames.length - 1] !== extDesc.className) {
+            return false
+        }
+        const activeImports = ctx.importTable.getActiveImportsAt(sitePosition)
+        const expanded = buildImportExpandedExpressions(prefixNames, activeImports)
+        if (expanded.includes(extDesc.qualifiedClassName)) {
+            return true
+        }
+        return activeImports.isAmbiguous && isSuffixOfQualifiedName(prefixNames, extDesc.qualifiedClassName)
+    }
+
     const evaluateQualifiedPrefixFor = (
         prefixComponents: readonly NamedRange[],
         matchRange: Range,
@@ -2828,6 +3966,24 @@ function collectCandidatesForFile (
                         )
                     }
                 }
+                for (const extDesc of externalStaticMatchClasses) {
+                    const prefixNames = prefixComponents.map(c => c.name)
+                    if (!matchesExternalSubclassPrefix(prefixNames, ctx, classRef.range.start, extDesc)) {
+                        continue
+                    }
+                    if (
+                        (recovered.trailingComponents.length >= 1 && recovered.trailingComponents[0].name === target.memberName) ||
+                        recovered.hasDynamicMemberAccess ||
+                        recovered.parseAmbiguous
+                    ) {
+                        unresolved.push({
+                            uri: codeInfo.uri,
+                            range: recovered.trailingComponents[0]?.range ?? classRef.range,
+                            expression: `${classRef.name}.${recovered.trailingComponents[0]?.name ?? target.memberName}`,
+                            reason: `Inherited static method call through external subclass "${extDesc.qualifiedClassName}" cannot be automatically verified/rewritten.`
+                        })
+                    }
+                }
             }
         }
     }
@@ -2870,7 +4026,7 @@ function collectCandidatesForFile (
                     }
 
                     if (comps.length === 1) {
-                        if (isLocallyShadowedBareName(comps[0].name, ref.firstArgIdName, ctx, codeInfo, target.canonicalDefKey)) {
+                        if (isLocallyShadowedBareName(comps[0].name, ref.firstArgIdName, ctx, codeInfo, target.canonicalDefKey, inheritNestedImports, sourceIndex, recovered.isFunctionHandle)) {
                             continue
                         }
                         const isSameFileSelf = fileKey === target.canonicalDefKey
@@ -2903,7 +4059,7 @@ function collectCandidatesForFile (
                         if (comps[k].name !== target.name) {
                             continue
                         }
-                        if (k === 0 && comps.length === 1 && isLocallyShadowedBareName(comps[0].name, ref.firstArgIdName, ctx, codeInfo, target.canonicalDefKey)) {
+                        if (k === 0 && comps.length === 1 && isLocallyShadowedBareName(comps[0].name, ref.firstArgIdName, ctx, codeInfo, target.canonicalDefKey, inheritNestedImports, sourceIndex, recovered.isFunctionHandle)) {
                             continue
                         }
                         const prefix = comps.slice(0, k + 1)
@@ -2961,6 +4117,19 @@ function collectCandidatesForFile (
                                 true
                             )
                         }
+                        const extPrefixNames = comps.slice(0, k).map(c => c.name)
+                        for (const extDesc of externalStaticMatchClasses) {
+                            if (!matchesExternalSubclassPrefix(extPrefixNames, ctx, ref.range.start, extDesc)) {
+                                continue
+                            }
+                            matchedQualified = true
+                            unresolved.push({
+                                uri: codeInfo.uri,
+                                range: comps[k].range,
+                                expression: comps.slice(0, k + 1).map(c => c.name).join('.'),
+                                reason: `Inherited static method call through external subclass "${extDesc.qualifiedClassName}" cannot be automatically verified/rewritten.`
+                            })
+                        }
                     }
 
                     // Case B: Dynamic or malformed member access directly on target class or inheriting subclass
@@ -2987,11 +4156,23 @@ function collectCandidatesForFile (
                                 false
                             )
                         }
+                        const extDynPrefixNames = comps.map(c => c.name)
+                        for (const extDesc of externalStaticMatchClasses) {
+                            if (!matchesExternalSubclassPrefix(extDynPrefixNames, ctx, ref.range.start, extDesc)) {
+                                continue
+                            }
+                            unresolved.push({
+                                uri: codeInfo.uri,
+                                range: lastComp.range,
+                                expression: comps.map(c => c.name).join('.'),
+                                reason: `Dynamic or unparseable static access through external subclass "${extDesc.qualifiedClassName}" cannot be automatically verified/rewritten.`
+                            })
+                        }
                     }
 
                     // Case C: Bare imported static method call (`import pkg.Class.member` / `import pkg.Sub.member` / wildcard)
                     if (!matchedQualified && comps.length === 1 && comps[0].name === target.memberName) {
-                        if (isLocallyShadowedBareName(comps[0].name, ref.firstArgIdName, ctx, codeInfo, target.canonicalClassDefKey)) {
+                        if (isLocallyShadowedBareName(comps[0].name, ref.firstArgIdName, ctx, codeInfo, target.canonicalClassDefKey, inheritNestedImports, sourceIndex, recovered.isFunctionHandle)) {
                             continue
                         }
                         const activeImports = ctx.importTable.getActiveImportsAt(ref.range.start)
@@ -3017,6 +4198,18 @@ function collectCandidatesForFile (
                                         : (recovered.hasChainedAccessAfterCallOrIndex || recovered.parseAmbiguous
                                                 ? `Ambiguous access after imported static method "${target.memberName}".`
                                                 : undefined)
+                                })
+                            }
+                        }
+                        for (const extDesc of externalStaticMatchClasses) {
+                            const fullExtStatic = `${extDesc.qualifiedClassName}.${target.memberName}`
+                            if (exactImp === fullExtStatic || (exactImp == null && activeImports.wildcardPrefixes.includes(extDesc.qualifiedClassName))) {
+                                matchedAnyClass = true
+                                unresolved.push({
+                                    uri: codeInfo.uri,
+                                    range: comps[0].range,
+                                    expression: comps[0].name,
+                                    reason: `Imported inherited static method call via external subclass "${extDesc.qualifiedClassName}" cannot be automatically verified/rewritten.`
                                 })
                             }
                         }
@@ -3091,7 +4284,8 @@ function collectCandidatesForFile (
                     expectedTargetKey: expectedKey,
                     directSameFileMatch: isDirectSelf,
                     includeMatchWhenAmbiguous: true,
-                    ambiguousReason: scopeImportAmbiguity
+                    ambiguousReason: scopeImportAmbiguity,
+                    matchSource: 'import'
                 })
             }
 
@@ -3127,6 +4321,17 @@ function collectCandidatesForFile (
                             pushImportCandidate(memberComp.range, clsDesc.qualifiedClassName, clsDesc.canonicalClassDefKey, isSelfForCls)
                         }
                     }
+                    for (const extDesc of externalStaticMatchClasses) {
+                        if (item.qualifiedName === `${extDesc.qualifiedClassName}.${target.memberName}`) {
+                            const memberComp = item.components[item.components.length - 1]
+                            unresolved.push({
+                                uri: codeInfo.uri,
+                                range: memberComp.range,
+                                expression: item.qualifiedName,
+                                reason: `Exact import of inherited static method through external subclass "${extDesc.qualifiedClassName}" cannot be automatically verified/rewritten.`
+                            })
+                        }
+                    }
                 }
             }
         }
@@ -3149,7 +4354,8 @@ function collectCandidatesForFile (
                     resolveExpressions: [metaRef.qualifiedName],
                     expectedTargetKey: target.canonicalDefKey,
                     directSameFileMatch: isSelf,
-                    includeMatchWhenAmbiguous: true
+                    includeMatchWhenAmbiguous: true,
+                    matchSource: 'metaclass'
                 })
             }
         }
@@ -3278,6 +4484,8 @@ function collectCandidatesForFile (
                         const tailEndOffset = sourceIndex.positionToOffset(comps[comps.length - 1].range.end)
                         const inspected = inspectChainedOrDynamicReceiverAccess(sourceIndex, tailEndOffset, target.memberName)
                         if (inspected.kind !== 'no_match' || recovered.parseAmbiguous) {
+                            const exprStart = sourceIndex.positionToOffset(comps[0].range.start)
+                            const exprEnd = inspected.kind !== 'no_match' ? inspected.endOffset : tailEndOffset
                             let skipIncompatible = false
                             if (!rootVarTainted && !recovered.parseAmbiguous && inspected.kind !== 'no_match' && inspected.kind !== 'ambiguous' && !inspected.sawCallOrBrace) {
                                 if (comps.length === 1) {
@@ -3286,9 +4494,26 @@ function collectCandidatesForFile (
                                     skipIncompatible = isDeclaredTypeIncompatible(typedProps.get(comps[1].name))
                                 }
                             }
+                            if (
+                                !skipIncompatible &&
+                                !recovered.parseAmbiguous &&
+                                inspected.kind === 'dynamic' &&
+                                staticInheritance?.hasCustomIndexingOverload !== true
+                            ) {
+                                // Rule 1: `obj.(expr) = rhs` is always field/property assignment, never a static method call.
+                                // Rule 2: A zero-output static method (`function m(...)`) unconditionally throws
+                                // `MATLAB:TooManyOutputs` in any value-producing expression (`x = s.(k)`, `f(s.(k))`, `s.(k).p`).
+                                if (
+                                    isDirectDynamicLhsAssignment(sourceIndex, exprEnd) ||
+                                    (
+                                        staticInheritance?.targetHasZeroDeclaredOutputs === true &&
+                                        isProvablyValueProducingExpression(sourceIndex, exprStart, exprEnd)
+                                    )
+                                ) {
+                                    skipIncompatible = true
+                                }
+                            }
                             if (!skipIncompatible) {
-                                const exprStart = sourceIndex.positionToOffset(comps[0].range.start)
-                                const exprEnd = inspected.kind !== 'no_match' ? inspected.endOffset : tailEndOffset
                                 const exprRange = inspected.kind === 'matched_member' && inspected.memberRange != null
                                     ? inspected.memberRange
                                     : sourceIndex.rangeFromOffsets(exprStart, Math.max(exprStart, exprEnd))
@@ -3579,6 +4804,7 @@ function buildStringDispatchCandidates (
     entry: Readonly<FileIndexEntry>,
     target: WorkspaceTargetDescriptor | StaticMethodTargetDescriptor,
     staticMatchClasses: readonly StaticMatchClassDescriptor[],
+    externalStaticMatchClasses: readonly ExternalStaticMatchClassDescriptor[],
     candidates: CandidateToVerify[],
     unresolved: UnresolvedCandidateInfo[]
 ): void {
@@ -3614,12 +4840,13 @@ function buildStringDispatchCandidates (
                     uri: fileUri,
                     range: comps[comps.length - 1].range,
                     scopeKey: call.scopeKey,
-                    rawExpression: rawExpr,
+                    rawExpression: call.expression,
                     resolveExpressions: [target.qualifiedName],
                     expectedTargetKey: target.canonicalDefKey,
                     directSameFileMatch: fileKey === target.canonicalDefKey && target.packageName.length === 0 && names.length === 1,
                     includeMatchWhenAmbiguous: true,
-                    ambiguousReason: useImports && activeImports.isAmbiguous ? activeImports.ambiguityReasons.join(' ') : undefined
+                    ambiguousReason: useImports && activeImports.isAmbiguous ? activeImports.ambiguityReasons.join(' ') : undefined,
+                    matchSource: 'string_dispatch'
                 })
             } else if (useImports && activeImports.isAmbiguous && isSuffixOfQualifiedName(names, target.qualifiedName)) {
                 unresolved.push({
@@ -3644,12 +4871,13 @@ function buildStringDispatchCandidates (
                         uri: fileUri,
                         range: comps[k].range,
                         scopeKey: call.scopeKey,
-                        rawExpression: prefixNames.join('.'),
+                        rawExpression: call.expression,
                         resolveExpressions: [target.qualifiedName],
                         expectedTargetKey: target.canonicalDefKey,
                         directSameFileMatch: isSameClassAggregateFor(target.canonicalDefKey) && target.packageName.length === 0 && prefixNames.length === 1,
                         includeMatchWhenAmbiguous: true,
-                        ambiguousReason: useImports && activeImports.isAmbiguous ? activeImports.ambiguityReasons.join(' ') : undefined
+                        ambiguousReason: useImports && activeImports.isAmbiguous ? activeImports.ambiguityReasons.join(' ') : undefined,
+                        matchSource: 'string_dispatch'
                     })
                 } else if (useImports && activeImports.isAmbiguous && isSuffixOfQualifiedName(prefixNames, target.qualifiedName)) {
                     unresolved.push({
@@ -3670,11 +4898,12 @@ function buildStringDispatchCandidates (
                             uri: fileUri,
                             range: litTarget.testMethodRange,
                             scopeKey: call.scopeKey,
-                            rawExpression: rawExpr,
+                            rawExpression: call.expression,
                             resolveExpressions: [clsDesc.qualifiedClassName],
                             expectedTargetKey: clsDesc.canonicalClassDefKey,
                             directSameFileMatch: isSameClassAggregateFor(clsDesc.canonicalClassDefKey) && clsDesc.packageName.length === 0,
-                            includeMatchWhenAmbiguous: true
+                            includeMatchWhenAmbiguous: true,
+                            matchSource: 'string_dispatch'
                         })
                     }
                     continue
@@ -3687,12 +4916,13 @@ function buildStringDispatchCandidates (
                         uri: fileUri,
                         range: comps[comps.length - 1].range,
                         scopeKey: call.scopeKey,
-                        rawExpression: rawExpr,
+                        rawExpression: call.expression,
                         resolveExpressions: [clsDesc.qualifiedClassName],
                         expectedTargetKey: clsDesc.canonicalClassDefKey,
                         directSameFileMatch: isSameClassAggregateFor(clsDesc.canonicalClassDefKey) && clsDesc.packageName.length === 0 && names.length === 2,
                         includeMatchWhenAmbiguous: true,
-                        ambiguousReason: useImports && activeImports.isAmbiguous ? activeImports.ambiguityReasons.join(' ') : undefined
+                        ambiguousReason: useImports && activeImports.isAmbiguous ? activeImports.ambiguityReasons.join(' ') : undefined,
+                        matchSource: 'string_dispatch'
                     })
                 } else if (useImports && activeImports.isAmbiguous && isSuffixOfQualifiedName(names, fullStatic)) {
                     unresolved.push({
@@ -3700,6 +4930,35 @@ function buildStringDispatchCandidates (
                         range: litTarget.fullRange,
                         expression: rawExpr,
                         reason: activeImports.ambiguityReasons.join(' ')
+                    })
+                }
+            }
+            // External inheriting subclasses: emit fail-closed unresolved candidates for string dispatch
+            for (const extDesc of externalStaticMatchClasses) {
+                const fullExtStatic = `${extDesc.qualifiedClassName}.${target.memberName}`
+                if (call.kind === 'runtests' && litTarget.testMethodName === target.memberName && litTarget.testMethodRange != null) {
+                    if (rawExpr === extDesc.qualifiedClassName) {
+                        unresolved.push({
+                            uri: fileUri,
+                            range: litTarget.testMethodRange,
+                            expression: call.expression,
+                            reason: `String dispatch via external subclass "${extDesc.qualifiedClassName}" inherits static method "${target.qualifiedClassName}.${target.memberName}" and cannot be automatically verified/rewritten.`
+                        })
+                    }
+                    continue
+                }
+                if (names[names.length - 1] !== target.memberName) {
+                    continue
+                }
+                if (
+                    candidateExprs.includes(fullExtStatic) ||
+                    (useImports && activeImports.isAmbiguous && isSuffixOfQualifiedName(names, fullExtStatic))
+                ) {
+                    unresolved.push({
+                        uri: fileUri,
+                        range: litTarget.fullRange,
+                        expression: call.expression,
+                        reason: `String dispatch via external subclass "${extDesc.qualifiedClassName}" inherits static method "${target.qualifiedClassName}.${target.memberName}" and cannot be automatically verified/rewritten.`
                     })
                 }
             }
@@ -3855,6 +5114,8 @@ async function verifyAndScanEntries (
     const unresolvedCandidates: UnresolvedCandidateInfo[] = []
     const extraFailedFiles: string[] = []
     const allCandidates: CandidateToVerify[] = []
+    const nonIdentifierMatches: NonIdentifierReferenceMatch[] = []
+    const matchedSites: MatchedReferenceSiteMetadata[] = []
 
     if (staticInheritance != null) {
         unresolvedCandidates.push(...staticInheritance.hierarchyIssues)
@@ -3990,7 +5251,7 @@ async function verifyAndScanEntries (
             continue
         }
         const sourceIndex = getSourceIndexForEntry(entry, deps.documentManager)
-        const ownedScopes = collectOwnedScopes(entry.codeInfo, sourceIndex)
+        const ownedScopes = collectOwnedScopes(entry.codeInfo, sourceIndex, deps.inheritNestedImports !== false)
         const fileFsPath = tryGetNormalizedFsPath(entry.uri) ?? ''
         const shadowedPathBuiltins = sourceIndex != null
             ? await detectOnPathShadowedPathBuiltins(entry.uri, fileFsPath, sourceIndex.text)
@@ -4312,7 +5573,19 @@ async function verifyAndScanEntries (
                 ? target.canonicalClassDefKey
                 : target.canonicalDefKey
             if (resolved.scriptKey === targetDefKey) {
-                matchedLocations.push(Location.create(fileUri, runCall.argRange))
+                const runLoc = Location.create(fileUri, runCall.argRange)
+                matchedLocations.push(runLoc)
+                nonIdentifierMatches.push({
+                    location: runLoc,
+                    source: 'run_script',
+                    expression: runCall.expression
+                })
+                matchedSites.push({
+                    location: runLoc,
+                    source: 'run_script',
+                    scopeKey: runCall.scopeKey,
+                    rawExpression: runCall.expression
+                })
             }
 
             const scriptInfoRes = await collectTransitiveScriptInfo(resolved.scriptKey, new Set())
@@ -4451,6 +5724,7 @@ async function verifyAndScanEntries (
         }
 
         // 5d. feval / str2func / runtests
+        const externalStaticMatchClasses = staticInheritance?.externalMatchClasses ?? []
         for (const call of prep.dynamic.stringDispatchCalls) {
             buildStringDispatchCandidates(
                 call,
@@ -4459,6 +5733,7 @@ async function verifyAndScanEntries (
                 prep.entry,
                 target,
                 staticMatchClasses,
+                externalStaticMatchClasses,
                 allCandidates,
                 unresolvedCandidates
             )
@@ -4472,23 +5747,44 @@ async function verifyAndScanEntries (
     }
 
     // Phase 3: Run Passes 1, 2, 3, 4 & variable-receiver checks across all prepared files
+    const inheritNestedImports = deps.inheritNestedImports !== false
     for (const prep of preparedFiles) {
         const { candidates, unresolved } = collectCandidatesForFile(
             prep.entry,
             target,
             deps.documentManager,
             staticInheritance,
-            runSuppression
+            runSuppression,
+            inheritNestedImports
         )
         allCandidates.push(...candidates)
         unresolvedCandidates.push(...unresolved)
+    }
+
+    const recordMatchedCandidate = (candidate: CandidateToVerify): void => {
+        const loc = Location.create(candidate.uri, candidate.range)
+        const source: ReferenceMatchSource = candidate.matchSource ?? 'identifier'
+        matchedLocations.push(loc)
+        matchedSites.push({
+            location: loc,
+            source,
+            scopeKey: candidate.scopeKey,
+            rawExpression: candidate.rawExpression
+        })
+        if (source === 'string_dispatch' || source === 'run_script') {
+            nonIdentifierMatches.push({
+                location: loc,
+                source,
+                expression: candidate.rawExpression
+            })
+        }
     }
 
     for (const candidate of allCandidates) {
         if (candidate.directSameFileMatch) {
             if (candidate.ambiguousReason != null) {
                 if (candidate.includeMatchWhenAmbiguous) {
-                    matchedLocations.push(Location.create(candidate.uri, candidate.range))
+                    recordMatchedCandidate(candidate)
                 }
                 unresolvedCandidates.push({
                     uri: candidate.uri,
@@ -4498,7 +5794,7 @@ async function verifyAndScanEntries (
                 })
                 continue
             }
-            matchedLocations.push(Location.create(candidate.uri, candidate.range))
+            recordMatchedCandidate(candidate)
             continue
         }
 
@@ -4527,7 +5823,7 @@ async function verifyAndScanEntries (
         if (resolvedToTarget) {
             if (candidate.ambiguousReason != null) {
                 if (candidate.includeMatchWhenAmbiguous) {
-                    matchedLocations.push(Location.create(candidate.uri, candidate.range))
+                    recordMatchedCandidate(candidate)
                 }
                 unresolvedCandidates.push({
                     uri: candidate.uri,
@@ -4536,7 +5832,7 @@ async function verifyAndScanEntries (
                     reason: candidate.ambiguousReason
                 })
             } else {
-                matchedLocations.push(Location.create(candidate.uri, candidate.range))
+                recordMatchedCandidate(candidate)
             }
         } else if (!resolvedToOther) {
             // Structurally plausible candidate failed to resolve via PathResolver (not proven shadowed
@@ -4551,7 +5847,7 @@ async function verifyAndScanEntries (
         }
     }
 
-    return { matchedLocations, unresolvedCandidates, extraFailedFiles }
+    return { matchedLocations, unresolvedCandidates, extraFailedFiles, nonIdentifierMatches, matchedSites }
 }
 
 // ============================================================================
@@ -4588,17 +5884,19 @@ function collectLocalFileDynamicDispatch (
     target: Extract<TargetDescriptor, { kind: 'local_file' }>,
     deps: CrossFileReferencesDependencies,
     workspaceKeysToCheckCaller?: ReadonlySet<string>
-): { extraLocations: Location[], extraUnresolved: UnresolvedCandidateInfo[] } {
+): { extraLocations: Location[], extraUnresolved: UnresolvedCandidateInfo[], nonIdentifierMatches: NonIdentifierReferenceMatch[] } {
     const extraLocations: Location[] = []
     const extraUnresolved: UnresolvedCandidateInfo[] = []
+    const nonIdentifierMatches: NonIdentifierReferenceMatch[] = []
     const entry = deps.fileInfoIndex.getEntry(canonicalUri)
     const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
     if (entry == null || codeInfo == null) {
-        return { extraLocations, extraUnresolved }
+        return { extraLocations, extraUnresolved, nonIdentifierMatches }
     }
 
     const sourceIndex = getSourceIndexForEntry(entry, deps.documentManager)
-    const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex)
+    const inheritNestedImports = deps.inheritNestedImports !== false
+    const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
     const fileFsPath = tryGetNormalizedFsPath(entry.uri) ?? ''
     const dynamic = analyzeFileDynamicDispatch(codeInfo, sourceIndex, fileFsPath, ownedScopes)
     const enclosingCtx = findEnclosingScopeContext(ownedScopes, position)
@@ -4708,7 +6006,13 @@ function collectLocalFileDynamicDispatch (
             } else {
                 for (const litTarget of call.literalTargets) {
                     if (litTarget.components.length === 1 && litTarget.components[0].name === target.symbolName) {
-                        extraLocations.push(Location.create(entry.uri, litTarget.components[0].range))
+                        const loc = Location.create(entry.uri, litTarget.components[0].range)
+                        extraLocations.push(loc)
+                        nonIdentifierMatches.push({
+                            location: loc,
+                            source: 'string_dispatch',
+                            expression: call.expression
+                        })
                     }
                 }
             }
@@ -4727,7 +6031,7 @@ function collectLocalFileDynamicDispatch (
                 continue
             }
             const otherSource = getSourceIndexForEntry(otherEntry, deps.documentManager)
-            const otherScopes = collectOwnedScopes(otherEntry.codeInfo, otherSource)
+            const otherScopes = collectOwnedScopes(otherEntry.codeInfo, otherSource, inheritNestedImports)
             const otherFsPath = tryGetNormalizedFsPath(otherEntry.uri) ?? ''
             const otherDynamic = analyzeFileDynamicDispatch(otherEntry.codeInfo, otherSource, otherFsPath, otherScopes)
             for (const evalCall of otherDynamic.evalCalls) {
@@ -4748,7 +6052,7 @@ function collectLocalFileDynamicDispatch (
         }
     }
 
-    return { extraLocations, extraUnresolved }
+    return { extraLocations, extraUnresolved, nonIdentifierMatches }
 }
 
 function collectLocalClassDynamicDispatch (
@@ -4756,10 +6060,12 @@ function collectLocalClassDynamicDispatch (
     memberName: string,
     memberKind: 'method' | 'property',
     deps: CrossFileReferencesDependencies
-): { extraLocations: Location[], extraUnresolved: UnresolvedCandidateInfo[] } {
+): { extraLocations: Location[], extraUnresolved: UnresolvedCandidateInfo[], nonIdentifierMatches: NonIdentifierReferenceMatch[] } {
     const extraLocations: Location[] = []
     const extraUnresolved: UnresolvedCandidateInfo[] = []
+    const nonIdentifierMatches: NonIdentifierReferenceMatch[] = []
 
+    const inheritNestedImports = deps.inheritNestedImports !== false
     for (const key of classFileKeys) {
         const entry = deps.fileInfoIndex.getEntryByCanonicalKey(key)
         const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
@@ -4767,7 +6073,7 @@ function collectLocalClassDynamicDispatch (
             continue
         }
         const sourceIndex = getSourceIndexForEntry(entry, deps.documentManager)
-        const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex)
+        const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
         const fileFsPath = tryGetNormalizedFsPath(entry.uri) ?? ''
         const dynamic = analyzeFileDynamicDispatch(codeInfo, sourceIndex, fileFsPath, ownedScopes)
 
@@ -4802,7 +6108,13 @@ function collectLocalClassDynamicDispatch (
                 } else {
                     for (const litTarget of call.literalTargets) {
                         if (litTarget.components.length === 1 && litTarget.components[0].name === memberName) {
-                            extraLocations.push(Location.create(entry.uri, litTarget.components[0].range))
+                            const loc = Location.create(entry.uri, litTarget.components[0].range)
+                            extraLocations.push(loc)
+                            nonIdentifierMatches.push({
+                                location: loc,
+                                source: 'string_dispatch',
+                                expression: call.expression
+                            })
                         }
                     }
                 }
@@ -4810,7 +6122,7 @@ function collectLocalClassDynamicDispatch (
         }
     }
 
-    return { extraLocations, extraUnresolved }
+    return { extraLocations, extraUnresolved, nonIdentifierMatches }
 }
 
 interface LocalCallerWorkspaceCoverage {
@@ -4820,7 +6132,7 @@ interface LocalCallerWorkspaceCoverage {
     readonly reason?: string
 }
 
-function finalizeTargetOnlyResult (
+function finalizeTargetOnlyResultDetailed (
     target: Exclude<TargetDescriptor, WorkspaceTargetDescriptor | StaticMethodTargetDescriptor>,
     includeDeclaration: boolean,
     canonicalUri?: string,
@@ -4828,21 +6140,25 @@ function finalizeTargetOnlyResult (
     deps?: CrossFileReferencesDependencies,
     workspaceKeysToCheckCaller?: ReadonlySet<string>,
     callerWorkspaceCoverage?: LocalCallerWorkspaceCoverage
-): ReferencesWithStatusResult {
+): { result: ReferencesWithStatusResult, nonIdentifierMatches?: NonIdentifierReferenceMatch[] } {
     if (target.kind === 'none') {
         return {
-            locations: [],
-            status: 'complete',
-            symbolScope: 'file'
+            result: {
+                locations: [],
+                status: 'complete',
+                symbolScope: 'file'
+            }
         }
     }
     if (target.kind === 'local_file') {
         let combinedLocations = [...target.localLocations]
         const combinedUnresolved: UnresolvedCandidateInfo[] = [...(target.unresolvedLocalCandidates ?? [])]
+        let nonIdentifierMatches: NonIdentifierReferenceMatch[] = []
         if (canonicalUri != null && position != null && deps != null) {
             const dyn = collectLocalFileDynamicDispatch(canonicalUri, position, target, deps, workspaceKeysToCheckCaller)
             combinedLocations = [...combinedLocations, ...dyn.extraLocations]
             combinedUnresolved.push(...dyn.extraUnresolved)
+            nonIdentifierMatches = dyn.nonIdentifierMatches
         }
         const locations = filterDeclarationsIfExcluded(
             combinedLocations,
@@ -4857,29 +6173,36 @@ function finalizeTargetOnlyResult (
 
         if (combinedUnresolved.length > 0 || coverageIncomplete) {
             return {
-                locations,
-                status: 'partial',
-                reason: buildPartialReason(
-                    failedFiles,
-                    skippedFiles,
-                    combinedUnresolved,
-                    callerWorkspaceCoverage?.reason
-                ),
-                ...(failedFiles.length > 0 ? { failedFiles } : {}),
-                ...(skippedFiles.length > 0 ? { skippedFiles } : {}),
-                ...(combinedUnresolved.length > 0 ? { unresolvedCandidates: combinedUnresolved } : {}),
-                symbolScope: target.symbolScope
+                result: {
+                    locations,
+                    status: 'partial',
+                    reason: buildPartialReason(
+                        failedFiles,
+                        skippedFiles,
+                        combinedUnresolved,
+                        callerWorkspaceCoverage?.reason
+                    ),
+                    ...(failedFiles.length > 0 ? { failedFiles } : {}),
+                    ...(skippedFiles.length > 0 ? { skippedFiles } : {}),
+                    ...(combinedUnresolved.length > 0 ? { unresolvedCandidates: combinedUnresolved } : {}),
+                    symbolScope: target.symbolScope
+                },
+                nonIdentifierMatches: nonIdentifierMatches.length > 0 ? nonIdentifierMatches : undefined
             }
         }
         return {
-            locations,
-            status: 'complete',
-            symbolScope: target.symbolScope
+            result: {
+                locations,
+                status: 'complete',
+                symbolScope: target.symbolScope
+            },
+            nonIdentifierMatches: nonIdentifierMatches.length > 0 ? nonIdentifierMatches : undefined
         }
     }
     if (target.kind === 'local_class') {
         let combinedLocations = [...target.localLocations]
         const combinedUnresolved: UnresolvedCandidateInfo[] = []
+        let nonIdentifierMatches: NonIdentifierReferenceMatch[] = []
         if (deps != null) {
             const classFileKeys = new Set<string>([
                 target.canonicalClassDefKey,
@@ -4888,6 +6211,7 @@ function finalizeTargetOnlyResult (
             const dyn = collectLocalClassDynamicDispatch(classFileKeys, target.memberName, target.memberKind, deps)
             combinedLocations = [...combinedLocations, ...dyn.extraLocations]
             combinedUnresolved.push(...dyn.extraUnresolved)
+            nonIdentifierMatches = dyn.nonIdentifierMatches
         }
         const locations = filterDeclarationsIfExcluded(
             combinedLocations,
@@ -4896,17 +6220,23 @@ function finalizeTargetOnlyResult (
         )
         if (combinedUnresolved.length > 0) {
             return {
-                locations,
-                status: 'partial',
-                reason: buildPartialReason([], [], combinedUnresolved),
-                unresolvedCandidates: combinedUnresolved,
-                symbolScope: target.symbolScope
+                result: {
+                    locations,
+                    status: 'partial',
+                    reason: buildPartialReason([], [], combinedUnresolved),
+                    unresolvedCandidates: combinedUnresolved,
+                    symbolScope: target.symbolScope
+                },
+                nonIdentifierMatches: nonIdentifierMatches.length > 0 ? nonIdentifierMatches : undefined
             }
         }
         return {
-            locations,
-            status: 'complete',
-            symbolScope: target.symbolScope
+            result: {
+                locations,
+                status: 'complete',
+                symbolScope: target.symbolScope
+            },
+            nonIdentifierMatches: nonIdentifierMatches.length > 0 ? nonIdentifierMatches : undefined
         }
     }
     // unsupported
@@ -4916,11 +6246,33 @@ function finalizeTargetOnlyResult (
         includeDeclaration
     )
     return {
-        locations,
-        status: 'unsupported',
-        reason: target.reason,
-        symbolScope: target.symbolScope
+        result: {
+            locations,
+            status: 'unsupported',
+            reason: target.reason,
+            symbolScope: target.symbolScope
+        }
     }
+}
+
+function finalizeTargetOnlyResult (
+    target: Exclude<TargetDescriptor, WorkspaceTargetDescriptor | StaticMethodTargetDescriptor>,
+    includeDeclaration: boolean,
+    canonicalUri?: string,
+    position?: Position,
+    deps?: CrossFileReferencesDependencies,
+    workspaceKeysToCheckCaller?: ReadonlySet<string>,
+    callerWorkspaceCoverage?: LocalCallerWorkspaceCoverage
+): ReferencesWithStatusResult {
+    return finalizeTargetOnlyResultDetailed(
+        target,
+        includeDeclaration,
+        canonicalUri,
+        position,
+        deps,
+        workspaceKeysToCheckCaller,
+        callerWorkspaceCoverage
+    ).result
 }
 
 interface ClassFolderDiagnostics {
@@ -5078,7 +6430,8 @@ function collectUnresolvedPrivateHelperCandidates (
     memberName: string,
     memberKind: 'method' | 'property',
     fileInfoIndex: FileInfoIndex,
-    documentManager: TextDocuments<TextDocument>
+    documentManager: TextDocuments<TextDocument>,
+    inheritNestedImports: boolean = true
 ): UnresolvedCandidateInfo[] {
     const unresolved: UnresolvedCandidateInfo[] = []
     for (const helperKey of validPrivateHelperKeys) {
@@ -5088,7 +6441,7 @@ function collectUnresolvedPrivateHelperCandidates (
             continue
         }
         const sourceIndex = getSourceIndexForEntry(entry, documentManager)
-        const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex)
+        const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
 
         for (const ctx of ownedScopes) {
             for (const varInfo of ctx.scope.variables.values()) {
@@ -5110,7 +6463,7 @@ function collectUnresolvedPrivateHelperCandidates (
                 for (const refInfo of ctx.scope.functionOrUnboundReferences.values()) {
                     for (const ref of refInfo.references) {
                         if (ref.components.length === 1 && ref.components[0].name === memberName) {
-                            const localBinding = findLocalFunctionOrMethodBinding(memberName, ref.firstArgIdName, ctx, codeInfo)
+                            const localBinding = findLocalFunctionOrMethodBinding(memberName, ref.firstArgIdName, ctx, codeInfo, inheritNestedImports)
                             if (localBinding == null || localBinding.kind === 'ambiguous_import') {
                                 unresolved.push({
                                     uri: codeInfo.uri,
@@ -5139,12 +6492,12 @@ function collectUnresolvedPrivateHelperCandidates (
     return unresolved
 }
 
-function buildLocalClassResult (
+function buildLocalClassResultDetailed (
     target: Extract<TargetDescriptor, { kind: 'local_class' }>,
     includeDeclaration: boolean,
     deps: CrossFileReferencesDependencies,
     wsState: WorkspaceIndexState
-): ReferencesWithStatusResult {
+): { result: ReferencesWithStatusResult, nonIdentifierMatches?: NonIdentifierReferenceMatch[] } {
     const folderErrorState = resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, wsState)
     if (folderErrorState.status === 'indexing') {
         throw new ResponseError(
@@ -5184,7 +6537,8 @@ function buildLocalClassResult (
             target.memberName,
             target.memberKind,
             deps.fileInfoIndex,
-            deps.documentManager
+            deps.documentManager,
+            deps.inheritNestedImports !== false
         ),
         ...dyn.extraUnresolved
     ]
@@ -5195,24 +6549,31 @@ function buildLocalClassResult (
         discoveryError != null
 
     return {
-        locations,
-        status: isPartial ? 'partial' : 'complete',
-        reason: isPartial
-            ? buildPartialReason(diag.failedFiles, diag.skippedFiles, unresolvedCandidates, discoveryError)
-            : undefined,
-        failedFiles: diag.failedFiles.length > 0 ? diag.failedFiles : undefined,
-        skippedFiles: diag.skippedFiles.length > 0 ? diag.skippedFiles : undefined,
-        unresolvedCandidates: unresolvedCandidates.length > 0 ? unresolvedCandidates : undefined,
-        symbolScope: 'class'
+        result: {
+            locations,
+            status: isPartial ? 'partial' : 'complete',
+            reason: isPartial
+                ? buildPartialReason(diag.failedFiles, diag.skippedFiles, unresolvedCandidates, discoveryError)
+                : undefined,
+            failedFiles: diag.failedFiles.length > 0 ? diag.failedFiles : undefined,
+            skippedFiles: diag.skippedFiles.length > 0 ? diag.skippedFiles : undefined,
+            unresolvedCandidates: unresolvedCandidates.length > 0 ? unresolvedCandidates : undefined,
+            symbolScope: 'class'
+        },
+        nonIdentifierMatches: dyn.nonIdentifierMatches.length > 0 ? dyn.nonIdentifierMatches : undefined
     }
 }
 
-async function executePrivateStaticMethodSearch (
+async function executePrivateStaticMethodSearchDetailed (
     target: Extract<TargetDescriptor, { kind: 'private_static_method' }>,
     includeDeclaration: boolean,
     deps: CrossFileReferencesDependencies,
     wsState: WorkspaceIndexState
-): Promise<ReferencesWithStatusResult> {
+): Promise<{
+        result: ReferencesWithStatusResult
+        nonIdentifierMatches?: NonIdentifierReferenceMatch[]
+        matchedSites?: MatchedReferenceSiteMetadata[]
+    }> {
     const folderErrorState = resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, wsState)
     if (folderErrorState.status === 'indexing') {
         throw new ResponseError(
@@ -5242,7 +6603,13 @@ async function executePrivateStaticMethodSearch (
         ...diag.validPrivateHelperKeys
     ])
     const skippedKeySet = new Set(diag.skippedFiles.map(u => canonicalFileKey(u)))
-    const scan = await verifyAndScanEntries(keysToScan, target, deps, skippedKeySet)
+    const privateStaticContext = computeStaticInheritanceContext(
+        target,
+        null,
+        deps.fileInfoIndex,
+        deps.documentManager
+    )
+    const scan = await verifyAndScanEntries(keysToScan, target, deps, skippedKeySet, privateStaticContext)
 
     const combined = includeDeclaration
         ? [...target.declarations, ...scan.matchedLocations]
@@ -5258,15 +6625,19 @@ async function executePrivateStaticMethodSearch (
         discoveryError != null
 
     return {
-        locations,
-        status: isPartial ? 'partial' : 'complete',
-        reason: isPartial
-            ? buildPartialReason(failedFiles, skippedFiles, scan.unresolvedCandidates, discoveryError)
-            : undefined,
-        failedFiles: failedFiles.length > 0 ? failedFiles : undefined,
-        skippedFiles: skippedFiles.length > 0 ? skippedFiles : undefined,
-        unresolvedCandidates: scan.unresolvedCandidates.length > 0 ? scan.unresolvedCandidates : undefined,
-        symbolScope: 'class'
+        result: {
+            locations,
+            status: isPartial ? 'partial' : 'complete',
+            reason: isPartial
+                ? buildPartialReason(failedFiles, skippedFiles, scan.unresolvedCandidates, discoveryError)
+                : undefined,
+            failedFiles: failedFiles.length > 0 ? failedFiles : undefined,
+            skippedFiles: skippedFiles.length > 0 ? skippedFiles : undefined,
+            unresolvedCandidates: scan.unresolvedCandidates.length > 0 ? scan.unresolvedCandidates : undefined,
+            symbolScope: 'class'
+        },
+        nonIdentifierMatches: scan.nonIdentifierMatches.length > 0 ? scan.nonIdentifierMatches : undefined,
+        matchedSites: scan.matchedSites.length > 0 ? scan.matchedSites : undefined
     }
 }
 
@@ -5307,10 +6678,12 @@ async function tryRunLocalClassSearch (
     // and no other file can legally belong to this class.
     if (initialTarget.classDefFolder == null) {
         const snapshot = captureWorkspaceAnalysisSnapshot(deps, { includeContentHashes })
+        const fin = finalizeTargetOnlyResultDetailed(initialTarget, includeDeclaration, canonicalUri, position, deps)
         return {
-            result: finalizeTargetOnlyResult(initialTarget, includeDeclaration, canonicalUri, position, deps),
+            result: fin.result,
             target: initialTarget,
-            snapshot
+            snapshot,
+            nonIdentifierMatches: fin.nonIdentifierMatches
         }
     }
 
@@ -5345,7 +6718,8 @@ async function tryRunLocalClassSearch (
             position,
             deps.fileInfoIndex,
             deps.documentManager,
-            deps.requestType
+            deps.requestType,
+            deps.inheritNestedImports !== false
         )
 
         if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
@@ -5356,17 +6730,21 @@ async function tryRunLocalClassSearch (
             if (resolveClassFolderErrorState(refreshed.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing') {
                 continue
             }
+            const lc = buildLocalClassResultDetailed(refreshed, includeDeclaration, deps, wsState)
             return {
-                result: buildLocalClassResult(refreshed, includeDeclaration, deps, wsState),
+                result: lc.result,
                 target: refreshed,
-                snapshot
+                snapshot,
+                nonIdentifierMatches: lc.nonIdentifierMatches
             }
         }
         if (refreshed.kind === 'none' || refreshed.kind === 'local_file' || refreshed.kind === 'unsupported') {
+            const fin = finalizeTargetOnlyResultDetailed(refreshed, includeDeclaration, canonicalUri, position, deps)
             return {
-                result: finalizeTargetOnlyResult(refreshed, includeDeclaration, canonicalUri, position, deps),
+                result: fin.result,
                 target: refreshed,
-                snapshot
+                snapshot,
+                nonIdentifierMatches: fin.nonIdentifierMatches
             }
         }
         return null
@@ -5427,7 +6805,8 @@ async function tryRunPrivateStaticMethodSearch (
             position,
             deps.fileInfoIndex,
             deps.documentManager,
-            deps.requestType
+            deps.requestType,
+            deps.inheritNestedImports !== false
         )
 
         if (refreshed.kind !== 'private_static_method') {
@@ -5435,27 +6814,31 @@ async function tryRunPrivateStaticMethodSearch (
                 continue
             }
             if (refreshed.kind === 'none' || refreshed.kind === 'local_file' || refreshed.kind === 'unsupported') {
+                const fin = finalizeTargetOnlyResultDetailed(refreshed, includeDeclaration, canonicalUri, position, deps)
                 return {
-                    result: finalizeTargetOnlyResult(refreshed, includeDeclaration, canonicalUri, position, deps),
+                    result: fin.result,
                     target: refreshed,
-                    snapshot
+                    snapshot,
+                    nonIdentifierMatches: fin.nonIdentifierMatches
                 }
             }
             if (refreshed.kind === 'local_class') {
                 if (resolveClassFolderErrorState(refreshed.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing') {
                     continue
                 }
+                const lc = buildLocalClassResultDetailed(refreshed, includeDeclaration, deps, wsState)
                 return {
-                    result: buildLocalClassResult(refreshed, includeDeclaration, deps, wsState),
+                    result: lc.result,
                     target: refreshed,
-                    snapshot
+                    snapshot,
+                    nonIdentifierMatches: lc.nonIdentifierMatches
                 }
             }
             return null
         }
 
         // 6. Scan class contributions and detect any failed/skipped @Class siblings
-        const result = await executePrivateStaticMethodSearch(refreshed, includeDeclaration, deps, wsState)
+        const privateOutcome = await executePrivateStaticMethodSearchDetailed(refreshed, includeDeclaration, deps, wsState)
 
         // 7. Validate consistency snapshot and ensure no indexing pass started mid-query
         if (
@@ -5466,9 +6849,11 @@ async function tryRunPrivateStaticMethodSearch (
         }
 
         return {
-            result,
+            result: privateOutcome.result,
             target: refreshed,
-            snapshot
+            snapshot,
+            nonIdentifierMatches: privateOutcome.nonIdentifierMatches,
+            matchedSites: privateOutcome.matchedSites
         }
     }
 
@@ -5492,7 +6877,8 @@ export async function resolveTargetDescriptor (
         position,
         deps.fileInfoIndex,
         deps.documentManager,
-        deps.requestType
+        deps.requestType,
+        deps.inheritNestedImports !== false
     )
     if (localInspection.kind !== 'external_usage') {
         return localInspection
@@ -5537,7 +6923,8 @@ export async function findCrossFileReferencesDetailed (
         position,
         deps.fileInfoIndex,
         deps.documentManager,
-        deps.requestType
+        deps.requestType,
+        deps.inheritNestedImports !== false
     )
 
     if (
@@ -5656,20 +7043,26 @@ export async function findCrossFileReferencesDetailed (
             }
         }
 
-        const snapshot = captureWorkspaceAnalysisSnapshot(deps, { includeContentHashes })
+        const snapshot = captureWorkspaceAnalysisSnapshot(deps, {
+            includeContentHashes,
+            scannedFileKeys: includeContentHashes ? workspaceKeysForCallerCheck : undefined
+        })
+        const fin = finalizeTargetOnlyResultDetailed(
+            initialInspection,
+            includeDeclaration,
+            canonicalUri,
+            position,
+            deps,
+            workspaceKeysForCallerCheck,
+            callerWorkspaceCoverage
+        )
         reportTelemetry(deps.requestType)
         return {
-            result: finalizeTargetOnlyResult(
-                initialInspection,
-                includeDeclaration,
-                canonicalUri,
-                position,
-                deps,
-                workspaceKeysForCallerCheck,
-                callerWorkspaceCoverage
-            ),
+            result: fin.result,
             target: initialInspection,
-            snapshot
+            snapshot,
+            effectiveEligibleKeys: workspaceKeysForCallerCheck,
+            nonIdentifierMatches: fin.nonIdentifierMatches
         }
     }
 
@@ -5846,20 +7239,22 @@ export async function findCrossFileReferencesDetailed (
                     }
                 }
             }
+            const fin = finalizeTargetOnlyResultDetailed(
+                target,
+                includeDeclaration,
+                canonicalUri,
+                position,
+                deps,
+                effectiveEligibleKeys,
+                localCoverage
+            )
             reportTelemetry(deps.requestType)
             return {
-                result: finalizeTargetOnlyResult(
-                    target,
-                    includeDeclaration,
-                    canonicalUri,
-                    position,
-                    deps,
-                    effectiveEligibleKeys,
-                    localCoverage
-                ),
+                result: fin.result,
                 target,
                 snapshot,
-                effectiveEligibleKeys
+                effectiveEligibleKeys,
+                nonIdentifierMatches: fin.nonIdentifierMatches
             }
         }
 
@@ -5870,12 +7265,14 @@ export async function findCrossFileReferencesDetailed (
             ) {
                 continue
             }
+            const lc = buildLocalClassResultDetailed(target, includeDeclaration, deps, wsState)
             reportTelemetry(deps.requestType)
             return {
-                result: buildLocalClassResult(target, includeDeclaration, deps, wsState),
+                result: lc.result,
                 target,
                 snapshot,
-                effectiveEligibleKeys
+                effectiveEligibleKeys,
+                nonIdentifierMatches: lc.nonIdentifierMatches
             }
         }
 
@@ -5890,7 +7287,7 @@ export async function findCrossFileReferencesDetailed (
                 includeContentHashes,
                 scannedFileKeys: includeContentHashes ? effectiveEligibleKeys : undefined
             })
-            const privateResult = await executePrivateStaticMethodSearch(target, includeDeclaration, deps, wsState)
+            const privateOutcome = await executePrivateStaticMethodSearchDetailed(target, includeDeclaration, deps, wsState)
             if (
                 !isWorkspaceAnalysisSnapshotUnchanged(classSnapshot, deps) ||
                 resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing'
@@ -5899,10 +7296,12 @@ export async function findCrossFileReferencesDetailed (
             }
             reportTelemetry(deps.requestType)
             return {
-                result: privateResult,
+                result: privateOutcome.result,
                 target,
                 snapshot: classSnapshot,
-                effectiveEligibleKeys
+                effectiveEligibleKeys,
+                nonIdentifierMatches: privateOutcome.nonIdentifierMatches,
+                matchedSites: privateOutcome.matchedSites
             }
         }
 
@@ -5948,7 +7347,12 @@ export async function findCrossFileReferencesDetailed (
                     effectiveEligibleKeys
                 )
             }
-            staticInheritance = computeStaticInheritanceContext(target, hierarchy)
+            staticInheritance = computeStaticInheritanceContext(
+                target,
+                hierarchy,
+                deps.fileInfoIndex,
+                deps.documentManager
+            )
         }
 
         // 8. Scan all eligible workspace files with recovery parsers + Passes 1-5 + PathResolver
@@ -6020,7 +7424,9 @@ export async function findCrossFileReferencesDetailed (
             target,
             snapshot,
             effectiveEligibleKeys,
-            hierarchy
+            hierarchy,
+            nonIdentifierMatches: scan.nonIdentifierMatches.length > 0 ? scan.nonIdentifierMatches : undefined,
+            matchedSites: scan.matchedSites.length > 0 ? scan.matchedSites : undefined
         }
     }
 

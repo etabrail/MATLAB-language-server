@@ -78,6 +78,7 @@ export interface MutationPlanManagerDependencies {
     readonly pathSynchronizer: PathSynchronizer
     readonly pathResolver: PathResolver
     readonly externalMetadataProvider?: ExternalClassMetadataProvider & { invalidateCache?: () => void }
+    readonly renameEnvProvider?: { invalidatePathCache?: () => void }
     readonly workspaceIndexTimeoutMs?: number
 }
 
@@ -86,6 +87,20 @@ export interface ExpectedClassFolderTree {
     readonly rootUri: string
     readonly allowedFileFsPath: string
     readonly expectedEmptySubdirUris: readonly string[]
+}
+
+export interface ExpectedRenamedDirTree {
+    readonly rootFsPath: string
+    readonly rootUri: string
+    readonly expectedFileHashesByKey: ReadonlyMap<string, string>
+    readonly expectedSubdirKeys: ReadonlySet<string>
+}
+
+export interface ExpectedAbsentDestination {
+    readonly uri: string
+    readonly fsPath: string
+    /** Present only for case-only renames on case-insensitive volumes where destination aliases source. */
+    readonly caseOnlySourceFsPath?: string
 }
 
 interface PlanOpenFileRecord {
@@ -118,6 +133,8 @@ interface StoredMutationPlan {
     readonly declaredPlanningKeys: ReadonlySet<string>
     readonly declaredPlanningUris: readonly string[]
     readonly expectedClassFolderTrees: readonly ExpectedClassFolderTree[]
+    readonly expectedRenamedDirTrees: readonly ExpectedRenamedDirTree[]
+    readonly expectedAbsentDestinations: readonly ExpectedAbsentDestination[]
     readonly workspaceEpoch: number
     readonly mutationEpoch: number
     readonly indexContentRevision: number
@@ -363,6 +380,203 @@ async function verifyExpectedClassFolderTree (
     return { ok: true }
 }
 
+function isCaseOnlyRenamePair (oldFsPath: string, newFsPath: string): boolean {
+    const normOld = normalizeFileSystemPath(oldFsPath)
+    const normNew = normalizeFileSystemPath(newFsPath)
+    const oldDir = path.dirname(normOld)
+    const newDir = path.dirname(normNew)
+    const oldBase = path.basename(normOld)
+    const newBase = path.basename(normNew)
+    const sameParent = process.platform === 'win32'
+        ? oldDir.toLowerCase() === newDir.toLowerCase()
+        : oldDir === newDir
+    return sameParent && oldBase !== newBase && oldBase.toLowerCase() === newBase.toLowerCase()
+}
+
+async function captureRenamedDirTreeSnapshot (
+    dirUri: string,
+    dirFsPath: string,
+    openFileRecords: ReadonlyMap<string, PlanOpenFileRecord>,
+    closedFileHashes: ReadonlyMap<string, string>
+): Promise<{ ok: true, tree: ExpectedRenamedDirTree, fileHashesByUri: Array<{ uri: string, sha256: string }> } | { ok: false }> {
+    const normalizedRoot = normalizeFileSystemPath(dirFsPath)
+    let rootLstat
+    try {
+        rootLstat = await fs.lstat(normalizedRoot)
+    } catch {
+        return { ok: false }
+    }
+    if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+        return { ok: false }
+    }
+
+    const expectedFileHashesByKey = new Map<string, string>()
+    const expectedSubdirKeys = new Set<string>()
+    const fileHashesByUri: Array<{ uri: string, sha256: string }> = []
+    let entryCount = 0
+
+    const walk = async (curDir: string): Promise<boolean> => {
+        let entries
+        try {
+            entries = await fs.readdir(curDir, { withFileTypes: true })
+        } catch {
+            return false
+        }
+        for (const entry of entries) {
+            entryCount += 1
+            if (entryCount > MAX_CLASS_TREE_SEAL_ENTRIES || entry.isSymbolicLink()) {
+                return false
+            }
+            const childPath = joinNormalizedPath(curDir, entry.name)
+            const childUri = toCanonicalFileUri(childPath)
+            const childKey = canonicalFileKey(childUri)
+            if (entry.isDirectory()) {
+                expectedSubdirKeys.add(childKey)
+                if (!(await walk(childPath))) {
+                    return false
+                }
+            } else if (entry.isFile()) {
+                let sha256: string | undefined
+                const openRec = openFileRecords.get(childKey)
+                if (openRec != null) {
+                    sha256 = (openRec.planningDiskMatchesBuffer && openRec.planningDiskRawSha256 != null)
+                        ? openRec.planningDiskRawSha256
+                        : openRec.openRawSha256
+                } else {
+                    sha256 = closedFileHashes.get(childKey)
+                }
+                if (sha256 == null) {
+                    try {
+                        const diskInfo = await readFileRawSha256Strict(childPath)
+                        if (diskInfo.status !== 'ok') {
+                            return false
+                        }
+                        sha256 = diskInfo.rawSha256
+                    } catch {
+                        return false
+                    }
+                }
+                expectedFileHashesByKey.set(childKey, sha256)
+                fileHashesByUri.push({ uri: childUri, sha256 })
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    if (!(await walk(normalizedRoot))) {
+        return { ok: false }
+    }
+
+    return {
+        ok: true,
+        tree: {
+            rootFsPath: normalizedRoot,
+            rootUri: toCanonicalFileUri(dirUri),
+            expectedFileHashesByKey,
+            expectedSubdirKeys
+        },
+        fileHashesByUri
+    }
+}
+
+async function verifyExpectedRenamedDirTree (
+    tree: ExpectedRenamedDirTree,
+    openKeys: ReadonlySet<string>
+): Promise<{ ok: true } | { ok: false, reason: string }> {
+    const normalizedRoot = normalizeFileSystemPath(tree.rootFsPath)
+    let rootLstat
+    try {
+        rootLstat = await fs.lstat(normalizedRoot)
+    } catch (err: unknown) {
+        if (isMissingFsError(err)) {
+            return { ok: false, reason: `Renamed directory "${tree.rootUri}" no longer exists on disk.` }
+        }
+        throw new ResponseError(
+            ErrorCodes.InternalError,
+            `Failed to inspect renamed directory "${normalizedRoot}": ${String(err)}`
+        )
+    }
+    if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+        return { ok: false, reason: `Renamed directory "${tree.rootUri}" is a symbolic link or not a directory.` }
+    }
+
+    const foundFileKeys = new Set<string>()
+    const foundSubdirKeys = new Set<string>()
+    let entryCount = 0
+
+    const walk = async (curDir: string): Promise<string | null> => {
+        let entries
+        try {
+            entries = await fs.readdir(curDir, { withFileTypes: true })
+        } catch (err: unknown) {
+            if (isMissingFsError(err)) {
+                return `Subdirectory "${curDir}" disappeared inside renamed directory.`
+            }
+            throw new ResponseError(
+                ErrorCodes.InternalError,
+                `Failed to enumerate renamed directory "${curDir}": ${String(err)}`
+            )
+        }
+        for (const entry of entries) {
+            entryCount += 1
+            if (entryCount > MAX_CLASS_TREE_SEAL_ENTRIES) {
+                return `Renamed directory "${tree.rootUri}" exceeds maximum verifiable entry count.`
+            }
+            if (entry.isSymbolicLink()) {
+                return `Renamed directory "${tree.rootUri}" now contains symbolic link "${entry.name}".`
+            }
+            const childPath = joinNormalizedPath(curDir, entry.name)
+            const childKey = canonicalFileKey(childPath)
+            if (entry.isDirectory()) {
+                foundSubdirKeys.add(childKey)
+                const subErr = await walk(childPath)
+                if (subErr != null) {
+                    return subErr
+                }
+            } else if (entry.isFile()) {
+                foundFileKeys.add(childKey)
+                const expectedHash = tree.expectedFileHashesByKey.get(childKey)
+                if (expectedHash == null) {
+                    return `Renamed directory "${tree.rootUri}" now contains unexpected file "${path.relative(normalizedRoot, childPath)}".`
+                }
+                if (!openKeys.has(childKey)) {
+                    const diskInfo = await readFileRawSha256Strict(childPath)
+                    if (diskInfo.status !== 'ok' || diskInfo.rawSha256 !== expectedHash) {
+                        return `File "${path.relative(normalizedRoot, childPath)}" inside renamed directory "${tree.rootUri}" changed on disk.`
+                    }
+                }
+            } else {
+                return `Renamed directory "${tree.rootUri}" now contains non-regular entry "${entry.name}".`
+            }
+        }
+        return null
+    }
+
+    const walkErr = await walk(normalizedRoot)
+    if (walkErr != null) {
+        return { ok: false, reason: walkErr }
+    }
+    if (foundFileKeys.size !== tree.expectedFileHashesByKey.size) {
+        return { ok: false, reason: `File set inside renamed directory "${tree.rootUri}" changed since planning.` }
+    }
+    for (const k of tree.expectedFileHashesByKey.keys()) {
+        if (!foundFileKeys.has(k)) {
+            return { ok: false, reason: `Expected file missing inside renamed directory "${tree.rootUri}".` }
+        }
+    }
+    if (foundSubdirKeys.size !== tree.expectedSubdirKeys.size) {
+        return { ok: false, reason: `Subdirectory set inside renamed directory "${tree.rootUri}" changed since planning.` }
+    }
+    for (const k of tree.expectedSubdirKeys) {
+        if (!foundSubdirKeys.has(k)) {
+            return { ok: false, reason: `Expected subdirectory changed inside renamed directory "${tree.rootUri}".` }
+        }
+    }
+    return { ok: true }
+}
+
 /**
  * Manages server-side immutable mutation plans, close-and-settle freshness sealing
  * (`matlab/validatePlanFreshness`), and post-mutation synchronization barriers
@@ -496,10 +710,101 @@ export default class MutationPlanManager {
             closedFileHashes.set(key, hash)
         }
 
-        // Compute touchedFileHashes (exact expected raw-byte SHA-256 on disk for every existing touched file).
+        // Compute touchedFileHashes (exact expected raw-byte SHA-256 on disk for every existing touched file,
+        // including every regular file inside any renamed directory such as `@OldClass/`).
         const touchedFileHashes: Record<string, string> = {}
+        const expectedRenamedDirTrees: ExpectedRenamedDirTree[] = []
+        const expectedAbsentDestinations: ExpectedAbsentDestination[] = []
+        const seenAbsentDestKeys = new Set<string>()
+        const renameDirKeys = new Set<string>()
+
+        if (Array.isArray(workspaceEdit.documentChanges)) {
+            for (const change of workspaceEdit.documentChanges) {
+                if (!isRenameFile(change)) {
+                    continue
+                }
+                const oldUri = toCanonicalFileUri(change.oldUri)
+                const newUri = toCanonicalFileUri(change.newUri)
+                const oldFsPath = tryGetNormalizedFsPath(oldUri)
+                const newFsPath = tryGetNormalizedFsPath(newUri)
+                if (oldFsPath == null || newFsPath == null) {
+                    return null
+                }
+                let oldLstat
+                try {
+                    oldLstat = await fs.lstat(oldFsPath)
+                    if (oldLstat.isSymbolicLink()) {
+                        return null
+                    }
+                } catch {
+                    return null
+                }
+                const isDir = oldLstat.isDirectory()
+                if (change.options?.overwrite !== true) {
+                    const normOldFs = normalizeFileSystemPath(oldFsPath)
+                    const normNewFs = normalizeFileSystemPath(newFsPath)
+                    let caseOnlySourceFsPath: string | undefined
+                    if (isCaseOnlyRenamePair(normOldFs, normNewFs)) {
+                        const parentDir = path.dirname(normOldFs)
+                        const oldBase = path.basename(normOldFs)
+                        const newBase = path.basename(normNewFs)
+                        try {
+                            const dirEntries = await fs.readdir(parentDir)
+                            if (!dirEntries.includes(oldBase) || dirEntries.includes(newBase)) {
+                                return null
+                            }
+                        } catch {
+                            return null
+                        }
+                        try {
+                            const destLstat = await fs.lstat(normNewFs)
+                            const isSameEntity =
+                                !destLstat.isSymbolicLink() &&
+                                destLstat.dev === oldLstat.dev &&
+                                destLstat.ino === oldLstat.ino &&
+                                (isDir || oldLstat.nlink <= 1)
+                            if (!isSameEntity) {
+                                return null
+                            }
+                            caseOnlySourceFsPath = normOldFs
+                        } catch (err: unknown) {
+                            if (!isMissingFsError(err)) {
+                                return null
+                            }
+                            // Case-sensitive volume: destination does not exist now and must remain absent!
+                        }
+                    }
+                    if (!seenAbsentDestKeys.has(normNewFs)) {
+                        seenAbsentDestKeys.add(normNewFs)
+                        expectedAbsentDestinations.push({
+                            uri: newUri,
+                            fsPath: normNewFs,
+                            ...(caseOnlySourceFsPath != null ? { caseOnlySourceFsPath } : {})
+                        })
+                    }
+                }
+                if (isDir) {
+                    const dirKey = canonicalFileKey(oldUri)
+                    if (!renameDirKeys.has(dirKey)) {
+                        renameDirKeys.add(dirKey)
+                        const snap = await captureRenamedDirTreeSnapshot(oldUri, oldFsPath, openFileRecords, closedFileHashes)
+                        if (!snap.ok) {
+                            return null
+                        }
+                        expectedRenamedDirTrees.push(snap.tree)
+                        for (const item of snap.fileHashesByUri) {
+                            touchedFileHashes[item.uri] = item.sha256
+                        }
+                    }
+                }
+            }
+        }
+
         for (const uri of collectTouchedSourceFileUris(workspaceEdit)) {
             const key = canonicalFileKey(uri)
+            if (touchedFileHashes[uri] != null) {
+                continue
+            }
             const fsPath = tryGetNormalizedFsPath(uri)
             if (fsPath != null) {
                 let isDir = false
@@ -590,6 +895,8 @@ export default class MutationPlanManager {
             declaredPlanningKeys,
             declaredPlanningUris: openedForPlanningUris,
             expectedClassFolderTrees: input.expectedClassFolderTrees ?? [],
+            expectedRenamedDirTrees,
+            expectedAbsentDestinations,
             workspaceEpoch: snapshot.workspaceEpoch,
             mutationEpoch: snapshot.mutationEpoch,
             indexContentRevision: snapshot.indexContentRevision,
@@ -1093,6 +1400,85 @@ export default class MutationPlanManager {
             }
         }
 
+        // 6c. Re-verify complete filesystem tree for any renamed directory (e.g. `@OldClass`)
+        //     and verify non-case-only RenameFile destinations still do not exist on disk.
+        const openKeySet = new Set<string>(currentOpenByKey.keys())
+        for (const renamedTree of plan.expectedRenamedDirTrees) {
+            const treeCheck = await verifyExpectedRenamedDirTree(renamedTree, openKeySet)
+            if (!treeCheck.ok) {
+                return {
+                    fresh: false,
+                    reason: treeCheck.reason,
+                    staleUris: [renamedTree.rootUri]
+                }
+            }
+        }
+        for (const dest of plan.expectedAbsentDestinations) {
+            try {
+                const destLstat = await fs.lstat(dest.fsPath)
+                if (dest.caseOnlySourceFsPath != null) {
+                    const parentDir = path.dirname(dest.caseOnlySourceFsPath)
+                    const oldBase = path.basename(dest.caseOnlySourceFsPath)
+                    const newBase = path.basename(dest.fsPath)
+                    let dirEntries: string[]
+                    try {
+                        dirEntries = await fs.readdir(parentDir)
+                    } catch {
+                        return {
+                            fresh: false,
+                            reason: `Case-only rename parent directory "${parentDir}" is no longer accessible.`,
+                            staleUris: [dest.uri]
+                        }
+                    }
+                    if (!dirEntries.includes(oldBase) || dirEntries.includes(newBase)) {
+                        return {
+                            fresh: false,
+                            reason: `Case-only rename target "${dest.uri}" changed on disk after planning.`,
+                            staleUris: [dest.uri]
+                        }
+                    }
+                    let srcLstat
+                    try {
+                        srcLstat = await fs.lstat(dest.caseOnlySourceFsPath)
+                    } catch {
+                        return {
+                            fresh: false,
+                            reason: `Case-only rename source "${dest.caseOnlySourceFsPath}" disappeared after planning.`,
+                            staleUris: [dest.uri]
+                        }
+                    }
+                    const stillSamePhysicalEntity =
+                        !destLstat.isSymbolicLink() &&
+                        !srcLstat.isSymbolicLink() &&
+                        destLstat.dev === srcLstat.dev &&
+                        destLstat.ino === srcLstat.ino &&
+                        (srcLstat.isDirectory() || srcLstat.nlink <= 1)
+                    if (stillSamePhysicalEntity) {
+                        continue
+                    }
+                }
+                return {
+                    fresh: false,
+                    reason: `Rename destination "${dest.uri}" appeared on disk after planning.`,
+                    staleUris: [dest.uri]
+                }
+            } catch (err: unknown) {
+                if (!isMissingFsError(err)) {
+                    throw new ResponseError(
+                        ErrorCodes.InternalError,
+                        `Failed to inspect rename destination "${dest.fsPath}": ${String(err)}`
+                    )
+                }
+                if (dest.caseOnlySourceFsPath != null) {
+                    return {
+                        fresh: false,
+                        reason: `Case-only rename source "${dest.caseOnlySourceFsPath}" disappeared after planning.`,
+                        staleUris: [dest.uri]
+                    }
+                }
+            }
+        }
+
         // 7. POST-SCAN RE-VERIFICATION: re-verify remaining-open docs' buffers & disk state
         //    (closing the mid-scan TOCTOU), workspace root realpaths, and all LSP/path/index epochs!
         const postScanOpenCheck = await verifyOpenBuffersAndDisk()
@@ -1426,9 +1812,10 @@ export default class MutationPlanManager {
                 reason: `Post-mutation synchronization failed: ${msg}`
             }
         } finally {
-            // Always invalidate resolver & external-metadata caches even when steps before runRehash fail!
+            // Always invalidate resolver, external-metadata, & rename-collision caches even when steps before runRehash fail!
             this.deps.pathResolver.invalidateCache()
             this.deps.externalMetadataProvider?.invalidateCache?.()
+            this.deps.renameEnvProvider?.invalidatePathCache?.()
         }
     }
 }

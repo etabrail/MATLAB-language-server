@@ -20,6 +20,7 @@ import Logger from '../../../src/logging/Logger'
 import NotificationService from '../../../src/notifications/NotificationService'
 import NavigationSupportProvider from '../../../src/providers/navigation/NavigationSupportProvider'
 import PathResolver from '../../../src/providers/navigation/PathResolver'
+import { RenameEnvironmentInfo, RenameEnvironmentProvider } from '../../../src/refactoring/MatlabRenameEnvironmentService'
 import { canonicalFileKey } from '../../../src/utils/CanonicalUriUtils'
 import { assertDeepStrictEqualIgnoringOrder } from '../../TestUtils'
 import { ErrorCodes, LSPErrorCodes, ResponseError } from 'vscode-languageserver'
@@ -384,6 +385,129 @@ describe('NavigationSupportProvider', () => {
                 async () => { await provider.handleReferencesWithStatusRequest(createReferenceParams(true), documentManager) },
                 (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InternalError
             )
+        })
+
+        it('threads release-aware inheritNestedImports from renameEnvProvider and downgrades to partial when release info is unavailable', async () => {
+            const pkgFUri = 'file:///+pkg/f.m'
+            const callerUri = 'file:///caller.m'
+            const pkgFSrc = 'function y = f()\n    y = 1;\nend\n'
+            const callerSrc = [
+                'function y = caller()',
+                '    import pkg.*',
+                '    y = f();',
+                'end',
+                'function y = f()',
+                '    y = 2;',
+                'end'
+            ].join('\n')
+
+            const pkgFDoc = TextDocument.create(pkgFUri, 'matlab', 1, pkgFSrc)
+            const callerDoc = TextDocument.create(callerUri, 'matlab', 1, callerSrc)
+
+            fileInfoIndex.parseAndStoreCodeInfo(pkgFUri, {
+                package: 'pkg',
+                hasClassInfo: false,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [createRawFunction('f', [0, 13, 0, 14], [0, 0, 2, 3])]
+                }
+            } as unknown as CodeInfo, pkgFSrc)
+
+            const callerFn = createRawFunction('caller', [0, 13, 0, 19], [0, 0, 3, 3])
+            callerFn.functionOrUnboundReferences = [
+                { name: 'import', range: [1, 4, 1, 10], components: [{ name: 'import', range: [1, 4, 1, 10] }] },
+                { name: 'f', range: [2, 8, 2, 9], components: [{ name: 'f', range: [2, 8, 2, 9] }] }
+            ]
+            const localF = createRawFunction('f', [4, 13, 4, 14], [4, 0, 6, 3])
+            localF.isPublic = false
+            fileInfoIndex.parseAndStoreCodeInfo(callerUri, {
+                hasClassInfo: false,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [callerFn, localF]
+                }
+            } as unknown as CodeInfo, callerSrc)
+
+            ;(documentManager.get as sinon.SinonStub).callsFake((u: string) => {
+                if (canonicalFileKey(u) === canonicalFileKey(pkgFUri)) return pkgFDoc
+                if (canonicalFileKey(u) === canonicalFileKey(callerUri)) return callerDoc
+                return undefined
+            })
+            ;(documentManager.all as sinon.SinonStub).returns([pkgFDoc, callerDoc])
+            ;(workspaceIndexer.ensureWorkspaceIndexed as sinon.SinonStub).resolves({
+                state: 'complete',
+                epoch: 1,
+                eligibleFileKeys: new Set([canonicalFileKey(pkgFUri), canonicalFileKey(callerUri)]),
+                failedFiles: [],
+                skippedFiles: []
+            })
+            ;(workspaceIndexer.getState as sinon.SinonStub).returns({
+                state: 'complete',
+                epoch: 1,
+                eligibleFileKeys: new Set([canonicalFileKey(pkgFUri), canonicalFileKey(callerUri)]),
+                failedFiles: [],
+                skippedFiles: []
+            })
+            pathResolver = {
+                getCacheEpoch: () => 1,
+                resolvePathDetailed: async (name: string) => {
+                    if (name === 'pkg.f') {
+                        return { status: 'resolved' as const, uri: pkgFUri, canonicalKey: canonicalFileKey(pkgFUri), fsPath: '/+pkg/f.m' }
+                    }
+                    return { status: 'not_found' as const }
+                }
+            } as unknown as PathResolver
+
+            let currentEnv: RenameEnvironmentInfo | null = {
+                namelengthmax: 63,
+                keywords: new Set(['if', 'end', 'function']),
+                matlabRelease: 'R2019a',
+                isR2019bOrLater: false,
+                isR2026aOrLater: false
+            }
+            const renameEnvProvider: RenameEnvironmentProvider = {
+                getEnvironmentInfo: async () => currentEnv,
+                probeSymbolCollisions: async () => []
+            }
+
+            const releaseAwareProvider = new NavigationSupportProvider(
+                matlabLifecycleManager,
+                fileInfoIndex,
+                {} as Indexer,
+                documentIndexer,
+                pathResolver,
+                workspaceIndexer,
+                pathSynchronizer,
+                undefined,
+                renameEnvProvider
+            )
+
+            // On R2019a, `import pkg.*` beats file-local `f`, so `caller.m:2` IS returned
+            const r19aRefs = await releaseAwareProvider.handleReferencesWithStatusRequest({
+                textDocument: { uri: pkgFUri },
+                position: Position.create(0, 13),
+                context: { includeDeclaration: false }
+            }, documentManager)
+            assert.strictEqual(r19aRefs.status, 'complete')
+            assert.strictEqual(r19aRefs.locations.length, 1)
+            assert.strictEqual(canonicalFileKey(r19aRefs.locations[0].uri), canonicalFileKey(callerUri))
+            assert.strictEqual(r19aRefs.locations[0].range.start.line, 2)
+
+            // When release metadata is unavailable, status MUST downgrade from `complete` to `partial`
+            currentEnv = null
+            const missingEnvRefs = await releaseAwareProvider.handleReferencesWithStatusRequest({
+                textDocument: { uri: pkgFUri },
+                position: Position.create(0, 13),
+                context: { includeDeclaration: true }
+            }, documentManager)
+            assert.strictEqual(missingEnvRefs.status, 'partial')
+            assert.match(missingEnvRefs.reason ?? '', /release/i)
         })
     })
 })

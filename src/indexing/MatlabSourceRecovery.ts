@@ -1352,7 +1352,8 @@ export function parseScopeImports (
     scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
     conditionalBlocks: readonly ConditionalBlockInfo[],
     parentImports?: ScopeImportTable,
-    uri?: string
+    uri?: string,
+    isR2019bOrLater: boolean = true
 ): ScopeImportTable {
     const events: ScopeImportEvent[] = []
     const text = sourceIndex.text
@@ -1627,9 +1628,10 @@ export function parseScopeImports (
         }
     }
 
-    // MATLAB forbids importing an exact symbol with the same alias as a direct nested function
-    // in the same scope (`MATLAB:lang:ImportedFunctionAndNestedFunctionHaveSameName`).
-    if (scope instanceof MatlabFunctionScopeInfo && scope.functionScopes.size > 0) {
+    // On MATLAB R2019b+, importing an exact symbol with the same alias as a direct nested function
+    // in the same scope is forbidden (`MATLAB:lang:ImportedFunctionAndNestedFunctionHaveSameName`).
+    // Pre-R2019b allowed the exact import to shadow the nested function in the outer scope.
+    if (isR2019bOrLater && scope instanceof MatlabFunctionScopeInfo && scope.functionScopes.size > 0) {
         for (const event of events) {
             if (event.kind !== 'import' || event.isInherited) {
                 continue

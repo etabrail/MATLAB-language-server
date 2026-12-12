@@ -1,0 +1,4964 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import assert from 'assert'
+import * as fs from 'fs/promises'
+import * as os from 'os'
+import * as path from 'path'
+import sinon from 'sinon'
+import {
+    ErrorCodes,
+    Position,
+    RenameFile,
+    ResponseError,
+    TextDocumentEdit,
+    TextDocuments
+} from 'vscode-languageserver'
+import { TextDocument } from 'vscode-languageserver-textdocument'
+import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
+import Indexer, { computeRawByteSha256 } from '../../src/indexing/Indexer'
+import DocumentIndexer from '../../src/indexing/DocumentIndexer'
+import WorkspaceIndexer from '../../src/indexing/WorkspaceIndexer'
+import PathSynchronizer from '../../src/lifecycle/PathSynchronizer'
+import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
+import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
+import ConfigurationManager from '../../src/lifecycle/ConfigurationManager'
+import ClientCapabilitiesManager from '../../src/lifecycle/ClientCapabilitiesManager'
+import { ExternalClassMetadataProvider } from '../../src/indexing/ClassHierarchyIndex'
+import MutationPlanManager from '../../src/refactoring/MutationPlanManager'
+import RenameSymbolProvider, { RenameWithStatusResult } from '../../src/providers/rename/RenameSymbolProvider'
+import MatlabRenameEnvironmentService, {
+    RenameEnvironmentInfo,
+    RenameEnvironmentProvider,
+    SymbolCollisionProbeRequest,
+    SymbolCollisionProbeResult
+} from '../../src/refactoring/MatlabRenameEnvironmentService'
+import {
+    canonicalFileKey,
+    normalizeMatlabSourceText,
+    toCanonicalFileUri,
+    tryGetNormalizedFsPath
+} from '../../src/utils/CanonicalUriUtils'
+import ClientConnection from '../../src/ClientConnection'
+import getMockConnection from '../mocks/Connection.mock'
+
+type RawRange = [number, number, number, number]
+
+function makeRef (line: number, startChar: number, expr: string): any {
+    const parts = expr.split('.')
+    const components: any[] = []
+    let cur = startChar
+    for (const part of parts) {
+        components.push({
+            name: part,
+            range: [line, cur, line, cur + part.length]
+        })
+        cur += part.length + 1
+    }
+    return {
+        name: expr,
+        range: [line, startChar, line, startChar + expr.length],
+        components
+    }
+}
+
+function makeFn (
+    name: string,
+    declRange: RawRange,
+    bodyRange: RawRange,
+    opts: {
+        isPublic?: boolean
+        isConstructor?: boolean
+        isStaticMethod?: boolean
+        isPrototype?: boolean
+        inputArgs?: string[]
+        outputArgs?: string[]
+        variableDefinitions?: any[]
+        variableReferences?: any[]
+        functionOrUnboundReferences?: any[]
+        globals?: string[]
+        nestedScopes?: any[]
+    } = {}
+): any {
+    return {
+        declarationNameId: { name, range: declRange },
+        range: bodyRange,
+        isPublic: opts.isPublic ?? true,
+        isConstructor: opts.isConstructor ?? false,
+        isStaticMethod: opts.isStaticMethod ?? false,
+        isPrototype: opts.isPrototype ?? false,
+        inputArgs: opts.inputArgs ?? [],
+        outputArgs: opts.outputArgs ?? [],
+        variableDefinitions: opts.variableDefinitions ?? [],
+        variableReferences: opts.variableReferences ?? [],
+        functionOrUnboundReferences: opts.functionOrUnboundReferences ?? [],
+        argumentsBlocks: [],
+        globals: opts.globals ?? [],
+        nestedScopes: opts.nestedScopes ?? []
+    }
+}
+
+function makeCodeInfo (partial: Partial<CodeInfo>): CodeInfo {
+    return {
+        package: partial.package ?? '',
+        sections: partial.sections ?? [],
+        classReferences: partial.classReferences ?? [],
+        conditionalBlocks: partial.conditionalBlocks ?? [],
+        hasClassInfo: partial.hasClassInfo ?? false,
+        classDefFolder: partial.classDefFolder,
+        globalScope: partial.globalScope ?? {
+            variableDefinitions: [],
+            variableReferences: [],
+            functionOrUnboundReferences: [],
+            globals: [],
+            functionScopes: []
+        }
+    }
+}
+
+const DEFAULT_MATLAB_KEYWORDS = new Set([
+    'break', 'case', 'catch', 'classdef', 'continue', 'else', 'elseif', 'end',
+    'for', 'function', 'global', 'if', 'otherwise', 'parfor', 'persistent',
+    'return', 'spmd', 'switch', 'try', 'while'
+])
+
+interface RenameTestHarness {
+    readonly rootDir: string
+    readonly rootUri: string
+    readonly fileInfoIndex: FileInfoIndex
+    readonly eligibleFileKeys: Set<string>
+    readonly documentManager: TextDocuments<TextDocument>
+    readonly openDocs: Map<string, TextDocument>
+    readonly resolveMap: Map<string, PathResolutionResult>
+    readonly externalMetaMap: Map<string, any>
+    readonly envInfo: { value: RenameEnvironmentInfo }
+    readonly probeHandler: { fn: (req: SymbolCollisionProbeRequest) => SymbolCollisionProbeResult }
+    readonly mutationPlanManager: MutationPlanManager
+    readonly renameProvider: RenameSymbolProvider
+    readonly addDiskFile: (relPath: string, rawContent: string, codeInfo: CodeInfo) => Promise<string>
+    readonly addRawDiskFile: (relPath: string, rawContent: string) => Promise<string>
+    readonly openDoc: (uri: string, overrideText?: string, version?: number) => Promise<TextDocument>
+    readonly closeDoc: (uri: string) => Promise<void>
+    readonly renameWithStatus: (uri: string, line: number, character: number, newName: string) => Promise<RenameWithStatusResult>
+    readonly cleanup: () => Promise<void>
+}
+
+async function createRenameHarness (): Promise<RenameTestHarness> {
+    const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mls-rename-'))
+    const rootUri = toCanonicalFileUri(rootDir)
+    const fileInfoIndex = new FileInfoIndex()
+    const openDocs = new Map<string, TextDocument>()
+    const eligibleKeys = new Set<string>()
+    const diskCodeInfoByKey = new Map<string, CodeInfo>()
+    const resolveMap = new Map<string, PathResolutionResult>()
+    const externalMetaMap = new Map<string, any>()
+
+    const envInfo = {
+        value: {
+            namelengthmax: 63,
+            keywords: DEFAULT_MATLAB_KEYWORDS,
+            matlabRelease: 'R2026b',
+            isR2019bOrLater: true,
+            isR2026aOrLater: true
+        } as RenameEnvironmentInfo
+    }
+
+    const probeHandler = {
+        fn: (req: SymbolCollisionProbeRequest): SymbolCollisionProbeResult => ({
+            candidate: req.candidate,
+            contextDir: req.contextDir,
+            entries: [],
+            isBuiltin: false,
+            existCode: 0,
+            hasLoadedSimulinkModel: false
+        })
+    }
+
+    let wsEpoch = 1
+    let mutEpoch = 1
+    let pathEpoch = 1
+    let resolverCacheEpoch = 1
+
+    const documentManager = {
+        get: (u: string) => openDocs.get(canonicalFileKey(u)),
+        all: () => Array.from(openDocs.values())
+    } as unknown as TextDocuments<TextDocument>
+
+    const realIndexer = new Indexer({} as any, { isReady: () => true } as any, fileInfoIndex)
+    const indexer = {
+        discoverMFiles: async (roots: string[], matcher: any, opts?: any) => await realIndexer.discoverMFiles(roots, matcher, opts),
+        indexDocument: async () => undefined,
+        indexFileFromDisk: async (uri: string) => {
+            const key = canonicalFileKey(uri)
+            const fsPath = tryGetNormalizedFsPath(uri)
+            if (fsPath == null) {
+                return { status: 'error', errorInfo: 'Invalid URI.' }
+            }
+            try {
+                const buf = await fs.readFile(fsPath)
+                const rawHash = computeRawByteSha256(buf)
+                const normText = normalizeMatlabSourceText(buf.toString('utf8'))
+                const ci = diskCodeInfoByKey.get(key)
+                if (ci != null) {
+                    const tok = fileInfoIndex.beginDiskIndex(uri)
+                    if (tok != null) {
+                        fileInfoIndex.commitCodeInfo(uri, ci, tok, normText, rawHash)
+                    }
+                    return { status: 'ok' }
+                }
+                return { status: 'error', errorInfo: 'No mock CodeInfo registered.' }
+            } catch {
+                fileInfoIndex.deleteFile(uri)
+                eligibleKeys.delete(key)
+                return { status: 'deleted' }
+            }
+        }
+    } as unknown as Indexer
+
+    const documentIndexer = {
+        ensureDocumentIndexIsUpdated: async () => true,
+        ensureAllOpenDocumentsIndexed: async () => true,
+        awaitCloseReindexForUris: async () => undefined
+    } as unknown as DocumentIndexer
+
+    const workspaceIndexer = {
+        getState: () => ({
+            state: 'complete' as const,
+            epoch: wsEpoch,
+            mutationEpoch: mutEpoch,
+            eligibleFileKeys: new Set(eligibleKeys),
+            failedFiles: [],
+            skippedFiles: []
+        }),
+        getMutationEpoch: () => mutEpoch,
+        getWorkspaceFolderUris: () => [rootUri],
+        ensureWorkspaceIndexed: async () => ({
+            state: 'complete' as const,
+            epoch: wsEpoch,
+            mutationEpoch: mutEpoch,
+            eligibleFileKeys: new Set(eligibleKeys),
+            failedFiles: [],
+            skippedFiles: []
+        }),
+        ensureClassFolderReady: async () => undefined,
+        getClassFolderErrorState: () => ({ status: 'ok' as const }),
+        isUriEligibleForWorkspace: () => true,
+        awaitPendingMutations: async () => undefined,
+        syncChangedUrisFromDisk: async () => {
+            wsEpoch += 1
+            mutEpoch += 1
+        }
+    } as unknown as WorkspaceIndexer
+
+    const pathSynchronizer = {
+        getPathEpoch: () => pathEpoch,
+        ensurePathReady: async () => pathEpoch,
+        getOrderedActivePaths: async () => [rootDir],
+        runRehash: async () => {
+            pathEpoch += 1
+            return pathEpoch
+        }
+    } as unknown as PathSynchronizer
+
+    const pathResolver = {
+        getCacheEpoch: () => resolverCacheEpoch,
+        invalidateCache: () => { resolverCacheEpoch += 1 },
+        resolveNameToPathWithStatus: async (name: string) => {
+            return resolveMap.get(name) ?? { status: 'not_found' as const }
+        },
+        resolvePathDetailed: async (name: string) => {
+            const hit = resolveMap.get(name)
+            if (hit != null) {
+                return hit
+            }
+            if (externalMetaMap.has(name)) {
+                return {
+                    status: 'resolved' as const,
+                    uri: `file:///matlab_toolbox/${name.replace(/\./g, '/')}.m`,
+                    canonicalKey: `file:///matlab_toolbox/${name.replace(/\./g, '/')}.m`,
+                    fsPath: `/matlab_toolbox/${name.replace(/\./g, '/')}.m`
+                }
+            }
+            return { status: 'not_found' as const }
+        }
+    } as unknown as PathResolver
+
+    const externalMetadataProvider: ExternalClassMetadataProvider & { invalidateCache: () => void } = {
+        getMetadata: async (className: string) => {
+            const meta = externalMetaMap.get(className)
+            if (meta != null) {
+                return { status: 'ok' as const, metadata: meta }
+            }
+            return { status: 'not_found' as const, className }
+        },
+        invalidateCache: () => undefined
+    }
+
+    const renameEnvProvider: RenameEnvironmentProvider = {
+        getEnvironmentInfo: async () => envInfo.value,
+        probeSymbolCollisions: async (requests: readonly SymbolCollisionProbeRequest[]) => {
+            return requests.map(r => probeHandler.fn(r))
+        },
+        invalidatePathCache: () => undefined,
+        invalidateSessionCache: () => undefined
+    }
+
+    const matlabLifecycleManager = {
+        isMatlabConnected: () => true,
+        getMatlabConnection: async () => ({})
+    } as unknown as MatlabLifecycleManager
+
+    const mutationPlanManager = new MutationPlanManager({
+        fileInfoIndex,
+        documentManager,
+        documentIndexer,
+        workspaceIndexer,
+        indexer,
+        pathSynchronizer,
+        pathResolver,
+        externalMetadataProvider,
+        renameEnvProvider
+    })
+
+    const renameProvider = new RenameSymbolProvider(
+        matlabLifecycleManager,
+        documentIndexer,
+        fileInfoIndex,
+        {
+            indexer,
+            pathResolver,
+            workspaceIndexer,
+            pathSynchronizer,
+            mutationPlanManager,
+            renameEnvProvider,
+            externalMetadataProvider
+        }
+    )
+
+    const addDiskFile = async (relPath: string, rawContent: string, codeInfo: CodeInfo): Promise<string> => {
+        const fullPath = path.join(rootDir, relPath)
+        await fs.mkdir(path.dirname(fullPath), { recursive: true })
+        await fs.writeFile(fullPath, rawContent, 'utf8')
+        const uri = toCanonicalFileUri(fullPath)
+        const key = canonicalFileKey(uri)
+        const buf = await fs.readFile(fullPath)
+        const rawSha = computeRawByteSha256(buf)
+        const normText = normalizeMatlabSourceText(rawContent)
+        diskCodeInfoByKey.set(key, codeInfo)
+        const tok = fileInfoIndex.beginDiskIndex(uri)
+        assert.ok(tok != null)
+        fileInfoIndex.commitCodeInfo(uri, codeInfo, tok, normText, rawSha)
+        eligibleKeys.add(key)
+        return uri
+    }
+
+    const addRawDiskFile = async (relPath: string, rawContent: string): Promise<string> => {
+        const fullPath = path.join(rootDir, relPath)
+        await fs.mkdir(path.dirname(fullPath), { recursive: true })
+        await fs.writeFile(fullPath, rawContent, 'utf8')
+        return toCanonicalFileUri(fullPath)
+    }
+
+    const openDoc = async (uri: string, overrideText?: string, version: number = 1): Promise<TextDocument> => {
+        const canonUri = toCanonicalFileUri(uri)
+        const key = canonicalFileKey(canonUri)
+        const fsPath = tryGetNormalizedFsPath(canonUri)
+        let text = overrideText
+        if (text == null && fsPath != null) {
+            text = await fs.readFile(fsPath, 'utf8')
+        }
+        const doc = TextDocument.create(canonUri, 'matlab', version, text ?? '')
+        openDocs.set(key, doc)
+        const ci = diskCodeInfoByKey.get(key)
+        const tok = fileInfoIndex.markDocumentOpen(canonUri, version)
+        if (ci != null) {
+            fileInfoIndex.commitCodeInfo(
+                canonUri,
+                ci,
+                tok,
+                normalizeMatlabSourceText(doc.getText()),
+                computeRawByteSha256(Buffer.from(doc.getText(), 'utf8'))
+            )
+        }
+        return doc
+    }
+
+    const closeDoc = async (uri: string): Promise<void> => {
+        const canonUri = toCanonicalFileUri(uri)
+        const key = canonicalFileKey(canonUri)
+        openDocs.delete(key)
+        const closeToken = fileInfoIndex.markDocumentClosed(canonUri)
+        wsEpoch += 1
+        mutEpoch += 1
+        resolverCacheEpoch += 1
+        const fsPath = tryGetNormalizedFsPath(canonUri)
+        if (fsPath != null) {
+            const buf = await fs.readFile(fsPath)
+            const ci = diskCodeInfoByKey.get(key)
+            if (ci != null) {
+                fileInfoIndex.commitCodeInfo(
+                    canonUri,
+                    ci,
+                    closeToken,
+                    normalizeMatlabSourceText(buf.toString('utf8')),
+                    computeRawByteSha256(buf)
+                )
+            }
+        }
+    }
+
+    const renameWithStatus = async (
+        uri: string,
+        line: number,
+        character: number,
+        newName: string
+    ): Promise<RenameWithStatusResult> => {
+        return await renameProvider.handleRenameWithStatusRequest(
+            {
+                textDocument: { uri },
+                position: Position.create(line, character),
+                newName
+            },
+            documentManager
+        )
+    }
+
+    return {
+        rootDir,
+        rootUri,
+        fileInfoIndex,
+        eligibleFileKeys: eligibleKeys,
+        documentManager,
+        openDocs,
+        resolveMap,
+        externalMetaMap,
+        envInfo,
+        probeHandler,
+        mutationPlanManager,
+        renameProvider,
+        addDiskFile,
+        addRawDiskFile,
+        openDoc,
+        closeDoc,
+        renameWithStatus,
+        cleanup: async () => {
+            await fs.rm(rootDir, { recursive: true, force: true })
+        }
+    }
+}
+
+function setFullRenameCapabilities (): void {
+    ClientCapabilitiesManager.initialize({
+        workspace: {
+            workspaceEdit: {
+                documentChanges: true,
+                resourceOperations: ['delete', 'rename']
+            }
+        }
+    })
+}
+
+describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
+    let configStub: sinon.SinonStub
+
+    beforeEach(() => {
+        ClientConnection._setConnection(getMockConnection())
+        setFullRenameCapabilities()
+        configStub = sinon.stub(ConfigurationManager, 'getConfiguration').resolves({
+            installPath: '',
+            matlabConnectionTiming: 'onStart',
+            indexWorkspace: true,
+            telemetry: false,
+            signIn: false,
+            maxFileSizeForIndexing: 0,
+            ignoredPaths: [],
+            ignoredPathsBaseUri: ''
+        } as any)
+    })
+
+    afterEach(() => {
+        configStub.restore()
+        sinon.restore()
+    })
+
+    it('rejects invalid identifiers, dynamic namelengthmax overflow, iskeyword, context-sensitive keywords, and no-op', async () => {
+        const h = await createRenameHarness()
+        try {
+            const src = [
+                'function y = foo(x)',
+                '    y = x + 1;',
+                'end'
+            ].join('\n')
+            const uri = await h.addDiskFile('foo.m', src, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('foo', [0, 13, 0, 16], [0, 0, 2, 3], {
+                            inputArgs: ['x'],
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(0, 17, 'x'), makeRef(1, 4, 'y')],
+                            variableReferences: [makeRef(1, 8, 'x')]
+                        })
+                    ]
+                }
+            }))
+            h.resolveMap.set('foo', { status: 'resolved', uri, canonicalKey: canonicalFileKey(uri), fsPath: tryGetNormalizedFsPath(uri)! })
+            await h.openDoc(uri)
+
+            // No-op
+            const sameRes = await h.renameWithStatus(uri, 0, 14, 'foo')
+            assert.strictEqual(sameRes.status, 'rejected')
+            assert.strictEqual(sameRes.workspaceEdit, undefined)
+            assert.strictEqual(sameRes.planToken, undefined)
+
+            // Invalid syntax
+            const badSyntax = await h.renameWithStatus(uri, 0, 14, '123invalid')
+            assert.strictEqual(badSyntax.status, 'rejected')
+
+            // Dynamic namelengthmax overflow
+            const tooLong = 'a'.repeat(64)
+            const lenRes = await h.renameWithStatus(uri, 0, 14, tooLong)
+            assert.strictEqual(lenRes.status, 'rejected')
+            assert.match(lenRes.reason ?? '', /namelengthmax/i)
+
+            // Dynamic MVM iskeyword
+            const kwRes = await h.renameWithStatus(uri, 0, 14, 'parfor')
+            assert.strictEqual(kwRes.status, 'rejected')
+            assert.match(kwRes.reason ?? '', /keyword/i)
+
+            // Context-sensitive keyword
+            const ctxKwRes = await h.renameWithStatus(uri, 0, 14, 'arguments')
+            assert.strictEqual(ctxKwRes.status, 'rejected')
+            assert.match(ctxKwRes.reason ?? '', /context-sensitive/i)
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('renames persistent variables including declaration and rejects local bare-reference shadowing', async () => {
+        const h = await createRenameHarness()
+        try {
+            const src = [
+                'function y = cacheFn(v)',
+                '    persistent store',
+                '    if isempty(store)',
+                '        store = v;',
+                '    end',
+                '    y = store + helperCall();',
+                'end'
+            ].join('\n')
+            const uri = await h.addDiskFile('cacheFn.m', src, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('cacheFn', [0, 13, 0, 20], [0, 0, 6, 3], {
+                            inputArgs: ['v'],
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(0, 21, 'v'), makeRef(3, 8, 'store'), makeRef(5, 4, 'y')],
+                            variableReferences: [makeRef(0, 9, 'y'), makeRef(0, 21, 'v'), makeRef(2, 15, 'store'), makeRef(3, 8, 'store'), makeRef(3, 16, 'v'), makeRef(5, 4, 'y'), makeRef(5, 8, 'store')],
+                            functionOrUnboundReferences: [makeRef(2, 7, 'isempty'), makeRef(5, 16, 'helperCall')]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(uri)
+
+            // Clean rename of persistent `store` -> `cachedVal` edits persistent decl + all usages, zero RenameFile ops
+            const ok = await h.renameWithStatus(uri, 1, 16, 'cachedVal')
+            assert.strictEqual(ok.status, 'complete', ok.reason)
+            assert.ok(ok.planToken != null)
+            assert.strictEqual(ok.workspaceEdit?.documentChanges?.length, 1)
+            const docEdit = ok.workspaceEdit?.documentChanges?.[0] as TextDocumentEdit
+            assert.strictEqual(docEdit.edits.length, 4)
+            assert.deepStrictEqual(
+                docEdit.edits.map(e => e.range.start.line).sort((a, b) => a - b),
+                [1, 2, 3, 5]
+            )
+
+            // Reject renaming `store` to `helperCall` (would shadow bare function call!)
+            const shadow = await h.renameWithStatus(uri, 1, 16, 'helperCall')
+            assert.strictEqual(shadow.status, 'rejected')
+            assert.ok(shadow.collisions?.some(c => c.kind === 'shadows_bare_reference'))
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('atomically renames strictly-private property AND its get./set. accessor suffixes, while refusing direct accessor rename', async () => {
+        const h = await createRenameHarness()
+        try {
+            const src = [
+                'classdef Box',
+                '    properties (Access = private)',
+                '        secret = 1',
+                '    end',
+                '    methods',
+                '        function v = get.secret(obj)',
+                '            v = obj.secret;',
+                '        end',
+                '        function obj = set.secret(obj, v)',
+                '            obj.secret = v;',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const uri = await h.addDiskFile('Box.m', src, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'Box', range: [0, 9, 0, 12] },
+                        range: [0, 0, 12, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [{ name: 'properties', range: [1, 4, 3, 7] }],
+                        methodsBlocks: [{ name: 'methods', range: [4, 4, 11, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [
+                            { name: 'secret', range: [2, 8, 2, 14], isPublic: false }
+                        ],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('get.secret', [5, 21, 5, 31], [5, 8, 7, 11], {
+                                inputArgs: ['obj'],
+                                outputArgs: ['v'],
+                                variableDefinitions: [makeRef(5, 17, 'v'), makeRef(5, 32, 'obj'), makeRef(6, 12, 'v')],
+                                variableReferences: [makeRef(6, 16, 'obj.secret')]
+                            }),
+                            makeFn('set.secret', [8, 23, 8, 33], [8, 8, 10, 11], {
+                                inputArgs: ['obj', 'v'],
+                                outputArgs: ['obj'],
+                                variableDefinitions: [makeRef(8, 17, 'obj'), makeRef(8, 34, 'obj'), makeRef(8, 39, 'v'), makeRef(9, 12, 'obj.secret')],
+                                variableReferences: [makeRef(8, 17, 'obj'), makeRef(8, 34, 'obj'), makeRef(8, 39, 'v'), makeRef(9, 12, 'obj.secret'), makeRef(9, 25, 'v')]
+                            })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('Box', { status: 'resolved', uri, canonicalKey: canonicalFileKey(uri), fsPath: tryGetNormalizedFsPath(uri)! })
+            await h.openDoc(uri)
+
+            // 1. Direct rename on `get.secret` MUST be refused (and prepareRename returns null)
+            const prepAcc = await h.renameProvider.prepareRename(
+                { textDocument: { uri }, position: Position.create(5, 24) },
+                h.documentManager
+            )
+            assert.strictEqual(prepAcc, null)
+            const directAcc = await h.renameWithStatus(uri, 5, 24, 'hidden')
+            assert.strictEqual(directAcc.status, 'unsupported')
+
+            // 2. Renaming property `secret` -> `hidden` updates decl, both obj.secret refs, AND ONLY suffix of get.secret / set.secret
+            const res = await h.renameWithStatus(uri, 2, 10, 'hidden')
+            assert.strictEqual(res.status, 'complete', res.reason)
+            const docEdit = res.workspaceEdit?.documentChanges?.[0] as TextDocumentEdit
+            const editedLinesCols = docEdit.edits
+                .map(e => [e.range.start.line, e.range.start.character, e.range.end.character])
+                .sort((a, b) => a[0] - b[0])
+            assert.deepStrictEqual(editedLinesCols, [
+                [2, 8, 14], // secret = 1
+                [5, 25, 31], // get.[secret]
+                [6, 20, 26], // obj.[secret]
+                [8, 27, 33], // set.[secret]
+                [9, 16, 22] // obj.[secret]
+            ])
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('renames @Class folder in strict deterministic order (TextDocumentEdits -> inner Class.m -> @Class dir) and seals @Class descendants in MutationPlanManager', async () => {
+        const h = await createRenameHarness()
+        try {
+            const clsSrc = [
+                'classdef MyClass',
+                '    methods',
+                '        function obj = MyClass()',
+                '        end',
+                '    end',
+                '    methods (Static)',
+                '        y = extStatic(x)',
+                '    end',
+                'end'
+            ].join('\n')
+            const extSrc = [
+                'function y = extStatic(x)',
+                '    y = x * 2;',
+                'end'
+            ].join('\n')
+            const callerSrc = [
+                'function out = useCls()',
+                '    obj = MyClass();',
+                '    mc = ?MyClass;',
+                '    mc2 = meta.class.fromName(\'MyClass\');',
+                '    out = {obj, mc, mc2};',
+                'end'
+            ].join('\n')
+
+            const clsUri = await h.addDiskFile('@MyClass/MyClass.m', clsSrc, makeCodeInfo({
+                hasClassInfo: true,
+                classDefFolder: path.join(h.rootDir, '@MyClass'),
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'MyClass', range: [0, 9, 0, 16] },
+                        range: [0, 0, 8, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [
+                            { name: 'methods', range: [1, 4, 4, 7] },
+                            { name: 'methods', range: [5, 4, 7, 7] }
+                        ],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('MyClass', [2, 23, 2, 30], [2, 8, 3, 11], {
+                                isConstructor: true,
+                                outputArgs: ['obj'],
+                                variableDefinitions: [makeRef(2, 17, 'obj')]
+                            }),
+                            makeFn('extStatic', [6, 12, 6, 21], [6, 8, 6, 24], {
+                                isStaticMethod: true,
+                                isPrototype: true,
+                                inputArgs: ['x'],
+                                outputArgs: ['y']
+                            })
+                        ]
+                    }
+                }
+            }))
+            const extUri = await h.addDiskFile('@MyClass/extStatic.m', extSrc, makeCodeInfo({
+                classDefFolder: path.join(h.rootDir, '@MyClass'),
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('extStatic', [0, 13, 0, 22], [0, 0, 2, 3], {
+                            inputArgs: ['x'],
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(0, 23, 'x'), makeRef(1, 4, 'y')],
+                            variableReferences: [makeRef(1, 8, 'x')]
+                        })
+                    ]
+                }
+            }))
+            const callerUri = await h.addDiskFile('useCls.m', callerSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('useCls', [0, 15, 0, 21], [0, 0, 5, 3], {
+                            outputArgs: ['out'],
+                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(1, 4, 'obj'), makeRef(2, 4, 'mc'), makeRef(3, 4, 'mc2'), makeRef(4, 4, 'out')],
+                            variableReferences: [makeRef(4, 11, 'obj'), makeRef(4, 16, 'mc'), makeRef(4, 20, 'mc2')],
+                            functionOrUnboundReferences: [makeRef(1, 10, 'MyClass'), makeRef(3, 10, 'meta.class.fromName')]
+                        })
+                    ]
+                }
+            }))
+
+            h.resolveMap.set('MyClass', { status: 'resolved', uri: clsUri, canonicalKey: canonicalFileKey(clsUri), fsPath: tryGetNormalizedFsPath(clsUri)! })
+            h.resolveMap.set('useCls', { status: 'resolved', uri: callerUri, canonicalKey: canonicalFileKey(callerUri), fsPath: tryGetNormalizedFsPath(callerUri)! })
+            await h.openDoc(clsUri)
+
+            const res = await h.renameWithStatus(clsUri, 0, 11, 'RenamedClass')
+            assert.strictEqual(res.status, 'complete', res.reason)
+            assert.ok(res.planToken != null)
+
+            // Verify MutationPlanManager sealed BOTH MyClass.m AND external @MyClass/extStatic.m in touchedFileHashes!
+            assert.ok(extUri in res.planToken.touchedFileHashes, 'Expected @MyClass/extStatic.m to be hashed in planToken.touchedFileHashes')
+            assert.ok(clsUri in res.planToken.touchedFileHashes)
+            assert.ok(callerUri in res.planToken.touchedFileHashes)
+
+            // Verify exact documentChanges ordering:
+            // 1. All TextDocumentEdits (MyClass.m classdef + ctor, useCls.m call + ?MyClass + fromName)
+            // 2. Inner RenameFile (@MyClass/MyClass.m -> @MyClass/RenamedClass.m)
+            // 3. Outer directory RenameFile (@MyClass -> @RenamedClass)
+            const changes = res.workspaceEdit?.documentChanges ?? []
+            const firstRenameIdx = changes.findIndex(c => 'kind' in c && c.kind === 'rename')
+            assert.ok(firstRenameIdx >= 2, 'Expected TextDocumentEdits before RenameFile ops')
+            const renameOps = changes.slice(firstRenameIdx) as RenameFile[]
+            assert.strictEqual(renameOps.length, 2)
+            assert.strictEqual(renameOps[0].oldUri, clsUri)
+            assert.strictEqual(renameOps[0].newUri, toCanonicalFileUri(path.join(h.rootDir, '@MyClass', 'RenamedClass.m')))
+            assert.strictEqual(renameOps[1].oldUri, toCanonicalFileUri(path.join(h.rootDir, '@MyClass')))
+            assert.strictEqual(renameOps[1].newUri, toCanonicalFileUri(path.join(h.rootDir, '@RenamedClass')))
+
+            // Verify caller edited all 3 sites (constructor call, ?MyClass, meta.class.fromName('MyClass'))
+            const callerEdit = changes.find(c => 'textDocument' in c && c.textDocument.uri === callerUri) as TextDocumentEdit
+            assert.ok(callerEdit != null)
+            assert.strictEqual(callerEdit.edits.length, 3)
+
+            // Verify freshness validation detects if an external file is dropped at @RenamedClass before commit!
+            await h.closeDoc(clsUri)
+            await fs.mkdir(path.join(h.rootDir, '@RenamedClass'), { recursive: true })
+            const stale = await h.mutationPlanManager.validatePlanFreshness({
+                planId: res.planToken.planId,
+                editDigest: res.planToken.editDigest,
+                closedPlanningUris: [clsUri]
+            })
+            assert.strictEqual(stale.fresh, false)
+            assert.match(stale.reason ?? '', /destination/i)
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('rejects bar.m <-> @bar/ sibling shadowing, R2025a+ disp built-in, +Class/new.m namespace shadowing, string-dispatch, and static loadobj', async () => {
+        const h = await createRenameHarness()
+        try {
+            const fnSrc = 'function y = myFunc(x)\n    y = x;\nend\n'
+            const fnUri = await h.addDiskFile('myFunc.m', fnSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('myFunc', [0, 13, 0, 19], [0, 0, 2, 3], {
+                            inputArgs: ['x'],
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(0, 20, 'x'), makeRef(1, 4, 'y')],
+                            variableReferences: [makeRef(1, 8, 'x')]
+                        })
+                    ]
+                }
+            }))
+            h.resolveMap.set('myFunc', { status: 'resolved', uri: fnUri, canonicalKey: canonicalFileKey(fnUri), fsPath: tryGetNormalizedFsPath(fnUri)! })
+
+            // Create sibling `@OtherCls/` folder -> renaming `myFunc` -> `OtherCls` MUST fail (`bar.m <-> @bar/`)
+            await h.addRawDiskFile('@OtherCls/OtherCls.m', 'classdef OtherCls\nend\n')
+            await h.openDoc(fnUri)
+
+            const atShadow = await h.renameWithStatus(fnUri, 0, 14, 'OtherCls')
+            assert.strictEqual(atShadow.status, 'rejected')
+            assert.ok(atShadow.collisions?.some(c => c.kind === 'filesystem_shadowing'))
+
+            // R2025a+ built-in `disp` (PathResolver returns not_found, MVM `which`/`exist('disp','builtin')` catches it!)
+            h.probeHandler.fn = (req) => ({
+                candidate: req.candidate,
+                contextDir: req.contextDir,
+                entries: req.candidate === 'disp' ? ['built-in (C:\\MATLAB\\disp)'] : [],
+                isBuiltin: req.candidate === 'disp',
+                existCode: req.candidate === 'disp' ? 5 : 0,
+                hasLoadedSimulinkModel: false
+            })
+            const dispRes = await h.renameWithStatus(fnUri, 0, 14, 'disp')
+            assert.strictEqual(dispRes.status, 'rejected')
+            assert.ok(dispRes.collisions?.some(c => c.kind === 'builtin_shadowing'))
+
+            // Literal string-dispatch (`feval('myFunc')`) -> rejected with string_dispatch_reference
+            h.probeHandler.fn = (req) => ({
+                candidate: req.candidate,
+                contextDir: req.contextDir,
+                entries: [],
+                isBuiltin: false,
+                existCode: 0,
+                hasLoadedSimulinkModel: false
+            })
+            const callerSrc = 'function callDyn()\n    feval(\'myFunc\', 1);\nend\n'
+            await h.addDiskFile('callDyn.m', callerSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('callDyn', [0, 9, 0, 16], [0, 0, 2, 3], {
+                            functionOrUnboundReferences: [makeRef(1, 4, 'feval')]
+                        })
+                    ]
+                }
+            }))
+            const dynReject = await h.renameWithStatus(fnUri, 0, 14, 'cleanRenamedFn')
+            assert.strictEqual(dynReject.status, 'rejected')
+            assert.ok(dynReject.collisions?.some(c => c.kind === 'string_dispatch_reference'))
+
+            // Static method: `+FooCls/clashStatic.m` namespace precedence AND bidirectional `loadobj` guard
+            const clsSrc = [
+                'classdef FooCls',
+                '    methods (Static)',
+                '        function y = okStatic(x)',
+                '            y = x;',
+                '        end',
+                '        function obj = loadobj(s)',
+                '            obj = s;',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const clsUri = await h.addDiskFile('FooCls.m', clsSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'FooCls', range: [0, 9, 0, 15] },
+                        range: [0, 0, 9, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 8, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('okStatic', [2, 21, 2, 29], [2, 8, 4, 11], { isStaticMethod: true, inputArgs: ['x'], outputArgs: ['y'] }),
+                            makeFn('loadobj', [5, 23, 5, 30], [5, 8, 7, 11], { isStaticMethod: true, inputArgs: ['s'], outputArgs: ['obj'] })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('FooCls', { status: 'resolved', uri: clsUri, canonicalKey: canonicalFileKey(clsUri), fsPath: tryGetNormalizedFsPath(clsUri)! })
+            await h.openDoc(clsUri)
+
+            // Renaming static `loadobj` -> blocked by MatlabContractGuards
+            const loadobjOld = await h.renameWithStatus(clsUri, 5, 25, 'customLoad')
+            assert.strictEqual(loadobjOld.status, 'unsupported')
+            // Renaming `okStatic` -> `loadobj` -> blocked bidirectionally by MatlabContractGuards
+            const loadobjNew = await h.renameWithStatus(clsUri, 2, 23, 'loadobj')
+            assert.strictEqual(loadobjNew.status, 'unsupported')
+
+            // `+FooCls/nsClash.m` namespace precedence over `FooCls.nsClash`
+            const nsUri = await h.addDiskFile('+FooCls/nsClash.m', 'function nsClash()\nend\n', makeCodeInfo({
+                package: 'FooCls',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('nsClash', [0, 9, 0, 16], [0, 0, 1, 3])]
+                }
+            }))
+            h.resolveMap.set('FooCls.nsClash', { status: 'resolved', uri: nsUri, canonicalKey: canonicalFileKey(nsUri), fsPath: tryGetNormalizedFsPath(nsUri)! })
+            const nsRes = await h.renameWithStatus(clsUri, 2, 23, 'nsClash')
+            assert.strictEqual(nsRes.status, 'rejected')
+            assert.ok(nsRes.collisions?.some(c => c.kind === 'namespace_precedence_shadowing'))
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('enforces exact MathWorks 10-step caller precedence: rejects captures (Steps 1-10) AND accepts legal Step 2 exact & Step 5 wildcard outranking lower tiers', async () => {
+        const h = await createRenameHarness()
+        try {
+            // Package target `+pkg/oldFn.m`
+            const fnSrc = 'function y = oldFn(x)\n    y = x + 1;\nend\n'
+            const fnUri = await h.addDiskFile('+pkg/oldFn.m', fnSrc, makeCodeInfo({
+                package: 'pkg',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('oldFn', [0, 13, 0, 18], [0, 0, 2, 3], {
+                            inputArgs: ['x'],
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(0, 19, 'x'), makeRef(1, 4, 'y')],
+                            variableReferences: [makeRef(1, 8, 'x')]
+                        })
+                    ]
+                }
+            }))
+            h.resolveMap.set('pkg.oldFn', { status: 'resolved', uri: fnUri, canonicalKey: canonicalFileKey(fnUri), fsPath: tryGetNormalizedFsPath(fnUri)! })
+            await h.openDoc(fnUri)
+
+            // Caller with `import pkg.oldFn` AND a `private/newFn.m` (Step 6) AND local function `newFn` (Step 4, uncalled in exactCaller)
+            // Step 2 exact import (`import pkg.newFn`) LEGALLY outranks Step 4 local fn, Step 6 private/newFn.m, and Step 10 built-in!
+            await h.addRawDiskFile('exactDir/private/newFn.m', 'function y = newFn(x)\n    y = -x;\nend\n')
+            const exactCallerSrc = [
+                'function y = exactCaller(a)',
+                '    import pkg.oldFn',
+                '    y = oldFn(a);',
+                'end',
+                'function z = newFn(b)',
+                '    z = b;',
+                'end'
+            ].join('\n')
+            const exactCallerUri = await h.addDiskFile('exactDir/exactCaller.m', exactCallerSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('exactCaller', [0, 13, 0, 24], [0, 0, 3, 3], {
+                            inputArgs: ['a'],
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(0, 25, 'a'), makeRef(2, 4, 'y')],
+                            variableReferences: [makeRef(2, 14, 'a')],
+                            functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(2, 8, 'oldFn')]
+                        }),
+                        makeFn('newFn', [4, 13, 4, 18], [4, 0, 6, 3], {
+                            isPublic: false,
+                            inputArgs: ['b'],
+                            outputArgs: ['z']
+                        })
+                    ]
+                }
+            }))
+            h.resolveMap.set('exactCaller', { status: 'resolved', uri: exactCallerUri, canonicalKey: canonicalFileKey(exactCallerUri), fsPath: tryGetNormalizedFsPath(exactCallerUri)! })
+
+            // Caller with `import pkg.*` AND `private/newFn.m` (Step 6) -> Step 5 wildcard LEGALLY outranks Step 6 private/!
+            await h.addRawDiskFile('wcDir/private/newFn.m', 'function y = newFn(x)\n    y = -x;\nend\n')
+            const wcCallerSrc = [
+                'function y = wcCaller(a)',
+                '    import pkg.*',
+                '    y = oldFn(a);',
+                'end'
+            ].join('\n')
+            const wcCallerUri = await h.addDiskFile('wcDir/wcCaller.m', wcCallerSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('wcCaller', [0, 13, 0, 21], [0, 0, 3, 3], {
+                            inputArgs: ['a'],
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(0, 22, 'a'), makeRef(2, 4, 'y')],
+                            variableReferences: [makeRef(2, 14, 'a')],
+                            functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(2, 8, 'oldFn')]
+                        })
+                    ]
+                }
+            }))
+            h.resolveMap.set('wcCaller', { status: 'resolved', uri: wcCallerUri, canonicalKey: canonicalFileKey(wcCallerUri), fsPath: tryGetNormalizedFsPath(wcCallerUri)! })
+
+            // Both Step 2 exact & Step 5 wildcard outrank Step 6 `private/newFn.m` -> ACCEPTED!
+            const legalAccept = await h.renameWithStatus(fnUri, 0, 14, 'newFn')
+            assert.strictEqual(legalAccept.status, 'complete', legalAccept.reason)
+
+            // Now add a Step 5 reverse wildcard hijack: unrelated file with `import pkg.*` already calling bare `newFn()`!
+            const revWildcardSrc = [
+                'function y = revWildcard()',
+                '    import pkg.*',
+                '    y = newFn(42);',
+                'end'
+            ].join('\n')
+            await h.addDiskFile('revDir/revWildcard.m', revWildcardSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('revWildcard', [0, 13, 0, 24], [0, 0, 3, 3], {
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(2, 4, 'y')],
+                            functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(2, 8, 'newFn')]
+                        })
+                    ]
+                }
+            }))
+            const revReject = await h.renameWithStatus(fnUri, 0, 14, 'newFn')
+            assert.strictEqual(revReject.status, 'rejected')
+            assert.ok(revReject.collisions?.some(c => c.kind === 'step5_wildcard_reverse_capture'))
+
+            // Now test root function `rootFn.m` captured at Step 6 (`private/`), Step 7 (object method), Step 8 (Simulink), & pre-R2026a `@Class`
+            const rootFnSrc = 'function y = rootFn(a)\n    y = a;\nend\n'
+            const rootFnUri = await h.addDiskFile('lib/rootFn.m', rootFnSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('rootFn', [0, 13, 0, 19], [0, 0, 2, 3], {
+                            inputArgs: ['a'],
+                            outputArgs: ['y']
+                        })
+                    ]
+                }
+            }))
+            h.resolveMap.set('rootFn', { status: 'resolved', uri: rootFnUri, canonicalKey: canonicalFileKey(rootFnUri), fsPath: tryGetNormalizedFsPath(rootFnUri)! })
+            const bareCallerSrc = 'function y = bareCaller(obj)\n    y = rootFn(obj);\nend\n'
+            const bareCallerUri = await h.addDiskFile('app/bareCaller.m', bareCallerSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('bareCaller', [0, 13, 0, 23], [0, 0, 2, 3], {
+                            inputArgs: ['obj'],
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(0, 24, 'obj'), makeRef(1, 4, 'y')],
+                            variableReferences: [makeRef(1, 15, 'obj')],
+                            functionOrUnboundReferences: [makeRef(1, 8, 'rootFn')]
+                        })
+                    ]
+                }
+            }))
+            h.resolveMap.set('bareCaller', { status: 'resolved', uri: bareCallerUri, canonicalKey: canonicalFileKey(bareCallerUri), fsPath: tryGetNormalizedFsPath(bareCallerUri)! })
+            await h.openDoc(rootFnUri)
+
+            // Step 6 private/ capture
+            await h.addRawDiskFile('app/private/privTarget.m', 'function y = privTarget(a)\n    y = a;\nend\n')
+            const step6 = await h.renameWithStatus(rootFnUri, 0, 14, 'privTarget')
+            assert.strictEqual(step6.status, 'rejected')
+            assert.ok(step6.collisions?.some(c => c.kind === 'step6_private_function_capture'))
+
+            // Step 7 object-method capture (`bareCaller` passes `obj` to `rootFn(obj)`)
+            h.probeHandler.fn = (req) => ({
+                candidate: req.candidate,
+                contextDir: req.contextDir,
+                entries: req.candidate === 'objMethod' ? ['C:\\tbx\\@Widget\\objMethod.m  % Widget method'] : [],
+                isBuiltin: false,
+                existCode: 0,
+                hasLoadedSimulinkModel: false
+            })
+            const step7 = await h.renameWithStatus(rootFnUri, 0, 14, 'objMethod')
+            assert.strictEqual(step7.status, 'rejected')
+            assert.ok(step7.collisions?.some(c => c.kind === 'step7_object_function_capture'))
+
+            // Step 8 loaded Simulink model capture
+            h.probeHandler.fn = (req) => ({
+                candidate: req.candidate,
+                contextDir: req.contextDir,
+                entries: [],
+                isBuiltin: false,
+                existCode: 0,
+                hasLoadedSimulinkModel: req.candidate === 'slModel'
+            })
+            const step8 = await h.renameWithStatus(rootFnUri, 0, 14, 'slModel')
+            assert.strictEqual(step8.status, 'rejected')
+            assert.ok(step8.collisions?.some(c => c.kind === 'simulink_model_shadowing' || c.kind === 'step8_simulink_model_capture'))
+
+            // Step 10 pre-R2026a `@Class` precedence
+            h.envInfo.value = {
+                namelengthmax: 63,
+                keywords: DEFAULT_MATLAB_KEYWORDS,
+                matlabRelease: 'R2025b',
+                isR2019bOrLater: true,
+                isR2026aOrLater: false
+            }
+            h.probeHandler.fn = (req) => ({
+                candidate: req.candidate,
+                contextDir: req.contextDir,
+                entries: req.candidate === 'OldStyleCls' ? ['C:\\other\\@OldStyleCls\\OldStyleCls.m  % OldStyleCls constructor'] : [],
+                isBuiltin: false,
+                existCode: 2,
+                hasLoadedSimulinkModel: false
+            })
+            const pre26a = await h.renameWithStatus(rootFnUri, 0, 14, 'OldStyleCls')
+            assert.strictEqual(pre26a.status, 'rejected')
+            assert.ok(pre26a.collisions?.some(c => c.kind === 'pre_r2026a_class_precedence'))
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('gates standard textDocument/rename on documentChanges + resourceOperations:["rename"] while allowing pure local renames on legacy clients', async () => {
+        const h = await createRenameHarness()
+        try {
+            const src = [
+                'function y = pubFn(localArg)',
+                '    y = localArg + 1;',
+                'end'
+            ].join('\n')
+            const uri = await h.addDiskFile('pubFn.m', src, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('pubFn', [0, 13, 0, 18], [0, 0, 2, 3], {
+                            inputArgs: ['localArg'],
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(0, 19, 'localArg'), makeRef(1, 4, 'y')],
+                            variableReferences: [makeRef(0, 9, 'y'), makeRef(0, 19, 'localArg'), makeRef(1, 4, 'y'), makeRef(1, 8, 'localArg')]
+                        })
+                    ]
+                }
+            }))
+            h.resolveMap.set('pubFn', { status: 'resolved', uri, canonicalKey: canonicalFileKey(uri), fsPath: tryGetNormalizedFsPath(uri)! })
+            await h.openDoc(uri)
+
+            // Legacy client lacking `documentChanges` and `resourceOperations: ['rename']`
+            ClientCapabilitiesManager.initialize({ workspace: { workspaceEdit: { documentChanges: false } } })
+
+            // 1. Public function rename requires RenameFile -> MUST throw ResponseError(InvalidRequest) (never broken text-only!)
+            await assert.rejects(
+                async () => await h.renameProvider.handleRenameRequest(
+                    { textDocument: { uri }, position: Position.create(0, 14), newName: 'renamedPubFn' },
+                    h.documentManager
+                ),
+                (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InvalidRequest
+            )
+
+            // 2. Local variable rename has ZERO RenameFile ops -> succeeds cleanly with legacy `changes` map!
+            const localEdit = await h.renameProvider.handleRenameRequest(
+                { textDocument: { uri }, position: Position.create(0, 20), newName: 'renamedArg' },
+                h.documentManager
+            )
+            assert.ok(localEdit?.changes != null)
+            assert.strictEqual(localEdit.changes[uri]?.length, 2)
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('supports genuine case-only @Class rename on case-insensitive volumes, updates inherited Sub.baseStatic(), and blocks TestCase / functiontests / untyped receiver static calls', async () => {
+        const h = await createRenameHarness()
+        try {
+            // 1. Genuine case-only `@CaseCls` -> `@caseCls` with bare caller in same parent dir
+            const caseClsSrc = [
+                'classdef CaseCls',
+                '    methods',
+                '        function obj = CaseCls()',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const caseClsUri = await h.addDiskFile('@CaseCls/CaseCls.m', caseClsSrc, makeCodeInfo({
+                hasClassInfo: true,
+                classDefFolder: path.join(h.rootDir, '@CaseCls'),
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'CaseCls', range: [0, 9, 0, 16] },
+                        range: [0, 0, 5, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 4, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('CaseCls', [2, 23, 2, 30], [2, 8, 3, 11], {
+                                isConstructor: true,
+                                outputArgs: ['obj'],
+                                variableDefinitions: [makeRef(2, 17, 'obj')],
+                                variableReferences: [makeRef(2, 17, 'obj')]
+                            })
+                        ]
+                    }
+                }
+            }))
+            const caseCallerSrc = 'function o = makeCase()\n    o = CaseCls();\nend\n'
+            const caseCallerUri = await h.addDiskFile('makeCase.m', caseCallerSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('makeCase', [0, 13, 0, 21], [0, 0, 2, 3], {
+                            outputArgs: ['o'],
+                            variableDefinitions: [makeRef(0, 9, 'o'), makeRef(1, 4, 'o')],
+                            variableReferences: [makeRef(0, 9, 'o'), makeRef(1, 4, 'o')],
+                            functionOrUnboundReferences: [makeRef(1, 8, 'CaseCls')]
+                        })
+                    ]
+                }
+            }))
+            h.resolveMap.set('CaseCls', { status: 'resolved', uri: caseClsUri, canonicalKey: canonicalFileKey(caseClsUri), fsPath: tryGetNormalizedFsPath(caseClsUri)! })
+            h.resolveMap.set('makeCase', { status: 'resolved', uri: caseCallerUri, canonicalKey: canonicalFileKey(caseCallerUri), fsPath: tryGetNormalizedFsPath(caseCallerUri)! })
+            h.probeHandler.fn = (req) => ({
+                candidate: req.candidate,
+                contextDir: req.contextDir,
+                // Simulate Windows case-insensitive `which('caseCls', '-all')` returning `@CaseCls/CaseCls.m`!
+                entries: req.candidate.toLowerCase() === 'casecls' ? [`${tryGetNormalizedFsPath(caseClsUri)!}  % CaseCls constructor`] : [],
+                isBuiltin: false,
+                existCode: req.candidate.toLowerCase() === 'casecls' ? 2 : 0,
+                hasLoadedSimulinkModel: false
+            })
+            await h.openDoc(caseClsUri)
+
+            const caseRes = await h.renameWithStatus(caseClsUri, 0, 11, 'caseCls')
+            assert.strictEqual(caseRes.status, 'complete', caseRes.reason)
+            assert.ok(caseRes.planToken != null)
+
+            // 2. Inherited static method `SubCls.baseStatic()` updates both `BaseCls` and `SubCls` call,
+            //    while untyped receiver `obj.baseStatic()` downgrades to `partial`!
+            h.probeHandler.fn = (req) => ({
+                candidate: req.candidate,
+                contextDir: req.contextDir,
+                entries: [],
+                isBuiltin: false,
+                existCode: 0,
+                hasLoadedSimulinkModel: false
+            })
+            const baseSrc = [
+                'classdef BaseCls',
+                '    methods (Static)',
+                '        function y = baseStatic(x)',
+                '            y = x + 1;',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const subSrc = 'classdef SubCls < BaseCls\nend\n'
+            const callSubSrc = 'function y = callSub()\n    y = SubCls.baseStatic(3);\nend\n'
+            const baseUri = await h.addDiskFile('BaseCls.m', baseSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'BaseCls', range: [0, 9, 0, 16] },
+                        range: [0, 0, 6, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 5, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('baseStatic', [2, 21, 2, 31], [2, 8, 4, 11], { isStaticMethod: true, inputArgs: ['x'], outputArgs: ['y'] })
+                        ]
+                    }
+                }
+            }))
+            const subUri = await h.addDiskFile('SubCls.m', subSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'SubCls', range: [0, 9, 0, 15] },
+                        range: [0, 0, 1, 3],
+                        isPublic: true,
+                        baseClasses: [{ name: 'BaseCls', range: [0, 18, 0, 25] }],
+                        propertiesBlocks: [],
+                        methodsBlocks: [],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: []
+                    }
+                }
+            }))
+            const callSubUri = await h.addDiskFile('callSub.m', callSubSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('callSub', [0, 13, 0, 20], [0, 0, 2, 3], {
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(1, 4, 'y')],
+                            variableReferences: [makeRef(0, 9, 'y'), makeRef(1, 4, 'y')],
+                            functionOrUnboundReferences: [makeRef(1, 8, 'SubCls.baseStatic')]
+                        })
+                    ]
+                }
+            }))
+            h.resolveMap.set('BaseCls', { status: 'resolved', uri: baseUri, canonicalKey: canonicalFileKey(baseUri), fsPath: tryGetNormalizedFsPath(baseUri)! })
+            h.resolveMap.set('SubCls', { status: 'resolved', uri: subUri, canonicalKey: canonicalFileKey(subUri), fsPath: tryGetNormalizedFsPath(subUri)! })
+            await h.openDoc(baseUri)
+
+            const staticOk = await h.renameWithStatus(baseUri, 2, 23, 'baseStaticV2')
+            assert.strictEqual(staticOk.status, 'complete', staticOk.reason)
+            const editedUris = (staticOk.workspaceEdit?.documentChanges ?? [])
+                .filter((c): c is TextDocumentEdit => 'textDocument' in c)
+                .map(c => c.textDocument.uri)
+            assert.ok(editedUris.includes(baseUri))
+            assert.ok(editedUris.includes(callSubUri))
+
+            // Add untyped receiver `obj.baseStatic(3)` -> MUST refuse (`partial`)!
+            const dynRecvSrc = 'function y = callObj(obj)\n    y = obj.baseStatic(3);\nend\n'
+            await h.addDiskFile('callObj.m', dynRecvSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('callObj', [0, 13, 0, 20], [0, 0, 2, 3], {
+                            inputArgs: ['obj'],
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(0, 21, 'obj'), makeRef(1, 4, 'y')],
+                            variableReferences: [makeRef(0, 9, 'y'), makeRef(0, 21, 'obj'), makeRef(1, 4, 'y'), makeRef(1, 8, 'obj.baseStatic')]
+                        })
+                    ]
+                }
+            }))
+            const staticPartial = await h.renameWithStatus(baseUri, 2, 23, 'baseStaticV2')
+            assert.strictEqual(staticPartial.status, 'partial')
+            assert.ok((staticPartial.unresolvedCandidates?.length ?? 0) > 0)
+
+            // 3. Function-based unit test (`functiontests(localfunctions)`) & class-based unit test (`TestCase`) refused
+            const fnTestSrc = 'function tests = myFuncTest()\n    tests = functiontests(localfunctions);\nend\n'
+            const fnTestUri = await h.addDiskFile('myFuncTest.m', fnTestSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('myFuncTest', [0, 17, 0, 27], [0, 0, 2, 3], {
+                            outputArgs: ['tests'],
+                            functionOrUnboundReferences: [makeRef(1, 12, 'functiontests'), makeRef(1, 26, 'localfunctions')]
+                        })
+                    ]
+                }
+            }))
+            h.resolveMap.set('myFuncTest', { status: 'resolved', uri: fnTestUri, canonicalKey: canonicalFileKey(fnTestUri), fsPath: tryGetNormalizedFsPath(fnTestUri)! })
+            await h.openDoc(fnTestUri)
+            const fnTestRes = await h.renameWithStatus(fnTestUri, 0, 19, 'myFuncTestV2')
+            assert.strictEqual(fnTestRes.status, 'unsupported')
+
+            h.externalMetaMap.set('matlab.unittest.TestCase', {
+                name: 'matlab.unittest.TestCase',
+                directSuperclasses: [],
+                abstractMethods: [],
+                abstractProperties: [],
+                methods: [],
+                properties: [],
+                isSealed: false,
+                allowedSubclasses: 'unrestricted'
+            })
+            const tcSrc = 'classdef MyUnitTest < matlab.unittest.TestCase\nend\n'
+            const tcUri = await h.addDiskFile('MyUnitTest.m', tcSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'MyUnitTest', range: [0, 9, 0, 19] },
+                        range: [0, 0, 1, 3],
+                        isPublic: true,
+                        baseClasses: [{ name: 'matlab.unittest.TestCase', range: [0, 22, 0, 46] }],
+                        propertiesBlocks: [],
+                        methodsBlocks: [],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: []
+                    }
+                }
+            }))
+            h.resolveMap.set('MyUnitTest', { status: 'resolved', uri: tcUri, canonicalKey: canonicalFileKey(tcUri), fsPath: tryGetNormalizedFsPath(tcUri)! })
+            await h.openDoc(tcUri)
+            const tcRes = await h.renameWithStatus(tcUri, 0, 11, 'MyUnitTestV2')
+            assert.strictEqual(tcRes.status, 'unsupported')
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('distinguishes struct dynamic-field LHS/value-context accesses from void/lambda dynamic calls for zero-output static methods', async () => {
+        const h = await createRenameHarness()
+        try {
+            const valSrc = [
+                'classdef ValCls',
+                '    methods (Static)',
+                '        function checkScalar(x)',
+                '            assert(isscalar(x));',
+                '        end',
+                '        function y = getScalar(x)',
+                '            y = x;',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const valUri = await h.addDiskFile('ValCls.m', valSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'ValCls', range: [0, 9, 0, 15] },
+                        range: [0, 0, 9, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 8, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('checkScalar', [2, 17, 2, 28], [2, 8, 4, 11], { isStaticMethod: true, inputArgs: ['x'], outputArgs: [] }),
+                            makeFn('getScalar', [5, 21, 5, 30], [5, 8, 7, 11], { isStaticMethod: true, inputArgs: ['x'], outputArgs: ['y'] })
+                        ]
+                    }
+                }
+            }))
+            // File with struct dynamic-field LHS & value-producing accesses (just like jam-da's cache.m!)
+            const structSrc = [
+                'function out = useStruct(s, k)',
+                '    s.(k) = 1;',
+                '    s.(k).hits = 2;',
+                '    v = s.(k);',
+                '    out = dispVal(s.(k));',
+                'end'
+            ].join('\n')
+            await h.addDiskFile('useStruct.m', structSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('useStruct', [0, 15, 0, 24], [0, 0, 5, 3], {
+                            inputArgs: ['s', 'k'],
+                            outputArgs: ['out'],
+                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(0, 25, 's'), makeRef(0, 28, 'k'), makeRef(3, 4, 'v'), makeRef(4, 4, 'out')],
+                            variableReferences: [
+                                makeRef(0, 9, 'out'), makeRef(0, 25, 's'), makeRef(0, 28, 'k'),
+                                makeRef(1, 4, 's'), makeRef(1, 7, 'k'),
+                                makeRef(2, 4, 's'), makeRef(2, 7, 'k'),
+                                makeRef(3, 4, 'v'), makeRef(3, 8, 's'), makeRef(3, 11, 'k'),
+                                makeRef(4, 4, 'out'), makeRef(4, 18, 's'), makeRef(4, 21, 'k')
+                            ],
+                            functionOrUnboundReferences: [makeRef(4, 10, 'dispVal')]
+                        })
+                    ]
+                }
+            }))
+            h.resolveMap.set('ValCls', { status: 'resolved', uri: valUri, canonicalKey: canonicalFileKey(valUri), fsPath: tryGetNormalizedFsPath(valUri)! })
+            await h.openDoc(valUri)
+
+            // 1. Zero-output `checkScalar`: all struct LHS & value-context accesses are provably disjoint -> COMPLETE!
+            const okZeroOut = await h.renameWithStatus(valUri, 2, 19, 'checkScalarV2')
+            assert.strictEqual(okZeroOut.status, 'complete', okZeroOut.reason)
+
+            // 2. Value-returning `getScalar`: `v = s.(k)` COULD invoke a 1-output static method -> PARTIAL (fail closed)!
+            const partialValOut = await h.renameWithStatus(valUri, 5, 23, 'getScalarV2')
+            assert.strictEqual(partialValOut.status, 'partial')
+
+            // 3. Adding `onCleanup(@() obj.(m)(1))` MUST fail closed (`partial`) even for zero-output `checkScalar`!
+            const lambdaSrc = [
+                'function c = makeCleanup(obj, m)',
+                '    c = onCleanup(@() obj.(m)(1));',
+                'end'
+            ].join('\n')
+            await h.addDiskFile('makeCleanup.m', lambdaSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('makeCleanup', [0, 13, 0, 24], [0, 0, 2, 3], {
+                            inputArgs: ['obj', 'm'],
+                            outputArgs: ['c'],
+                            variableDefinitions: [makeRef(0, 9, 'c'), makeRef(0, 25, 'obj'), makeRef(0, 30, 'm'), makeRef(1, 4, 'c')],
+                            variableReferences: [makeRef(0, 9, 'c'), makeRef(0, 25, 'obj'), makeRef(0, 30, 'm'), makeRef(1, 4, 'c'), makeRef(1, 22, 'obj'), makeRef(1, 27, 'm')],
+                            functionOrUnboundReferences: [makeRef(1, 8, 'onCleanup')]
+                        })
+                    ]
+                }
+            }))
+            const lambdaPartial = await h.renameWithStatus(valUri, 2, 19, 'checkScalarV2')
+            assert.strictEqual(lambdaPartial.status, 'partial')
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('unwraps 1x1 MDA struct arrays, validates strict booleans, and never persistently caches collision probes', async () => {
+        let envCalls = 0
+        let probeCalls = 0
+        let probeVariant = 1
+
+        const mockMvm = {
+            isReady: () => true,
+            feval: async (fnName: string, _nargout: number, args: any[]) => {
+                if (fnName === 'matlabls.handlers.refactoring.getRenameEnvironmentInfo') {
+                    envCalls += 1
+                    return {
+                        result: [{
+                            mwtype: 'struct',
+                            mwsize: [1, 1],
+                            mwdata: {
+                                status: ['ok'],
+                                namelengthmax: [63],
+                                keywords: [{ mwtype: 'cell', mwsize: [1, 2], mwdata: ['if', 'end'] }],
+                                matlabRelease: ['R2026b'],
+                                isR2019bOrLater: [true],
+                                isR2026aOrLater: [true]
+                            }
+                        }]
+                    }
+                }
+                if (fnName === 'matlabls.handlers.refactoring.checkSymbolCollisions') {
+                    probeCalls += 1
+                    const cands: string[] = args[0]?.mwdata ?? []
+                    if (probeVariant === 3) {
+                        // Malformed boolean payload must fail closed (null)
+                        return {
+                            result: [{
+                                mwtype: 'struct',
+                                mwsize: [1, 1],
+                                mwdata: {
+                                    status: ['ok'],
+                                    probes: [{
+                                        mwtype: 'cell',
+                                        mwsize: [1, 1],
+                                        mwdata: [{
+                                            mwtype: 'struct',
+                                            mwsize: [1, 1],
+                                            mwdata: {
+                                                candidate: [cands[0]],
+                                                contextDir: [''],
+                                                entries: [{ mwtype: 'cell', mwsize: [0, 0], mwdata: [] }],
+                                                isBuiltin: [{ mwtype: 'bogus', mwsize: [1, 1], mwdata: [] }],
+                                                hasLoadedSimulinkModel: [false],
+                                                existCode: [0],
+                                                errorInfo: ['']
+                                            }
+                                        }]
+                                    }]
+                                }
+                            }]
+                        }
+                    }
+                    const simLoaded = probeVariant === 2
+                    const entryArr = simLoaded ? ['myModel % Simulink model (loaded)'] : []
+                    return {
+                        result: [{
+                            mwtype: 'struct',
+                            mwsize: [1, 1],
+                            mwdata: {
+                                status: ['ok'],
+                                probes: [{
+                                    mwtype: 'cell',
+                                    mwsize: [1, cands.length],
+                                    mwdata: cands.map(c => ({
+                                        mwtype: 'struct',
+                                        mwsize: [1, 1],
+                                        mwdata: {
+                                            candidate: [c],
+                                            contextDir: [''],
+                                            entries: [{ mwtype: 'cell', mwsize: [1, entryArr.length], mwdata: entryArr }],
+                                            isBuiltin: [false],
+                                            hasLoadedSimulinkModel: [simLoaded],
+                                            existCode: [simLoaded ? 4 : 0],
+                                            errorInfo: ['']
+                                        }
+                                    }))
+                                }]
+                            }
+                        }]
+                    }
+                }
+                throw new Error(`Unexpected feval: ${fnName}`)
+            }
+        } as any
+
+        const svc = new MatlabRenameEnvironmentService(mockMvm)
+        const env = await svc.getEnvironmentInfo()
+        assert.ok(env != null)
+        assert.strictEqual(env?.namelengthmax, 63)
+        assert.strictEqual(env?.isR2019bOrLater, true)
+        assert.strictEqual(env?.isR2026aOrLater, true)
+        assert.ok(env?.keywords.has('if'))
+        assert.strictEqual(envCalls, 1)
+
+        // Single-call deduplication: two identical requests produce ONE feval with 2 outputs
+        const r1 = await svc.probeSymbolCollisions([
+            { candidate: 'myModel', contextDir: '' },
+            { candidate: 'myModel', contextDir: '' }
+        ])
+        assert.ok(r1 != null && r1.length === 2)
+        assert.strictEqual(probeCalls, 1)
+        assert.strictEqual(r1[0].hasLoadedSimulinkModel, false)
+
+        // Separate call MUST NOT return stale cached probe!
+        probeVariant = 2
+        const r2 = await svc.probeSymbolCollisions([{ candidate: 'myModel', contextDir: '' }])
+        assert.ok(r2 != null && r2.length === 1)
+        assert.strictEqual(probeCalls, 2)
+        assert.strictEqual(r2[0].hasLoadedSimulinkModel, true)
+        assert.strictEqual(r2[0].existCode, 4)
+
+        // Malformed boolean fails closed
+        probeVariant = 3
+        const r3 = await svc.probeSymbolCollisions([{ candidate: 'myModel', contextDir: '' }])
+        assert.strictEqual(r3, null)
+    })
+
+    it('validates private_static_method caller scopes and hardens dynamic-field, grouped lambda, and inherited subsref checks', async () => {
+        const h = await createRenameHarness()
+        try {
+            // 1. private_static_method with intra-class bare import & variable collision
+            const privSrc = [
+                'classdef PrivCls',
+                '    methods (Static, Access = private)',
+                '        function y = privFn(a)',
+                '            y = a + 1;',
+                '        end',
+                '    end',
+                '    methods (Static)',
+                '        function out = run(a)',
+                '            import PrivCls.privFn',
+                '            x = 10;',
+                '            out = privFn(a) + x;',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const privUri = await h.addDiskFile('PrivCls.m', privSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'PrivCls', range: [0, 9, 0, 16] },
+                        range: [0, 0, 13, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [
+                            { name: 'methods', range: [1, 4, 5, 7] },
+                            { name: 'methods', range: [6, 4, 12, 7] }
+                        ],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('privFn', [2, 21, 2, 27], [2, 8, 4, 11], { isStaticMethod: true, isPublic: false, inputArgs: ['a'], outputArgs: ['y'] }),
+                            makeFn('run', [7, 23, 7, 26], [7, 8, 11, 11], {
+                                isStaticMethod: true,
+                                inputArgs: ['a'],
+                                outputArgs: ['out'],
+                                variableDefinitions: [makeRef(7, 17, 'out'), makeRef(7, 27, 'a'), makeRef(9, 12, 'x'), makeRef(10, 12, 'out')],
+                                variableReferences: [makeRef(7, 17, 'out'), makeRef(7, 27, 'a'), makeRef(9, 12, 'x'), makeRef(10, 12, 'out'), makeRef(10, 25, 'a'), makeRef(10, 30, 'x')],
+                                functionOrUnboundReferences: [makeRef(8, 12, 'import'), makeRef(8, 19, 'PrivCls.privFn'), makeRef(10, 18, 'privFn')]
+                            })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('PrivCls', { status: 'resolved', uri: privUri, canonicalKey: canonicalFileKey(privUri), fsPath: tryGetNormalizedFsPath(privUri)! })
+            await h.openDoc(privUri)
+
+            // Renaming privFn -> x conflicts with local variable x + exact import inside run!
+            const privConflict = await h.renameWithStatus(privUri, 2, 23, 'x')
+            assert.strictEqual(privConflict.status, 'rejected')
+            assert.ok((privConflict.collisions?.length ?? 0) > 0)
+
+            // Renaming privFn -> privFnV2 succeeds cleanly!
+            const privOk = await h.renameWithStatus(privUri, 2, 23, 'privFnV2')
+            assert.strictEqual(privOk.status, 'complete', privOk.reason)
+
+            // 2. Dynamic-field hardening: indexed write `s.(k)(1) = 1` & `if s.(k)` allowed;
+            //    `s.(m).ping()` after dynamic access, grouped lambda `@() (obj.(m)())`, and inherited `subsref` MUST fail closed!
+            const baseSubsrSrc = [
+                'classdef BaseSubsr',
+                '    methods',
+                '        function v = subsref(obj, S)',
+                '            v = builtin(\'subsref\', obj, S);',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const baseSubsrUri = await h.addDiskFile('BaseSubsr.m', baseSubsrSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'BaseSubsr', range: [0, 9, 0, 18] },
+                        range: [0, 0, 6, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 5, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('subsref', [2, 21, 2, 28], [2, 8, 4, 11], { inputArgs: ['obj', 'S'], outputArgs: ['v'] })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('BaseSubsr', { status: 'resolved', uri: baseSubsrUri, canonicalKey: canonicalFileKey(baseSubsrUri), fsPath: tryGetNormalizedFsPath(baseSubsrUri)! })
+
+            const subValSrc = [
+                'classdef SubVal < BaseSubsr',
+                '    methods (Static)',
+                '        function ping(x)',
+                '            assert(isscalar(x));',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const subValUri = await h.addDiskFile('SubVal.m', subValSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'SubVal', range: [0, 9, 0, 15] },
+                        range: [0, 0, 6, 3],
+                        isPublic: true,
+                        baseClasses: [{ name: 'BaseSubsr', range: [0, 18, 0, 27] }],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 5, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('ping', [2, 17, 2, 21], [2, 8, 4, 11], { isStaticMethod: true, inputArgs: ['x'], outputArgs: [] })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('SubVal', { status: 'resolved', uri: subValUri, canonicalKey: canonicalFileKey(subValUri), fsPath: tryGetNormalizedFsPath(subValUri)! })
+
+            const plainValSrc = [
+                'classdef PlainVal',
+                '    methods (Static)',
+                '        function ping(x)',
+                '            assert(isscalar(x));',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const plainValUri = await h.addDiskFile('PlainVal.m', plainValSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'PlainVal', range: [0, 9, 0, 17] },
+                        range: [0, 0, 6, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 5, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('ping', [2, 17, 2, 21], [2, 8, 4, 11], { isStaticMethod: true, inputArgs: ['x'], outputArgs: [] })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('PlainVal', { status: 'resolved', uri: plainValUri, canonicalKey: canonicalFileKey(plainValUri), fsPath: tryGetNormalizedFsPath(plainValUri)! })
+
+            // Indexed struct write + `if s.(k)` -> safe for PlainVal, PARTIAL for SubVal (inherits subsref!)
+            const structIdxSrc = [
+                'function ok = checkStruct(s, k)',
+                '    s.(k)(1) = 42;',
+                '    if s.(k)',
+                '        ok = true;',
+                '    else',
+                '        ok = false;',
+                '    end',
+                'end'
+            ].join('\n')
+            await h.addDiskFile('checkStruct.m', structIdxSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('checkStruct', [0, 14, 0, 25], [0, 0, 7, 3], {
+                            inputArgs: ['s', 'k'],
+                            outputArgs: ['ok'],
+                            variableDefinitions: [makeRef(0, 9, 'ok'), makeRef(0, 26, 's'), makeRef(0, 29, 'k'), makeRef(3, 8, 'ok'), makeRef(5, 8, 'ok')],
+                            variableReferences: [
+                                makeRef(0, 9, 'ok'), makeRef(0, 26, 's'), makeRef(0, 29, 'k'),
+                                makeRef(1, 4, 's'), makeRef(1, 7, 'k'),
+                                makeRef(2, 7, 's'), makeRef(2, 10, 'k'),
+                                makeRef(3, 8, 'ok'), makeRef(5, 8, 'ok')
+                            ]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(plainValUri)
+            await h.openDoc(subValUri)
+            const plainOk = await h.renameWithStatus(plainValUri, 2, 19, 'pingV2')
+            assert.strictEqual(plainOk.status, 'complete', plainOk.reason)
+            const subValPartial = await h.renameWithStatus(subValUri, 2, 19, 'pingV2')
+            assert.strictEqual(subValPartial.status, 'partial')
+
+            // Chained dynamic access `s.(m).ping(1)` -> MUST fail closed (`partial`) on PlainVal!
+            const chainedSrc = [
+                'function callChained(s, m)',
+                '    x = s.(m).ping(1);',
+                'end'
+            ].join('\n')
+            const chainedUri = await h.addDiskFile('callChained.m', chainedSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('callChained', [0, 9, 0, 20], [0, 0, 2, 3], {
+                            inputArgs: ['s', 'm'],
+                            variableDefinitions: [makeRef(0, 21, 's'), makeRef(0, 24, 'm'), makeRef(1, 4, 'x')],
+                            variableReferences: [makeRef(0, 21, 's'), makeRef(0, 24, 'm'), makeRef(1, 4, 'x'), makeRef(1, 8, 's'), makeRef(1, 11, 'm')]
+                        })
+                    ]
+                }
+            }))
+            const chainedPartial = await h.renameWithStatus(plainValUri, 2, 19, 'pingV2')
+            assert.strictEqual(chainedPartial.status, 'partial')
+            // Remove chained file and test grouped lambda `@() (obj.(m)(1))`
+            h.fileInfoIndex.deleteFile(chainedUri)
+            h.eligibleFileKeys.delete(canonicalFileKey(chainedUri))
+            await fs.unlink(tryGetNormalizedFsPath(chainedUri)!)
+
+            const groupedLambdaSrc = [
+                'function c = groupedCleanup(obj, m)',
+                '    c = onCleanup(@() (obj.(m)(1)));',
+                'end'
+            ].join('\n')
+            await h.addDiskFile('groupedCleanup.m', groupedLambdaSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('groupedCleanup', [0, 13, 0, 27], [0, 0, 2, 3], {
+                            inputArgs: ['obj', 'm'],
+                            outputArgs: ['c'],
+                            variableDefinitions: [makeRef(0, 9, 'c'), makeRef(0, 28, 'obj'), makeRef(0, 33, 'm'), makeRef(1, 4, 'c')],
+                            variableReferences: [makeRef(0, 9, 'c'), makeRef(0, 28, 'obj'), makeRef(0, 33, 'm'), makeRef(1, 4, 'c'), makeRef(1, 23, 'obj'), makeRef(1, 28, 'm')],
+                            functionOrUnboundReferences: [makeRef(1, 8, 'onCleanup')]
+                        })
+                    ]
+                }
+            }))
+            const groupedPartial = await h.renameWithStatus(plainValUri, 2, 19, 'pingV2')
+            assert.strictEqual(groupedPartial.status, 'partial')
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('enforces R2019b+ exact import conflicts, continued call Step 7 dispatch, Step 7 static/private exclusions, and exact which entry parsing', async () => {
+        const h = await createRenameHarness()
+        try {
+            // 1. R2019b+ exact import vs same-scope nested function conflict
+            const pkgFnSrc = 'function y = pkgFn(x)\n    y = x + 1;\nend\n'
+            const pkgFnUri = await h.addDiskFile('+mypkg/pkgFn.m', pkgFnSrc, makeCodeInfo({
+                package: 'mypkg',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('pkgFn', [0, 13, 0, 18], [0, 0, 2, 3], { inputArgs: ['x'], outputArgs: ['y'] })
+                    ]
+                }
+            }))
+            h.resolveMap.set('mypkg.pkgFn', { status: 'resolved', uri: pkgFnUri, canonicalKey: canonicalFileKey(pkgFnUri), fsPath: tryGetNormalizedFsPath(pkgFnUri)! })
+
+            const importCallerSrc = [
+                'function y = useImport(x)',
+                '    import mypkg.pkgFn',
+                '    y = pkgFn(x) + helper(x);',
+                '    function z = helper(v)',
+                '        z = v;',
+                '    end',
+                'end'
+            ].join('\n')
+            await h.addDiskFile('useImport.m', importCallerSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('useImport', [0, 13, 0, 22], [0, 0, 6, 3], {
+                            inputArgs: ['x'],
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(0, 23, 'x'), makeRef(2, 4, 'y')],
+                            variableReferences: [makeRef(0, 9, 'y'), makeRef(0, 23, 'x'), makeRef(2, 4, 'y'), makeRef(2, 14, 'x'), makeRef(2, 26, 'x')],
+                            functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(1, 11, 'mypkg.pkgFn'), makeRef(2, 8, 'pkgFn'), makeRef(2, 19, 'helper')],
+                            nestedScopes: [
+                                makeFn('helper', [3, 17, 3, 23], [3, 4, 5, 7], { inputArgs: ['v'], outputArgs: ['z'] })
+                            ]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(pkgFnUri)
+            const nestedImpConflict = await h.renameWithStatus(pkgFnUri, 0, 15, 'helper')
+            assert.strictEqual(nestedImpConflict.status, 'rejected')
+            assert.ok(nestedImpConflict.collisions?.some(c => c.kind === 'step2_exact_import_nested_fn_conflict'))
+
+            // 2. Step 7: Static and strictly-private methods on unrelated classes MUST NOT false-positive,
+            //    while a continued-line call `bareFn ...\n (w)` with an instance method MUST be caught!
+            const bareFnSrc = 'function y = bareFn(x)\n    y = x;\nend\n'
+            const bareFnUri = await h.addDiskFile('bareFn.m', bareFnSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('bareFn', [0, 13, 0, 19], [0, 0, 2, 3], { inputArgs: ['x'], outputArgs: ['y'] })
+                    ]
+                }
+            }))
+            h.resolveMap.set('bareFn', { status: 'resolved', uri: bareFnUri, canonicalKey: canonicalFileKey(bareFnUri), fsPath: tryGetNormalizedFsPath(bareFnUri)! })
+
+            const helperClsSrc = [
+                'classdef HelperCls',
+                '    methods (Static)',
+                '        function staticOnly(x)',
+                '            disp(x);',
+                '        end',
+                '    end',
+                '    methods (Access = private)',
+                '        function privOnly(obj)',
+                '            disp(obj);',
+                '        end',
+                '    end',
+                '    methods',
+                '        function instMethod(obj)',
+                '            disp(obj);',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const helperClsUri = await h.addDiskFile('HelperCls.m', helperClsSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'HelperCls', range: [0, 9, 0, 18] },
+                        range: [0, 0, 16, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [
+                            { name: 'methods', range: [1, 4, 5, 7] },
+                            { name: 'methods', range: [6, 4, 10, 7] },
+                            { name: 'methods', range: [11, 4, 15, 7] }
+                        ],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('staticOnly', [2, 17, 2, 27], [2, 8, 4, 11], { isStaticMethod: true, inputArgs: ['x'] }),
+                            makeFn('privOnly', [7, 17, 7, 25], [7, 8, 9, 11], { isPublic: false, inputArgs: ['obj'] }),
+                            makeFn('instMethod', [12, 17, 12, 27], [12, 8, 14, 11], { inputArgs: ['obj'] })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('HelperCls', { status: 'resolved', uri: helperClsUri, canonicalKey: canonicalFileKey(helperClsUri), fsPath: tryGetNormalizedFsPath(helperClsUri)! })
+
+            const contCallerSrc = [
+                'function y = contCaller(w)',
+                '    y = bareFn ...',
+                '        (w);',
+                'end'
+            ].join('\n')
+            await h.addDiskFile('contCaller.m', contCallerSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('contCaller', [0, 13, 0, 23], [0, 0, 3, 3], {
+                            inputArgs: ['w'],
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(0, 24, 'w'), makeRef(1, 4, 'y')],
+                            variableReferences: [makeRef(0, 9, 'y'), makeRef(0, 24, 'w'), makeRef(1, 4, 'y'), makeRef(2, 9, 'w')],
+                            functionOrUnboundReferences: [makeRef(1, 8, 'bareFn')]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(bareFnUri)
+
+            // Static & private methods on HelperCls are NOT dispatched as bare object methods -> complete!
+            const okStatic = await h.renameWithStatus(bareFnUri, 0, 15, 'staticOnly')
+            assert.strictEqual(okStatic.status, 'complete', okStatic.reason)
+            const okPriv = await h.renameWithStatus(bareFnUri, 0, 15, 'privOnly')
+            assert.strictEqual(okPriv.status, 'complete', okPriv.reason)
+            // Instance method `instMethod` MUST be caught even across line continuation `bareFn ...\n (w)`!
+            const step7Hit = await h.renameWithStatus(bareFnUri, 0, 15, 'instMethod')
+            assert.strictEqual(step7Hit.status, 'rejected')
+            assert.ok(step7Hit.collisions?.some(c => c.kind === 'step7_object_function_capture'))
+
+            // 3. `which` path folder containing "not found" MUST still collide (not skipped!),
+            //    and folder named `SimulinkHelpers` MUST NOT trigger `step9_simulink_model_collision`!
+            h.probeHandler.fn = (req) => {
+                if (req.candidate === 'notFoundDirTarget') {
+                    return {
+                        candidate: req.candidate,
+                        contextDir: req.contextDir ?? '',
+                        entries: [path.join('C:', 'work', 'not found', 'notFoundDirTarget.m')],
+                        isBuiltin: false,
+                        hasLoadedSimulinkModel: false,
+                        existCode: 2
+                    }
+                }
+                if (req.candidate === 'simFolderTarget') {
+                    return {
+                        candidate: req.candidate,
+                        contextDir: req.contextDir ?? '',
+                        entries: [path.join('C:', 'SimulinkHelpers', 'simFolderTarget.m')],
+                        isBuiltin: false,
+                        hasLoadedSimulinkModel: false,
+                        existCode: 2
+                    }
+                }
+                return {
+                    candidate: req.candidate,
+                    contextDir: req.contextDir ?? '',
+                    entries: [],
+                    isBuiltin: false,
+                    hasLoadedSimulinkModel: false,
+                    existCode: 0
+                }
+            }
+            const nfCol = await h.renameWithStatus(bareFnUri, 0, 15, 'notFoundDirTarget')
+            assert.strictEqual(nfCol.status, 'rejected')
+            assert.ok(nfCol.collisions?.some(c => c.kind === 'path_shadowing' || c.kind === 'step10_path_capture'))
+
+            const simFolderCol = await h.renameWithStatus(bareFnUri, 0, 15, 'simFolderTarget')
+            assert.strictEqual(simFolderCol.status, 'rejected')
+            assert.ok(simFolderCol.collisions?.every(c => c.kind !== 'simulink_model_shadowing' && c.kind !== 'step8_simulink_model_capture'))
+            assert.ok(simFolderCol.collisions?.some(c => c.kind === 'path_shadowing' || c.kind === 'step10_path_capture'))
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('enforces external cross-kind contracts, multiple-inheritance sibling collisions, and allows legal private base-member renames', async () => {
+        const h = await createRenameHarness()
+        try {
+            // 1. External cross-kind: property colliding with external method `handle.addlistener`,
+            //    and method colliding with external property `ExtWithProp.ExtProp`
+            h.externalMetaMap.set('ExtWithProp', {
+                name: 'ExtWithProp',
+                isAbstract: false,
+                isSealed: false,
+                restrictsSubclassing: false,
+                directSuperclasses: [],
+                transitiveSuperclasses: [],
+                abstractMethods: [],
+                abstractProperties: [],
+                methods: [{ name: 'extMethod', definingClass: 'ExtWithProp', isAbstract: false, isSealed: false, isStatic: false, access: 'public' }],
+                properties: [{ name: 'ExtProp', definingClass: 'ExtWithProp', isAbstract: false, isConstant: false, getAccess: 'public', setAccess: 'public' }]
+            })
+            const subExtSrc = [
+                'classdef SubExt < ExtWithProp',
+                '    properties (Access = private)',
+                '        myProp',
+                '    end',
+                '    methods (Access = private)',
+                '        function myMethod(obj)',
+                '            disp(obj.myProp);',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const subExtUri = await h.addDiskFile('SubExt.m', subExtSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'SubExt', range: [0, 9, 0, 15] },
+                        range: [0, 0, 9, 3],
+                        isPublic: true,
+                        baseClasses: [{ name: 'ExtWithProp', range: [0, 18, 0, 29] }],
+                        propertiesBlocks: [{ name: 'properties', range: [1, 4, 3, 7] }],
+                        methodsBlocks: [{ name: 'methods', range: [4, 4, 8, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [{ name: 'myProp', range: [2, 8, 2, 14] }],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('myMethod', [5, 17, 5, 25], [5, 8, 7, 11], {
+                                isPublic: false,
+                                inputArgs: ['obj'],
+                                variableDefinitions: [makeRef(5, 26, 'obj')],
+                                variableReferences: [makeRef(5, 26, 'obj'), makeRef(6, 17, 'obj.myProp')]
+                            })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('SubExt', { status: 'resolved', uri: subExtUri, canonicalKey: canonicalFileKey(subExtUri), fsPath: tryGetNormalizedFsPath(subExtUri)! })
+            await h.openDoc(subExtUri)
+
+            const propHitsExtMethod = await h.renameWithStatus(subExtUri, 2, 10, 'extMethod')
+            assert.strictEqual(propHitsExtMethod.status, 'unsupported')
+            assert.match(propHitsExtMethod.reason ?? '', /external base-class method/i)
+            const methodHitsExtProp = await h.renameWithStatus(subExtUri, 5, 20, 'ExtProp')
+            assert.strictEqual(methodHitsExtProp.status, 'unsupported')
+            assert.match(methodHitsExtProp.reason ?? '', /external base-class property/i)
+
+            // 2. Multiple inheritance `ChildMI < ParentA & ParentB`: renaming ParentA.foo (Static) -> bar collides with ParentB.bar!
+            const parentASrc = [
+                'classdef ParentA',
+                '    methods (Static)',
+                '        function foo(x)',
+                '            disp(x);',
+                '        end',
+                '    end',
+                '    methods (Access = private)',
+                '        function privA(obj)',
+                '            disp(obj);',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const parentAUri = await h.addDiskFile('ParentA.m', parentASrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'ParentA', range: [0, 9, 0, 16] },
+                        range: [0, 0, 11, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [
+                            { name: 'methods', range: [1, 4, 5, 7] },
+                            { name: 'methods', range: [6, 4, 10, 7] }
+                        ],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('foo', [2, 17, 2, 20], [2, 8, 4, 11], { isStaticMethod: true, inputArgs: ['x'] }),
+                            makeFn('privA', [7, 17, 7, 22], [7, 8, 9, 11], { isPublic: false, inputArgs: ['obj'] })
+                        ]
+                    }
+                }
+            }))
+            const parentBSrc = [
+                'classdef ParentB',
+                '    methods',
+                '        function bar(obj)',
+                '            disp(obj);',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const parentBUri = await h.addDiskFile('ParentB.m', parentBSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'ParentB', range: [0, 9, 0, 16] },
+                        range: [0, 0, 6, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 5, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('bar', [2, 17, 2, 20], [2, 8, 4, 11], { inputArgs: ['obj'] })
+                        ]
+                    }
+                }
+            }))
+            const childMISrc = [
+                'classdef ChildMI < ParentA & ParentB',
+                '    methods',
+                '        function childOwn(obj)',
+                '            disp(obj);',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const childMIUri = await h.addDiskFile('ChildMI.m', childMISrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'ChildMI', range: [0, 9, 0, 16] },
+                        range: [0, 0, 6, 3],
+                        isPublic: true,
+                        baseClasses: [
+                            { name: 'ParentA', range: [0, 19, 0, 26] },
+                            { name: 'ParentB', range: [0, 29, 0, 36] }
+                        ],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 5, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('childOwn', [2, 17, 2, 25], [2, 8, 4, 11], { inputArgs: ['obj'] })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('ParentA', { status: 'resolved', uri: parentAUri, canonicalKey: canonicalFileKey(parentAUri), fsPath: tryGetNormalizedFsPath(parentAUri)! })
+            h.resolveMap.set('ParentB', { status: 'resolved', uri: parentBUri, canonicalKey: canonicalFileKey(parentBUri), fsPath: tryGetNormalizedFsPath(parentBUri)! })
+            h.resolveMap.set('ChildMI', { status: 'resolved', uri: childMIUri, canonicalKey: canonicalFileKey(childMIUri), fsPath: tryGetNormalizedFsPath(childMIUri)! })
+            await h.openDoc(parentAUri)
+
+            const miCollision = await h.renameWithStatus(parentAUri, 2, 18, 'bar')
+            assert.strictEqual(miCollision.status, 'unsupported')
+            assert.match(miCollision.reason ?? '', /multiple-inheritance/i)
+
+            // 3. Strictly-private base method `ParentA.privA` renamed to `childOwn` (independent subclass method) is LEGAL!
+            const privRenameOk = await h.renameWithStatus(parentAUri, 7, 19, 'childOwn')
+            assert.strictEqual(privRenameOk.status, 'complete', privRenameOk.reason)
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('detects case-only rename destination drift in MutationPlanManager and gates prepareRename on indexWorkspace', async () => {
+        const h = await createRenameHarness()
+        try {
+            const fooSrc = 'function y = foo(x)\n    y = x;\nend\n'
+            const fooUri = await h.addDiskFile('foo.m', fooSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('foo', [0, 13, 0, 16], [0, 0, 2, 3], {
+                            inputArgs: ['x'],
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(0, 17, 'x'), makeRef(1, 4, 'y')],
+                            variableReferences: [makeRef(0, 9, 'y'), makeRef(0, 17, 'x'), makeRef(1, 4, 'y'), makeRef(1, 8, 'x')]
+                        })
+                    ]
+                }
+            }))
+            h.resolveMap.set('foo', { status: 'resolved', uri: fooUri, canonicalKey: canonicalFileKey(fooUri), fsPath: tryGetNormalizedFsPath(fooUri)! })
+            await h.openDoc(fooUri)
+
+            // 1. prepareRename returns null when indexWorkspace is false (even for local variables!)
+            configStub.resolves({
+                installPath: '',
+                matlabConnectionTiming: 'onStart',
+                indexWorkspace: false,
+                telemetry: false,
+                signIn: false,
+                maxFileSizeForIndexing: 0,
+                ignoredPaths: [],
+                ignoredPathsBaseUri: ''
+            } as any)
+            try {
+                const prep = await h.renameProvider.prepareRename({
+                    textDocument: { uri: fooUri },
+                    position: { line: 0, character: 17 }
+                }, h.documentManager)
+                assert.strictEqual(prep, null)
+            } finally {
+                configStub.resolves({
+                    installPath: '',
+                    matlabConnectionTiming: 'onStart',
+                    indexWorkspace: true,
+                    telemetry: false,
+                    signIn: false,
+                    maxFileSizeForIndexing: 0,
+                    ignoredPaths: [],
+                    ignoredPathsBaseUri: ''
+                } as any)
+            }
+
+            // 2. Case-only file rename `foo.m` -> `Foo.m`: freshness passes initially, then fails if on-disk casing changes!
+            const planRes = await h.renameWithStatus(fooUri, 0, 14, 'Foo')
+            assert.strictEqual(planRes.status, 'complete', planRes.reason)
+            assert.ok(planRes.planToken != null && planRes.workspaceEdit != null)
+
+            await h.closeDoc(fooUri)
+            const freshBefore = await h.mutationPlanManager.validatePlanFreshness({
+                planId: planRes.planToken!.planId,
+                editDigest: planRes.planToken!.editDigest,
+                closedPlanningUris: [fooUri]
+            })
+            assert.strictEqual(freshBefore.fresh, true, freshBefore.reason)
+
+            // Externally rename `foo.m` -> `Foo.m` on disk (two-step via temp name so Windows updates exact directory entry)
+            const oldFs = tryGetNormalizedFsPath(fooUri)!
+            const tmpFs = path.join(path.dirname(oldFs), 'foo_tmp_swap.m')
+            const newFs = path.join(path.dirname(oldFs), 'Foo.m')
+            await fs.rename(oldFs, tmpFs)
+            await fs.rename(tmpFs, newFs)
+
+            const freshAfter = await h.mutationPlanManager.validatePlanFreshness({
+                planId: planRes.planToken!.planId,
+                editDigest: planRes.planToken!.editDigest,
+                closedPlanningUris: [fooUri]
+            })
+            assert.strictEqual(freshAfter.fresh, false)
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('handles block comments in continuations for both Step 7 and Rule 1 without false accepts', async () => {
+        const h = await createRenameHarness()
+        try {
+            // 1. Step 7: `bareFn ...\n%{\ncomment\n%}\n(w);` MUST be classified as `may_pass_object` -> rejected!
+            const bareFnSrc = 'function y = bareFn(x)\n    y = x;\nend\n'
+            const bareFnUri = await h.addDiskFile('bareFn.m', bareFnSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('bareFn', [0, 13, 0, 19], [0, 0, 2, 3], { inputArgs: ['x'], outputArgs: ['y'] })
+                    ]
+                }
+            }))
+            h.resolveMap.set('bareFn', { status: 'resolved', uri: bareFnUri, canonicalKey: canonicalFileKey(bareFnUri), fsPath: tryGetNormalizedFsPath(bareFnUri)! })
+
+            const objClsSrc = [
+                'classdef ObjCls',
+                '    methods',
+                '        function targetM(obj)',
+                '            disp(obj);',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const objClsUri = await h.addDiskFile('ObjCls.m', objClsSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'ObjCls', range: [0, 9, 0, 15] },
+                        range: [0, 0, 6, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 5, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('targetM', [2, 17, 2, 24], [2, 8, 4, 11], { inputArgs: ['obj'] })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('ObjCls', { status: 'resolved', uri: objClsUri, canonicalKey: canonicalFileKey(objClsUri), fsPath: tryGetNormalizedFsPath(objClsUri)! })
+
+            const blockContSrc = [
+                'function y = blockCaller(w)',
+                '    y = bareFn ...',
+                '%{',
+                'block comment',
+                '%}',
+                '        (w);',
+                'end'
+            ].join('\n')
+            await h.addDiskFile('blockCaller.m', blockContSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('blockCaller', [0, 13, 0, 24], [0, 0, 6, 3], {
+                            inputArgs: ['w'],
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(0, 25, 'w'), makeRef(1, 4, 'y')],
+                            variableReferences: [makeRef(0, 9, 'y'), makeRef(0, 25, 'w'), makeRef(1, 4, 'y'), makeRef(5, 9, 'w')],
+                            functionOrUnboundReferences: [makeRef(1, 8, 'bareFn')]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(bareFnUri)
+            const step7Block = await h.renameWithStatus(bareFnUri, 0, 15, 'targetM')
+            assert.strictEqual(step7Block.status, 'rejected')
+            assert.ok(step7Block.collisions?.some(c => c.kind === 'step7_object_function_capture'))
+
+            // 2. Rule 1: `s.(m) ...\n%{\n=\n%}\n();` MUST NOT stop at the commented `=` -> fails closed (`partial`)!
+            const staticClsSrc = [
+                'classdef StaticCls',
+                '    methods (Static)',
+                '        function runZero(x)',
+                '            assert(isscalar(x));',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const staticClsUri = await h.addDiskFile('StaticCls.m', staticClsSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'StaticCls', range: [0, 9, 0, 18] },
+                        range: [0, 0, 6, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 5, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('runZero', [2, 17, 2, 24], [2, 8, 4, 11], { isStaticMethod: true, inputArgs: ['x'], outputArgs: [] })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('StaticCls', { status: 'resolved', uri: staticClsUri, canonicalKey: canonicalFileKey(staticClsUri), fsPath: tryGetNormalizedFsPath(staticClsUri)! })
+
+            const blockDynSrc = [
+                'function callDynBlock(s, m)',
+                '    s.(m) ...',
+                '%{',
+                '=',
+                '%}',
+                '    ();',
+                'end'
+            ].join('\n')
+            await h.addDiskFile('callDynBlock.m', blockDynSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('callDynBlock', [0, 9, 0, 21], [0, 0, 6, 3], {
+                            inputArgs: ['s', 'm'],
+                            variableDefinitions: [makeRef(0, 22, 's'), makeRef(0, 25, 'm')],
+                            variableReferences: [makeRef(0, 22, 's'), makeRef(0, 25, 'm'), makeRef(1, 4, 's'), makeRef(1, 7, 'm')]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(staticClsUri)
+            const dynBlockPartial = await h.renameWithStatus(staticClsUri, 2, 19, 'runZeroV2')
+            assert.strictEqual(dynBlockPartial.status, 'partial')
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('catches reverse wildcard capture in unedited @Class/private helpers for private_static_method', async () => {
+        const h = await createRenameHarness()
+        try {
+            const clsFolderUri = toCanonicalFileUri(path.join(h.rootDir, '@PrivC'))
+            const clsSrc = [
+                'classdef PrivC',
+                '    methods (Static, Access = private)',
+                '        function oldPriv()',
+                '            disp(1);',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const clsUri = await h.addDiskFile('@PrivC/PrivC.m', clsSrc, makeCodeInfo({
+                hasClassInfo: true,
+                classDefFolder: clsFolderUri,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'PrivC', range: [0, 9, 0, 14] },
+                        range: [0, 0, 6, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 5, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('oldPriv', [2, 17, 2, 24], [2, 8, 4, 11], { isStaticMethod: true, isPublic: false })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('PrivC', { status: 'resolved', uri: clsUri, canonicalKey: canonicalFileKey(clsUri), fsPath: tryGetNormalizedFsPath(clsUri)! })
+
+            // Unedited `@PrivC/private/helper.m` has `import PrivC.*` and calls `newPriv()` (no `oldPriv` reference!)
+            const helperSrc = [
+                'function y = helper()',
+                '    import PrivC.*',
+                '    y = newPriv();',
+                'end'
+            ].join('\n')
+            await h.addDiskFile('@PrivC/private/helper.m', helperSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('helper', [0, 13, 0, 19], [0, 0, 3, 3], {
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(2, 4, 'y')],
+                            variableReferences: [makeRef(0, 9, 'y'), makeRef(2, 4, 'y')],
+                            functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(2, 8, 'newPriv')]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(clsUri)
+
+            const res = await h.renameWithStatus(clsUri, 2, 19, 'newPriv')
+            assert.strictEqual(res.status, 'rejected')
+            assert.ok(res.collisions?.some(c => c.kind === 'step5_wildcard_reverse_capture'))
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('detects custom indexing overloads on external descendants and secondary multiple-inheritance parents', async () => {
+        const h = await createRenameHarness()
+        try {
+            const baseSrc = [
+                'classdef BaseIdx',
+                '    methods (Static)',
+                '        function ping(x)',
+                '            assert(isscalar(x));',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const baseUri = await h.addDiskFile('BaseIdx.m', baseSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'BaseIdx', range: [0, 9, 0, 16] },
+                        range: [0, 0, 6, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 5, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('ping', [2, 17, 2, 21], [2, 8, 4, 11], { isStaticMethod: true, inputArgs: ['x'], outputArgs: [] })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('BaseIdx', { status: 'resolved', uri: baseUri, canonicalKey: canonicalFileKey(baseUri), fsPath: tryGetNormalizedFsPath(baseUri)! })
+
+            const dynReaderSrc = 'function v = readDyn(s, k)\n    v = s.(k);\nend\n'
+            await h.addDiskFile('readDyn.m', dynReaderSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('readDyn', [0, 13, 0, 20], [0, 0, 2, 3], {
+                            inputArgs: ['s', 'k'],
+                            outputArgs: ['v'],
+                            variableDefinitions: [makeRef(0, 9, 'v'), makeRef(0, 21, 's'), makeRef(0, 24, 'k'), makeRef(1, 4, 'v')],
+                            variableReferences: [makeRef(0, 9, 'v'), makeRef(0, 21, 's'), makeRef(0, 24, 'k'), makeRef(1, 4, 'v'), makeRef(1, 8, 's'), makeRef(1, 11, 'k')]
+                        })
+                    ]
+                }
+            }))
+
+            // Case 1: External intermediary `ExtMid < BaseIdx` defines `subsref`, workspace `SubViaExt < ExtMid`
+            h.externalMetaMap.set('ExtMid', {
+                name: 'ExtMid',
+                isAbstract: false,
+                isSealed: false,
+                restrictsSubclassing: false,
+                directSuperclasses: ['BaseIdx'],
+                transitiveSuperclasses: ['BaseIdx'],
+                abstractMethods: [],
+                abstractProperties: [],
+                methods: [{ name: 'subsref', definingClass: 'ExtMid', isAbstract: false, isSealed: false, isStatic: false, access: 'public' }],
+                properties: []
+            })
+            const subExtSrc = 'classdef SubViaExt < ExtMid\nend\n'
+            const subExtUri = await h.addDiskFile('SubViaExt.m', subExtSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'SubViaExt', range: [0, 9, 0, 18] },
+                        range: [0, 0, 1, 3],
+                        isPublic: true,
+                        baseClasses: [{ name: 'ExtMid', range: [0, 21, 0, 27] }],
+                        propertiesBlocks: [],
+                        methodsBlocks: [],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: []
+                    }
+                }
+            }))
+            h.resolveMap.set('SubViaExt', { status: 'resolved', uri: subExtUri, canonicalKey: canonicalFileKey(subExtUri), fsPath: tryGetNormalizedFsPath(subExtUri)! })
+            await h.openDoc(baseUri)
+
+            const viaExtRes = await h.renameWithStatus(baseUri, 2, 19, 'pingV2')
+            assert.strictEqual(viaExtRes.status, 'partial')
+
+            // Remove SubViaExt and test Case 2: Multiple-inheritance `SubMI < BaseIdx & SubsrMixin`
+            h.fileInfoIndex.deleteFile(subExtUri)
+            h.eligibleFileKeys.delete(canonicalFileKey(subExtUri))
+            await fs.unlink(tryGetNormalizedFsPath(subExtUri)!)
+
+            const mixinSrc = [
+                'classdef SubsrMixin',
+                '    methods',
+                '        function v = subsref(obj, S)',
+                '            v = builtin(\'subsref\', obj, S);',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const mixinUri = await h.addDiskFile('SubsrMixin.m', mixinSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'SubsrMixin', range: [0, 9, 0, 19] },
+                        range: [0, 0, 6, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 5, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('subsref', [2, 21, 2, 28], [2, 8, 4, 11], { inputArgs: ['obj', 'S'], outputArgs: ['v'] })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('SubsrMixin', { status: 'resolved', uri: mixinUri, canonicalKey: canonicalFileKey(mixinUri), fsPath: tryGetNormalizedFsPath(mixinUri)! })
+
+            const subMiSrc = 'classdef SubMI < BaseIdx & SubsrMixin\nend\n'
+            const subMiUri = await h.addDiskFile('SubMI.m', subMiSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'SubMI', range: [0, 9, 0, 14] },
+                        range: [0, 0, 1, 3],
+                        isPublic: true,
+                        baseClasses: [
+                            { name: 'BaseIdx', range: [0, 17, 0, 24] },
+                            { name: 'SubsrMixin', range: [0, 27, 0, 37] }
+                        ],
+                        propertiesBlocks: [],
+                        methodsBlocks: [],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: []
+                    }
+                }
+            }))
+            h.resolveMap.set('SubMI', { status: 'resolved', uri: subMiUri, canonicalKey: canonicalFileKey(subMiUri), fsPath: tryGetNormalizedFsPath(subMiUri)! })
+
+            const miRes = await h.renameWithStatus(baseUri, 2, 19, 'pingV2')
+            assert.strictEqual(miRes.status, 'partial')
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('separates nested exact-import legality from outer bindings and gates R2019a vs R2019b+ precedence', async () => {
+        const h = await createRenameHarness()
+        try {
+            const pkgFnSrc = 'function y = pkgFn(a)\n    y = a + 1;\nend\n'
+            const pkgFnUri = await h.addDiskFile('+mypkg/pkgFn.m', pkgFnSrc, makeCodeInfo({
+                package: 'mypkg',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('pkgFn', [0, 13, 0, 18], [0, 0, 2, 3], { inputArgs: ['a'], outputArgs: ['y'] })
+                    ]
+                }
+            }))
+            h.resolveMap.set('mypkg.pkgFn', { status: 'resolved', uri: pkgFnUri, canonicalKey: canonicalFileKey(pkgFnUri), fsPath: tryGetNormalizedFsPath(pkgFnUri)! })
+
+            // Outer declares `x = 1` and sibling nested function `sibling()`; nested `inner()` declares `import mypkg.pkgFn`
+            // without referencing `x` or `sibling` -> nested exact import legally shadows outer `x` and `sibling`!
+            const nestedImpSrc = [
+                'function out = outerFn(a)',
+                '    x = 1;',
+                '    out = inner(a) + x + sibling(a);',
+                '    function r = inner(v)',
+                '        import mypkg.pkgFn',
+                '        r = pkgFn(v);',
+                '    end',
+                '    function s = sibling(v)',
+                '        s = v;',
+                '    end',
+                'end'
+            ].join('\n')
+            const nestedImpUri = await h.addDiskFile('outerFn.m', nestedImpSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('outerFn', [0, 15, 0, 22], [0, 0, 10, 3], {
+                            inputArgs: ['a'],
+                            outputArgs: ['out'],
+                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(0, 23, 'a'), makeRef(1, 4, 'x'), makeRef(2, 4, 'out')],
+                            variableReferences: [makeRef(0, 9, 'out'), makeRef(0, 23, 'a'), makeRef(1, 4, 'x'), makeRef(2, 4, 'out'), makeRef(2, 16, 'a'), makeRef(2, 21, 'x'), makeRef(2, 33, 'a')],
+                            functionOrUnboundReferences: [makeRef(2, 10, 'inner'), makeRef(2, 25, 'sibling')],
+                            nestedScopes: [
+                                makeFn('inner', [3, 17, 3, 22], [3, 4, 6, 7], {
+                                    inputArgs: ['v'],
+                                    outputArgs: ['r'],
+                                    variableDefinitions: [makeRef(3, 13, 'r'), makeRef(3, 23, 'v'), makeRef(5, 8, 'r')],
+                                    variableReferences: [makeRef(3, 13, 'r'), makeRef(3, 23, 'v'), makeRef(5, 8, 'r'), makeRef(5, 18, 'v')],
+                                    functionOrUnboundReferences: [makeRef(4, 8, 'import'), makeRef(4, 15, 'mypkg.pkgFn'), makeRef(5, 12, 'pkgFn')]
+                                }),
+                                makeFn('sibling', [7, 17, 7, 24], [7, 4, 9, 7], { inputArgs: ['v'], outputArgs: ['s'] })
+                            ]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(pkgFnUri)
+
+            // Under R2026b (isR2019bOrLater=true), nested exact import legally shadows unshared outer `x` and sibling `sibling`!
+            const shadowOuterVarOk = await h.renameWithStatus(pkgFnUri, 0, 15, 'x')
+            assert.strictEqual(shadowOuterVarOk.status, 'complete', shadowOuterVarOk.reason)
+            const shadowSiblingOk = await h.renameWithStatus(pkgFnUri, 0, 15, 'sibling')
+            assert.strictEqual(shadowSiblingOk.status, 'complete', shadowSiblingOk.reason)
+
+            // Remove outerFn.m and test R2019a vs R2019b+ wildcard vs local function precedence
+            h.fileInfoIndex.deleteFile(nestedImpUri)
+            h.eligibleFileKeys.delete(canonicalFileKey(nestedImpUri))
+            await fs.unlink(tryGetNormalizedFsPath(nestedImpUri)!)
+
+            const wcLocalSrc = [
+                'function y = useWc(a)',
+                '    import mypkg.*',
+                '    y = pkgFn(a);',
+                'end',
+                'function z = targetLocal(v)',
+                '    z = v;',
+                'end'
+            ].join('\n')
+            await h.addDiskFile('useWc.m', wcLocalSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('useWc', [0, 13, 0, 18], [0, 0, 3, 3], {
+                            inputArgs: ['a'],
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(0, 19, 'a'), makeRef(2, 4, 'y')],
+                            variableReferences: [makeRef(0, 9, 'y'), makeRef(0, 19, 'a'), makeRef(2, 4, 'y'), makeRef(2, 14, 'a')],
+                            functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(2, 8, 'pkgFn')]
+                        }),
+                        makeFn('targetLocal', [4, 13, 4, 24], [4, 0, 6, 3], { isPublic: false, inputArgs: ['v'], outputArgs: ['z'] })
+                    ]
+                }
+            }))
+
+            // Under R2019b+: local function outranks wildcard import -> REJECTED (`step4_local_function_capture`)!
+            const r19bRes = await h.renameWithStatus(pkgFnUri, 0, 15, 'targetLocal')
+            assert.strictEqual(r19bRes.status, 'rejected')
+            assert.ok(r19bRes.collisions?.some(c => c.kind === 'step4_local_function_capture'))
+
+            // Under R2019a (isR2019bOrLater=false): wildcard import outranks local function -> COMPLETE!
+            h.envInfo.value = {
+                namelengthmax: 63,
+                keywords: DEFAULT_MATLAB_KEYWORDS,
+                matlabRelease: 'R2019a',
+                isR2019bOrLater: false,
+                isR2026aOrLater: false
+            }
+            const r19aRes = await h.renameWithStatus(pkgFnUri, 0, 15, 'targetLocal')
+            assert.strictEqual(r19aRes.status, 'complete', r19aRes.reason)
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('excludes MVM static/private Step 7 entries, Simulink class methods, private external members, and expands Rule 1/2', async () => {
+        const h = await createRenameHarness()
+        try {
+            // 1. MVM Step 7 static/private exclusions + Simulink class method non-misclassification
+            const bareFnSrc = 'function y = bareFn(x)\n    y = x;\nend\n'
+            const bareFnUri = await h.addDiskFile('bareFn.m', bareFnSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('bareFn', [0, 13, 0, 19], [0, 0, 2, 3], { inputArgs: ['x'], outputArgs: ['y'] })
+                    ]
+                }
+            }))
+            h.resolveMap.set('bareFn', { status: 'resolved', uri: bareFnUri, canonicalKey: canonicalFileKey(bareFnUri), fsPath: tryGetNormalizedFsPath(bareFnUri)! })
+
+            const helperClsSrc = [
+                'classdef HelperCls',
+                '    methods (Access = private)',
+                '        function privOnly(obj)',
+                '            disp(obj);',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const helperClsUri = await h.addDiskFile('HelperCls.m', helperClsSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'HelperCls', range: [0, 9, 0, 18] },
+                        range: [0, 0, 6, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 5, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('privOnly', [2, 17, 2, 25], [2, 8, 4, 11], { isPublic: false, inputArgs: ['obj'] })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('HelperCls', { status: 'resolved', uri: helperClsUri, canonicalKey: canonicalFileKey(helperClsUri), fsPath: tryGetNormalizedFsPath(helperClsUri)! })
+
+            const callerSrc = 'function y = callBare(w)\n    y = bareFn(w);\nend\n'
+            await h.addDiskFile('callBare.m', callerSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('callBare', [0, 13, 0, 21], [0, 0, 2, 3], {
+                            inputArgs: ['w'],
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(0, 22, 'w'), makeRef(1, 4, 'y')],
+                            variableReferences: [makeRef(0, 9, 'y'), makeRef(0, 22, 'w'), makeRef(1, 4, 'y'), makeRef(1, 15, 'w')],
+                            functionOrUnboundReferences: [makeRef(1, 8, 'bareFn')]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(bareFnUri)
+
+            const helperFs = tryGetNormalizedFsPath(helperClsUri)!
+            h.probeHandler.fn = (req) => {
+                if (req.candidate === 'staticFromMvm') {
+                    return {
+                        candidate: req.candidate,
+                        contextDir: req.contextDir ?? '',
+                        entries: ['C:\\work\\@HelperCls\\staticFromMvm.m  % HelperCls static method'],
+                        isBuiltin: false,
+                        hasLoadedSimulinkModel: false,
+                        existCode: 2
+                    }
+                }
+                if (req.candidate === 'privOnly') {
+                    return {
+                        candidate: req.candidate,
+                        contextDir: req.contextDir ?? '',
+                        entries: [`${helperFs}  % HelperCls method`],
+                        isBuiltin: false,
+                        hasLoadedSimulinkModel: false,
+                        existCode: 2
+                    }
+                }
+                if (req.candidate === 'slMethodName') {
+                    return {
+                        candidate: req.candidate,
+                        contextDir: req.contextDir ?? '',
+                        entries: ['C:\\work\\target.m  % Simulink.BlockDiagram method'],
+                        isBuiltin: false,
+                        hasLoadedSimulinkModel: false,
+                        existCode: 2
+                    }
+                }
+                return {
+                    candidate: req.candidate,
+                    contextDir: req.contextDir ?? '',
+                    entries: [],
+                    isBuiltin: false,
+                    hasLoadedSimulinkModel: false,
+                    existCode: 0
+                }
+            }
+            const okStaticMvm = await h.renameWithStatus(bareFnUri, 0, 15, 'staticFromMvm')
+            assert.strictEqual(okStaticMvm.status, 'complete', okStaticMvm.reason)
+            const okPrivMvm = await h.renameWithStatus(bareFnUri, 0, 15, 'privOnly')
+            assert.strictEqual(okPrivMvm.status, 'complete', okPrivMvm.reason)
+            // Simulink class method is NOT a loaded Simulink model (`simulink_model_shadowing`); only Step 7 object method applies!
+            const slMethodRes = await h.renameWithStatus(bareFnUri, 0, 15, 'slMethodName')
+            assert.strictEqual(slMethodRes.status, 'rejected')
+            assert.ok(slMethodRes.collisions?.every(c => c.kind !== 'simulink_model_shadowing'))
+            assert.ok(slMethodRes.collisions?.some(c => c.kind === 'step7_object_function_capture'))
+
+            // 2. Strictly private external members do NOT cause false rejection in derived workspace classes!
+            h.externalMetaMap.set('ExtPrivBase', {
+                name: 'ExtPrivBase',
+                isAbstract: false,
+                isSealed: false,
+                restrictsSubclassing: false,
+                directSuperclasses: [],
+                transitiveSuperclasses: [],
+                abstractMethods: [],
+                abstractProperties: [],
+                methods: [{ name: 'extPrivM', definingClass: 'ExtPrivBase', isAbstract: false, isSealed: false, isStatic: false, access: 'private' }],
+                properties: [{ name: 'extPrivP', definingClass: 'ExtPrivBase', isAbstract: false, isConstant: false, getAccess: 'private', setAccess: 'private' }]
+            })
+            const derivedSrc = [
+                'classdef DerivedPriv < ExtPrivBase',
+                '    properties (Access = private)',
+                '        myP',
+                '    end',
+                '    methods (Access = private)',
+                '        function myM(obj)',
+                '            disp(obj.myP);',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const derivedUri = await h.addDiskFile('DerivedPriv.m', derivedSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'DerivedPriv', range: [0, 9, 0, 20] },
+                        range: [0, 0, 9, 3],
+                        isPublic: true,
+                        baseClasses: [{ name: 'ExtPrivBase', range: [0, 23, 0, 34] }],
+                        propertiesBlocks: [{ name: 'properties', range: [1, 4, 3, 7] }],
+                        methodsBlocks: [{ name: 'methods', range: [4, 4, 8, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [{ name: 'myP', range: [2, 8, 2, 11] }],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('myM', [5, 17, 5, 20], [5, 8, 7, 11], {
+                                isPublic: false,
+                                inputArgs: ['obj'],
+                                variableDefinitions: [makeRef(5, 21, 'obj')],
+                                variableReferences: [makeRef(5, 21, 'obj'), makeRef(6, 17, 'obj.myP')]
+                            })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('DerivedPriv', { status: 'resolved', uri: derivedUri, canonicalKey: canonicalFileKey(derivedUri), fsPath: tryGetNormalizedFsPath(derivedUri)! })
+            await h.openDoc(derivedUri)
+
+            const okPrivExtProp = await h.renameWithStatus(derivedUri, 5, 18, 'extPrivP')
+            assert.strictEqual(okPrivExtProp.status, 'complete', okPrivExtProp.reason)
+            const okPrivExtMethod = await h.renameWithStatus(derivedUri, 2, 9, 'extPrivM')
+            assert.strictEqual(okPrivExtMethod.status, 'complete', okPrivExtMethod.reason)
+
+            // 3. Rule 1 indexed LHS write (`s.(k)(1) = val`) works even for value-returning static methods;
+            //    Rule 2 brace indexing (`s.(m){1}`), colon (`s.(m):1`), and grouped lambda op (`@() (1 + obj.(m)())`)
+            //    are recognized as provably value-producing for zero-output static methods!
+            const staticR12Src = [
+                'classdef StaticR12',
+                '    methods (Static)',
+                '        function y = valMethod(x)',
+                '            y = x;',
+                '        end',
+                '        function zeroMethod(x)',
+                '            assert(isscalar(x));',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const staticR12Uri = await h.addDiskFile('StaticR12.m', staticR12Src, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'StaticR12', range: [0, 9, 0, 18] },
+                        range: [0, 0, 9, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 8, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('valMethod', [2, 21, 2, 30], [2, 8, 4, 11], { isStaticMethod: true, inputArgs: ['x'], outputArgs: ['y'] }),
+                            makeFn('zeroMethod', [5, 17, 5, 27], [5, 8, 7, 11], { isStaticMethod: true, inputArgs: ['x'], outputArgs: [] })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('StaticR12', { status: 'resolved', uri: staticR12Uri, canonicalKey: canonicalFileKey(staticR12Uri), fsPath: tryGetNormalizedFsPath(staticR12Uri)! })
+
+            const idxWriteSrc = 'function writeIdx(s, k)\n    s.(k)(1) = 42;\nend\n'
+            await h.addDiskFile('writeIdx.m', idxWriteSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('writeIdx', [0, 9, 0, 17], [0, 0, 2, 3], {
+                            inputArgs: ['s', 'k'],
+                            variableDefinitions: [makeRef(0, 18, 's'), makeRef(0, 21, 'k')],
+                            variableReferences: [makeRef(0, 18, 's'), makeRef(0, 21, 'k'), makeRef(1, 4, 's'), makeRef(1, 7, 'k')]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(staticR12Uri)
+
+            // Value-returning `valMethod` suppresses `s.(k)(1) = 42` via Rule 1 -> COMPLETE!
+            const okValIdxWrite = await h.renameWithStatus(staticR12Uri, 2, 23, 'valMethodV2')
+            assert.strictEqual(okValIdxWrite.status, 'complete', okValIdxWrite.reason)
+
+            // Add brace indexing `s.(m){1};`, colon `s.(m):1;`, and grouped lambda op `@() (1 + obj.(m)())`
+            const valCtxSrc = [
+                'function c = valContexts(s, obj, m)',
+                '    s.(m){1};',
+                '    s.(m):1;',
+                '    c = onCleanup(@() (1 + obj.(m)()));',
+                'end'
+            ].join('\n')
+            await h.addDiskFile('valContexts.m', valCtxSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('valContexts', [0, 13, 0, 24], [0, 0, 4, 3], {
+                            inputArgs: ['s', 'obj', 'm'],
+                            outputArgs: ['c'],
+                            variableDefinitions: [makeRef(0, 9, 'c'), makeRef(0, 25, 's'), makeRef(0, 28, 'obj'), makeRef(0, 33, 'm'), makeRef(3, 4, 'c')],
+                            variableReferences: [
+                                makeRef(0, 9, 'c'), makeRef(0, 25, 's'), makeRef(0, 28, 'obj'), makeRef(0, 33, 'm'),
+                                makeRef(1, 4, 's'), makeRef(1, 7, 'm'),
+                                makeRef(2, 4, 's'), makeRef(2, 7, 'm'),
+                                makeRef(3, 4, 'c'), makeRef(3, 27, 'obj'), makeRef(3, 32, 'm')
+                            ],
+                            functionOrUnboundReferences: [makeRef(3, 8, 'onCleanup')]
+                        })
+                    ]
+                }
+            }))
+
+            // Zero-output `zeroMethod` suppresses all three provably value-producing sites -> COMPLETE!
+            const okZeroValCtx = await h.renameWithStatus(staticR12Uri, 5, 20, 'zeroMethodV2')
+            assert.strictEqual(okZeroValCtx.status, 'complete', okZeroValCtx.reason)
+            // Value-returning `valMethod` still fails closed (`partial`) on `valContexts.m`!
+            const partialValCtx = await h.renameWithStatus(staticR12Uri, 2, 23, 'valMethodV2')
+            assert.strictEqual(partialValCtx.status, 'partial')
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('handles block comments in inspectChainedOrDynamicReceiverAccess and fails closed on inherited external-subclass static calls', async () => {
+        const h = await createRenameHarness()
+        try {
+            const clsSrc = [
+                'classdef RecvBase',
+                '    methods (Static)',
+                '        function ping(x)',
+                '            assert(isscalar(x));',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const clsUri = await h.addDiskFile('RecvBase.m', clsSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'RecvBase', range: [0, 9, 0, 17] },
+                        range: [0, 0, 6, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 5, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('ping', [2, 17, 2, 21], [2, 8, 4, 11], { isStaticMethod: true, inputArgs: ['x'], outputArgs: [] })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('RecvBase', { status: 'resolved', uri: clsUri, canonicalKey: canonicalFileKey(clsUri), fsPath: tryGetNormalizedFsPath(clsUri)! })
+            await h.openDoc(clsUri)
+
+            // Repro A: `s ...\n%{\ncomment\n%}\n.(m)(1);` -> MUST fail closed (`partial`)
+            const reproASrc = [
+                'function callA(s, m)',
+                '    s ...',
+                '%{',
+                'comment',
+                '%}',
+                '    .(m)(1);',
+                'end'
+            ].join('\n')
+            const reproAUri = await h.addDiskFile('callA.m', reproASrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('callA', [0, 9, 0, 14], [0, 0, 6, 3], {
+                            inputArgs: ['s', 'm'],
+                            variableDefinitions: [makeRef(0, 15, 's'), makeRef(0, 18, 'm')],
+                            variableReferences: [makeRef(0, 15, 's'), makeRef(0, 18, 'm'), makeRef(1, 4, 's'), makeRef(5, 6, 'm')]
+                        })
+                    ]
+                }
+            }))
+            const resA = await h.renameWithStatus(clsUri, 2, 19, 'pingV2')
+            assert.strictEqual(resA.status, 'partial')
+            h.fileInfoIndex.deleteFile(reproAUri)
+            h.eligibleFileKeys.delete(canonicalFileKey(reproAUri))
+            await fs.unlink(tryGetNormalizedFsPath(reproAUri)!)
+
+            // Repro B: `s.(m ...\n%{\n).x\n%}\n)();` -> commented `).x` MUST NOT suppress void call -> `partial`!
+            const reproBSrc = [
+                'function callB(s, m)',
+                '    s.(m ...',
+                '%{',
+                ').x',
+                '%}',
+                '    )();',
+                'end'
+            ].join('\n')
+            const reproBUri = await h.addDiskFile('callB.m', reproBSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('callB', [0, 9, 0, 14], [0, 0, 6, 3], {
+                            inputArgs: ['s', 'm'],
+                            variableDefinitions: [makeRef(0, 15, 's'), makeRef(0, 18, 'm')],
+                            variableReferences: [makeRef(0, 15, 's'), makeRef(0, 18, 'm'), makeRef(1, 4, 's'), makeRef(1, 7, 'm')]
+                        })
+                    ]
+                }
+            }))
+            const resB = await h.renameWithStatus(clsUri, 2, 19, 'pingV2')
+            assert.strictEqual(resB.status, 'partial')
+            h.fileInfoIndex.deleteFile(reproBUri)
+            h.eligibleFileKeys.delete(canonicalFileKey(reproBUri))
+            await fs.unlink(tryGetNormalizedFsPath(reproBUri)!)
+
+            // High #5: External `ExtSub < RecvBase` (no subsref, inherits `ping`) + workspace caller `ExtSub.ping(1)` -> `partial`!
+            h.externalMetaMap.set('ExtSub', {
+                name: 'ExtSub',
+                isAbstract: false,
+                isSealed: false,
+                restrictsSubclassing: false,
+                directSuperclasses: ['RecvBase'],
+                transitiveSuperclasses: ['RecvBase'],
+                abstractMethods: [],
+                abstractProperties: [],
+                methods: [{ name: 'ping', definingClass: 'RecvBase', isAbstract: false, isSealed: false, isStatic: true, access: 'public' }],
+                properties: []
+            })
+            const wsChildSrc = 'classdef WsBelowExt < ExtSub\nend\n'
+            const wsChildUri = await h.addDiskFile('WsBelowExt.m', wsChildSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'WsBelowExt', range: [0, 9, 0, 19] },
+                        range: [0, 0, 1, 3],
+                        isPublic: true,
+                        baseClasses: [{ name: 'ExtSub', range: [0, 22, 0, 28] }],
+                        propertiesBlocks: [],
+                        methodsBlocks: [],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: []
+                    }
+                }
+            }))
+            h.resolveMap.set('WsBelowExt', { status: 'resolved', uri: wsChildUri, canonicalKey: canonicalFileKey(wsChildUri), fsPath: tryGetNormalizedFsPath(wsChildUri)! })
+
+            const extCallerSrc = 'function callExt()\n    ExtSub.ping(1);\nend\n'
+            await h.addDiskFile('callExt.m', extCallerSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('callExt', [0, 9, 0, 16], [0, 0, 2, 3], {
+                            functionOrUnboundReferences: [makeRef(1, 4, 'ExtSub.ping')]
+                        })
+                    ]
+                }
+            }))
+            const resExt = await h.renameWithStatus(clsUri, 2, 19, 'pingV2')
+            assert.strictEqual(resExt.status, 'partial')
+            assert.ok(resExt.unresolvedCandidates?.some(u => u.expression.includes('ExtSub')))
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('enforces R2019a outer-var precedence & no parent-import inheritance, and nested reverse wildcard capture', async () => {
+        const h = await createRenameHarness()
+        try {
+            const pkgFnSrc = 'function y = pkgFn(a)\n    y = a + 1;\nend\n'
+            const pkgFnUri = await h.addDiskFile('+mypkg/pkgFn.m', pkgFnSrc, makeCodeInfo({
+                package: 'mypkg',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('pkgFn', [0, 13, 0, 18], [0, 0, 2, 3], { inputArgs: ['a'], outputArgs: ['y'] })
+                    ]
+                }
+            }))
+            h.resolveMap.set('mypkg.pkgFn', { status: 'resolved', uri: pkgFnUri, canonicalKey: canonicalFileKey(pkgFnUri), fsPath: tryGetNormalizedFsPath(pkgFnUri)! })
+            await h.openDoc(pkgFnUri)
+
+            // 1. High #3 (R2019b+): Outer declares `newFn = 1`, nested has `import mypkg.*` and calls `newFn()`
+            //    without referencing outer `newFn` -> reverse wildcard capture MUST reject!
+            const revNestedSrc = [
+                'function out = revOuter()',
+                '    newFn = 1;',
+                '    out = inner() + newFn;',
+                '    function r = inner()',
+                '        import mypkg.*',
+                '        r = newFn();',
+                '    end',
+                'end'
+            ].join('\n')
+            const revNestedUri = await h.addDiskFile('revOuter.m', revNestedSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('revOuter', [0, 15, 0, 23], [0, 0, 7, 3], {
+                            outputArgs: ['out'],
+                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(1, 4, 'newFn'), makeRef(2, 4, 'out')],
+                            variableReferences: [makeRef(0, 9, 'out'), makeRef(1, 4, 'newFn'), makeRef(2, 4, 'out'), makeRef(2, 20, 'newFn')],
+                            functionOrUnboundReferences: [makeRef(2, 10, 'inner')],
+                            nestedScopes: [
+                                makeFn('inner', [3, 17, 3, 22], [3, 4, 6, 7], {
+                                    outputArgs: ['r'],
+                                    variableDefinitions: [makeRef(3, 13, 'r'), makeRef(5, 8, 'r')],
+                                    variableReferences: [makeRef(3, 13, 'r'), makeRef(5, 8, 'r')],
+                                    functionOrUnboundReferences: [makeRef(4, 8, 'import'), makeRef(5, 12, 'newFn')]
+                                })
+                            ]
+                        })
+                    ]
+                }
+            }))
+            const revWcHit = await h.renameWithStatus(pkgFnUri, 0, 15, 'newFn')
+            assert.strictEqual(revWcHit.status, 'rejected')
+            assert.ok(revWcHit.collisions?.some(c => c.kind === 'step5_wildcard_reverse_capture'))
+
+            h.fileInfoIndex.deleteFile(revNestedUri)
+            h.eligibleFileKeys.delete(canonicalFileKey(revNestedUri))
+            await fs.unlink(tryGetNormalizedFsPath(revNestedUri)!)
+
+            // 2. High #2 (R2019a): outer `x = 1`, nested `import mypkg.pkgFn; pkgFn(v)` renamed to `x` -> REJECTED!
+            h.envInfo.value = {
+                namelengthmax: 63,
+                keywords: DEFAULT_MATLAB_KEYWORDS,
+                matlabRelease: 'R2019a',
+                isR2019bOrLater: false,
+                isR2026aOrLater: false
+            }
+            const r19aOuterVarSrc = [
+                'function out = outerVarR19a(a)',
+                '    x = 1;',
+                '    out = inner(a) + x;',
+                '    function r = inner(v)',
+                '        import mypkg.pkgFn',
+                '        r = pkgFn(v);',
+                '    end',
+                'end'
+            ].join('\n')
+            const r19aOuterVarUri = await h.addDiskFile('outerVarR19a.m', r19aOuterVarSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('outerVarR19a', [0, 15, 0, 27], [0, 0, 7, 3], {
+                            inputArgs: ['a'],
+                            outputArgs: ['out'],
+                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(0, 28, 'a'), makeRef(1, 4, 'x'), makeRef(2, 4, 'out')],
+                            variableReferences: [makeRef(0, 9, 'out'), makeRef(0, 28, 'a'), makeRef(1, 4, 'x'), makeRef(2, 4, 'out'), makeRef(2, 16, 'a'), makeRef(2, 21, 'x')],
+                            functionOrUnboundReferences: [makeRef(2, 10, 'inner')],
+                            nestedScopes: [
+                                makeFn('inner', [3, 17, 3, 22], [3, 4, 6, 7], {
+                                    inputArgs: ['v'],
+                                    outputArgs: ['r'],
+                                    variableDefinitions: [makeRef(3, 13, 'r'), makeRef(3, 23, 'v'), makeRef(5, 8, 'r')],
+                                    variableReferences: [makeRef(3, 13, 'r'), makeRef(3, 23, 'v'), makeRef(5, 8, 'r'), makeRef(5, 18, 'v')],
+                                    functionOrUnboundReferences: [makeRef(4, 8, 'import'), makeRef(4, 15, 'mypkg.pkgFn'), makeRef(5, 12, 'pkgFn')]
+                                })
+                            ]
+                        })
+                    ]
+                }
+            }))
+            const r19aVarConflict = await h.renameWithStatus(pkgFnUri, 0, 15, 'x')
+            assert.strictEqual(r19aVarConflict.status, 'rejected')
+            assert.ok(r19aVarConflict.collisions?.some(c => c.kind === 'step1_variable_capture'))
+
+            h.fileInfoIndex.deleteFile(r19aOuterVarUri)
+            h.eligibleFileKeys.delete(canonicalFileKey(r19aOuterVarUri))
+            await fs.unlink(tryGetNormalizedFsPath(r19aOuterVarUri)!)
+
+            // 3. High #2 (R2019a): outer `import mypkg.pkgFn;`, nested (NO import) calls `pkgFn()` ->
+            //    nested call MUST NOT be edited under R2019a (nested functions do not inherit imports before R2019b)!
+            const r19aNoInheritSrc = [
+                'function out = outerImpR19a(a)',
+                '    import mypkg.pkgFn',
+                '    out = pkgFn(a) + inner(a);',
+                '    function r = inner(v)',
+                '        r = pkgFn(v);',
+                '    end',
+                'end'
+            ].join('\n')
+            const r19aNoInheritUri = await h.addDiskFile('outerImpR19a.m', r19aNoInheritSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('outerImpR19a', [0, 15, 0, 27], [0, 0, 6, 3], {
+                            inputArgs: ['a'],
+                            outputArgs: ['out'],
+                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(0, 28, 'a'), makeRef(2, 4, 'out')],
+                            variableReferences: [makeRef(0, 9, 'out'), makeRef(0, 28, 'a'), makeRef(2, 4, 'out'), makeRef(2, 16, 'a'), makeRef(2, 27, 'a')],
+                            functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(1, 11, 'mypkg.pkgFn'), makeRef(2, 10, 'pkgFn'), makeRef(2, 21, 'inner')],
+                            nestedScopes: [
+                                makeFn('inner', [3, 17, 3, 22], [3, 4, 5, 7], {
+                                    inputArgs: ['v'],
+                                    outputArgs: ['r'],
+                                    variableDefinitions: [makeRef(3, 13, 'r'), makeRef(3, 23, 'v'), makeRef(4, 8, 'r')],
+                                    variableReferences: [makeRef(3, 13, 'r'), makeRef(3, 23, 'v'), makeRef(4, 8, 'r'), makeRef(4, 18, 'v')],
+                                    functionOrUnboundReferences: [makeRef(4, 12, 'pkgFn')]
+                                })
+                            ]
+                        })
+                    ]
+                }
+            }))
+            const r19aEditRes = await h.renameWithStatus(pkgFnUri, 0, 15, 'pkgFnV2')
+            assert.strictEqual(r19aEditRes.status, 'complete', r19aEditRes.reason)
+            const outerDocEdits = (r19aEditRes.workspaceEdit?.documentChanges ?? []).filter(
+                (dc): dc is TextDocumentEdit => 'textDocument' in dc && canonicalFileKey(dc.textDocument.uri) === canonicalFileKey(r19aNoInheritUri)
+            )
+            assert.strictEqual(outerDocEdits.length, 1)
+            const editedLines = outerDocEdits[0].edits.map(e => e.range.start.line).sort((a, b) => a - b)
+            // Only lines 1 (import) and 2 (outer call) are edited — line 4 (nested call) MUST NOT be edited!
+            assert.deepStrictEqual(editedLines, [1, 2])
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('enforces class-scoped ordered wildcard capture, ignores foreign aggregated @Class method scopes, and rejects malformed string arrays', async () => {
+        const h = await createRenameHarness()
+        try {
+            // 1. High #4a: private_static_method with competing `import Other.*` before `import ClsWc.*`
+            const otherFnSrc = 'function y = targetWc()\n    y = 1;\nend\n'
+            await h.addDiskFile('+Other/targetWc.m', otherFnSrc, makeCodeInfo({
+                package: 'Other',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('targetWc', [0, 13, 0, 21], [0, 0, 2, 3], { outputArgs: ['y'] })
+                    ]
+                }
+            }))
+
+            const clsWcSrc = [
+                'classdef ClsWc',
+                '    methods (Static, Access = private)',
+                '        function oldPrivStatic()',
+                '            disp(1);',
+                '        end',
+                '    end',
+                '    methods (Access = private)',
+                '        function oldPrivInst(obj)',
+                '            disp(obj);',
+                '        end',
+                '    end',
+                '    methods',
+                '        function runStatic(obj)',
+                '            import Other.*',
+                '            import ClsWc.*',
+                '            oldPrivStatic();',
+                '            disp(obj);',
+                '        end',
+                '        function runInst(obj)',
+                '            import Other.*',
+                '            oldPrivInst(obj);',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const clsWcUri = await h.addDiskFile('ClsWc.m', clsWcSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'ClsWc', range: [0, 9, 0, 14] },
+                        range: [0, 0, 23, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [
+                            { name: 'methods', range: [1, 4, 5, 7] },
+                            { name: 'methods', range: [6, 4, 10, 7] },
+                            { name: 'methods', range: [11, 4, 22, 7] }
+                        ],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('oldPrivStatic', [2, 17, 2, 30], [2, 8, 4, 11], { isStaticMethod: true, isPublic: false }),
+                            makeFn('oldPrivInst', [7, 17, 7, 28], [7, 8, 9, 11], { isPublic: false, inputArgs: ['obj'] }),
+                            makeFn('runStatic', [12, 17, 12, 26], [12, 8, 17, 11], {
+                                inputArgs: ['obj'],
+                                variableDefinitions: [makeRef(12, 27, 'obj')],
+                                variableReferences: [makeRef(12, 27, 'obj'), makeRef(16, 17, 'obj')],
+                                functionOrUnboundReferences: [makeRef(13, 12, 'import'), makeRef(14, 12, 'import'), makeRef(15, 12, 'oldPrivStatic')]
+                            }),
+                            makeFn('runInst', [18, 17, 18, 24], [18, 8, 21, 11], {
+                                inputArgs: ['obj'],
+                                variableDefinitions: [makeRef(18, 25, 'obj')],
+                                variableReferences: [makeRef(18, 25, 'obj'), makeRef(20, 24, 'obj')],
+                                functionOrUnboundReferences: [makeRef(19, 12, 'import'), { ...makeRef(20, 12, 'oldPrivInst'), firstArgIdName: 'obj' }]
+                            })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('ClsWc', { status: 'resolved', uri: clsWcUri, canonicalKey: canonicalFileKey(clsWcUri), fsPath: tryGetNormalizedFsPath(clsWcUri)! })
+            await h.openDoc(clsWcUri)
+
+            // Competing `import Other.*` before `import ClsWc.*` captures `targetWc()` -> REJECTED!
+            const privStaticWcHit = await h.renameWithStatus(clsWcUri, 2, 19, 'targetWc')
+            assert.strictEqual(privStaticWcHit.status, 'rejected')
+            assert.ok(privStaticWcHit.collisions?.some(c => c.kind === 'step5_wildcard_import_capture'))
+
+            // High #4b: private instance method `oldPrivInst(obj)` in method with `import Other.*` -> REJECTED!
+            const privInstWcHit = await h.renameWithStatus(clsWcUri, 7, 19, 'targetWc')
+            assert.strictEqual(privInstWcHit.status, 'rejected')
+            assert.ok(privInstWcHit.collisions?.some(c => c.kind === 'step5_wildcard_import_capture'))
+
+            // 2. Medium #1: Aggregated external `@AggC/other.m` method scope MUST NOT cause phantom Step 1
+            //    collision inside `@AggC/AggC.m` when ranges overlap!
+            const aggFolderUri = toCanonicalFileUri(path.join(h.rootDir, '@AggC'))
+            const aggClsSrc = [
+                'classdef AggC',
+                '    methods (Access = private)',
+                '        function oldAgg(obj)',
+                '            disp(obj);',
+                '        end',
+                '    end',
+                '    methods',
+                '        function run(obj)',
+                '            oldAgg(obj);',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const aggClsUri = await h.addDiskFile('@AggC/AggC.m', aggClsSrc, makeCodeInfo({
+                hasClassInfo: true,
+                classDefFolder: aggFolderUri,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'AggC', range: [0, 9, 0, 13] },
+                        range: [0, 0, 11, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [
+                        ],
+                        methodsBlocks: [
+                            { name: 'methods', range: [1, 4, 5, 7] },
+                            { name: 'methods', range: [6, 4, 10, 7] }
+                        ],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('oldAgg', [2, 17, 2, 23], [2, 8, 4, 11], { isPublic: false, inputArgs: ['obj'] }),
+                            makeFn('run', [7, 17, 7, 20], [7, 8, 9, 11], {
+                                inputArgs: ['obj'],
+                                variableDefinitions: [makeRef(7, 21, 'obj')],
+                                variableReferences: [makeRef(7, 21, 'obj'), makeRef(8, 19, 'obj')],
+                                functionOrUnboundReferences: [{ ...makeRef(8, 12, 'oldAgg'), firstArgIdName: 'obj' }]
+                            })
+                        ]
+                    }
+                }
+            }))
+            // External `@AggC/other.m` has a narrower range overlapping lines 7-9 AND declares variable `targetAgg`!
+            const otherExtSrc = [
+                '% pad', '% pad', '% pad', '% pad', '% pad', '% pad', '% pad',
+                'function other(obj)',
+                '    targetAgg = 1; disp(obj);',
+                'end'
+            ].join('\n')
+            await h.addDiskFile('@AggC/other.m', otherExtSrc, makeCodeInfo({
+                classDefFolder: aggFolderUri,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('other', [7, 9, 7, 14], [7, 0, 9, 3], {
+                            inputArgs: ['obj'],
+                            variableDefinitions: [makeRef(7, 15, 'obj'), makeRef(8, 4, 'targetAgg')],
+                            variableReferences: [makeRef(7, 15, 'obj'), makeRef(8, 4, 'targetAgg'), makeRef(8, 24, 'obj')]
+                        })
+                    ]
+                }
+            }))
+            h.resolveMap.set('AggC', { status: 'resolved', uri: aggClsUri, canonicalKey: canonicalFileKey(aggClsUri), fsPath: tryGetNormalizedFsPath(aggClsUri)! })
+            await h.openDoc(aggClsUri)
+            // Aggregated `other` scope belongs to `@AggC/other.m`, NOT `@AggC/AggC.m` -> NO phantom Step 1 collision -> COMPLETE!
+            const aggOk = await h.renameWithStatus(aggClsUri, 2, 19, 'targetAgg')
+            assert.strictEqual(aggOk.status, 'complete', aggOk.reason)
+
+            // 3. Valid singleton plain arrays succeed in MdaParser AND genuinely parsed malformed MDA nested cells fail closed (`null`)!
+            const singletonPlainMvm = {
+                isReady: () => true,
+                feval: async (fnName: string) => {
+                    if (fnName === 'matlabls.handlers.refactoring.getRenameEnvironmentInfo') {
+                        return {
+                            result: [{
+                                status: 'ok',
+                                namelengthmax: 63,
+                                keywords: ['if'],
+                                matlabRelease: 'R2026b',
+                                isR2019bOrLater: true,
+                                isR2026aOrLater: true
+                            }]
+                        }
+                    }
+                    return {
+                        result: [{
+                            status: 'ok',
+                            probes: [{
+                                candidate: 'foo',
+                                contextDir: '',
+                                entries: ['C:\\a\\foo.m'],
+                                isBuiltin: false,
+                                hasLoadedSimulinkModel: false,
+                                existCode: 2,
+                                errorInfo: ''
+                            }]
+                        }]
+                    }
+                }
+            } as any
+            const singletonSvc = new MatlabRenameEnvironmentService(singletonPlainMvm)
+            const singleEnv = await singletonSvc.getEnvironmentInfo()
+            assert.ok(singleEnv != null && singleEnv.keywords.has('if'))
+            const singleProbe = await singletonSvc.probeSymbolCollisions([{ candidate: 'foo', contextDir: '' }])
+            assert.ok(singleProbe != null && singleProbe.length === 1 && singleProbe[0].entries[0] === 'C:\\a\\foo.m')
+
+            const badMdaMvm = {
+                isReady: () => true,
+                feval: async (fnName: string) => {
+                    if (fnName === 'matlabls.handlers.refactoring.getRenameEnvironmentInfo') {
+                        return {
+                            result: [{
+                                mwtype: 'struct',
+                                mwsize: [1, 1],
+                                mwdata: {
+                                    status: ['ok'],
+                                    namelengthmax: [63],
+                                    keywords: [{
+                                        mwtype: 'cell',
+                                        mwsize: [1, 2],
+                                        mwdata: ['if', { mwtype: 'cell', mwsize: [1, 1], mwdata: ['end'] }]
+                                    }],
+                                    matlabRelease: ['R2026b'],
+                                    isR2019bOrLater: [true],
+                                    isR2026aOrLater: [true]
+                                }
+                            }]
+                        }
+                    }
+                    return {
+                        result: [{
+                            mwtype: 'struct',
+                            mwsize: [1, 1],
+                            mwdata: {
+                                status: ['ok'],
+                                probes: [{
+                                    mwtype: 'cell',
+                                    mwsize: [1, 1],
+                                    mwdata: [{
+                                        mwtype: 'struct',
+                                        mwsize: [1, 1],
+                                        mwdata: {
+                                            candidate: ['foo'],
+                                            contextDir: [''],
+                                            entries: [{
+                                                mwtype: 'cell',
+                                                mwsize: [1, 2],
+                                                mwdata: ['C:\\a\\foo.m', { mwtype: 'cell', mwsize: [1, 1], mwdata: ['C:\\b\\foo.m'] }]
+                                            }],
+                                            isBuiltin: [false],
+                                            hasLoadedSimulinkModel: [false],
+                                            existCode: [2],
+                                            errorInfo: ['']
+                                        }
+                                    }]
+                                }]
+                            }
+                        }]
+                    }
+                }
+            } as any
+            const badSvc = new MatlabRenameEnvironmentService(badMdaMvm)
+            assert.strictEqual(await badSvc.getEnvironmentInfo(), null)
+            assert.strictEqual(await badSvc.probeSymbolCollisions([{ candidate: 'foo', contextDir: '' }]), null)
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('enforces R2019a local-target discovery & prepareRename, classReferences reverse capture, private-method Step 6/Step 7, and package-qualified external-subclass string dispatch', async () => {
+        const h = await createRenameHarness()
+        try {
+            // 1. High #1 + Low #1: R2019a local nested function + outer `import pkg.feval` & outer `import pkg.foo`
+            h.envInfo.value = {
+                namelengthmax: 63,
+                keywords: DEFAULT_MATLAB_KEYWORDS,
+                matlabRelease: 'R2019a',
+                isR2019bOrLater: false,
+                isR2026aOrLater: false
+            }
+            const r19aFevalSrc = [
+                'function y = outerFeval()',
+                '    import pkg.feval',
+                '    y = caller();',
+                '    function z = caller()',
+                '        z = feval(\'localFn\');',
+                '    end',
+                '    function r = localFn()',
+                '        r = 1;',
+                '    end',
+                'end'
+            ].join('\n')
+            const r19aFevalUri = await h.addDiskFile('outerFeval.m', r19aFevalSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('outerFeval', [0, 13, 0, 23], [0, 0, 9, 3], {
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(2, 4, 'y')],
+                            variableReferences: [makeRef(0, 9, 'y'), makeRef(2, 4, 'y')],
+                            functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(1, 11, 'pkg.feval'), makeRef(2, 8, 'caller')],
+                            nestedScopes: [
+                                makeFn('caller', [3, 17, 3, 23], [3, 4, 5, 7], {
+                                    isPublic: false,
+                                    outputArgs: ['z'],
+                                    variableDefinitions: [makeRef(3, 13, 'z'), makeRef(4, 8, 'z')],
+                                    variableReferences: [makeRef(3, 13, 'z'), makeRef(4, 8, 'z')],
+                                    functionOrUnboundReferences: [makeRef(4, 12, 'feval')]
+                                }),
+                                makeFn('localFn', [6, 17, 6, 24], [6, 4, 8, 7], {
+                                    isPublic: false,
+                                    outputArgs: ['r'],
+                                    variableDefinitions: [makeRef(6, 13, 'r'), makeRef(7, 8, 'r')],
+                                    variableReferences: [makeRef(6, 13, 'r'), makeRef(7, 8, 'r')]
+                                })
+                            ]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(r19aFevalUri)
+            // Nested `caller()` does NOT inherit `import pkg.feval` on R2019a -> `feval('localFn')` is builtin feval -> REJECTED!
+            const r19aFevalRes = await h.renameWithStatus(r19aFevalUri, 6, 19, 'localFnV2')
+            assert.strictEqual(r19aFevalRes.status, 'rejected')
+            assert.ok(r19aFevalRes.collisions?.some(c => c.kind === 'string_dispatch_reference'))
+
+            const r19aSiblingSrc = [
+                'function y = outerSib()',
+                '    import pkg.sibFn',
+                '    y = sibFn() + caller();',
+                '    function z = caller()',
+                '        z = sibFn();',
+                '    end',
+                '    function r = sibFn()',
+                '        r = 1;',
+                '    end',
+                'end'
+            ].join('\n')
+            const r19aSiblingUri = await h.addDiskFile('outerSib.m', r19aSiblingSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('outerSib', [0, 13, 0, 21], [0, 0, 9, 3], {
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(2, 4, 'y')],
+                            variableReferences: [makeRef(0, 9, 'y'), makeRef(2, 4, 'y')],
+                            functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(1, 11, 'pkg.sibFn'), makeRef(2, 8, 'sibFn'), makeRef(2, 18, 'caller')],
+                            nestedScopes: [
+                                makeFn('caller', [3, 17, 3, 23], [3, 4, 5, 7], {
+                                    isPublic: false,
+                                    outputArgs: ['z'],
+                                    variableDefinitions: [makeRef(3, 13, 'z'), makeRef(4, 8, 'z')],
+                                    variableReferences: [makeRef(3, 13, 'z'), makeRef(4, 8, 'z')],
+                                    functionOrUnboundReferences: [makeRef(4, 12, 'sibFn')]
+                                }),
+                                makeFn('sibFn', [6, 17, 6, 22], [6, 4, 8, 7], {
+                                    isPublic: false,
+                                    outputArgs: ['r'],
+                                    variableDefinitions: [makeRef(6, 13, 'r'), makeRef(7, 8, 'r')],
+                                    variableReferences: [makeRef(6, 13, 'r'), makeRef(7, 8, 'r')]
+                                })
+                            ]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(r19aSiblingUri)
+            // On R2019a, `prepareRename` on nested `sibFn()` at line 4 resolves to local sibling `sibFn` (not `pkg.sibFn`)!
+            const prepSib = await h.renameProvider.prepareRename({
+                textDocument: { uri: r19aSiblingUri },
+                position: { line: 4, character: 14 }
+            }, h.documentManager)
+            assert.ok(prepSib != null && prepSib.placeholder === 'sibFn')
+            // Renaming sibling nested `sibFn` edits ONLY lines 4 and 6 (NOT outer line 2 bound to `import pkg.sibFn`)!
+            const r19aSibRes = await h.renameWithStatus(r19aSiblingUri, 6, 19, 'sibFnV2')
+            assert.strictEqual(r19aSibRes.status, 'complete', r19aSibRes.reason)
+            const sibEdits = (r19aSibRes.workspaceEdit?.documentChanges ?? []).filter(
+                (dc): dc is TextDocumentEdit => 'textDocument' in dc && canonicalFileKey(dc.textDocument.uri) === canonicalFileKey(r19aSiblingUri)
+            )
+            assert.strictEqual(sibEdits.length, 1)
+            assert.deepStrictEqual(sibEdits[0].edits.map(e => e.range.start.line).sort((a, b) => a - b), [4, 6])
+
+            // Clean up R2019a-specific fixtures before restoring R2026b environment
+            await h.closeDoc(r19aFevalUri)
+            await h.closeDoc(r19aSiblingUri)
+            h.fileInfoIndex.deleteFile(r19aFevalUri)
+            h.eligibleFileKeys.delete(canonicalFileKey(r19aFevalUri))
+            await fs.unlink(tryGetNormalizedFsPath(r19aFevalUri)!)
+            h.fileInfoIndex.deleteFile(r19aSiblingUri)
+            h.eligibleFileKeys.delete(canonicalFileKey(r19aSiblingUri))
+            await fs.unlink(tryGetNormalizedFsPath(r19aSiblingUri)!)
+
+            // Restore R2026b env for remaining checks
+            h.envInfo.value = {
+                namelengthmax: 63,
+                keywords: DEFAULT_MATLAB_KEYWORDS,
+                matlabRelease: 'R2026b',
+                isR2019bOrLater: true,
+                isR2026aOrLater: true
+            }
+
+            // 2. High #2: Reverse wildcard capture of single-component `classReferences` (`NewCls()`)
+            const pkgOldSrc = 'classdef OldCls\nend\n'
+            const pkgOldUri = await h.addDiskFile('+pkg/OldCls.m', pkgOldSrc, makeCodeInfo({
+                package: 'pkg',
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'OldCls', range: [0, 9, 0, 15] },
+                        range: [0, 0, 1, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: []
+                    }
+                }
+            }))
+            h.resolveMap.set('pkg.OldCls', { status: 'resolved', uri: pkgOldUri, canonicalKey: canonicalFileKey(pkgOldUri), fsPath: tryGetNormalizedFsPath(pkgOldUri)! })
+
+            const ctorCallerSrc = [
+                'function obj = makeNew()',
+                '    import pkg.*',
+                '    obj = NewCls();',
+                'end'
+            ].join('\n')
+            await h.addDiskFile('makeNew.m', ctorCallerSrc, makeCodeInfo({
+                classReferences: [{ name: 'NewCls', range: [2, 10, 2, 16] }],
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('makeNew', [0, 15, 0, 22], [0, 0, 3, 3], {
+                            outputArgs: ['obj'],
+                            variableDefinitions: [makeRef(0, 9, 'obj'), makeRef(2, 4, 'obj')],
+                            variableReferences: [makeRef(0, 9, 'obj'), makeRef(2, 4, 'obj')],
+                            functionOrUnboundReferences: [makeRef(1, 4, 'import')]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(pkgOldUri)
+            const clsRefRev = await h.renameWithStatus(pkgOldUri, 0, 11, 'NewCls')
+            assert.strictEqual(clsRefRev.status, 'rejected')
+            assert.ok(clsRefRev.collisions?.some(c => c.kind === 'step5_wildcard_reverse_capture'))
+
+            // 3. High #3 + High #4 + Medium #1: Private instance method Step 6 `private/`, reverse capture of computed
+            //    object args `newComp(PrivStep6())`, and exemption when shadowed by `import Other.newImp`!
+            await h.addRawDiskFile('private/privShadowM.m', 'function y = privShadowM(x)\n    y = x;\nend\n')
+            const privS6Src = [
+                'classdef PrivStep6',
+                '    methods (Access = private)',
+                '        function oldM(obj)',
+                '            disp(obj);',
+                '        end',
+                '    end',
+                '    methods',
+                '        function run(obj)',
+                '            oldM(obj);',
+                '        end',
+                '        function callComputed()',
+                '            newComp(PrivStep6());',
+                '        end',
+                '        function callImported(obj)',
+                '            import Other.newImp',
+                '            newImp(obj);',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const privS6Uri = await h.addDiskFile('PrivStep6.m', privS6Src, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'PrivStep6', range: [0, 9, 0, 18] },
+                        range: [0, 0, 18, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [
+                            { name: 'methods', range: [1, 4, 5, 7] },
+                            { name: 'methods', range: [6, 4, 17, 7] }
+                        ],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('oldM', [2, 17, 2, 21], [2, 8, 4, 11], { isPublic: false, inputArgs: ['obj'] }),
+                            makeFn('run', [7, 17, 7, 20], [7, 8, 9, 11], {
+                                inputArgs: ['obj'],
+                                variableDefinitions: [makeRef(7, 21, 'obj')],
+                                variableReferences: [makeRef(7, 21, 'obj'), makeRef(8, 17, 'obj')],
+                                functionOrUnboundReferences: [{ ...makeRef(8, 12, 'oldM'), firstArgIdName: 'obj' }]
+                            }),
+                            makeFn('callComputed', [10, 17, 10, 29], [10, 8, 12, 11], {
+                                functionOrUnboundReferences: [makeRef(11, 12, 'newComp'), makeRef(11, 20, 'PrivStep6')]
+                            }),
+                            makeFn('callImported', [13, 17, 13, 29], [13, 8, 16, 11], {
+                                inputArgs: ['obj'],
+                                variableDefinitions: [makeRef(13, 30, 'obj')],
+                                variableReferences: [makeRef(13, 30, 'obj'), makeRef(15, 19, 'obj')],
+                                functionOrUnboundReferences: [makeRef(14, 12, 'import'), makeRef(14, 19, 'Other.newImp'), { ...makeRef(15, 12, 'newImp'), firstArgIdName: 'obj' }]
+                            })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('PrivStep6', { status: 'resolved', uri: privS6Uri, canonicalKey: canonicalFileKey(privS6Uri), fsPath: tryGetNormalizedFsPath(privS6Uri)! })
+            await h.openDoc(privS6Uri)
+
+            // High #3: sibling `private/privShadowM.m` captures `privShadowM(obj)` at Step 6 -> REJECTED!
+            const step6PrivHit = await h.renameWithStatus(privS6Uri, 2, 19, 'privShadowM')
+            assert.strictEqual(step6PrivHit.status, 'rejected')
+            assert.ok(step6PrivHit.collisions?.some(c => c.kind === 'step6_private_function_capture'))
+
+            // High #4: computed object arg `newComp(PrivStep6())` (no firstArgIdName) -> REJECTED!
+            const compArgHit = await h.renameWithStatus(privS6Uri, 2, 19, 'newComp')
+            assert.strictEqual(compArgHit.status, 'rejected')
+            assert.ok(compArgHit.collisions?.some(c => c.kind === 'step7_object_function_capture'))
+
+            // Medium #1: `import Other.newImp; newImp(obj)` stays bound to Step 2 import -> COMPLETE!
+            const impShadowOk = await h.renameWithStatus(privS6Uri, 2, 19, 'newImp')
+            assert.strictEqual(impShadowOk.status, 'complete', impShadowOk.reason)
+
+            // 4. High #5 + Medium #2: Package-qualified external subclass `ext.ExtSub < PkgBase`
+            const pkgBaseSrc = [
+                'classdef PkgBase',
+                '    methods (Static)',
+                '        function ping(x)',
+                '            assert(isscalar(x));',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const pkgBaseUri = await h.addDiskFile('PkgBase.m', pkgBaseSrc, makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'PkgBase', range: [0, 9, 0, 16] },
+                        range: [0, 0, 6, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 5, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('ping', [2, 17, 2, 21], [2, 8, 4, 11], { isStaticMethod: true, inputArgs: ['x'], outputArgs: [] })
+                        ]
+                    }
+                }
+            }))
+            h.resolveMap.set('PkgBase', { status: 'resolved', uri: pkgBaseUri, canonicalKey: canonicalFileKey(pkgBaseUri), fsPath: tryGetNormalizedFsPath(pkgBaseUri)! })
+            h.externalMetaMap.set('ext.ExtSub', {
+                name: 'ext.ExtSub',
+                isAbstract: false,
+                isSealed: false,
+                restrictsSubclassing: false,
+                directSuperclasses: ['PkgBase'],
+                transitiveSuperclasses: ['PkgBase'],
+                abstractMethods: [],
+                abstractProperties: [],
+                methods: [{ name: 'ping', definingClass: 'PkgBase', isAbstract: false, isSealed: false, isStatic: true, access: 'public' }],
+                properties: []
+            })
+            const belowExtUri = await h.addDiskFile('BelowExtPkg.m', 'classdef BelowExtPkg < ext.ExtSub\nend\n', makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'BelowExtPkg', range: [0, 9, 0, 20] },
+                        range: [0, 0, 1, 3],
+                        isPublic: true,
+                        baseClasses: [{ name: 'ext.ExtSub', range: [0, 23, 0, 33] }],
+                        propertiesBlocks: [],
+                        methodsBlocks: [],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: []
+                    }
+                }
+            }))
+            h.resolveMap.set('BelowExtPkg', { status: 'resolved', uri: belowExtUri, canonicalKey: canonicalFileKey(belowExtUri), fsPath: tryGetNormalizedFsPath(belowExtUri)! })
+
+            // Medium #2: Unrelated `other.ExtSub.ping(1)` MUST NOT trigger false `partial`!
+            await h.addDiskFile('callOtherPkg.m', 'function callOtherPkg()\n    other.ExtSub.ping(1);\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('callOtherPkg', [0, 9, 0, 21], [0, 0, 2, 3], {
+                            functionOrUnboundReferences: [makeRef(1, 4, 'other.ExtSub.ping')]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(pkgBaseUri)
+            const otherPkgOk = await h.renameWithStatus(pkgBaseUri, 2, 19, 'pingV2')
+            assert.strictEqual(otherPkgOk.status, 'complete', otherPkgOk.reason)
+
+            // High #5a: `feval('ext.ExtSub.ping', 1)` MUST fail closed (`partial`)!
+            const extFevalUri = await h.addDiskFile('callExtFeval.m', 'function callExtFeval()\n    feval(\'ext.ExtSub.ping\', 1);\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('callExtFeval', [0, 9, 0, 21], [0, 0, 2, 3], {
+                            functionOrUnboundReferences: [makeRef(1, 4, 'feval')]
+                        })
+                    ]
+                }
+            }))
+            const extFevalPartial = await h.renameWithStatus(pkgBaseUri, 2, 19, 'pingV2')
+            assert.strictEqual(extFevalPartial.status, 'partial')
+            h.fileInfoIndex.deleteFile(extFevalUri)
+            h.eligibleFileKeys.delete(canonicalFileKey(extFevalUri))
+            await fs.unlink(tryGetNormalizedFsPath(extFevalUri)!)
+
+            // High #5b: `runtests('ext.ExtSub/ping')` MUST fail closed (`partial`)!
+            await h.addDiskFile('callExtRuntests.m', 'function callExtRuntests()\n    runtests(\'ext.ExtSub/ping\');\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('callExtRuntests', [0, 9, 0, 24], [0, 0, 2, 3], {
+                            functionOrUnboundReferences: [makeRef(1, 4, 'runtests')]
+                        })
+                    ]
+                }
+            }))
+            const extRtPartial = await h.renameWithStatus(pkgBaseUri, 2, 19, 'pingV2')
+            assert.strictEqual(extRtPartial.status, 'partial')
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('enforces R2019a wildcard local-fn & outer-var shadowing, ordered earlier-wildcard reverse exemption, and external method prototype Step 6 skip', async () => {
+        const h = await createRenameHarness()
+        try {
+            // 1. High #1 (R2019a): wildcard import outranks local function -> declaration & usage sites fail closed!
+            h.envInfo.value = {
+                namelengthmax: 63,
+                keywords: DEFAULT_MATLAB_KEYWORDS,
+                matlabRelease: 'R2019a',
+                isR2019bOrLater: false,
+                isR2026aOrLater: false
+            }
+            const wcLocalSrc = [
+                'function y = useLocalWc()',
+                '    import mypkg.*',
+                '    y = targetLocal();',
+                'end',
+                'function r = targetLocal()',
+                '    r = 1;',
+                'end'
+            ].join('\n')
+            const wcLocalUri = await h.addDiskFile('useLocalWc.m', wcLocalSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('useLocalWc', [0, 13, 0, 23], [0, 0, 3, 3], {
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(2, 4, 'y')],
+                            variableReferences: [makeRef(0, 9, 'y'), makeRef(2, 4, 'y')],
+                            functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(2, 8, 'targetLocal')]
+                        }),
+                        makeFn('targetLocal', [4, 13, 4, 24], [4, 0, 6, 3], {
+                            isPublic: false,
+                            outputArgs: ['r'],
+                            variableDefinitions: [makeRef(4, 9, 'r'), makeRef(5, 4, 'r')],
+                            variableReferences: [makeRef(4, 9, 'r'), makeRef(5, 4, 'r')]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(wcLocalUri)
+            // Declaration-site rename MUST fail closed (`partial`), not blindly edit `targetLocal()` under `import mypkg.*`!
+            const r19aDeclRes = await h.renameWithStatus(wcLocalUri, 4, 15, 'targetLocalV2')
+            assert.strictEqual(r19aDeclRes.status, 'partial')
+            assert.ok((r19aDeclRes.unresolvedCandidates?.length ?? 0) > 0)
+            // Usage-site rename on `targetLocal()` MUST NOT misbind to local `targetLocal`!
+            const r19aUsageRes = await h.renameWithStatus(wcLocalUri, 2, 10, 'targetLocalV2')
+            assert.notStrictEqual(r19aUsageRes.status, 'complete')
+
+            await h.closeDoc(wcLocalUri)
+            h.fileInfoIndex.deleteFile(wcLocalUri)
+            h.eligibleFileKeys.delete(canonicalFileKey(wcLocalUri))
+            await fs.unlink(tryGetNormalizedFsPath(wcLocalUri)!)
+
+            // 2. High #2 (R2019a): outer variable `f` shadows nested `import pkg.f` -> `f(2)` is NOT edited when renaming `pkg.f -> pkg.g`!
+            const pkgFSrc = 'function y = f(x)\n    y = x;\nend\n'
+            const pkgFUri = await h.addDiskFile('+pkg/f.m', pkgFSrc, makeCodeInfo({
+                package: 'pkg',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('f', [0, 13, 0, 14], [0, 0, 2, 3], { inputArgs: ['x'], outputArgs: ['y'] })
+                    ]
+                }
+            }))
+            h.resolveMap.set('pkg.f', { status: 'resolved', uri: pkgFUri, canonicalKey: canonicalFileKey(pkgFUri), fsPath: tryGetNormalizedFsPath(pkgFUri)! })
+
+            const outerVarFSrc = [
+                'function out = outerVarF()',
+                '    f = [10, 20];',
+                '    out = inner() + f(1);',
+                '    function z = inner()',
+                '        import pkg.f',
+                '        z = f(2);',
+                '    end',
+                'end'
+            ].join('\n')
+            const outerVarFUri = await h.addDiskFile('outerVarF.m', outerVarFSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('outerVarF', [0, 15, 0, 24], [0, 0, 7, 3], {
+                            outputArgs: ['out'],
+                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(1, 4, 'f'), makeRef(2, 4, 'out')],
+                            variableReferences: [makeRef(0, 9, 'out'), makeRef(1, 4, 'f'), makeRef(2, 4, 'out'), makeRef(2, 20, 'f')],
+                            functionOrUnboundReferences: [makeRef(2, 10, 'inner')],
+                            nestedScopes: [
+                                makeFn('inner', [3, 17, 3, 22], [3, 4, 6, 7], {
+                                    isPublic: false,
+                                    outputArgs: ['z'],
+                                    variableDefinitions: [makeRef(3, 13, 'z'), makeRef(5, 8, 'z')],
+                                    variableReferences: [makeRef(3, 13, 'z'), makeRef(5, 8, 'z')],
+                                    functionOrUnboundReferences: [makeRef(4, 8, 'import'), makeRef(4, 15, 'pkg.f'), makeRef(5, 12, 'f')]
+                                })
+                            ]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(pkgFUri)
+            const r19aFRes = await h.renameWithStatus(pkgFUri, 0, 13, 'g')
+            assert.strictEqual(r19aFRes.status, 'complete', r19aFRes.reason)
+            const outerFEdits = (r19aFRes.workspaceEdit?.documentChanges ?? []).filter(
+                (dc): dc is TextDocumentEdit => 'textDocument' in dc && canonicalFileKey(dc.textDocument.uri) === canonicalFileKey(outerVarFUri)
+            )
+            assert.strictEqual(outerFEdits.length, 1)
+            // Only line 4 (`import pkg.f`) is edited — line 5 (`f(2)` indexing outer variable `f`) MUST NOT be edited!
+            assert.deepStrictEqual(outerFEdits[0].edits.map(e => e.range.start.line), [4])
+
+            // Round 6 High #1 (R2019a usage-site rename): cursor on `f(2)` inside `inner()` MUST select
+            // the enclosing variable / parameter / persistent / global binding instead of `pkg.f`!
+            // 2a. Outer local variable usage site (`outerVarFUri`, line 5, col 12)
+            await h.openDoc(outerVarFUri)
+            const r19aVarUsageRes = await h.renameWithStatus(outerVarFUri, 5, 12, 'g')
+            assert.strictEqual(r19aVarUsageRes.status, 'complete', r19aVarUsageRes.reason)
+            assert.strictEqual(
+                (r19aVarUsageRes.workspaceEdit?.documentChanges ?? []).some(dc => 'kind' in dc && dc.kind === 'rename'),
+                false,
+                'Usage-site rename of outer variable on R2019a must NOT rename +pkg/f.m'
+            )
+            const varUsageEdits = (r19aVarUsageRes.workspaceEdit?.documentChanges ?? []).filter(
+                (dc): dc is TextDocumentEdit => 'textDocument' in dc
+            )
+            assert.strictEqual(varUsageEdits.length, 1)
+            assert.strictEqual(canonicalFileKey(varUsageEdits[0].textDocument.uri), canonicalFileKey(outerVarFUri))
+            assert.deepStrictEqual(
+                varUsageEdits[0].edits.map(e => e.range.start.line).sort((a, b) => a - b),
+                [1, 2, 5]
+            )
+            await h.closeDoc(outerVarFUri)
+
+            // 2b. Outer parameter usage site (`outerParamF(f)`, line 4, col 12)
+            const outerParamFSrc = [
+                'function out = outerParamF(f)',
+                '    out = inner() + f(1);',
+                '    function z = inner()',
+                '        import pkg.f',
+                '        z = f(2);',
+                '    end',
+                'end'
+            ].join('\n')
+            const outerParamFUri = await h.addDiskFile('outerParamF.m', outerParamFSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('outerParamF', [0, 15, 0, 26], [0, 0, 6, 3], {
+                            inputArgs: ['f'],
+                            outputArgs: ['out'],
+                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(0, 27, 'f'), makeRef(1, 4, 'out')],
+                            variableReferences: [makeRef(0, 9, 'out'), makeRef(0, 27, 'f'), makeRef(1, 4, 'out'), makeRef(1, 20, 'f')],
+                            functionOrUnboundReferences: [makeRef(1, 10, 'inner')],
+                            nestedScopes: [
+                                makeFn('inner', [2, 17, 2, 22], [2, 4, 5, 7], {
+                                    isPublic: false,
+                                    outputArgs: ['z'],
+                                    variableDefinitions: [makeRef(2, 13, 'z'), makeRef(4, 8, 'z')],
+                                    variableReferences: [makeRef(2, 13, 'z'), makeRef(4, 8, 'z')],
+                                    functionOrUnboundReferences: [makeRef(3, 8, 'import'), makeRef(3, 15, 'pkg.f'), makeRef(4, 12, 'f')]
+                                })
+                            ]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(outerParamFUri)
+            const r19aParamUsageRes = await h.renameWithStatus(outerParamFUri, 4, 12, 'g')
+            assert.strictEqual(r19aParamUsageRes.status, 'complete', r19aParamUsageRes.reason)
+            assert.strictEqual(
+                (r19aParamUsageRes.workspaceEdit?.documentChanges ?? []).some(dc => 'kind' in dc && dc.kind === 'rename'),
+                false,
+                'Usage-site rename of outer parameter on R2019a must NOT rename +pkg/f.m'
+            )
+            const paramUsageEdits = (r19aParamUsageRes.workspaceEdit?.documentChanges ?? []).filter(
+                (dc): dc is TextDocumentEdit => 'textDocument' in dc
+            )
+            assert.strictEqual(paramUsageEdits.length, 1)
+            assert.strictEqual(canonicalFileKey(paramUsageEdits[0].textDocument.uri), canonicalFileKey(outerParamFUri))
+            assert.deepStrictEqual(
+                paramUsageEdits[0].edits.map(e => e.range.start.line).sort((a, b) => a - b),
+                [0, 1, 4]
+            )
+            await h.closeDoc(outerParamFUri)
+            h.fileInfoIndex.deleteFile(outerParamFUri)
+            h.eligibleFileKeys.delete(canonicalFileKey(outerParamFUri))
+            await fs.unlink(tryGetNormalizedFsPath(outerParamFUri)!)
+
+            // 2c. Outer persistent variable usage site (`outerPersistF`, line 6, col 12)
+            const outerPersistFSrc = [
+                'function out = outerPersistF()',
+                '    persistent f',
+                '    f = [10, 20];',
+                '    out = inner();',
+                '    function z = inner()',
+                '        import pkg.f',
+                '        z = f(2);',
+                '    end',
+                'end'
+            ].join('\n')
+            const outerPersistFUri = await h.addDiskFile('outerPersistF.m', outerPersistFSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('outerPersistF', [0, 15, 0, 28], [0, 0, 8, 3], {
+                            outputArgs: ['out'],
+                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(2, 4, 'f'), makeRef(3, 4, 'out')],
+                            variableReferences: [makeRef(0, 9, 'out'), makeRef(2, 4, 'f'), makeRef(3, 4, 'out')],
+                            functionOrUnboundReferences: [makeRef(3, 10, 'inner')],
+                            nestedScopes: [
+                                makeFn('inner', [4, 17, 4, 22], [4, 4, 7, 7], {
+                                    isPublic: false,
+                                    outputArgs: ['z'],
+                                    variableDefinitions: [makeRef(4, 13, 'z'), makeRef(6, 8, 'z')],
+                                    variableReferences: [makeRef(4, 13, 'z'), makeRef(6, 8, 'z')],
+                                    functionOrUnboundReferences: [makeRef(5, 8, 'import'), makeRef(5, 15, 'pkg.f'), makeRef(6, 12, 'f')]
+                                })
+                            ]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(outerPersistFUri)
+            const r19aPersistUsageRes = await h.renameWithStatus(outerPersistFUri, 6, 12, 'g')
+            assert.strictEqual(r19aPersistUsageRes.status, 'complete', r19aPersistUsageRes.reason)
+            assert.strictEqual(
+                (r19aPersistUsageRes.workspaceEdit?.documentChanges ?? []).some(dc => 'kind' in dc && dc.kind === 'rename'),
+                false,
+                'Usage-site rename of outer persistent variable on R2019a must NOT rename +pkg/f.m'
+            )
+            const persistUsageEdits = (r19aPersistUsageRes.workspaceEdit?.documentChanges ?? []).filter(
+                (dc): dc is TextDocumentEdit => 'textDocument' in dc
+            )
+            assert.strictEqual(persistUsageEdits.length, 1)
+            assert.strictEqual(canonicalFileKey(persistUsageEdits[0].textDocument.uri), canonicalFileKey(outerPersistFUri))
+            assert.deepStrictEqual(
+                persistUsageEdits[0].edits.map(e => e.range.start.line).sort((a, b) => a - b),
+                [1, 2, 6]
+            )
+            await h.closeDoc(outerPersistFUri)
+            h.fileInfoIndex.deleteFile(outerPersistFUri)
+            h.eligibleFileKeys.delete(canonicalFileKey(outerPersistFUri))
+            await fs.unlink(tryGetNormalizedFsPath(outerPersistFUri)!)
+
+            // 2d. Outer global variable usage site (`outerGlobalF`, line 5, col 12) -> unsupported global
+            const outerGlobalFSrc = [
+                'function out = outerGlobalF()',
+                '    global f',
+                '    out = inner();',
+                '    function z = inner()',
+                '        import pkg.f',
+                '        z = f(2);',
+                '    end',
+                'end'
+            ].join('\n')
+            const outerGlobalFUri = await h.addDiskFile('outerGlobalF.m', outerGlobalFSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('outerGlobalF', [0, 15, 0, 27], [0, 0, 7, 3], {
+                            outputArgs: ['out'],
+                            globals: ['f'],
+                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(2, 4, 'out')],
+                            variableReferences: [makeRef(0, 9, 'out'), makeRef(2, 4, 'out')],
+                            functionOrUnboundReferences: [makeRef(2, 10, 'inner')],
+                            nestedScopes: [
+                                makeFn('inner', [3, 17, 3, 22], [3, 4, 6, 7], {
+                                    isPublic: false,
+                                    outputArgs: ['z'],
+                                    variableDefinitions: [makeRef(3, 13, 'z'), makeRef(5, 8, 'z')],
+                                    variableReferences: [makeRef(3, 13, 'z'), makeRef(5, 8, 'z')],
+                                    functionOrUnboundReferences: [makeRef(4, 8, 'import'), makeRef(4, 15, 'pkg.f'), makeRef(5, 12, 'f')]
+                                })
+                            ]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(outerGlobalFUri)
+            const r19aGlobalUsageRes = await h.renameWithStatus(outerGlobalFUri, 5, 12, 'g')
+            assert.strictEqual(r19aGlobalUsageRes.status, 'unsupported')
+            assert.match(r19aGlobalUsageRes.reason ?? '', /global variable/i)
+            await h.closeDoc(outerGlobalFUri)
+            h.fileInfoIndex.deleteFile(outerGlobalFUri)
+            h.eligibleFileKeys.delete(canonicalFileKey(outerGlobalFUri))
+            await fs.unlink(tryGetNormalizedFsPath(outerGlobalFUri)!)
+
+            // Restore R2026b and clean up outerVarF
+            h.fileInfoIndex.deleteFile(outerVarFUri)
+            h.eligibleFileKeys.delete(canonicalFileKey(outerVarFUri))
+            await fs.unlink(tryGetNormalizedFsPath(outerVarFUri)!)
+            h.envInfo.value = {
+                namelengthmax: 63,
+                keywords: DEFAULT_MATLAB_KEYWORDS,
+                matlabRelease: 'R2026b',
+                isR2019bOrLater: true,
+                isR2026aOrLater: true
+            }
+
+            // 3. Medium #1: Reverse wildcard capture MUST skip when earlier `import other.*` already wins over `import pkg.*`!
+            await h.addDiskFile('+other/newTarget.m', 'function y = newTarget()\n    y = 777;\nend\n', makeCodeInfo({
+                package: 'other',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('newTarget', [0, 13, 0, 22], [0, 0, 2, 3], { outputArgs: ['y'] })
+                    ]
+                }
+            }))
+            const wcOrderCallerSrc = [
+                'function y = wcOrderCaller()',
+                '    import other.*',
+                '    import pkg.*',
+                '    y = newTarget();',
+                'end'
+            ].join('\n')
+            await h.addDiskFile('wcOrderCaller.m', wcOrderCallerSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('wcOrderCaller', [0, 13, 0, 26], [0, 0, 4, 3], {
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(3, 4, 'y')],
+                            variableReferences: [makeRef(0, 9, 'y'), makeRef(3, 4, 'y')],
+                            functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(2, 4, 'import'), makeRef(3, 8, 'newTarget')]
+                        })
+                    ]
+                }
+            }))
+            // Renaming `pkg.f -> pkg.newTarget` leaves `newTarget()` bound to earlier `import other.*` -> COMPLETE!
+            const wcOrderOk = await h.renameWithStatus(pkgFUri, 0, 13, 'newTarget')
+            assert.strictEqual(wcOrderOk.status, 'complete', wcOrderOk.reason)
+
+            // 4. Medium #2: External method prototype in `@ProtoC/ProtoC.m` skipped before Step 6 `private/newM.m` check!
+            const protoFolderUri = toCanonicalFileUri(path.join(h.rootDir, '@ProtoC'))
+            const protoClsSrc = [
+                'classdef ProtoC',
+                '    methods (Access = private)',
+                '        oldM(obj)',
+                '    end',
+                'end'
+            ].join('\n')
+            const protoClsUri = await h.addDiskFile('@ProtoC/ProtoC.m', protoClsSrc, makeCodeInfo({
+                hasClassInfo: true,
+                classDefFolder: protoFolderUri,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'ProtoC', range: [0, 9, 0, 15] },
+                        range: [0, 0, 4, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 3, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('oldM', [2, 8, 2, 12], [2, 8, 2, 17], { isPublic: false, isPrototype: true, inputArgs: ['obj'] })
+                        ]
+                    }
+                }
+            }))
+            const protoImplSrc = 'function oldM(obj)\n    disp(obj);\nend\n'
+            const protoImplUri = await h.addDiskFile('@ProtoC/oldM.m', protoImplSrc, makeCodeInfo({
+                classDefFolder: protoFolderUri,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('oldM', [0, 9, 0, 13], [0, 0, 2, 3], { isPublic: false, inputArgs: ['obj'] })
+                    ]
+                }
+            }))
+            await h.addRawDiskFile('@ProtoC/private/newM.m', 'function newM(obj)\n    disp(obj);\nend\n')
+            h.resolveMap.set('ProtoC', { status: 'resolved', uri: protoClsUri, canonicalKey: canonicalFileKey(protoClsUri), fsPath: tryGetNormalizedFsPath(protoClsUri)! })
+            await h.openDoc(protoImplUri)
+
+            // No executable calls to `oldM` exist — prototype in `@ProtoC/ProtoC.m` MUST NOT trigger Step 6 capture -> COMPLETE!
+            const protoOk = await h.renameWithStatus(protoImplUri, 0, 10, 'newM')
+            assert.strictEqual(protoOk.status, 'complete', protoOk.reason)
+
+            // 5. Round 7 Medium #1: Nested descendant shielding for variable renames (empirically verified in MATLAB R2026b)
+            // 5a. Case A (R2026b): outer `x -> pkgFn`, unedited `inner` has `import pkg.pkgFn; y = pkgFn()` -> COMPLETE!
+            const shieldASrc = [
+                'function out = shieldA()',
+                '    x = 42;',
+                '    out = x + inner();',
+                '    function y = inner()',
+                '        import pkg.pkgFn',
+                '        y = pkgFn();',
+                '    end',
+                'end'
+            ].join('\n')
+            const shieldAUri = await h.addDiskFile('shieldA.m', shieldASrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('shieldA', [0, 15, 0, 22], [0, 0, 7, 3], {
+                            outputArgs: ['out'],
+                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(1, 4, 'x'), makeRef(2, 4, 'out')],
+                            variableReferences: [makeRef(0, 9, 'out'), makeRef(1, 4, 'x'), makeRef(2, 4, 'out'), makeRef(2, 10, 'x')],
+                            functionOrUnboundReferences: [makeRef(2, 14, 'inner')],
+                            nestedScopes: [
+                                makeFn('inner', [3, 17, 3, 22], [3, 4, 6, 7], {
+                                    isPublic: false,
+                                    outputArgs: ['y'],
+                                    variableDefinitions: [makeRef(3, 13, 'y'), makeRef(5, 8, 'y')],
+                                    variableReferences: [makeRef(3, 13, 'y'), makeRef(5, 8, 'y')],
+                                    functionOrUnboundReferences: [makeRef(4, 8, 'import'), makeRef(4, 15, 'pkg.pkgFn'), makeRef(5, 12, 'pkgFn')]
+                                })
+                            ]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(shieldAUri)
+            const shieldARes = await h.renameWithStatus(shieldAUri, 1, 4, 'pkgFn')
+            assert.strictEqual(shieldARes.status, 'complete', shieldARes.reason)
+
+            // 5b. Case A on R2019a (`!isR2019bOrLater`): outer variable beats nested exact import -> REJECTED!
+            h.envInfo.value = {
+                namelengthmax: 63,
+                keywords: DEFAULT_MATLAB_KEYWORDS,
+                matlabRelease: 'R2019a',
+                isR2019bOrLater: false,
+                isR2026aOrLater: false
+            }
+            const shieldAR19a = await h.renameWithStatus(shieldAUri, 1, 4, 'pkgFn')
+            assert.strictEqual(shieldAR19a.status, 'rejected')
+            h.envInfo.value = {
+                namelengthmax: 63,
+                keywords: DEFAULT_MATLAB_KEYWORDS,
+                matlabRelease: 'R2026b',
+                isR2019bOrLater: true,
+                isR2026aOrLater: true
+            }
+            await h.closeDoc(shieldAUri)
+
+            // 5c. Case A2 (R2026b): `inner` ALSO reads `x` alongside `import pkg.pkgFn` -> REJECTED (would turn `x` into `pkg.pkgFn()`!)
+            const shieldA2Src = [
+                'function out = shieldA2()',
+                '    x = 42;',
+                '    out = inner();',
+                '    function y = inner()',
+                '        import pkg.pkgFn',
+                '        y = x + pkgFn();',
+                '    end',
+                'end'
+            ].join('\n')
+            const shieldA2Uri = await h.addDiskFile('shieldA2.m', shieldA2Src, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('shieldA2', [0, 15, 0, 23], [0, 0, 7, 3], {
+                            outputArgs: ['out'],
+                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(1, 4, 'x'), makeRef(2, 4, 'out')],
+                            variableReferences: [makeRef(0, 9, 'out'), makeRef(1, 4, 'x'), makeRef(2, 4, 'out')],
+                            functionOrUnboundReferences: [makeRef(2, 10, 'inner')],
+                            nestedScopes: [
+                                makeFn('inner', [3, 17, 3, 22], [3, 4, 6, 7], {
+                                    isPublic: false,
+                                    outputArgs: ['y'],
+                                    variableDefinitions: [makeRef(3, 13, 'y'), makeRef(5, 8, 'y')],
+                                    variableReferences: [makeRef(3, 13, 'y'), makeRef(5, 8, 'y'), makeRef(5, 12, 'x')],
+                                    functionOrUnboundReferences: [makeRef(4, 8, 'import'), makeRef(4, 15, 'pkg.pkgFn'), makeRef(5, 16, 'pkgFn')]
+                                })
+                            ]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(shieldA2Uri)
+            const shieldA2Res = await h.renameWithStatus(shieldA2Uri, 1, 4, 'pkgFn')
+            assert.strictEqual(shieldA2Res.status, 'rejected')
+            await h.closeDoc(shieldA2Uri)
+
+            // 5d. Case B2 (R2026b): unedited `inner(newName)` declares own parameter `newName` -> COMPLETE!
+            const shieldB2Src = [
+                'function out = shieldB2()',
+                '    x = 42;',
+                '    out = x + inner(10);',
+                '    function y = inner(newName)',
+                '        y = newName + 1;',
+                '    end',
+                'end'
+            ].join('\n')
+            const shieldB2Uri = await h.addDiskFile('shieldB2.m', shieldB2Src, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('shieldB2', [0, 15, 0, 23], [0, 0, 6, 3], {
+                            outputArgs: ['out'],
+                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(1, 4, 'x'), makeRef(2, 4, 'out')],
+                            variableReferences: [makeRef(0, 9, 'out'), makeRef(1, 4, 'x'), makeRef(2, 4, 'out'), makeRef(2, 10, 'x')],
+                            functionOrUnboundReferences: [makeRef(2, 14, 'inner')],
+                            nestedScopes: [
+                                makeFn('inner', [3, 17, 3, 22], [3, 4, 5, 7], {
+                                    isPublic: false,
+                                    inputArgs: ['newName'],
+                                    outputArgs: ['y'],
+                                    variableDefinitions: [makeRef(3, 13, 'y'), makeRef(3, 23, 'newName'), makeRef(4, 8, 'y')],
+                                    variableReferences: [makeRef(3, 13, 'y'), makeRef(3, 23, 'newName'), makeRef(4, 8, 'y'), makeRef(4, 12, 'newName')]
+                                })
+                            ]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(shieldB2Uri)
+            const shieldB2Res = await h.renameWithStatus(shieldB2Uri, 1, 4, 'newName')
+            assert.strictEqual(shieldB2Res.status, 'complete', shieldB2Res.reason)
+            await h.closeDoc(shieldB2Uri)
+
+            // 5e. Case B (R2026b): `inner(x)` shadows `oldName` `x` (NOT `newName`) and calls `newName()` -> MUST REJECT!
+            //     (Live MATLAB R2026b proves renaming outer `x -> newName` shares outer `newName` into `inner(x)` and hijacks `newName()`!)
+            const shieldBSrc = [
+                'function out = shieldB()',
+                '    x = 42;',
+                '    out = x + inner(10);',
+                '    function y = inner(x)',
+                '        y = x + newName();',
+                '    end',
+                'end'
+            ].join('\n')
+            const shieldBUri = await h.addDiskFile('shieldB.m', shieldBSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('shieldB', [0, 15, 0, 22], [0, 0, 6, 3], {
+                            outputArgs: ['out'],
+                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(1, 4, 'x'), makeRef(2, 4, 'out')],
+                            variableReferences: [makeRef(0, 9, 'out'), makeRef(1, 4, 'x'), makeRef(2, 4, 'out'), makeRef(2, 10, 'x')],
+                            functionOrUnboundReferences: [makeRef(2, 14, 'inner')],
+                            nestedScopes: [
+                                makeFn('inner', [3, 17, 3, 22], [3, 4, 5, 7], {
+                                    isPublic: false,
+                                    inputArgs: ['x'],
+                                    outputArgs: ['y'],
+                                    variableDefinitions: [makeRef(3, 13, 'y'), makeRef(3, 23, 'x'), makeRef(4, 8, 'y')],
+                                    variableReferences: [makeRef(3, 13, 'y'), makeRef(3, 23, 'x'), makeRef(4, 8, 'y'), makeRef(4, 12, 'x')],
+                                    functionOrUnboundReferences: [makeRef(4, 16, 'newName')]
+                                })
+                            ]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(shieldBUri)
+            const shieldBRes = await h.renameWithStatus(shieldBUri, 1, 4, 'newName')
+            assert.strictEqual(shieldBRes.status, 'rejected')
+            await h.closeDoc(shieldBUri)
+
+            // 5f. Case B4 (R2026b): `inner()` declares `persistent newName` -> MUST REJECT (MATLAB compile error!)
+            const shieldB4Src = [
+                'function out = shieldB4()',
+                '    x = 42;',
+                '    out = x + inner();',
+                '    function y = inner()',
+                '        persistent newName',
+                '        newName = 7;',
+                '        y = newName;',
+                '    end',
+                'end'
+            ].join('\n')
+            const shieldB4Uri = await h.addDiskFile('shieldB4.m', shieldB4Src, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('shieldB4', [0, 15, 0, 23], [0, 0, 8, 3], {
+                            outputArgs: ['out'],
+                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(1, 4, 'x'), makeRef(2, 4, 'out')],
+                            variableReferences: [makeRef(0, 9, 'out'), makeRef(1, 4, 'x'), makeRef(2, 4, 'out'), makeRef(2, 10, 'x')],
+                            functionOrUnboundReferences: [makeRef(2, 14, 'inner')],
+                            nestedScopes: [
+                                makeFn('inner', [3, 17, 3, 22], [3, 4, 7, 7], {
+                                    isPublic: false,
+                                    outputArgs: ['y'],
+                                    variableDefinitions: [makeRef(3, 13, 'y'), makeRef(5, 8, 'newName'), makeRef(6, 8, 'y')],
+                                    variableReferences: [makeRef(3, 13, 'y'), makeRef(5, 8, 'newName'), makeRef(6, 8, 'y'), makeRef(6, 12, 'newName')]
+                                })
+                            ]
+                        })
+                    ]
+                }
+            }))
+            await h.openDoc(shieldB4Uri)
+            const shieldB4Res = await h.renameWithStatus(shieldB4Uri, 1, 4, 'newName')
+            assert.strictEqual(shieldB4Res.status, 'rejected')
+            await h.closeDoc(shieldB4Uri)
+        } finally {
+            await h.cleanup()
+        }
+    })
+})

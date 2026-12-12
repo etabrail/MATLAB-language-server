@@ -57,6 +57,7 @@ import {
 } from '../../indexing/MatlabSourceRecovery'
 import { RequestType } from '../../indexing/SymbolSearchService'
 import { evaluateMatlabContractGuards } from '../../refactoring/MatlabContractGuards'
+import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
 import MutationPlanManager, {
     ExpectedClassFolderTree,
     MutationPlanToken
@@ -686,6 +687,7 @@ export interface SafeDeleteProviderDependencies {
     readonly pathSynchronizer: PathSynchronizer
     readonly mutationPlanManager: MutationPlanManager
     readonly externalMetadataProvider?: ExternalClassMetadataProvider
+    readonly renameEnvProvider?: RenameEnvironmentProvider
     readonly workspaceIndexTimeoutMs?: number
 }
 
@@ -729,6 +731,14 @@ export default class SafeDeleteProvider {
             throw new ResponseError(ErrorCodes.InvalidParams, `Document is not open: ${params.textDocument.uri}`)
         }
         const canonicalUri = toCanonicalFileUri(openDoc.uri)
+
+        const renameEnvInfo = await this.deps.renameEnvProvider?.getEnvironmentInfo()
+        if (renameEnvInfo == null) {
+            return refuse(
+                'partial',
+                'Could not determine MATLAB release information from MVM; cannot verify release-aware import precedence for safe delete.'
+            )
+        }
 
         const timeoutMs = this.deps.workspaceIndexTimeoutMs ?? DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS
         const snapshotDeps: WorkspaceAnalysisSnapshotDependencies = {
@@ -779,7 +789,8 @@ export default class SafeDeleteProvider {
                 indexer: this.deps.indexer,
                 requestType: RequestType.References,
                 externalMetadataProvider: this.deps.externalMetadataProvider,
-                workspaceIndexTimeoutMs: timeoutMs
+                workspaceIndexTimeoutMs: timeoutMs,
+                inheritNestedImports: renameEnvInfo.isR2019bOrLater
             }
 
             const detailed = await findCrossFileReferencesDetailed(

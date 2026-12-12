@@ -406,13 +406,13 @@ type IdentifierScope =
  *     is directly contained within (if it is not a class reference), and the selected
  *     component if applicable, or null if no identifier is found
  */
-function getIdentifierAtPosition (scope: IdentifierScope | undefined, position: Position): ScopedReference | null {
+function getIdentifierAtPosition (scope: IdentifierScope | undefined, position: Position, sourceIndex: SourceIndex | null = null): ScopedReference | null {
     if (scope === undefined) {
         return null
     }
 
     if (scope instanceof MatlabCodeInfo) {
-        const result = getIdentifierAtPosition(scope.globalScopeInfo, position)
+        const result = getIdentifierAtPosition(scope.globalScopeInfo, position, sourceIndex)
         if (result) return result
 
         // Class references are stored in the top-level
@@ -433,7 +433,7 @@ function getIdentifierAtPosition (scope: IdentifierScope | undefined, position: 
             if (functionScope?.parentScope instanceof MatlabClassdefInfo
                 && isPositionWithinRange(position, functionScope.range)
             ) {
-                return getIdentifierAtPosition(functionScope, position)
+                return getIdentifierAtPosition(functionScope, position, sourceIndex)
             }
 
             const proto = functionInfo.prototypeDeclaration
@@ -455,14 +455,14 @@ function getIdentifierAtPosition (scope: IdentifierScope | undefined, position: 
         if (scope instanceof MatlabGlobalScopeInfo) {
             const classdef = scope.classScope?.classdefInfo
             if (classdef && isPositionWithinRange(position, classdef.range)) {
-                return getIdentifierAtPosition(classdef, position)
+                return getIdentifierAtPosition(classdef, position, sourceIndex)
             }
         }
 
         for (const functionInfo of scope.functionScopes.values()) {
             const functionScope = functionInfo.functionScopeInfo
             if (functionScope && isPositionWithinRange(position, functionScope.range)) {
-                return getIdentifierAtPosition(functionInfo.functionScopeInfo, position)
+                return getIdentifierAtPosition(functionInfo.functionScopeInfo, position, sourceIndex)
             }
         }
 
@@ -498,6 +498,23 @@ function getIdentifierAtPosition (scope: IdentifierScope | undefined, position: 
                 return new ScopedFunctionOrUnboundReference(functionOrUnboundRef, selectedComponentIndex, scope)
             } else {
                 return null
+            }
+        }
+
+        // Recover cursor placed directly on a `persistent x` declaration identifier
+        if (sourceIndex != null && scope instanceof MatlabFunctionScopeInfo) {
+            const persistentDecls = parsePersistentDeclarations(sourceIndex, scope)
+            for (const [pName, pRanges] of persistentDecls.entries()) {
+                for (const pRange of pRanges) {
+                    if (isPositionWithinRange(position, pRange)) {
+                        const syntheticId: Identifier = {
+                            name: pName,
+                            range: pRange,
+                            components: [{ name: pName, range: pRange }]
+                        }
+                        return new ScopedVariableReference(syntheticId, 0, scope)
+                    }
+                }
             }
         }
     }
@@ -2169,7 +2186,8 @@ function getScopedIdAndCodeInfo (
         return null
     }
 
-    const scopedId: ScopedReference | null = getIdentifierAtPosition(codeInfo, position)
+    const sourceIndex = getSourceIndexForSearch(codeInfo.uri, fileInfoIndex, documentManager)
+    const scopedId: ScopedReference | null = getIdentifierAtPosition(codeInfo, position, sourceIndex)
     if (scopedId == null) {
         if (requestType !== RequestType.DocumentHighlight) {
             reportTelemetry(requestType, 'Target is not an identifier')

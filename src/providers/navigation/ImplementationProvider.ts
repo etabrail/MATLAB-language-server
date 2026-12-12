@@ -54,6 +54,7 @@ import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHe
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import PathResolver from './PathResolver'
+import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
 import Logger from '../../logging/Logger'
 import { ActionErrorConditions } from '../../logging/TelemetryUtils'
 import { canonicalFileKey, normalizeMatlabSourceText, toCanonicalFileUri } from '../../utils/CanonicalUriUtils'
@@ -83,6 +84,7 @@ export interface ImplementationDependencies {
     readonly indexer: Indexer
     readonly externalMetadataProvider?: ExternalClassMetadataProvider
     readonly workspaceIndexTimeoutMs?: number
+    readonly inheritNestedImports?: boolean
 }
 
 const DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS = 60_000
@@ -393,7 +395,8 @@ async function resolveImplementationTarget (
         pathSynchronizer: deps.pathSynchronizer,
         pathResolver: deps.pathResolver,
         indexer: deps.indexer,
-        requestType: RequestType.Definition
+        requestType: RequestType.Definition,
+        inheritNestedImports: deps.inheritNestedImports
     })
 
     if (target.kind === 'class') {
@@ -1605,7 +1608,8 @@ class ImplementationProvider {
         private readonly pathResolver: PathResolver,
         private readonly workspaceIndexer: WorkspaceIndexer,
         private readonly pathSynchronizer: PathSynchronizer,
-        private readonly externalMetadataProvider?: ExternalClassMetadataProvider
+        private readonly externalMetadataProvider?: ExternalClassMetadataProvider,
+        private readonly renameEnvProvider?: RenameEnvironmentProvider
     ) {}
 
     async handleImplementationsWithStatusRequest (
@@ -1619,7 +1623,18 @@ class ImplementationProvider {
             throw new ResponseError(LSPErrorCodes.RequestFailed, 'MATLAB is unavailable.')
         }
 
-        return await findImplementations(
+        let inheritNestedImports = true
+        let missingReleaseEnv = false
+        if (this.renameEnvProvider != null) {
+            const envInfo = await this.renameEnvProvider.getEnvironmentInfo()
+            if (envInfo != null) {
+                inheritNestedImports = envInfo.isR2019bOrLater
+            } else {
+                missingReleaseEnv = true
+            }
+        }
+
+        const result = await findImplementations(
             params.textDocument.uri,
             params.position,
             {
@@ -1630,9 +1645,19 @@ class ImplementationProvider {
                 pathSynchronizer: this.pathSynchronizer,
                 pathResolver: this.pathResolver,
                 indexer: this.indexer,
-                externalMetadataProvider: this.externalMetadataProvider
+                externalMetadataProvider: this.externalMetadataProvider,
+                inheritNestedImports
             }
         )
+
+        if (missingReleaseEnv && result.status === 'complete') {
+            return {
+                ...result,
+                status: 'partial',
+                reason: 'Could not determine MATLAB release information from MVM; release-aware import precedence could not be verified as complete.'
+            }
+        }
+        return result
     }
 
     async handleImplementationRequest (

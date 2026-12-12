@@ -11,6 +11,8 @@ import {
     ClassHierarchyIndex,
     evaluateMethodOverrideLegality,
     ExternalClassNode,
+    ExternalMethodMetadata,
+    ExternalPropertyMetadata,
     getWorkspaceMethodAttributes,
     WorkspaceClassNode
 } from '../indexing/ClassHierarchyIndex'
@@ -39,6 +41,14 @@ export interface ContractGuardInput {
 }
 
 const PROPERTY_ACCESSOR_RE = /^(?:get|set)\.[A-Za-z][A-Za-z0-9_]*$/
+
+function isExternalMethodStrictlyPrivate (method: ExternalMethodMetadata): boolean {
+    return method.access === 'private'
+}
+
+function isExternalPropertyStrictlyPrivate (prop: ExternalPropertyMetadata): boolean {
+    return prop.getAccess === 'private' && prop.setAccess === 'private'
+}
 
 /**
  * External MATLAB unit-test base classes whose subclasses are dynamically discovered
@@ -566,7 +576,7 @@ function evaluateClassGuards (
 
     // Class-based unit tests: subclasses of matlab.unittest/perftest/uitest.TestCase are discovered dynamically.
     const testBase = isTestClass(hierarchy, classKey)
-    if (testBase != null && operation === 'delete') {
+    if (testBase != null) {
         return block(
             'unsupported',
             'class_based_unit_test_class',
@@ -739,19 +749,25 @@ function evaluateMethodGuards (
                     `Missing MVM metadata for external superclass "${extAnc.qualifiedName}".`
                 )
             }
-            if (meta.abstractMethods.includes(checkName)) {
+            if (meta.abstractMethods.includes(checkName) || meta.abstractProperties.includes(checkName)) {
                 return block(
                     'unsupported',
                     'abstract_superclass_contract',
-                    `Method "${checkName}" satisfies Abstract contract declared by external superclass "${extAnc.qualifiedName}".`
+                    `Method "${checkName}" conflicts with Abstract contract declared by external superclass "${extAnc.qualifiedName}".`
                 )
             }
-            const extMethod = meta.methods.find(m => m.name === checkName)
-            if (extMethod != null) {
+            if (meta.methods.some(m => m.name === checkName && !isExternalMethodStrictlyPrivate(m))) {
                 return block(
                     'unsupported',
                     'external_base_contract',
                     `Method "${checkName}" overlaps with external base-class method "${extAnc.qualifiedName}.${checkName}".`
+                )
+            }
+            if (meta.properties.some(p => p.name === checkName && !isExternalPropertyStrictlyPrivate(p))) {
+                return block(
+                    'unsupported',
+                    'external_base_contract',
+                    `Method "${checkName}" collides with external base-class property "${extAnc.qualifiedName}.${checkName}".`
                 )
             }
         }
@@ -788,7 +804,7 @@ function evaluateMethodGuards (
         }
     }
 
-    // Check downward overrides in subclasses (for non-private methods)
+    // Check downward overrides/collisions in subclasses
     if (attrs.isStrictlyPrivateAccess !== true && !attrs.isSealed) {
         for (const subNode of subResult.subclasses) {
             if (!subNode.classInfo.functionScopes.has(methodName)) {
@@ -809,6 +825,133 @@ function evaluateMethodGuards (
                     'unknown_override_legality',
                     `Cannot determine whether subclass "${subNode.qualifiedName}.${methodName}" legally overrides "${classNode.qualifiedName}.${methodName}".`
                 )
+            }
+        }
+    }
+
+    // On rename, check upward workspace-ancestor non-method collisions (properties, events, enumerations),
+    // and for non-strictly-private base methods also check downward subclasses AND their multiple-inheritance
+    // sibling ancestor branches (`C < A & B` where `B` or an external ancestor defines `newName`).
+    // Strictly private base methods are invisible to subclasses, so independent subclass members do not collide.
+    if (operation === 'rename' && newName != null) {
+        for (const wsAnc of ancestors.workspaceAncestors) {
+            if (wsAnc.classInfo.properties.has(newName)) {
+                const ancPropAttrs = hierarchy.getWorkspacePropertyAttributes(wsAnc, newName)
+                if (ancPropAttrs == null || ancPropAttrs.isStrictlyPrivateAccess === 'unknown') {
+                    return block(
+                        'partial',
+                        'unknown_superclass_property_attributes',
+                        `Superclass "${wsAnc.qualifiedName}.${newName}" has undetermined property access attributes.`
+                    )
+                }
+                if (!ancPropAttrs.isStrictlyPrivateAccess) {
+                    return block(
+                        'unsupported',
+                        'superclass_member_collision',
+                        `Renaming method "${classNode.qualifiedName}.${methodName}" to "${newName}" collides with superclass property "${wsAnc.qualifiedName}.${newName}".`
+                    )
+                }
+            }
+            if (wsAnc.events.some(e => e.name === newName) || wsAnc.classInfo.enumerations.has(newName)) {
+                return block(
+                    'unsupported',
+                    'superclass_member_collision',
+                    `Renaming method "${classNode.qualifiedName}.${methodName}" to "${newName}" collides with superclass member "${wsAnc.qualifiedName}.${newName}".`
+                )
+            }
+        }
+        if (attrs.isStrictlyPrivateAccess !== true) {
+            for (const subNode of subResult.subclasses) {
+                if (
+                    subNode.classInfo.functionScopes.has(newName) ||
+                    subNode.classInfo.properties.has(newName) ||
+                    subNode.events.some(e => e.name === newName) ||
+                    subNode.classInfo.enumerations.has(newName)
+                ) {
+                    return block(
+                        'unsupported',
+                        'subclass_member_collision',
+                        `Renaming method "${classNode.qualifiedName}.${methodName}" to "${newName}" collides with subclass member "${subNode.qualifiedName}.${newName}".`
+                    )
+                }
+                // Check multiple-inheritance sibling ancestor branches on `subNode` (`C < A & B`)
+                const subAncestors = collectTransitiveAncestors(hierarchy, subNode.canonicalKey)
+                if (subAncestors.hasCycle || subAncestors.hasUnknownEdge) {
+                    return block(
+                        'partial',
+                        'unknown_hierarchy_legality',
+                        subAncestors.unknownReason ?? `Cannot verify multiple-inheritance branches for subclass "${subNode.qualifiedName}".`
+                    )
+                }
+                for (const sibAnc of subAncestors.workspaceAncestors) {
+                    if (sibAnc.canonicalKey === classKey || ancestors.ancestorKeys.has(sibAnc.canonicalKey)) {
+                        continue
+                    }
+                    const sibMethod = sibAnc.classInfo.functionScopes.get(newName)
+                    if (sibMethod != null) {
+                        const sibAttrs = getWorkspaceMethodAttributes(sibAnc, sibMethod)
+                        if (sibAttrs.isStrictlyPrivateAccess === 'unknown') {
+                            return block(
+                                'partial',
+                                'unknown_superclass_method_attributes',
+                                `Sibling superclass "${sibAnc.qualifiedName}.${newName}" has undetermined method access attributes.`
+                            )
+                        }
+                        if (!sibAttrs.isStrictlyPrivateAccess) {
+                            return block(
+                                'unsupported',
+                                'multiple_inheritance_collision',
+                                `Renaming "${classNode.qualifiedName}.${methodName}" to "${newName}" causes a multiple-inheritance conflict in "${subNode.qualifiedName}" with "${sibAnc.qualifiedName}.${newName}".`
+                            )
+                        }
+                    }
+                    if (sibAnc.classInfo.properties.has(newName)) {
+                        const sibPropAttrs = hierarchy.getWorkspacePropertyAttributes(sibAnc, newName)
+                        if (sibPropAttrs == null || sibPropAttrs.isStrictlyPrivateAccess === 'unknown') {
+                            return block(
+                                'partial',
+                                'unknown_superclass_property_attributes',
+                                `Sibling superclass "${sibAnc.qualifiedName}.${newName}" has undetermined property access attributes.`
+                            )
+                        }
+                        if (!sibPropAttrs.isStrictlyPrivateAccess) {
+                            return block(
+                                'unsupported',
+                                'multiple_inheritance_collision',
+                                `Renaming "${classNode.qualifiedName}.${methodName}" to "${newName}" causes a multiple-inheritance conflict in "${subNode.qualifiedName}" with property "${sibAnc.qualifiedName}.${newName}".`
+                            )
+                        }
+                    }
+                    if (sibAnc.events.some(e => e.name === newName) || sibAnc.classInfo.enumerations.has(newName)) {
+                        return block(
+                            'unsupported',
+                            'multiple_inheritance_collision',
+                            `Renaming "${classNode.qualifiedName}.${methodName}" to "${newName}" causes a multiple-inheritance conflict in "${subNode.qualifiedName}" with "${sibAnc.qualifiedName}.${newName}".`
+                        )
+                    }
+                }
+                for (const sibExt of subAncestors.externalAncestors) {
+                    const sibMeta = sibExt.metadata
+                    if (sibMeta == null) {
+                        return block(
+                            'partial',
+                            'missing_external_metadata',
+                            `Missing MVM metadata for sibling external superclass "${sibExt.qualifiedName}" of "${subNode.qualifiedName}".`
+                        )
+                    }
+                    if (
+                        sibMeta.methods.some(m => m.name === newName && !isExternalMethodStrictlyPrivate(m)) ||
+                        sibMeta.properties.some(p => p.name === newName && !isExternalPropertyStrictlyPrivate(p)) ||
+                        sibMeta.abstractMethods.includes(newName) ||
+                        sibMeta.abstractProperties.includes(newName)
+                    ) {
+                        return block(
+                            'unsupported',
+                            'multiple_inheritance_collision',
+                            `Renaming "${classNode.qualifiedName}.${methodName}" to "${newName}" causes a multiple-inheritance conflict in "${subNode.qualifiedName}" with external superclass "${sibExt.qualifiedName}.${newName}".`
+                        )
+                    }
+                }
             }
         }
     }
@@ -911,23 +1054,60 @@ function evaluatePropertyGuards (
                     `Missing MVM metadata for external superclass "${extAnc.qualifiedName}".`
                 )
             }
-            if (meta.abstractProperties.includes(checkName)) {
+            if (meta.abstractProperties.includes(checkName) || meta.abstractMethods.includes(checkName)) {
                 return block(
                     'unsupported',
                     'abstract_superclass_contract',
-                    `Property "${checkName}" satisfies Abstract property contract declared by external superclass "${extAnc.qualifiedName}".`
+                    `Property "${checkName}" conflicts with Abstract contract declared by external superclass "${extAnc.qualifiedName}".`
                 )
             }
-            if (meta.properties.some(p => p.name === checkName)) {
+            if (meta.properties.some(p => p.name === checkName && !isExternalPropertyStrictlyPrivate(p))) {
                 return block(
                     'unsupported',
                     'external_base_contract',
                     `Property "${checkName}" overlaps with external base-class property "${extAnc.qualifiedName}.${checkName}".`
                 )
             }
+            if (meta.methods.some(m => m.name === checkName && !isExternalMethodStrictlyPrivate(m))) {
+                return block(
+                    'unsupported',
+                    'external_base_contract',
+                    `Property "${checkName}" collides with external base-class method "${extAnc.qualifiedName}.${checkName}".`
+                )
+            }
         }
 
         for (const wsAnc of ancestors.workspaceAncestors) {
+            if (operation === 'rename' && checkName === newName) {
+                const ancMethod = wsAnc.classInfo.functionScopes.get(checkName)
+                if (ancMethod != null) {
+                    const ancMethodAttrs = getWorkspaceMethodAttributes(wsAnc, ancMethod)
+                    if (ancMethodAttrs.isStrictlyPrivateAccess === 'unknown') {
+                        return block(
+                            'partial',
+                            'unknown_superclass_method_attributes',
+                            `Superclass "${wsAnc.qualifiedName}.${checkName}" has undetermined method access attributes.`
+                        )
+                    }
+                    if (!ancMethodAttrs.isStrictlyPrivateAccess) {
+                        return block(
+                            'unsupported',
+                            'superclass_member_collision',
+                            `Renaming property "${classNode.qualifiedName}.${propName}" to "${checkName}" collides with superclass method "${wsAnc.qualifiedName}.${checkName}".`
+                        )
+                    }
+                }
+                if (
+                    wsAnc.events.some(e => e.name === checkName) ||
+                    wsAnc.classInfo.enumerations.has(checkName)
+                ) {
+                    return block(
+                        'unsupported',
+                        'superclass_member_collision',
+                        `Renaming property "${classNode.qualifiedName}.${propName}" to "${checkName}" collides with superclass member "${wsAnc.qualifiedName}.${checkName}".`
+                    )
+                }
+            }
             if (!wsAnc.classInfo.properties.has(checkName)) {
                 continue
             }
@@ -945,6 +1125,109 @@ function evaluatePropertyGuards (
                     'abstract_superclass_contract',
                     `Property "${classNode.qualifiedName}.${checkName}" implements Abstract property declared by superclass "${wsAnc.qualifiedName}".`
                 )
+            }
+            if (operation === 'rename' && checkName === newName && ancAttrs.isStrictlyPrivateAccess !== true) {
+                return block(
+                    'unsupported',
+                    'superclass_member_collision',
+                    `Renaming property "${classNode.qualifiedName}.${propName}" to "${checkName}" collides with superclass property "${wsAnc.qualifiedName}.${checkName}".`
+                )
+            }
+        }
+    }
+
+    // Strictly private base properties are invisible to subclasses (legal to share names with independent
+    // subclass members per MathWorks docs). For non-private properties, check subclasses and sibling branches.
+    if (operation === 'rename' && newName != null && !attrs.isStrictlyPrivateAccess) {
+        for (const subNode of subResult.subclasses) {
+            if (
+                subNode.classInfo.properties.has(newName) ||
+                subNode.classInfo.functionScopes.has(newName) ||
+                subNode.events.some(e => e.name === newName) ||
+                subNode.classInfo.enumerations.has(newName)
+            ) {
+                return block(
+                    'unsupported',
+                    'subclass_member_collision',
+                    `Renaming property "${classNode.qualifiedName}.${propName}" to "${newName}" collides with subclass member "${subNode.qualifiedName}.${newName}".`
+                )
+            }
+            const subAncestors = collectTransitiveAncestors(hierarchy, subNode.canonicalKey)
+            if (subAncestors.hasCycle || subAncestors.hasUnknownEdge) {
+                return block(
+                    'partial',
+                    'unknown_hierarchy_legality',
+                    subAncestors.unknownReason ?? `Cannot verify multiple-inheritance branches for subclass "${subNode.qualifiedName}".`
+                )
+            }
+            for (const sibAnc of subAncestors.workspaceAncestors) {
+                if (sibAnc.canonicalKey === classKey || ancestors.ancestorKeys.has(sibAnc.canonicalKey)) {
+                    continue
+                }
+                const sibMethod = sibAnc.classInfo.functionScopes.get(newName)
+                if (sibMethod != null) {
+                    const sibAttrs = getWorkspaceMethodAttributes(sibAnc, sibMethod)
+                    if (sibAttrs.isStrictlyPrivateAccess === 'unknown') {
+                        return block(
+                            'partial',
+                            'unknown_superclass_method_attributes',
+                            `Sibling superclass "${sibAnc.qualifiedName}.${newName}" has undetermined method access attributes.`
+                        )
+                    }
+                    if (!sibAttrs.isStrictlyPrivateAccess) {
+                        return block(
+                            'unsupported',
+                            'multiple_inheritance_collision',
+                            `Renaming property "${classNode.qualifiedName}.${propName}" to "${newName}" causes a multiple-inheritance conflict in "${subNode.qualifiedName}" with "${sibAnc.qualifiedName}.${newName}".`
+                        )
+                    }
+                }
+                if (sibAnc.classInfo.properties.has(newName)) {
+                    const sibPropAttrs = hierarchy.getWorkspacePropertyAttributes(sibAnc, newName)
+                    if (sibPropAttrs == null || sibPropAttrs.isStrictlyPrivateAccess === 'unknown') {
+                        return block(
+                            'partial',
+                            'unknown_superclass_property_attributes',
+                            `Sibling superclass "${sibAnc.qualifiedName}.${newName}" has undetermined property access attributes.`
+                        )
+                    }
+                    if (!sibPropAttrs.isStrictlyPrivateAccess) {
+                        return block(
+                            'unsupported',
+                            'multiple_inheritance_collision',
+                            `Renaming property "${classNode.qualifiedName}.${propName}" to "${newName}" causes a multiple-inheritance conflict in "${subNode.qualifiedName}" with property "${sibAnc.qualifiedName}.${newName}".`
+                        )
+                    }
+                }
+                if (sibAnc.events.some(e => e.name === newName) || sibAnc.classInfo.enumerations.has(newName)) {
+                    return block(
+                        'unsupported',
+                        'multiple_inheritance_collision',
+                        `Renaming property "${classNode.qualifiedName}.${propName}" to "${newName}" causes a multiple-inheritance conflict in "${subNode.qualifiedName}" with "${sibAnc.qualifiedName}.${newName}".`
+                    )
+                }
+            }
+            for (const sibExt of subAncestors.externalAncestors) {
+                const sibMeta = sibExt.metadata
+                if (sibMeta == null) {
+                    return block(
+                        'partial',
+                        'missing_external_metadata',
+                        `Missing MVM metadata for sibling external superclass "${sibExt.qualifiedName}" of "${subNode.qualifiedName}".`
+                    )
+                }
+                if (
+                    sibMeta.methods.some(m => m.name === newName && !isExternalMethodStrictlyPrivate(m)) ||
+                    sibMeta.properties.some(p => p.name === newName && !isExternalPropertyStrictlyPrivate(p)) ||
+                    sibMeta.abstractMethods.includes(newName) ||
+                    sibMeta.abstractProperties.includes(newName)
+                ) {
+                    return block(
+                        'unsupported',
+                        'multiple_inheritance_collision',
+                        `Renaming property "${classNode.qualifiedName}.${propName}" to "${newName}" causes a multiple-inheritance conflict in "${subNode.qualifiedName}" with external superclass "${sibExt.qualifiedName}.${newName}".`
+                    )
+                }
             }
         }
     }

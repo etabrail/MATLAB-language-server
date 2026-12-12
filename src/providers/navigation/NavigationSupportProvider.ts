@@ -35,6 +35,7 @@ import WorkspaceIndexer from '../../indexing/WorkspaceIndexer'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import PathResolver from './PathResolver'
 import { ExternalClassMetadataProvider } from '../../indexing/ClassHierarchyIndex'
+import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
 import NotificationService, { Notification } from '../../notifications/NotificationService'
 import * as SymbolSearchService from '../../indexing/SymbolSearchService'
 import { canonicalFileKey } from '../../utils/CanonicalUriUtils'
@@ -49,7 +50,8 @@ class NavigationSupportProvider {
         protected pathResolver: PathResolver,
         protected workspaceIndexer?: WorkspaceIndexer,
         protected pathSynchronizer?: PathSynchronizer,
-        protected externalClassMetadataProvider?: ExternalClassMetadataProvider
+        protected externalClassMetadataProvider?: ExternalClassMetadataProvider,
+        protected renameEnvProvider?: RenameEnvironmentProvider
     ) {}
 
     /**
@@ -111,7 +113,18 @@ class NavigationSupportProvider {
             )
         }
 
-        return await findCrossFileReferences(
+        let inheritNestedImports = true
+        let missingReleaseEnv = false
+        if (this.renameEnvProvider != null) {
+            const envInfo = await this.renameEnvProvider.getEnvironmentInfo()
+            if (envInfo != null) {
+                inheritNestedImports = envInfo.isR2019bOrLater
+            } else {
+                missingReleaseEnv = true
+            }
+        }
+
+        const result = await findCrossFileReferences(
             params.textDocument.uri,
             params.position,
             params.context?.includeDeclaration ?? true,
@@ -124,9 +137,19 @@ class NavigationSupportProvider {
                 pathResolver: this.pathResolver,
                 indexer: this.indexer,
                 requestType: RequestType.References,
-                externalMetadataProvider: this.externalClassMetadataProvider
+                externalMetadataProvider: this.externalClassMetadataProvider,
+                inheritNestedImports
             }
         )
+
+        if (missingReleaseEnv && result.status === 'complete') {
+            return {
+                ...result,
+                status: 'partial',
+                reason: 'Could not determine MATLAB release information from MVM; release-aware import precedence could not be verified as complete.'
+            }
+        }
+        return result
     }
 
     /**

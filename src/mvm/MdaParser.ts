@@ -78,7 +78,7 @@ export default function parse (obj: any): any {
  * @returns A recursively parsed array
  */
 function parseArray (obj: any[]): any[] {
-    if (obj.length === 1) {
+    if (obj.length === 1 && Array.isArray(obj[0])) {
         // 1-D arrays are wrapped in an extra array
         return obj[0].map(parse)
     } else {

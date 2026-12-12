@@ -1,0 +1,2537 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import * as fs from 'fs/promises'
+import * as path from 'path'
+import { Location, Position, Range, TextDocuments } from 'vscode-languageserver'
+import { TextDocument } from 'vscode-languageserver-textdocument'
+import FileInfoIndex, {
+    MatlabCodeInfo,
+    MatlabFunctionScopeInfo,
+    MatlabGlobalScopeInfo
+} from '../indexing/FileInfoIndex'
+import {
+    ClassHierarchyIndex,
+    getWorkspaceMethodAttributes,
+    WorkspaceClassNode
+} from '../indexing/ClassHierarchyIndex'
+import {
+    MatchedReferenceSiteMetadata,
+    TargetDescriptor
+} from '../indexing/CrossFileReferenceEngine'
+import {
+    classifyMethodAttributes,
+    EMPTY_SCOPE_IMPORT_TABLE,
+    parsePersistentDeclarations,
+    parseScopeImports,
+    ScopeImportTable,
+    skipHorizontalWhitespaceAndContinuations,
+    SourceIndex,
+    splitClassRefComponents
+} from '../indexing/MatlabSourceRecovery'
+import { classifyClassFolderRelation } from '../indexing/WorkspaceAnalysisSnapshot'
+import {
+    RenameEnvironmentInfo,
+    RenameEnvironmentProvider,
+    SymbolCollisionProbeRequest,
+    SymbolCollisionProbeResult
+} from './MatlabRenameEnvironmentService'
+import {
+    canonicalFileKey,
+    normalizeFileSystemPath,
+    normalizeMatlabSourceText,
+    toCanonicalFileUri,
+    tryGetNormalizedFsPath
+} from '../utils/CanonicalUriUtils'
+import { isPositionWithinRange } from '../utils/PositionUtils'
+
+export interface RenameCollisionInfo {
+    readonly uri: string
+    readonly range?: Range
+    readonly kind: string
+    readonly message: string
+}
+
+export interface PlannedResourceRename {
+    readonly oldUri: string
+    readonly newUri: string
+    readonly oldFsPath: string
+    readonly newFsPath: string
+    readonly isDir: boolean
+}
+
+export interface RenameValidationInput {
+    readonly target: TargetDescriptor
+    readonly targetUri: string
+    readonly targetPosition: Position
+    readonly oldName: string
+    readonly newName: string
+    readonly plannedRenames: readonly PlannedResourceRename[]
+    readonly editedLocations: readonly Location[]
+    readonly matchedSites: readonly MatchedReferenceSiteMetadata[]
+    readonly fileInfoIndex: FileInfoIndex
+    readonly documentManager: TextDocuments<TextDocument>
+    readonly eligibleWorkspaceKeys?: ReadonlySet<string>
+    readonly hierarchy?: ClassHierarchyIndex
+    readonly renameEnvProvider: RenameEnvironmentProvider
+}
+
+export type RenameValidationOutcome =
+    | { readonly ok: true, readonly envInfo: RenameEnvironmentInfo }
+    | {
+        readonly ok: false
+        readonly status: 'rejected' | 'partial' | 'unsupported'
+        readonly reason: string
+        readonly collisions?: RenameCollisionInfo[]
+    }
+
+const MATLAB_IDENTIFIER_RE = /^[A-Za-z][A-Za-z0-9_]*$/
+
+/**
+ * MATLAB context-sensitive block/declaration keywords that can parse ambiguously
+ * inside classdef bodies, functions, or methods.
+ */
+export const MATLAB_CONTEXT_SENSITIVE_KEYWORDS: ReadonlySet<string> = new Set([
+    'arguments',
+    'events',
+    'methods',
+    'properties',
+    'enumeration'
+])
+
+const SHADOWING_FILE_EXT_RE = /\.(?:m|p|mlx|slx|mdl|mex[a-z0-9]+)$/i
+
+function isMissingFsError (err: unknown): boolean {
+    const code = (err as NodeJS.ErrnoException)?.code
+    return code === 'ENOENT' || code === 'ENOTDIR'
+}
+
+function getSourceIndexForUri (
+    uri: string,
+    fileInfoIndex: FileInfoIndex,
+    documentManager: TextDocuments<TextDocument>
+): SourceIndex | null {
+    const key = canonicalFileKey(uri)
+    for (const doc of documentManager.all()) {
+        if (canonicalFileKey(doc.uri) === key) {
+            return new SourceIndex(normalizeMatlabSourceText(doc.getText()))
+        }
+    }
+    const entry = fileInfoIndex.getEntryByCanonicalKey(key)
+    if (entry?.normalizedSourceText != null) {
+        return new SourceIndex(entry.normalizedSourceText)
+    }
+    return null
+}
+
+interface ValidatorScopeContext {
+    readonly scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo
+    readonly scopeKey: string
+    readonly importTable: ScopeImportTable
+    readonly parentFunctionScopes: readonly MatlabFunctionScopeInfo[]
+    readonly parentScopeKeys: readonly string[]
+}
+
+function getFunctionScopeOwnerUri (fnScope: MatlabFunctionScopeInfo): string {
+    let parent = fnScope.parentScope
+    while ('parentScope' in parent) {
+        parent = parent.parentScope
+    }
+    return parent.codeInfo.uri
+}
+
+function collectValidatorScopes (
+    codeInfo: MatlabCodeInfo,
+    sourceIndex: SourceIndex | null,
+    inheritNestedImports: boolean = true
+): ValidatorScopeContext[] {
+    const out: ValidatorScopeContext[] = []
+    const fileKey = canonicalFileKey(codeInfo.uri)
+    const globalImportTable = sourceIndex != null
+        ? parseScopeImports(sourceIndex, codeInfo.globalScopeInfo, codeInfo.conditionalBlocks, undefined, codeInfo.uri, inheritNestedImports)
+        : EMPTY_SCOPE_IMPORT_TABLE
+    out.push({
+        scope: codeInfo.globalScopeInfo,
+        scopeKey: 'global',
+        importTable: globalImportTable,
+        parentFunctionScopes: [],
+        parentScopeKeys: []
+    })
+
+    const visitFn = (
+        fnScope: MatlabFunctionScopeInfo,
+        parentTable: ScopeImportTable | undefined,
+        parents: readonly MatlabFunctionScopeInfo[],
+        parentKeys: readonly string[]
+    ): void => {
+        // Never visit aggregated external `@Class/method.m` scopes against the classdef's SourceIndex!
+        if (canonicalFileKey(getFunctionScopeOwnerUri(fnScope)) !== fileKey) {
+            return
+        }
+        const importTable = sourceIndex != null
+            ? parseScopeImports(sourceIndex, fnScope, codeInfo.conditionalBlocks, parentTable, codeInfo.uri, inheritNestedImports)
+            : EMPTY_SCOPE_IMPORT_TABLE
+        const scopeKey = `fn:${fnScope.range.start.line}:${fnScope.range.start.character}:${fnScope.declarationNameId.name}`
+        out.push({
+            scope: fnScope,
+            scopeKey,
+            importTable,
+            parentFunctionScopes: parents,
+            parentScopeKeys: parentKeys
+        })
+        const nextParents = [...parents, fnScope]
+        const nextParentKeys = [...parentKeys, scopeKey]
+        for (const nested of fnScope.functionScopes.values()) {
+            if (nested.functionScopeInfo != null) {
+                visitFn(
+                    nested.functionScopeInfo,
+                    inheritNestedImports ? importTable : undefined,
+                    nextParents,
+                    nextParentKeys
+                )
+            }
+        }
+    }
+
+    for (const fn of codeInfo.globalScopeInfo.functionScopes.values()) {
+        if (fn.functionScopeInfo != null) {
+            visitFn(fn.functionScopeInfo, undefined, [], [])
+        }
+    }
+    const classScope = codeInfo.globalScopeInfo.classScope
+    const classdefInfo = classScope?.classdefInfo
+    if (classScope != null && classdefInfo != null) {
+        for (const method of classScope.functionScopes.values()) {
+            if (method.functionScopeInfo != null && method.functionScopeInfo.parentScope === classdefInfo) {
+                visitFn(method.functionScopeInfo, undefined, [], [])
+            }
+        }
+    }
+    return out
+}
+
+function findEnclosingValidatorScope (
+    scopes: readonly ValidatorScopeContext[],
+    position: Position
+): ValidatorScopeContext {
+    let best = scopes[0]
+    let bestSpan = Number.POSITIVE_INFINITY
+    for (const ctx of scopes) {
+        if (ctx.scope instanceof MatlabFunctionScopeInfo) {
+            if (!isPositionWithinRange(position, ctx.scope.range)) {
+                continue
+            }
+            const span = (ctx.scope.range.end.line - ctx.scope.range.start.line) * 100_000 +
+                (ctx.scope.range.end.character - ctx.scope.range.start.character)
+            if (span <= bestSpan) {
+                bestSpan = span
+                best = ctx
+            }
+        }
+    }
+    return best
+}
+
+function getPackageRootDir (fsPath: string): string {
+    let dir = path.dirname(normalizeFileSystemPath(fsPath))
+    while (path.basename(dir).startsWith('+') || path.basename(dir).startsWith('@')) {
+        const parent = path.dirname(dir)
+        if (parent === dir) {
+            break
+        }
+        dir = parent
+    }
+    return dir
+}
+
+function sameNormalizedPath (a: string, b: string): boolean {
+    const na = normalizeFileSystemPath(a)
+    const nb = normalizeFileSystemPath(b)
+    return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb
+}
+
+function isCaseOnlyFsRename (oldFsPath: string, newFsPath: string): boolean {
+    const normOld = normalizeFileSystemPath(oldFsPath)
+    const normNew = normalizeFileSystemPath(newFsPath)
+    const oldDir = path.dirname(normOld)
+    const newDir = path.dirname(normNew)
+    const oldBase = path.basename(normOld)
+    const newBase = path.basename(normNew)
+    const sameParent = process.platform === 'win32'
+        ? oldDir.toLowerCase() === newDir.toLowerCase()
+        : oldDir === newDir
+    return sameParent && oldBase !== newBase && oldBase.toLowerCase() === newBase.toLowerCase()
+}
+
+function parseWhichEntry (raw: string): {
+    readonly isBuiltin: boolean
+    readonly isMethod: boolean
+    readonly isStaticMethod: boolean
+    readonly isSimulink: boolean
+    readonly isNotFound: boolean
+    readonly isClassFolderEntry: boolean
+    readonly isPackageEntry: boolean
+    readonly fsPath: string | null
+    readonly methodClassName: string | null
+} {
+    const trimmed = raw.trim()
+    // Match ONLY documented MATLAB not-found strings (never arbitrary directory names containing "not found")!
+    if (
+        trimmed.length === 0 ||
+        /^'[^']+'\s+not\s+found\.?$/i.test(trimmed) ||
+        /^not\s+found\.?$/i.test(trimmed)
+    ) {
+        return {
+            isBuiltin: false,
+            isMethod: false,
+            isStaticMethod: false,
+            isSimulink: false,
+            isNotFound: true,
+            isClassFolderEntry: false,
+            isPackageEntry: false,
+            fsPath: null,
+            methodClassName: null
+        }
+    }
+    const isBuiltin = /^built-in\s*\(/i.test(trimmed) || /\bis a built-in\b/i.test(trimmed)
+    const commentIdx = trimmed.indexOf('%')
+    const annotationPart = commentIdx >= 0 ? trimmed.slice(commentIdx) : ''
+    const methodMatch = /%\s*([A-Za-z][A-Za-z0-9_.]*)\s+(static\s+)?method\b/i.exec(annotationPart)
+    const isMethod = methodMatch != null
+    const isStaticMethod = methodMatch?.[2] != null
+
+    // Strip trailing ` % ...` annotations (e.g. ` % Shadowed`, ` % Has no license`, ` % Class method`)
+    const pathPart = (commentIdx >= 0 ? trimmed.slice(0, commentIdx) : trimmed).trim()
+    // Only recognize actual `.slx`/`.mdl` files OR documented Simulink model/library annotations (never class methods or folder names!)
+    const isSimulink =
+        /\.(?:slx|mdl)$/i.test(pathPart) ||
+        (!isMethod && /%\s*[^\n]*\bSimulink\b[^\n]*\b(?:model|library|subsystem|loaded)\b/i.test(annotationPart))
+    let fsPath: string | null = null
+    if (!isBuiltin && (path.isAbsolute(pathPart) || /^[A-Za-z]:[\\/]/.test(pathPart))) {
+        fsPath = normalizeFileSystemPath(pathPart)
+    } else if (isBuiltin) {
+        const parenMatch = /^built-in\s*\(([^)]+)\)/i.exec(trimmed)
+        if (parenMatch != null && parenMatch[1].trim().length > 0) {
+            const inner = parenMatch[1].trim()
+            if (path.isAbsolute(inner) || /^[A-Za-z]:[\\/]/.test(inner)) {
+                fsPath = normalizeFileSystemPath(inner)
+            }
+        }
+    }
+
+    const normalizedSlashes = (fsPath ?? pathPart).replace(/\\/g, '/')
+    const isClassFolderEntry = /(?:^|\/)@[A-Za-z][A-Za-z0-9_]*\//.test(normalizedSlashes)
+    const isPackageEntry = /(?:^|\/)\+[A-Za-z][A-Za-z0-9_]*\//.test(normalizedSlashes)
+
+    return {
+        isBuiltin,
+        isMethod,
+        isStaticMethod,
+        isSimulink,
+        isNotFound: false,
+        isClassFolderEntry,
+        isPackageEntry,
+        fsPath,
+        methodClassName: methodMatch != null ? methodMatch[1] : null
+    }
+}
+
+function isSamePathOrDescendant (candidatePath: string, rootPath: string): boolean {
+    const nc = normalizeFileSystemPath(candidatePath)
+    const nr = normalizeFileSystemPath(rootPath)
+    const cCmp = process.platform === 'win32' ? nc.toLowerCase() : nc
+    const rCmp = process.platform === 'win32' ? nr.toLowerCase() : nr
+    if (cCmp === rCmp) {
+        return true
+    }
+    const prefix = rCmp.endsWith(path.sep) ? rCmp : `${rCmp}${path.sep}`
+    return cCmp.startsWith(prefix)
+}
+
+async function checkDirHasShadowingEntry (
+    dirPath: string,
+    targetName: string,
+    options: {
+        readonly checkAtClass: boolean
+        readonly checkPlusPkg: boolean
+        readonly excludeExactBase?: string
+    }
+): Promise<string | null> {
+    let entries: string[]
+    try {
+        entries = await fs.readdir(dirPath)
+    } catch {
+        return null
+    }
+    const matchName = (actual: string, expected: string): boolean =>
+        process.platform === 'win32' ? actual.toLowerCase() === expected.toLowerCase() : actual === expected
+    const isExcluded = (entryName: string): boolean =>
+        options.excludeExactBase != null && matchName(entryName, options.excludeExactBase)
+
+    for (const entryName of entries) {
+        if (isExcluded(entryName)) {
+            continue
+        }
+        if (options.checkAtClass && matchName(entryName, `@${targetName}`)) {
+            return path.join(dirPath, entryName)
+        }
+        if (options.checkPlusPkg && matchName(entryName, `+${targetName}`)) {
+            return path.join(dirPath, entryName)
+        }
+        const extMatch = SHADOWING_FILE_EXT_RE.exec(entryName)
+        if (extMatch != null) {
+            const stem = entryName.slice(0, entryName.length - extMatch[0].length)
+            if (matchName(stem, targetName)) {
+                return path.join(dirPath, entryName)
+            }
+        }
+    }
+    return null
+}
+
+function collectOwnScopeBoundVariables (
+    scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
+    sourceIndex: SourceIndex | null
+): Set<string> {
+    const vars = new Set<string>()
+    for (const v of scope.variables.keys()) {
+        vars.add(v)
+    }
+    for (const g of scope.globals) {
+        vars.add(g)
+    }
+    if (scope instanceof MatlabFunctionScopeInfo) {
+        for (const a of scope.inputArgs) {
+            vars.add(a)
+        }
+        for (const o of scope.outputArgs) {
+            vars.add(o)
+        }
+        if (sourceIndex != null) {
+            for (const p of parsePersistentDeclarations(sourceIndex, scope).keys()) {
+                vars.add(p)
+            }
+        }
+    }
+    return vars
+}
+
+function collectScopeBoundVariables (
+    ctx: ValidatorScopeContext,
+    sourceIndex: SourceIndex | null
+): Set<string> {
+    const vars = collectOwnScopeBoundVariables(ctx.scope, sourceIndex)
+    for (const parent of ctx.parentFunctionScopes) {
+        for (const v of collectOwnScopeBoundVariables(parent, sourceIndex)) {
+            vars.add(v)
+        }
+    }
+    return vars
+}
+
+function hasDirectNestedFunction (
+    scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
+    fnName: string
+): boolean {
+    return scope instanceof MatlabFunctionScopeInfo && scope.functionScopes.has(fnName)
+}
+
+function hasNestedFunctionInScopeChain (
+    ctx: ValidatorScopeContext,
+    fnName: string
+): boolean {
+    if (ctx.scope instanceof MatlabFunctionScopeInfo) {
+        if (ctx.scope.functionScopes.has(fnName)) {
+            return true
+        }
+        for (const parent of ctx.parentFunctionScopes) {
+            if (parent.functionScopes.has(fnName)) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/**
+ * Resolves lexical Step 1 (variables) vs Step 2 (exact imports) walking outward from `ctx`
+ * through enclosing nested-function parents, honoring R2019b+ vs pre-R2019b semantics:
+ * - R2019b+: A nested function's own exact `import pkg.x` suppresses an UNSHARED outer variable `x`
+ *   (walking innermost -> outermost checking `ownVars` then `postOwnExact`).
+ * - Pre-R2019b: Outer variables win over nested exact imports, and nested functions do NOT
+ *   inherit parent imports (check ALL enclosing `ownVars` first, then only `ctx`'s own exact import).
+ */
+function resolveLexicalStep1Or2 (
+    ctx: ValidatorScopeContext,
+    name: string,
+    postOwnExactByScope: ReadonlyMap<string, ReadonlyMap<string, string>>,
+    sourceIndex: SourceIndex | null,
+    isR2019bOrLater: boolean
+): { readonly winner: 'variable' } | { readonly winner: 'exact_import', readonly qualifiedName: string } | { readonly winner: 'none' } {
+    const chain: Array<{ scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo, key: string }> = [
+        { scope: ctx.scope, key: ctx.scopeKey }
+    ]
+    for (let idx = ctx.parentFunctionScopes.length - 1; idx >= 0; idx--) {
+        chain.push({
+            scope: ctx.parentFunctionScopes[idx],
+            key: ctx.parentScopeKeys[idx]
+        })
+    }
+    if (!isR2019bOrLater) {
+        for (const frame of chain) {
+            const ownVars = collectOwnScopeBoundVariables(frame.scope, sourceIndex)
+            if (ownVars.has(name)) {
+                return { winner: 'variable' }
+            }
+        }
+        const ownExact = postOwnExactByScope.get(ctx.scopeKey)?.get(name)
+        if (ownExact != null) {
+            return { winner: 'exact_import', qualifiedName: ownExact }
+        }
+        return { winner: 'none' }
+    }
+    for (const frame of chain) {
+        const ownVars = collectOwnScopeBoundVariables(frame.scope, sourceIndex)
+        if (ownVars.has(name)) {
+            return { winner: 'variable' }
+        }
+        const ownExact = postOwnExactByScope.get(frame.key)?.get(name)
+        if (ownExact != null) {
+            return { winner: 'exact_import', qualifiedName: ownExact }
+        }
+    }
+    return { winner: 'none' }
+}
+
+function hasLocalFunctionInFile (
+    codeInfo: MatlabCodeInfo,
+    fnName: string,
+    excludeOwnPrimaryName?: string
+): boolean {
+    for (const [name, fnInfo] of codeInfo.globalScopeInfo.functionScopes.entries()) {
+        if (name !== fnName) {
+            continue
+        }
+        if (excludeOwnPrimaryName != null && fnInfo.isPublic && name === excludeOwnPrimaryName) {
+            continue
+        }
+        if (!fnInfo.isPublic) {
+            return true
+        }
+    }
+    return false
+}
+
+function rangeKey (uri: string, range: Range): string {
+    return `${canonicalFileKey(uri)}|${range.start.line}:${range.start.character}-${range.end.line}:${range.end.character}`
+}
+
+/**
+ * Collects all unedited bare leading references to `name` within `ctx.scope`, covering BOTH
+ * `ctx.scope.functionOrUnboundReferences` AND single-component `codeInfo.classReferences`
+ * (e.g., constructor calls `New()` or class-qualified calls `New.foo()`), excluding
+ * `classdef` superclass declarations, dot-preceded segments, and already-edited locations.
+ */
+function collectUneditedBareReferencesInScope (
+    ctx: ValidatorScopeContext,
+    codeInfo: MatlabCodeInfo,
+    fileUri: string,
+    sourceIndex: SourceIndex | null,
+    name: string,
+    editedKeySet: ReadonlySet<string>,
+    fileScopes: readonly ValidatorScopeContext[]
+): Range[] {
+    const out: Range[] = []
+    const seen = new Set<string>()
+    const add = (r: Range): void => {
+        const rk = rangeKey(fileUri, r)
+        if (editedKeySet.has(rk) || seen.has(rk)) {
+            return
+        }
+        if (isPrecededByMemberDot(sourceIndex, r)) {
+            return
+        }
+        seen.add(rk)
+        out.push(r)
+    }
+
+    const bareRefs = ctx.scope.functionOrUnboundReferences.get(name)
+    if (bareRefs != null) {
+        for (const ref of bareRefs.references) {
+            if (ref.components.length === 0 || ref.components[0].name !== name) {
+                continue
+            }
+            add(ref.components[0].range)
+        }
+    }
+
+    const classdefInfo = codeInfo.globalScopeInfo.classScope?.classdefInfo
+    for (const classRefInfo of codeInfo.classReferences.values()) {
+        for (const classRef of classRefInfo.references) {
+            if (classdefInfo?.baseClasses.some(bc => isPositionWithinRange(classRef.range.start, bc.range)) === true) {
+                continue
+            }
+            const comps = sourceIndex != null ? splitClassRefComponents(sourceIndex, classRef) : [classRef]
+            if (comps.length !== 1 || comps[0].name !== name) {
+                continue
+            }
+            if (findEnclosingValidatorScope(fileScopes, comps[0].range.start).scopeKey !== ctx.scopeKey) {
+                continue
+            }
+            add(comps[0].range)
+        }
+    }
+
+    return out
+}
+
+/**
+ * Inspects whether a bare identifier at `range` in `sourceIndex` is invoked as a call
+ * with one or more non-primitive arguments that could trigger Step 7 MATLAB object-function
+ * dispatch (`fn(arg)`).
+ *
+ * Returns:
+ * - `'no_args'` for `fn()`, `@fn`, or bare non-call reference without arguments
+ * - `'primitive_only'` when every argument is a numeric/char/string literal
+ * - `'may_pass_object'` when an argument expression could evaluate to a class instance
+ */
+function classifyBareCallArgumentsForObjectDispatch (
+    sourceIndex: SourceIndex | null,
+    range: Range
+): 'no_args' | 'primitive_only' | 'may_pass_object' {
+    if (sourceIndex == null) {
+        return 'may_pass_object'
+    }
+    if (sourceIndex.isPrecededByAtSign(range)) {
+        return 'no_args'
+    }
+    const text = sourceIndex.text
+    let i = skipHorizontalWhitespaceAndContinuations(text, sourceIndex.positionToOffset(range.end)).offset
+    if (i >= text.length) {
+        return 'no_args'
+    }
+    // Command syntax (`fn arg1 arg2`) passes char vectors (primitive); statement terminators mean zero args
+    if (text[i] !== '(') {
+        const ch = text[i]
+        if (ch === '\n' || ch === '\r' || ch === ';' || ch === ',' || ch === '%' || ch === ')' || ch === ']' || ch === '}') {
+            return 'no_args'
+        }
+        return 'primitive_only'
+    }
+    i += 1
+    let depth = 1
+    const argStart = i
+    let argEnd = -1
+    let inSingle = false
+    let inDouble = false
+    while (i < text.length && depth > 0) {
+        const ch = text[i]
+        if (inSingle) {
+            if (ch === '\'') {
+                if (text[i + 1] === '\'') {
+                    i += 2
+                    continue
+                }
+                inSingle = false
+            }
+            i += 1
+            continue
+        }
+        if (inDouble) {
+            if (ch === '"') {
+                if (text[i + 1] === '"') {
+                    i += 2
+                    continue
+                }
+                inDouble = false
+            }
+            i += 1
+            continue
+        }
+        if (ch === '%') {
+            while (i < text.length && text[i] !== '\n') {
+                i += 1
+            }
+            continue
+        }
+        if (ch === '"') {
+            inDouble = true
+            i += 1
+            continue
+        }
+        if (ch === '\'') {
+            const prev = i > 0 ? text[i - 1] : ''
+            if (!/[A-Za-z0-9_)\]}."']/.test(prev)) {
+                inSingle = true
+            }
+            i += 1
+            continue
+        }
+        if (ch === '(' || ch === '[' || ch === '{') {
+            depth += 1
+        } else if (ch === ')' || ch === ']' || ch === '}') {
+            depth -= 1
+            if (depth === 0) {
+                argEnd = i
+                break
+            }
+        }
+        i += 1
+    }
+    if (argEnd < 0) {
+        return 'may_pass_object'
+    }
+    const inner = text.slice(argStart, argEnd).trim()
+    if (inner.length === 0) {
+        return 'no_args'
+    }
+    // Check if every top-level comma-separated argument is a simple numeric/string/char/logical literal
+    const args = inner.split(',').map(s => s.trim())
+    const PRIMITIVE_LIT_RE = /^(?:[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eEdD][+-]?\d+)?[ij]?|'[^']*'|"[^"]*"|true|false|\[\s*\])$/
+    if (args.length > 0 && args.every(a => PRIMITIVE_LIT_RE.test(a))) {
+        return 'primitive_only'
+    }
+    return 'may_pass_object'
+}
+
+/**
+ * Checks whether a reference site at `range` is preceded by a `.` (i.e. it is a qualified
+ * member or package segment like `pkg.foo` or `Class.foo`, NOT a bare leading identifier).
+ */
+function isPrecededByMemberDot (sourceIndex: SourceIndex | null, range: Range): boolean {
+    if (sourceIndex == null) {
+        return false
+    }
+    let idx = sourceIndex.positionToOffset(range.start) - 1
+    while (idx >= 0 && (sourceIndex.text[idx] === ' ' || sourceIndex.text[idx] === '\t')) {
+        idx -= 1
+    }
+    return idx >= 0 && sourceIndex.text[idx] === '.' && !(idx >= 2 && sourceIndex.text.slice(idx - 2, idx + 1) === '...')
+}
+
+/**
+ * Validates a Wave 6 cross-file or local MATLAB rename against:
+ * 1. Dynamic MVM `namelengthmax` + `iskeyword` + context-sensitive keywords + no-op check
+ * 2. Filesystem & `@Class`/`+pkg`/sibling destination collisions (with symlink/hardlink & case-only safety)
+ * 3. Class & hierarchy member collisions (methods, properties, events, enumerations, constructors)
+ * 4. Serialized MVM `which(candidate, '-all')`, `exist(..., 'builtin')`, and loaded Simulink checks
+ * 5. Exact MathWorks 10-step caller-relative Function Precedence Order simulation across every
+ *    edited site (plus wildcard-import reverse-capture detection across indexed files).
+ */
+export async function validateMatlabRename (input: RenameValidationInput): Promise<RenameValidationOutcome> {
+    const {
+        target,
+        targetUri,
+        targetPosition,
+        oldName,
+        newName,
+        plannedRenames,
+        editedLocations,
+        matchedSites,
+        fileInfoIndex,
+        documentManager,
+        eligibleWorkspaceKeys,
+        hierarchy,
+        renameEnvProvider
+    } = input
+
+    // 1. Dynamic MVM identifier & keyword validation
+    if (newName === oldName) {
+        return {
+            ok: false,
+            status: 'rejected',
+            reason: `New name "${newName}" is identical to the current symbol name.`
+        }
+    }
+
+    if (!MATLAB_IDENTIFIER_RE.test(newName)) {
+        return {
+            ok: false,
+            status: 'rejected',
+            reason: `"${newName}" is not a valid MATLAB identifier (must match ^[A-Za-z][A-Za-z0-9_]*$).`
+        }
+    }
+
+    const envInfo = await renameEnvProvider.getEnvironmentInfo()
+    if (envInfo == null) {
+        return {
+            ok: false,
+            status: 'partial',
+            reason: 'Unable to query MATLAB session identifier constraints (namelengthmax/iskeyword) from MVM.'
+        }
+    }
+
+    if (newName.length > envInfo.namelengthmax) {
+        return {
+            ok: false,
+            status: 'rejected',
+            reason: `"${newName}" exceeds MATLAB namelengthmax (${newName.length} > ${envInfo.namelengthmax}).`
+        }
+    }
+
+    if (envInfo.keywords.has(newName)) {
+        const releaseLabel = envInfo.matlabRelease.length > 0 ? envInfo.matlabRelease : 'the active MATLAB release'
+        return {
+            ok: false,
+            status: 'rejected',
+            reason: `"${newName}" is a reserved MATLAB keyword in ${releaseLabel}.`
+        }
+    }
+
+    if (MATLAB_CONTEXT_SENSITIVE_KEYWORDS.has(newName)) {
+        return {
+            ok: false,
+            status: 'rejected',
+            reason: `"${newName}" is a context-sensitive MATLAB declaration keyword and is rejected to prevent ambiguous parsing.`
+        }
+    }
+
+    const collisions: RenameCollisionInfo[] = []
+
+    // 2. Local-file target scope collision & shadowing validation
+    if (target.kind === 'local_file') {
+        const entry = fileInfoIndex.getEntry(targetUri)
+        const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
+        const sourceIndex = getSourceIndexForUri(targetUri, fileInfoIndex, documentManager)
+        if (entry == null || codeInfo == null || sourceIndex == null) {
+            return {
+                ok: false,
+                status: 'partial',
+                reason: `Source code for "${targetUri}" is unavailable for local rename validation.`
+            }
+        }
+        const scopes = collectValidatorScopes(codeInfo, sourceIndex, envInfo.isR2019bOrLater)
+        const enclosingCtx = findEnclosingValidatorScope(scopes, targetPosition)
+        const editedKeySet = new Set(editedLocations.map(loc => rangeKey(loc.uri, loc.range)))
+
+        const affectedScopes: ValidatorScopeContext[] = []
+        if (target.localSubtype === 'local_function') {
+            affectedScopes.push(...scopes)
+        } else if (target.localSubtype === 'nested_function' && enclosingCtx.scope instanceof MatlabFunctionScopeInfo) {
+            const ownerScope = enclosingCtx.scope.parentScope instanceof MatlabFunctionScopeInfo
+                ? enclosingCtx.scope.parentScope
+                : enclosingCtx.scope
+            for (const ctx of scopes) {
+                if (ctx.scope === ownerScope || ctx.parentFunctionScopes.includes(ownerScope)) {
+                    affectedScopes.push(ctx)
+                }
+            }
+        } else if (enclosingCtx.scope instanceof MatlabFunctionScopeInfo) {
+            // Variable target: find owning function scope (walking up for nested_shared_var,
+            // stopping immediately when a scope declares its own parameter or persistent binding).
+            let ownerScope: MatlabFunctionScopeInfo = enclosingCtx.scope
+            const ownPersistents = parsePersistentDeclarations(sourceIndex, enclosingCtx.scope)
+            const ownShadows =
+                enclosingCtx.scope.inputArgs.has(oldName) ||
+                enclosingCtx.scope.outputArgs.has(oldName) ||
+                ownPersistents.has(oldName)
+            if (!ownShadows) {
+                for (let idx = enclosingCtx.parentFunctionScopes.length - 1; idx >= 0; idx--) {
+                    const parent = enclosingCtx.parentFunctionScopes[idx]
+                    const parentPersistents = parsePersistentDeclarations(sourceIndex, parent)
+                    if (
+                        parent.inputArgs.has(oldName) ||
+                        parent.outputArgs.has(oldName) ||
+                        parentPersistents.has(oldName)
+                    ) {
+                        ownerScope = parent
+                        break
+                    }
+                    if (parent.variables.has(oldName)) {
+                        ownerScope = parent
+                    }
+                }
+            }
+            const ctxByScope = new Map<MatlabFunctionScopeInfo, ValidatorScopeContext>()
+            for (const s of scopes) {
+                if (s.scope instanceof MatlabFunctionScopeInfo) {
+                    ctxByScope.set(s.scope, s)
+                }
+            }
+            const editedScopeKeys = new Set<string>()
+            for (const loc of editedLocations) {
+                if (canonicalFileKey(loc.uri) === canonicalFileKey(targetUri)) {
+                    editedScopeKeys.add(findEnclosingValidatorScope(scopes, loc.range.start).scopeKey)
+                }
+            }
+            for (const ctx of scopes) {
+                if (ctx.scope === ownerScope) {
+                    affectedScopes.push(ctx)
+                    continue
+                }
+                const ownerIdx = ctx.parentFunctionScopes.indexOf(ownerScope)
+                if (ownerIdx < 0 || !(ctx.scope instanceof MatlabFunctionScopeInfo)) {
+                    continue
+                }
+                // Check whether a strict descendant is completely shielded from sharing the
+                // renamed outer variable `newName` (note: shadowing `oldName` does NOT shield
+                // against sharing `newName`, and nested `persistent`/`global newName` is a
+                // MATLAB compile error when an enclosing function defines `newName`):
+                //  1. Unedited scope shielded by a strictly-below `inputArgs`/`outputArgs` parameter `newName`.
+                //  2. On R2019b+, unedited scope with no own `newName` variable binding shielded by
+                //     an unambiguous strictly-below exact import for `newName`.
+                const subChain: MatlabFunctionScopeInfo[] = [
+                    ...ctx.parentFunctionScopes.slice(ownerIdx + 1),
+                    ctx.scope
+                ]
+                const hasEditInScope = editedScopeKeys.has(ctx.scopeKey)
+                const shieldedByNewNameParam =
+                    !hasEditInScope &&
+                    subChain.some(s => s.inputArgs.has(newName) || s.outputArgs.has(newName))
+                const shieldedByR2019bExactImport =
+                    envInfo.isR2019bOrLater &&
+                    !hasEditInScope &&
+                    !collectOwnScopeBoundVariables(ctx.scope, sourceIndex).has(newName) &&
+                    !hasDirectNestedFunction(ctx.scope, newName) &&
+                    !subChain.some(s => ctxByScope.get(s)?.importTable.hasOwnAmbiguity === true) &&
+                    subChain.some(s => ctxByScope.get(s)?.importTable.getOwnExactByAlias().has(newName) === true)
+                if (shieldedByNewNameParam || shieldedByR2019bExactImport) {
+                    continue
+                }
+                affectedScopes.push(ctx)
+            }
+        } else {
+            affectedScopes.push(enclosingCtx)
+        }
+
+        // Check every affected scope for variable, function, import, or bare-reference collisions
+        for (const ctx of affectedScopes) {
+            const boundVars = collectScopeBoundVariables(ctx, sourceIndex)
+            if (boundVars.has(newName)) {
+                collisions.push({
+                    uri: targetUri,
+                    range: ctx.scope instanceof MatlabFunctionScopeInfo ? ctx.scope.declarationNameId.range : undefined,
+                    kind: 'local_scope_collision',
+                    message: `Variable or parameter "${newName}" already exists in scope "${ctx.scopeKey}".`
+                })
+            }
+
+            if (hasNestedFunctionInScopeChain(ctx, newName)) {
+                collisions.push({
+                    uri: targetUri,
+                    range: ctx.scope instanceof MatlabFunctionScopeInfo ? ctx.scope.declarationNameId.range : undefined,
+                    kind: 'nested_function_collision',
+                    message: `Nested function "${newName}" already exists in scope "${ctx.scopeKey}".`
+                })
+            }
+
+            if (hasLocalFunctionInFile(codeInfo, newName)) {
+                collisions.push({
+                    uri: targetUri,
+                    kind: 'local_function_collision',
+                    message: `File-local function "${newName}" already exists in "${path.basename(tryGetNormalizedFsPath(targetUri) ?? targetUri)}".`
+                })
+            }
+
+            // Reject shadowing primary function if renaming a local/nested function or variable to primary fn name
+            for (const [fnName, fnInfo] of codeInfo.globalScopeInfo.functionScopes.entries()) {
+                if (fnInfo.isPublic && fnName === newName) {
+                    collisions.push({
+                        uri: targetUri,
+                        range: fnInfo.functionScopeInfo?.declarationNameId.range,
+                        kind: 'primary_function_collision',
+                        message: `Renaming "${oldName}" to "${newName}" would shadow the file's primary function "${fnName}".`
+                    })
+                }
+            }
+
+            const scopeImports = ctx.importTable.getScopeImports()
+            const exactImportTarget = scopeImports.exactByAlias.get(newName)
+            if (exactImportTarget != null) {
+                collisions.push({
+                    uri: targetUri,
+                    kind: 'import_collision',
+                    message: `Name "${newName}" collides with explicit import "${exactImportTarget}" in scope "${ctx.scopeKey}".`
+                })
+            }
+
+            // Reject shadowing ANY existing bare `functionOrUnboundReference` in the affected scope!
+            const bareRefInfo = ctx.scope.functionOrUnboundReferences.get(newName)
+            if (bareRefInfo != null) {
+                for (const ref of bareRefInfo.references) {
+                    if (ref.components.length === 0 || ref.components[0].name !== newName) {
+                        continue
+                    }
+                    const refRange = ref.components[0].range
+                    if (editedKeySet.has(rangeKey(targetUri, refRange))) {
+                        continue
+                    }
+                    collisions.push({
+                        uri: targetUri,
+                        range: refRange,
+                        kind: 'shadows_bare_reference',
+                        message: `Renaming "${oldName}" to "${newName}" would shadow existing call/reference "${newName}" at line ${refRange.start.line + 1}.`
+                    })
+                }
+            }
+        }
+
+        if (collisions.length > 0) {
+            return {
+                ok: false,
+                status: 'rejected',
+                reason: collisions[0].message,
+                collisions
+            }
+        }
+        return { ok: true, envInfo }
+    }
+
+    // 3. Class-member collision checks (`class`, `local_class`, `static_method`, `private_static_method`)
+    if (
+        target.kind === 'class' ||
+        target.kind === 'local_class' ||
+        target.kind === 'static_method' ||
+        target.kind === 'private_static_method'
+    ) {
+        const classKey = target.kind === 'class' ? target.canonicalDefKey : target.canonicalClassDefKey
+        const classEntry = fileInfoIndex.getEntryByCanonicalKey(classKey)
+        const classInfo = classEntry?.status === 'ok' ? classEntry.codeInfo?.globalScopeInfo.classScope : undefined
+        const classDefUri = classEntry?.uri ?? targetUri
+        const className = classInfo?.classdefInfo?.declarationNameId.name
+        const wsClassNode: WorkspaceClassNode | undefined = hierarchy?.getWorkspaceClass(classKey)
+
+        if (classInfo != null) {
+            const hasMethod = classInfo.functionScopes.has(newName)
+            const hasProp = classInfo.properties.has(newName)
+            const hasEnum = classInfo.enumerations.has(newName)
+            const hasEvent = wsClassNode?.events.some(e => e.name === newName) === true
+
+            if (target.kind === 'class') {
+                // Constructor collision: `newName` cannot collide with an existing non-constructor member of the class
+                const existingMethod = classInfo.functionScopes.get(newName)
+                if (
+                    (existingMethod != null && !existingMethod.isConstructor) ||
+                    hasProp ||
+                    hasEnum ||
+                    hasEvent
+                ) {
+                    collisions.push({
+                        uri: classDefUri,
+                        kind: 'class_member_collision',
+                        message: `Renaming class "${oldName}" to "${newName}" collides with an existing class member "${newName}".`
+                    })
+                }
+            } else {
+                // Member rename: cannot collide with constructor/class name or any other member (methods, props, events, enums)
+                if (className != null && newName === className) {
+                    collisions.push({
+                        uri: classDefUri,
+                        kind: 'constructor_name_collision',
+                        message: `Renaming member "${oldName}" to "${newName}" collides with the class constructor "${className}".`
+                    })
+                }
+                if (hasMethod || hasProp || hasEnum || hasEvent) {
+                    collisions.push({
+                        uri: classDefUri,
+                        kind: 'class_member_collision',
+                        message: `Class "${className ?? ''}" already declares a member named "${newName}".`
+                    })
+                }
+                if (target.kind === 'local_class' && target.memberKind === 'property') {
+                    if (classInfo.functionScopes.has(`get.${newName}`) || classInfo.functionScopes.has(`set.${newName}`)) {
+                        collisions.push({
+                            uri: classDefUri,
+                            kind: 'accessor_collision',
+                            message: `Class "${className ?? ''}" already defines a get.${newName} or set.${newName} accessor.`
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Filesystem & sibling mutual-shadowing collision checks for planned file/folder renames
+    for (const rOp of plannedRenames) {
+        let oldLstat
+        try {
+            oldLstat = await fs.lstat(rOp.oldFsPath)
+        } catch {
+            return {
+                ok: false,
+                status: 'partial',
+                reason: `Rename source "${rOp.oldUri}" does not exist on disk.`
+            }
+        }
+        if (oldLstat.isSymbolicLink()) {
+            return {
+                ok: false,
+                status: 'unsupported',
+                reason: `Refusing to rename symbolic link "${rOp.oldUri}".`
+            }
+        }
+
+        const isCaseOnly = isCaseOnlyFsRename(rOp.oldFsPath, rOp.newFsPath)
+        let destLstat = null
+        try {
+            destLstat = await fs.lstat(rOp.newFsPath)
+        } catch (err: unknown) {
+            if (!isMissingFsError(err)) {
+                return {
+                    ok: false,
+                    status: 'partial',
+                    reason: `Failed to inspect rename destination "${rOp.newUri}": ${String(err)}`
+                }
+            }
+        }
+
+        if (destLstat != null) {
+            const isSamePhysicalEntity =
+                isCaseOnly &&
+                !destLstat.isSymbolicLink() &&
+                destLstat.dev === oldLstat.dev &&
+                destLstat.ino === oldLstat.ino &&
+                (oldLstat.isDirectory() || oldLstat.nlink <= 1)
+            if (!isSamePhysicalEntity) {
+                collisions.push({
+                    uri: rOp.newUri,
+                    kind: 'destination_exists',
+                    message: `Rename destination "${path.basename(rOp.newFsPath)}" already exists on disk.`
+                })
+            }
+        }
+
+        // Check same-folder mutual shadowing (`bar.m` <-> `@bar/` <-> `+bar/`, `.p`, `.mlx`, `.mex*`)
+        const parentDir = path.dirname(rOp.newFsPath)
+        const oldBase = path.basename(rOp.oldFsPath)
+        const isRootOrPkgSymbol = target.kind === 'public_function' || target.kind === 'class'
+        const isInnerClassdefFile = target.kind === 'class' && !rOp.isDir && path.basename(parentDir).startsWith('@')
+        if (!isInnerClassdefFile) {
+            const shadowPath = await checkDirHasShadowingEntry(parentDir, newName, {
+                checkAtClass: isRootOrPkgSymbol,
+                checkPlusPkg: isRootOrPkgSymbol,
+                excludeExactBase: oldBase
+            })
+            if (shadowPath != null) {
+                collisions.push({
+                    uri: toCanonicalFileUri(shadowPath),
+                    kind: 'filesystem_shadowing',
+                    message: `Rename destination "${newName}" conflicts with existing sibling "${path.basename(shadowPath)}" in "${parentDir}".`
+                })
+            }
+        } else {
+            // Inside `@OldClass/`, check no existing `@OldClass/newName.*` collides with renamed classdef file
+            const shadowPath = await checkDirHasShadowingEntry(parentDir, newName, {
+                checkAtClass: false,
+                checkPlusPkg: false,
+                excludeExactBase: oldBase
+            })
+            if (shadowPath != null) {
+                collisions.push({
+                    uri: toCanonicalFileUri(shadowPath),
+                    kind: 'filesystem_shadowing',
+                    message: `Renamed classdef file "${newName}.m" conflicts with existing sibling "${path.basename(shadowPath)}" inside "${path.basename(parentDir)}".`
+                })
+            }
+        }
+    }
+
+    if (collisions.length > 0) {
+        return {
+            ok: false,
+            status: 'rejected',
+            reason: collisions[0].message,
+            collisions
+        }
+    }
+
+    // Shared workspace symbol lookup and release-aware ordered wildcard evaluator used across
+    // `private_static_method`, `local_class` private methods, and workspace-scoped symbols.
+    const workspaceHasQualifiedSymbol = (qualified: string): boolean => {
+        if (eligibleWorkspaceKeys == null) {
+            return false
+        }
+        for (const wsKey of eligibleWorkspaceKeys) {
+            const e = fileInfoIndex.getEntryByCanonicalKey(wsKey)
+            if (e?.status !== 'ok' || e.codeInfo == null) {
+                continue
+            }
+            const pkg = e.codeInfo.package
+            const clsName = e.codeInfo.globalScopeInfo.classScope?.classdefInfo?.declarationNameId.name
+            if (clsName != null) {
+                const qCls = pkg.length > 0 ? `${pkg}.${clsName}` : clsName
+                if (qCls === qualified) {
+                    return true
+                }
+                if (qualified.startsWith(`${qCls}.`)) {
+                    const member = qualified.slice(qCls.length + 1)
+                    if (e.codeInfo.globalScopeInfo.classScope?.functionScopes.has(member) === true) {
+                        return true
+                    }
+                }
+            }
+            for (const [fnName, fnInfo] of e.codeInfo.globalScopeInfo.functionScopes.entries()) {
+                if (fnInfo.isPublic) {
+                    const qFn = pkg.length > 0 ? `${pkg}.${fnName}` : fnName
+                    if (qFn === qualified) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    const evaluateOrderedWildcardImportStep = (
+        ctx: ValidatorScopeContext,
+        loc: Location,
+        callerUri: string,
+        callerBaseName: string,
+        targetQualifiedOrNull: string | null,
+        isWildcardPresent: (wcQualified: string) => boolean
+    ): 'resolved' | 'captured' | 'none' => {
+        const scopeImports = ctx.importTable.getScopeImports()
+        for (const wPrefix of scopeImports.wildcardPrefixes) {
+            const wcQualified = `${wPrefix}.${newName}`
+            if (targetQualifiedOrNull != null && wcQualified === targetQualifiedOrNull) {
+                return 'resolved'
+            }
+            if (isWildcardPresent(wcQualified)) {
+                collisions.push({
+                    uri: callerUri,
+                    range: loc.range,
+                    kind: 'step5_wildcard_import_capture',
+                    message: `At ${callerBaseName}:${loc.range.start.line + 1}, wildcard import "${wPrefix}.*" would capture "${newName}" (${envInfo.isR2019bOrLater ? 'Step 5' : 'Step 2'}).`
+                })
+                return 'captured'
+            }
+        }
+        return 'none'
+    }
+
+    // For strictly class-scoped targets (`local_class` or `private_static_method`), verify intra-class
+    // variable/method/import/private-helper shadowing at every edited site inside the class files and finish!
+    if (target.kind === 'local_class' || target.kind === 'private_static_method') {
+        const classKey = target.canonicalClassDefKey
+        const classFileKeys = new Set<string>([
+            classKey,
+            ...fileInfoIndex.getClassContributionKeys(classKey)
+        ])
+        // Include ALL files belonging to `@Class/` (including unedited `@Class/private/*.m` helpers!)
+        const classEntryForFolder = fileInfoIndex.getEntryByCanonicalKey(classKey)
+        let classDefFolder = classEntryForFolder?.status === 'ok' ? classEntryForFolder.codeInfo?.classDefFolder : undefined
+        if (classDefFolder == null && classEntryForFolder != null) {
+            const cFs = tryGetNormalizedFsPath(classEntryForFolder.uri)
+            if (cFs != null && path.basename(path.dirname(cFs)).startsWith('@')) {
+                classDefFolder = toCanonicalFileUri(path.dirname(cFs))
+            }
+        }
+        if (classDefFolder != null) {
+            for (const entry of fileInfoIndex.getAllEntries()) {
+                if (classifyClassFolderRelation(entry.uri, classDefFolder) !== 'none') {
+                    classFileKeys.add(entry.canonicalKey)
+                }
+            }
+        }
+        // Include any additional files that hold edited locations
+        for (const loc of editedLocations) {
+            classFileKeys.add(canonicalFileKey(loc.uri))
+        }
+        const editedKeySet = new Set(editedLocations.map(loc => rangeKey(loc.uri, loc.range)))
+
+        // Pre-prepare scopes & batched MVM wildcard collision probes across all class files
+        interface ClassFilePrep {
+            readonly cKey: string
+            readonly cEntry: NonNullable<ReturnType<FileInfoIndex['getEntryByCanonicalKey']>>
+            readonly cCodeInfo: MatlabCodeInfo
+            readonly cSource: SourceIndex | null
+            readonly cDirPath: string
+            readonly cBaseName: string
+            readonly cScopes: readonly ValidatorScopeContext[]
+        }
+        const classPreps: ClassFilePrep[] = []
+        const classWildcardReqs: SymbolCollisionProbeRequest[] = []
+        const classWildcardProbeIdxByQualified = new Map<string, number>()
+        const skipSelfWildcardQualified = target.kind === 'private_static_method'
+            ? `${target.qualifiedClassName}.${newName}`
+            : null
+
+        for (const cKey of classFileKeys) {
+            const cEntry = fileInfoIndex.getEntryByCanonicalKey(cKey)
+            const cCodeInfo = cEntry?.status === 'ok' ? cEntry.codeInfo : undefined
+            const cSource = cEntry != null ? getSourceIndexForUri(cEntry.uri, fileInfoIndex, documentManager) : null
+            if (cEntry == null || cCodeInfo == null) {
+                continue
+            }
+            const cFsPath = tryGetNormalizedFsPath(cEntry.uri) ?? ''
+            const cDirPath = cFsPath.length > 0 ? path.dirname(cFsPath) : ''
+            const cBaseName = path.basename(cFsPath.length > 0 ? cFsPath : cEntry.uri)
+            const cScopes = collectValidatorScopes(cCodeInfo, cSource, envInfo.isR2019bOrLater)
+            classPreps.push({ cKey, cEntry, cCodeInfo, cSource, cDirPath, cBaseName, cScopes })
+
+            if (target.kind === 'private_static_method' || target.memberKind === 'method') {
+                for (const ctx of cScopes) {
+                    const snap = ctx.importTable.getScopeImports()
+                    for (const wPrefix of snap.wildcardPrefixes) {
+                        const wcQualified = `${wPrefix}.${newName}`
+                        if (
+                            wcQualified === skipSelfWildcardQualified ||
+                            workspaceHasQualifiedSymbol(wcQualified) ||
+                            classWildcardProbeIdxByQualified.has(wcQualified)
+                        ) {
+                            continue
+                        }
+                        classWildcardProbeIdxByQualified.set(wcQualified, classWildcardReqs.length)
+                        classWildcardReqs.push({ candidate: wcQualified, contextDir: '' })
+                    }
+                }
+            }
+        }
+
+        let classWildcardProbeResults: readonly SymbolCollisionProbeResult[] = []
+        if (classWildcardReqs.length > 0) {
+            const probed = await renameEnvProvider.probeSymbolCollisions(classWildcardReqs)
+            if (probed == null || probed.length !== classWildcardReqs.length) {
+                return {
+                    ok: false,
+                    status: 'partial',
+                    reason: 'Unable to probe competing wildcard import candidates in MATLAB MVM.'
+                }
+            }
+            for (const pr of probed) {
+                if (pr.error != null) {
+                    return {
+                        ok: false,
+                        status: 'partial',
+                        reason: `MATLAB collision probe failed for wildcard candidate "${pr.candidate}": ${pr.error}`
+                    }
+                }
+            }
+            classWildcardProbeResults = probed
+        }
+
+        const isClassWildcardCandidatePresent = (wcQualified: string): boolean => {
+            if (workspaceHasQualifiedSymbol(wcQualified)) {
+                return true
+            }
+            const idx = classWildcardProbeIdxByQualified.get(wcQualified)
+            if (idx == null) {
+                return false
+            }
+            const pr = classWildcardProbeResults[idx]
+            if (pr.isBuiltin || pr.hasLoadedSimulinkModel) {
+                return true
+            }
+            return pr.entries.some(e => !parseWhichEntry(e).isNotFound)
+        }
+
+        if (target.kind === 'private_static_method') {
+            const oldQualifiedStatic = `${target.qualifiedClassName}.${oldName}`
+            const postQualifiedStatic = `${target.qualifiedClassName}.${newName}`
+            const targetDeclKeySet = new Set(target.declarations.map(d => rangeKey(d.uri, d.range)))
+            const siteMetaByKey = new Map<string, MatchedReferenceSiteMetadata>()
+            for (const ms of matchedSites) {
+                siteMetaByKey.set(rangeKey(ms.location.uri, ms.location.range), ms)
+            }
+
+            // Check `+Class/newName.m` namespace precedence inside workspace for `Class.newName`
+            if (eligibleWorkspaceKeys != null) {
+                for (const wsKey of eligibleWorkspaceKeys) {
+                    const e = fileInfoIndex.getEntryByCanonicalKey(wsKey)
+                    if (e?.status !== 'ok' || e.codeInfo == null) {
+                        continue
+                    }
+                    if (e.codeInfo.package === target.qualifiedClassName) {
+                        const fn = e.codeInfo.globalScopeInfo.functionScopes.get(newName)
+                        const cls = e.codeInfo.globalScopeInfo.classScope
+                        if (fn?.isPublic === true || cls?.classdefInfo?.declarationNameId.name === newName) {
+                            collisions.push({
+                                uri: e.uri,
+                                kind: 'namespace_precedence_shadowing',
+                                message: `Private static method "${postQualifiedStatic}" would be shadowed by namespace member in "${e.uri}".`
+                            })
+                        }
+                    }
+                }
+            }
+
+            for (const { cKey, cEntry, cCodeInfo, cSource, cDirPath, cBaseName, cScopes } of classPreps) {
+                const postOwnExactByScope = new Map<string, Map<string, string>>()
+                const postEffectiveExactByScope = new Map<string, Map<string, string>>()
+                const introducedOwnExactScopes = new Set<string>()
+                const introducedEffectiveExactScopes = new Set<string>()
+
+                // First pass: build post-rename own and effective exact import maps per scope
+                for (const ctx of cScopes) {
+                    const ownExactRaw = ctx.importTable.getOwnExactByAlias()
+                    const postOwnExact = new Map<string, string>()
+                    for (const [alias, qName] of ownExactRaw.entries()) {
+                        if (alias === oldName && qName === oldQualifiedStatic) {
+                            const existing = postOwnExact.get(newName)
+                            if (existing != null && existing !== postQualifiedStatic) {
+                                collisions.push({
+                                    uri: cEntry.uri,
+                                    kind: 'step2_exact_import_conflict',
+                                    message: `Renaming import "${qName}" to "${postQualifiedStatic}" conflicts with existing exact import "${existing}" in "${cBaseName}".`
+                                })
+                            }
+                            postOwnExact.set(newName, postQualifiedStatic)
+                            introducedOwnExactScopes.add(ctx.scopeKey)
+                        } else {
+                            const existing = postOwnExact.get(newName)
+                            if (alias === newName && existing != null && existing !== qName) {
+                                collisions.push({
+                                    uri: cEntry.uri,
+                                    kind: 'step2_exact_import_conflict',
+                                    message: `Renaming import "${oldQualifiedStatic}" to "${postQualifiedStatic}" conflicts with existing exact import "${qName}" in "${cBaseName}".`
+                                })
+                            }
+                            postOwnExact.set(alias, qName)
+                        }
+                    }
+                    postOwnExactByScope.set(ctx.scopeKey, postOwnExact)
+
+                    const snap = ctx.importTable.getScopeImports()
+                    const postEffExact = new Map<string, string>()
+                    for (const [alias, qName] of snap.exactByAlias.entries()) {
+                        if (alias === oldName && qName === oldQualifiedStatic) {
+                            postEffExact.set(newName, postQualifiedStatic)
+                            introducedEffectiveExactScopes.add(ctx.scopeKey)
+                        } else {
+                            postEffExact.set(alias, qName)
+                        }
+                    }
+                    postEffectiveExactByScope.set(ctx.scopeKey, postEffExact)
+                }
+
+                // Second pass: R2019b+ same-scope exact-import legality + reverse exact/wildcard capture
+                for (const ctx of cScopes) {
+                    const ownVars = collectOwnScopeBoundVariables(ctx.scope, cSource)
+                    if (introducedOwnExactScopes.has(ctx.scopeKey) && envInfo.isR2019bOrLater) {
+                        if (ownVars.has(newName)) {
+                            collisions.push({
+                                uri: cEntry.uri,
+                                kind: 'step2_exact_import_variable_conflict',
+                                message: `Renaming import to "${postQualifiedStatic}" conflicts with variable "${newName}" in scope "${ctx.scopeKey}" of "${cBaseName}".`
+                            })
+                        }
+                        if (hasDirectNestedFunction(ctx.scope, newName)) {
+                            collisions.push({
+                                uri: cEntry.uri,
+                                kind: 'step2_exact_import_nested_fn_conflict',
+                                message: `Renaming import to "${postQualifiedStatic}" conflicts with nested function "${newName}" in scope "${ctx.scopeKey}" of "${cBaseName}".`
+                            })
+                        }
+                    }
+
+                    const step12 = resolveLexicalStep1Or2(ctx, newName, postOwnExactByScope, cSource, envInfo.isR2019bOrLater)
+                    if (
+                        introducedEffectiveExactScopes.has(ctx.scopeKey) &&
+                        step12.winner === 'exact_import' &&
+                        step12.qualifiedName === postQualifiedStatic
+                    ) {
+                        const uneditedBareRanges = collectUneditedBareReferencesInScope(
+                            ctx, cCodeInfo, cEntry.uri, cSource, newName, editedKeySet, cScopes
+                        )
+                        for (const refRange of uneditedBareRanges) {
+                            collisions.push({
+                                uri: cEntry.uri,
+                                range: refRange,
+                                kind: 'step2_import_hijack',
+                                message: `Renaming import to "${postQualifiedStatic}" would capture existing bare reference "${newName}" at line ${refRange.start.line + 1}.`
+                            })
+                        }
+                    }
+
+                    // Reverse wildcard capture if this scope has `import Class.*` (including unedited `@Class/private` helpers!)
+                    // Uses own/shared scope variables (NOT unshared outer variables) and stops if an earlier wildcard
+                    // import already supplies `newName` (matching MATLAB's top-to-bottom wildcard import order).
+                    const snap = ctx.importTable.getScopeImports()
+                    const postEffExact = postEffectiveExactByScope.get(ctx.scopeKey) ?? new Map<string, string>()
+                    const targetWcIdx = snap.wildcardPrefixes.indexOf(target.qualifiedClassName)
+                    if (targetWcIdx >= 0) {
+                        const earlierWildcardWins = snap.wildcardPrefixes
+                            .slice(0, targetWcIdx)
+                            .some(earlierPrefix => isClassWildcardCandidatePresent(`${earlierPrefix}.${newName}`))
+                        const shadowedByHigher =
+                            ownVars.has(newName) ||
+                            postEffExact.has(newName) ||
+                            earlierWildcardWins ||
+                            (
+                                envInfo.isR2019bOrLater &&
+                                (hasNestedFunctionInScopeChain(ctx, newName) || hasLocalFunctionInFile(cCodeInfo, newName))
+                            )
+                        if (!shadowedByHigher) {
+                            const uneditedBareRanges = collectUneditedBareReferencesInScope(
+                                ctx, cCodeInfo, cEntry.uri, cSource, newName, editedKeySet, cScopes
+                            )
+                            for (const refRange of uneditedBareRanges) {
+                                collisions.push({
+                                    uri: cEntry.uri,
+                                    range: refRange,
+                                    kind: 'step5_wildcard_reverse_capture',
+                                    message: `Renaming to "${postQualifiedStatic}" would hijack existing bare call "${newName}" via "import ${target.qualifiedClassName}.*" at ${cBaseName}:${refRange.start.line + 1}.`
+                                })
+                            }
+                        }
+                    }
+                }
+
+                // Check every bare edited site inside this class file (Steps 1-6, release-aware ordered wildcard)
+                for (const loc of editedLocations) {
+                    if (canonicalFileKey(loc.uri) !== cKey) {
+                        continue
+                    }
+                    const rk = rangeKey(loc.uri, loc.range)
+                    if (targetDeclKeySet.has(rk)) {
+                        continue
+                    }
+                    const siteMeta = siteMetaByKey.get(rk)
+                    if (siteMeta?.source === 'import' || siteMeta?.source === 'metaclass') {
+                        continue
+                    }
+                    if (isPrecededByMemberDot(cSource, loc.range)) {
+                        continue
+                    }
+                    const ctx = findEnclosingValidatorScope(cScopes, loc.range.start)
+                    if (ctx.scope instanceof MatlabFunctionScopeInfo && isPositionWithinRange(loc.range.start, ctx.scope.declarationNameId.range)) {
+                        continue
+                    }
+                    const step12 = resolveLexicalStep1Or2(ctx, newName, postOwnExactByScope, cSource, envInfo.isR2019bOrLater)
+                    if (step12.winner === 'variable') {
+                        collisions.push({
+                            uri: loc.uri,
+                            range: loc.range,
+                            kind: 'step1_variable_capture',
+                            message: `At ${cBaseName}:${loc.range.start.line + 1}, renamed private static call "${newName}" would be captured by variable "${newName}" (Step 1).`
+                        })
+                        continue
+                    }
+                    if (step12.winner === 'exact_import') {
+                        if (step12.qualifiedName === postQualifiedStatic) {
+                            continue
+                        }
+                        collisions.push({
+                            uri: loc.uri,
+                            range: loc.range,
+                            kind: 'step2_exact_import_capture',
+                            message: `At ${cBaseName}:${loc.range.start.line + 1}, explicit import "${step12.qualifiedName}" would capture "${newName}" (Step 2).`
+                        })
+                        continue
+                    }
+                    // Pre-R2019b: ordered wildcard import resolution runs BEFORE nested & local functions!
+                    if (!envInfo.isR2019bOrLater) {
+                        const wcPre = evaluateOrderedWildcardImportStep(
+                            ctx, loc, cEntry.uri, cBaseName, postQualifiedStatic, isClassWildcardCandidatePresent
+                        )
+                        if (wcPre === 'resolved' || wcPre === 'captured') {
+                            continue
+                        }
+                    }
+                    if (hasNestedFunctionInScopeChain(ctx, newName)) {
+                        collisions.push({
+                            uri: loc.uri,
+                            range: loc.range,
+                            kind: 'step3_nested_function_capture',
+                            message: `At ${cBaseName}:${loc.range.start.line + 1}, nested function "${newName}" would capture "${newName}" (Step 3).`
+                        })
+                        continue
+                    }
+                    if (hasLocalFunctionInFile(cCodeInfo, newName)) {
+                        collisions.push({
+                            uri: loc.uri,
+                            range: loc.range,
+                            kind: 'step4_local_function_capture',
+                            message: `At ${cBaseName}:${loc.range.start.line + 1}, local function "${newName}" would capture "${newName}" (Step 4).`
+                        })
+                        continue
+                    }
+                    if (envInfo.isR2019bOrLater) {
+                        const wcPost = evaluateOrderedWildcardImportStep(
+                            ctx, loc, cEntry.uri, cBaseName, postQualifiedStatic, isClassWildcardCandidatePresent
+                        )
+                        if (wcPost === 'resolved' || wcPost === 'captured') {
+                            continue
+                        }
+                    }
+                    if (cDirPath.length > 0) {
+                        const privHit = await checkDirHasShadowingEntry(path.join(cDirPath, 'private'), newName, {
+                            checkAtClass: false,
+                            checkPlusPkg: false
+                        })
+                        if (privHit != null) {
+                            collisions.push({
+                                uri: loc.uri,
+                                range: loc.range,
+                                kind: 'step6_private_function_capture',
+                                message: `At ${cBaseName}:${loc.range.start.line + 1}, private helper "${path.basename(privHit)}" would capture "${newName}" (Step 6).`
+                            })
+                        }
+                    }
+                }
+            }
+        } else if (target.kind === 'local_class' && target.memberKind === 'method') {
+            const localDeclKeySet = new Set(target.localDeclarations.map(d => rangeKey(d.uri, d.range)))
+            // Check class methods' bare calls/local vars/imports/wildcards/private helpers won't capture or collide with renamed private method
+            for (const { cKey, cEntry, cCodeInfo, cSource, cDirPath, cBaseName, cScopes } of classPreps) {
+                const ownExactByScope = new Map<string, ReadonlyMap<string, string>>()
+                for (const ctx of cScopes) {
+                    ownExactByScope.set(ctx.scopeKey, ctx.importTable.getOwnExactByAlias())
+                }
+                const privateDirHit = cDirPath.length > 0
+                    ? await checkDirHasShadowingEntry(path.join(cDirPath, 'private'), newName, {
+                        checkAtClass: false,
+                        checkPlusPkg: false
+                    })
+                    : null
+
+                for (const loc of editedLocations) {
+                    if (canonicalFileKey(loc.uri) !== cKey) {
+                        continue
+                    }
+                    if (localDeclKeySet.has(rangeKey(loc.uri, loc.range))) {
+                        continue
+                    }
+                    if (isPrecededByMemberDot(cSource, loc.range)) {
+                        continue
+                    }
+                    const ctx = findEnclosingValidatorScope(cScopes, loc.range.start)
+                    if (ctx.scope instanceof MatlabFunctionScopeInfo && isPositionWithinRange(loc.range.start, ctx.scope.declarationNameId.range)) {
+                        continue
+                    }
+                    const step12 = resolveLexicalStep1Or2(ctx, newName, ownExactByScope, cSource, envInfo.isR2019bOrLater)
+                    if (step12.winner === 'variable') {
+                        collisions.push({
+                            uri: loc.uri,
+                            range: loc.range,
+                            kind: 'step1_variable_capture',
+                            message: `Renamed method call "${newName}" at line ${loc.range.start.line + 1} would be captured by variable "${newName}".`
+                        })
+                        continue
+                    }
+                    if (step12.winner === 'exact_import') {
+                        collisions.push({
+                            uri: loc.uri,
+                            range: loc.range,
+                            kind: 'step2_exact_import_capture',
+                            message: `Renamed method call "${newName}" at line ${loc.range.start.line + 1} would be captured by explicit import "${step12.qualifiedName}".`
+                        })
+                        continue
+                    }
+                    if (!envInfo.isR2019bOrLater) {
+                        const wcPre = evaluateOrderedWildcardImportStep(
+                            ctx, loc, cEntry.uri, cBaseName, null, isClassWildcardCandidatePresent
+                        )
+                        if (wcPre === 'captured') {
+                            continue
+                        }
+                    }
+                    if (hasNestedFunctionInScopeChain(ctx, newName)) {
+                        collisions.push({
+                            uri: loc.uri,
+                            range: loc.range,
+                            kind: 'step3_nested_function_capture',
+                            message: `Renamed method call "${newName}" at line ${loc.range.start.line + 1} would be captured by nested function "${newName}".`
+                        })
+                        continue
+                    }
+                    if (hasLocalFunctionInFile(cCodeInfo, newName)) {
+                        collisions.push({
+                            uri: loc.uri,
+                            range: loc.range,
+                            kind: 'step4_local_function_capture',
+                            message: `Renamed method call "${newName}" at line ${loc.range.start.line + 1} would be captured by local function "${newName}".`
+                        })
+                        continue
+                    }
+                    if (envInfo.isR2019bOrLater) {
+                        const wcPost = evaluateOrderedWildcardImportStep(
+                            ctx, loc, cEntry.uri, cBaseName, null, isClassWildcardCandidatePresent
+                        )
+                        if (wcPost === 'captured') {
+                            continue
+                        }
+                    }
+                    if (privateDirHit != null) {
+                        collisions.push({
+                            uri: loc.uri,
+                            range: loc.range,
+                            kind: 'step6_private_function_capture',
+                            message: `At ${cBaseName}:${loc.range.start.line + 1}, private function "${path.basename(privateDirHit)}" would capture "${newName}" (Step 6) ahead of object method dispatch (Step 7).`
+                        })
+                    }
+                }
+                // Check if renaming private method to `newName` would hijack any existing bare `newName` call
+                // reaching Step 7 (respecting full Steps 1-6 precedence and computed object arguments like `newM(C())`!).
+                for (const ctx of cScopes) {
+                    const step12 = resolveLexicalStep1Or2(ctx, newName, ownExactByScope, cSource, envInfo.isR2019bOrLater)
+                    if (step12.winner !== 'none') {
+                        continue
+                    }
+                    const scopeImports = ctx.importTable.getScopeImports()
+                    const shadowedByWildcard = scopeImports.wildcardPrefixes.some(
+                        wPrefix => isClassWildcardCandidatePresent(`${wPrefix}.${newName}`)
+                    )
+                    if (
+                        shadowedByWildcard ||
+                        hasNestedFunctionInScopeChain(ctx, newName) ||
+                        hasLocalFunctionInFile(cCodeInfo, newName) ||
+                        privateDirHit != null
+                    ) {
+                        continue
+                    }
+                    const uneditedBareRanges = collectUneditedBareReferencesInScope(
+                        ctx, cCodeInfo, cEntry.uri, cSource, newName, editedKeySet, cScopes
+                    )
+                    for (const refRange of uneditedBareRanges) {
+                        if (classifyBareCallArgumentsForObjectDispatch(cSource, refRange) === 'may_pass_object') {
+                            collisions.push({
+                                uri: cEntry.uri,
+                                range: refRange,
+                                kind: 'step7_object_function_capture',
+                                message: `Renaming private method "${oldName}" to "${newName}" could intercept existing call "${newName}" at line ${refRange.start.line + 1}.`
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
+        if (collisions.length > 0) {
+            return {
+                ok: false,
+                status: 'rejected',
+                reason: collisions[0].message,
+                collisions
+            }
+        }
+        return { ok: true, envInfo }
+    }
+
+    // ========================================================================
+    // 5. Workspace Targets (`public_function`, `class`, `static_method`):
+    //    Built-in/Path Shadowing + Exact MathWorks 10-Step Caller-Relative Simulation
+    // ========================================================================
+    if (target.kind !== 'public_function' && target.kind !== 'class' && target.kind !== 'static_method') {
+        return {
+            ok: false,
+            status: 'unsupported',
+            reason: `Target kind "${target.kind}" is not supported for cross-file rename.`
+        }
+    }
+
+    const targetDefUri = target.kind === 'static_method' ? target.classDefUri : target.defUri
+    const targetDefFsPath = tryGetNormalizedFsPath(targetDefUri) ?? ''
+    const targetDefDir = targetDefFsPath.length > 0 ? path.dirname(targetDefFsPath) : ''
+    const targetPackageRootDir = targetDefFsPath.length > 0 ? getPackageRootDir(targetDefFsPath) : ''
+    const targetPackage = target.packageName
+    const postRenameQualified = target.kind === 'static_method'
+        ? `${target.qualifiedClassName}.${newName}`
+        : (targetPackage.length > 0 ? `${targetPackage}.${newName}` : newName)
+
+    // Collect self paths to ignore ONLY on genuine case-only renames
+    const caseOnlySelfRoots: string[] = []
+    for (const rOp of plannedRenames) {
+        if (isCaseOnlyFsRename(rOp.oldFsPath, rOp.newFsPath)) {
+            caseOnlySelfRoots.push(rOp.oldFsPath)
+        }
+    }
+    const isCaseOnlySelfPath = (fsPath: string | null): boolean =>
+        fsPath != null && caseOnlySelfRoots.some(root => isSamePathOrDescendant(fsPath, root))
+
+    // Inheriting subclasses (for static methods: `Sub.newName` and `+Sub/newName.m` checks)
+    const inheritingSubclasses: WorkspaceClassNode[] = []
+    if (target.kind === 'static_method' && hierarchy != null) {
+        const subRes = hierarchy.getTransitiveSubclasses(target.canonicalClassDefKey)
+        for (const sub of subRes.subclasses) {
+            if (!sub.classInfo.functionScopes.has(oldName)) {
+                inheritingSubclasses.push(sub)
+            }
+        }
+    }
+
+    // Build workspace class dispatch-eligible instance-method index for Step 7 (object-function capture).
+    // Excludes constructors, static methods (cannot participate in unimported bare object dispatch),
+    // and strictly-private methods (invisible outside their own class), working even when `hierarchy` is absent.
+    const isWorkspaceClassEntryMethodDispatchEligible = (classKey: string): boolean | null => {
+        const e = fileInfoIndex.getEntryByCanonicalKey(classKey)
+        const cls = e?.status === 'ok' ? e.codeInfo?.globalScopeInfo.classScope : undefined
+        if (e == null || cls == null) {
+            return null
+        }
+        const mInfo = cls.functionScopes.get(newName)
+        if (mInfo == null) {
+            return null
+        }
+        if (mInfo.isConstructor || mInfo.isStaticMethod) {
+            return false
+        }
+        const wsNode = hierarchy?.getWorkspaceClass(classKey)
+        if (wsNode != null) {
+            const attrs = getWorkspaceMethodAttributes(wsNode, mInfo)
+            return attrs.isStatic !== true && attrs.isStrictlyPrivateAccess !== true
+        }
+        const classdefInfo = cls.classdefInfo
+        const declRange = mInfo.prototypeDeclaration?.declarationNameId.range ??
+            mInfo.functionScopeInfo?.declarationNameId.range
+        if (classdefInfo != null && declRange != null && isPositionWithinRange(declRange.start, classdefInfo.range)) {
+            const srcIdx = getSourceIndexForUri(e.uri, fileInfoIndex, documentManager)
+            const parsed = classifyMethodAttributes(srcIdx, classdefInfo, declRange.start)
+            if (parsed != null) {
+                return parsed.isStatic !== true && parsed.isStrictlyPrivateAccess !== true
+            }
+            // Unknown source attributes -> fail closed (treat as dispatch-eligible)
+            return true
+        }
+        // Unprototyped external `@Class/method.m` defaults to public instance method
+        return true
+    }
+
+    const workspaceClassesWithMethodNewName = new Set<string>()
+    const workspaceClassKeysByQualifiedName = new Map<string, string[]>()
+    if (eligibleWorkspaceKeys != null) {
+        for (const key of eligibleWorkspaceKeys) {
+            const e = fileInfoIndex.getEntryByCanonicalKey(key)
+            const cls = e?.status === 'ok' ? e.codeInfo?.globalScopeInfo.classScope : undefined
+            if (e == null || cls == null) {
+                continue
+            }
+            const clsName = cls.classdefInfo?.declarationNameId.name
+            if (clsName != null) {
+                const pkg = e.codeInfo?.package ?? ''
+                const qName = pkg.length > 0 ? `${pkg}.${clsName}` : clsName
+                let list = workspaceClassKeysByQualifiedName.get(qName)
+                if (list == null) {
+                    list = []
+                    workspaceClassKeysByQualifiedName.set(qName, list)
+                }
+                list.push(key)
+            }
+            if (isWorkspaceClassEntryMethodDispatchEligible(key) === true) {
+                workspaceClassesWithMethodNewName.add(clsName ?? key)
+            }
+        }
+    }
+
+    // 5a. Build batched MVM `which(candidate, '-all')` + `exist(..., 'builtin')` probe requests
+    const probeRequests: SymbolCollisionProbeRequest[] = []
+    const probeIndexByKey = new Map<string, number>()
+    const addProbe = (candidate: string, contextDir: string = ''): number => {
+        const normDir = contextDir.length > 0 ? normalizeFileSystemPath(contextDir) : ''
+        const dirKey = process.platform === 'win32' ? normDir.toLowerCase() : normDir
+        const k = `${dirKey}|${candidate}`
+        const existing = probeIndexByKey.get(k)
+        if (existing != null) {
+            return existing
+        }
+        const idx = probeRequests.length
+        probeRequests.push({ candidate, contextDir: normDir })
+        probeIndexByKey.set(k, idx)
+        return idx
+    }
+
+    const rootDestProbeIdx = addProbe(postRenameQualified, '')
+    const pkgRootDestProbeIdx = targetPackageRootDir.length > 0
+        ? addProbe(postRenameQualified, targetPackageRootDir)
+        : rootDestProbeIdx
+
+    // For static methods, probe `Class.newName` / `pkg.Class.newName` AND every `Sub.newName`
+    // (catches `+Class/newName.m` or `+pkg/+Class/newName.m` namespace precedence over `@Class/newName.m`!)
+    const staticSubProbeIndices: Array<{ qualified: string, idx: number }> = []
+    if (target.kind === 'static_method') {
+        for (const sub of inheritingSubclasses) {
+            const subQualified = `${sub.qualifiedName}.${newName}`
+            staticSubProbeIndices.push({ qualified: subQualified, idx: addProbe(subQualified, '') })
+        }
+    }
+
+    // Index matched sites by location key and group edited caller sites per file
+    const siteMetaByKey = new Map<string, MatchedReferenceSiteMetadata>()
+    for (const ms of matchedSites) {
+        siteMetaByKey.set(rangeKey(ms.location.uri, ms.location.range), ms)
+    }
+
+    const editedLocationsByFileKey = new Map<string, Location[]>()
+    for (const loc of editedLocations) {
+        const k = canonicalFileKey(loc.uri)
+        let list = editedLocationsByFileKey.get(k)
+        if (list == null) {
+            list = []
+            editedLocationsByFileKey.set(k, list)
+        }
+        list.push(loc)
+    }
+
+    // Pre-collect per-caller probe requests (wildcard imports, bare caller dirs) so we make ONE MVM batch call!
+    interface CallerFilePrep {
+        readonly fileKey: string
+        readonly uri: string
+        readonly fsPath: string
+        readonly dirPath: string
+        readonly codeInfo: MatlabCodeInfo
+        readonly sourceIndex: SourceIndex | null
+        readonly scopes: readonly ValidatorScopeContext[]
+        readonly locs: readonly Location[]
+    }
+    const callerPreps: CallerFilePrep[] = []
+    const wildcardProbeMap = new Map<string, number>()
+    const callerDirProbeMap = new Map<string, number>()
+
+    for (const [fileKey, locs] of editedLocationsByFileKey.entries()) {
+        const entry = fileInfoIndex.getEntryByCanonicalKey(fileKey)
+        const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
+        if (entry == null || codeInfo == null) {
+            continue
+        }
+        const sourceIndex = getSourceIndexForUri(entry.uri, fileInfoIndex, documentManager)
+        const scopes = collectValidatorScopes(codeInfo, sourceIndex, envInfo.isR2019bOrLater)
+        const fsPath = tryGetNormalizedFsPath(entry.uri) ?? ''
+        const dirPath = fsPath.length > 0 ? path.dirname(fsPath) : ''
+        callerPreps.push({ fileKey, uri: entry.uri, fsPath, dirPath, codeInfo, sourceIndex, scopes, locs })
+
+        if (dirPath.length > 0) {
+            callerDirProbeMap.set(fileKey, addProbe(newName, dirPath))
+        }
+        for (const ctx of scopes) {
+            const snap = ctx.importTable.getScopeImports()
+            for (const wPrefix of snap.wildcardPrefixes) {
+                const wcCand = `${wPrefix}.${newName}`
+                if (wcCand !== postRenameQualified && !wildcardProbeMap.has(wcCand)) {
+                    wildcardProbeMap.set(wcCand, addProbe(wcCand, ''))
+                }
+            }
+        }
+    }
+
+    // Pre-collect reverse-wildcard workspace scopes AND any earlier competing wildcard prefixes
+    // (before `targetWildcardOwner`) into the SAME single batched MVM probe call!
+    interface ReverseWildcardFilePrep {
+        readonly uri: string
+        readonly codeInfo: MatlabCodeInfo
+        readonly sourceIndex: SourceIndex | null
+        readonly scopes: readonly ValidatorScopeContext[]
+    }
+    const targetWildcardOwner = target.kind === 'static_method'
+        ? target.qualifiedClassName
+        : targetPackage
+    const reverseWildcardPreps: ReverseWildcardFilePrep[] = []
+    if (targetWildcardOwner.length > 0 && eligibleWorkspaceKeys != null) {
+        for (const wsKey of eligibleWorkspaceKeys) {
+            const wsEntry = fileInfoIndex.getEntryByCanonicalKey(wsKey)
+            const wsCodeInfo = wsEntry?.status === 'ok' ? wsEntry.codeInfo : undefined
+            if (wsEntry == null || wsCodeInfo == null) {
+                continue
+            }
+            const wsSource = getSourceIndexForUri(wsEntry.uri, fileInfoIndex, documentManager)
+            const wsScopes = collectValidatorScopes(wsCodeInfo, wsSource, envInfo.isR2019bOrLater)
+            let hasTargetWc = false
+            for (const ctx of wsScopes) {
+                const snap = ctx.importTable.getScopeImports()
+                const targetWcIdx = snap.wildcardPrefixes.indexOf(targetWildcardOwner)
+                if (targetWcIdx < 0) {
+                    continue
+                }
+                hasTargetWc = true
+                for (let idx = 0; idx < targetWcIdx; idx++) {
+                    const wcCand = `${snap.wildcardPrefixes[idx]}.${newName}`
+                    if (wcCand !== postRenameQualified && !wildcardProbeMap.has(wcCand)) {
+                        wildcardProbeMap.set(wcCand, addProbe(wcCand, ''))
+                    }
+                }
+            }
+            if (hasTargetWc) {
+                reverseWildcardPreps.push({
+                    uri: wsEntry.uri,
+                    codeInfo: wsCodeInfo,
+                    sourceIndex: wsSource,
+                    scopes: wsScopes
+                })
+            }
+        }
+    }
+
+    // Execute ONE batched serialized MVM collision probe call!
+    const probeResults = await renameEnvProvider.probeSymbolCollisions(probeRequests)
+    if (probeResults == null || probeResults.length !== probeRequests.length) {
+        return {
+            ok: false,
+            status: 'partial',
+            reason: 'Failed to run serialized MATLAB which/builtin collision checks via MVM.'
+        }
+    }
+    for (const pr of probeResults) {
+        if (pr.error != null) {
+            return {
+                ok: false,
+                status: 'partial',
+                reason: `MATLAB collision probe failed for "${pr.candidate}": ${pr.error}`
+            }
+        }
+    }
+
+    // 5b. Check root/package/static destination shadowing from MVM `which(..., '-all')` + `exist(..., 'builtin')`
+    const inspectDestinationProbe = (probe: SymbolCollisionProbeResult, label: string, isStaticDest: boolean): void => {
+        if (probe.isBuiltin) {
+            collisions.push({
+                uri: targetDefUri,
+                kind: 'builtin_shadowing',
+                message: `Target name "${label}" shadows a MATLAB built-in function.`
+            })
+            return
+        }
+        if (probe.hasLoadedSimulinkModel) {
+            collisions.push({
+                uri: targetDefUri,
+                kind: 'simulink_model_shadowing',
+                message: `Target name "${label}" collides with a loaded Simulink model.`
+            })
+            return
+        }
+        for (const rawEntry of probe.entries) {
+            const parsed = parseWhichEntry(rawEntry)
+            if (parsed.isNotFound) {
+                continue
+            }
+            if (isCaseOnlySelfPath(parsed.fsPath)) {
+                continue
+            }
+            if (parsed.isBuiltin) {
+                collisions.push({
+                    uri: targetDefUri,
+                    kind: 'builtin_shadowing',
+                    message: `Target name "${label}" shadows MATLAB built-in (${rawEntry}).`
+                })
+                return
+            }
+            if (parsed.isSimulink) {
+                collisions.push({
+                    uri: targetDefUri,
+                    kind: 'simulink_model_shadowing',
+                    message: `Target name "${label}" collides with Simulink model (${rawEntry}).`
+                })
+                return
+            }
+            if (isStaticDest) {
+                // Any non-self entry for `Class.newName` or `Sub.newName` (e.g. `+Class/newName.m` namespace precedence!)
+                collisions.push({
+                    uri: targetDefUri,
+                    kind: 'namespace_or_path_shadowing',
+                    message: `Static method destination "${label}" collides with or is shadowed by "${rawEntry}".`
+                })
+                return
+            }
+            // For `public_function` / `class`: an unrelated `% OtherClass method` is checked per-caller at Step 7;
+            // any top-level file, package member, class constructor, or `@NewName` folder is a direct collision!
+            const isClassConstructorMatch = parsed.isClassFolderEntry && parsed.fsPath != null &&
+                path.basename(path.dirname(parsed.fsPath)).toLowerCase() === `@${newName.toLowerCase()}`
+            // Pre-R2026a: `@NewName` class folders on the path have special precedence over functions!
+            if (!envInfo.isR2026aOrLater && isClassConstructorMatch) {
+                collisions.push({
+                    uri: targetDefUri,
+                    kind: 'pre_r2026a_class_precedence',
+                    message: `Destination "${label}" is shadowed by @Class folder "${rawEntry}" under pre-R2026a MATLAB precedence.`
+                })
+                return
+            }
+            if (!parsed.isMethod || isClassConstructorMatch) {
+                collisions.push({
+                    uri: targetDefUri,
+                    kind: 'path_shadowing',
+                    message: `Destination "${label}" collides with existing MATLAB symbol on path: "${rawEntry}".`
+                })
+                return
+            }
+        }
+    }
+
+    const isStaticTarget = target.kind === 'static_method'
+    inspectDestinationProbe(probeResults[rootDestProbeIdx], postRenameQualified, isStaticTarget)
+    if (pkgRootDestProbeIdx !== rootDestProbeIdx) {
+        inspectDestinationProbe(probeResults[pkgRootDestProbeIdx], postRenameQualified, isStaticTarget)
+    }
+    for (const subProbe of staticSubProbeIndices) {
+        inspectDestinationProbe(probeResults[subProbe.idx], subProbe.qualified, true)
+    }
+
+    // Also check `+Class/newName.*` on disk inside workspace folders for static methods (in case `+Class` is
+    // in a sibling workspace root not yet matched by `which` or with an unsaved/case-differing name)
+    if (target.kind === 'static_method' && eligibleWorkspaceKeys != null) {
+        const expectedClassNamespaces = new Set<string>([
+            target.qualifiedClassName,
+            ...inheritingSubclasses.map(s => s.qualifiedName)
+        ])
+        for (const wsKey of eligibleWorkspaceKeys) {
+            const e = fileInfoIndex.getEntryByCanonicalKey(wsKey)
+            if (e?.status !== 'ok' || e.codeInfo == null) {
+                continue
+            }
+            if (expectedClassNamespaces.has(e.codeInfo.package)) {
+                const fn = e.codeInfo.globalScopeInfo.functionScopes.get(newName)
+                const cls = e.codeInfo.globalScopeInfo.classScope
+                if ((fn?.isPublic === true) || (cls?.classdefInfo?.declarationNameId.name === newName)) {
+                    collisions.push({
+                        uri: e.uri,
+                        kind: 'namespace_precedence_shadowing',
+                        message: `Static method "${e.codeInfo.package}.${newName}" would be shadowed by namespace member in "${e.uri}".`
+                    })
+                }
+            }
+        }
+    }
+
+    if (collisions.length > 0) {
+        return {
+            ok: false,
+            status: 'rejected',
+            reason: collisions[0].message,
+            collisions
+        }
+    }
+
+    // 5c. Per-caller MathWorks 10-step Function Precedence Order simulation
+    const targetDeclKeySet = new Set(target.declarations.map(d => rangeKey(d.uri, d.range)))
+    const allEditedKeySet = new Set(editedLocations.map(l => rangeKey(l.uri, l.range)))
+    const privateDirCache = new Map<string, string | null>()
+    const currentDirCache = new Map<string, string | null>()
+
+    const checkPrivateDirShadow = async (callerDir: string): Promise<string | null> => {
+        if (callerDir.length === 0) {
+            return null
+        }
+        const k = process.platform === 'win32' ? callerDir.toLowerCase() : callerDir
+        if (privateDirCache.has(k)) {
+            return privateDirCache.get(k) ?? null
+        }
+        const hit = await checkDirHasShadowingEntry(path.join(callerDir, 'private'), newName, {
+            checkAtClass: false,
+            checkPlusPkg: false
+        })
+        privateDirCache.set(k, hit)
+        return hit
+    }
+
+    const checkCurrentDirShadow = async (callerDir: string): Promise<string | null> => {
+        if (callerDir.length === 0) {
+            return null
+        }
+        // Only check current-folder shadowing if caller lives in a DIFFERENT folder from the target definition
+        if (targetDefDir.length > 0 && sameNormalizedPath(callerDir, targetDefDir)) {
+            return null
+        }
+        const k = process.platform === 'win32' ? callerDir.toLowerCase() : callerDir
+        if (currentDirCache.has(k)) {
+            return currentDirCache.get(k) ?? null
+        }
+        // On a genuine case-only rename of `@MyClass -> @myClass`, exclude `@MyClass` itself when
+        // checking its parent directory so we don't flag our own class folder as a Step 9 shadow
+        // (while still catching a real sibling collision like `myClass.m`!).
+        let excludeSelfBase: string | undefined
+        for (const rOp of plannedRenames) {
+            if (isCaseOnlyFsRename(rOp.oldFsPath, rOp.newFsPath) && sameNormalizedPath(path.dirname(rOp.oldFsPath), callerDir)) {
+                excludeSelfBase = path.basename(rOp.oldFsPath)
+                break
+            }
+        }
+        const hit = await checkDirHasShadowingEntry(callerDir, newName, {
+            checkAtClass: true,
+            checkPlusPkg: true,
+            excludeExactBase: excludeSelfBase
+        })
+        currentDirCache.set(k, hit)
+        return hit
+    }
+
+    const isWildcardCandidatePresent = (wcQualified: string): boolean => {
+        if (workspaceHasQualifiedSymbol(wcQualified)) {
+            return true
+        }
+        const pIdx = wildcardProbeMap.get(wcQualified)
+        if (pIdx == null) {
+            return false
+        }
+        const pr = probeResults[pIdx]
+        if (pr.isBuiltin || pr.hasLoadedSimulinkModel) {
+            return true
+        }
+        return pr.entries.some(e => {
+            const parsed = parseWhichEntry(e)
+            return !parsed.isNotFound && !isCaseOnlySelfPath(parsed.fsPath)
+        })
+    }
+
+    // Helper to exclude static and known strictly-private workspace class methods from MVM Step 7 entries
+    const isWhichEntryDispatchEligibleMethod = (rawEntry: string): boolean => {
+        const p = parseWhichEntry(rawEntry)
+        if (!p.isMethod || p.isStaticMethod || isCaseOnlySelfPath(p.fsPath)) {
+            return false
+        }
+        if (p.fsPath != null) {
+            const directKey = canonicalFileKey(toCanonicalFileUri(p.fsPath))
+            const directRes = isWorkspaceClassEntryMethodDispatchEligible(directKey)
+            if (directRes != null) {
+                return directRes
+            }
+            // `@Class/method.m`: check associated `@Class/Class.m`
+            const parentBase = path.basename(path.dirname(p.fsPath))
+            if (parentBase.startsWith('@')) {
+                const classDefFs = path.join(path.dirname(p.fsPath), `${parentBase.slice(1)}.m`)
+                const folderRes = isWorkspaceClassEntryMethodDispatchEligible(
+                    canonicalFileKey(toCanonicalFileUri(classDefFs))
+                )
+                if (folderRes != null) {
+                    return folderRes
+                }
+            }
+        }
+        if (p.methodClassName != null) {
+            const matches = workspaceClassKeysByQualifiedName.get(p.methodClassName)
+            if (matches != null && matches.length === 1) {
+                const nameRes = isWorkspaceClassEntryMethodDispatchEligible(matches[0])
+                if (nameRes != null) {
+                    return nameRes
+                }
+            }
+        }
+        return true
+    }
+
+    for (const caller of callerPreps) {
+        const callerBaseName = path.basename(caller.fsPath.length > 0 ? caller.fsPath : caller.uri)
+        // Compute post-rename own and effective exact imports per scope
+        const postOwnExactByScope = new Map<string, Map<string, string>>()
+        const introducedOwnExactScopes = new Set<string>()
+        const introducedEffectiveExactScopes = new Set<string>()
+        const oldTargetQualified = target.kind === 'static_method'
+            ? `${target.qualifiedClassName}.${oldName}`
+            : target.qualifiedName
+
+        for (const ctx of caller.scopes) {
+            const ownExactRaw = ctx.importTable.getOwnExactByAlias()
+            const postOwnExact = new Map<string, string>()
+            for (const [alias, qName] of ownExactRaw.entries()) {
+                if (alias === oldName && qName === oldTargetQualified) {
+                    const existingNewImport = postOwnExact.get(newName)
+                    if (existingNewImport != null && existingNewImport !== postRenameQualified) {
+                        collisions.push({
+                            uri: caller.uri,
+                            kind: 'step2_exact_import_conflict',
+                            message: `Renaming import "${qName}" to "${postRenameQualified}" conflicts with existing exact import "${existingNewImport}" in "${callerBaseName}".`
+                        })
+                    }
+                    postOwnExact.set(newName, postRenameQualified)
+                    introducedOwnExactScopes.add(ctx.scopeKey)
+                } else {
+                    const existingNewImport = postOwnExact.get(newName)
+                    if (alias === newName && existingNewImport != null && existingNewImport !== qName) {
+                        collisions.push({
+                            uri: caller.uri,
+                            kind: 'step2_exact_import_conflict',
+                            message: `Renaming import "${oldTargetQualified}" to "${postRenameQualified}" conflicts with existing exact import "${qName}" in "${callerBaseName}".`
+                        })
+                    }
+                    postOwnExact.set(alias, qName)
+                }
+            }
+            postOwnExactByScope.set(ctx.scopeKey, postOwnExact)
+
+            const snap = ctx.importTable.getScopeImports()
+            if (snap.exactByAlias.get(oldName) === oldTargetQualified) {
+                introducedEffectiveExactScopes.add(ctx.scopeKey)
+            }
+        }
+
+        // Second pass over caller scopes: R2019b+ same-scope exact-import legality + reverse exact-import capture
+        for (const ctx of caller.scopes) {
+            if (introducedOwnExactScopes.has(ctx.scopeKey) && envInfo.isR2019bOrLater) {
+                const ownVars = collectOwnScopeBoundVariables(ctx.scope, caller.sourceIndex)
+                if (ownVars.has(newName)) {
+                    collisions.push({
+                        uri: caller.uri,
+                        range: ctx.scope instanceof MatlabFunctionScopeInfo ? ctx.scope.declarationNameId.range : undefined,
+                        kind: 'step2_exact_import_variable_conflict',
+                        message: `Renaming import to "${postRenameQualified}" conflicts with variable "${newName}" in scope "${ctx.scopeKey}" of "${callerBaseName}".`
+                    })
+                }
+                if (hasDirectNestedFunction(ctx.scope, newName)) {
+                    collisions.push({
+                        uri: caller.uri,
+                        range: ctx.scope instanceof MatlabFunctionScopeInfo ? ctx.scope.declarationNameId.range : undefined,
+                        kind: 'step2_exact_import_nested_fn_conflict',
+                        message: `Renaming import to "${postRenameQualified}" conflicts with nested function "${newName}" in scope "${ctx.scopeKey}" of "${callerBaseName}".`
+                    })
+                }
+            }
+            if (introducedEffectiveExactScopes.has(ctx.scopeKey)) {
+                const step12 = resolveLexicalStep1Or2(ctx, newName, postOwnExactByScope, caller.sourceIndex, envInfo.isR2019bOrLater)
+                if (step12.winner === 'exact_import' && step12.qualifiedName === postRenameQualified) {
+                    const uneditedBareRanges = collectUneditedBareReferencesInScope(
+                        ctx, caller.codeInfo, caller.uri, caller.sourceIndex, newName, allEditedKeySet, caller.scopes
+                    )
+                    for (const refRange of uneditedBareRanges) {
+                        collisions.push({
+                            uri: caller.uri,
+                            range: refRange,
+                            kind: 'step2_import_hijack',
+                            message: `Renaming import to "${postRenameQualified}" would capture existing bare reference "${newName}" at line ${refRange.start.line + 1}.`
+                        })
+                    }
+                }
+            }
+        }
+
+        // Simulate MathWorks 10-step Function Precedence Order at EVERY edited site in this caller!
+        for (const loc of caller.locs) {
+            const rk = rangeKey(loc.uri, loc.range)
+            if (targetDeclKeySet.has(rk)) {
+                continue
+            }
+            const siteMeta = siteMetaByKey.get(rk)
+            // Imports and meta-class expressions do not resolve via bare call precedence
+            if (siteMeta?.source === 'import' || siteMeta?.source === 'metaclass') {
+                continue
+            }
+            // Classdef `baseClasses` (`classdef Sub < OldClass`) resolves via direct qualified path, not local call precedence
+            const classdefInfo = caller.codeInfo.globalScopeInfo.classScope?.classdefInfo
+            if (classdefInfo?.baseClasses.some(bc => isPositionWithinRange(loc.range.start, bc.range)) === true) {
+                continue
+            }
+
+            // If the site is preceded by `.` (e.g. `pkg.oldFn`, `pkg.OldClass.fn`, `Class.oldStatic`),
+            // it is a qualified segment, NOT a bare leading identifier — destination probes already verified it!
+            if (isPrecededByMemberDot(caller.sourceIndex, loc.range)) {
+                continue
+            }
+
+            const ctx = findEnclosingValidatorScope(caller.scopes, loc.range.start)
+
+            // STEPS 1 & 2: Lexical Variables vs Explicit (exact) `import` statements (`import pkg.foo`)
+            const step12 = resolveLexicalStep1Or2(ctx, newName, postOwnExactByScope, caller.sourceIndex, envInfo.isR2019bOrLater)
+            if (step12.winner === 'variable') {
+                collisions.push({
+                    uri: caller.uri,
+                    range: loc.range,
+                    kind: 'step1_variable_capture',
+                    message: `At ${callerBaseName}:${loc.range.start.line + 1}, renamed reference "${newName}" would be captured by variable "${newName}" (Step 1).`
+                })
+                continue
+            }
+            if (step12.winner === 'exact_import') {
+                if (step12.qualifiedName === postRenameQualified) {
+                    // Exact import legally outranks Steps 3-10 -> preserves exact resolution!
+                    continue
+                }
+                collisions.push({
+                    uri: caller.uri,
+                    range: loc.range,
+                    kind: 'step2_exact_import_capture',
+                    message: `At ${callerBaseName}:${loc.range.start.line + 1}, explicit import "${step12.qualifiedName}" would capture "${newName}" (Step 2).`
+                })
+                continue
+            }
+
+            // Pre-R2019b: Wildcard imports outrank nested functions (Step 3) and local functions (Step 4)!
+            if (!envInfo.isR2019bOrLater) {
+                const wcPre = evaluateOrderedWildcardImportStep(
+                    ctx, loc, caller.uri, callerBaseName, postRenameQualified, isWildcardCandidatePresent
+                )
+                if (wcPre === 'resolved' || wcPre === 'captured') {
+                    continue
+                }
+            }
+
+            // STEP 3: Nested functions
+            if (hasNestedFunctionInScopeChain(ctx, newName)) {
+                collisions.push({
+                    uri: caller.uri,
+                    range: loc.range,
+                    kind: 'step3_nested_function_capture',
+                    message: `At ${callerBaseName}:${loc.range.start.line + 1}, nested function "${newName}" would capture "${newName}" (Step 3).`
+                })
+                continue
+            }
+
+            // STEP 4: Local functions
+            const isDefiningFile = canonicalFileKey(caller.uri) === canonicalFileKey(targetDefUri)
+            if (hasLocalFunctionInFile(caller.codeInfo, newName, isDefiningFile ? oldName : undefined)) {
+                collisions.push({
+                    uri: caller.uri,
+                    range: loc.range,
+                    kind: 'step4_local_function_capture',
+                    message: `At ${callerBaseName}:${loc.range.start.line + 1}, local function "${newName}" would capture "${newName}" (Step 4).`
+                })
+                continue
+            }
+
+            // STEP 5 (R2019b+): Wildcard `import` statements (`import pkg.*`)
+            if (envInfo.isR2019bOrLater) {
+                const wcPost = evaluateOrderedWildcardImportStep(
+                    ctx, loc, caller.uri, callerBaseName, postRenameQualified, isWildcardCandidatePresent
+                )
+                if (wcPost === 'resolved' || wcPost === 'captured') {
+                    continue
+                }
+            }
+
+            // STEP 6: `private/` functions (caller folder or `@Class/private/`)
+            const privateHit = await checkPrivateDirShadow(caller.dirPath)
+            if (privateHit != null) {
+                collisions.push({
+                    uri: caller.uri,
+                    range: loc.range,
+                    kind: 'step6_private_function_capture',
+                    message: `At ${callerBaseName}:${loc.range.start.line + 1}, private function "${path.basename(privateHit)}" would capture "${newName}" (Step 6).`
+                })
+                continue
+            }
+
+            // STEP 7: Object functions (methods dispatched via argument class types / `@Class` methods)
+            const argClass = classifyBareCallArgumentsForObjectDispatch(caller.sourceIndex, loc.range)
+            const callerProbeIdx = callerDirProbeMap.get(caller.fileKey)
+            const callerProbe = callerProbeIdx != null ? probeResults[callerProbeIdx] : undefined
+            if (argClass === 'may_pass_object') {
+                const whichMethodHit = callerProbe?.entries.find(e => isWhichEntryDispatchEligibleMethod(e))
+                if (workspaceClassesWithMethodNewName.size > 0 || whichMethodHit != null) {
+                    const detail = whichMethodHit ?? `workspace class method "${Array.from(workspaceClassesWithMethodNewName)[0]}.${newName}"`
+                    collisions.push({
+                        uri: caller.uri,
+                        range: loc.range,
+                        kind: 'step7_object_function_capture',
+                        message: `At ${callerBaseName}:${loc.range.start.line + 1}, bare call with arguments could dispatch to object method (${detail}) instead of "${postRenameQualified}" (Step 7).`
+                    })
+                    continue
+                }
+            } else if (argClass === 'primitive_only') {
+                // Primitive literals (double/char/string/logical/cell) can still dispatch to @double/@char/@string/@logical methods
+                const primitiveMethodHit = callerProbe?.entries.find(e =>
+                    isWhichEntryDispatchEligibleMethod(e) &&
+                    /%\s*(?:double|single|char|string|logical|cell|struct)\s+method\b/i.test(e)
+                )
+                if (primitiveMethodHit != null) {
+                    collisions.push({
+                        uri: caller.uri,
+                        range: loc.range,
+                        kind: 'step7_object_function_capture',
+                        message: `At ${callerBaseName}:${loc.range.start.line + 1}, bare call with literal arguments could dispatch to primitive method (${primitiveMethodHit}) instead of "${postRenameQualified}" (Step 7).`
+                    })
+                    continue
+                }
+            }
+
+            // STEP 8: Loaded Simulink models
+            if (callerProbe?.hasLoadedSimulinkModel === true) {
+                collisions.push({
+                    uri: caller.uri,
+                    range: loc.range,
+                    kind: 'step8_simulink_model_capture',
+                    message: `At ${callerBaseName}:${loc.range.start.line + 1}, loaded Simulink model "${newName}" would capture "${newName}" (Step 8).`
+                })
+                continue
+            }
+
+            // STEP 9: Current folder (caller's directory for same-folder `.m`/`.p`/`.mlx`/`@Class`/`+pkg`)
+            const curDirHit = await checkCurrentDirShadow(caller.dirPath)
+            if (curDirHit != null) {
+                collisions.push({
+                    uri: caller.uri,
+                    range: loc.range,
+                    kind: 'step9_current_folder_capture',
+                    message: `At ${callerBaseName}:${loc.range.start.line + 1}, same-folder entry "${path.basename(curDirHit)}" would capture "${newName}" (Step 9).`
+                })
+                continue
+            }
+
+            // STEP 10: Remaining MATLAB path (built-ins, path order, release-aware `@Class` precedence)
+            if (callerProbe != null) {
+                if (callerProbe.isBuiltin) {
+                    collisions.push({
+                        uri: caller.uri,
+                        range: loc.range,
+                        kind: 'step10_builtin_capture',
+                        message: `At ${callerBaseName}:${loc.range.start.line + 1}, MATLAB built-in "${newName}" would capture "${newName}" (Step 10).`
+                    })
+                    continue
+                }
+                for (const rawEntry of callerProbe.entries) {
+                    const parsed = parseWhichEntry(rawEntry)
+                    if (parsed.isNotFound || isCaseOnlySelfPath(parsed.fsPath)) {
+                        continue
+                    }
+                    if (parsed.isBuiltin) {
+                        collisions.push({
+                            uri: caller.uri,
+                            range: loc.range,
+                            kind: 'step10_builtin_capture',
+                            message: `At ${callerBaseName}:${loc.range.start.line + 1}, MATLAB built-in (${rawEntry}) would capture "${newName}" (Step 10).`
+                        })
+                        break
+                    }
+                    const isClassCtor = parsed.isClassFolderEntry && parsed.fsPath != null &&
+                        path.basename(path.dirname(parsed.fsPath)).toLowerCase() === `@${newName.toLowerCase()}`
+                    if (!envInfo.isR2026aOrLater && isClassCtor) {
+                        collisions.push({
+                            uri: caller.uri,
+                            range: loc.range,
+                            kind: 'pre_r2026a_class_precedence',
+                            message: `At ${callerBaseName}:${loc.range.start.line + 1}, @Class folder "${rawEntry}" would capture "${newName}" under pre-R2026a precedence (Step 10).`
+                        })
+                        break
+                    }
+                    if (!parsed.isMethod || isClassCtor) {
+                        collisions.push({
+                            uri: caller.uri,
+                            range: loc.range,
+                            kind: 'step10_path_capture',
+                            message: `At ${callerBaseName}:${loc.range.start.line + 1}, MATLAB path entry "${rawEntry}" would capture "${newName}" (Step 10).`
+                        })
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // 5d. Reverse wildcard-import capture check: if renaming `pkg.oldName -> pkg.newName` (or `Class.oldStatic -> Class.newStatic`),
+    //     check every indexed workspace file that already has `import pkg.*` (or `import Class.*`) to ensure we do NOT
+    //     silently hijack an existing unedited bare `newName` call in that scope (stopping if an earlier wildcard wins)!
+    for (const rwPrep of reverseWildcardPreps) {
+        const wsCodeInfo = rwPrep.codeInfo
+        const wsSource = rwPrep.sourceIndex
+        const wsScopes = rwPrep.scopes
+        for (const ctx of wsScopes) {
+            const snap = ctx.importTable.getScopeImports()
+            const targetWcIdx = snap.wildcardPrefixes.indexOf(targetWildcardOwner)
+            if (targetWcIdx < 0) {
+                continue
+            }
+            const earlierWildcardWins = snap.wildcardPrefixes
+                .slice(0, targetWcIdx)
+                .some(earlierPrefix => isWildcardCandidatePresent(`${earlierPrefix}.${newName}`))
+            // Check if higher precedence steps (or an earlier winning wildcard import) already shadow `newName` in this scope.
+            // Uses own/shared scope variables (NOT unshared outer variables!) so nested `newName()`
+            // calls with `import pkg.*` are never skipped; pre-R2019b wildcards outrank nested/local fns.
+            const ownVars = collectOwnScopeBoundVariables(ctx.scope, wsSource)
+            if (
+                ownVars.has(newName) ||
+                snap.exactByAlias.has(newName) ||
+                earlierWildcardWins ||
+                (
+                    envInfo.isR2019bOrLater &&
+                    (hasNestedFunctionInScopeChain(ctx, newName) || hasLocalFunctionInFile(wsCodeInfo, newName))
+                )
+            ) {
+                continue
+            }
+            const uneditedBareRanges = collectUneditedBareReferencesInScope(
+                ctx, wsCodeInfo, rwPrep.uri, wsSource, newName, allEditedKeySet, wsScopes
+            )
+            for (const refRange of uneditedBareRanges) {
+                collisions.push({
+                    uri: rwPrep.uri,
+                    range: refRange,
+                    kind: 'step5_wildcard_reverse_capture',
+                    message: `Renaming to "${postRenameQualified}" would hijack existing bare call "${newName}" via "import ${targetWildcardOwner}.*" at ${path.basename(tryGetNormalizedFsPath(rwPrep.uri) ?? rwPrep.uri)}:${refRange.start.line + 1}.`
+                })
+            }
+        }
+    }
+
+    if (collisions.length > 0) {
+        return {
+            ok: false,
+            status: 'rejected',
+            reason: collisions[0].message,
+            collisions
+        }
+    }
+
+    return { ok: true, envInfo }
+}

@@ -26,6 +26,7 @@ import ConfigurationManager from '../../src/lifecycle/ConfigurationManager'
 import ClientCapabilitiesManager from '../../src/lifecycle/ClientCapabilitiesManager'
 import { ExternalClassMetadataProvider } from '../../src/indexing/ClassHierarchyIndex'
 import MutationPlanManager, { computeWorkspaceEditDigest } from '../../src/refactoring/MutationPlanManager'
+import { RenameEnvironmentInfo, RenameEnvironmentProvider } from '../../src/refactoring/MatlabRenameEnvironmentService'
 import SafeDeleteProvider, { SafeDeleteResult } from '../../src/providers/refactoring/SafeDeleteProvider'
 import { captureWorkspaceAnalysisSnapshot } from '../../src/indexing/WorkspaceAnalysisSnapshot'
 import {
@@ -121,6 +122,7 @@ interface DiskTestHarness {
     readonly externalMetaMap: Map<string, any>
     readonly mutationPlanManager: MutationPlanManager
     readonly safeDeleteProvider: SafeDeleteProvider
+    readonly envInfo: { value: RenameEnvironmentInfo | null }
     readonly pathSynchronizer: PathSynchronizer
     readonly workspaceIndexer: WorkspaceIndexer
     readonly addDiskFile: (relPath: string, rawContent: string, codeInfo: CodeInfo) => Promise<string>
@@ -290,6 +292,20 @@ async function createDiskHarness (): Promise<DiskTestHarness> {
         isMatlabConnected: () => true
     } as unknown as MatlabLifecycleManager
 
+    const envInfo: { value: RenameEnvironmentInfo | null } = {
+        value: {
+            namelengthmax: 63,
+            keywords: new Set(['if', 'else', 'end', 'function', 'classdef']),
+            matlabRelease: 'R2026b',
+            isR2019bOrLater: true,
+            isR2026aOrLater: true
+        }
+    }
+    const renameEnvProvider: RenameEnvironmentProvider = {
+        getEnvironmentInfo: async () => envInfo.value,
+        probeSymbolCollisions: async () => []
+    }
+
     const mutationPlanManager = new MutationPlanManager({
         fileInfoIndex,
         eligibleFileKeys: eligibleKeys,
@@ -299,7 +315,8 @@ async function createDiskHarness (): Promise<DiskTestHarness> {
         indexer,
         pathSynchronizer,
         pathResolver,
-        externalMetadataProvider
+        externalMetadataProvider,
+        renameEnvProvider
     })
 
     const safeDeleteProvider = new SafeDeleteProvider({
@@ -311,7 +328,8 @@ async function createDiskHarness (): Promise<DiskTestHarness> {
         workspaceIndexer,
         pathSynchronizer,
         mutationPlanManager,
-        externalMetadataProvider
+        externalMetadataProvider,
+        renameEnvProvider
     })
 
     const addDiskFile = async (relPath: string, rawContent: string, codeInfo: CodeInfo): Promise<string> => {
@@ -385,6 +403,7 @@ async function createDiskHarness (): Promise<DiskTestHarness> {
         externalMetaMap,
         mutationPlanManager,
         safeDeleteProvider,
+        envInfo,
         pathSynchronizer,
         workspaceIndexer,
         addDiskFile,
@@ -2277,6 +2296,91 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             }
         } finally {
             await hDir2File.cleanup()
+        }
+    })
+
+    it('uses release-aware import semantics on R2019a and fails closed when release info is unavailable', async () => {
+        const h = await createDiskHarness()
+        try {
+            const pkgFSrc = 'function y = f()\n    y = 1;\nend\n'
+            const pkgFUri = await h.addDiskFile('+pkg/f.m', pkgFSrc, makeCodeInfo({
+                package: 'pkg',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('f', [0, 13, 0, 14], [0, 0, 2, 3], { outputArgs: ['y'] })
+                    ]
+                }
+            }))
+            h.resolveMap.set('pkg.f', {
+                status: 'resolved',
+                uri: pkgFUri,
+                canonicalKey: canonicalFileKey(pkgFUri),
+                fsPath: tryGetNormalizedFsPath(pkgFUri)!
+            })
+
+            const callerSrc = [
+                'function y = caller()',
+                '    import pkg.*',
+                '    y = f();',
+                'end',
+                'function y = f()',
+                '    y = 2;',
+                'end'
+            ].join('\n')
+            const callerUri = await h.addDiskFile('caller.m', callerSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('caller', [0, 13, 0, 19], [0, 0, 3, 3], {
+                            outputArgs: ['y'],
+                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(2, 4, 'y')],
+                            variableReferences: [makeRef(0, 9, 'y'), makeRef(2, 4, 'y')],
+                            functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(2, 8, 'f')]
+                        }),
+                        makeFn('f', [4, 13, 4, 14], [4, 0, 6, 3], { isPublic: false, outputArgs: ['y'] })
+                    ]
+                }
+            }))
+            await h.openDoc(pkgFUri)
+
+            // 1. On R2019a, `import pkg.*` outranks file-local `f`, so `caller.m:2` references `pkg.f` -> MUST refuse deletion!
+            h.envInfo.value = {
+                namelengthmax: 63,
+                keywords: new Set(['if', 'else', 'end', 'function', 'classdef']),
+                matlabRelease: 'R2019a',
+                isR2019bOrLater: false,
+                isR2026aOrLater: false
+            }
+            const r19aRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: pkgFUri }, position: Position.create(0, 13) },
+                h.documentManager
+            )
+            assertSafeDeleteResultInvariants(r19aRes)
+            assert.strictEqual(r19aRes.canDelete, false)
+            assert.ok(
+                r19aRes.blockingReferences?.some(loc => canonicalFileKey(loc.uri) === canonicalFileKey(callerUri) && loc.range.start.line === 2),
+                `Expected blocking reference at caller.m:2 on R2019a, got ${JSON.stringify(r19aRes)}`
+            )
+
+            // 2. When MATLAB release metadata is unavailable, safe delete MUST fail closed with `partial`!
+            h.envInfo.value = null
+            const missingEnvRes = await h.safeDeleteProvider.handleSafeDeleteRequest(
+                { textDocument: { uri: pkgFUri }, position: Position.create(0, 13) },
+                h.documentManager
+            )
+            assertSafeDeleteResultInvariants(missingEnvRes)
+            assert.strictEqual(missingEnvRes.canDelete, false)
+            assert.strictEqual(missingEnvRes.status, 'partial')
+            assert.match(missingEnvRes.reason ?? '', /release/i)
+        } finally {
+            await h.cleanup()
         }
     })
 })
