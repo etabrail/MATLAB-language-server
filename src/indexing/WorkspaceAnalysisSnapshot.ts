@@ -4,14 +4,16 @@ import * as crypto from 'crypto'
 import { TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex from './FileInfoIndex'
-import WorkspaceIndexer from './WorkspaceIndexer'
+import WorkspaceIndexer, { WorkspaceIndexState } from './WorkspaceIndexer'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
+import { Settings } from '../lifecycle/ConfigurationManager'
 import PathResolver from '../providers/navigation/PathResolver'
 import { computeRawByteSha256 } from './Indexer'
 import {
     canonicalFileKey,
     dirnameNormalizedPath,
     joinNormalizedPath,
+    toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../utils/CanonicalUriUtils'
 import * as FileNameUtils from '../utils/FileNameUtils'
@@ -311,4 +313,84 @@ export function isWorkspaceAnalysisSnapshotUnchanged (
     }
 
     return true
+}
+
+export interface EligibleWorkspaceFilesResult {
+    readonly keysToIndex: ReadonlySet<string>
+    readonly failedFiles: readonly string[]
+    readonly skippedFiles: readonly string[]
+}
+
+export interface CollectEligibleWorkspaceKeysDeps {
+    readonly documentManager: TextDocuments<TextDocument>
+    readonly fileInfoIndex: FileInfoIndex
+    readonly workspaceIndexer: Pick<WorkspaceIndexer, 'isUriEligibleForWorkspace'>
+}
+
+/**
+ * Reconciles workspace-discovered eligible file keys with currently open MATLAB documents
+ * and merges failed/skipped file sets (favoring currently indexed open buffer versions).
+ */
+export function collectEligibleWorkspaceKeys (
+    wsState: WorkspaceIndexState,
+    config: Settings,
+    deps: CollectEligibleWorkspaceKeysDeps
+): EligibleWorkspaceFilesResult {
+    const keysToIndex = new Set<string>(wsState.eligibleFileKeys)
+    const extraOpenFailedByKey = new Map<string, string>()
+    const extraOpenSkippedByKey = new Map<string, string>()
+    const eligibleOpenOkKeys = new Set<string>()
+
+    for (const doc of deps.documentManager.all()) {
+        const canonicalDocUri = toCanonicalFileUri(doc.uri)
+        const docKey = canonicalFileKey(canonicalDocUri)
+        const isDiscovered = keysToIndex.has(docKey)
+        const isEligibleOpen = isDiscovered || (
+            (doc.languageId === 'matlab' || FileNameUtils.isMFile(canonicalDocUri)) &&
+            typeof deps.workspaceIndexer.isUriEligibleForWorkspace === 'function' &&
+            deps.workspaceIndexer.isUriEligibleForWorkspace(canonicalDocUri, config)
+        )
+        if (!isEligibleOpen) {
+            continue
+        }
+        keysToIndex.add(docKey)
+        const entry = deps.fileInfoIndex.getEntryByCanonicalKey(docKey)
+        const isCurrentVersion = entry != null &&
+            (entry.lifecycleState !== 'open' || entry.indexedOpenVersion === doc.version)
+        if (isCurrentVersion && entry.status === 'ok' && entry.codeInfo != null) {
+            eligibleOpenOkKeys.add(docKey)
+        } else if (isCurrentVersion && entry.status === 'skippedSizeLimit') {
+            extraOpenSkippedByKey.set(docKey, canonicalDocUri)
+        } else {
+            extraOpenFailedByKey.set(docKey, canonicalDocUri)
+        }
+    }
+
+    const mergedSkippedByKey = new Map<string, string>()
+    for (const u of wsState.skippedFiles) {
+        const k = canonicalFileKey(u)
+        if (!eligibleOpenOkKeys.has(k) && !extraOpenFailedByKey.has(k)) {
+            mergedSkippedByKey.set(k, toCanonicalFileUri(u))
+        }
+    }
+    for (const [k, u] of extraOpenSkippedByKey.entries()) {
+        mergedSkippedByKey.set(k, u)
+    }
+
+    const mergedFailedByKey = new Map<string, string>()
+    for (const u of wsState.failedFiles) {
+        const k = canonicalFileKey(u)
+        if (!eligibleOpenOkKeys.has(k) && !mergedSkippedByKey.has(k)) {
+            mergedFailedByKey.set(k, toCanonicalFileUri(u))
+        }
+    }
+    for (const [k, u] of extraOpenFailedByKey.entries()) {
+        mergedFailedByKey.set(k, u)
+    }
+
+    return {
+        keysToIndex,
+        failedFiles: Array.from(mergedFailedByKey.values()).sort(),
+        skippedFiles: Array.from(mergedSkippedByKey.values()).sort()
+    }
 }

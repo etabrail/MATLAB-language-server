@@ -497,7 +497,7 @@ export function extractNamedHandleTargetFromSpan (
     return extractNamedHandleWithAtOffset(text, startOffset, endOffset)?.target ?? null
 }
 
-function isMemberDotAt (text: string, offset: number): boolean {
+export function isMemberDotAt (text: string, offset: number): boolean {
     if (offset >= text.length || text[offset] !== '.') {
         return false
     }
@@ -583,6 +583,400 @@ export function skipBalancedDelimited (text: string, openOffset: number): number
     }
 
     return stack.length === 0 ? i : -1
+}
+
+export interface TextSpan {
+    readonly startOffset: number
+    readonly endOffset: number
+}
+
+export interface ParsedStringLiteral {
+    readonly value: string
+    readonly innerStartOffset: number
+    readonly innerEndOffset: number
+    readonly quote: '\'' | '"'
+    readonly hasEscapedQuotes: boolean
+}
+
+export type ParsedCallArgs =
+    | { readonly kind: 'functional', readonly spans: readonly TextSpan[], readonly hasEmpty: boolean, readonly closeOffset: number }
+    | { readonly kind: 'command', readonly tokens: readonly TextSpan[] }
+    | { readonly kind: 'none' }
+    | { readonly kind: 'malformed', readonly reason: string }
+
+export interface ReadDottedIdentifierOptions {
+    readonly maxOffset?: number
+    readonly mode?: 'strict' | 'prefix'
+}
+
+function isSkippableSpace (ch: string | undefined, includeNewlines: boolean): boolean {
+    if (isHorizontalSpace(ch)) {
+        return true
+    }
+    return includeNewlines && (ch === '\n' || ch === '\r')
+}
+
+export function skipWhitespaceAndContinuations (
+    text: string,
+    startOffset: number,
+    includeNewlines = false
+): { offset: number, unterminatedContinuation: boolean } {
+    let i = startOffset
+    while (i < text.length) {
+        while (i < text.length && isSkippableSpace(text[i], includeNewlines)) {
+            i += 1
+        }
+        if (text.startsWith('...', i)) {
+            const skipped = skipHorizontalWhitespaceAndContinuations(text, i)
+            if (skipped.unterminatedContinuation) {
+                return { offset: skipped.offset, unterminatedContinuation: true }
+            }
+            i = skipped.offset
+            continue
+        }
+        if (includeNewlines && text[i] === '%') {
+            const lineStart = text.lastIndexOf('\n', i - 1) + 1
+            const marker = getBlockCommentMarkerOnLine(text, lineStart)
+            if (marker?.kind === 'open') {
+                i = skipBlockCommentFromLineStart(text, lineStart)
+            } else {
+                i = skipLineComment(text, i)
+            }
+            continue
+        }
+        break
+    }
+    return { offset: i, unterminatedContinuation: false }
+}
+
+export function trimCodeSpan (text: string, start: number, end: number): TextSpan | null {
+    let s = start
+    while (s < end) {
+        const ch = text[s]
+        if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+            s += 1
+            continue
+        }
+        if (text.startsWith('...', s)) {
+            s = Math.min(end, skipLineComment(text, s + 3))
+            if (s < end && text[s] === '\n') {
+                s += 1
+            }
+            continue
+        }
+        if (ch === '%') {
+            const lineStart = text.lastIndexOf('\n', s - 1) + 1
+            const marker = getBlockCommentMarkerOnLine(text, lineStart)
+            if (marker?.kind === 'open') {
+                s = Math.min(end, skipBlockCommentFromLineStart(text, lineStart))
+            } else {
+                s = Math.min(end, skipLineComment(text, s))
+            }
+            continue
+        }
+        break
+    }
+
+    let scan = s
+    let lastCodeEnd = s
+    while (scan < end) {
+        const ch = text[scan]
+        if (ch === '"') {
+            scan = Math.min(end, skipDoubleQuotedString(text, scan))
+            lastCodeEnd = scan
+            continue
+        }
+        if (ch === '\'' && !isTransposeQuote(text, scan)) {
+            scan = Math.min(end, skipSingleQuotedCharVector(text, scan))
+            lastCodeEnd = scan
+            continue
+        }
+        if (text.startsWith('...', scan)) {
+            scan = Math.min(end, skipLineComment(text, scan + 3))
+            if (scan < end && text[scan] === '\n') {
+                scan += 1
+            }
+            continue
+        }
+        if (ch === '%') {
+            const lineStart = text.lastIndexOf('\n', scan - 1) + 1
+            const marker = getBlockCommentMarkerOnLine(text, lineStart)
+            if (marker?.kind === 'open') {
+                scan = Math.min(end, skipBlockCommentFromLineStart(text, lineStart))
+            } else {
+                scan = Math.min(end, skipLineComment(text, scan))
+            }
+            continue
+        }
+        if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r') {
+            lastCodeEnd = scan + 1
+        }
+        scan += 1
+    }
+
+    if (lastCodeEnd <= s) {
+        return null
+    }
+    return { startOffset: s, endOffset: lastCodeEnd }
+}
+
+export function splitTopLevelSpans (
+    text: string,
+    innerStart: number,
+    innerEnd: number,
+    separator: ',' | ';,' = ','
+): { spans: TextSpan[], hasEmpty: boolean } {
+    const rawSlices: TextSpan[] = []
+    let depth = 0
+    let sliceStart = innerStart
+    let i = innerStart
+
+    while (i < innerEnd) {
+        const ch = text[i]
+        if (ch === '"') {
+            i = Math.min(innerEnd, skipDoubleQuotedString(text, i))
+            continue
+        }
+        if (ch === '\'' && !isTransposeQuote(text, i)) {
+            i = Math.min(innerEnd, skipSingleQuotedCharVector(text, i))
+            continue
+        }
+        if (ch === '%') {
+            const lineStart = text.lastIndexOf('\n', i - 1) + 1
+            const marker = getBlockCommentMarkerOnLine(text, lineStart)
+            if (marker?.kind === 'open') {
+                i = Math.min(innerEnd, skipBlockCommentFromLineStart(text, lineStart))
+            } else {
+                i = Math.min(innerEnd, skipLineComment(text, i))
+            }
+            continue
+        }
+        if (text.startsWith('...', i)) {
+            i = Math.min(innerEnd, skipLineComment(text, i + 3))
+            if (i < innerEnd && text[i] === '\n') {
+                i += 1
+            }
+            continue
+        }
+        if (ch === '(' || ch === '[' || ch === '{') {
+            depth += 1
+        } else if (ch === ')' || ch === ']' || ch === '}') {
+            depth = Math.max(0, depth - 1)
+        } else if (depth === 0 && (ch === ',' || (separator === ';,' && ch === ';'))) {
+            rawSlices.push({ startOffset: sliceStart, endOffset: i })
+            sliceStart = i + 1
+        }
+        i += 1
+    }
+    rawSlices.push({ startOffset: sliceStart, endOffset: innerEnd })
+
+    if (rawSlices.length === 1) {
+        const single = trimCodeSpan(text, rawSlices[0].startOffset, rawSlices[0].endOffset)
+        return single == null ? { spans: [], hasEmpty: false } : { spans: [single], hasEmpty: false }
+    }
+
+    const spans: TextSpan[] = []
+    let hasEmpty = false
+    for (const raw of rawSlices) {
+        const trimmed = trimCodeSpan(text, raw.startOffset, raw.endOffset)
+        if (trimmed == null) {
+            hasEmpty = true
+        } else {
+            spans.push(trimmed)
+        }
+    }
+    return { spans, hasEmpty }
+}
+
+export function parseExactStringLiteralSpan (text: string, span: TextSpan): ParsedStringLiteral | null {
+    const raw = text.slice(span.startOffset, span.endOffset)
+    if (raw.length < 2) {
+        return null
+    }
+    const quote = raw[0]
+    if ((quote !== '\'' && quote !== '"') || raw[raw.length - 1] !== quote) {
+        return null
+    }
+    const inner = raw.slice(1, -1)
+    let out = ''
+    let hasEscapedQuotes = false
+    let i = 0
+    while (i < inner.length) {
+        if (inner[i] === quote) {
+            if (inner[i + 1] === quote) {
+                out += quote
+                hasEscapedQuotes = true
+                i += 2
+                continue
+            }
+            return null
+        }
+        if (inner[i] === '\n') {
+            return null
+        }
+        out += inner[i]
+        i += 1
+    }
+    return {
+        value: out,
+        innerStartOffset: span.startOffset + 1,
+        innerEndOffset: span.endOffset - 1,
+        quote,
+        hasEscapedQuotes
+    }
+}
+
+export function readDottedIdentifierAt (
+    sourceIndex: SourceIndex,
+    startOffset: number,
+    options: ReadDottedIdentifierOptions = {}
+): { qualifiedName: string, components: NamedRange[], endOffset: number } | null {
+    const text = sourceIndex.text
+    const maxOffset = options.maxOffset ?? text.length
+    const mode = options.mode ?? 'strict'
+
+    const first = readIdentifierAt(text, startOffset)
+    if (first == null || first.endOffset > maxOffset) {
+        return null
+    }
+    const components: NamedRange[] = [{
+        name: first.name,
+        range: sourceIndex.rangeFromOffsets(startOffset, first.endOffset)
+    }]
+    let cur = first.endOffset
+
+    while (cur < maxOffset) {
+        const wsDot = skipWhitespaceAndContinuations(text, cur)
+        if (
+            wsDot.unterminatedContinuation ||
+            wsDot.offset >= maxOffset ||
+            !isMemberDotAt(text, wsDot.offset)
+        ) {
+            break
+        }
+        const wsNext = skipWhitespaceAndContinuations(text, wsDot.offset + 1)
+        if (wsNext.unterminatedContinuation || wsNext.offset >= maxOffset) {
+            return mode === 'strict' ? null : { qualifiedName: components.map(c => c.name).join('.'), components, endOffset: cur }
+        }
+        const nextIdent = readIdentifierAt(text, wsNext.offset)
+        if (nextIdent == null || nextIdent.endOffset > maxOffset) {
+            return mode === 'strict' ? null : { qualifiedName: components.map(c => c.name).join('.'), components, endOffset: cur }
+        }
+        components.push({
+            name: nextIdent.name,
+            range: sourceIndex.rangeFromOffsets(wsNext.offset, nextIdent.endOffset)
+        })
+        cur = nextIdent.endOffset
+    }
+
+    return {
+        qualifiedName: components.map(c => c.name).join('.'),
+        components,
+        endOffset: cur
+    }
+}
+
+export function isAtStatementStart (text: string, offset: number): boolean {
+    let i = offset - 1
+    while (i >= 0 && isHorizontalSpace(text[i])) {
+        i -= 1
+    }
+    if (i < 0) {
+        return true
+    }
+    const prev = text[i]
+    return prev === '\n' || prev === ';' || prev === ','
+}
+
+export function readCallArguments (text: string, refStartOffset: number, refEndOffset: number): ParsedCallArgs {
+    const ws0 = skipWhitespaceAndContinuations(text, refEndOffset)
+    if (ws0.unterminatedContinuation) {
+        return { kind: 'malformed', reason: 'Unterminated line continuation after call expression.' }
+    }
+    if (text[ws0.offset] === '(') {
+        const closeOffset = skipBalancedDelimited(text, ws0.offset)
+        if (closeOffset < 0) {
+            return { kind: 'malformed', reason: 'Unbalanced parentheses in call expression.' }
+        }
+        const { spans, hasEmpty } = splitTopLevelSpans(text, ws0.offset + 1, closeOffset - 1)
+        return { kind: 'functional', spans, hasEmpty, closeOffset }
+    }
+
+    // Command syntax ONLY applies when the identifier begins a statement and is followed by
+    // horizontal space + an argument token (NOT operators like `=`, `+`, `==`, `)`, `,`, `;`).
+    if (!isAtStatementStart(text, refStartOffset)) {
+        return { kind: 'none' }
+    }
+
+    const nextCh = text[ws0.offset]
+    if (
+        ws0.offset === refEndOffset ||
+        nextCh == null ||
+        nextCh === '\n' ||
+        nextCh === ';' ||
+        nextCh === ',' ||
+        nextCh === '%' ||
+        nextCh === ')' ||
+        nextCh === ']' ||
+        nextCh === '}' ||
+        nextCh === '=' ||
+        nextCh === '+' ||
+        nextCh === '*' ||
+        nextCh === '/' ||
+        nextCh === '\\' ||
+        nextCh === '^' ||
+        nextCh === '&' ||
+        nextCh === '|' ||
+        nextCh === '<' ||
+        nextCh === '>' ||
+        nextCh === '~' ||
+        nextCh === ':'
+    ) {
+        return { kind: 'none' }
+    }
+
+    const tokens: TextSpan[] = []
+    let i = ws0.offset
+    while (i < text.length) {
+        const ws = skipWhitespaceAndContinuations(text, i)
+        if (ws.unterminatedContinuation) {
+            return { kind: 'malformed', reason: 'Unterminated continuation in command-syntax arguments.' }
+        }
+        i = ws.offset
+        if (i >= text.length) {
+            break
+        }
+        const ch = text[i]
+        if (ch === '\n' || ch === ';' || ch === ',' || ch === '%' || ch === ')' || ch === ']' || ch === '}') {
+            break
+        }
+        const tokStart = i
+        if (ch === '\'') {
+            i = skipSingleQuotedCharVector(text, i)
+        } else {
+            while (i < text.length) {
+                const c = text[i]
+                if (
+                    isHorizontalSpace(c) ||
+                    c === '\n' ||
+                    c === ';' ||
+                    c === ',' ||
+                    c === '%' ||
+                    c === ')' ||
+                    c === ']' ||
+                    c === '}' ||
+                    text.startsWith('...', i)
+                ) {
+                    break
+                }
+                i += 1
+            }
+        }
+        if (i > tokStart) {
+            tokens.push({ startOffset: tokStart, endOffset: i })
+        }
+    }
+    return tokens.length > 0 ? { kind: 'command', tokens } : { kind: 'none' }
 }
 
 // ============================================================================

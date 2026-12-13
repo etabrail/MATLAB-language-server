@@ -9,15 +9,20 @@ import {
     classifyPropertyAttributes,
     classifyPropertyConstantStatus,
     findAnonymousLambdaParamAtPosition,
+    isMemberDotAt,
     parseClassdefAttributes,
     parseEventDeclarations,
+    parseExactStringLiteralSpan,
     parseMethodBlockAttributes,
     parsePersistentDeclarations,
     parsePropertyBlockAttributes,
     parseScopeImports,
+    readCallArguments,
+    readDottedIdentifierAt,
     recoverClassRefMember,
     recoverDottedChainAt,
-    SourceIndex
+    SourceIndex,
+    splitTopLevelSpans
 } from '../../src/indexing/MatlabSourceRecovery'
 
 type RangeTuple = [number, number, number, number]
@@ -1229,6 +1234,74 @@ describe('MatlabSourceRecovery (Phase 2.1)', () => {
             assert.deepStrictEqual(events.map(e => e.name), ['DataReady', 'StateChanged', 'Completed'])
             for (const ev of events) {
                 assert.strictEqual(idx.sliceRange(ev.range), ev.name)
+            }
+        })
+    })
+
+    describe('consolidated dotted-identifier, member-dot, and span helpers', () => {
+        it('distinguishes member dots from element-wise operators, transpose, and continuations', () => {
+            assert.strictEqual(isMemberDotAt('a.b', 1), true)
+            assert.strictEqual(isMemberDotAt('a.(f)', 1), true)
+            assert.strictEqual(isMemberDotAt('a.*b', 1), false)
+            assert.strictEqual(isMemberDotAt('a./b', 1), false)
+            assert.strictEqual(isMemberDotAt('a.\\b', 1), false)
+            assert.strictEqual(isMemberDotAt('a.^2', 1), false)
+            assert.strictEqual(isMemberDotAt('a.\'', 1), false)
+            assert.strictEqual(isMemberDotAt('a ...\n b', 2), false)
+        })
+
+        it('preserves strict vs prefix modes on dynamic fields, element-wise ops, and trailing garbage', () => {
+            const dynIdx = new SourceIndex('s.x.(f)')
+            assert.strictEqual(readDottedIdentifierAt(dynIdx, 0, { mode: 'strict' }), null)
+            const dynPrefix = readDottedIdentifierAt(dynIdx, 0, { mode: 'prefix' })
+            assert.ok(dynPrefix != null)
+            assert.strictEqual(dynPrefix.qualifiedName, 's.x')
+            assert.strictEqual(dynPrefix.endOffset, 3)
+
+            const elemIdx = new SourceIndex('a.b.*c')
+            const elemStrict = readDottedIdentifierAt(elemIdx, 0, { mode: 'strict' })
+            assert.ok(elemStrict != null)
+            assert.strictEqual(elemStrict.qualifiedName, 'a.b')
+
+            const transIdx = new SourceIndex('a.b.\'')
+            const transStrict = readDottedIdentifierAt(transIdx, 0, { mode: 'strict' })
+            assert.ok(transStrict != null)
+            assert.strictEqual(transStrict.qualifiedName, 'a.b')
+
+            const badContIdx = new SourceIndex('a. ...')
+            assert.strictEqual(readDottedIdentifierAt(badContIdx, 0, { mode: 'strict' }), null)
+            const badContPrefix = readDottedIdentifierAt(badContIdx, 0, { mode: 'prefix' })
+            assert.ok(badContPrefix != null)
+            assert.strictEqual(badContPrefix.qualifiedName, 'a')
+
+            const trailingDotIdx = new SourceIndex('a.123')
+            assert.strictEqual(readDottedIdentifierAt(trailingDotIdx, 0, { mode: 'strict' }), null)
+            const trailingPrefix = readDottedIdentifierAt(trailingDotIdx, 0, { mode: 'prefix' })
+            assert.ok(trailingPrefix != null)
+            assert.strictEqual(trailingPrefix.qualifiedName, 'a')
+        })
+
+        it('splits top-level spans respecting comma vs comma-semicolon separators and parses string literals', () => {
+            const text = '\'a,b\', [1; 2]; "c""d"'
+            const commaOnly = splitTopLevelSpans(text, 0, text.length, ',')
+            assert.strictEqual(commaOnly.spans.length, 2)
+            const commaSemi = splitTopLevelSpans(text, 0, text.length, ';,')
+            assert.strictEqual(commaSemi.spans.length, 3)
+
+            const lit1 = parseExactStringLiteralSpan(text, commaSemi.spans[0])
+            assert.ok(lit1 != null)
+            assert.strictEqual(lit1.value, 'a,b')
+            assert.strictEqual(lit1.hasEscapedQuotes, false)
+
+            const lit3 = parseExactStringLiteralSpan(text, commaSemi.spans[2])
+            assert.ok(lit3 != null)
+            assert.strictEqual(lit3.value, 'c"d')
+            assert.strictEqual(lit3.hasEscapedQuotes, true)
+
+            const call = readCallArguments('isfield(cfg.channel, \'cfoMax\')', 0, 7)
+            assert.strictEqual(call.kind, 'functional')
+            if (call.kind === 'functional') {
+                assert.strictEqual(call.spans.length, 2)
             }
         })
     })

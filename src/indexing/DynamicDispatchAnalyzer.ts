@@ -17,17 +17,32 @@ import {
     extractNamedHandleWithAtOffset,
     getBlockCommentMarkerOnLine,
     isAnonymousHandleSpan,
+    isAtStatementStart,
+    isTransposeQuote,
+    parseExactStringLiteralSpan,
     parsePersistentDeclarations,
+    readCallArguments,
+    readDottedIdentifierAt,
+    readIdentifierAt,
     recoverDottedChainAt,
     ScopeImportTable,
+    skipBalancedDelimited,
     skipBlockCommentFromLineStart,
-    skipHorizontalWhitespaceAndContinuations,
+    skipDoubleQuotedString,
+    skipLineComment,
+    skipSingleQuotedCharVector,
+    skipWhitespaceAndContinuations,
     SourceIndex,
-    splitClassRefComponents
+    splitClassRefComponents,
+    splitTopLevelSpans,
+    TextSpan,
+    trimCodeSpan
 } from './MatlabSourceRecovery'
 import { ClassHierarchyIndex, WorkspaceClassNode } from './ClassHierarchyIndex'
 import { isPositionWithinRange } from '../utils/PositionUtils'
 import { normalizeFileSystemPath } from '../utils/CanonicalUriUtils'
+
+export { ParsedCallArgs, ParsedStringLiteral, TextSpan } from './MatlabSourceRecovery'
 
 const IDENT_START_RE = /[A-Za-z]/
 const IDENT_CONT_RE = /[A-Za-z0-9_]/
@@ -112,350 +127,6 @@ function isIdentifierCont (ch: string | undefined): boolean {
     return ch != null && IDENT_CONT_RE.test(ch)
 }
 
-function isTransposeQuote (text: string, offset: number): boolean {
-    if (offset <= 0) {
-        return false
-    }
-    const prev = text[offset - 1]
-    return isIdentifierCont(prev) || prev === ')' || prev === ']' || prev === '}' || prev === '.' || prev === '\'' || prev === '"'
-}
-
-function skipDoubleQuotedString (text: string, offset: number): number {
-    let i = offset + 1
-    while (i < text.length) {
-        const ch = text[i]
-        if (ch === '\n') {
-            return i
-        }
-        if (ch === '"') {
-            if (text[i + 1] === '"') {
-                i += 2
-                continue
-            }
-            return i + 1
-        }
-        i += 1
-    }
-    return text.length
-}
-
-function skipSingleQuotedCharVector (text: string, offset: number): number {
-    let i = offset + 1
-    while (i < text.length) {
-        const ch = text[i]
-        if (ch === '\n') {
-            return i
-        }
-        if (ch === '\'') {
-            if (text[i + 1] === '\'') {
-                i += 2
-                continue
-            }
-            return i + 1
-        }
-        i += 1
-    }
-    return text.length
-}
-
-function skipLineComment (text: string, offset: number): number {
-    let i = offset
-    while (i < text.length && text[i] !== '\n') {
-        i += 1
-    }
-    return i
-}
-
-function isSkippableSpace (ch: string | undefined, includeNewlines: boolean): boolean {
-    if (isHorizontalSpace(ch)) {
-        return true
-    }
-    return includeNewlines && (ch === '\n' || ch === '\r')
-}
-
-function skipWhitespaceAndContinuations (text: string, startOffset: number, includeNewlines = false): { offset: number, unterminatedContinuation: boolean } {
-    let i = startOffset
-    while (i < text.length) {
-        while (i < text.length && isSkippableSpace(text[i], includeNewlines)) {
-            i += 1
-        }
-        if (text.startsWith('...', i)) {
-            const skipped = skipHorizontalWhitespaceAndContinuations(text, i)
-            if (skipped.unterminatedContinuation) {
-                return { offset: skipped.offset, unterminatedContinuation: true }
-            }
-            i = skipped.offset
-            continue
-        }
-        if (includeNewlines && text[i] === '%') {
-            const lineStart = text.lastIndexOf('\n', i - 1) + 1
-            const marker = getBlockCommentMarkerOnLine(text, lineStart)
-            if (marker?.kind === 'open') {
-                i = skipBlockCommentFromLineStart(text, lineStart)
-            } else {
-                i = skipLineComment(text, i)
-            }
-            continue
-        }
-        break
-    }
-    return { offset: i, unterminatedContinuation: false }
-}
-
-function readIdentifierAt (text: string, offset: number): { name: string, endOffset: number } | null {
-    if (!isIdentifierStart(text[offset])) {
-        return null
-    }
-    let end = offset + 1
-    while (end < text.length && isIdentifierCont(text[end])) {
-        end += 1
-    }
-    return { name: text.slice(offset, end), endOffset: end }
-}
-
-function skipBalancedDelimited (text: string, openOffset: number): number {
-    const openCh = text[openOffset]
-    const closeCh = openCh === '(' ? ')' : openCh === '{' ? '}' : openCh === '[' ? ']' : null
-    if (closeCh == null) {
-        return -1
-    }
-    const stack: string[] = [closeCh]
-    let i = openOffset + 1
-    while (i < text.length && stack.length > 0) {
-        const ch = text[i]
-        if (ch === '"') {
-            i = skipDoubleQuotedString(text, i)
-            continue
-        }
-        if (ch === '\'' && !isTransposeQuote(text, i)) {
-            i = skipSingleQuotedCharVector(text, i)
-            continue
-        }
-        if (ch === '%') {
-            const lineStart = text.lastIndexOf('\n', i - 1) + 1
-            const marker = getBlockCommentMarkerOnLine(text, lineStart)
-            if (marker?.kind === 'open') {
-                i = skipBlockCommentFromLineStart(text, lineStart)
-            } else {
-                i = skipLineComment(text, i)
-            }
-            continue
-        }
-        if (text.startsWith('...', i)) {
-            i = skipLineComment(text, i + 3)
-            if (i < text.length && text[i] === '\n') {
-                i += 1
-            }
-            continue
-        }
-        if (ch === '(') {
-            stack.push(')')
-        } else if (ch === '{') {
-            stack.push('}')
-        } else if (ch === '[') {
-            stack.push(']')
-        } else if (ch === ')' || ch === '}' || ch === ']') {
-            if (stack[stack.length - 1] === ch) {
-                stack.pop()
-            } else {
-                return -1
-            }
-        }
-        i += 1
-    }
-    return stack.length === 0 ? i : -1
-}
-
-export interface TextSpan {
-    readonly startOffset: number
-    readonly endOffset: number
-}
-
-function trimCodeSpan (text: string, start: number, end: number): TextSpan | null {
-    let s = start
-    while (s < end) {
-        const ch = text[s]
-        if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
-            s += 1
-            continue
-        }
-        if (text.startsWith('...', s)) {
-            s = Math.min(end, skipLineComment(text, s + 3))
-            if (s < end && text[s] === '\n') {
-                s += 1
-            }
-            continue
-        }
-        if (ch === '%') {
-            const lineStart = text.lastIndexOf('\n', s - 1) + 1
-            const marker = getBlockCommentMarkerOnLine(text, lineStart)
-            if (marker?.kind === 'open') {
-                s = Math.min(end, skipBlockCommentFromLineStart(text, lineStart))
-            } else {
-                s = Math.min(end, skipLineComment(text, s))
-            }
-            continue
-        }
-        break
-    }
-
-    let scan = s
-    let lastCodeEnd = s
-    while (scan < end) {
-        const ch = text[scan]
-        if (ch === '"') {
-            scan = Math.min(end, skipDoubleQuotedString(text, scan))
-            lastCodeEnd = scan
-            continue
-        }
-        if (ch === '\'' && !isTransposeQuote(text, scan)) {
-            scan = Math.min(end, skipSingleQuotedCharVector(text, scan))
-            lastCodeEnd = scan
-            continue
-        }
-        if (text.startsWith('...', scan)) {
-            scan = Math.min(end, skipLineComment(text, scan + 3))
-            if (scan < end && text[scan] === '\n') {
-                scan += 1
-            }
-            continue
-        }
-        if (ch === '%') {
-            const lineStart = text.lastIndexOf('\n', scan - 1) + 1
-            const marker = getBlockCommentMarkerOnLine(text, lineStart)
-            if (marker?.kind === 'open') {
-                scan = Math.min(end, skipBlockCommentFromLineStart(text, lineStart))
-            } else {
-                scan = Math.min(end, skipLineComment(text, scan))
-            }
-            continue
-        }
-        if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r') {
-            lastCodeEnd = scan + 1
-        }
-        scan += 1
-    }
-
-    if (lastCodeEnd <= s) {
-        return null
-    }
-    return { startOffset: s, endOffset: lastCodeEnd }
-}
-
-function splitTopLevelSpans (
-    text: string,
-    innerStart: number,
-    innerEnd: number,
-    separator: ',' | ';,' = ','
-): { spans: TextSpan[], hasEmpty: boolean } {
-    const rawSlices: TextSpan[] = []
-    let depth = 0
-    let sliceStart = innerStart
-    let i = innerStart
-
-    while (i < innerEnd) {
-        const ch = text[i]
-        if (ch === '"') {
-            i = Math.min(innerEnd, skipDoubleQuotedString(text, i))
-            continue
-        }
-        if (ch === '\'' && !isTransposeQuote(text, i)) {
-            i = Math.min(innerEnd, skipSingleQuotedCharVector(text, i))
-            continue
-        }
-        if (ch === '%') {
-            const lineStart = text.lastIndexOf('\n', i - 1) + 1
-            const marker = getBlockCommentMarkerOnLine(text, lineStart)
-            if (marker?.kind === 'open') {
-                i = Math.min(innerEnd, skipBlockCommentFromLineStart(text, lineStart))
-            } else {
-                i = Math.min(innerEnd, skipLineComment(text, i))
-            }
-            continue
-        }
-        if (text.startsWith('...', i)) {
-            i = Math.min(innerEnd, skipLineComment(text, i + 3))
-            if (i < innerEnd && text[i] === '\n') {
-                i += 1
-            }
-            continue
-        }
-        if (ch === '(' || ch === '[' || ch === '{') {
-            depth += 1
-        } else if (ch === ')' || ch === ']' || ch === '}') {
-            depth = Math.max(0, depth - 1)
-        } else if (depth === 0 && (ch === ',' || (separator === ';,' && ch === ';'))) {
-            rawSlices.push({ startOffset: sliceStart, endOffset: i })
-            sliceStart = i + 1
-        }
-        i += 1
-    }
-    rawSlices.push({ startOffset: sliceStart, endOffset: innerEnd })
-
-    if (rawSlices.length === 1) {
-        const single = trimCodeSpan(text, rawSlices[0].startOffset, rawSlices[0].endOffset)
-        return single == null ? { spans: [], hasEmpty: false } : { spans: [single], hasEmpty: false }
-    }
-
-    const spans: TextSpan[] = []
-    let hasEmpty = false
-    for (const raw of rawSlices) {
-        const trimmed = trimCodeSpan(text, raw.startOffset, raw.endOffset)
-        if (trimmed == null) {
-            hasEmpty = true
-        } else {
-            spans.push(trimmed)
-        }
-    }
-    return { spans, hasEmpty }
-}
-
-interface ParsedStringLiteral {
-    readonly value: string
-    readonly innerStartOffset: number
-    readonly innerEndOffset: number
-    readonly quote: '\'' | '"'
-    readonly hasEscapedQuotes: boolean
-}
-
-function parseExactStringLiteralSpan (text: string, span: TextSpan): ParsedStringLiteral | null {
-    const raw = text.slice(span.startOffset, span.endOffset)
-    if (raw.length < 2) {
-        return null
-    }
-    const quote = raw[0]
-    if ((quote !== '\'' && quote !== '"') || raw[raw.length - 1] !== quote) {
-        return null
-    }
-    const inner = raw.slice(1, -1)
-    let out = ''
-    let hasEscapedQuotes = false
-    let i = 0
-    while (i < inner.length) {
-        if (inner[i] === quote) {
-            if (inner[i + 1] === quote) {
-                out += quote
-                hasEscapedQuotes = true
-                i += 2
-                continue
-            }
-            return null
-        }
-        if (inner[i] === '\n') {
-            return null
-        }
-        out += inner[i]
-        i += 1
-    }
-    return {
-        value: out,
-        innerStartOffset: span.startOffset + 1,
-        innerEndOffset: span.endOffset - 1,
-        quote,
-        hasEscapedQuotes
-    }
-}
-
 function buildDottedComponentsFromSpan (
     sourceIndex: SourceIndex,
     dottedName: string,
@@ -472,156 +143,6 @@ function buildDottedComponentsFromSpan (
         cur += part.length + 1
     }
     return components
-}
-
-function readDottedIdentifierAt (
-    sourceIndex: SourceIndex,
-    startOffset: number,
-    maxOffset: number
-): { qualifiedName: string, components: NamedRange[], endOffset: number } | null {
-    const text = sourceIndex.text
-    const first = readIdentifierAt(text, startOffset)
-    if (first == null || first.endOffset > maxOffset) {
-        return null
-    }
-    const components: NamedRange[] = [{
-        name: first.name,
-        range: sourceIndex.rangeFromOffsets(startOffset, first.endOffset)
-    }]
-    let cur = first.endOffset
-    while (cur < maxOffset) {
-        const wsDot = skipWhitespaceAndContinuations(text, cur)
-        if (wsDot.unterminatedContinuation || wsDot.offset >= maxOffset || text[wsDot.offset] !== '.' || text.startsWith('...', wsDot.offset)) {
-            break
-        }
-        const wsNext = skipWhitespaceAndContinuations(text, wsDot.offset + 1)
-        if (wsNext.unterminatedContinuation || wsNext.offset >= maxOffset) {
-            return null
-        }
-        const nextIdent = readIdentifierAt(text, wsNext.offset)
-        if (nextIdent == null || nextIdent.endOffset > maxOffset) {
-            return null
-        }
-        components.push({
-            name: nextIdent.name,
-            range: sourceIndex.rangeFromOffsets(wsNext.offset, nextIdent.endOffset)
-        })
-        cur = nextIdent.endOffset
-    }
-    return {
-        qualifiedName: components.map(c => c.name).join('.'),
-        components,
-        endOffset: cur
-    }
-}
-
-export type ParsedCallArgs =
-    | { readonly kind: 'functional', readonly spans: readonly TextSpan[], readonly hasEmpty: boolean, readonly closeOffset: number }
-    | { readonly kind: 'command', readonly tokens: readonly TextSpan[] }
-    | { readonly kind: 'none' }
-    | { readonly kind: 'malformed', readonly reason: string }
-
-function isAtStatementStart (text: string, offset: number): boolean {
-    let i = offset - 1
-    while (i >= 0 && isHorizontalSpace(text[i])) {
-        i -= 1
-    }
-    if (i < 0) {
-        return true
-    }
-    const prev = text[i]
-    return prev === '\n' || prev === ';' || prev === ','
-}
-
-function readCallArguments (text: string, refStartOffset: number, refEndOffset: number): ParsedCallArgs {
-    const ws0 = skipWhitespaceAndContinuations(text, refEndOffset)
-    if (ws0.unterminatedContinuation) {
-        return { kind: 'malformed', reason: 'Unterminated line continuation after call expression.' }
-    }
-    if (text[ws0.offset] === '(') {
-        const closeOffset = skipBalancedDelimited(text, ws0.offset)
-        if (closeOffset < 0) {
-            return { kind: 'malformed', reason: 'Unbalanced parentheses in call expression.' }
-        }
-        const { spans, hasEmpty } = splitTopLevelSpans(text, ws0.offset + 1, closeOffset - 1)
-        return { kind: 'functional', spans, hasEmpty, closeOffset }
-    }
-
-    // Command syntax ONLY applies when the identifier begins a statement and is followed by
-    // horizontal space + an argument token (NOT operators like `=`, `+`, `==`, `)`, `,`, `;`).
-    if (!isAtStatementStart(text, refStartOffset)) {
-        return { kind: 'none' }
-    }
-
-    const nextCh = text[ws0.offset]
-    if (
-        ws0.offset === refEndOffset ||
-        nextCh == null ||
-        nextCh === '\n' ||
-        nextCh === ';' ||
-        nextCh === ',' ||
-        nextCh === '%' ||
-        nextCh === ')' ||
-        nextCh === ']' ||
-        nextCh === '}' ||
-        nextCh === '=' ||
-        nextCh === '+' ||
-        nextCh === '*' ||
-        nextCh === '/' ||
-        nextCh === '\\' ||
-        nextCh === '^' ||
-        nextCh === '&' ||
-        nextCh === '|' ||
-        nextCh === '<' ||
-        nextCh === '>' ||
-        nextCh === '~' ||
-        nextCh === ':'
-    ) {
-        return { kind: 'none' }
-    }
-
-    const tokens: TextSpan[] = []
-    let i = ws0.offset
-    while (i < text.length) {
-        const ws = skipWhitespaceAndContinuations(text, i)
-        if (ws.unterminatedContinuation) {
-            return { kind: 'malformed', reason: 'Unterminated continuation in command-syntax arguments.' }
-        }
-        i = ws.offset
-        if (i >= text.length) {
-            break
-        }
-        const ch = text[i]
-        if (ch === '\n' || ch === ';' || ch === ',' || ch === '%' || ch === ')' || ch === ']' || ch === '}') {
-            break
-        }
-        const tokStart = i
-        if (ch === '\'') {
-            i = skipSingleQuotedCharVector(text, i)
-        } else {
-            while (i < text.length) {
-                const c = text[i]
-                if (
-                    isHorizontalSpace(c) ||
-                    c === '\n' ||
-                    c === ';' ||
-                    c === ',' ||
-                    c === '%' ||
-                    c === ')' ||
-                    c === ']' ||
-                    c === '}' ||
-                    text.startsWith('...', i)
-                ) {
-                    break
-                }
-                i += 1
-            }
-        }
-        if (i > tokStart) {
-            tokens.push({ startOffset: tokStart, endOffset: i })
-        }
-    }
-    return tokens.length > 0 ? { kind: 'command', tokens } : { kind: 'none' }
 }
 
 // ============================================================================
@@ -706,7 +227,7 @@ function parseMetaClassRefsInValueSpan (
     if (text[valSpan.startOffset] === '?') {
         const ws = skipWhitespaceAndContinuations(text, valSpan.startOffset + 1)
         const dotted = !ws.unterminatedContinuation
-            ? readDottedIdentifierAt(sourceIndex, ws.offset, valSpan.endOffset)
+            ? readDottedIdentifierAt(sourceIndex, ws.offset, { maxOffset: valSpan.endOffset, mode: 'strict' })
             : null
         const tail = dotted != null ? trimCodeSpan(text, dotted.endOffset, valSpan.endOffset) : null
         if (dotted != null && tail == null) {
@@ -752,7 +273,7 @@ function parseMetaClassRefsInValueSpan (
             if (ch === '?') {
                 const wsAfterQ = skipWhitespaceAndContinuations(text, i + 1)
                 const dotted = !wsAfterQ.unterminatedContinuation
-                    ? readDottedIdentifierAt(sourceIndex, wsAfterQ.offset, innerEnd)
+                    ? readDottedIdentifierAt(sourceIndex, wsAfterQ.offset, { maxOffset: innerEnd, mode: 'strict' })
                     : null
                 if (dotted == null) {
                     ambiguous.push({
@@ -1009,7 +530,7 @@ export function analyzeFileMetaClassReferences (
             if (isStandaloneMetaOperatorValidPredecessor(text, i, enclosingDelim)) {
                 const ws = skipWhitespaceAndContinuations(text, i + 1)
                 if (!ws.unterminatedContinuation) {
-                    const dotted = readDottedIdentifierAt(sourceIndex, ws.offset, text.length)
+                    const dotted = readDottedIdentifierAt(sourceIndex, ws.offset, { maxOffset: text.length, mode: 'strict' })
                     if (dotted != null) {
                         references.push({
                             qualifiedName: dotted.qualifiedName,

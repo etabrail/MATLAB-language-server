@@ -38,6 +38,7 @@ import MVM, { IMVM, MatlabMVMConnectionState } from '../src/mvm/impl/MVM'
 import NotificationService from '../src/notifications/NotificationService'
 import LintingSupportProvider from '../src/providers/linting/LintingSupportProvider'
 import NavigationSupportProvider from '../src/providers/navigation/NavigationSupportProvider'
+import FieldPathProvider from '../src/providers/navigation/FieldPathProvider'
 import ImplementationProvider from '../src/providers/navigation/ImplementationProvider'
 import HoverProvider from '../src/providers/hover/HoverProvider'
 import { MvmExternalHelpProvider } from '../src/providers/hover/MvmExternalHelpProvider'
@@ -843,5 +844,48 @@ describe('server lifecycle and diagnostics orchestration', () => {
         })
         lsp.closeDocument('file:///C:/repo/caller.m')
         assert.ok(invalidateStub.callCount >= prevInvalidations + 5)
+    })
+
+    it('advertises experimental.matlabFieldPaths v1 and routes matlab/fieldPathUsagesWithStatus (Wave 9a)', async () => {
+        const lsp = createMockLspConnection()
+        ClientConnection._setConnection(lsp.connection)
+
+        const mockFieldResult = {
+            status: 'unsupported' as const,
+            reason: 'Unsupported target',
+            workspaceScope: 'closed_world_indexed_workspace' as const,
+            producers: { status: 'unsupported' as const, reasons: ['Unsupported target'], items: [] },
+            readers: { status: 'unsupported' as const, reasons: ['Unsupported target'], items: [] },
+            existenceChecks: { status: 'unsupported' as const, reasons: ['Unsupported target'], items: [] },
+            unresolvedCandidates: [],
+            failedFiles: [],
+            skippedFiles: []
+        }
+        const fieldStub = sinon.stub(
+            FieldPathProvider.prototype,
+            'handleFieldPathUsagesWithStatusRequest'
+        ).resolves(mockFieldResult)
+
+        await startServer()
+
+        const initResult = lsp.triggerInitialize({
+            workspace: { workspaceFolders: true, configuration: true }
+        })
+        assert.deepStrictEqual(initResult.capabilities.experimental?.matlabFieldPaths, {
+            version: 1,
+            supportsFieldPathStatus: true
+        })
+
+        const customReqCall = lsp.connection.onRequest.getCalls()
+            .find((call: any) => call.args[0] === 'matlab/fieldPathUsagesWithStatus')
+        assert.ok(customReqCall != null, 'Expected matlab/fieldPathUsagesWithStatus handler to be registered')
+
+        const params = {
+            textDocument: { uri: 'file:///C:/repo/caller.m' },
+            position: { line: 1, character: 10 }
+        }
+        const customRes = await customReqCall.args[1](params)
+        assert.deepStrictEqual(customRes, mockFieldResult)
+        assert.strictEqual(fieldStub.calledOnce, true)
     })
 })

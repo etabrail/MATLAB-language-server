@@ -43,13 +43,14 @@ import {
 import {
     captureWorkspaceAnalysisSnapshot,
     classifyClassFolderRelation,
+    collectEligibleWorkspaceKeys,
     isWorkspaceAnalysisSnapshotUnchanged
 } from '../../indexing/WorkspaceAnalysisSnapshot'
 import { RequestType, reportTelemetry } from '../../indexing/SymbolSearchService'
 import DocumentIndexer from '../../indexing/DocumentIndexer'
 import Indexer from '../../indexing/Indexer'
 import WorkspaceIndexer, { WorkspaceIndexState } from '../../indexing/WorkspaceIndexer'
-import ConfigurationManager, { Settings } from '../../lifecycle/ConfigurationManager'
+import ConfigurationManager from '../../lifecycle/ConfigurationManager'
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
@@ -60,7 +61,6 @@ import { ActionErrorConditions } from '../../logging/TelemetryUtils'
 import { canonicalFileKey, normalizeMatlabSourceText, toCanonicalFileUri } from '../../utils/CanonicalUriUtils'
 import { isPositionWithinRange } from '../../utils/PositionUtils'
 import { areRangesEqual } from '../../utils/RangeUtils'
-import * as FileNameUtils from '../../utils/FileNameUtils'
 
 export type ImplementationCompletenessStatus = 'complete' | 'partial' | 'unsupported'
 
@@ -480,76 +480,6 @@ async function resolveImplementationTarget (
     return {
         kind: 'unsupported',
         reason: 'No MATLAB class, method, or Abstract property found at the requested position.'
-    }
-}
-
-interface EligibleWorkspaceFilesResult {
-    keysToIndex: Set<string>
-    failedFiles: string[]
-    skippedFiles: string[]
-}
-
-function collectEligibleWorkspaceKeys (
-    wsState: WorkspaceIndexState,
-    config: Settings,
-    deps: ImplementationDependencies
-): EligibleWorkspaceFilesResult {
-    const keysToIndex = new Set<string>(wsState.eligibleFileKeys)
-    const extraOpenFailedByKey = new Map<string, string>()
-    const extraOpenSkippedByKey = new Map<string, string>()
-    const eligibleOpenOkKeys = new Set<string>()
-
-    for (const doc of deps.documentManager.all()) {
-        const canonicalDocUri = toCanonicalFileUri(doc.uri)
-        const docKey = canonicalFileKey(canonicalDocUri)
-        const isDiscovered = keysToIndex.has(docKey)
-        const isEligibleOpen = isDiscovered || (
-            (doc.languageId === 'matlab' || FileNameUtils.isMFile(canonicalDocUri)) &&
-            typeof deps.workspaceIndexer.isUriEligibleForWorkspace === 'function' &&
-            deps.workspaceIndexer.isUriEligibleForWorkspace(canonicalDocUri, config)
-        )
-        if (!isEligibleOpen) {
-            continue
-        }
-        keysToIndex.add(docKey)
-        const entry = deps.fileInfoIndex.getEntryByCanonicalKey(docKey)
-        const isCurrentVersion = entry != null &&
-            (entry.lifecycleState !== 'open' || entry.indexedOpenVersion === doc.version)
-        if (isCurrentVersion && entry.status === 'ok' && entry.codeInfo != null) {
-            eligibleOpenOkKeys.add(docKey)
-        } else if (isCurrentVersion && entry.status === 'skippedSizeLimit') {
-            extraOpenSkippedByKey.set(docKey, canonicalDocUri)
-        } else {
-            extraOpenFailedByKey.set(docKey, canonicalDocUri)
-        }
-    }
-
-    const mergedSkippedByKey = new Map<string, string>()
-    for (const u of wsState.skippedFiles) {
-        const k = canonicalFileKey(u)
-        if (!eligibleOpenOkKeys.has(k) && !extraOpenFailedByKey.has(k)) {
-            mergedSkippedByKey.set(k, toCanonicalFileUri(u))
-        }
-    }
-    for (const [k, u] of extraOpenSkippedByKey.entries()) {
-        mergedSkippedByKey.set(k, u)
-    }
-
-    const mergedFailedByKey = new Map<string, string>()
-    for (const u of wsState.failedFiles) {
-        const k = canonicalFileKey(u)
-        if (!eligibleOpenOkKeys.has(k) && !mergedSkippedByKey.has(k)) {
-            mergedFailedByKey.set(k, toCanonicalFileUri(u))
-        }
-    }
-    for (const [k, u] of extraOpenFailedByKey.entries()) {
-        mergedFailedByKey.set(k, u)
-    }
-
-    return {
-        keysToIndex,
-        failedFiles: Array.from(mergedFailedByKey.values()).sort(),
-        skippedFiles: Array.from(mergedSkippedByKey.values()).sort()
     }
 }
 

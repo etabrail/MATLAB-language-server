@@ -29,6 +29,7 @@ import LintingSupportProvider from './providers/linting/LintingSupportProvider'
 import ExecuteCommandProvider, { MatlabLSCommands } from './providers/lspCommands/ExecuteCommandProvider'
 import NavigationSupportProvider from './providers/navigation/NavigationSupportProvider'
 import ImplementationProvider from './providers/navigation/ImplementationProvider'
+import FieldPathProvider, { FieldPathUsagesParams } from './providers/navigation/FieldPathProvider'
 import SafeDeleteProvider, { SafeDeleteParams } from './providers/refactoring/SafeDeleteProvider'
 import MutationPlanManager, {
     SyncAfterWorkspaceMutationParams,
@@ -152,6 +153,17 @@ export async function startServer (): Promise<void> {
         externalClassMetadataProvider,
         renameEnvironmentService
     )
+    const fieldPathProvider = new FieldPathProvider({
+        matlabLifecycleManager,
+        fileInfoIndex,
+        indexer,
+        documentIndexer,
+        pathResolver,
+        workspaceIndexer,
+        pathSynchronizer,
+        externalMetadataProvider: externalClassMetadataProvider,
+        renameEnvProvider: renameEnvironmentService
+    })
     const documentManager: TextDocuments<TextDocument> = new TextDocuments(TextDocument)
     const mutationPlanManager = new MutationPlanManager({
         fileInfoIndex,
@@ -311,6 +323,10 @@ export async function startServer (): Promise<void> {
                     matlabDefinition: {
                         version: 1,
                         supportsDefinitionStatus: true
+                    },
+                    matlabFieldPaths: {
+                        version: 1,
+                        supportsFieldPathStatus: true
                     }
                 }
             }
@@ -613,6 +629,10 @@ export async function startServer (): Promise<void> {
 
     connection.onRequest('matlab/referencesWithStatus', async (params: ReferenceParams) => {
         return await navigationSupportProvider.handleReferencesWithStatusRequest(params, documentManager)
+    })
+
+    connection.onRequest('matlab/fieldPathUsagesWithStatus', async (params: FieldPathUsagesParams) => {
+        return await fieldPathProvider.handleFieldPathUsagesWithStatusRequest(params, documentManager)
     })
 
     connection.onDocumentSymbol(async params => {

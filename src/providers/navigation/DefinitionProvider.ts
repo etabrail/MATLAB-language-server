@@ -17,9 +17,7 @@ import FileInfoIndex, {
     FileIndexEntry,
     FunctionOrUnboundIdentifier,
     FunctionParentScope,
-    Identifier,
     MatlabClassdefInfo,
-    MatlabClassInfo,
     MatlabCodeInfo,
     MatlabFunctionInfo,
     MatlabFunctionScopeInfo,
@@ -30,7 +28,6 @@ import DocumentIndexer from '../../indexing/DocumentIndexer'
 import Indexer from '../../indexing/Indexer'
 import WorkspaceIndexer from '../../indexing/WorkspaceIndexer'
 import {
-    ExternalClassMetadata,
     ExternalClassMetadataProvider
 } from '../../indexing/ClassHierarchyIndex'
 import {
@@ -41,6 +38,8 @@ import {
     parseEventDeclarations,
     parsePersistentDeclarations,
     parseScopeImports,
+    readDottedIdentifierAt,
+    readIdentifierAt,
     recoverClassRefMember,
     recoverDottedChainAt,
     RecoveredDottedChain,
@@ -50,8 +49,20 @@ import {
     splitClassRefComponents
 } from '../../indexing/MatlabSourceRecovery'
 import {
+    extractSingleAssignmentConstructorExpr,
+    getImportAmbiguityForAlias,
+    getOwnOrInheritedVariableScope,
+    getRootBodyAssignments,
+    getSourceIndexForEntry,
+    hasNestedMutationOfVar,
+    hasScopeDynamicTaint,
+    resolveClassByName as resolveSharedClassByName,
+    ResolvedClassHandle,
+    resolveStaticReceiverClass as resolveSharedStaticReceiverClass,
+    StaticReceiverScopeContext
+} from '../../indexing/StaticReceiverTypeResolver'
+import {
     analyzeFileMetaClassReferences,
-    parseArgumentsBlockTypes,
     parseTypedProperties
 } from '../../indexing/DynamicDispatchAnalyzer'
 import { findOpenDocumentByUri } from '../../indexing/CrossFileReferenceEngine'
@@ -70,7 +81,6 @@ import {
     getAssociatedClassdefUriFromClassFolder,
     isPathWithinFolder,
     joinNormalizedPath,
-    normalizeMatlabSourceText,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../../utils/CanonicalUriUtils'
@@ -122,40 +132,7 @@ export interface DefinitionDependencies {
     readonly renameEnvProvider?: RenameEnvironmentProvider
 }
 
-interface ScopedVisitContext {
-    readonly scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo
-    readonly scopeKey: string
-    readonly importTable: ScopeImportTable
-    readonly parentFunctionScopes: readonly MatlabFunctionScopeInfo[]
-    readonly parentImportTables: readonly ScopeImportTable[]
-}
-
-type ResolvedClassHandle =
-    | {
-        readonly kind: 'workspace_class'
-        readonly canonicalKey: string
-        readonly uri: string
-        readonly qualifiedName: string
-        readonly codeInfo: MatlabCodeInfo
-        readonly classInfo: MatlabClassInfo
-        readonly classdefInfo: MatlabClassdefInfo
-        readonly sourceIndex: SourceIndex | null
-    }
-    | {
-        readonly kind: 'external_class'
-        readonly qualifiedName: string
-        readonly uri?: string
-        readonly fsPath?: string
-        readonly metadata: ExternalClassMetadata | null
-    }
-    | {
-        readonly kind: 'ambiguous'
-        readonly reason: string
-        readonly candidates: DefinitionCandidateInfo[]
-    }
-    | {
-        readonly kind: 'not_found'
-    }
+type ScopedVisitContext = StaticReceiverScopeContext
 
 type ResolvedMemberOutcome =
     | {
@@ -184,13 +161,6 @@ const MATLAB_CONTROL_KEYWORDS = new Set([
     'for', 'function', 'global', 'if', 'otherwise', 'parfor', 'persistent',
     'return', 'spmd', 'switch', 'try', 'while'
 ])
-const SCOPE_TAINT_BUILTINS = new Set(['eval', 'evalc', 'evalin', 'assignin', 'run'])
-const BUILTIN_PRIMITIVE_TYPES = new Set([
-    'double', 'single', 'logical', 'char', 'string', 'cell', 'struct',
-    'table', 'timetable', 'datetime', 'duration', 'calendarduration',
-    'categorical', 'function_handle', 'int8', 'uint8', 'int16', 'uint16',
-    'int32', 'uint32', 'int64', 'uint64', 'numeric'
-])
 
 function getGlobalScopeOf (scope: FunctionParentScope): MatlabGlobalScopeInfo {
     if (scope instanceof MatlabGlobalScopeInfo) {
@@ -201,85 +171,6 @@ function getGlobalScopeOf (scope: FunctionParentScope): MatlabGlobalScopeInfo {
 
 function getScopeUri (scope: FunctionParentScope): string {
     return getGlobalScopeOf(scope).codeInfo.uri
-}
-
-function getImportAmbiguityForAlias (
-    activeImports: ActiveImportsSnapshot | null | undefined,
-    alias: string
-): readonly string[] {
-    if (activeImports == null) {
-        return []
-    }
-    if (activeImports.hasGlobalAmbiguity !== undefined || activeImports.ambiguousAliases !== undefined) {
-        const globalReasons = activeImports.hasGlobalAmbiguity === true
-            ? (activeImports.globalAmbiguityReasons ?? activeImports.ambiguityReasons)
-            : []
-        const aliasReasons = activeImports.ambiguousAliases?.get(alias) ?? []
-        if (globalReasons.length === 0) {
-            return aliasReasons
-        }
-        if (aliasReasons.length === 0) {
-            return globalReasons
-        }
-        return [...globalReasons, ...aliasReasons]
-    }
-    return activeImports.isAmbiguous ? activeImports.ambiguityReasons : []
-}
-
-function findFunctionHeaderEndOffset (
-    sourceIndex: SourceIndex,
-    scope: MatlabFunctionScopeInfo
-): number {
-    const text = sourceIndex.text
-    const nameEnd = sourceIndex.positionToOffset(scope.declarationNameId.range.end)
-    const wsAfterName = skipHorizontalWhitespaceAndContinuations(text, nameEnd)
-    if (!wsAfterName.unterminatedContinuation && text[wsAfterName.offset] === '(') {
-        const afterParen = skipBalancedParens(text, wsAfterName.offset)
-        if (afterParen >= 0) {
-            return afterParen
-        }
-    }
-    return nameEnd
-}
-
-function getRootBodyAssignments (
-    varName: string,
-    scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
-    sourceIndex: SourceIndex | null
-): readonly Identifier[] {
-    const varInfo = scope.variables.get(varName)
-    if (varInfo == null) {
-        return []
-    }
-    const headerEndOffset = (scope instanceof MatlabFunctionScopeInfo && sourceIndex != null)
-        ? findFunctionHeaderEndOffset(sourceIndex, scope)
-        : null
-    return varInfo.definitions.filter(def => {
-        if (def.components.length !== 1) {
-            return false
-        }
-        if (scope instanceof MatlabFunctionScopeInfo) {
-            if (headerEndOffset != null && sourceIndex != null) {
-                if (sourceIndex.positionToOffset(def.range.start) < headerEndOffset) {
-                    return false
-                }
-            } else if (def.range.start.line === scope.range.start.line) {
-                return false
-            }
-            if (scope.argumentsBlocks.some(b => isPositionWithinRange(def.range.start, b))) {
-                return false
-            }
-        }
-        return true
-    })
-}
-
-function hasRootBodyAssignment (
-    varName: string,
-    scope: MatlabFunctionScopeInfo,
-    sourceIndex: SourceIndex | null
-): boolean {
-    return getRootBodyAssignments(varName, scope, sourceIndex).length > 0
 }
 
 /**
@@ -658,45 +549,6 @@ function definitionResultsMatch (a: DefinitionWithStatusResult, b: DefinitionWit
     return true
 }
 
-function getDirectPresumedClassInstanceName (functionScope: MatlabFunctionScopeInfo): string | null {
-    const fnInfo = functionScope.functionInfo
-    if (fnInfo.isMethod && !fnInfo.isStaticMethod) {
-        if (fnInfo.isConstructor) {
-            const [firstOut] = functionScope.outputArgs
-            return firstOut ?? null
-        }
-        const [firstIn] = functionScope.inputArgs
-        return firstIn ?? null
-    }
-    return null
-}
-
-function functionScopeHasShadowingDeclaration (
-    scope: MatlabFunctionScopeInfo,
-    firstComponentName: string,
-    checkForGlobals: boolean
-): boolean {
-    return scope.inputArgs.has(firstComponentName) ||
-        scope.outputArgs.has(firstComponentName) ||
-        (checkForGlobals && scope.globals.has(firstComponentName))
-}
-
-function getSourceIndexForEntry (
-    entry: Readonly<FileIndexEntry> | undefined,
-    documentManager?: TextDocuments<TextDocument>
-): SourceIndex | null {
-    if (entry?.normalizedSourceText != null) {
-        return new SourceIndex(entry.normalizedSourceText)
-    }
-    if (entry != null && documentManager != null) {
-        const openDoc = findOpenDocumentByUri(documentManager, entry.uri)
-        if (openDoc != null) {
-            return new SourceIndex(normalizeMatlabSourceText(openDoc.getText()))
-        }
-    }
-    return null
-}
-
 function deduplicateLocations (locations: readonly Location[]): Location[] {
     const seen = new Set<string>()
     const result: Location[] = []
@@ -831,63 +683,6 @@ function getClassdefDeclarationLocation (classdefInfo: MatlabClassdefInfo): Loca
     )
 }
 
-function readIdentifierAt (text: string, offset: number): { name: string, endOffset: number } | null {
-    if (offset < 0 || offset >= text.length || !IDENT_START_RE.test(text[offset])) {
-        return null
-    }
-    let end = offset + 1
-    while (end < text.length && IDENT_CONT_RE.test(text[end])) {
-        end += 1
-    }
-    return { name: text.slice(offset, end), endOffset: end }
-}
-
-function readDottedIdentifierAt (
-    sourceIndex: SourceIndex,
-    startOffset: number
-): { qualifiedName: string, components: NamedRange[], endOffset: number } | null {
-    const text = sourceIndex.text
-    const first = readIdentifierAt(text, startOffset)
-    if (first == null) {
-        return null
-    }
-    const components: NamedRange[] = [{
-        name: first.name,
-        range: sourceIndex.rangeFromOffsets(startOffset, first.endOffset)
-    }]
-    let cur = first.endOffset
-
-    while (cur < text.length) {
-        const wsDot = skipHorizontalWhitespaceAndContinuations(text, cur)
-        if (wsDot.unterminatedContinuation || text[wsDot.offset] !== '.') {
-            break
-        }
-        // Do not consume `...` continuation as a dot operator
-        if (text.startsWith('...', wsDot.offset)) {
-            break
-        }
-        const wsNext = skipHorizontalWhitespaceAndContinuations(text, wsDot.offset + 1)
-        if (wsNext.unterminatedContinuation) {
-            break
-        }
-        const next = readIdentifierAt(text, wsNext.offset)
-        if (next == null) {
-            break
-        }
-        components.push({
-            name: next.name,
-            range: sourceIndex.rangeFromOffsets(wsNext.offset, next.endOffset)
-        })
-        cur = next.endOffset
-    }
-
-    return {
-        qualifiedName: components.map(c => c.name).join('.'),
-        components,
-        endOffset: cur
-    }
-}
-
 function skipBalancedParens (text: string, openOffset: number): number {
     if (text[openOffset] !== '(') {
         return -1
@@ -949,42 +744,6 @@ function skipBalancedParens (text: string, openOffset: number): number {
     return -1
 }
 
-function hasNestedMutationOfVar (fnScope: MatlabFunctionScopeInfo, varName: string): boolean {
-    for (const nestedInfo of fnScope.functionScopes.values()) {
-        const nestedScope = nestedInfo.functionScopeInfo
-        if (nestedScope == null) {
-            continue
-        }
-        if (functionScopeHasShadowingDeclaration(nestedScope, varName, true)) {
-            continue
-        }
-        const nestedVar = nestedScope.variables.get(varName)
-        if (nestedVar != null && nestedVar.definitions.length > 0) {
-            return true
-        }
-        if (hasNestedMutationOfVar(nestedScope, varName)) {
-            return true
-        }
-    }
-    return false
-}
-
-function hasScopeDynamicTaint (scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo): boolean {
-    for (const builtinName of SCOPE_TAINT_BUILTINS) {
-        if (scope.functionOrUnboundReferences.has(builtinName)) {
-            return true
-        }
-    }
-    if (scope instanceof MatlabFunctionScopeInfo) {
-        for (const nested of scope.functionScopes.values()) {
-            if (nested.functionScopeInfo != null && hasScopeDynamicTaint(nested.functionScopeInfo)) {
-                return true
-            }
-        }
-    }
-    return false
-}
-
 function hasEnclosingVariableBinding (
     name: string,
     ctx: ScopedVisitContext,
@@ -1019,35 +778,6 @@ function hasEnclosingVariableBinding (
         }
     }
     return false
-}
-
-function getOwnOrInheritedVariableScope (
-    varName: string,
-    ctx: ScopedVisitContext,
-    sourceIndex: SourceIndex | null
-): MatlabGlobalScopeInfo | MatlabFunctionScopeInfo {
-    if (ctx.scope instanceof MatlabGlobalScopeInfo) {
-        return ctx.scope
-    }
-    let owner: MatlabFunctionScopeInfo = ctx.scope
-    for (let i = ctx.parentFunctionScopes.length - 1; i >= 0; i--) {
-        if (functionScopeHasShadowingDeclaration(owner, varName, true)) {
-            break
-        }
-        if (sourceIndex != null && parsePersistentDeclarations(sourceIndex, owner).has(varName)) {
-            break
-        }
-        const parentScope = ctx.parentFunctionScopes[i]
-        if (
-            parentScope.variables.has(varName) ||
-            parentScope.inputArgs.has(varName) ||
-            parentScope.outputArgs.has(varName) ||
-            parentScope.globals.has(varName)
-        ) {
-            owner = parentScope
-        }
-    }
-    return owner
 }
 
 interface SuperclassDispatchSite {
@@ -1093,7 +823,7 @@ function inspectSuperclassDispatchAtPosition (
     if (!wsAfter.unterminatedContinuation && text[wsAfter.offset] === '@') {
         const wsAfterAt = skipHorizontalWhitespaceAndContinuations(text, wsAfter.offset + 1)
         if (!wsAfterAt.unterminatedContinuation) {
-            const superDotted = readDottedIdentifierAt(sourceIndex, wsAfterAt.offset)
+            const superDotted = readDottedIdentifierAt(sourceIndex, wsAfterAt.offset, { mode: 'prefix' })
             if (superDotted != null) {
                 return {
                     methodName: idAtCursor.name,
@@ -1161,7 +891,7 @@ function inspectSuperclassDispatchAtPosition (
         return null
     }
 
-    const superDotted = readDottedIdentifierAt(sourceIndex, chainStart)
+    const superDotted = readDottedIdentifierAt(sourceIndex, chainStart, { mode: 'prefix' })
     if (superDotted == null) {
         return null
     }
@@ -1177,127 +907,6 @@ function inspectSuperclassDispatchAtPosition (
         superClassComponents: superDotted.components,
         cursorTarget: 'superclass',
         selectedSuperComponentIndex: selectedSuperIdx
-    }
-}
-
-/**
- * Extracts a single unambiguous local constructor RHS class expression if `varName`
- * is assigned exactly once as a root variable (`varName = ClassName(...)` or `varName = ClassName;`)
- * in `scope`, with no nested mutations, no parameter/global/persistent binding, and no `eval`/`run` taint.
- */
-function extractSingleAssignmentConstructorExpr (
-    varName: string,
-    scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
-    sourceIndex: SourceIndex | null
-): { expr: string, sitePosition: Position } | null {
-    if (sourceIndex == null) {
-        return null
-    }
-    if (hasScopeDynamicTaint(scope)) {
-        return null
-    }
-    if (scope.globals.has(varName)) {
-        return null
-    }
-    if (scope instanceof MatlabFunctionScopeInfo) {
-        if (scope.inputArgs.has(varName)) {
-            return null
-        }
-        if (parsePersistentDeclarations(sourceIndex, scope).has(varName)) {
-            return null
-        }
-        if (hasNestedMutationOfVar(scope, varName)) {
-            return null
-        }
-    }
-
-    const varInfo = scope.variables.get(varName)
-    if (varInfo == null) {
-        return null
-    }
-
-    // Root assignments (`obj = ...`) have components.length === 1;
-    // ignore function header output-arg placeholder if any (`function obj = foo()`),
-    // using header-end offset so compact one-line bodies (`function obj = Foo(), obj = Bar(); end`) are caught.
-    const rootDefs = getRootBodyAssignments(varName, scope, sourceIndex)
-
-    if (rootDefs.length !== 1) {
-        return null
-    }
-
-    const singleDef = rootDefs[0]
-    const text = sourceIndex.text
-    const defStart = sourceIndex.positionToOffset(singleDef.range.start)
-    const defEnd = sourceIndex.positionToOffset(singleDef.range.end)
-
-    // Ensure `varName` is NOT inside a multi-output LHS `[varName, b] = ...`
-    let prev = defStart - 1
-    while (prev >= 0 && (text[prev] === ' ' || text[prev] === '\t')) {
-        prev -= 1
-    }
-    if (prev >= 0 && (text[prev] === '[' || text[prev] === ',')) {
-        return null
-    }
-
-    const wsEq = skipHorizontalWhitespaceAndContinuations(text, defEnd)
-    if (wsEq.unterminatedContinuation || text[wsEq.offset] !== '=' || text[wsEq.offset + 1] === '=') {
-        return null
-    }
-
-    const wsRhs = skipHorizontalWhitespaceAndContinuations(text, wsEq.offset + 1)
-    if (wsRhs.unterminatedContinuation) {
-        return null
-    }
-
-    const rhsDotted = readDottedIdentifierAt(sourceIndex, wsRhs.offset)
-    if (rhsDotted == null) {
-        return null
-    }
-
-    // Verify RHS is either `DottedClass(...)` or bare `DottedClass` with no chained operators/calls
-    let afterRhs = rhsDotted.endOffset
-    const wsAfterName = skipHorizontalWhitespaceAndContinuations(text, afterRhs)
-    if (wsAfterName.unterminatedContinuation) {
-        return null
-    }
-    if (text[wsAfterName.offset] === '(') {
-        const afterParen = skipBalancedParens(text, wsAfterName.offset)
-        if (afterParen < 0) {
-            return null
-        }
-        afterRhs = afterParen
-    } else {
-        afterRhs = wsAfterName.offset
-    }
-
-    const wsTerm = skipHorizontalWhitespaceAndContinuations(text, afterRhs)
-    if (wsTerm.unterminatedContinuation) {
-        return null
-    }
-    const termCh = text[wsTerm.offset]
-    if (
-        wsTerm.offset < text.length &&
-        termCh !== ';' &&
-        termCh !== ',' &&
-        termCh !== '\n' &&
-        termCh !== '%'
-    ) {
-        return null
-    }
-
-    // First component of RHS must not be shadowed by a variable in this scope
-    const rhsFirst = rhsDotted.components[0].name
-    if (
-        scope.variables.has(rhsFirst) ||
-        scope.globals.has(rhsFirst) ||
-        (scope instanceof MatlabFunctionScopeInfo && (scope.inputArgs.has(rhsFirst) || scope.outputArgs.has(rhsFirst)))
-    ) {
-        return null
-    }
-
-    return {
-        expr: rhsDotted.qualifiedName,
-        sitePosition: singleDef.range.start
     }
 }
 
@@ -1628,150 +1237,23 @@ class DefinitionProvider {
         // =====================================================================
         // Helper: Resolve a class name -> workspace_class | external_class | ambiguous | not_found
         // =====================================================================
+        const classResolutionDeps = {
+            fileInfoIndex: this.deps.fileInfoIndex,
+            pathResolver: this.deps.pathResolver,
+            documentManager,
+            externalMetadataProvider: this.deps.externalMetadataProvider,
+            pathEpoch,
+            isUriInWorkspace,
+            ensureFileIndexed,
+            resolvePrivateFile,
+            resolveExpressionFile
+        }
         const resolveClassByName = async (
             rawClassName: string,
             contextUri: string,
             activeImports?: ActiveImportsSnapshot
         ): Promise<ResolvedClassHandle> => {
-            if (BUILTIN_PRIMITIVE_TYPES.has(rawClassName.toLowerCase())) {
-                return {
-                    kind: 'external_class',
-                    qualifiedName: rawClassName,
-                    metadata: null
-                }
-            }
-            const rawParts = rawClassName.split('.')
-            const aliasAmbiguityReasons = getImportAmbiguityForAlias(activeImports, rawParts[0])
-            if (aliasAmbiguityReasons.length > 0) {
-                return {
-                    kind: 'ambiguous',
-                    reason: `Ambiguous import prevents resolving class "${rawClassName}": ${aliasAmbiguityReasons.join('; ')}`,
-                    candidates: []
-                }
-            }
-            const tryResolveSingleClassExpr = async (expr: string): Promise<Exclude<ResolvedClassHandle, { kind: 'ambiguous' }>> => {
-                // 1. Bare name in enclosing private/ folder (e.g., private/HelperClass.m)
-                if (!expr.includes('.')) {
-                    const privateUri = await resolvePrivateFile(expr, contextUri)
-                    if (privateUri != null && isUriInWorkspace(privateUri)) {
-                        const entry = await ensureFileIndexed(privateUri)
-                        const ci = entry?.status === 'ok' ? entry.codeInfo : undefined
-                        const classScope = ci?.globalScopeInfo.classScope
-                        const classdefInfo = classScope?.classdefInfo
-                        if (ci != null && classScope != null && classdefInfo != null) {
-                            const pkg = ci.package
-                            const qName = pkg.length > 0 ? `${pkg}.${classdefInfo.declarationNameId.name}` : classdefInfo.declarationNameId.name
-                            return {
-                                kind: 'workspace_class',
-                                canonicalKey: canonicalFileKey(ci.uri),
-                                uri: ci.uri,
-                                qualifiedName: qName,
-                                codeInfo: ci,
-                                classInfo: classScope,
-                                classdefInfo,
-                                sourceIndex: getSourceIndexForEntry(entry, documentManager)
-                            }
-                        }
-                    }
-                }
-
-                // 2. PathResolver lookup
-                const pathRes = await resolveExpressionFile(expr, contextUri)
-                if (pathRes.status === 'resolved') {
-                    if (isUriInWorkspace(pathRes.uri) && FileNameUtils.isMFile(pathRes.fsPath)) {
-                        const entry = await ensureFileIndexed(pathRes.uri)
-                        const ci = entry?.status === 'ok' ? entry.codeInfo : undefined
-                        const classScope = ci?.globalScopeInfo.classScope
-                        const classdefInfo = classScope?.classdefInfo
-                        if (ci != null && classScope != null && classdefInfo != null) {
-                            const pkg = ci.package
-                            const qName = pkg.length > 0 ? `${pkg}.${classdefInfo.declarationNameId.name}` : classdefInfo.declarationNameId.name
-                            return {
-                                kind: 'workspace_class',
-                                canonicalKey: canonicalFileKey(ci.uri),
-                                uri: ci.uri,
-                                qualifiedName: qName,
-                                codeInfo: ci,
-                                classInfo: classScope,
-                                classdefInfo,
-                                sourceIndex: getSourceIndexForEntry(entry, documentManager)
-                            }
-                        }
-                        return { kind: 'not_found' }
-                    }
-
-                    // Outside workspace (MATLAB toolbox / external path): query MVM metadata to verify it's a class
-                    if (this.deps.externalMetadataProvider != null) {
-                        const metaRes = await this.deps.externalMetadataProvider.getMetadata(expr, pathEpoch)
-                        if (metaRes.status === 'ok') {
-                            return {
-                                kind: 'external_class',
-                                qualifiedName: metaRes.metadata.name,
-                                uri: pathRes.uri,
-                                fsPath: pathRes.fsPath,
-                                metadata: metaRes.metadata
-                            }
-                        }
-                    }
-                    return { kind: 'not_found' }
-                }
-
-                // 3. Built-in / MVM-only external class (e.g., handle, RandStream, matlab.unittest.TestCase)
-                if (this.deps.externalMetadataProvider != null) {
-                    const metaRes = await this.deps.externalMetadataProvider.getMetadata(expr, pathEpoch)
-                    if (metaRes.status === 'ok') {
-                        return {
-                            kind: 'external_class',
-                            qualifiedName: metaRes.metadata.name,
-                            metadata: metaRes.metadata
-                        }
-                    }
-                }
-
-                return { kind: 'not_found' }
-            }
-
-            // Build candidate expressions honoring MATLAB import semantics:
-            // Exact import wins exclusively (no fallback); multiple matching wildcard imports are ambiguous.
-            if (activeImports != null) {
-                const exact = activeImports.exactByAlias.get(rawParts[0])
-                if (exact != null) {
-                    const expanded = rawParts.length > 1 ? `${exact}.${rawParts.slice(1).join('.')}` : exact
-                    return await tryResolveSingleClassExpr(expanded)
-                }
-
-                if (activeImports.wildcardPrefixes.length > 0) {
-                    const wildcardHits: Array<Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' }>> = []
-                    const seenHitKeys = new Set<string>()
-                    for (const prefix of activeImports.wildcardPrefixes) {
-                        const cand = `${prefix}.${rawClassName}`
-                        const hit = await tryResolveSingleClassExpr(cand)
-                        if (hit.kind === 'workspace_class' || hit.kind === 'external_class') {
-                            const hitKey = hit.kind === 'workspace_class' ? hit.canonicalKey : `ext:${hit.qualifiedName}`
-                            if (!seenHitKeys.has(hitKey)) {
-                                seenHitKeys.add(hitKey)
-                                wildcardHits.push(hit)
-                            }
-                        }
-                    }
-                    if (wildcardHits.length === 1) {
-                        return wildcardHits[0]
-                    }
-                    if (wildcardHits.length > 1) {
-                        return {
-                            kind: 'ambiguous',
-                            reason: `Multiple wildcard imports match class "${rawClassName}": ${wildcardHits.map(h => h.qualifiedName).join(', ')}.`,
-                            candidates: wildcardHits.map(h => ({
-                                label: h.qualifiedName,
-                                uri: h.uri,
-                                range: h.kind === 'workspace_class' ? h.classdefInfo.declarationNameId.range : undefined
-                            }))
-                        }
-                    }
-                }
-            }
-
-            return await tryResolveSingleClassExpr(rawClassName)
+            return await resolveSharedClassByName(rawClassName, contextUri, activeImports, classResolutionDeps)
         }
 
         // =====================================================================
@@ -2278,56 +1760,15 @@ class DefinitionProvider {
             varName: string,
             ctx: ScopedVisitContext
         ): Promise<ResolvedClassHandle> => {
-            const ownerScope = getOwnOrInheritedVariableScope(varName, ctx, sourceIndex)
-
-            // 1. Self-receiver (`obj` in non-static class method or constructor)
-            //    Fail closed if `obj` is reassigned at root in body, mutated by a nested function, or scope is dynamically tainted.
-            if (ownerScope instanceof MatlabFunctionScopeInfo) {
-                const selfName = getDirectPresumedClassInstanceName(ownerScope)
-                if (
-                    selfName != null &&
-                    selfName === varName &&
-                    codeInfo.associatedClassInfo?.classdefInfo != null &&
-                    !hasScopeDynamicTaint(ownerScope) &&
-                    !hasNestedMutationOfVar(ownerScope, varName) &&
-                    !hasRootBodyAssignment(varName, ownerScope, sourceIndex)
-                ) {
-                    const assocClassdef = codeInfo.associatedClassInfo.classdefInfo
-                    const assocUri = assocClassdef.parentScope.codeInfo.uri
-                    const assocEntry = this.deps.fileInfoIndex.getEntry(assocUri)
-                    const pkg = assocClassdef.parentScope.codeInfo.package
-                    const qName = pkg.length > 0 ? `${pkg}.${assocClassdef.declarationNameId.name}` : assocClassdef.declarationNameId.name
-                    return {
-                        kind: 'workspace_class',
-                        canonicalKey: canonicalFileKey(assocUri),
-                        uri: assocUri,
-                        qualifiedName: qName,
-                        codeInfo: assocClassdef.parentScope.codeInfo,
-                        classInfo: codeInfo.associatedClassInfo,
-                        classdefInfo: assocClassdef,
-                        sourceIndex: getSourceIndexForEntry(assocEntry, documentManager)
-                    }
-                }
-
-                // 2. Explicit `arguments` block type (already checks non-reassignment and non-nested-mutation)
-                if (sourceIndex != null && !hasScopeDynamicTaint(ownerScope)) {
-                    const argTypes = parseArgumentsBlockTypes(sourceIndex, ownerScope)
-                    const declaredType = argTypes.get(varName)
-                    if (declaredType != null) {
-                        const ownerCtx = ownedScopes.find(s => s.scope === ownerScope) ?? ctx
-                        return await resolveClassByName(declaredType, canonicalUri, ownerCtx.importTable.getScopeImports())
-                    }
-                }
-            }
-
-            // 3. Untainted single-assignment local constructor call (`obj = MyClass(...)`)
-            const ctorAssign = extractSingleAssignmentConstructorExpr(varName, ownerScope, sourceIndex)
-            if (ctorAssign != null) {
-                const ownerCtx = ownedScopes.find(s => s.scope === ownerScope) ?? ctx
-                return await resolveClassByName(ctorAssign.expr, canonicalUri, ownerCtx.importTable.getScopeImports())
-            }
-
-            return { kind: 'not_found' }
+            return await resolveSharedStaticReceiverClass(
+                varName,
+                ctx,
+                codeInfo,
+                canonicalUri,
+                sourceIndex,
+                ownedScopes,
+                classResolutionDeps
+            )
         }
 
         // =====================================================================
