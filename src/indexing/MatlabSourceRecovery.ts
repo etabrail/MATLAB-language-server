@@ -840,6 +840,12 @@ export type ScopeImportEvent =
         readonly position: Position
         readonly reason: string
         readonly isInherited?: boolean
+        /**
+         * When set, this ambiguity applies specifically to references starting with `alias`
+         * (e.g. conflicting exact imports for `alias` or exact-import vs direct-nested-function
+         * collision on `alias`), rather than poisoning unrelated symbols in the scope.
+         */
+        readonly alias?: string
     }
 
 export interface ActiveImportsSnapshot {
@@ -847,14 +853,24 @@ export interface ActiveImportsSnapshot {
     readonly wildcardPrefixes: readonly string[]
     readonly isAmbiguous: boolean
     readonly ambiguityReasons: readonly string[]
+    readonly hasGlobalAmbiguity?: boolean
+    readonly globalAmbiguityReasons?: readonly string[]
+    readonly ambiguousAliases?: ReadonlyMap<string, readonly string[]>
 }
 
 export class ScopeImportTable {
     readonly events: readonly ScopeImportEvent[]
     readonly hasAnyImportOrAmbiguity: boolean
     readonly hasOwnAmbiguity: boolean
+    readonly hasGlobalAmbiguity: boolean
+    readonly hasOwnGlobalAmbiguity: boolean
     private readonly physicalImportItems: readonly ImportStatementItem[]
     private readonly ownExactByAlias: ReadonlyMap<string, string>
+    private readonly ownWildcardPrefixes: readonly string[]
+    private readonly ownGlobalAmbiguityReasons: readonly string[]
+    private readonly globalAmbiguityReasons: readonly string[]
+    private readonly ownAmbiguousAliases: ReadonlyMap<string, readonly string[]>
+    private readonly effectiveAmbiguousAliases: ReadonlyMap<string, readonly string[]>
     private readonly effectiveExactItems: readonly ExactImportStatementItem[]
     private readonly effectiveWildcardItems: readonly WildcardImportStatementItem[]
     private readonly scopeSnapshot: ActiveImportsSnapshot
@@ -875,21 +891,51 @@ export class ScopeImportTable {
         const inheritedWildcardItems: WildcardImportStatementItem[] = []
         const inheritedWildcardPrefixSet = new Set<string>()
         const ambiguityReasons: string[] = []
+        const ownGlobalAmbiguityReasons: string[] = []
+        const globalAmbiguityReasons: string[] = []
+        const ownAmbiguousAliases = new Map<string, string[]>()
+        const inheritedAmbiguousAliases = new Map<string, string[]>()
         const physicalItems: ImportStatementItem[] = []
         let hasOwnAmbiguity = false
+
+        const pushUnique = (list: string[], reason: string): void => {
+            if (!list.includes(reason)) {
+                list.push(reason)
+            }
+        }
 
         const pushAmbiguity = (reason: string, isOwn: boolean): void => {
             if (isOwn) {
                 hasOwnAmbiguity = true
             }
-            if (!ambiguityReasons.includes(reason)) {
-                ambiguityReasons.push(reason)
+            pushUnique(ambiguityReasons, reason)
+        }
+
+        const pushAliasAmbiguity = (map: Map<string, string[]>, alias: string, reason: string): void => {
+            const list = map.get(alias)
+            if (list != null) {
+                pushUnique(list, reason)
+            } else {
+                map.set(alias, [reason])
             }
         }
 
         for (const event of this.events) {
             if (event.kind === 'ambiguous') {
-                pushAmbiguity(event.reason, event.isInherited !== true)
+                const isOwn = event.isInherited !== true
+                pushAmbiguity(event.reason, isOwn)
+                if (event.alias != null) {
+                    pushAliasAmbiguity(
+                        isOwn ? ownAmbiguousAliases : inheritedAmbiguousAliases,
+                        event.alias,
+                        event.reason
+                    )
+                } else {
+                    pushUnique(globalAmbiguityReasons, event.reason)
+                    if (isOwn) {
+                        pushUnique(ownGlobalAmbiguityReasons, event.reason)
+                    }
+                }
                 continue
             }
 
@@ -901,14 +947,18 @@ export class ScopeImportTable {
                     if (item.isInherited) {
                         const existing = inheritedExactItemsByAlias.get(item.alias)
                         if (existing != null && existing.qualifiedName !== item.qualifiedName) {
-                            pushAmbiguity(`Conflicting inherited exact imports for alias "${item.alias}".`, false)
+                            const msg = `Conflicting inherited exact imports for alias "${item.alias}".`
+                            pushAmbiguity(msg, false)
+                            pushAliasAmbiguity(inheritedAmbiguousAliases, item.alias, msg)
                         } else if (existing == null) {
                             inheritedExactItemsByAlias.set(item.alias, item)
                         }
                     } else {
                         const existing = ownExactItemsByAlias.get(item.alias)
                         if (existing != null && existing.qualifiedName !== item.qualifiedName) {
-                            pushAmbiguity(`Conflicting exact imports for alias "${item.alias}" in the same scope.`, true)
+                            const msg = `Conflicting exact imports for alias "${item.alias}" in the same scope.`
+                            pushAmbiguity(msg, true)
+                            pushAliasAmbiguity(ownAmbiguousAliases, item.alias, msg)
                         } else if (existing == null) {
                             ownExactItemsByAlias.set(item.alias, item)
                         }
@@ -927,6 +977,17 @@ export class ScopeImportTable {
                     }
                 }
             }
+        }
+
+        const effectiveAmbiguousAliases = new Map<string, readonly string[]>()
+        for (const [alias, reasons] of inheritedAmbiguousAliases.entries()) {
+            // An inner non-conflicting own exact import for the same alias overrides an inherited conflict
+            if (!ownExactItemsByAlias.has(alias)) {
+                effectiveAmbiguousAliases.set(alias, reasons)
+            }
+        }
+        for (const [alias, reasons] of ownAmbiguousAliases.entries()) {
+            effectiveAmbiguousAliases.set(alias, reasons)
         }
 
         const effectiveExactMap = new Map<string, ExactImportStatementItem>(inheritedExactItemsByAlias)
@@ -955,15 +1016,25 @@ export class ScopeImportTable {
         }
 
         this.hasOwnAmbiguity = hasOwnAmbiguity
+        this.hasGlobalAmbiguity = globalAmbiguityReasons.length > 0
+        this.hasOwnGlobalAmbiguity = ownGlobalAmbiguityReasons.length > 0
         this.physicalImportItems = physicalItems
         this.ownExactByAlias = ownExactByAlias
+        this.ownWildcardPrefixes = ownWildcardItems.map(item => item.prefix)
+        this.ownGlobalAmbiguityReasons = ownGlobalAmbiguityReasons
+        this.globalAmbiguityReasons = globalAmbiguityReasons
+        this.ownAmbiguousAliases = ownAmbiguousAliases
+        this.effectiveAmbiguousAliases = effectiveAmbiguousAliases
         this.effectiveExactItems = effectiveExactItems
         this.effectiveWildcardItems = effectiveWildcardItems
         this.scopeSnapshot = {
             exactByAlias,
             wildcardPrefixes,
             isAmbiguous: ambiguityReasons.length > 0,
-            ambiguityReasons
+            ambiguityReasons,
+            hasGlobalAmbiguity: this.hasGlobalAmbiguity,
+            globalAmbiguityReasons: this.globalAmbiguityReasons,
+            ambiguousAliases: this.effectiveAmbiguousAliases
         }
     }
 
@@ -990,6 +1061,59 @@ export class ScopeImportTable {
      */
     getOwnExactByAlias (): ReadonlyMap<string, string> {
         return this.ownExactByAlias
+    }
+
+    /**
+     * Returns wildcard prefixes declared directly in this scope (excluding inherited ones).
+     */
+    getOwnWildcardPrefixes (): readonly string[] {
+        return this.ownWildcardPrefixes
+    }
+
+    /**
+     * Returns ambiguity reasons declared directly in this scope that affect `alias`
+     * (own global/dynamic/conditional import ambiguities plus own exact-import conflicts for `alias`).
+     */
+    getOwnAmbiguityForAlias (alias: string): readonly string[] {
+        const aliasReasons = this.ownAmbiguousAliases.get(alias)
+        if (this.ownGlobalAmbiguityReasons.length === 0) {
+            return aliasReasons ?? []
+        }
+        if (aliasReasons == null || aliasReasons.length === 0) {
+            return this.ownGlobalAmbiguityReasons
+        }
+        return [...this.ownGlobalAmbiguityReasons, ...aliasReasons]
+    }
+
+    /**
+     * Returns effective ambiguity reasons (own + inherited) that affect `alias`.
+     * Conflicting exact imports for an unrelated alias do NOT block `alias`.
+     */
+    getAmbiguityForAlias (alias: string): readonly string[] {
+        const aliasReasons = this.effectiveAmbiguousAliases.get(alias)
+        if (this.globalAmbiguityReasons.length === 0) {
+            return aliasReasons ?? []
+        }
+        if (aliasReasons == null || aliasReasons.length === 0) {
+            return this.globalAmbiguityReasons
+        }
+        return [...this.globalAmbiguityReasons, ...aliasReasons]
+    }
+
+    /**
+     * Returns effective global (non-alias-specific) ambiguity reasons (e.g., dynamic/conditional
+     * imports or `clear import`) for child nested-function inheritance.
+     */
+    getGlobalAmbiguityReasons (): readonly string[] {
+        return this.globalAmbiguityReasons
+    }
+
+    /**
+     * Returns effective alias-specific ambiguity reasons (keyed by alias) for child nested-function
+     * inheritance so alias conflicts never get promoted to global scope ambiguity.
+     */
+    getEffectiveAmbiguousAliases (): ReadonlyMap<string, readonly string[]> {
+        return this.effectiveAmbiguousAliases
     }
 
     /**
@@ -1364,15 +1488,26 @@ export function parseScopeImports (
 
     // Inherit enclosing function's EFFECTIVE whole-body import winners (not raw overridden
     // events) into nested functions without manufacturing physical editable statements.
+    // Keep global ambiguities global and alias-specific conflicts scoped to their alias!
     if (parentImports?.hasAnyImportOrAmbiguity === true && scope instanceof MatlabFunctionScopeInfo) {
-        const parentSnapshot = parentImports.getScopeImports()
-        for (const reason of parentSnapshot.ambiguityReasons) {
+        for (const reason of parentImports.getGlobalAmbiguityReasons()) {
             events.push({
                 kind: 'ambiguous',
                 position: scope.range.start,
                 reason,
                 isInherited: true
             })
+        }
+        for (const [alias, reasons] of parentImports.getEffectiveAmbiguousAliases().entries()) {
+            for (const reason of reasons) {
+                events.push({
+                    kind: 'ambiguous',
+                    position: scope.range.start,
+                    reason,
+                    isInherited: true,
+                    alias
+                })
+            }
         }
 
         const inheritedItems: ImportStatementItem[] = [
@@ -1641,7 +1776,8 @@ export function parseScopeImports (
                     events.push({
                         kind: 'ambiguous',
                         position: event.position,
-                        reason: `Explicit import "${item.qualifiedName}" conflicts with nested function "${item.alias}" in the same scope.`
+                        reason: `Explicit import "${item.qualifiedName}" conflicts with nested function "${item.alias}" in the same scope.`,
+                        alias: item.alias
                     })
                 }
             }

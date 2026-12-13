@@ -626,7 +626,7 @@ export default class WorkspaceIndexer {
             isPathWithinFolder(classDefFolder, root)
         )
 
-        if (options?.insidePendingMutation === true) {
+        if (options?.insidePendingMutation === true || options?.doNotJoinActiveWorkspaceScan === true) {
             const existing = this.activeSiblingFolderTasks.get(folderKey)
             if (existing != null && existing.kind === 'standalone') {
                 return existing.promise

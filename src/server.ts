@@ -2,6 +2,7 @@
 
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import {
+    DefinitionParams,
     DidChangeWatchedFilesNotification,
     DidChangeWatchedFilesRegistrationOptions,
     ImplementationParams,
@@ -290,6 +291,10 @@ export async function startServer (): Promise<void> {
                         supportsRenameStatus: true,
                         supportsFreshnessValidation: true,
                         supportsMutationBarrier: true
+                    },
+                    matlabDefinition: {
+                        version: 1,
+                        supportsDefinitionStatus: true
                     }
                 }
             }
@@ -563,6 +568,10 @@ export async function startServer (): Promise<void> {
     /** --------------------  NAVIGATION SUPPORT   -------------------- **/
     connection.onDefinition(async params => {
         return await navigationSupportProvider.handleDefinitionRequest(params, documentManager)
+    })
+
+    connection.onRequest('matlab/definitionWithStatus', async (params: DefinitionParams) => {
+        return await navigationSupportProvider.handleDefinitionWithStatusRequest(params, documentManager)
     })
 
     connection.onImplementation(async params => {

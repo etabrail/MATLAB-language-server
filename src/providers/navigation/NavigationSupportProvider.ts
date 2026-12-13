@@ -25,7 +25,6 @@ import Logger from '../../logging/Logger'
 import { RequestType, reportTelemetry } from '../../indexing/SymbolSearchService'
 import {
     findCrossFileReferences,
-    findOpenDocumentByUri,
     ReferencesWithStatusResult
 } from '../../indexing/CrossFileReferenceEngine'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
@@ -37,11 +36,14 @@ import PathResolver from './PathResolver'
 import { ExternalClassMetadataProvider } from '../../indexing/ClassHierarchyIndex'
 import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
 import NotificationService, { Notification } from '../../notifications/NotificationService'
-import * as SymbolSearchService from '../../indexing/SymbolSearchService'
-import { canonicalFileKey } from '../../utils/CanonicalUriUtils'
+import { parseEventDeclarations, SourceIndex } from '../../indexing/MatlabSourceRecovery'
+import { canonicalFileKey, normalizeMatlabSourceText } from '../../utils/CanonicalUriUtils'
 import { DocumentUri } from 'vscode-languageserver-types'
+import DefinitionProvider, { DefinitionWithStatusResult } from './DefinitionProvider'
 
 class NavigationSupportProvider {
+    private readonly definitionProvider: DefinitionProvider
+
     constructor (
         protected matlabLifecycleManager: MatlabLifecycleManager,
         protected fileInfoIndex: FileInfoIndex,
@@ -52,41 +54,40 @@ class NavigationSupportProvider {
         protected pathSynchronizer?: PathSynchronizer,
         protected externalClassMetadataProvider?: ExternalClassMetadataProvider,
         protected renameEnvProvider?: RenameEnvironmentProvider
-    ) {}
+    ) {
+        this.definitionProvider = new DefinitionProvider({
+            matlabLifecycleManager,
+            fileInfoIndex,
+            indexer,
+            documentIndexer,
+            pathResolver,
+            workspaceIndexer,
+            pathSynchronizer,
+            externalMetadataProvider: externalClassMetadataProvider,
+            renameEnvProvider
+        })
+    }
 
     /**
-     * Handles standard LSP `textDocument/definition` requests, preserving existing
-     * graceful empty-array behavior when MATLAB or the document is unavailable.
+     * Handles standard LSP `textDocument/definition` requests via Wave 7 semantic resolution,
+     * preserving graceful empty-array behavior when MATLAB or the document is unavailable.
      */
     async handleDefinitionRequest (
         params: DefinitionParams,
         documentManager: TextDocuments<TextDocument>
     ): Promise<Location[]> {
-        const matlabConnection = await this.matlabLifecycleManager.getMatlabConnection(true)
-        if (matlabConnection == null) {
-            LifecycleNotificationHelper.notifyMatlabRequirement()
-            reportTelemetry(RequestType.Definition, ActionErrorConditions.MatlabUnavailable)
-            return []
-        }
+        return await this.definitionProvider.handleDefinitionRequest(params, documentManager)
+    }
 
-        const uri = params.textDocument.uri
-        const textDocument = findOpenDocumentByUri(documentManager, uri)
-        if (textDocument == null) {
-            reportTelemetry(RequestType.Definition, 'No document')
-            return []
-        }
-
-        await this.documentIndexer.ensureDocumentIndexIsUpdated(textDocument)
-
-        return await SymbolSearchService.findDefinitions(
-            textDocument.uri,
-            params.position,
-            this.fileInfoIndex,
-            documentManager,
-            this.pathResolver,
-            this.indexer,
-            RequestType.Definition
-        )
+    /**
+     * Handles custom `matlab/definitionWithStatus` requests returning structured resolution
+     * status (`resolved | external | ambiguous | unsupported | not_found`) and external metadata.
+     */
+    async handleDefinitionWithStatusRequest (
+        params: DefinitionParams,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<DefinitionWithStatusResult> {
+        return await this.definitionProvider.handleDefinitionWithStatusRequest(params, documentManager)
     }
 
     /**
@@ -241,8 +242,12 @@ class NavigationSupportProvider {
 
         this._sendSectionRangesForHighlighting(codeInfo, uri)
 
+        const entry = this.fileInfoIndex.getEntry(uri)
+        const sourceText = entry?.normalizedSourceText ?? normalizeMatlabSourceText(textDocument.getText())
+        const sourceIndex = sourceText.length > 0 ? new SourceIndex(sourceText) : null
+
         if (hierarchicalDocumentSymbolSupport) {
-            return this._createHierarchicalDocumentSymbols(codeInfo)
+            return this._createHierarchicalDocumentSymbols(codeInfo, sourceIndex)
         }
 
         // Result symbols in document
@@ -263,6 +268,11 @@ class NavigationSupportProvider {
 
             classInfo.enumerations.forEach(enumInfo => pushSymbol(enumInfo.name, SymbolKind.EnumMember, enumInfo.range))
             classInfo.properties.forEach(propInfo => pushSymbol(propInfo.name, SymbolKind.Property, propInfo.range))
+            if (sourceIndex != null && classdef.eventsBlocks.length > 0) {
+                parseEventDeclarations(sourceIndex, classdef).forEach(eventInfo => {
+                    pushSymbol(eventInfo.name, SymbolKind.Event, eventInfo.range)
+                })
+            }
             classdef.methodsBlocks.forEach(blockInfo => pushSymbol(blockInfo.name, SymbolKind.Method, blockInfo.range))
             classdef.enumerationsBlocks.forEach(blockInfo => pushSymbol(blockInfo.name, SymbolKind.EnumMember, blockInfo.range))
             classdef.propertiesBlocks.forEach(blockInfo => pushSymbol(blockInfo.name, SymbolKind.Property, blockInfo.range))
@@ -295,7 +305,7 @@ class NavigationSupportProvider {
         return result
     }
 
-    private _createHierarchicalDocumentSymbols (codeInfo: MatlabCodeInfo): DocumentSymbol[] {
+    private _createHierarchicalDocumentSymbols (codeInfo: MatlabCodeInfo, sourceIndex: SourceIndex | null = null): DocumentSymbol[] {
         const result: DocumentSymbol[] = []
 
         const classdef: MatlabClassdefInfo | undefined = codeInfo.globalScopeInfo.classScope?.classdefInfo
@@ -309,6 +319,11 @@ class NavigationSupportProvider {
             classInfo.properties.forEach(propInfo => children.push(
                 DocumentSymbol.create(propInfo.name, undefined, SymbolKind.Property, propInfo.range, propInfo.range)
             ))
+            if (sourceIndex != null && classdef.eventsBlocks.length > 0) {
+                parseEventDeclarations(sourceIndex, classdef).forEach(eventInfo => children.push(
+                    DocumentSymbol.create(eventInfo.name, undefined, SymbolKind.Event, eventInfo.range, eventInfo.range)
+                ))
+            }
             classdef.methodsBlocks.forEach(blockInfo => children.push(
                 DocumentSymbol.create(blockInfo.name, undefined, SymbolKind.Method, blockInfo.range, blockInfo.range)
             ))

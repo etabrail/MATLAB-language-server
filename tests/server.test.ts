@@ -754,4 +754,50 @@ describe('server lifecycle and diagnostics orchestration', () => {
         capturedMvm.emit(IMVM.Events.stateChange, MatlabMVMConnectionState.DISCONNECTED)
         assert.strictEqual(invalidateExtMetaSpy.calledTwice, true)
     })
+
+    it('advertises experimental.matlabDefinition and routes matlab/definitionWithStatus (Wave 7)', async () => {
+        const lsp = createMockLspConnection()
+        ClientConnection._setConnection(lsp.connection)
+
+        const mockDefResult = {
+            locations: [],
+            status: 'not_found' as const,
+            reason: 'Not found'
+        }
+        const defWithStatusStub = sinon.stub(
+            NavigationSupportProvider.prototype,
+            'handleDefinitionWithStatusRequest'
+        ).resolves(mockDefResult)
+        const defStub = sinon.stub(
+            NavigationSupportProvider.prototype,
+            'handleDefinitionRequest'
+        ).resolves([])
+
+        await startServer()
+
+        const initResult = lsp.triggerInitialize({
+            workspace: { workspaceFolders: true, configuration: true }
+        })
+        assert.strictEqual(initResult.capabilities.definitionProvider, true)
+        assert.deepStrictEqual(initResult.capabilities.experimental?.matlabDefinition, {
+            version: 1,
+            supportsDefinitionStatus: true
+        })
+
+        const customReqCall = lsp.connection.onRequest.getCalls()
+            .find((call: any) => call.args[0] === 'matlab/definitionWithStatus')
+        assert.ok(customReqCall != null, 'Expected matlab/definitionWithStatus handler to be registered')
+
+        const defParams = {
+            textDocument: { uri: 'file:///C:/repo/caller.m' },
+            position: { line: 1, character: 10 }
+        }
+        const customRes = await customReqCall.args[1](defParams)
+        assert.deepStrictEqual(customRes, mockDefResult)
+        assert.strictEqual(defWithStatusStub.calledOnce, true)
+
+        const onDefHandler = lsp.connection.onDefinition.firstCall.args[0]
+        await onDefHandler(defParams)
+        assert.strictEqual(defStub.calledOnce, true)
+    })
 })

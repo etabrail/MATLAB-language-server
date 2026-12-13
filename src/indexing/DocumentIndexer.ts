@@ -34,6 +34,11 @@ export interface ClassSiblingCoordinationOptions {
      * (e.g. close-to-disk reindexing) and MUST NEVER await activeIndexPromise.
      */
     readonly insidePendingMutation?: boolean
+    /**
+     * When true, index only the targeted @Class folder via a standalone sibling task
+     * without joining an active full-workspace scan (used by on-demand definition requests).
+     */
+    readonly doNotJoinActiveWorkspaceScan?: boolean
 }
 
 export type ClassSiblingCoordinator = (
@@ -51,6 +56,7 @@ export default class DocumentIndexer {
     private readonly pendingTimers = new Map<string, NodeJS.Timeout>()
     private readonly pendingUpdates = new Map<string, PendingDocumentUpdate>()
     private readonly latestOpenUpdates = new Map<string, PendingDocumentUpdate>()
+    private readonly parseTasks = new Map<string, Promise<void>>()
     private readonly indexingTasks = new Map<string, Promise<void>>()
     private readonly closeReindexTasks = new Map<string, Promise<IndexSingleResult>>()
     private onIndexed?: (uri: string) => void
@@ -178,12 +184,30 @@ export default class DocumentIndexer {
      * Always parses the exact TextDocument paired with its IndexWriteToken.
      */
     private startIndexingDocument (update: PendingDocumentUpdate): Promise<void> {
+        return this.startIndexingDocumentTasks(update).fullTask
+    }
+
+    /**
+     * Starts indexing immediately, or queues parsing behind the current parse task for the same
+     * canonical key. Decouples document parse completion (`parseTask`) from post-parse `@Class`
+     * sibling coordination (`fullTask`) so targeted on-demand callers (e.g. `DefinitionProvider`)
+     * can flush dirty open buffers without blocking on an active full-workspace scan.
+     */
+    private startIndexingDocumentTasks (update: PendingDocumentUpdate): { parseTask: Promise<void>, fullTask: Promise<void> } {
         const canonicalKey = canonicalFileKey(update.textDocument.uri)
-        const previousIndexingTask = this.indexingTasks.get(canonicalKey)
+        const previousParseTask = this.parseTasks.get(canonicalKey)
 
-        const runIndex = async (): Promise<void> => {
+        const runParse = async (): Promise<void> => {
             await this.indexer.indexDocument(update.textDocument, update.token)
+        }
 
+        const parseTask = previousParseTask == null
+            ? runParse()
+            : previousParseTask.then(runParse, runParse)
+
+        this.trackParseTaskForKey(canonicalKey, parseTask)
+
+        const runPostParse = async (): Promise<void> => {
             const entry = this.fileInfoIndex.getEntry(update.textDocument.uri)
             if (entry?.status === 'ok' && entry.codeInfo?.classDefFolder != null && this.classSiblingCoordinator != null) {
                 try {
@@ -206,12 +230,20 @@ export default class DocumentIndexer {
             this.onIndexed?.(update.textDocument.uri)
         }
 
-        const indexingTask = previousIndexingTask == null
-            ? runIndex()
-            : previousIndexingTask.then(runIndex, runIndex)
+        const fullTask = parseTask.then(runPostParse, runPostParse)
+        this.trackTaskForKey(canonicalKey, fullTask)
+        return { parseTask, fullTask }
+    }
 
-        this.trackTaskForKey(canonicalKey, indexingTask)
-        return indexingTask
+    private trackParseTaskForKey (canonicalKey: string, task: Promise<void>): void {
+        this.parseTasks.set(canonicalKey, task)
+
+        const clearParseTask = (): void => {
+            if (this.parseTasks.get(canonicalKey) === task) {
+                this.parseTasks.delete(canonicalKey)
+            }
+        }
+        void task.then(clearParseTask, clearParseTask)
     }
 
     private trackTaskForKey (canonicalKey: string, task: Promise<void>): void {
@@ -255,14 +287,31 @@ export default class DocumentIndexer {
      * paired TextDocument.
      *
      * Returns true if the latest open version reached a terminal indexed status,
-     * or false if indexing could not complete (e.g. MVM unavailable).
+     * or false if indexing could not complete (e.g. MVM unavailable or document closed).
      */
     async ensureDocumentIndexIsUpdated (textDocument: TextDocument): Promise<boolean> {
+        return await this.flushDocument(textDocument, false)
+    }
+
+    /**
+     * Ensures that textDocument's open-buffer AST parse reaches a terminal indexed state
+     * WITHOUT awaiting post-parse `@Class` sibling coordination (which may join an active
+     * full-workspace scan). Used by targeted on-demand operations (`DefinitionProvider`)
+     * that manage `@Class` sibling indexing explicitly via non-joining standalone tasks.
+     */
+    async ensureDocumentParsed (textDocument: TextDocument): Promise<boolean> {
+        return await this.flushDocument(textDocument, true)
+    }
+
+    private async flushDocument (textDocument: TextDocument, parseOnly: boolean): Promise<boolean> {
         const canonicalKey = canonicalFileKey(textDocument.uri)
+        const initialOpen = this.latestOpenUpdates.get(canonicalKey)
         let attemptedUnavailableDoc: TextDocument | null = null
 
         for (let pass = 0; pass < MAX_FLUSH_PASSES; pass++) {
-            const activeTask = this.indexingTasks.get(canonicalKey)
+            const activeTask = parseOnly
+                ? this.parseTasks.get(canonicalKey)
+                : this.indexingTasks.get(canonicalKey)
             if (activeTask != null) {
                 await activeTask
                 continue
@@ -271,43 +320,94 @@ export default class DocumentIndexer {
             const pendingUpdate = this.pendingUpdates.get(canonicalKey)
             if (pendingUpdate != null) {
                 this.clearPendingForKey(canonicalKey)
-                await this.startIndexingDocument(pendingUpdate)
+                if (parseOnly) {
+                    await this.startIndexingDocumentTasks(pendingUpdate).parseTask
+                } else {
+                    await this.startIndexingDocument(pendingUpdate)
+                }
                 continue
             }
 
             const latestOpen = this.latestOpenUpdates.get(canonicalKey)
-            const targetDoc = (latestOpen != null && latestOpen.textDocument.version >= textDocument.version)
-                ? latestOpen.textDocument
-                : textDocument
+            const existingEntry = this.fileInfoIndex.getEntry(textDocument.uri)
 
-            if (this.isDocumentIndexedAtVersion(targetDoc)) {
-                return true
+            // Whenever a live open session exists in `latestOpenUpdates`, ALWAYS use its
+            // authoritative document/token regardless of version number (preventing a stale
+            // pre-close v5 flush from resurrecting over a reopened v1 document!).
+            if (latestOpen != null) {
+                const targetDoc = latestOpen.textDocument
+                if (this.isDocumentIndexedAtVersion(targetDoc)) {
+                    return true
+                }
+                if (attemptedUnavailableDoc === targetDoc) {
+                    return false
+                }
+                const token = (
+                    existingEntry != null &&
+                    existingEntry.generation === latestOpen.token.generation &&
+                    existingEntry.lifecycleState === 'open'
+                )
+                    ? latestOpen.token
+                    : this.fileInfoIndex.markDocumentOpen(targetDoc.uri, targetDoc.version)
+
+                const update: PendingDocumentUpdate = { token, textDocument: targetDoc }
+                this.latestOpenUpdates.set(canonicalKey, update)
+                attemptedUnavailableDoc = targetDoc
+                if (parseOnly) {
+                    await this.startIndexingDocumentTasks(update).parseTask
+                } else {
+                    await this.startIndexingDocument(update)
+                }
+                continue
             }
 
-            // Avoid spinning if MVM was unavailable on this exact document snapshot
-            if (attemptedUnavailableDoc === targetDoc) {
+            // No live open session: if the document closed (either before this flush started
+            // or while waiting), NEVER call markDocumentOpen() to resurrect the stale snapshot!
+            if (initialOpen != null || existingEntry?.lifecycleState === 'closed') {
                 return false
             }
 
-            const existingEntry = this.fileInfoIndex.getEntry(targetDoc.uri)
-            const token = (
-                latestOpen != null &&
-                latestOpen.textDocument === targetDoc &&
-                existingEntry != null &&
-                existingEntry.generation === latestOpen.token.generation &&
-                existingEntry.lifecycleState === 'open'
-            )
-                ? latestOpen.token
-                : this.fileInfoIndex.markDocumentOpen(targetDoc.uri, targetDoc.version)
+            // Direct flush call on a document that was never opened/closed through handleDocumentOpened
+            if (this.isDocumentIndexedAtVersion(textDocument)) {
+                return true
+            }
+            if (attemptedUnavailableDoc === textDocument) {
+                return false
+            }
 
-            const update: PendingDocumentUpdate = { token, textDocument: targetDoc }
+            const token = this.fileInfoIndex.markDocumentOpen(textDocument.uri, textDocument.version)
+            const update: PendingDocumentUpdate = { token, textDocument }
             this.latestOpenUpdates.set(canonicalKey, update)
-            attemptedUnavailableDoc = targetDoc
-            await this.startIndexingDocument(update)
+            attemptedUnavailableDoc = textDocument
+            if (parseOnly) {
+                await this.startIndexingDocumentTasks(update).parseTask
+            } else {
+                await this.startIndexingDocument(update)
+            }
         }
 
-        const finalDoc = this.latestOpenUpdates.get(canonicalKey)?.textDocument ?? textDocument
-        return this.isDocumentIndexedAtVersion(finalDoc)
+        const finalOpen = this.latestOpenUpdates.get(canonicalKey)
+        if (finalOpen != null) {
+            return this.isDocumentIndexedAtVersion(finalOpen.textDocument)
+        }
+        if (initialOpen != null || this.fileInfoIndex.getEntry(textDocument.uri)?.lifecycleState === 'closed') {
+            return false
+        }
+        return this.isDocumentIndexedAtVersion(textDocument)
+    }
+
+    /**
+     * Flushes open-buffer parses for all open MATLAB documents without awaiting `@Class`
+     * sibling joins onto an active full-workspace scan.
+     */
+    async ensureAllOpenDocumentsParsed (openDocuments: TextDocument[]): Promise<boolean> {
+        const matlabDocs = openDocuments.filter(doc =>
+            doc.languageId === 'matlab' || FileNameUtils.isMFile(doc.uri)
+        )
+        const results = await Promise.all(matlabDocs.map(async doc => {
+            return await this.ensureDocumentParsed(doc)
+        }))
+        return results.every(Boolean)
     }
 
     /**

@@ -279,6 +279,44 @@ describe('NavigationSupportProvider', () => {
             const flat = await provider.handleDocumentSymbol(URI, documentManager, RequestType.DocumentSymbol, false)
             assert.ok(flat.some(s => s.name === 'abstractStep' && s.kind === SymbolKind.Method))
         })
+
+        it('emits SymbolKind.Event for classdef events declarations in hierarchical and flat document symbols (Wave 7)', async () => {
+            const eventSrc = [
+                'classdef Notifier < handle',
+                '    events',
+                '        DataReady',
+                '        StateChanged',
+                '    end',
+                'end'
+            ].join('\n')
+            const eventCodeInfo = createCodeInfo()
+            eventCodeInfo.hasClassInfo = true
+            eventCodeInfo.globalScope.classScope = {
+                declarationNameId: { name: 'Notifier', range: [0, 9, 0, 17] },
+                range: [0, 0, 5, 3],
+                isPublic: true,
+                baseClasses: [{ name: 'handle', range: [0, 20, 0, 26] }],
+                propertiesBlocks: [],
+                enumerationsBlocks: [],
+                methodsBlocks: [],
+                eventsBlocks: [{ name: 'events', range: [1, 4, 4, 7] }],
+                properties: [],
+                enumerations: [],
+                nestedScopes: []
+            }
+            fileInfoIndex.parseAndStoreCodeInfo(URI, eventCodeInfo, eventSrc)
+
+            const hierarchical = await provider.handleDocumentSymbol(URI, documentManager, RequestType.DocumentSymbol, true)
+            const classSym = hierarchical[0]
+            assert.ok(DocumentSymbol.is(classSym))
+            const eventSyms = classSym.children?.filter(c => c.kind === SymbolKind.Event) ?? []
+            assert.deepStrictEqual(eventSyms.map(e => e.name), ['DataReady', 'StateChanged'])
+            assert.deepStrictEqual(eventSyms[0].selectionRange, toRange([2, 8, 2, 17]))
+
+            const flat = await provider.handleDocumentSymbol(URI, documentManager, RequestType.DocumentSymbol, false)
+            const flatEvents = flat.filter(s => s.kind === SymbolKind.Event)
+            assert.deepStrictEqual(flatEvents.map(e => e.name), ['DataReady', 'StateChanged'])
+        })
     })
 
     describe('#handleDefOrRefRequest references', () => {
