@@ -44,6 +44,8 @@ import PathResolver from './providers/navigation/PathResolver'
 import Indexer from './indexing/Indexer'
 import RenameSymbolProvider from './providers/rename/RenameSymbolProvider'
 import HighlightSymbolProvider from './providers/highlighting/HighlightSymbolProvider'
+import HoverProvider from './providers/hover/HoverProvider'
+import { MvmExternalHelpProvider } from './providers/hover/MvmExternalHelpProvider'
 import SemanticTokensProvider, { SEMANTIC_TOKEN_TYPES, SEMANTIC_TOKEN_MODIFIERS, setupSemanticTokensRefresh } from './providers/semanticTokens/SemanticTokensProvider'
 import { RequestType } from './indexing/SymbolSearchService'
 import { cacheAndClearProxyEnvironmentVariables } from './utils/ProxyUtils'
@@ -115,6 +117,11 @@ export async function startServer (): Promise<void> {
         pathSynchronizer,
         pathResolver
     )
+    const externalHelpProvider = new MvmExternalHelpProvider(
+        mvm,
+        pathSynchronizer,
+        pathResolver
+    )
     const renameEnvironmentService = new MatlabRenameEnvironmentService(mvm, pathSynchronizer)
     const navigationSupportProvider = new NavigationSupportProvider(
         matlabLifecycleManager,
@@ -127,6 +134,13 @@ export async function startServer (): Promise<void> {
         externalClassMetadataProvider,
         renameEnvironmentService
     )
+    const hoverProvider = new HoverProvider({
+        matlabLifecycleManager,
+        mvm,
+        fileInfoIndex,
+        navigationSupportProvider,
+        externalHelpProvider
+    })
     const implementationProvider = new ImplementationProvider(
         matlabLifecycleManager,
         fileInfoIndex,
@@ -221,6 +235,7 @@ export async function startServer (): Promise<void> {
         } else if (state === MatlabMVMConnectionState.DISCONNECTED) {
             mutationPlanManager.clearAllPlans()
             externalClassMetadataProvider.invalidateCache()
+            externalHelpProvider.invalidateCache()
             renameEnvironmentService.invalidateSessionCache()
             workspaceIndexer.handleMatlabDisconnected()
         }
@@ -253,6 +268,7 @@ export async function startServer (): Promise<void> {
                     commands: Object.values(MatlabLSCommands)
                 },
                 foldingRangeProvider: true,
+                hoverProvider: true,
                 implementationProvider: true,
                 referencesProvider: true,
                 signatureHelpProvider: {
@@ -338,6 +354,7 @@ export async function startServer (): Promise<void> {
         connection.onDidChangeWatchedFiles(params => {
             pathResolver.invalidateCache()
             externalClassMetadataProvider.invalidateCache()
+            externalHelpProvider.invalidateCache()
             renameEnvironmentService.invalidatePathCache()
             void workspaceIndexer.handleDidChangeWatchedFiles(params)
         })
@@ -465,6 +482,7 @@ export async function startServer (): Promise<void> {
             version: params.document.version,
             text: params.document.getText()
         })
+        externalHelpProvider.invalidateCache()
         reportFileOpened(params.document)
         if (!supportsPullDiagnostics) {
             void lintingSupportProvider.lintDocument(params.document)
@@ -478,6 +496,7 @@ export async function startServer (): Promise<void> {
         pendingSyntheticOpenChanges.delete(params.document.uri)
         pathResolver.invalidateCache()
         externalClassMetadataProvider.invalidateCache()
+        externalHelpProvider.invalidateCache()
         renameEnvironmentService.invalidatePathCache()
         lintingSupportProvider.handleDocumentClosed(params.document, !supportsPullDiagnostics)
         void documentIndexer.handleDocumentClosed(params.document.uri)
@@ -487,6 +506,7 @@ export async function startServer (): Promise<void> {
     documentManager.onDidSave(params => {
         pathResolver.invalidateCache()
         externalClassMetadataProvider.invalidateCache()
+        externalHelpProvider.invalidateCache()
         renameEnvironmentService.invalidatePathCache()
         // Trigger any post-save operations
         if (mvm.isReady()) {
@@ -511,6 +531,7 @@ export async function startServer (): Promise<void> {
 
         pathResolver.invalidateCache()
         externalClassMetadataProvider.invalidateCache()
+        externalHelpProvider.invalidateCache()
         renameEnvironmentService.invalidatePathCache()
         lintingSupportProvider.notifyDocumentChanged(params.document)
         const isConnected = matlabLifecycleManager.isMatlabConnected()
@@ -566,6 +587,10 @@ export async function startServer (): Promise<void> {
     })
 
     /** --------------------  NAVIGATION SUPPORT   -------------------- **/
+    connection.onHover(async params => {
+        return await hoverProvider.handleHoverRequest(params, documentManager)
+    })
+
     connection.onDefinition(async params => {
         return await navigationSupportProvider.handleDefinitionRequest(params, documentManager)
     })

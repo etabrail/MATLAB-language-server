@@ -210,19 +210,25 @@ describe('NavigationSupportProvider', () => {
             assert.deepStrictEqual(child.selectionRange, toRange([1, 17, 1, 22]))
         })
 
-        it('nests classdef members and methods with declaration selection ranges', async () => {
-            fileInfoIndex.parseAndStoreCodeInfo(URI, createClassCodeInfo())
+        it('nests classdef members and methods with declaration selection ranges without block pseudo-symbols (Wave 8a)', async () => {
+            const classCodeInfo = createClassCodeInfo()
+            classCodeInfo.globalScope.classScope!.enumerationsBlocks = [{ name: 'enumeration', range: [3, 4, 3, 25] }]
+            classCodeInfo.globalScope.classScope!.enumerations = [{ name: 'Active', range: [3, 8, 3, 14], isPublic: true }]
+            classCodeInfo.sections = [{ name: 'Section 1', range: [0, 0, 10, 3], isExplicit: true }]
+            fileInfoIndex.parseAndStoreCodeInfo(URI, classCodeInfo)
 
+            const sendNotificationStub = NotificationService.sendNotification as sinon.SinonStub
+            sendNotificationStub.resetHistory()
             const symbols = await provider.handleDocumentSymbol(URI, documentManager, RequestType.DocumentSymbol, true)
 
-            assert.strictEqual(symbols.length, 1)
+            assert.strictEqual(symbols.length, 2)
             const classSymbol = symbols[0]
             assert.ok(DocumentSymbol.is(classSymbol))
             assert.strictEqual(classSymbol.name, 'Widget')
             assert.strictEqual(classSymbol.kind, SymbolKind.Class)
             assert.deepStrictEqual(classSymbol.range, toRange([0, 0, 10, 3]))
             assert.deepStrictEqual(classSymbol.selectionRange, toRange([0, 9, 0, 15]))
-            assert.deepStrictEqual(classSymbol.children?.map(child => child.name), ['Value', 'methods', 'properties', 'doWork'])
+            assert.deepStrictEqual(classSymbol.children?.map(child => child.name), ['Active', 'Value', 'doWork'])
 
             const method = classSymbol.children?.find(child => child.name === 'doWork')
             assert.ok(method != null)
@@ -230,6 +236,13 @@ describe('NavigationSupportProvider', () => {
             assert.deepStrictEqual(method.range, toRange([5, 0, 8, 3]))
             assert.deepStrictEqual(method.selectionRange, toRange([5, 13, 5, 19]))
             assert.deepStrictEqual(method.children?.map(child => child.name), ['nestedHelper'])
+
+            // Raw classdefInfo block metadata remains intact for non-symbol consumers
+            const storedClassdef = fileInfoIndex.getCodeInfo(URI)?.globalScopeInfo.classScope?.classdefInfo
+            assert.strictEqual(storedClassdef?.methodsBlocks.length, 1)
+            assert.strictEqual(storedClassdef?.propertiesBlocks.length, 1)
+            assert.strictEqual(storedClassdef?.enumerationsBlocks.length, 1)
+            assert.ok(sendNotificationStub.calledOnce)
         })
 
         it('preserves flat SymbolInformation results without hierarchical support', async () => {

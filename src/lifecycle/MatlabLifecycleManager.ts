@@ -113,6 +113,14 @@ export default class MatlabLifecycleManager {
     }
 
     /**
+     * Synchronously checks whether a MATLAB session is fully established without
+     * treating an in-progress `connectionPromise` startup as connected.
+     */
+    hasEstablishedMatlabSession (): boolean {
+        return this.matlabSession != null
+    }
+
+    /**
      * Gets the release of the currently connected MATLAB.
      *
      * @returns The MATLAB release (e.g. "R2023b") of the active session, or null if unknown

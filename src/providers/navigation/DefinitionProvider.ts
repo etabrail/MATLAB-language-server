@@ -4,6 +4,7 @@ import * as fs from 'fs/promises'
 import {
     DefinitionParams,
     ErrorCodes,
+    HoverParams,
     Location,
     LSPErrorCodes,
     Position,
@@ -1381,6 +1382,34 @@ class DefinitionProvider {
         }
 
         return await this.resolveDefinitionWithStatus(textDocument, params.position, documentManager)
+    }
+
+    /**
+     * Resolves definition status for passive `textDocument/hover` requests without
+     * launching MATLAB, showing lifecycle popups, or blocking on an in-progress startup.
+     */
+    async resolveDefinitionForHover (
+        params: HoverParams,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<DefinitionWithStatusResult | null> {
+        const lm = this.deps.matlabLifecycleManager
+        const hasSession = typeof lm.hasEstablishedMatlabSession === 'function'
+            ? lm.hasEstablishedMatlabSession()
+            : lm.isMatlabConnected()
+        if (!hasSession || !lm.isMatlabConnected()) {
+            return null
+        }
+        try {
+            const textDocument = findOpenDocumentByUri(documentManager, params.textDocument.uri)
+            if (textDocument == null) {
+                return null
+            }
+
+            return await this.resolveDefinitionWithStatus(textDocument, params.position, documentManager)
+        } catch (err) {
+            Logger.error(`Error resolving definition for hover: ${String(err)}`)
+            return null
+        }
     }
 
     private async resolveDefinitionWithStatus (

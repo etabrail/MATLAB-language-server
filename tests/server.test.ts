@@ -39,6 +39,8 @@ import NotificationService from '../src/notifications/NotificationService'
 import LintingSupportProvider from '../src/providers/linting/LintingSupportProvider'
 import NavigationSupportProvider from '../src/providers/navigation/NavigationSupportProvider'
 import ImplementationProvider from '../src/providers/navigation/ImplementationProvider'
+import HoverProvider from '../src/providers/hover/HoverProvider'
+import { MvmExternalHelpProvider } from '../src/providers/hover/MvmExternalHelpProvider'
 import { MvmExternalClassMetadataProvider } from '../src/indexing/ClassHierarchyIndex'
 import { MatlabLSCommands } from '../src/providers/lspCommands/ExecuteCommandProvider'
 import PathSynchronizer from '../src/lifecycle/PathSynchronizer'
@@ -120,6 +122,7 @@ function createMockLspConnection (): MockLspConnection {
             onCodeActionHandler = handler
         },
         onDefinition: sinon.stub(),
+        onHover: sinon.stub(),
         onImplementation: sinon.stub(),
         onReferences: sinon.stub(),
         onDocumentSymbol: sinon.stub(),
@@ -799,5 +802,46 @@ describe('server lifecycle and diagnostics orchestration', () => {
         const onDefHandler = lsp.connection.onDefinition.firstCall.args[0]
         await onDefHandler(defParams)
         assert.strictEqual(defStub.calledOnce, true)
+    })
+
+    it('advertises hoverProvider, routes connection.onHover, and invalidates externalHelpProvider across lifecycle (Wave 8)', async () => {
+        const lsp = createMockLspConnection()
+        ClientConnection._setConnection(lsp.connection)
+
+        const hoverStub = sinon.stub(HoverProvider.prototype, 'handleHoverRequest').resolves({
+            contents: { kind: 'markdown', value: '```matlab\nfunction foo()\n```' }
+        })
+        const invalidateStub = sinon.spy(MvmExternalHelpProvider.prototype, 'invalidateCache')
+
+        await startServer()
+
+        const initResult = lsp.triggerInitialize({
+            workspace: { workspaceFolders: true, configuration: true }
+        })
+        assert.strictEqual(initResult.capabilities.hoverProvider, true)
+        assert.strictEqual(lsp.connection.onHover.calledOnce, true)
+
+        await lsp.triggerInitialized()
+
+        const hoverParams = {
+            textDocument: { uri: 'file:///C:/repo/caller.m' },
+            position: { line: 0, character: 4 }
+        }
+        const onHoverHandler = lsp.connection.onHover.firstCall.args[0]
+        const hoverRes = await onHoverHandler(hoverParams)
+        assert.deepStrictEqual(hoverRes, {
+            contents: { kind: 'markdown', value: '```matlab\nfunction foo()\n```' }
+        })
+        assert.strictEqual(hoverStub.calledOnce, true)
+
+        const prevInvalidations = invalidateStub.callCount
+        lsp.openDocument('file:///C:/repo/caller.m', 'function caller()\nend', 1)
+        lsp.changeDocument('file:///C:/repo/caller.m', 'function caller()\nx = 1;\nend', 2)
+        lsp.saveDocument('file:///C:/repo/caller.m')
+        lsp.triggerWatchedFilesChanged({
+            changes: [{ uri: 'file:///C:/repo/caller.m', type: FileChangeType.Changed }]
+        })
+        lsp.closeDocument('file:///C:/repo/caller.m')
+        assert.ok(invalidateStub.callCount >= prevInvalidations + 5)
     })
 })

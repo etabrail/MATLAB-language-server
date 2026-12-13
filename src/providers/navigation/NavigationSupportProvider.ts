@@ -4,6 +4,7 @@ import {
     DefinitionParams,
     DocumentSymbol,
     ErrorCodes,
+    HoverParams,
     Location,
     LSPErrorCodes,
     Range,
@@ -88,6 +89,17 @@ class NavigationSupportProvider {
         documentManager: TextDocuments<TextDocument>
     ): Promise<DefinitionWithStatusResult> {
         return await this.definitionProvider.handleDefinitionWithStatusRequest(params, documentManager)
+    }
+
+    /**
+     * Resolves definition status for passive `textDocument/hover` requests without
+     * launching MATLAB or waiting on an in-progress startup.
+     */
+    async resolveDefinitionForHover (
+        params: HoverParams,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<DefinitionWithStatusResult | null> {
+        return await this.definitionProvider.resolveDefinitionForHover(params, documentManager)
     }
 
     /**
@@ -324,15 +336,6 @@ class NavigationSupportProvider {
                     DocumentSymbol.create(eventInfo.name, undefined, SymbolKind.Event, eventInfo.range, eventInfo.range)
                 ))
             }
-            classdef.methodsBlocks.forEach(blockInfo => children.push(
-                DocumentSymbol.create(blockInfo.name, undefined, SymbolKind.Method, blockInfo.range, blockInfo.range)
-            ))
-            classdef.enumerationsBlocks.forEach(blockInfo => children.push(
-                DocumentSymbol.create(blockInfo.name, undefined, SymbolKind.EnumMember, blockInfo.range, blockInfo.range)
-            ))
-            classdef.propertiesBlocks.forEach(blockInfo => children.push(
-                DocumentSymbol.create(blockInfo.name, undefined, SymbolKind.Property, blockInfo.range, blockInfo.range)
-            ))
             const fileKey = canonicalFileKey(codeInfo.uri)
             classInfo.functionScopes.forEach(functionInfo => {
                 const functionScopeInfo = functionInfo.functionScopeInfo
