@@ -66,6 +66,20 @@ Before constructing catalog nodes, symbol IDs, root IDs, child links, or logical
 
 The server never reconstructs missing evidence by rehashing current disk bytes or current buffer text during a query. Any entry lacking usable committed evidence is omitted completely (no symbols, no `sources` record), its canonical URI is added to `failedFiles`, remaining verified sources are preserved, and the response reports `status: "partial"` (including when no symbols remain). When an external `@Class` method file is excluded, a valid classdef prototype is preserved unlinked so all returned root and child IDs stay closed within `symbols`.
 
+## Attempt Ownership and Retry Policy (`matlab/querySymbols`)
+
+For `matlab/querySymbols`, the server (`SymbolQueryAnalysisSession`) is the sole owner of consistency retries across every custom scope (`file`, logical `@Class` expansion, `directory`, and `workspace`):
+
+- Serena sends at most one `matlab/querySymbols` wire request for any locally admitted remote query and omits `matlab/querySymbols` from `general.staleRequestSupport.retryOnContentModified`.
+- The server executes an initial analysis attempt and, when an invalidation signal occurs (closed-file indexing returns `stale` or the final snapshot/evidence freshness check fails), performs at most one fresh retry (two server attempts total).
+- Within each attempt, evidence capture, catalog execution, and final connection/freshness verification execute synchronously with no intervening `await`.
+- If the second server attempt is also invalidated, the server responds with `LSPErrorCodes.ContentModified` (`-32801`) and Serena maps that response directly to an explicit `partial` result preserving query metadata (`scope_kind`, `view`, `depth`) and a descriptive reason.
+- Other MATLAB custom methods retain their declared `retryOnContentModified` transport retries.
+
 ## Paired Release Verification
 
-Shared test vectors live in `tests/fixtures/matlab-source-revision-v4.json`. Before releasing either repository, rebuild the server bundle (`npm run package`) and execute the paired release gate from Serena (`scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>`), which validates both checkout SHAs and runs both the built-bundle stdio handshake and the real TypeScript producer-to-Python consumer contract tests with zero skips permitted.
+Shared test vectors live in `tests/fixtures/matlab-source-revision-v4.json`. Before releasing either repository, rebuild the server bundle (`npm run package`) and execute the paired release gate from Serena (`scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>`), which validates both checkout SHAs and runs all three required paired tests with zero skips permitted:
+
+1. Built-bundle stdio protocol handshake and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
+2. Real TypeScript catalog producer to Python adapter consumer contract (`test_runtime_matlab_real_catalog_producer_through_python_adapter`).
+3. Real stdio transport attempt-budget enforcement across stable, transient-stale, and persistent-invalidation scenarios (`test_runtime_matlab_query_symbols_attempt_budget`).

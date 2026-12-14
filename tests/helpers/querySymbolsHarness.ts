@@ -94,7 +94,7 @@ async function main (): Promise<void> {
 
     const documentIndexer = {
         ensureAllOpenDocumentsIndexed: async () => true,
-        ensureDocumentParsed: async () => {},
+        ensureDocumentParsed: async () => true,
         awaitCloseReindexForUris: async () => {}
     } as unknown as DocumentIndexer
 
@@ -117,7 +117,8 @@ async function main (): Promise<void> {
         getState: () => makeWsState(),
         getMutationEpoch: () => 0,
         getWorkspaceFolderUris: () => workspaceFolderUris,
-        getClassFolderErrorState: () => ({ status: 'ok' as const })
+        getClassFolderErrorState: () => ({ status: 'ok' as const }),
+        isUriEligibleForWorkspace: () => false
     } as unknown as WorkspaceIndexer
 
     const pathSynchronizer = {

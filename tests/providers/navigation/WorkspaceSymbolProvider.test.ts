@@ -293,7 +293,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
 
         documentIndexer = {
             ensureAllOpenDocumentsIndexed: sinon.stub().resolves(true),
-            ensureDocumentIndexed: sinon.stub().resolves(),
+            ensureDocumentParsed: sinon.stub().resolves(true),
             awaitCloseReindexForUris: sinon.stub().resolves()
         } as unknown as DocumentIndexer
 
@@ -318,7 +318,8 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             getClassFolderErrorState: sinon.stub().callsFake((dir: string) => {
                 const err = classFolderErrors.get(dir)
                 return err != null ? { status: 'error', error: err } : { status: 'ok' }
-            })
+            }),
+            isUriEligibleForWorkspace: sinon.stub().returns(false)
         } as unknown as WorkspaceIndexer
 
         pathSynchronizer = {
@@ -469,6 +470,16 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         }, documentManager)
         assert.strictEqual(nonAtClassLogical.status, 'complete')
         assert.strictEqual(nonAtClassLogical.matchedRootIds.length, 2)
+
+        // Single-file logical depth=0 on @Class classdef stays targeted and succeeds with indexWorkspace=false
+        const atClassLogicalDepthZero = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'file', uri: WIDGET_CLASS_URI },
+            selector: { kind: 'all', topLevelOnly: true },
+            view: 'logical',
+            depth: 0
+        }, documentManager)
+        assert.strictEqual(atClassLogicalDepthZero.status, 'complete')
+        assert.strictEqual(atClassLogicalDepthZero.matchedRootIds.length, 1)
 
         // Single-file logical overview with depth>0 on @Class classdef returns unsupported when indexWorkspace=false
         const atClassLogical = await provider.handleQuerySymbolsRequest({
@@ -755,7 +766,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
                 localIndex.markDocumentChanged(openUri, 2)
                 return false
             }),
-            ensureDocumentIndexed: sinon.stub().resolves(),
+            ensureDocumentParsed: sinon.stub().resolves(true),
             awaitCloseReindexForUris: sinon.stub().resolves()
         } as unknown as DocumentIndexer
 
@@ -798,5 +809,167 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         assert.ok(res.failedFiles.some(u => canonicalFileKey(u) === canonicalFileKey(openUri)))
         assert.ok(!res.symbols.some(s => canonicalFileKey(s.uri) === canonicalFileKey(openUri)))
         assert.ok(!res.sources.some(s => canonicalFileKey(s.uri) === canonicalFileKey(openUri)))
+    })
+
+    it('retries closed-file physical query once after transient stale preparation and returns current symbol and digest', async () => {
+        const targetUri = 'file:///repo/matlab/src/transientClosed.m'
+        const initialText = 'function oldFn()\n    x = 1;\nend\n'
+        const currentText = 'function freshFn()\n    x = 2;\nend\n'
+        const currentDigest = crypto.createHash('sha256').update(Buffer.from(currentText, 'utf8')).digest('hex')
+
+        storeClosedFixture(
+            targetUri,
+            createCodeInfo({}, [createRawFunction('oldFn', [0, 9, 0, 14], [0, 0, 2, 3])]),
+            initialText
+        )
+
+        const ensureClosedStub = indexer.ensureClosedFileIndexedFromDisk as sinon.SinonStub
+        ensureClosedStub.onFirstCall().resolves({ status: 'stale' })
+        ensureClosedStub.onSecondCall().callsFake(async () => {
+            storeClosedFixture(
+                targetUri,
+                createCodeInfo({}, [createRawFunction('freshFn', [0, 9, 0, 16], [0, 0, 2, 3])]),
+                currentText
+            )
+            return { status: 'ok' }
+        })
+
+        const res = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'file', uri: targetUri },
+            selector: { kind: 'all' },
+            view: 'physical',
+            depth: 0
+        }, documentManager)
+
+        assert.strictEqual(ensureClosedStub.callCount, 2)
+        assert.strictEqual(res.status, 'complete')
+        assert.deepStrictEqual(res.symbols.map(s => s.name), ['freshFn'])
+        assert.strictEqual(res.sources.length, 1)
+        assert.strictEqual(res.sources[0].lifecycleState, 'closed')
+        assert.strictEqual(res.sources[0].rawByteSha256, currentDigest)
+    })
+
+    it('throws ContentModified after two indexing attempts under persistent stale closed-file preparation', async () => {
+        const targetUri = 'file:///repo/matlab/src/persistentStale.m'
+        storeClosedFixture(
+            targetUri,
+            createCodeInfo({}, [createRawFunction('staleFn', [0, 9, 0, 16], [0, 0, 2, 3])]),
+            'function staleFn()\n    x = 1;\nend\n'
+        )
+
+        const ensureClosedStub = indexer.ensureClosedFileIndexedFromDisk as sinon.SinonStub
+        ensureClosedStub.resolves({ status: 'stale' })
+
+        await assert.rejects(
+            async () => {
+                await provider.handleQuerySymbolsRequest({
+                    scope: { kind: 'file', uri: targetUri },
+                    selector: { kind: 'all' },
+                    view: 'physical',
+                    depth: 0
+                }, documentManager)
+            },
+            (err: unknown) => {
+                assert.ok(err instanceof ResponseError)
+                assert.strictEqual(err.code, LSPErrorCodes.ContentModified)
+                return true
+            }
+        )
+
+        assert.strictEqual(ensureClosedStub.callCount, 2)
+    })
+
+    it('isolates attempt budgets across concurrent physical closed-file queries for different URIs', async () => {
+        const uriA = 'file:///repo/matlab/src/concurrentA.m'
+        const uriB = 'file:///repo/matlab/src/concurrentB.m'
+        const currentTextA = 'function alphaCurrent()\n    a = 10;\nend\n'
+        const currentTextB = 'function betaCurrent()\n    b = 20;\nend\n'
+        const digestA = crypto.createHash('sha256').update(Buffer.from(currentTextA, 'utf8')).digest('hex')
+        const digestB = crypto.createHash('sha256').update(Buffer.from(currentTextB, 'utf8')).digest('hex')
+
+        storeClosedFixture(
+            uriA,
+            createCodeInfo({}, [createRawFunction('alphaOld', [0, 9, 0, 17], [0, 0, 2, 3])]),
+            'function alphaOld()\n    a = 1;\nend\n'
+        )
+        storeClosedFixture(
+            uriB,
+            createCodeInfo({}, [createRawFunction('betaOld', [0, 9, 0, 16], [0, 0, 2, 3])]),
+            'function betaOld()\n    b = 2;\nend\n'
+        )
+
+        let releaseFirstA!: () => void
+        let releaseFirstB!: () => void
+        const firstGateA = new Promise<void>(resolve => { releaseFirstA = resolve })
+        const firstGateB = new Promise<void>(resolve => { releaseFirstB = resolve })
+
+        let resolveStartedA!: () => void
+        let resolveStartedB!: () => void
+        const startedA = new Promise<void>(resolve => { resolveStartedA = resolve })
+        const startedB = new Promise<void>(resolve => { resolveStartedB = resolve })
+
+        const callsByUri = new Map<string, number>()
+        const ensureClosedStub = indexer.ensureClosedFileIndexedFromDisk as sinon.SinonStub
+        ensureClosedStub.callsFake(async (uri: string) => {
+            const count = (callsByUri.get(uri) ?? 0) + 1
+            callsByUri.set(uri, count)
+            if (uri === uriA) {
+                if (count === 1) {
+                    resolveStartedA()
+                    await firstGateA
+                    return { status: 'stale' }
+                }
+                storeClosedFixture(
+                    uriA,
+                    createCodeInfo({}, [createRawFunction('alphaCurrent', [0, 9, 0, 21], [0, 0, 2, 3])]),
+                    currentTextA
+                )
+                return { status: 'ok' }
+            }
+            if (uri === uriB) {
+                if (count === 1) {
+                    resolveStartedB()
+                    await firstGateB
+                    return { status: 'stale' }
+                }
+                storeClosedFixture(
+                    uriB,
+                    createCodeInfo({}, [createRawFunction('betaCurrent', [0, 9, 0, 20], [0, 0, 2, 3])]),
+                    currentTextB
+                )
+                return { status: 'ok' }
+            }
+            throw new Error(`Unexpected URI: ${uri}`)
+        })
+
+        const queryA = provider.handleQuerySymbolsRequest({
+            scope: { kind: 'file', uri: uriA },
+            selector: { kind: 'all' },
+            view: 'physical',
+            depth: 0
+        }, documentManager)
+        const queryB = provider.handleQuerySymbolsRequest({
+            scope: { kind: 'file', uri: uriB },
+            selector: { kind: 'all' },
+            view: 'physical',
+            depth: 0
+        }, documentManager)
+
+        await Promise.all([startedA, startedB])
+        releaseFirstB()
+        releaseFirstA()
+
+        const [resA, resB] = await Promise.all([queryA, queryB])
+
+        assert.strictEqual(callsByUri.get(uriA), 2)
+        assert.strictEqual(callsByUri.get(uriB), 2)
+        assert.strictEqual(resA.status, 'complete')
+        assert.deepStrictEqual(resA.symbols.map(s => s.name), ['alphaCurrent'])
+        assert.strictEqual(resA.sources[0].lifecycleState, 'closed')
+        assert.strictEqual(resA.sources[0].rawByteSha256, digestA)
+        assert.strictEqual(resB.status, 'complete')
+        assert.deepStrictEqual(resB.symbols.map(s => s.name), ['betaCurrent'])
+        assert.strictEqual(resB.sources[0].lifecycleState, 'closed')
+        assert.strictEqual(resB.sources[0].rawByteSha256, digestB)
     })
 })
