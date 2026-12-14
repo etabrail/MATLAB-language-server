@@ -11,7 +11,6 @@ import {
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex from '../../indexing/FileInfoIndex'
 import DocumentIndexer from '../../indexing/DocumentIndexer'
-import Indexer from '../../indexing/Indexer'
 import WorkspaceIndexer, { WorkspaceIndexState } from '../../indexing/WorkspaceIndexer'
 import { ExternalClassMetadataProvider } from '../../indexing/ClassHierarchyIndex'
 import {
@@ -52,16 +51,23 @@ export interface StructShapeParams {
     readonly maxDepth?: number
 }
 
+export type FieldPathWorkspaceIndexer = Pick<WorkspaceIndexer, 'ensureWorkspaceIndexed' | 'getState' | 'getMutationEpoch' | 'getWorkspaceFolderUris' | 'isUriEligibleForWorkspace'>
+
+export type FieldPathPathSynchronizer = Pick<PathSynchronizer, 'ensurePathReady' | 'getPathEpoch'>
+
+export type FieldPathDocumentIndexer = Pick<DocumentIndexer, 'ensureAllOpenDocumentsIndexed'>
+
+export type FieldPathReleaseEnvironmentProvider = Pick<RenameEnvironmentProvider, 'getEnvironmentInfo'>
+
 export interface FieldPathProviderDependencies {
-    readonly matlabLifecycleManager: MatlabLifecycleManager
+    readonly matlabLifecycleManager: Pick<MatlabLifecycleManager, 'getMatlabConnection'>
     readonly fileInfoIndex: FileInfoIndex
-    readonly indexer: Indexer
-    readonly documentIndexer: DocumentIndexer
+    readonly documentIndexer: FieldPathDocumentIndexer
     readonly pathResolver: PathResolver
-    readonly workspaceIndexer?: WorkspaceIndexer
-    readonly pathSynchronizer?: PathSynchronizer
+    readonly workspaceIndexer: FieldPathWorkspaceIndexer
+    readonly pathSynchronizer: FieldPathPathSynchronizer
+    readonly renameEnvProvider: FieldPathReleaseEnvironmentProvider
     readonly externalMetadataProvider?: ExternalClassMetadataProvider
-    readonly renameEnvProvider?: RenameEnvironmentProvider
     readonly workspaceIndexTimeoutMs?: number
 }
 
@@ -148,13 +154,6 @@ class FieldPathProvider {
             throw new ResponseError(LSPErrorCodes.RequestFailed, 'MATLAB is unavailable.')
         }
 
-        if (this.deps.workspaceIndexer == null || this.deps.pathSynchronizer == null) {
-            throw new ResponseError(
-                ErrorCodes.InternalError,
-                'Workspace cross-file indexing services are not initialized.'
-            )
-        }
-
         const config = await ConfigurationManager.getConfiguration()
         if (!config.indexWorkspace) {
             return makeUnsupported(
@@ -162,16 +161,9 @@ class FieldPathProvider {
             )
         }
 
-        let inheritNestedImports = true
-        let missingReleaseEnv = false
-        if (this.deps.renameEnvProvider != null) {
-            const envInfo = await this.deps.renameEnvProvider.getEnvironmentInfo()
-            if (envInfo != null) {
-                inheritNestedImports = envInfo.isR2019bOrLater
-            } else {
-                missingReleaseEnv = true
-            }
-        }
+        const envInfo = await this.deps.renameEnvProvider.getEnvironmentInfo()
+        const inheritNestedImports = envInfo != null ? envInfo.isR2019bOrLater : true
+        const missingReleaseEnv = envInfo == null
 
         const canonicalUri = toCanonicalFileUri(uri)
         const targetKey = canonicalFileKey(canonicalUri)
@@ -219,9 +211,7 @@ class FieldPathProvider {
             }
 
             // Rebuild workspace roots per attempt so folder updates invalidating attempt 1 are reflected on retry
-            const workspaceRoots = typeof workspaceIndexer.getWorkspaceFolderUris === 'function'
-                ? workspaceIndexer.getWorkspaceFolderUris()
-                : []
+            const workspaceRoots = workspaceIndexer.getWorkspaceFolderUris()
             const workspaceRootPaths = workspaceRoots
                 .map(u => tryGetNormalizedFsPath(u))
                 .filter((p): p is string => p != null)

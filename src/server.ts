@@ -160,7 +160,6 @@ export async function startServer (): Promise<void> {
     const fieldPathProvider = new FieldPathProvider({
         matlabLifecycleManager,
         fileInfoIndex,
-        indexer,
         documentIndexer,
         pathResolver,
         workspaceIndexer,

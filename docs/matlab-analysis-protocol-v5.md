@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v4
+# MATLAB Analysis Protocol v5
 
 ## Overview
 
@@ -8,15 +8,15 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 4
+      "version": 5
     }
   }
 }
 ```
 
-Both the client (Serena) and the server (`MATLAB-language-server`) accept and advertise only version `4`. Earlier versions (`1`, `2`, `3`), unknown versions, extra keys, and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard LSP clients that omit `experimental.matlabAnalysisProtocol` initialize normally for standard LSP features and receive `InvalidRequest` for custom `matlab/*` methods.
+Both the client (Serena) and the server (`MATLAB-language-server`) accept and advertise only version `5`. Earlier versions (`1`, `2`, `3`, `4`), future/unknown versions (`6`, etc.), extra keys, and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard LSP clients that omit `experimental.matlabAnalysisProtocol` initialize normally for standard LSP features and receive `InvalidRequest` for custom `matlab/*` methods.
 
-No backwards-compatible v3 wire translator or fallback is supported. Both endpoints must be released and installed as a matched v4 pair.
+No backwards-compatible v4 wire translator or fallback is supported. Both endpoints must be released and installed as a matched v5 pair.
 
 ## Exact Source Revision Records (`matlab/querySymbols`)
 
@@ -66,7 +66,9 @@ Before constructing catalog nodes, symbol IDs, root IDs, child links, or logical
 
 The server never reconstructs missing evidence by rehashing current disk bytes or current buffer text during a query. Any entry lacking usable committed evidence is omitted completely (no symbols, no `sources` record), its canonical URI is added to `failedFiles`, remaining verified sources are preserved, and the response reports `status: "partial"` (including when no symbols remain). When an external `@Class` method file is excluded, a valid classdef prototype is preserved unlinked so all returned root and child IDs stay closed within `symbols`.
 
-## Attempt Ownership and Retry Policy (`matlab/querySymbols`)
+## Attempt Ownership and Retry Policy
+
+### `matlab/querySymbols`
 
 For `matlab/querySymbols`, the server (`SymbolQueryAnalysisSession`) is the sole owner of consistency retries across every custom scope (`file`, logical `@Class` expansion, `directory`, and `workspace`):
 
@@ -74,12 +76,27 @@ For `matlab/querySymbols`, the server (`SymbolQueryAnalysisSession`) is the sole
 - The server executes an initial analysis attempt and, when an invalidation signal occurs (closed-file indexing returns `stale` or the final snapshot/evidence freshness check fails), performs at most one fresh retry (two server attempts total).
 - Within each attempt, evidence capture, catalog execution, and final connection/freshness verification execute synchronously with no intervening `await`.
 - If the second server attempt is also invalidated, the server responds with `LSPErrorCodes.ContentModified` (`-32801`) and Serena maps that response directly to an explicit `partial` result preserving query metadata (`scope_kind`, `view`, `depth`) and a descriptive reason.
-- Other MATLAB custom methods retain their declared `retryOnContentModified` transport retries.
+
+### `matlab/fieldPathUsagesWithStatus` and `matlab/structShapeWithStatus`
+
+In protocol v5, `matlab/fieldPathUsagesWithStatus` and `matlab/structShapeWithStatus` adopt the same single-request, server-owned attempt budget:
+
+- Serena sends at most one wire request for any locally admitted operation and omits both methods from `general.staleRequestSupport.retryOnContentModified`. Local precondition failures send zero custom requests.
+- The server (`FieldPathProvider`) owns preparation, snapshot capture, retry, and final freshness validation, executing an initial attempt and at most one retry (two server attempts total).
+- If both attempts are invalidated, the server responds with `LSPErrorCodes.ContentModified` (`-32801`), and Serena maps only that terminal `ContentModified` error to an explicit coherent empty `partial` result with `query=None`, every category marked `partial`, and the validated `max_depth` preserved for struct-shape requests.
+- All other preparation, protocol, cancellation, timeout, and server-termination errors retain their existing error behavior and original causes.
+- Successful and server-supplied partial wire schemas remain strict and unchanged.
+
+### Other Custom Methods
+
+Other MATLAB custom methods (`matlab/definitionWithStatus`, `matlab/referencesWithStatus`, `matlab/implementationsWithStatus`, `matlab/outgoingCallsWithStatus`, and mutation endpoints) retain their current declared `retryOnContentModified` behavior until migrated in a separate milestone.
 
 ## Paired Release Verification
 
-Shared test vectors live in `tests/fixtures/matlab-source-revision-v4.json`. Before releasing either repository, rebuild the server bundle (`npm run package`) and execute the paired release gate from Serena (`scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>`), which validates both checkout SHAs and runs all three required paired tests with zero skips permitted:
+Shared test vectors live in `tests/fixtures/matlab-source-revision-v5.json`. Before releasing either repository, execute the paired release gate from Serena (`scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server> [--receipt <path>]`), which requires clean committed trees, builds the selected server bundle (`npm run package`), hashes the exact built `out/index.js` artifact, validates both checkout SHAs and lockfile hashes before and after test execution, and runs all five required paired tests with zero skips permitted:
 
-1. Built-bundle stdio protocol handshake and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
+1. Built-bundle stdio protocol handshake, routing, and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
 2. Real TypeScript catalog producer to Python adapter consumer contract (`test_runtime_matlab_real_catalog_producer_through_python_adapter`).
-3. Real stdio transport attempt-budget enforcement across stable, transient-stale, and persistent-invalidation scenarios (`test_runtime_matlab_query_symbols_attempt_budget`).
+3. Real stdio transport attempt-budget enforcement for symbol queries (`test_runtime_matlab_query_symbols_attempt_budget`).
+4. Real stdio transport attempt-budget enforcement for field-path usages (`test_runtime_matlab_field_path_attempt_budget`).
+5. Real stdio transport attempt-budget enforcement for struct shape (`test_runtime_matlab_struct_shape_attempt_budget`).
