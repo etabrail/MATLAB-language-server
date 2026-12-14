@@ -47,6 +47,7 @@
         "out",
         "dist",
         "node_modules",
+        "src/licensing/gui",
         "**/*.d.ts",
         "webpack.config.js"
     ]

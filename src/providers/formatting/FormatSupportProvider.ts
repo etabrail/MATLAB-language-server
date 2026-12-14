@@ -52,15 +52,15 @@ class FormatSupportProvider {
      * @returns An array of text edits required to format the document
      */
     private async formatDocument (doc: TextDocument, options: FormattingOptions): Promise<TextEdit[]> {
-        return this.formatWithMatlab(doc, options)
+        return await this.formatWithMatlab(doc, options)
     }
 
     private async formatRange (doc: TextDocument, range: Range, options: FormattingOptions): Promise<TextEdit[]> {
-        return this.formatWithMatlab(doc, options, range)
+        return await this.formatWithMatlab(doc, options, range)
     }
 
     private async formatWithMatlab (doc: TextDocument, options: FormattingOptions, formatRange?: Range): Promise<TextEdit[]> {
-        const telemetryAction = formatRange ? Actions.FormatDocumentRange : Actions.FormatDocument
+        const telemetryAction = (formatRange != null) ? Actions.FormatDocumentRange : Actions.FormatDocument
 
         // For formatting, we try to instantiate MATLAB® if it is not already running
         const matlabConnection = await this.matlabLifecycleManager.getMatlabConnection(true)
@@ -80,7 +80,7 @@ class FormatSupportProvider {
             let startLine = 0
             let endLine = doc.lineCount - 1
 
-            if (formatRange) {
+            if (formatRange != null) {
                 // Get range to format. If the end position is at character 0 of a line,
                 // collapse the range to the previous line.
                 startLine = formatRange.start.line
@@ -96,7 +96,7 @@ class FormatSupportProvider {
                 return []
             }
 
-            const textToReplace = formatRange
+            const textToReplace = (formatRange != null)
                 ? formattedText.split('\n').slice(startLine, endLine + 1).join('\n')
                 : formattedText
 
@@ -112,7 +112,7 @@ class FormatSupportProvider {
 
             return [edit]
         } catch (err) {
-            Logger.error(`Error caught while formatting ${formatRange ? 'range' : 'document'}`)
+            Logger.error(`Error caught while formatting ${(formatRange != null) ? 'range' : 'document'}`)
             Logger.error(err as string)
             return []
         }
@@ -125,10 +125,10 @@ class FormatSupportProvider {
         }
 
         const response = await this.mvm.feval(
-                'matlabls.handlers.formatting.formatCode',
-                1,
-                [unformattedText, startLine, endLine, requestOpts]
-            )
+            'matlabls.handlers.formatting.formatCode',
+            1,
+            [unformattedText, startLine, endLine, requestOpts]
+        )
 
         if ('error' in response) {
             // Handle MVMError

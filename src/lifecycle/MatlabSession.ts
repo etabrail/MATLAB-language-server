@@ -512,7 +512,7 @@ async function getMatlabExecutablePath (matlabroot: string): Promise<string> {
         ));
 
         if (fs.existsSync(locatorExecutable)) {
-            return new Promise<string>(resolve => {
+            return await new Promise<string>(resolve => {
                 execFile(
                     locatorExecutable,
                     [],

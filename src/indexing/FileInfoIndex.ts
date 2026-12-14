@@ -95,7 +95,7 @@ interface FunctionDefinition extends NamedScope {
     argumentsBlocks: RawArgumentsBlock[]
 }
 
-/**** Define "Raw" interfaces to define the structure coming from `computeCodeData` ****/
+/** ** Define "Raw" interfaces to define the structure coming from `computeCodeData` ****/
 type RangeArray = [startLine: number, startCharacter: number, endLine: number, endCharacter: number]
 
 interface RawNamedRange {
@@ -129,7 +129,7 @@ export interface ConditionalBlockInfo {
     middleKeywordRanges: Range[]
 }
 
-/**** Define standard interfaces which adhere to LSP ranges ****/
+/** ** Define standard interfaces which adhere to LSP ranges ****/
 
 /**
  * Represents a range associated with a name
@@ -204,7 +204,7 @@ type ClassScopeInspection =
 
 const INVALID_CLASSDEF_REASON = 'Associated classdef file is missing or invalid.'
 
-/**** Define conversion helper functions ****/
+/** ** Define conversion helper functions ****/
 
 // These helper functions convert from "Raw" interfaces (which use
 // simple arrays for ranges) to standard interfaces (which use LSP
@@ -1293,7 +1293,7 @@ function parseClassReferences (
     }
 }
 
-type Constructor<T> = { new (): T }
+type Constructor<T> = new () => T
 
 function getOrCreateIdentifierInfo<T extends ReferenceInfo<any>> (
     identifierMap: IdentifierMap<T>, key: string, IdentifierInfoFactory: Constructor<T>

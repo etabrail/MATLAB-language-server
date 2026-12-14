@@ -46,7 +46,6 @@ class HighlightSymbolProvider {
      */
     async handleDocumentHighlightRequest (params: DocumentHighlightParams,
         documentManager: TextDocuments<TextDocument>): Promise<DocumentHighlight[] | null> {
-
         // Since this request handler is activated by clicking on any text in a
         // MATLAB file, we should not connect to MATLAB just because it was called
         const matlabConnection = await this.matlabLifecycleManager.getMatlabConnection(false)
