@@ -21,7 +21,8 @@ import NotificationService from '../../../src/notifications/NotificationService'
 import NavigationSupportProvider from '../../../src/providers/navigation/NavigationSupportProvider'
 import PathResolver from '../../../src/providers/navigation/PathResolver'
 import { RenameEnvironmentInfo, RenameEnvironmentProvider } from '../../../src/refactoring/MatlabRenameEnvironmentService'
-import { canonicalFileKey } from '../../../src/utils/CanonicalUriUtils'
+import { canonicalFileKey, toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
+import { commitNavigationFixtureSource, sha256Hex } from '../../helpers/navigationAnalysisTestSupport'
 import { assertDeepStrictEqualIgnoringOrder } from '../../TestUtils'
 import { ErrorCodes, LSPErrorCodes, ResponseError } from 'vscode-languageserver'
 
@@ -29,6 +30,7 @@ type RangeTuple = [startLine: number, startCharacter: number, endLine: number, e
 type RawFunctionInfo = CodeInfo['globalScope']['functionScopes'][number]
 
 const URI = 'file:///test.m'
+const OPEN_DOC_TEXT = 'function foo\n    x = 1;\nfoo()\nend'
 const FUNCTION_RANGE: RangeTuple = [0, 0, 3, 3]
 const FUNCTION_NAME_RANGE: RangeTuple = [0, 9, 0, 12]
 const FUNCTION_CALL_RANGE: RangeTuple = [2, 0, 2, 3]
@@ -105,6 +107,30 @@ function createReferenceParams (includeDeclaration?: boolean): ReferenceParams {
     }
 }
 
+function createV6ReferenceParams (
+    uri: string,
+    text: string,
+    version: number,
+    position: Position,
+    includeDeclaration: boolean,
+    includeImports = true
+): unknown {
+    return {
+        target: {
+            kind: 'position',
+            source: {
+                uri: toCanonicalFileUri(uri),
+                lifecycleState: 'open',
+                openVersion: version,
+                textUtf8Sha256: sha256Hex(text)
+            },
+            position
+        },
+        includeDeclaration,
+        includeImports
+    }
+}
+
 describe('NavigationSupportProvider', () => {
     let fileInfoIndex: FileInfoIndex
     let matlabLifecycleManager: MatlabLifecycleManager
@@ -143,6 +169,7 @@ describe('NavigationSupportProvider', () => {
             getPathEpoch: sinon.stub().returns(1)
         } as unknown as PathSynchronizer
         pathResolver = {
+            getCacheEpoch: sinon.stub().returns(1),
             resolvePathDetailed: sinon.stub().resolves({
                 status: 'resolved',
                 uri: URI,
@@ -151,7 +178,7 @@ describe('NavigationSupportProvider', () => {
             })
         } as unknown as PathResolver
         documentManager = new TextDocuments(TextDocument)
-        const openDoc = TextDocument.create(URI, 'matlab', 1, 'function foo\nfoo()\nend')
+        const openDoc = TextDocument.create(URI, 'matlab', 1, OPEN_DOC_TEXT)
 
         sinon.stub(matlabLifecycleManager, 'getMatlabConnection').resolves({} as MatlabConnection)
         sinon.stub(matlabLifecycleManager, 'isMatlabConnected').returns(true)
@@ -340,7 +367,13 @@ describe('NavigationSupportProvider', () => {
                 range: FUNCTION_CALL_RANGE,
                 components: [{ name: 'foo', range: FUNCTION_CALL_RANGE }]
             })
-            fileInfoIndex.parseAndStoreCodeInfo(URI, codeInfo)
+            commitNavigationFixtureSource(fileInfoIndex, {
+                uri: URI,
+                rawSource: OPEN_DOC_TEXT,
+                codeInfo,
+                lifecycleState: 'open',
+                openVersion: 1
+            })
         })
 
         async function findReferences (includeDeclaration?: boolean): Promise<Location[]> {
@@ -374,10 +407,13 @@ describe('NavigationSupportProvider', () => {
         })
 
         it('returns structured tri-state status from handleReferencesWithStatusRequest and preserves empty [] for definition when MATLAB is unavailable', async () => {
-            const withStatus = await provider.handleReferencesWithStatusRequest(createReferenceParams(true), documentManager)
+            const withStatus = await provider.handleReferencesWithStatusRequest(
+                createV6ReferenceParams(URI, OPEN_DOC_TEXT, 1, Position.create(0, 10), true),
+                documentManager
+            )
             assert.strictEqual(withStatus.status, 'complete')
             assert.strictEqual(withStatus.symbolScope, 'workspace')
-            assert.strictEqual(withStatus.locations.length, 2)
+            assert.strictEqual(withStatus.occurrences.length, 2)
 
             // When MATLAB is unavailable: definitions return [], references throw ResponseError
             ;(matlabLifecycleManager.getMatlabConnection as sinon.SinonStub).resolves(null)
@@ -388,7 +424,12 @@ describe('NavigationSupportProvider', () => {
             assert.deepStrictEqual(defs, [])
 
             await assert.rejects(
-                async () => { await provider.handleReferencesWithStatusRequest(createReferenceParams(true), documentManager) },
+                async () => {
+                    await provider.handleReferencesWithStatusRequest(
+                        createV6ReferenceParams(URI, OPEN_DOC_TEXT, 1, Position.create(0, 10), true),
+                        documentManager
+                    )
+                },
                 (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.RequestFailed
             )
         })
@@ -423,7 +464,12 @@ describe('NavigationSupportProvider', () => {
             } as Settings)
 
             await assert.rejects(
-                async () => { await provider.handleReferencesWithStatusRequest(createReferenceParams(true), documentManager) },
+                async () => {
+                    await provider.handleReferencesWithStatusRequest(
+                        createV6ReferenceParams(URI, OPEN_DOC_TEXT, 1, Position.create(0, 10), true),
+                        documentManager
+                    )
+                },
                 (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ServerCancelled
             )
         })
@@ -433,7 +479,12 @@ describe('NavigationSupportProvider', () => {
             ;(documentIndexer.ensureDocumentIndexIsUpdated as sinon.SinonStub).resolves(true)
 
             await assert.rejects(
-                async () => { await provider.handleReferencesWithStatusRequest(createReferenceParams(true), documentManager) },
+                async () => {
+                    await provider.handleReferencesWithStatusRequest(
+                        createV6ReferenceParams(URI, OPEN_DOC_TEXT, 1, Position.create(0, 10), true),
+                        documentManager
+                    )
+                },
                 (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InternalError
             )
         })
@@ -455,17 +506,23 @@ describe('NavigationSupportProvider', () => {
             const pkgFDoc = TextDocument.create(pkgFUri, 'matlab', 1, pkgFSrc)
             const callerDoc = TextDocument.create(callerUri, 'matlab', 1, callerSrc)
 
-            fileInfoIndex.parseAndStoreCodeInfo(pkgFUri, {
-                package: 'pkg',
-                hasClassInfo: false,
-                globalScope: {
-                    variableDefinitions: [],
-                    variableReferences: [],
-                    functionOrUnboundReferences: [],
-                    globals: [],
-                    functionScopes: [createRawFunction('f', [0, 13, 0, 14], [0, 0, 2, 3])]
-                }
-            } as unknown as CodeInfo, pkgFSrc)
+            commitNavigationFixtureSource(fileInfoIndex, {
+                uri: pkgFUri,
+                rawSource: pkgFSrc,
+                codeInfo: {
+                    package: 'pkg',
+                    hasClassInfo: false,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [createRawFunction('f', [0, 13, 0, 14], [0, 0, 2, 3])]
+                    }
+                } as unknown as CodeInfo,
+                lifecycleState: 'open',
+                openVersion: 1
+            })
 
             const callerFn = createRawFunction('caller', [0, 13, 0, 19], [0, 0, 3, 3])
             callerFn.functionOrUnboundReferences = [
@@ -474,16 +531,22 @@ describe('NavigationSupportProvider', () => {
             ]
             const localF = createRawFunction('f', [4, 13, 4, 14], [4, 0, 6, 3])
             localF.isPublic = false
-            fileInfoIndex.parseAndStoreCodeInfo(callerUri, {
-                hasClassInfo: false,
-                globalScope: {
-                    variableDefinitions: [],
-                    variableReferences: [],
-                    functionOrUnboundReferences: [],
-                    globals: [],
-                    functionScopes: [callerFn, localF]
-                }
-            } as unknown as CodeInfo, callerSrc)
+            commitNavigationFixtureSource(fileInfoIndex, {
+                uri: callerUri,
+                rawSource: callerSrc,
+                codeInfo: {
+                    hasClassInfo: false,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [callerFn, localF]
+                    }
+                } as unknown as CodeInfo,
+                lifecycleState: 'open',
+                openVersion: 1
+            })
 
             ;(documentManager.get as sinon.SinonStub).callsFake((u: string) => {
                 if (canonicalFileKey(u) === canonicalFileKey(pkgFUri)) return pkgFDoc
@@ -540,23 +603,21 @@ describe('NavigationSupportProvider', () => {
             )
 
             // On R2019a, `import pkg.*` beats file-local `f`, so `caller.m:2` IS returned
-            const r19aRefs = await releaseAwareProvider.handleReferencesWithStatusRequest({
-                textDocument: { uri: pkgFUri },
-                position: Position.create(0, 13),
-                context: { includeDeclaration: false }
-            }, documentManager)
+            const r19aRefs = await releaseAwareProvider.handleReferencesWithStatusRequest(
+                createV6ReferenceParams(pkgFUri, pkgFSrc, 1, Position.create(0, 13), false, false),
+                documentManager
+            )
             assert.strictEqual(r19aRefs.status, 'complete')
-            assert.strictEqual(r19aRefs.locations.length, 1)
-            assert.strictEqual(canonicalFileKey(r19aRefs.locations[0].uri), canonicalFileKey(callerUri))
-            assert.strictEqual(r19aRefs.locations[0].range.start.line, 2)
+            assert.strictEqual(r19aRefs.occurrences.length, 1)
+            assert.strictEqual(canonicalFileKey(r19aRefs.occurrences[0].uri), canonicalFileKey(callerUri))
+            assert.strictEqual(r19aRefs.occurrences[0].range.start.line, 2)
 
             // When release metadata is unavailable, status MUST downgrade from `complete` to `partial`
             currentEnv = null
-            const missingEnvRefs = await releaseAwareProvider.handleReferencesWithStatusRequest({
-                textDocument: { uri: pkgFUri },
-                position: Position.create(0, 13),
-                context: { includeDeclaration: true }
-            }, documentManager)
+            const missingEnvRefs = await releaseAwareProvider.handleReferencesWithStatusRequest(
+                createV6ReferenceParams(pkgFUri, pkgFSrc, 1, Position.create(0, 13), true, true),
+                documentManager
+            )
             assert.strictEqual(missingEnvRefs.status, 'partial')
             assert.match(missingEnvRefs.reason ?? '', /release/i)
         })

@@ -1,0 +1,1398 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import * as crypto from 'crypto'
+import * as fs from 'fs/promises'
+import {
+    ErrorCodes,
+    LSPErrorCodes,
+    Position,
+    Range,
+    ResponseError,
+    SymbolKind,
+    TextDocuments
+} from 'vscode-languageserver'
+import { TextDocument } from 'vscode-languageserver-textdocument'
+import FileInfoIndex, {
+    FileIndexEntry,
+    FileLifecycleState,
+    MatlabClassInfo,
+    MatlabCodeInfo,
+    TrackedFileInfoView
+} from './FileInfoIndex'
+import type DocumentIndexer from './DocumentIndexer'
+import type Indexer from './Indexer'
+import type WorkspaceIndexer from './WorkspaceIndexer'
+import {
+    CrossFileReferencesDependencies,
+    findOpenDocumentByUri,
+    runSingleCrossFileReferencesAttempt,
+    UnresolvedCandidateInfo
+} from './CrossFileReferenceEngine'
+import { isWorkspaceAnalysisSnapshotUnchanged } from './WorkspaceAnalysisSnapshot'
+import MatlabSymbolCatalog from './MatlabSymbolCatalog'
+import { SourceIndex } from './MatlabSourceRecovery'
+import {
+    buildDefinitionV6FromLegacyOutcome,
+    buildEntityFromFlattenedNode,
+    buildFileNavigationEntity,
+    buildNavigationSourceRecord,
+    comparePositions,
+    compareRanges,
+    computeFullAnalysisRange,
+    flattenPhysicalSymbolTree,
+    materializeEntityForResolvedLocation,
+    NavigationEntityTableBuilder,
+    NavigationEntityWithoutId,
+    orderDeclarationEntitySpecs
+} from './MatlabDefinitionResolver'
+import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
+import LifecycleNotificationHelper from '../lifecycle/LifecycleNotificationHelper'
+import PathSynchronizer from '../lifecycle/PathSynchronizer'
+import DefinitionProvider, { DefinitionDependencies } from '../providers/navigation/DefinitionProvider'
+import PathResolver from '../providers/navigation/PathResolver'
+import {
+    BoundPositionTarget,
+    createTargetSelectionError,
+    DefinitionV6Params,
+    DefinitionV6Result,
+    NamedNavigationSelector,
+    NamedReferenceTarget,
+    NavigationSourceRecord,
+    ReferenceOccurrenceOwnerV6,
+    ReferenceOccurrenceV6,
+    ReferencesV6Params,
+    ReferencesV6Result
+} from '../providers/navigation/MatlabNavigationProtocol'
+import { RequestType, reportTelemetry } from './SymbolSearchService'
+import { ActionErrorConditions } from '../logging/TelemetryUtils'
+import {
+    canonicalFileKey,
+    dirnameNormalizedPath,
+    getAssociatedClassdefUriFromClassFolder,
+    isPathWithinFolder,
+    toCanonicalFileUri,
+    tryGetNormalizedFsPath
+} from '../utils/CanonicalUriUtils'
+import { isPositionWithinRange } from '../utils/PositionUtils'
+import { areRangesEqual } from '../utils/RangeUtils'
+
+const MAX_CONSISTENCY_ATTEMPTS = 2
+
+export interface NavigationSessionDependencies extends DefinitionDependencies {
+    readonly readDiskBytes?: (fsPath: string) => Promise<Buffer>
+}
+
+interface PinnedFileEntryState {
+    readonly canonicalKey: string
+    readonly uri: string
+    readonly present: boolean
+    readonly lifecycleState?: FileLifecycleState
+    readonly generation?: number
+    readonly openVersion?: number
+    readonly indexedOpenVersion?: number
+    readonly status?: FileIndexEntry['status']
+    readonly rawByteSha256?: string
+    readonly normalizedSourceText?: string
+    readonly codeInfo?: MatlabCodeInfo
+    readonly associatedClassKey?: string
+    readonly associatedClassInfo?: MatlabClassInfo
+    readonly classContributionKeys?: readonly string[]
+}
+
+function sha256Buffer (buf: Buffer): string {
+    return crypto.createHash('sha256').update(buf).digest('hex')
+}
+
+function sha256Utf8 (text: string): string {
+    return sha256Buffer(Buffer.from(text, 'utf8'))
+}
+
+function areSortedArraysEqual (a: readonly string[], b: readonly string[]): boolean {
+    if (a.length !== b.length) {
+        return false
+    }
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+/**
+ * Targeted semantic read tracker for a single authoritative navigation attempt.
+ *
+ * Pins every read dependency on first access (capturing primitive revision fields,
+ * committed normalized text, `CodeInfo` object identity, and `@Class` aggregate
+ * membership/object identity). Permits first lazy loads of unread dependencies while
+ * detecting any mutation or class semantic replacement of already-read dependencies.
+ */
+export class NavigationReadTracker implements TrackedFileInfoView {
+    readonly strictCommittedSourceOnly = true
+    private readonly pinnedByKey = new Map<string, PinnedFileEntryState>()
+    private readonly pinnedClassFolders = new Map<string, readonly string[]>()
+    private invalidatedReason: string | null = null
+
+    constructor (
+        private readonly fileInfoIndex: FileInfoIndex,
+        private readonly pathSynchronizer: PathSynchronizer | undefined,
+        private readonly pathResolver: PathResolver,
+        private readonly matlabLifecycleManager: MatlabLifecycleManager,
+        private readonly initialPathEpoch: number,
+        private readonly initialResolverCacheEpoch: number,
+        private readonly initialSessionRevision: string | null,
+        private readonly boundInputKey?: string
+    ) {}
+
+    private captureEntryState (canonicalKey: string, uri: string): PinnedFileEntryState {
+        const entry = this.fileInfoIndex.getEntryByCanonicalKey(canonicalKey)
+        if (entry == null) {
+            return {
+                canonicalKey,
+                uri: toCanonicalFileUri(uri),
+                present: false
+            }
+        }
+        const classKey = entry.associatedClassKey ??
+            (entry.codeInfo?.globalScopeInfo.classScope != null ? entry.canonicalKey : undefined)
+        const classInfo = classKey != null ? this.fileInfoIndex.getClassInfo(classKey) : undefined
+        const classContributionKeys = classKey != null
+            ? this.fileInfoIndex.getClassContributionKeys(classKey).sort()
+            : undefined
+
+        return {
+            canonicalKey: entry.canonicalKey,
+            uri: entry.uri,
+            present: true,
+            lifecycleState: entry.lifecycleState,
+            generation: entry.generation,
+            openVersion: entry.openVersion,
+            indexedOpenVersion: entry.indexedOpenVersion,
+            status: entry.status,
+            rawByteSha256: entry.rawByteSha256,
+            normalizedSourceText: entry.normalizedSourceText,
+            codeInfo: entry.codeInfo,
+            associatedClassKey: classKey,
+            associatedClassInfo: classInfo,
+            classContributionKeys
+        }
+    }
+
+    private statesMatch (pinned: PinnedFileEntryState, current: PinnedFileEntryState): boolean {
+        if (pinned.present !== current.present) {
+            return false
+        }
+        if (!pinned.present) {
+            return true
+        }
+        if (
+            pinned.lifecycleState !== current.lifecycleState ||
+            pinned.generation !== current.generation ||
+            pinned.openVersion !== current.openVersion ||
+            pinned.indexedOpenVersion !== current.indexedOpenVersion ||
+            pinned.status !== current.status ||
+            pinned.rawByteSha256 !== current.rawByteSha256 ||
+            pinned.normalizedSourceText !== current.normalizedSourceText ||
+            pinned.codeInfo !== current.codeInfo ||
+            pinned.associatedClassKey !== current.associatedClassKey ||
+            pinned.associatedClassInfo !== current.associatedClassInfo
+        ) {
+            return false
+        }
+        if (pinned.classContributionKeys != null || current.classContributionKeys != null) {
+            if (pinned.classContributionKeys == null || current.classContributionKeys == null) {
+                return false
+            }
+            if (!areSortedArraysEqual(pinned.classContributionKeys, current.classContributionKeys)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private pinOrVerifyKey (canonicalKey: string, uri: string): Readonly<FileIndexEntry> | undefined {
+        const currentEntry = this.fileInfoIndex.getEntryByCanonicalKey(canonicalKey)
+        const currentState = this.captureEntryState(canonicalKey, uri)
+        const existing = this.pinnedByKey.get(canonicalKey)
+        if (existing == null) {
+            this.pinnedByKey.set(canonicalKey, currentState)
+            if (currentEntry?.codeInfo?.classDefFolder != null) {
+                this.recordClassFolderDependency(currentEntry.codeInfo.classDefFolder)
+            }
+            return currentEntry
+        }
+        if (!this.statesMatch(existing, currentState)) {
+            this.invalidatedReason = `Pinned semantic dependency changed for ${existing.uri}.`
+        }
+        return currentEntry
+    }
+
+    getEntry (uri: string): Readonly<FileIndexEntry> | undefined {
+        const canonicalUri = toCanonicalFileUri(uri)
+        return this.pinOrVerifyKey(canonicalFileKey(canonicalUri), canonicalUri)
+    }
+
+    getEntryByCanonicalKey (canonicalKey: string): Readonly<FileIndexEntry> | undefined {
+        const entry = this.fileInfoIndex.getEntryByCanonicalKey(canonicalKey)
+        return this.pinOrVerifyKey(canonicalKey, entry?.uri ?? canonicalKey)
+    }
+
+    getCodeInfo (uri: string): MatlabCodeInfo | undefined {
+        const entry = this.getEntry(uri)
+        return entry?.status === 'ok' ? entry.codeInfo : undefined
+    }
+
+    getCommittedNormalizedSourceText (uri: string): string | undefined {
+        const canonicalUri = toCanonicalFileUri(uri)
+        const key = canonicalFileKey(canonicalUri)
+        this.pinOrVerifyKey(key, canonicalUri)
+        return this.pinnedByKey.get(key)?.normalizedSourceText
+    }
+
+    recordClassFolderDependency (classDefFolderUri: string): void {
+        const canonicalFolder = toCanonicalFileUri(classDefFolderUri)
+        const folderKey = canonicalFileKey(canonicalFolder)
+        const memberKeys = this.collectFolderMemberKeys(canonicalFolder)
+        const existing = this.pinnedClassFolders.get(folderKey)
+        if (existing == null) {
+            this.pinnedClassFolders.set(folderKey, memberKeys)
+            // Also pin every member currently in the class folder so sibling edits invalidate
+            for (const memberKey of memberKeys) {
+                const entry = this.fileInfoIndex.getEntryByCanonicalKey(memberKey)
+                if (entry != null && !this.pinnedByKey.has(memberKey)) {
+                    this.pinnedByKey.set(memberKey, this.captureEntryState(memberKey, entry.uri))
+                }
+            }
+        } else if (!areSortedArraysEqual(existing, memberKeys)) {
+            this.invalidatedReason = `Class folder membership changed for ${canonicalFolder}.`
+        }
+    }
+
+    private collectFolderMemberKeys (canonicalFolderUri: string): string[] {
+        const keys: string[] = []
+        for (const entry of this.fileInfoIndex.getAllEntries()) {
+            if (isPathWithinFolder(entry.uri, canonicalFolderUri)) {
+                keys.push(entry.canonicalKey)
+            }
+        }
+        return keys.sort()
+    }
+
+    private boundInputOwnStateChanged (pinned: PinnedFileEntryState, current: PinnedFileEntryState): boolean {
+        return pinned.present !== current.present ||
+            pinned.lifecycleState !== current.lifecycleState ||
+            pinned.generation !== current.generation ||
+            pinned.openVersion !== current.openVersion ||
+            pinned.indexedOpenVersion !== current.indexedOpenVersion ||
+            pinned.rawByteSha256 !== current.rawByteSha256 ||
+            pinned.normalizedSourceText !== current.normalizedSourceText
+    }
+
+    checkConsistency (): { consistent: true } | { consistent: false, kind: 'bound_input' | 'dependency', reason: string } {
+        // Check bound input own lifecycle/generation/source changes first (terminal, never retried)
+        if (this.boundInputKey != null) {
+            const pinnedInput = this.pinnedByKey.get(this.boundInputKey)
+            if (pinnedInput != null) {
+                const currentInput = this.captureEntryState(this.boundInputKey, pinnedInput.uri)
+                if (this.boundInputOwnStateChanged(pinnedInput, currentInput)) {
+                    return {
+                        consistent: false,
+                        kind: 'bound_input',
+                        reason: `Bound input "${pinnedInput.uri}" underwent a lifecycle or source transition during analysis.`
+                    }
+                }
+            }
+        }
+
+        if (this.invalidatedReason != null) {
+            return { consistent: false, kind: 'dependency', reason: this.invalidatedReason }
+        }
+
+        const currentPathEpoch = this.pathSynchronizer?.getPathEpoch() ?? 0
+        if (currentPathEpoch !== this.initialPathEpoch) {
+            return { consistent: false, kind: 'dependency', reason: `MATLAB path epoch changed (${this.initialPathEpoch} -> ${currentPathEpoch}).` }
+        }
+
+        const currentResolverEpoch = typeof this.pathResolver.getCacheEpoch === 'function'
+            ? this.pathResolver.getCacheEpoch()
+            : this.initialResolverCacheEpoch
+        if (currentResolverEpoch !== this.initialResolverCacheEpoch) {
+            return {
+                consistent: false,
+                kind: 'dependency',
+                reason: `PathResolver cache epoch changed (${this.initialResolverCacheEpoch} -> ${currentResolverEpoch}).`
+            }
+        }
+
+        const currentSessionRevision = typeof this.matlabLifecycleManager.getEstablishedSessionRevision === 'function'
+            ? this.matlabLifecycleManager.getEstablishedSessionRevision()
+            : null
+        if (currentSessionRevision !== this.initialSessionRevision) {
+            return {
+                consistent: false,
+                kind: 'dependency',
+                reason: `Established MATLAB session changed (${String(this.initialSessionRevision)} -> ${String(currentSessionRevision)}).`
+            }
+        }
+
+        for (const [key, pinned] of this.pinnedByKey.entries()) {
+            const current = this.captureEntryState(key, pinned.uri)
+            if (!this.statesMatch(pinned, current)) {
+                return {
+                    consistent: false,
+                    kind: 'dependency',
+                    reason: `Pinned semantic dependency changed before return for ${pinned.uri}.`
+                }
+            }
+        }
+
+        for (const [folderKey, pinnedMembers] of this.pinnedClassFolders.entries()) {
+            // Reconstruct canonical folder URI from first member or raw key
+            const sampleEntry = pinnedMembers.length > 0 ? this.fileInfoIndex.getEntryByCanonicalKey(pinnedMembers[0]) : undefined
+            const folderUri = sampleEntry?.codeInfo?.classDefFolder ??
+                (folderKey.startsWith('file:') ? toCanonicalFileUri(folderKey.slice(5)) : folderKey)
+            const currentMembers = this.collectFolderMemberKeys(folderUri)
+            if (!areSortedArraysEqual(pinnedMembers, currentMembers)) {
+                return {
+                    consistent: false,
+                    kind: 'dependency',
+                    reason: `Class folder membership changed before return for ${folderUri}.`
+                }
+            }
+        }
+
+        return { consistent: true }
+    }
+}
+
+export class BoundInputStaleError extends Error {
+    constructor (message: string) {
+        super(message)
+        this.name = 'BoundInputStaleError'
+    }
+}
+
+export class ConsistencyInvalidatedError extends Error {
+    constructor (message: string) {
+        super(message)
+        this.name = 'ConsistencyInvalidatedError'
+    }
+}
+
+/**
+ * Owns v6 source-bound navigation sessions, targeted dependency tracking, committed-source
+ * verification, entity/source closure construction, and the single 2-attempt server budget.
+ */
+export default class MatlabNavigationSession {
+    private readonly readDiskBytes: (fsPath: string) => Promise<Buffer>
+
+    constructor (
+        private readonly deps: NavigationSessionDependencies,
+        private readonly definitionProvider: DefinitionProvider
+    ) {
+        this.readDiskBytes = deps.readDiskBytes ?? (async (fsPath: string) => await fs.readFile(fsPath))
+    }
+
+    /**
+     * Verifies that the current live source state (open buffer or on-disk raw bytes)
+     * matches the exact bound `source` record without opening closed files.
+     */
+    async verifyBoundSourceMatchesCurrent (
+        source: NavigationSourceRecord,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<TextDocument | null> {
+        const canonicalUri = toCanonicalFileUri(source.uri)
+        const openDoc = findOpenDocumentByUri(documentManager, canonicalUri)
+
+        if (source.lifecycleState === 'open') {
+            if (openDoc == null) {
+                throw new BoundInputStaleError(
+                    `Bound open document "${canonicalUri}" is currently closed.`
+                )
+            }
+            if (openDoc.version !== source.openVersion) {
+                throw new BoundInputStaleError(
+                    `Bound open document "${canonicalUri}" version mismatch: expected ${source.openVersion}, got ${openDoc.version}.`
+                )
+            }
+            const actualSha = sha256Utf8(openDoc.getText())
+            if (actualSha !== source.textUtf8Sha256) {
+                throw new BoundInputStaleError(
+                    `Bound open document "${canonicalUri}" text digest mismatch at version ${openDoc.version}.`
+                )
+            }
+            return openDoc
+        }
+
+        // Closed input must remain closed
+        if (openDoc != null) {
+            throw new BoundInputStaleError(
+                `Bound closed file "${canonicalUri}" is currently open in the editor.`
+            )
+        }
+        const fsPath = tryGetNormalizedFsPath(canonicalUri)
+        if (fsPath == null) {
+            throw new BoundInputStaleError(`Bound closed file URI is not a local filesystem path: "${canonicalUri}".`)
+        }
+        let rawBytes: Buffer
+        try {
+            rawBytes = await this.readDiskBytes(fsPath)
+        } catch (err) {
+            throw new BoundInputStaleError(
+                `Bound closed file "${canonicalUri}" could not be read from disk: ${String(err)}`
+            )
+        }
+        const actualSha = sha256Buffer(rawBytes)
+        if (actualSha !== source.rawByteSha256) {
+            throw new BoundInputStaleError(
+                `Bound closed file "${canonicalUri}" disk byte digest mismatch.`
+            )
+        }
+        return null
+    }
+
+    /**
+     * Verifies that the committed `FileIndexEntry` describes the exact bound `source` record.
+     */
+    verifyCommittedEntryMatchesBoundSource (
+        entry: Readonly<FileIndexEntry> | undefined,
+        source: NavigationSourceRecord
+    ): asserts entry is Readonly<FileIndexEntry> {
+        const canonicalUri = toCanonicalFileUri(source.uri)
+        if (entry == null || entry.status !== 'ok' || entry.codeInfo == null || entry.normalizedSourceText == null) {
+            if (entry?.status === 'error') {
+                throw new ResponseError(
+                    ErrorCodes.InternalError,
+                    entry.errorInfo ?? `Failed to index target file "${canonicalUri}".`
+                )
+            }
+            const detail = entry?.status === 'skippedSizeLimit'
+                ? `Target file exceeds MATLAB.maxFileSizeForAnalysis: ${canonicalUri}`
+                : (entry?.errorInfo ?? `Target file "${canonicalUri}" lacks committed parse evidence.`)
+            throw new ResponseError(LSPErrorCodes.RequestFailed, detail)
+        }
+
+        const record = buildNavigationSourceRecord(entry)
+        if (record == null) {
+            throw new ResponseError(
+                LSPErrorCodes.RequestFailed,
+                `Target file "${canonicalUri}" lacks valid committed source evidence.`
+            )
+        }
+
+        if (source.lifecycleState === 'open') {
+            if (
+                record.lifecycleState !== 'open' ||
+                record.openVersion !== source.openVersion ||
+                record.textUtf8Sha256 !== source.textUtf8Sha256
+            ) {
+                throw new BoundInputStaleError(
+                    `Committed parse entry for "${canonicalUri}" does not match bound open source revision.`
+                )
+            }
+            return
+        }
+
+        if (
+            record.lifecycleState !== 'closed' ||
+            record.rawByteSha256 !== source.rawByteSha256
+        ) {
+            throw new BoundInputStaleError(
+                `Committed parse entry for "${canonicalUri}" does not match bound closed disk bytes.`
+            )
+        }
+    }
+
+    /**
+     * Prepares a bound input target using its actual open or closed lifecycle (never opening closed files),
+     * and guarantees both current source and committed parse match the bound source record.
+     */
+    async prepareBoundTarget (
+        target: BoundPositionTarget,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<{ canonicalUri: string, openDoc: TextDocument | null, entry: Readonly<FileIndexEntry>, syncedClassFolders: string[] }> {
+        const canonicalUri = toCanonicalFileUri(target.source.uri)
+
+        // 1. Check current live source BEFORE indexing/preparing
+        const openDoc = await this.verifyBoundSourceMatchesCurrent(target.source, documentManager)
+        const initialOpenEntry = target.source.lifecycleState === 'open'
+            ? this.deps.fileInfoIndex.getEntry(canonicalUri)
+            : undefined
+        const initialOpenGeneration = initialOpenEntry?.lifecycleState === 'open' ? initialOpenEntry.generation : undefined
+
+        // 2. Drain pending watched-file mutations
+        if (this.deps.workspaceIndexer != null && typeof this.deps.workspaceIndexer.awaitPendingMutations === 'function') {
+            await this.deps.workspaceIndexer.awaitPendingMutations()
+        }
+
+        // 3. Prepare using the target's actual lifecycle
+        if (target.source.lifecycleState === 'open') {
+            if (openDoc == null) {
+                throw new BoundInputStaleError(`Bound open document "${canonicalUri}" closed before preparation.`)
+            }
+            const flushed = typeof this.deps.documentIndexer.ensureDocumentParsed === 'function'
+                ? await this.deps.documentIndexer.ensureDocumentParsed(openDoc)
+                : await this.deps.documentIndexer.ensureDocumentIndexIsUpdated(openDoc)
+            if (!flushed) {
+                const entryAfter = this.deps.fileInfoIndex.getEntry(canonicalUri)
+                throw new ResponseError(
+                    LSPErrorCodes.RequestFailed,
+                    entryAfter?.errorInfo ?? `Failed to index bound open document "${canonicalUri}".`
+                )
+            }
+        } else {
+            // Closed input remains closed; refresh from disk only if committed entry doesn't already match
+            const existing = this.deps.fileInfoIndex.getEntry(canonicalUri)
+            const existingRecord = buildNavigationSourceRecord(existing)
+            const alreadyMatched = existingRecord != null &&
+                existingRecord.lifecycleState === 'closed' &&
+                existingRecord.rawByteSha256 === target.source.rawByteSha256
+
+            if (!alreadyMatched) {
+                if (typeof this.deps.indexer.ensureClosedFileIndexedFromDisk === 'function') {
+                    const idxRes = await this.deps.indexer.ensureClosedFileIndexedFromDisk(canonicalUri)
+                    if (idxRes.status === 'stale') {
+                        throw new BoundInputStaleError(
+                            `Bound closed file "${canonicalUri}" changed concurrently while indexing.`
+                        )
+                    }
+                    if (idxRes.status === 'skippedSizeLimit') {
+                        throw new ResponseError(
+                            LSPErrorCodes.RequestFailed,
+                            `Target file exceeds MATLAB.maxFileSizeForAnalysis: ${canonicalUri}`
+                        )
+                    }
+                    if (idxRes.status !== 'ok') {
+                        throw new ResponseError(
+                            LSPErrorCodes.RequestFailed,
+                            `Failed to index bound closed file "${canonicalUri}" (status: ${idxRes.status}).`
+                        )
+                    }
+                } else if (typeof this.deps.indexer.indexFileFromDisk === 'function') {
+                    await this.deps.indexer.indexFileFromDisk(canonicalUri)
+                } else if (typeof this.deps.indexer.indexFile === 'function') {
+                    await this.deps.indexer.indexFile(canonicalUri)
+                }
+            }
+        }
+
+        // 4. Flush other open documents so cross-file references to open editors are up to date
+        if (typeof this.deps.documentIndexer.ensureAllOpenDocumentsParsed === 'function') {
+            await this.deps.documentIndexer.ensureAllOpenDocumentsParsed(documentManager.all())
+        } else if (typeof this.deps.documentIndexer.ensureAllOpenDocumentsIndexed === 'function') {
+            await this.deps.documentIndexer.ensureAllOpenDocumentsIndexed(documentManager.all())
+        }
+
+        // 5. Ensure @Class siblings for the target itself if inside an @Class folder
+        const entryBeforeSiblings = this.deps.fileInfoIndex.getEntry(canonicalUri)
+        const classDefFolder = entryBeforeSiblings?.codeInfo?.classDefFolder ?? (() => {
+            const assoc = getAssociatedClassdefUriFromClassFolder(canonicalUri)
+            if (assoc == null) {
+                return undefined
+            }
+            const assocFs = tryGetNormalizedFsPath(assoc)
+            return assocFs != null ? toCanonicalFileUri(dirnameNormalizedPath(assocFs)) : undefined
+        })()
+        const syncedClassFolders: string[] = []
+        if (classDefFolder != null) {
+            if (this.deps.workspaceIndexer != null && typeof this.deps.workspaceIndexer.indexClassFolderSiblings === 'function') {
+                await this.deps.workspaceIndexer.indexClassFolderSiblings(classDefFolder, { doNotJoinActiveWorkspaceScan: true })
+            } else if (typeof this.deps.indexer.indexFolders === 'function') {
+                await this.deps.indexer.indexFolders([classDefFolder])
+            }
+            syncedClassFolders.push(classDefFolder)
+        }
+
+        // 6. Re-check current live source AND committed entry before interpreting position
+        await this.verifyBoundSourceMatchesCurrent(target.source, documentManager)
+        const committedEntry = this.deps.fileInfoIndex.getEntry(canonicalUri)
+        if (initialOpenGeneration != null && committedEntry?.generation !== initialOpenGeneration) {
+            throw new BoundInputStaleError(
+                `Bound open document "${canonicalUri}" underwent a lifecycle transition during preparation.`
+            )
+        }
+        this.verifyCommittedEntryMatchesBoundSource(committedEntry, target.source)
+
+        return {
+            canonicalUri,
+            openDoc,
+            entry: committedEntry,
+            syncedClassFolders
+        }
+    }
+
+    /**
+     * Executes `matlab/definitionWithStatus` (v6) with exact bound-input enforcement,
+     * targeted semantic read tracking, and at most two server attempts.
+     */
+    async resolveDefinitionV6 (
+        params: DefinitionV6Params,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<DefinitionV6Result> {
+        const matlabConnection = await this.deps.matlabLifecycleManager.getMatlabConnection(true)
+        if (matlabConnection == null) {
+            LifecycleNotificationHelper.notifyMatlabRequirement()
+            reportTelemetry(RequestType.Definition, ActionErrorConditions.MatlabUnavailable)
+            throw new ResponseError(LSPErrorCodes.RequestFailed, 'MATLAB is unavailable.')
+        }
+
+        let lastConsistencyReason = 'Semantic dependencies changed during definition resolution.'
+
+        for (let attempt = 1; attempt <= MAX_CONSISTENCY_ATTEMPTS; attempt++) {
+            try {
+                return await this.runSingleDefinitionAttempt(params.target, documentManager)
+            } catch (err) {
+                if (err instanceof BoundInputStaleError) {
+                    // Bound input mismatch or mutation is ALWAYS terminal; never retry or rebind.
+                    throw new ResponseError(LSPErrorCodes.ContentModified, err.message)
+                }
+                if (err instanceof ConsistencyInvalidatedError) {
+                    lastConsistencyReason = err.message
+                    if (attempt < MAX_CONSISTENCY_ATTEMPTS) {
+                        continue
+                    }
+                    throw new ResponseError(LSPErrorCodes.ContentModified, lastConsistencyReason)
+                }
+                // Cancellation, preparation errors, RequestFailed, InvalidParams, InternalError keep original cause.
+                throw err
+            }
+        }
+
+        throw new ResponseError(LSPErrorCodes.ContentModified, lastConsistencyReason)
+    }
+
+    private async runSingleDefinitionAttempt (
+        target: BoundPositionTarget,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<DefinitionV6Result> {
+        const initialSessionRevision = typeof this.deps.matlabLifecycleManager.getEstablishedSessionRevision === 'function'
+            ? this.deps.matlabLifecycleManager.getEstablishedSessionRevision()
+            : null
+
+        // 1. Prepare and verify bound target using its real open/closed lifecycle
+        const { canonicalUri, openDoc, syncedClassFolders } = await this.prepareBoundTarget(target, documentManager)
+
+        // 2. Ensure MATLAB path is synchronized before pinning epochs for this attempt
+        let initialPathEpoch = this.deps.pathSynchronizer?.getPathEpoch() ?? 0
+        if (this.deps.pathSynchronizer != null && typeof this.deps.pathSynchronizer.ensurePathReady === 'function') {
+            try {
+                initialPathEpoch = await this.deps.pathSynchronizer.ensurePathReady()
+            } catch (err) {
+                throw new ResponseError(
+                    ErrorCodes.InternalError,
+                    `MATLAB path synchronization failed: ${String(err)}`
+                )
+            }
+        }
+        const initialResolverCacheEpoch = typeof this.deps.pathResolver.getCacheEpoch === 'function'
+            ? this.deps.pathResolver.getCacheEpoch()
+            : 0
+
+        // 3. Create targeted read tracker and pin the prepared input entry
+        const tracker = new NavigationReadTracker(
+            this.deps.fileInfoIndex,
+            this.deps.pathSynchronizer,
+            this.deps.pathResolver,
+            this.deps.matlabLifecycleManager,
+            initialPathEpoch,
+            initialResolverCacheEpoch,
+            initialSessionRevision,
+            canonicalFileKey(canonicalUri)
+        )
+        const pinnedTargetEntry = tracker.getEntry(canonicalUri)
+        this.verifyCommittedEntryMatchesBoundSource(pinnedTargetEntry, target.source)
+
+        // 4. Prepare semantic definition session using the tracked read view (no synthetic open document!)
+        const session = await this.definitionProvider.prepareTargetSession(
+            canonicalUri,
+            openDoc,
+            documentManager,
+            {
+                trackedView: tracker,
+                skipInitialTargetPreparation: true,
+                preSyncedClassFolders: syncedClassFolders
+            }
+        )
+
+        reportTelemetry(RequestType.Definition)
+
+        // 5. Resolve definition at the bound position
+        const legacyOutcome = await session.resolveAtPosition(target.position)
+
+        // 6. Build closed v6 entity + source result from pinned committed state
+        const built = buildDefinitionV6FromLegacyOutcome(
+            legacyOutcome,
+            tracker,
+            session.isUriInWorkspace
+        )
+        if ('missingSourceUris' in built) {
+            throw new ResponseError(
+                LSPErrorCodes.RequestFailed,
+                `Resolved declaration lacks committed source evidence for: ${built.missingSourceUris.join(', ')}.`
+            )
+        }
+
+        // 7. Re-verify bound input against current live source AND verify all pinned dependencies before returning
+        await this.verifyBoundSourceMatchesCurrent(target.source, documentManager)
+        const consistency = tracker.checkConsistency()
+        if (!consistency.consistent) {
+            if (consistency.kind === 'bound_input') {
+                throw new BoundInputStaleError(consistency.reason)
+            }
+            throw new ConsistencyInvalidatedError(consistency.reason)
+        }
+
+        return built.result
+    }
+
+    /**
+     * Executes `matlab/referencesWithStatus` (protocol v6) for either a source-bound position
+     * or a file-scoped named selector, returning occurrences, physical owners, target entity,
+     * and committed source records within one shared 2-attempt server budget.
+     */
+    async resolveReferencesV6 (
+        params: ReferencesV6Params,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<ReferencesV6Result> {
+        const matlabConnection = await this.deps.matlabLifecycleManager.getMatlabConnection(true)
+        if (matlabConnection == null) {
+            LifecycleNotificationHelper.notifyMatlabRequirement()
+            reportTelemetry(RequestType.References, ActionErrorConditions.MatlabUnavailable)
+            throw new ResponseError(LSPErrorCodes.RequestFailed, 'MATLAB is unavailable.')
+        }
+
+        if (this.deps.workspaceIndexer == null || this.deps.pathSynchronizer == null) {
+            throw new ResponseError(
+                ErrorCodes.InternalError,
+                'Workspace cross-file indexing services are not initialized.'
+            )
+        }
+
+        let lastConsistencyReason = 'Workspace or semantic dependencies changed during reference analysis.'
+
+        for (let attempt = 1; attempt <= MAX_CONSISTENCY_ATTEMPTS; attempt++) {
+            try {
+                return await this.runSingleReferencesAttempt(params, documentManager)
+            } catch (err) {
+                if (err instanceof BoundInputStaleError) {
+                    // Stale bound input is always terminal; never retry or rebind.
+                    throw new ResponseError(LSPErrorCodes.ContentModified, err.message)
+                }
+                if (err instanceof ConsistencyInvalidatedError) {
+                    lastConsistencyReason = err.message
+                    if (attempt < MAX_CONSISTENCY_ATTEMPTS) {
+                        continue
+                    }
+                    throw new ResponseError(LSPErrorCodes.ContentModified, lastConsistencyReason)
+                }
+                throw err
+            }
+        }
+
+        throw new ResponseError(LSPErrorCodes.ContentModified, lastConsistencyReason)
+    }
+
+    private async prepareNamedReferenceFile (
+        target: NamedReferenceTarget,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<{ canonicalUri: string, entry: Readonly<FileIndexEntry> | undefined }> {
+        const canonicalUri = toCanonicalFileUri(target.uri)
+
+        if (this.deps.workspaceIndexer != null && typeof this.deps.workspaceIndexer.awaitPendingMutations === 'function') {
+            await this.deps.workspaceIndexer.awaitPendingMutations()
+        }
+
+        const openDoc = findOpenDocumentByUri(documentManager, canonicalUri)
+        if (openDoc != null) {
+            if (typeof this.deps.documentIndexer.ensureDocumentParsed === 'function') {
+                await this.deps.documentIndexer.ensureDocumentParsed(openDoc)
+            } else {
+                await this.deps.documentIndexer.ensureDocumentIndexIsUpdated(openDoc)
+            }
+        } else {
+            const existing = this.deps.fileInfoIndex.getEntry(canonicalUri)
+            if (existing == null || existing.status !== 'ok' || buildNavigationSourceRecord(existing) == null) {
+                if (typeof this.deps.indexer.ensureClosedFileIndexedFromDisk === 'function') {
+                    const idxRes = await this.deps.indexer.ensureClosedFileIndexedFromDisk(canonicalUri)
+                    if (idxRes.status === 'stale') {
+                        throw new ConsistencyInvalidatedError(`File "${canonicalUri}" changed while indexing for named selection.`)
+                    }
+                } else if (typeof this.deps.indexer.indexFileFromDisk === 'function') {
+                    await this.deps.indexer.indexFileFromDisk(canonicalUri)
+                } else if (typeof this.deps.indexer.indexFile === 'function') {
+                    await this.deps.indexer.indexFile(canonicalUri)
+                }
+            }
+        }
+
+        return {
+            canonicalUri,
+            entry: this.deps.fileInfoIndex.getEntry(canonicalUri)
+        }
+    }
+
+    private selectNamedReferenceTarget (
+        canonicalUri: string,
+        selector: NamedNavigationSelector,
+        entry: Readonly<FileIndexEntry> | undefined
+    ): { position: Position, entity: NavigationEntityWithoutId } {
+        if (entry == null || entry.status !== 'ok' || entry.codeInfo == null || entry.normalizedSourceText == null) {
+            const reason = entry?.status === 'skippedSizeLimit'
+                ? 'File skipped due to MATLAB.maxFileSizeForAnalysis.'
+                : (entry?.errorInfo ?? 'Committed parse information is unavailable.')
+            throw createTargetSelectionError(
+                'target_incomplete',
+                `Cannot establish unique target in "${canonicalUri}": ${reason}`,
+                { failedFiles: [{ uri: canonicalUri, reason }] }
+            )
+        }
+
+        const sourceRecord = buildNavigationSourceRecord(entry)
+        if (sourceRecord == null) {
+            throw createTargetSelectionError(
+                'target_incomplete',
+                `Cannot establish unique target in "${canonicalUri}": committed source evidence is unavailable.`,
+                { failedFiles: [{ uri: canonicalUri, reason: 'Missing committed source digest or version evidence.' }] }
+            )
+        }
+
+        const fileKey = canonicalFileKey(canonicalUri)
+        const catalog = MatlabSymbolCatalog.build({
+            eligibleKeys: new Set([fileKey]),
+            failedFiles: [],
+            skippedFiles: [],
+            fileInfoIndex: this.deps.fileInfoIndex
+        })
+
+        const queryRes = catalog.query({
+            scopeKind: 'file',
+            view: 'physical',
+            selector,
+            depth: 0
+        })
+
+        if (queryRes.status !== 'complete') {
+            const reason = queryRes.reason ?? 'File scope is incomplete for named target selection.'
+            const failedFiles = queryRes.failedFiles.length > 0
+                ? queryRes.failedFiles.map(u => ({ uri: u, reason }))
+                : [{ uri: canonicalUri, reason }]
+            throw createTargetSelectionError(
+                'target_incomplete',
+                `Cannot establish unique target in "${canonicalUri}": ${reason}`,
+                { failedFiles }
+            )
+        }
+
+        const byId = new Map(queryRes.symbols.map(s => [s.id, s]))
+        let matched = queryRes.matchedRootIds
+            .map(id => byId.get(id))
+            .filter((s): s is NonNullable<typeof s> => s != null)
+
+        if (matched.length === 0) {
+            throw createTargetSelectionError(
+                'target_not_found',
+                `No matching symbol found in "${canonicalUri}".`
+            )
+        }
+
+        if (matched.length > 1 && selector.matchMode === 'suffix') {
+            // Structured exact tiebreak preserving overloadIndex and localSegments
+            const exactSelector: NamedNavigationSelector = {
+                ...selector,
+                matchMode: 'exact'
+            }
+            const exactRes = catalog.query({
+                scopeKind: 'file',
+                view: 'physical',
+                selector: exactSelector,
+                depth: 0
+            })
+            const exactById = new Map(exactRes.symbols.map(s => [s.id, s]))
+            const exactMatched = exactRes.matchedRootIds
+                .map(id => exactById.get(id))
+                .filter((s): s is NonNullable<typeof s> => s != null)
+            if (exactMatched.length === 1) {
+                matched = exactMatched
+            }
+        }
+
+        if (matched.length > 1) {
+            throw createTargetSelectionError(
+                'target_ambiguous',
+                `Multiple symbols in "${canonicalUri}" match the requested selector.`,
+                {
+                    candidates: matched.map(m => ({
+                        label: m.qualifiedName ?? m.namePath,
+                        uri: m.uri
+                    }))
+                }
+            )
+        }
+
+        const selected = matched[0]
+        const sourceIndex = new SourceIndex(entry.normalizedSourceText)
+        const flattened = flattenPhysicalSymbolTree(entry.codeInfo, sourceIndex)
+        const flatMatch = flattened.find(
+            f => f.namePath === selected.namePath && areRangesEqual(f.leaf.symbol.selectionRange, selected.selectionRange)
+        )
+        if (flatMatch == null) {
+            throw createTargetSelectionError(
+                'target_incomplete',
+                `Selected symbol "${selected.namePath}" could not be aligned with committed physical tree in "${canonicalUri}".`,
+                { failedFiles: [{ uri: canonicalUri, reason: 'Physical symbol tree mismatch.' }] }
+            )
+        }
+
+        return {
+            position: selected.selectionRange.start,
+            entity: buildEntityFromFlattenedNode(canonicalUri, flatMatch)
+        }
+    }
+
+    private resolvePhysicalOwnerForOccurrence (
+        occUri: string,
+        occRange: Range,
+        entry: Readonly<FileIndexEntry>
+    ): { kind: 'entity', entity: NavigationEntityWithoutId } | { kind: 'unresolved', reason: string } {
+        if (entry.status !== 'ok' || entry.codeInfo == null || entry.normalizedSourceText == null) {
+            return { kind: 'unresolved', reason: 'Committed source or AST unavailable for owner attribution.' }
+        }
+        if (entry.errorInfo != null && entry.errorInfo.trim().length > 0) {
+            return { kind: 'unresolved', reason: `File has parse errors: ${entry.errorInfo}` }
+        }
+
+        const canonicalUri = toCanonicalFileUri(occUri)
+        const fullRange = computeFullAnalysisRange(entry.normalizedSourceText)
+        const containsFullRange = (outer: Range, inner: Range): boolean =>
+            comparePositions(outer.start, inner.start) <= 0 && comparePositions(inner.end, outer.end) <= 0
+
+        if (!containsFullRange(fullRange, occRange)) {
+            return { kind: 'unresolved', reason: 'Occurrence range is outside committed file bounds.' }
+        }
+
+        const sourceIndex = new SourceIndex(entry.normalizedSourceText)
+        const flattened = flattenPhysicalSymbolTree(entry.codeInfo, sourceIndex)
+        const spanOf = (r: Range): number =>
+            (r.end.line - r.start.line) * 100000 + (r.end.character - r.start.character)
+
+        const pickDeepest = <T extends { readonly leaf: { readonly symbol: { readonly range: Range } } }>(
+            candidates: readonly T[]
+        ): { status: 'unique', item: T } | { status: 'ambiguous' } | { status: 'none' } => {
+            if (candidates.length === 0) {
+                return { status: 'none' }
+            }
+            let minSpan = Number.POSITIVE_INFINITY
+            for (const c of candidates) {
+                const sp = spanOf(c.leaf.symbol.range)
+                if (sp < minSpan) {
+                    minSpan = sp
+                }
+            }
+            const deepest = candidates.filter(c => spanOf(c.leaf.symbol.range) === minSpan)
+            if (deepest.length > 1) {
+                return { status: 'ambiguous' }
+            }
+            // Verify every other enclosing candidate genuinely encloses the deepest one (strict nesting)
+            const chosen = deepest[0]
+            for (const other of candidates) {
+                if (other !== chosen && !containsFullRange(other.leaf.symbol.range, chosen.leaf.symbol.range)) {
+                    return { status: 'ambiguous' }
+                }
+            }
+            return { status: 'unique', item: chosen }
+        }
+
+        // Priority 1: Deepest enclosing callable (function, method, constructor)
+        const callables = flattened.filter(f =>
+            (
+                f.leaf.symbol.kind === SymbolKind.Function ||
+                f.leaf.symbol.kind === SymbolKind.Method ||
+                f.leaf.symbol.kind === SymbolKind.Constructor
+            ) && containsFullRange(f.leaf.symbol.range, occRange)
+        )
+        const bestCallable = pickDeepest(callables)
+        if (bestCallable.status === 'ambiguous') {
+            return { kind: 'unresolved', reason: 'Conflicting enclosing callable ranges for occurrence.' }
+        }
+        if (bestCallable.status === 'unique') {
+            return { kind: 'entity', entity: buildEntityFromFlattenedNode(canonicalUri, bestCallable.item) }
+        }
+
+        const enclosingClasses = flattened.filter(f =>
+            f.leaf.symbol.kind === SymbolKind.Class && containsFullRange(f.leaf.symbol.range, occRange)
+        )
+
+        // Priority 2: Explicit section for script-level code (never inside a callable or class)
+        if (enclosingClasses.length === 0) {
+            const sections = flattened.filter(f =>
+                f.leaf.symbol.kind === SymbolKind.Module && containsFullRange(f.leaf.symbol.range, occRange)
+            )
+            const bestSection = pickDeepest(sections)
+            if (bestSection.status === 'ambiguous') {
+                return { kind: 'unresolved', reason: 'Conflicting enclosing script section ranges for occurrence.' }
+            }
+            if (bestSection.status === 'unique') {
+                return { kind: 'entity', entity: buildEntityFromFlattenedNode(canonicalUri, bestSection.item) }
+            }
+        }
+
+        // Priority 3: Enclosing class for class-level code outside a callable
+        const bestClass = pickDeepest(enclosingClasses)
+        if (bestClass.status === 'ambiguous') {
+            return { kind: 'unresolved', reason: 'Conflicting enclosing class ranges for occurrence.' }
+        }
+        if (bestClass.status === 'unique') {
+            return { kind: 'entity', entity: buildEntityFromFlattenedNode(canonicalUri, bestClass.item) }
+        }
+
+        // Priority 4: Actual file ONLY for proven top-level code (reject partial boundary straddles)
+        const straddlesBoundary = flattened.some(f => {
+            const k = f.leaf.symbol.kind
+            if (
+                k !== SymbolKind.Function &&
+                k !== SymbolKind.Method &&
+                k !== SymbolKind.Constructor &&
+                k !== SymbolKind.Class &&
+                k !== SymbolKind.Module
+            ) {
+                return false
+            }
+            const r = f.leaf.symbol.range
+            const startIn = isPositionWithinRange(occRange.start, r)
+            const endIn = isPositionWithinRange(occRange.end, r)
+            return startIn !== endIn
+        })
+        if (straddlesBoundary) {
+            return { kind: 'unresolved', reason: 'Occurrence straddles enclosing symbol boundary.' }
+        }
+
+        return {
+            kind: 'entity',
+            entity: buildFileNavigationEntity(canonicalUri, entry.normalizedSourceText)
+        }
+    }
+
+    private async runSingleReferencesAttempt (
+        params: ReferencesV6Params,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<ReferencesV6Result> {
+        const initialSessionRevision = typeof this.deps.matlabLifecycleManager.getEstablishedSessionRevision === 'function'
+            ? this.deps.matlabLifecycleManager.getEstablishedSessionRevision()
+            : null
+
+        let canonicalUri: string
+        let selectedPosition: Position
+        let preselectedTargetEntity: NavigationEntityWithoutId | null = null
+        let boundInputKey: string | undefined
+
+        if (params.target.kind === 'position') {
+            const prepared = await this.prepareBoundTarget(params.target, documentManager)
+            canonicalUri = prepared.canonicalUri
+            selectedPosition = params.target.position
+            boundInputKey = canonicalFileKey(canonicalUri)
+        } else {
+            const prepared = await this.prepareNamedReferenceFile(params.target, documentManager)
+            canonicalUri = prepared.canonicalUri
+            const selected = this.selectNamedReferenceTarget(canonicalUri, params.target.selector, prepared.entry)
+            selectedPosition = selected.position
+            preselectedTargetEntity = selected.entity
+        }
+
+        let inheritNestedImports = true
+        let missingReleaseEnv = false
+        if (this.deps.renameEnvProvider != null) {
+            const envInfo = await this.deps.renameEnvProvider.getEnvironmentInfo()
+            if (envInfo != null) {
+                inheritNestedImports = envInfo.isR2019bOrLater
+            } else {
+                missingReleaseEnv = true
+            }
+        }
+
+        const workspaceIndexer = this.deps.workspaceIndexer
+        const pathSynchronizer = this.deps.pathSynchronizer
+        if (workspaceIndexer == null || pathSynchronizer == null) {
+            throw new ResponseError(
+                ErrorCodes.InternalError,
+                'Workspace cross-file indexing services are not initialized.'
+            )
+        }
+
+        const initialPathEpoch = pathSynchronizer.getPathEpoch()
+        const initialResolverCacheEpoch = typeof this.deps.pathResolver.getCacheEpoch === 'function'
+            ? this.deps.pathResolver.getCacheEpoch()
+            : 0
+        const tracker = new NavigationReadTracker(
+            this.deps.fileInfoIndex,
+            pathSynchronizer,
+            this.deps.pathResolver,
+            this.deps.matlabLifecycleManager,
+            initialPathEpoch,
+            initialResolverCacheEpoch,
+            initialSessionRevision,
+            boundInputKey
+        )
+        const pinnedTargetEntry = tracker.getEntry(canonicalUri)
+        if (params.target.kind === 'position') {
+            this.verifyCommittedEntryMatchesBoundSource(pinnedTargetEntry, params.target.source)
+        }
+
+        const refDeps: CrossFileReferencesDependencies = {
+            fileInfoIndex: this.deps.fileInfoIndex,
+            documentManager,
+            documentIndexer: this.deps.documentIndexer,
+            workspaceIndexer,
+            pathSynchronizer,
+            pathResolver: this.deps.pathResolver,
+            indexer: this.deps.indexer,
+            requestType: RequestType.References,
+            externalMetadataProvider: this.deps.externalMetadataProvider,
+            inheritNestedImports,
+            trackedView: tracker
+        }
+
+        const attemptOutcome = await runSingleCrossFileReferencesAttempt(canonicalUri, selectedPosition, refDeps)
+        if (attemptOutcome.kind === 'invalidated') {
+            // Re-check bound input first: if the bound input itself changed, fail terminally without retry!
+            if (params.target.kind === 'position') {
+                await this.verifyBoundSourceMatchesCurrent(params.target.source, documentManager)
+            }
+            throw new ConsistencyInvalidatedError(attemptOutcome.reason)
+        }
+
+        const { detailed, targetDeclarations, allMatchedSites, snapshot } = attemptOutcome
+        const legacyResult = detailed.result
+
+        // Build target entity (from preselected named symbol, or materialized from targetDeclarations)
+        const table = new NavigationEntityTableBuilder()
+        let targetEntityId: string | undefined
+
+        if (preselectedTargetEntity != null) {
+            const targetEntry = tracker.getEntry(preselectedTargetEntity.uri)
+            const id = table.addEntity(preselectedTargetEntity, targetEntry)
+            if (id == null) {
+                throw new ResponseError(
+                    LSPErrorCodes.RequestFailed,
+                    `Selected target "${preselectedTargetEntity.namePath}" lacks committed source evidence.`
+                )
+            }
+            targetEntityId = id
+        } else if (targetDeclarations.length > 0) {
+            const declSpecs = []
+            const entryByUri = new Map<string, Readonly<FileIndexEntry>>()
+            for (const declLoc of targetDeclarations) {
+                const declUri = toCanonicalFileUri(declLoc.uri)
+                const declEntry = tracker.getEntry(declUri)
+                const spec = declEntry != null ? materializeEntityForResolvedLocation(declLoc, declEntry, 0) : null
+                if (spec != null && declEntry != null) {
+                    declSpecs.push(spec)
+                    entryByUri.set(spec.entity.uri, declEntry)
+                }
+            }
+            if (declSpecs.length > 0) {
+                const primary = orderDeclarationEntitySpecs(declSpecs)[0]
+                const id = table.addEntity(primary.entity, entryByUri.get(primary.entity.uri))
+                if (id == null) {
+                    throw new ResponseError(
+                        LSPErrorCodes.RequestFailed,
+                        `Selected target at "${primary.entity.uri}" lacks committed source evidence.`
+                    )
+                }
+                targetEntityId = id
+            }
+        }
+
+        const failedFilesSet = new Set<string>((legacyResult.failedFiles ?? []).map(u => toCanonicalFileUri(u)))
+        const skippedFilesSet = new Set<string>((legacyResult.skippedFiles ?? []).map(u => toCanonicalFileUri(u)))
+        const unresolvedCandidates: UnresolvedCandidateInfo[] = [...(legacyResult.unresolvedCandidates ?? [])]
+
+        // Handle unsupported target outcomes explicitly (closed targetless vs target-verified variants)
+        if (legacyResult.status === 'unsupported') {
+            const unsupReason = (legacyResult.reason != null && legacyResult.reason.trim().length > 0)
+                ? legacyResult.reason
+                : 'Reference search is not supported for this target.'
+            await this.validateReferenceAttemptFinalConsistency(params, documentManager, snapshot, refDeps, tracker)
+
+            if (targetEntityId == null) {
+                return {
+                    status: 'unsupported',
+                    reason: unsupReason,
+                    entities: [],
+                    sources: [],
+                    occurrences: [],
+                    failedFiles: Array.from(failedFilesSet).sort(),
+                    skippedFiles: Array.from(skippedFilesSet).sort(),
+                    unresolvedCandidates
+                }
+            }
+
+            // Prove symbolScope only when the reference engine actually classified a reference-search scope
+            const provedScope = detailed.target.kind !== 'none' ? legacyResult.symbolScope : undefined
+            return {
+                status: 'unsupported',
+                targetEntityId,
+                ...(provedScope != null ? { symbolScope: provedScope } : {}),
+                reason: unsupReason,
+                entities: table.buildEntities(),
+                sources: table.buildSources(),
+                occurrences: [],
+                failedFiles: Array.from(failedFilesSet).sort(),
+                skippedFiles: Array.from(skippedFilesSet).sort(),
+                unresolvedCandidates
+            }
+        }
+
+        if (targetEntityId == null) {
+            throw new ResponseError(
+                LSPErrorCodes.RequestFailed,
+                'Selected reference target lacks verified declaration or committed source evidence.'
+            )
+        }
+
+        // Materialize occurrences, filter includeDeclaration/includeImports, and assign physical owners
+        const occurrences: ReferenceOccurrenceV6[] = []
+        const extraPartialReasons: string[] = []
+
+        const sortedSites = [...allMatchedSites].sort((a, b) => {
+            const ua = toCanonicalFileUri(a.location.uri)
+            const ub = toCanonicalFileUri(b.location.uri)
+            if (ua !== ub) {
+                return ua < ub ? -1 : 1
+            }
+            const rc = compareRanges(a.location.range, b.location.range)
+            if (rc !== 0) {
+                return rc
+            }
+            return a.source < b.source ? -1 : (a.source > b.source ? 1 : 0)
+        })
+
+        for (const site of sortedSites) {
+            const occUri = toCanonicalFileUri(site.location.uri)
+            const isDeclaration = targetDeclarations.some(decl =>
+                canonicalFileKey(decl.uri) === canonicalFileKey(occUri) &&
+                areRangesEqual(decl.range, site.location.range)
+            )
+
+            if (!params.includeDeclaration && isDeclaration) {
+                continue
+            }
+            if (!params.includeImports && site.source === 'import') {
+                continue
+            }
+
+            const occEntry = tracker.getEntry(occUri)
+            if (!table.addSourceForUri(occEntry, occUri) || occEntry == null) {
+                // Missing source evidence for an occurrence -> omit occurrence, record failedFile, mark partial
+                failedFilesSet.add(occUri)
+                extraPartialReasons.push(`Omitted reference occurrence in "${occUri}" because committed source evidence is unavailable.`)
+                continue
+            }
+
+            const ownerResolution = this.resolvePhysicalOwnerForOccurrence(occUri, site.location.range, occEntry)
+            let owner: ReferenceOccurrenceOwnerV6
+            if (ownerResolution.kind === 'entity') {
+                const ownerId = table.addEntity(ownerResolution.entity, occEntry)
+                if (ownerId == null) {
+                    failedFilesSet.add(occUri)
+                    extraPartialReasons.push(`Omitted reference occurrence in "${occUri}" because owner source evidence is unavailable.`)
+                    continue
+                }
+                owner = { kind: 'entity', entityId: ownerId }
+            } else {
+                // Keep verified occurrence with explicit unresolved owner and mark coverage partial
+                owner = { kind: 'unresolved', reason: ownerResolution.reason }
+                extraPartialReasons.push(ownerResolution.reason)
+            }
+
+            occurrences.push({
+                uri: occUri,
+                range: site.location.range,
+                source: site.source,
+                isDeclaration,
+                owner
+            })
+        }
+
+        // Validate final consistency BEFORE returning (bound input + workspace snapshot + tracker + session)
+        await this.validateReferenceAttemptFinalConsistency(params, documentManager, snapshot, refDeps, tracker)
+
+        const failedFiles = Array.from(failedFilesSet).sort()
+        const skippedFiles = Array.from(skippedFilesSet).sort()
+        const hasUnresolvedOwner = occurrences.some(o => o.owner.kind === 'unresolved')
+        const isPartial =
+            legacyResult.status === 'partial' ||
+            missingReleaseEnv ||
+            failedFiles.length > 0 ||
+            skippedFiles.length > 0 ||
+            unresolvedCandidates.length > 0 ||
+            hasUnresolvedOwner ||
+            extraPartialReasons.length > 0
+
+        if (!isPartial) {
+            return {
+                status: 'complete',
+                targetEntityId,
+                symbolScope: legacyResult.symbolScope,
+                entities: table.buildEntities(),
+                sources: table.buildSources(),
+                occurrences,
+                failedFiles: [],
+                skippedFiles: [],
+                unresolvedCandidates: []
+            }
+        }
+
+        const reasonParts: string[] = []
+        if (legacyResult.reason != null && legacyResult.reason.trim().length > 0) {
+            reasonParts.push(legacyResult.reason)
+        }
+        if (missingReleaseEnv) {
+            reasonParts.push('Could not determine MATLAB release information from MVM; release-aware import precedence could not be verified as complete.')
+        }
+        for (const r of extraPartialReasons) {
+            if (!reasonParts.includes(r)) {
+                reasonParts.push(r)
+            }
+        }
+        const finalReason = reasonParts.length > 0
+            ? reasonParts.join(' ')
+            : 'Reference coverage is partial due to incomplete workspace or owner evidence.'
+
+        return {
+            status: 'partial',
+            targetEntityId,
+            symbolScope: legacyResult.symbolScope,
+            reason: finalReason,
+            entities: table.buildEntities(),
+            sources: table.buildSources(),
+            occurrences,
+            failedFiles,
+            skippedFiles,
+            unresolvedCandidates
+        }
+    }
+
+    private async validateReferenceAttemptFinalConsistency (
+        params: ReferencesV6Params,
+        documentManager: TextDocuments<TextDocument>,
+        snapshot: Parameters<typeof isWorkspaceAnalysisSnapshotUnchanged>[0] | undefined,
+        refDeps: CrossFileReferencesDependencies,
+        tracker: NavigationReadTracker
+    ): Promise<void> {
+        if (params.target.kind === 'position') {
+            await this.verifyBoundSourceMatchesCurrent(params.target.source, documentManager)
+        }
+
+        const consistency = tracker.checkConsistency()
+        if (!consistency.consistent) {
+            if (consistency.kind === 'bound_input') {
+                throw new BoundInputStaleError(consistency.reason)
+            }
+            throw new ConsistencyInvalidatedError(consistency.reason)
+        }
+
+        if (snapshot != null && !isWorkspaceAnalysisSnapshotUnchanged(snapshot, refDeps)) {
+            throw new ConsistencyInvalidatedError('Workspace snapshot changed before returning reference result.')
+        }
+    }
+}

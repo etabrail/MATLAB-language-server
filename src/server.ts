@@ -2,13 +2,11 @@
 
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import {
-    DefinitionParams,
     DidChangeWatchedFilesNotification,
     DidChangeWatchedFilesRegistrationOptions,
     ImplementationParams,
     InitializeParams,
     InitializeResult,
-    ReferenceParams,
     RenameParams,
     TextDocuments,
     SemanticTokensRequest,
@@ -611,7 +609,7 @@ export async function startServer (): Promise<void> {
         return await navigationSupportProvider.handleDefinitionRequest(params, documentManager)
     })
 
-    registerAnalysisRequest('matlab/definitionWithStatus', async (params: DefinitionParams) => {
+    registerAnalysisRequest('matlab/definitionWithStatus', async (params: unknown) => {
         return await navigationSupportProvider.handleDefinitionWithStatusRequest(params, documentManager)
     })
 
@@ -627,7 +625,7 @@ export async function startServer (): Promise<void> {
         return await navigationSupportProvider.handleReferencesRequest(params, documentManager)
     })
 
-    registerAnalysisRequest('matlab/referencesWithStatus', async (params: ReferenceParams) => {
+    registerAnalysisRequest('matlab/referencesWithStatus', async (params: unknown) => {
         return await navigationSupportProvider.handleReferencesWithStatusRequest(params, documentManager)
     })
 

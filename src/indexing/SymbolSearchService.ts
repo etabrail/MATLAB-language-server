@@ -5,7 +5,8 @@ import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex, {
     FunctionContainer, FunctionOrUnboundIdentifier, FunctionParentScope,
     Identifier, IdentifierMap, MatlabClassdefInfo, MatlabClassInfo, MatlabCodeInfo, MatlabFunctionInfo,
-    MatlabFunctionScopeInfo, MatlabGlobalScopeInfo, MatlabVariableInfo, NamedRange, ReferenceInfo, ScopedNamedRange
+    MatlabFunctionScopeInfo, MatlabGlobalScopeInfo, MatlabVariableInfo, NamedRange, ReferenceInfo, ScopedNamedRange,
+    TrackedFileInfoView
 } from './FileInfoIndex'
 import { Actions, reportTelemetryAction } from '../logging/TelemetryUtils'
 import PathResolver from '../providers/navigation/PathResolver'
@@ -95,8 +96,13 @@ export interface RefsAndDefsResult {
 function getSourceIndexForSearch (
     uri: string,
     fileInfoIndex: FileInfoIndex,
-    documentManager: TextDocuments<TextDocument>
+    documentManager: TextDocuments<TextDocument>,
+    trackedView?: TrackedFileInfoView
 ): SourceIndex | null {
+    if (trackedView != null) {
+        const committed = trackedView.getCommittedNormalizedSourceText(uri)
+        return committed != null ? new SourceIndex(committed) : null
+    }
     const entry = fileInfoIndex.getEntry(uri)
     if (entry?.normalizedSourceText != null) {
         return new SourceIndex(entry.normalizedSourceText)
@@ -182,10 +188,11 @@ export function findReferences (
  */
 export async function findDefinitions (
     uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>,
-    pathResolver: PathResolver, indexer: Indexer, requestType: RequestType
+    pathResolver: PathResolver, indexer: Indexer, requestType: RequestType,
+    trackedView?: TrackedFileInfoView
 ): Promise<Location[]> {
     const defsParams = getScopedIdAndCodeInfo(
-        uri, position, fileInfoIndex, documentManager, requestType
+        uri, position, fileInfoIndex, documentManager, requestType, trackedView
     )
 
     if (defsParams == null) {
@@ -193,7 +200,7 @@ export async function findDefinitions (
     }
 
     const [scopedId, codeInfo] = defsParams
-    const sourceIndex = getSourceIndexForSearch(codeInfo.uri, fileInfoIndex, documentManager)
+    const sourceIndex = getSourceIndexForSearch(codeInfo.uri, fileInfoIndex, documentManager, trackedView)
 
     reportTelemetry(requestType)
 
@@ -210,7 +217,7 @@ export async function findDefinitions (
     // be defined outside the file, look for definitions
     // on the path
     if (scopedId instanceof ClassReference || scopedId instanceof ScopedFunctionOrUnboundReference) {
-        return await findDefinitionsOnPathWithExpansion(scopedId, uri, pathResolver, indexer, fileInfoIndex)
+        return await findDefinitionsOnPathWithExpansion(scopedId, uri, pathResolver, indexer, fileInfoIndex, trackedView)
     }
 
     return []
@@ -247,10 +254,11 @@ export async function findDefinitions (
  */
 export function findLocalReferencesAndDefinitions (
     uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>,
-    requestType: RequestType
+    requestType: RequestType,
+    trackedView?: TrackedFileInfoView
 ): RefsAndDefsResult {
     const refsAndDefsParams = getScopedIdAndCodeInfo(
-        uri, position, fileInfoIndex, documentManager, requestType
+        uri, position, fileInfoIndex, documentManager, requestType, trackedView
     )
 
     if (refsAndDefsParams == null) {
@@ -258,7 +266,7 @@ export function findLocalReferencesAndDefinitions (
     }
 
     const [scopedId, codeInfo] = refsAndDefsParams
-    const sourceIndex = getSourceIndexForSearch(codeInfo.uri, fileInfoIndex, documentManager)
+    const sourceIndex = getSourceIndexForSearch(codeInfo.uri, fileInfoIndex, documentManager, trackedView)
 
     reportTelemetry(requestType)
     return findRefsOrDefs(scopedId, codeInfo, ResultType.All, sourceIndex)
@@ -2072,7 +2080,7 @@ type ScopedOutsideReference = ClassReference | ScopedFunctionOrUnboundReference
 
 async function findDefinitionsOnPathWithExpansion (
     scopedId: ScopedOutsideReference, sourceUri: string, pathResolver: PathResolver, indexer: Indexer,
-    fileInfoIndex: FileInfoIndex
+    fileInfoIndex: FileInfoIndex, trackedView?: TrackedFileInfoView
 ): Promise<Location[]> {
     let definitionUri: string | null = null
     let currentComponentIndex: number
@@ -2108,7 +2116,7 @@ async function findDefinitionsOnPathWithExpansion (
     }
 
     const defLocations: Location[] | null = await findDefinitionsFromOutsideFile(
-        unqualifiedDefinitionsTarget, definitionUri, indexer, fileInfoIndex
+        unqualifiedDefinitionsTarget, definitionUri, indexer, fileInfoIndex, trackedView
     )
 
     if (defLocations != null) {
@@ -2139,14 +2147,21 @@ async function findDefinitionUriOnPath (
 }
 
 async function findDefinitionsFromOutsideFile (
-    unqualifiedDefinitionsTarget: string, definitionUri: string, indexer: Indexer, fileInfoIndex: FileInfoIndex
+    unqualifiedDefinitionsTarget: string, definitionUri: string, indexer: Indexer, fileInfoIndex: FileInfoIndex,
+    trackedView?: TrackedFileInfoView
 ): Promise<Location[] | null> {
     if (!fileInfoIndex.hasCodeInfo(definitionUri)) {
         // Index target file, if necessary
-        await indexer.indexFile(definitionUri)
+        if (typeof indexer.indexFileFromDisk === 'function') {
+            await indexer.indexFileFromDisk(definitionUri)
+        } else {
+            await indexer.indexFile(definitionUri)
+        }
     }
 
-    const defFileCodeInfo = fileInfoIndex.getCodeInfo(definitionUri)
+    const defFileCodeInfo = trackedView != null
+        ? trackedView.getCodeInfo(definitionUri)
+        : fileInfoIndex.getCodeInfo(definitionUri)
 
     // Find definition location(s) within determined file
     if (defFileCodeInfo != null) {
@@ -2173,22 +2188,27 @@ async function findDefinitionsFromOutsideFile (
 /// ////////////////////////////// Helpers /////////////////////////////////
 
 function getScopedIdAndCodeInfo (
-    uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>, requestType: RequestType
+    uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>, requestType: RequestType,
+    trackedView?: TrackedFileInfoView
 ): [ScopedReference, MatlabCodeInfo] | null {
-    const codeInfo: MatlabCodeInfo | undefined = fileInfoIndex.getCodeInfo(uri)
+    const codeInfo: MatlabCodeInfo | undefined = trackedView != null
+        ? trackedView.getCodeInfo(uri)
+        : fileInfoIndex.getCodeInfo(uri)
     if (codeInfo == null) {
         reportTelemetry(requestType, 'File not indexed')
         return null
     }
 
-    const textDocument = documentManager.get(uri) ??
-        documentManager.all().find(doc => canonicalFileKey(doc.uri) === canonicalFileKey(uri))
-    if (textDocument == null) {
-        reportTelemetry(requestType, 'No document')
-        return null
+    if (trackedView == null) {
+        const textDocument = documentManager.get(uri) ??
+            documentManager.all().find(doc => canonicalFileKey(doc.uri) === canonicalFileKey(uri))
+        if (textDocument == null) {
+            reportTelemetry(requestType, 'No document')
+            return null
+        }
     }
 
-    const sourceIndex = getSourceIndexForSearch(codeInfo.uri, fileInfoIndex, documentManager)
+    const sourceIndex = getSourceIndexForSearch(codeInfo.uri, fileInfoIndex, documentManager, trackedView)
     const scopedId: ScopedReference | null = getIdentifierAtPosition(codeInfo, position, sourceIndex)
     if (scopedId == null) {
         if (requestType !== RequestType.DocumentHighlight) {

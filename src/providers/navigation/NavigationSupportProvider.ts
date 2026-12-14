@@ -42,11 +42,14 @@ import { createHierarchicalDocumentSymbols } from '../../indexing/MatlabSymbolTr
 import { canonicalFileKey, normalizeMatlabSourceText } from '../../utils/CanonicalUriUtils'
 import { DocumentUri } from 'vscode-languageserver-types'
 import DefinitionProvider, { DefinitionWithStatusResult } from './DefinitionProvider'
+import { DefinitionV6Result, parseReferencesV6Params, ReferencesV6Result } from './MatlabNavigationProtocol'
+import MatlabNavigationSession from '../../indexing/MatlabNavigationSession'
 import OutgoingCallsProvider, { OutgoingCallsParams } from './OutgoingCallsProvider'
 import { OutgoingCallsWithStatusResult } from '../../indexing/OutgoingCallsEngine'
 
 class NavigationSupportProvider {
     private readonly definitionProvider: DefinitionProvider
+    private readonly navigationSession: MatlabNavigationSession
     private readonly outgoingCallsProvider: OutgoingCallsProvider
 
     constructor (
@@ -60,7 +63,7 @@ class NavigationSupportProvider {
         protected externalClassMetadataProvider?: ExternalClassMetadataProvider,
         protected renameEnvProvider?: RenameEnvironmentProvider
     ) {
-        this.definitionProvider = new DefinitionProvider({
+        const navDeps = {
             matlabLifecycleManager,
             fileInfoIndex,
             indexer,
@@ -70,7 +73,9 @@ class NavigationSupportProvider {
             pathSynchronizer,
             externalMetadataProvider: externalClassMetadataProvider,
             renameEnvProvider
-        })
+        }
+        this.definitionProvider = new DefinitionProvider(navDeps)
+        this.navigationSession = new MatlabNavigationSession(navDeps, this.definitionProvider)
         this.outgoingCallsProvider = new OutgoingCallsProvider({
             matlabLifecycleManager,
             fileInfoIndex,
@@ -90,13 +95,13 @@ class NavigationSupportProvider {
     }
 
     /**
-     * Handles custom `matlab/definitionWithStatus` requests returning structured resolution
-     * status (`resolved | external | ambiguous | unsupported | not_found`) and external metadata.
+     * Handles custom `matlab/definitionWithStatus` (protocol v6) requests returning
+     * source-backed navigation entities and committed source evidence.
      */
     async handleDefinitionWithStatusRequest (
-        params: DefinitionParams,
+        params: unknown,
         documentManager: TextDocuments<TextDocument>
-    ): Promise<DefinitionWithStatusResult> {
+    ): Promise<DefinitionV6Result> {
         return await this.definitionProvider.handleDefinitionWithStatusRequest(params, documentManager)
     }
 
@@ -123,12 +128,21 @@ class NavigationSupportProvider {
     }
 
     /**
-     * Handles custom `matlab/referencesWithStatus` requests returning tri-state
-     * completeness metadata (`complete | partial | unsupported`).
-     * Hard failures (MVM unavailable, indexing failed/disabled/timeout, target parse
-     * failure, PathResolver error, repeated mid-query mutation) throw LSP ResponseError.
+     * Handles custom `matlab/referencesWithStatus` (protocol v6) requests returning
+     * occurrences, physical owners, target entity, and committed source evidence.
      */
     async handleReferencesWithStatusRequest (
+        rawParams: unknown,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<ReferencesV6Result> {
+        const params = parseReferencesV6Params(rawParams)
+        return await this.navigationSession.resolveReferencesV6(params, documentManager)
+    }
+
+    /**
+     * Resolves legacy location-based reference status for standard LSP `textDocument/references`.
+     */
+    async resolveReferencesStatusForStandardLsp (
         params: ReferenceParams,
         documentManager: TextDocuments<TextDocument>
     ): Promise<ReferencesWithStatusResult> {
@@ -194,7 +208,7 @@ class NavigationSupportProvider {
         params: ReferenceParams,
         documentManager: TextDocuments<TextDocument>
     ): Promise<Location[]> {
-        const result = await this.handleReferencesWithStatusRequest(params, documentManager)
+        const result = await this.resolveReferencesStatusForStandardLsp(params, documentManager)
         if (result.status === 'partial' || result.status === 'unsupported') {
             Logger.warn(
                 `textDocument/references returned ${result.status} results` +

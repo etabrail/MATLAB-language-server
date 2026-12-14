@@ -16,7 +16,8 @@ import FileInfoIndex, {
     MatlabClassInfo,
     MatlabCodeInfo,
     MatlabFunctionScopeInfo,
-    MatlabGlobalScopeInfo
+    MatlabGlobalScopeInfo,
+    TrackedFileInfoView
 } from './FileInfoIndex'
 import {
     ExternalClassMetadata,
@@ -378,10 +379,18 @@ export function extractSingleAssignmentConstructorExpr (
 
 export function getSourceIndexForEntry (
     entry: Readonly<FileIndexEntry> | undefined,
-    documentManager?: TextDocuments<TextDocument>
+    documentManager?: TextDocuments<TextDocument>,
+    trackedView?: TrackedFileInfoView
 ): SourceIndex | null {
+    if (trackedView != null && entry != null) {
+        const committedText = trackedView.getCommittedNormalizedSourceText(entry.uri)
+        return committedText != null ? new SourceIndex(committedText) : null
+    }
     if (entry?.normalizedSourceText != null) {
         return new SourceIndex(entry.normalizedSourceText)
+    }
+    if (trackedView?.strictCommittedSourceOnly === true) {
+        return null
     }
     if (entry != null && documentManager != null) {
         const openDoc = findOpenDocumentByUri(documentManager, entry.uri)
@@ -412,6 +421,7 @@ async function isFilePath (fsPath: string): Promise<boolean> {
 
 export interface ClassNameResolutionDeps {
     readonly fileInfoIndex: FileInfoIndex
+    readonly trackedView?: TrackedFileInfoView
     readonly pathResolver: PathResolver
     readonly documentManager?: TextDocuments<TextDocument>
     readonly externalMetadataProvider?: ExternalClassMetadataProvider
@@ -488,9 +498,10 @@ export async function resolveClassByName (
 
     const ensureEntry = async (uri: string): Promise<Readonly<FileIndexEntry> | undefined> => {
         if (deps.ensureFileIndexed != null) {
-            return await deps.ensureFileIndexed(uri)
+            const indexed = await deps.ensureFileIndexed(uri)
+            return deps.trackedView != null ? deps.trackedView.getEntry(uri) : indexed
         }
-        return deps.fileInfoIndex.getEntry(uri)
+        return deps.trackedView != null ? deps.trackedView.getEntry(uri) : deps.fileInfoIndex.getEntry(uri)
     }
     const resolvePriv = deps.resolvePrivateFile ?? defaultResolvePrivateFile
     const resolveExpr = deps.resolveExpressionFile ?? (async (expr: string, ctxUri: string) =>
@@ -515,7 +526,7 @@ export async function resolveClassByName (
                         codeInfo: ci,
                         classInfo: classScope,
                         classdefInfo,
-                        sourceIndex: getSourceIndexForEntry(entry, deps.documentManager)
+                        sourceIndex: getSourceIndexForEntry(entry, deps.documentManager, deps.trackedView)
                     }
                 }
             }
@@ -539,7 +550,7 @@ export async function resolveClassByName (
                         codeInfo: ci,
                         classInfo: classScope,
                         classdefInfo,
-                        sourceIndex: getSourceIndexForEntry(entry, deps.documentManager)
+                        sourceIndex: getSourceIndexForEntry(entry, deps.documentManager, deps.trackedView)
                     }
                 }
                 return { kind: 'not_found' }
@@ -644,7 +655,9 @@ export async function resolveStaticReceiverClass (
         ) {
             const assocClassdef = codeInfo.associatedClassInfo.classdefInfo
             const assocUri = assocClassdef.parentScope.codeInfo.uri
-            const assocEntry = deps.fileInfoIndex.getEntry(assocUri)
+            const assocEntry = deps.trackedView != null
+                ? deps.trackedView.getEntry(assocUri)
+                : deps.fileInfoIndex.getEntry(assocUri)
             const pkg = assocClassdef.parentScope.codeInfo.package
             const qName = pkg.length > 0 ? `${pkg}.${assocClassdef.declarationNameId.name}` : assocClassdef.declarationNameId.name
             return {
@@ -655,7 +668,7 @@ export async function resolveStaticReceiverClass (
                 codeInfo: assocClassdef.parentScope.codeInfo,
                 classInfo: codeInfo.associatedClassInfo,
                 classdefInfo: assocClassdef,
-                sourceIndex: getSourceIndexForEntry(assocEntry, deps.documentManager)
+                sourceIndex: getSourceIndexForEntry(assocEntry, deps.documentManager, deps.trackedView)
             }
         }
 

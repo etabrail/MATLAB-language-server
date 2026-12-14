@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v5
+# MATLAB Analysis Protocol v6
 
 ## Overview
 
@@ -8,15 +8,15 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 5
+      "version": 6
     }
   }
 }
 ```
 
-Both the client (Serena) and the server (`MATLAB-language-server`) accept and advertise only version `5`. Earlier versions (`1`, `2`, `3`, `4`), future/unknown versions (`6`, etc.), extra keys, and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard LSP clients that omit `experimental.matlabAnalysisProtocol` initialize normally for standard LSP features and receive `InvalidRequest` for custom `matlab/*` methods.
+Both the client (Serena) and the server (`MATLAB-language-server`) accept and advertise only version `6`. Earlier versions (`1`, `2`, `3`, `4`, `5`), future/unknown versions (`7`, etc.), extra keys, and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard LSP clients that omit `experimental.matlabAnalysisProtocol` initialize normally for standard LSP features and receive `InvalidRequest` for custom `matlab/*` methods.
 
-No backwards-compatible v4 wire translator or fallback is supported. Both endpoints must be released and installed as a matched v5 pair.
+No backwards-compatible v5 wire translator or fallback is supported. Both endpoints must be released and installed as a matched v6 pair.
 
 ## Exact Source Revision Records (`matlab/querySymbols`)
 
@@ -87,16 +87,32 @@ In protocol v5, `matlab/fieldPathUsagesWithStatus` and `matlab/structShapeWithSt
 - All other preparation, protocol, cancellation, timeout, and server-termination errors retain their existing error behavior and original causes.
 - Successful and server-supplied partial wire schemas remain strict and unchanged.
 
+### `matlab/definitionWithStatus` and `matlab/referencesWithStatus`
+
+In protocol v6, `matlab/definitionWithStatus` and `matlab/referencesWithStatus` adopt source-bound authoritative contracts and the single-request, server-owned attempt budget:
+
+- **Zero backward compatibility:** Legacy unbound `{ textDocument, position }` / `{ textDocument, position, context }` requests fail with `InvalidParams` (`-32602`). Legacy location-only responses are rejected fail-closed by the client decoder.
+- **Bound position inputs:** Both `matlab/definitionWithStatus` and position-mode `matlab/referencesWithStatus` require `target: { kind: "position", source, position }` carrying an exact `open` (`uri`, `lifecycleState: "open"`, `openVersion`, `textUtf8Sha256`) or `closed` (`uri`, `lifecycleState: "closed"`, `rawByteSha256`) source record. Closed inputs remain closed and never trigger synthetic `didOpen`. Stale bound inputs or observed bound-input lifecycle transitions fail terminally with `ContentModified` (`-32801`) with zero retries.
+- **Named reference selection:** Name-mode `matlab/referencesWithStatus` accepts `target: { kind: "name", uri, selector }` using exact/suffix structured selectors (`namePath` or `qualifiedName`, preserving `overloadIndex` and opaque dotted segments). Selection runs inside each server attempt with structured exact-match tiebreak. Malformed selectors fail with `InvalidParams`; missing, ambiguous, or incomplete scopes fail with `RequestFailed` (`-32803`) carrying closed `data.reason` values `target_not_found`, `target_ambiguous`, or `target_incomplete` (never returning a complete empty reference result).
+- **Authoritative entity and source tables:** Responses return closed-key `entities` (`symbol`, `binding`, `file`, `section`) and `sources` tables with 1-to-1 closure against every returned `declarationIds` / `targetEntityId` / `occurrences` / local ambiguity candidate.
+  - `matlab/definitionWithStatus` returns an ordered, non-empty `declarationIds` array (retaining multiple valid writes/definitions while putting the server-selected primary entity first, preferring concrete `@Class/method.m` implementations over linked prototypes).
+  - `matlab/referencesWithStatus` returns `targetEntityId`, `symbolScope`, and `occurrences` carrying `{ uri, range, source, isDeclaration, owner }`, where `owner` is chosen in priority order (deepest enclosing callable -> explicit script section -> enclosing class -> actual file for proven top-level code) or emitted explicitly as `{ kind: "unresolved", reason }` (making coverage `partial`, never inventing a synthetic file owner).
+- **Shared two-attempt consistency budget:** Serena sends one wire RPC per operation and omits both methods from `general.staleRequestSupport.retryOnContentModified`. `MatlabNavigationSession` tracks semantic dependencies (pinned `CodeInfo` identity, `@Class` aggregate & sibling membership, path/resolver epochs, and established MATLAB session revision) across all analysis branches and delegated resolvers, executing at most two attempts per request (attempt 1 + at most one fresh retry after non-input consistency invalidation). Lazy indexing of an unread dependency pins on first load without self-invalidating. Second invalidation fails terminally with `ContentModified` (`-32801`); non-retryable errors retain their original error code and cause without consuming a retry.
+
 ### Other Custom Methods
 
-Other MATLAB custom methods (`matlab/definitionWithStatus`, `matlab/referencesWithStatus`, `matlab/implementationsWithStatus`, `matlab/outgoingCallsWithStatus`, and mutation endpoints) retain their current declared `retryOnContentModified` behavior until migrated in a separate milestone.
+Other MATLAB custom methods (`matlab/implementationsWithStatus`, `matlab/outgoingCallsWithStatus`, and mutation endpoints) retain their current declared `retryOnContentModified` behavior until migrated in a separate milestone.
 
 ## Paired Release Verification
 
-Shared test vectors live in `tests/fixtures/matlab-source-revision-v5.json`. Before releasing either repository, execute the paired release gate from Serena (`scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server> [--receipt <path>]`), which requires clean committed trees, builds the selected server bundle (`npm run package`), hashes the exact built `out/index.js` artifact, validates both checkout SHAs and lockfile hashes before and after test execution, and runs all five required paired tests with zero skips permitted:
+Shared test vectors live in `tests/fixtures/matlab-source-revision-v6.json` and `tests/fixtures/matlab-navigation-v6.json`. Before releasing either repository, execute the paired release gate from Serena (`scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server> [--receipt <path>]`), which requires clean committed trees, builds the selected server bundle (`npm run package`), hashes the exact built `out/index.js` artifact, validates both checkout SHAs and lockfile hashes before and after test execution, and runs all nine required paired tests with zero skips permitted:
 
 1. Built-bundle stdio protocol handshake, routing, and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
 2. Real TypeScript catalog producer to Python adapter consumer contract (`test_runtime_matlab_real_catalog_producer_through_python_adapter`).
 3. Real stdio transport attempt-budget enforcement for symbol queries (`test_runtime_matlab_query_symbols_attempt_budget`).
 4. Real stdio transport attempt-budget enforcement for field-path usages (`test_runtime_matlab_field_path_attempt_budget`).
 5. Real stdio transport attempt-budget enforcement for struct shape (`test_runtime_matlab_struct_shape_attempt_budget`).
+6. Real stdio declaration v6 contract (`test_runtime_matlab_declaration_contract`).
+7. Real stdio referencing-symbols and physical-owner v6 contract (`test_runtime_matlab_referencing_symbols_contract`).
+8. Real stdio bound navigation input-revision and stale-source rejection contract (`test_runtime_matlab_navigation_input_revision`).
+9. Real stdio navigation attempt-budget and consistency contract (`test_runtime_matlab_navigation_attempt_budget`).

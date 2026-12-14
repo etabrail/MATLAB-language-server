@@ -294,7 +294,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         }))
 
         // Cursor on `finiteRealScalar` -> lands on method line 2 col 17 (NOT line 0!)
-        const methodRes = await h.provider.handleDefinitionWithStatusRequest(
+        const methodRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(1, 28) },
             h.documentManager
         )
@@ -306,7 +306,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(h.ensureWorkspaceIndexedStub.called, false)
 
         // Cursor on `validate` -> lands on classdef line 0 col 9
-        const classRes = await h.provider.handleDefinitionWithStatusRequest(
+        const classRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(1, 18) },
             h.documentManager
         )
@@ -315,7 +315,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(classRes.locations[0].range.start.character, 9)
 
         // Cursor on package segment `aa` -> unsupported package namespace segment
-        const pkgRes = await h.provider.handleDefinitionWithStatusRequest(
+        const pkgRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(1, 4) },
             h.documentManager
         )
@@ -447,7 +447,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         }))
 
         // 1. `AtWidget.helper()` -> resolves to concrete `@AtWidget/helper.m`, NOT prototype!
-        const helperCallRes = await h.provider.handleDefinitionWithStatusRequest(
+        const helperCallRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(2, 18) },
             h.documentManager
         )
@@ -457,7 +457,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(helperCallRes.locations[0].range.start.character, 13)
 
         // 2. Cursor on prototype `helper` inside `AtWidget.m` -> jumps to concrete `@AtWidget/helper.m`!
-        const protoRes = await h.provider.handleDefinitionWithStatusRequest(
+        const protoRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: classdefUri }, position: Position.create(6, 14) },
             h.documentManager
         )
@@ -465,7 +465,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(canonicalFileKey(protoRes.locations[0].uri), canonicalFileKey(helperUri))
 
         // 3. Constructor call `w = AtWidget()` -> resolves to `classdef AtWidget` (per Q5)
-        const ctorCallRes = await h.provider.handleDefinitionWithStatusRequest(
+        const ctorCallRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(1, 10) },
             h.documentManager
         )
@@ -474,7 +474,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(ctorCallRes.locations[0].range.start.line, 0)
 
         // 4. Cursor directly on constructor declaration `function obj = AtWidget()` -> stays on constructor
-        const ctorDeclRes = await h.provider.handleDefinitionWithStatusRequest(
+        const ctorDeclRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: classdefUri }, position: Position.create(2, 25) },
             h.documentManager
         )
@@ -562,7 +562,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         }))
 
         // 1. Bare call `compute()` under `import pkgA.compute` -> resolves to `+pkgA/compute.m`
-        const importedCallRes = await h.provider.handleDefinitionWithStatusRequest(
+        const importedCallRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(2, 6) },
             h.documentManager
         )
@@ -570,7 +570,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(canonicalFileKey(importedCallRes.locations[0].uri), canonicalFileKey(fnAUri))
 
         // 2. Cursor directly on `compute` in `import pkgA.compute` -> resolves to `+pkgA/compute.m`
-        const importLineRes = await h.provider.handleDefinitionWithStatusRequest(
+        const importLineRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(1, 18) },
             h.documentManager
         )
@@ -578,7 +578,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(canonicalFileKey(importLineRes.locations[0].uri), canonicalFileKey(fnAUri))
 
         // 3. Conflicting `import pkgA.*; import pkgB.*; compute()` -> ambiguous!
-        const ambRes = await h.provider.handleDefinitionWithStatusRequest(
+        const ambRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(7, 6) },
             h.documentManager
         )
@@ -783,7 +783,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         }))
 
         // 1. Chained arguments type + typed property: `h.child.step()` -> `Sub/step`
-        const chainedRes = await h.provider.handleDefinitionWithStatusRequest(
+        const chainedRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: useUri }, position: Position.create(5, 13) },
             h.documentManager
         )
@@ -792,7 +792,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(chainedRes.locations[0].range.start.line, 2)
 
         // 2. Single-assignment constructor + inherited event: `s = Sub(); s.Changed` -> `Base/Changed`
-        const inheritedEventRes = await h.provider.handleDefinitionWithStatusRequest(
+        const inheritedEventRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: useUri }, position: Position.create(7, 8) },
             h.documentManager
         )
@@ -801,14 +801,14 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(inheritedEventRes.locations[0].range.start.line, 2)
 
         // 3. Reassigned local variable `r`: fails closed as `unsupported`
-        const reassignedRes = await h.provider.handleDefinitionWithStatusRequest(
+        const reassignedRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: useUri }, position: Position.create(10, 7) },
             h.documentManager
         )
         assert.strictEqual(reassignedRes.status, 'unsupported')
 
         // 4. Untyped parameter `u`: fails closed as `unsupported`
-        const untypedRes = await h.provider.handleDefinitionWithStatusRequest(
+        const untypedRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: useUri }, position: Position.create(11, 7) },
             h.documentManager
         )
@@ -816,7 +816,7 @@ describe('DefinitionProvider (Wave 7)', () => {
 
         // 5. Explicit superclass call `obj.step@Base()` inside `Sub.m`:
         //    cursor on `step` -> `Base/step`; cursor on `Base` -> `classdef Base`
-        const superMethodRes = await h.provider.handleDefinitionWithStatusRequest(
+        const superMethodRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: subUri }, position: Position.create(3, 17) },
             h.documentManager
         )
@@ -824,7 +824,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(canonicalFileKey(superMethodRes.locations[0].uri), canonicalFileKey(baseUri))
         assert.strictEqual(superMethodRes.locations[0].range.start.line, 5)
 
-        const superClassRes = await h.provider.handleDefinitionWithStatusRequest(
+        const superClassRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: subUri }, position: Position.create(3, 22) },
             h.documentManager
         )
@@ -982,7 +982,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         }))
 
         // 1. `+aa/private/secretHelper.m` resolves via Step 6 private/ lookup
-        const privRes = await h.provider.handleDefinitionWithStatusRequest(
+        const privRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(1, 8) },
             h.documentManager
         )
@@ -990,7 +990,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(canonicalFileKey(privRes.locations[0].uri), canonicalFileKey(privUri))
 
         // 2. Meta-class `?FriendClass` resolves to `FriendClass.m`
-        const metaRes = await h.provider.handleDefinitionWithStatusRequest(
+        const metaRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(2, 12) },
             h.documentManager
         )
@@ -998,7 +998,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(canonicalFileKey(metaRes.locations[0].uri), canonicalFileKey(friendUri))
 
         // 3. `testCase.verifyEqual` -> external MATLAB superclass method
-        const extMethodRes = await h.provider.handleDefinitionWithStatusRequest(
+        const extMethodRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: testUri }, position: Position.create(3, 25) },
             h.documentManager
         )
@@ -1007,7 +1007,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(extMethodRes.externalTarget?.kind, 'method')
 
         // 4. `classdef TestSample < matlab.unittest.TestCase` -> external MATLAB superclass
-        const extBaseRes = await h.provider.handleDefinitionWithStatusRequest(
+        const extBaseRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: testUri }, position: Position.create(0, 40) },
             h.documentManager
         )
@@ -1039,7 +1039,7 @@ describe('DefinitionProvider (Wave 7)', () => {
 
         await assert.rejects(
             async () => {
-                await h.provider.handleDefinitionWithStatusRequest(
+                await h.provider.resolveDefinitionStatusForDocument(
                     { textDocument: { uri }, position: Position.create(0, 10) },
                     h.documentManager
                 )
@@ -1050,7 +1050,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         ;(h.matlabLifecycleManager.getMatlabConnection as sinon.SinonStub).resolves({} as MatlabConnection)
         await assert.rejects(
             async () => {
-                await h.provider.handleDefinitionWithStatusRequest(
+                await h.provider.resolveDefinitionStatusForDocument(
                     { textDocument: { uri: toCanonicalFileUri(path.join(tempDir, 'unopened.m')) }, position: Position.create(0, 0) },
                     h.documentManager
                 )
@@ -1262,7 +1262,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         }))
 
         // 1. Enum member `cfg.Color.Red`
-        const enumRes = await h.provider.handleDefinitionWithStatusRequest(
+        const enumRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(1, 19) },
             h.documentManager
         )
@@ -1271,7 +1271,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(enumRes.locations[0].range.start.line, 2)
 
         // 2. Constant property `cfg.Limits.MaxCount`
-        const constRes = await h.provider.handleDefinitionWithStatusRequest(
+        const constRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(2, 22) },
             h.documentManager
         )
@@ -1280,7 +1280,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(constRes.locations[0].range.start.line, 2)
 
         // 3. Named function handle `@cfg.Limits.ok` (trailing `.ok` recovered by recoverDottedChainAt!)
-        const handleRes = await h.provider.handleDefinitionWithStatusRequest(
+        const handleRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(3, 21) },
             h.documentManager
         )
@@ -1289,7 +1289,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(handleRes.locations[0].range.start.line, 9)
 
         // 4. Function-syntax method call `check(lim)` with single-assignment constructor receiver
-        const fnSyntaxRes = await h.provider.handleDefinitionWithStatusRequest(
+        const fnSyntaxRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(5, 6) },
             h.documentManager
         )
@@ -1298,7 +1298,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(fnSyntaxRes.locations[0].range.start.line, 5)
 
         // 5. Symbol-less plain script `startup`
-        const scriptRes = await h.provider.handleDefinitionWithStatusRequest(
+        const scriptRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(6, 7) },
             h.documentManager
         )
@@ -1307,7 +1307,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(scriptRes.locations[0].range.start.line, 0)
 
         // 6. `eval`-tainted scope fails closed (`unsupported`) on `lim.check()`
-        const taintedRes = await h.provider.handleDefinitionWithStatusRequest(
+        const taintedRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(11, 10) },
             h.documentManager
         )
@@ -1481,7 +1481,7 @@ describe('DefinitionProvider (Wave 7)', () => {
             isCaseInsensitiveFs: true,
             loadedSimulinkModels: new Set()
         })
-        const nestedRes = await r2019b.h.provider.handleDefinitionWithStatusRequest(
+        const nestedRes = await r2019b.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: r2019b.nestedUri }, position: Position.create(3, 9) },
             r2019b.h.documentManager
         )
@@ -1490,7 +1490,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(nestedRes.locations[0].range.start.line, 4)
 
         // 2. Finding #3 (R2019b+): wildcard miss does NOT resolve path `foo.m` before `sub/private/foo.m`
-        const privRes = await r2019b.h.provider.handleDefinitionWithStatusRequest(
+        const privRes = await r2019b.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: r2019b.wcPrivUri }, position: Position.create(2, 5) },
             r2019b.h.documentManager
         )
@@ -1506,7 +1506,7 @@ describe('DefinitionProvider (Wave 7)', () => {
             isCaseInsensitiveFs: true,
             loadedSimulinkModels: new Set()
         })
-        const preLocalRes = await pre2019b.h.provider.handleDefinitionWithStatusRequest(
+        const preLocalRes = await pre2019b.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: pre2019b.wcPreUri }, position: Position.create(2, 5) },
             pre2019b.h.documentManager
         )
@@ -1551,7 +1551,7 @@ describe('DefinitionProvider (Wave 7)', () => {
                 ]
             }
         }))
-        const divergeRes = await unknownH.h.provider.handleDefinitionWithStatusRequest(
+        const divergeRes = await unknownH.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: divergeUri }, position: Position.create(2, 5) },
             unknownH.h.documentManager
         )
@@ -1559,7 +1559,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.ok(divergeRes.reason?.includes('R2019a'))
 
         // Unaffected call (`nestedRes` where both releases resolve to direct nested `foo`) STILL resolves!
-        const unaffectedRes = await unknownH.h.provider.handleDefinitionWithStatusRequest(
+        const unaffectedRes = await unknownH.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: unknownH.nestedUri }, position: Position.create(3, 9) },
             unknownH.h.documentManager
         )
@@ -1869,21 +1869,21 @@ describe('DefinitionProvider (Wave 7)', () => {
         }))
 
         // 1. Finding #4: reassigned self-receiver fails closed (`unsupported`)
-        const reassignRes = await h.provider.handleDefinitionWithStatusRequest(
+        const reassignRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: classAUri }, position: Position.create(6, 17) },
             h.documentManager
         )
         assert.strictEqual(reassignRes.status, 'unsupported')
 
         // 2. Finding #4: `eval`-tainted self-receiver fails closed (`unsupported`)
-        const taintRes = await h.provider.handleDefinitionWithStatusRequest(
+        const taintRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: classAUri }, position: Position.create(10, 17) },
             h.documentManager
         )
         assert.strictEqual(taintRes.status, 'unsupported')
 
         // 3. Finding #5: `statFn(a)` excludes Static method and resolves to path `statFn.m`
-        const statRes = await h.provider.handleDefinitionWithStatusRequest(
+        const statRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(2, 6) },
             h.documentManager
         )
@@ -1891,7 +1891,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(canonicalFileKey(statRes.locations[0].uri), canonicalFileKey(pathStaticUri))
 
         // 4. Finding #5: `privFn(a)` excludes private method and resolves to path `privFn.m`
-        const privRes = await h.provider.handleDefinitionWithStatusRequest(
+        const privRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(3, 6) },
             h.documentManager
         )
@@ -1899,7 +1899,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(canonicalFileKey(privRes.locations[0].uri), canonicalFileKey(pathPrivUri))
 
         // 5. Finding #12: conflicting inherited typed properties `obj.child.bar()` returns `ambiguous`
-        const conflictPropRes = await h.provider.handleDefinitionWithStatusRequest(
+        const conflictPropRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: derivedUri }, position: Position.create(3, 23) },
             h.documentManager
         )
@@ -2074,7 +2074,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         }))
 
         // 1. Finding #13: conflicting exact imports for `x` do NOT block unrelated `pkg.foo()`
-        const unrelatedRes = await h.provider.handleDefinitionWithStatusRequest(
+        const unrelatedRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(3, 9) },
             h.documentManager
         )
@@ -2082,7 +2082,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(canonicalFileKey(unrelatedRes.locations[0].uri), canonicalFileKey(pkgFooUri))
 
         // ...while `x()` itself IS blocked as ambiguous
-        const ambigXRes = await h.provider.handleDefinitionWithStatusRequest(
+        const ambigXRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(4, 4) },
             h.documentManager
         )
@@ -2090,7 +2090,7 @@ describe('DefinitionProvider (Wave 7)', () => {
 
         // 2. Findings #8 & #14: empty workspaceRoots still classifies external toolboxFn.m as `external`
         //    AND standard textDocument/definition returns exact line 2 (NOT line 0)!
-        const extStatusRes = await h.provider.handleDefinitionWithStatusRequest(
+        const extStatusRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: callerUri }, position: Position.create(5, 7) },
             h.documentManager
         )
@@ -2107,7 +2107,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(extStdLocs[0].range.start.line, 2)
 
         // 3. Finding #15: unresolved external definingClass `HiddenBuiltinBase` does NOT substitute `ExtSub.m` URI!
-        const extInheritedRes = await h.provider.handleDefinitionWithStatusRequest(
+        const extInheritedRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: testSubUri }, position: Position.create(3, 20) },
             h.documentManager
         )
@@ -2366,7 +2366,7 @@ describe('DefinitionProvider (Wave 7)', () => {
 
             // 1. Prototype `work(obj)` MUST resolve to the dirty open buffer (line 3, NOT disk line 0)
             //    WITHOUT blocking on `pendingScan`!
-            const workRes = await defProvider.handleDefinitionWithStatusRequest(
+            const workRes = await defProvider.resolveDefinitionStatusForDocument(
                 { textDocument: { uri: classdefUri }, position: Position.create(2, 10) },
                 documentManager
             )
@@ -2376,7 +2376,7 @@ describe('DefinitionProvider (Wave 7)', () => {
 
             // 2. Prototype `diskHelper(obj)` MUST resolve to the closed sibling on disk (line 2) via
             //    the targeted non-joining sibling scan while the full workspace scan is STILL `indexing`!
-            const helperRes = await defProvider.handleDefinitionWithStatusRequest(
+            const helperRes = await defProvider.resolveDefinitionStatusForDocument(
                 { textDocument: { uri: classdefUri }, position: Position.create(3, 12) },
                 documentManager
             )
@@ -2870,33 +2870,33 @@ describe('DefinitionProvider (Wave 7)', () => {
         }))
 
         // R2 #2: evalc taint AND compact one-line body reassignment both fail closed (unsupported)
-        const evalcRes = await h.provider.handleDefinitionWithStatusRequest(
+        const evalcRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: classAUri }, position: Position.create(6, 17) },
             h.documentManager
         )
         assert.strictEqual(evalcRes.status, 'unsupported')
 
-        const compactRes = await h.provider.handleDefinitionWithStatusRequest(
+        const compactRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: classAUri }, position: Position.create(8, 57) },
             h.documentManager
         )
         assert.strictEqual(compactRes.status, 'unsupported')
 
         // R2 #7: reassigned `obj.field` fails closed, while explicit `s = struct()` resolves both direct & nested writes
-        const reassignedFieldRes = await h.provider.handleDefinitionWithStatusRequest(
+        const reassignedFieldRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: structUri }, position: Position.create(4, 15) },
             h.documentManager
         )
         assert.strictEqual(reassignedFieldRes.status, 'unsupported')
 
-        const structDirectRes = await h.provider.handleDefinitionWithStatusRequest(
+        const structDirectRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: structUri }, position: Position.create(8, 13) },
             h.documentManager
         )
         assert.strictEqual(structDirectRes.status, 'resolved')
         assert.strictEqual(structDirectRes.locations[0].range.start.line, 6)
 
-        const structNestedRes = await h.provider.handleDefinitionWithStatusRequest(
+        const structNestedRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: structUri }, position: Position.create(9, 13) },
             h.documentManager
         )
@@ -2904,20 +2904,20 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(structNestedRes.locations[0].range.start.line, 7)
 
         // R2 #4: nested scope preserves alias-specific conflict (unrelated pkg.foo resolves, x is ambiguous, inner exact import overrides x)
-        const nestedUnrelatedRes = await h.provider.handleDefinitionWithStatusRequest(
+        const nestedUnrelatedRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: nestedAmbUri }, position: Position.create(4, 13) },
             h.documentManager
         )
         assert.strictEqual(nestedUnrelatedRes.status, 'resolved')
         assert.strictEqual(canonicalFileKey(nestedUnrelatedRes.locations[0].uri), canonicalFileKey(pkgFooUri))
 
-        const nestedConflictXRes = await h.provider.handleDefinitionWithStatusRequest(
+        const nestedConflictXRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: nestedAmbUri }, position: Position.create(5, 8) },
             h.documentManager
         )
         assert.strictEqual(nestedConflictXRes.status, 'ambiguous')
 
-        const nestedOverrideXRes = await h.provider.handleDefinitionWithStatusRequest(
+        const nestedOverrideXRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: nestedAmbUri }, position: Position.create(9, 8) },
             h.documentManager
         )
@@ -2925,7 +2925,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(canonicalFileKey(nestedOverrideXRes.locations[0].uri), canonicalFileKey(pkgCXUri))
 
         // R2 #3: direct qualified external inherited member — unresolved omits URI, resolved points to R2ExtBase.m line 4!
-        const directExtUnres = await h.provider.handleDefinitionWithStatusRequest(
+        const directExtUnres = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: extCallerUri }, position: Position.create(4, 20) },
             h.documentManager
         )
@@ -2935,7 +2935,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(directExtUnres.externalTarget?.fsPath, undefined)
         assert.deepStrictEqual(directExtUnres.locations, [])
 
-        const directExtRes = await h.provider.handleDefinitionWithStatusRequest(
+        const directExtRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: extCallerUri }, position: Position.create(5, 20) },
             h.documentManager
         )
@@ -2945,21 +2945,21 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(directExtRes.locations[0].range.start.line, 4)
 
         // R2 #8: external .m class via wildcard import line, `?R2ExtCls`, and `meta.class.fromName("R2ExtCls")` recovers line 3 on demand!
-        const impExtRes = await h.provider.handleDefinitionWithStatusRequest(
+        const impExtRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: extCallerUri }, position: Position.create(1, 14) },
             h.documentManager
         )
         assert.strictEqual(impExtRes.status, 'external')
         assert.strictEqual(impExtRes.locations[0].range.start.line, 3)
 
-        const metaOpExtRes = await h.provider.handleDefinitionWithStatusRequest(
+        const metaOpExtRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: extCallerUri }, position: Position.create(2, 13) },
             h.documentManager
         )
         assert.strictEqual(metaOpExtRes.status, 'external')
         assert.strictEqual(metaOpExtRes.locations[0].range.start.line, 3)
 
-        const fromNameExtRes = await h.provider.handleDefinitionWithStatusRequest(
+        const fromNameExtRes = await h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: extCallerUri }, position: Position.create(3, 32) },
             h.documentManager
         )
@@ -2996,14 +2996,14 @@ describe('DefinitionProvider (Wave 7)', () => {
                 ]
             }
         }))
-        const omittedDivergeRes = await noEnvProvider.handleDefinitionWithStatusRequest(
+        const omittedDivergeRes = await noEnvProvider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: divergeUri }, position: Position.create(2, 5) },
             h.documentManager
         )
         assert.strictEqual(omittedDivergeRes.status, 'unsupported')
 
         // Unaffected call (`pkg.foo` inside `nestedAmb.m`) still resolves with omitted renameEnvProvider!
-        const omittedUnaffectedRes = await noEnvProvider.handleDefinitionWithStatusRequest(
+        const omittedUnaffectedRes = await noEnvProvider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: nestedAmbUri }, position: Position.create(4, 13) },
             h.documentManager
         )
@@ -3035,7 +3035,7 @@ describe('DefinitionProvider (Wave 7)', () => {
                 ]
             }
         }))
-        const rootExtRes = await hRoot.provider.handleDefinitionWithStatusRequest(
+        const rootExtRes = await hRoot.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: rootCallerUri }, position: Position.create(1, 6) },
             hRoot.documentManager
         )
@@ -3379,25 +3379,25 @@ describe('DefinitionProvider (Wave 7)', () => {
         // 1. Unknown release (`null`): R3 #2 Steps 4 (?Foo), 6 (obj.bar), 7 (Foo.stat) AND R3 #5 (same-scope clashFn)
         //    ALL fail closed as `unsupported` because R2019a vs R2019b+ diverge!
         const unknownEnv = buildHarnessForEnv(null)
-        const unknownMetaRes = await unknownEnv.h.provider.handleDefinitionWithStatusRequest(
+        const unknownMetaRes = await unknownEnv.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: unknownEnv.nestedStepsUri }, position: Position.create(3, 14) },
             unknownEnv.h.documentManager
         )
         assert.strictEqual(unknownMetaRes.status, 'unsupported')
 
-        const unknownVarRes = await unknownEnv.h.provider.handleDefinitionWithStatusRequest(
+        const unknownVarRes = await unknownEnv.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: unknownEnv.nestedStepsUri }, position: Position.create(5, 13) },
             unknownEnv.h.documentManager
         )
         assert.strictEqual(unknownVarRes.status, 'unsupported')
 
-        const unknownClassRefRes = await unknownEnv.h.provider.handleDefinitionWithStatusRequest(
+        const unknownClassRefRes = await unknownEnv.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: unknownEnv.nestedStepsUri }, position: Position.create(6, 13) },
             unknownEnv.h.documentManager
         )
         assert.strictEqual(unknownClassRefRes.status, 'unsupported')
 
-        const unknownClashRes = await unknownEnv.h.provider.handleDefinitionWithStatusRequest(
+        const unknownClashRes = await unknownEnv.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: unknownEnv.sameScopeClashUri }, position: Position.create(2, 6) },
             unknownEnv.h.documentManager
         )
@@ -3412,14 +3412,14 @@ describe('DefinitionProvider (Wave 7)', () => {
             isCaseInsensitiveFs: true,
             loadedSimulinkModels: new Set()
         })
-        const r26MetaRes = await r2026bEnv.h.provider.handleDefinitionWithStatusRequest(
+        const r26MetaRes = await r2026bEnv.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: r2026bEnv.nestedStepsUri }, position: Position.create(3, 14) },
             r2026bEnv.h.documentManager
         )
         assert.strictEqual(r26MetaRes.status, 'resolved')
         assert.strictEqual(canonicalFileKey(r26MetaRes.locations[0].uri), canonicalFileKey(r2026bEnv.pkgClsUri))
 
-        const r26VarRes = await r2026bEnv.h.provider.handleDefinitionWithStatusRequest(
+        const r26VarRes = await r2026bEnv.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: r2026bEnv.nestedStepsUri }, position: Position.create(5, 13) },
             r2026bEnv.h.documentManager
         )
@@ -3427,7 +3427,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(canonicalFileKey(r26VarRes.locations[0].uri), canonicalFileKey(r2026bEnv.pkgClsUri))
         assert.strictEqual(r26VarRes.locations[0].range.start.line, 2)
 
-        const r26ClassRefRes = await r2026bEnv.h.provider.handleDefinitionWithStatusRequest(
+        const r26ClassRefRes = await r2026bEnv.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: r2026bEnv.nestedStepsUri }, position: Position.create(6, 13) },
             r2026bEnv.h.documentManager
         )
@@ -3435,33 +3435,33 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(canonicalFileKey(r26ClassRefRes.locations[0].uri), canonicalFileKey(r2026bEnv.pkgClsUri))
         assert.strictEqual(r26ClassRefRes.locations[0].range.start.line, 6)
 
-        const r26ClashRes = await r2026bEnv.h.provider.handleDefinitionWithStatusRequest(
+        const r26ClashRes = await r2026bEnv.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: r2026bEnv.sameScopeClashUri }, position: Position.create(2, 6) },
             r2026bEnv.h.documentManager
         )
         assert.strictEqual(r26ClashRes.status, 'ambiguous')
 
         // 3. R3 #3: `arguments` block defaults & unresolved non-struct types
-        const argObjRes = await r2026bEnv.h.provider.handleDefinitionWithStatusRequest(
+        const argObjRes = await r2026bEnv.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: r2026bEnv.argDefaultsUri }, position: Position.create(8, 16) },
             r2026bEnv.h.documentManager
         )
         assert.strictEqual(argObjRes.status, 'unsupported')
 
-        const argCompactRes = await r2026bEnv.h.provider.handleDefinitionWithStatusRequest(
+        const argCompactRes = await r2026bEnv.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: r2026bEnv.argDefaultsUri }, position: Position.create(10, 20) },
             r2026bEnv.h.documentManager
         )
         assert.strictEqual(argCompactRes.status, 'unsupported')
 
-        const argStructRes = await r2026bEnv.h.provider.handleDefinitionWithStatusRequest(
+        const argStructRes = await r2026bEnv.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: r2026bEnv.argDefaultsUri }, position: Position.create(12, 19) },
             r2026bEnv.h.documentManager
         )
         assert.strictEqual(argStructRes.status, 'resolved')
         assert.strictEqual(argStructRes.locations[0].range.start.line, 11)
 
-        const argUnknownRes = await r2026bEnv.h.provider.handleDefinitionWithStatusRequest(
+        const argUnknownRes = await r2026bEnv.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: r2026bEnv.argDefaultsUri }, position: Position.create(14, 20) },
             r2026bEnv.h.documentManager
         )
@@ -3476,7 +3476,7 @@ describe('DefinitionProvider (Wave 7)', () => {
             isCaseInsensitiveFs: true,
             loadedSimulinkModels: new Set()
         })
-        const r19ClashRes = await r2019aEnv.h.provider.handleDefinitionWithStatusRequest(
+        const r19ClashRes = await r2019aEnv.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: r2019aEnv.sameScopeClashUri }, position: Position.create(2, 6) },
             r2019aEnv.h.documentManager
         )

@@ -1,0 +1,737 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import assert from 'assert'
+import * as fs from 'fs'
+import * as path from 'path'
+import sinon from 'sinon'
+import {
+    ErrorCodes,
+    LSPErrorCodes,
+    Position,
+    ResponseError,
+    TextDocuments
+} from 'vscode-languageserver'
+import { TextDocument } from 'vscode-languageserver-textdocument'
+
+import DocumentIndexer from '../../src/indexing/DocumentIndexer'
+import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
+import Indexer, { IndexSingleResult } from '../../src/indexing/Indexer'
+import MatlabNavigationSession from '../../src/indexing/MatlabNavigationSession'
+import WorkspaceIndexer, { WorkspaceIndexState } from '../../src/indexing/WorkspaceIndexer'
+import ConfigurationManager, { ConnectionTiming, Settings } from '../../src/lifecycle/ConfigurationManager'
+import { MatlabConnection } from '../../src/lifecycle/MatlabCommunicationManager'
+import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
+import PathSynchronizer from '../../src/lifecycle/PathSynchronizer'
+import NotificationService from '../../src/notifications/NotificationService'
+import DefinitionProvider from '../../src/providers/navigation/DefinitionProvider'
+import { DefinitionV6Params, ReferencesV6Params } from '../../src/providers/navigation/MatlabNavigationProtocol'
+import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
+import { RenameEnvironmentProvider } from '../../src/refactoring/MatlabRenameEnvironmentService'
+import { canonicalFileKey, toCanonicalFileUri } from '../../src/utils/CanonicalUriUtils'
+import {
+    buildNavigationCodeInfo,
+    commitNavigationFixtureSource,
+    sha256Hex
+} from '../helpers/navigationAnalysisTestSupport'
+
+function makeSettings (indexWorkspace: boolean): Settings {
+    return {
+        installPath: '',
+        matlabConnectionTiming: ConnectionTiming.Never,
+        indexWorkspace,
+        ignoredPaths: [],
+        telemetry: false,
+        maxFileSizeForAnalysis: 0,
+        signIn: false,
+        prewarmGraphics: false,
+        defaultEditor: false
+    }
+}
+
+interface SessionHarness {
+    fileInfoIndex: FileInfoIndex
+    documentManager: TextDocuments<TextDocument>
+    openDocs: Map<string, TextDocument>
+    diskFiles: Map<string, Buffer>
+    pathMap: Map<string, string>
+    eligibleKeys: Set<string>
+    session: MatlabNavigationSession
+    setPathEpoch: (next: number) => void
+    setSessionRevision: (next: string | null) => void
+    setResolveHook: (fn: ((expr: string, callNum: number) => PathResolutionResult | void) | null) => void
+    setIndexHook: (fn: ((uri: string, callNum: number) => IndexSingleResult | void) | null) => void
+    getResolveCalls: () => number
+    getIndexCalls: () => number
+    seedClosed: (uri: string, source: string | Buffer, opts?: { pkg?: string, classDefFolder?: string, isExternalClassMethod?: boolean, codeInfo?: CodeInfo }) => string
+    seedOpen: (uri: string, source: string, version: number, opts?: { pkg?: string, classDefFolder?: string, isExternalClassMethod?: boolean, codeInfo?: CodeInfo }) => string
+}
+
+function createHarness (indexWorkspace = true): SessionHarness {
+    sinon.stub(ConfigurationManager, 'getConfiguration').resolves(makeSettings(indexWorkspace))
+    sinon.stub(NotificationService, 'sendNotification')
+
+    const fileInfoIndex = new FileInfoIndex()
+    const openDocs = new Map<string, TextDocument>()
+    const diskFiles = new Map<string, Buffer>()
+    const pathMap = new Map<string, string>()
+    const eligibleKeys = new Set<string>()
+    const fileOptsByKey = new Map<string, { pkg?: string, classDefFolder?: string, isExternalClassMethod?: boolean }>()
+
+    let pathEpoch = 1
+    let resolverCacheEpoch = 1
+    let sessionRevision: string | null = '1:1'
+    let workspaceMutationEpoch = 1
+    let resolveCalls = 0
+    let indexCalls = 0
+    let resolveHook: ((expr: string, callNum: number) => PathResolutionResult | void) | null = null
+    let indexHook: ((uri: string, callNum: number) => IndexSingleResult | void) | null = null
+
+    const documentManager = {
+        get: (uri: string) => openDocs.get(canonicalFileKey(uri)),
+        all: () => Array.from(openDocs.values())
+    } as unknown as TextDocuments<TextDocument>
+
+    const seedClosed = (
+        uri: string,
+        source: string | Buffer,
+        opts?: { pkg?: string, classDefFolder?: string, isExternalClassMethod?: boolean, codeInfo?: CodeInfo }
+    ): string => {
+        const canonicalUri = toCanonicalFileUri(uri)
+        const key = canonicalFileKey(canonicalUri)
+        const buf = typeof source === 'string' ? Buffer.from(source, 'utf8') : source
+        diskFiles.set(key, buf)
+        if (opts != null) {
+            fileOptsByKey.set(key, {
+                pkg: opts.pkg,
+                classDefFolder: opts.classDefFolder,
+                isExternalClassMethod: opts.isExternalClassMethod
+            })
+        }
+        const rawText = buf.toString('utf8')
+        const codeInfo = opts?.codeInfo ?? buildNavigationCodeInfo(rawText, {
+            pkg: opts?.pkg,
+            classDefFolder: opts?.classDefFolder,
+            isExternalClassMethod: opts?.isExternalClassMethod
+        })
+        commitNavigationFixtureSource(fileInfoIndex, {
+            uri: canonicalUri,
+            rawSource: buf,
+            codeInfo,
+            lifecycleState: 'closed'
+        })
+        eligibleKeys.add(key)
+        workspaceMutationEpoch += 1
+        return sha256Hex(buf)
+    }
+
+    const seedOpen = (
+        uri: string,
+        source: string,
+        version: number,
+        opts?: { pkg?: string, classDefFolder?: string, isExternalClassMethod?: boolean, codeInfo?: CodeInfo }
+    ): string => {
+        const canonicalUri = toCanonicalFileUri(uri)
+        const key = canonicalFileKey(canonicalUri)
+        openDocs.set(key, TextDocument.create(canonicalUri, 'matlab', version, source))
+        if (opts != null) {
+            fileOptsByKey.set(key, {
+                pkg: opts.pkg,
+                classDefFolder: opts.classDefFolder,
+                isExternalClassMethod: opts.isExternalClassMethod
+            })
+        }
+        const codeInfo = opts?.codeInfo ?? buildNavigationCodeInfo(source, {
+            pkg: opts?.pkg,
+            classDefFolder: opts?.classDefFolder,
+            isExternalClassMethod: opts?.isExternalClassMethod
+        })
+        commitNavigationFixtureSource(fileInfoIndex, {
+            uri: canonicalUri,
+            rawSource: source,
+            codeInfo,
+            lifecycleState: 'open',
+            openVersion: version
+        })
+        eligibleKeys.add(key)
+        workspaceMutationEpoch += 1
+        return sha256Hex(source)
+    }
+
+    const indexClosed = async (uri: string): Promise<IndexSingleResult> => {
+        indexCalls += 1
+        const hookRes = indexHook?.(uri, indexCalls)
+        if (hookRes != null) {
+            return hookRes
+        }
+        const canonicalUri = toCanonicalFileUri(uri)
+        const key = canonicalFileKey(canonicalUri)
+        const buf = diskFiles.get(key)
+        if (buf == null) {
+            return { status: 'error' }
+        }
+        const opts = fileOptsByKey.get(key)
+        commitNavigationFixtureSource(fileInfoIndex, {
+            uri: canonicalUri,
+            rawSource: buf,
+            codeInfo: buildNavigationCodeInfo(buf.toString('utf8'), opts),
+            lifecycleState: 'closed'
+        })
+        return { status: 'ok' }
+    }
+
+    const indexer = {
+        ensureClosedFileIndexedFromDisk: indexClosed,
+        indexFileFromDisk: indexClosed,
+        indexFile: async (uri: string) => { await indexClosed(uri) },
+        indexFolders: async () => ({
+            status: 'complete' as const,
+            indexedFiles: [],
+            failedFiles: [],
+            skippedFiles: [],
+            discoveredFileKeys: new Set<string>(),
+            discoveryErrors: []
+        })
+    } as unknown as Indexer
+
+    const documentIndexer = {
+        ensureDocumentParsed: async () => true,
+        ensureDocumentIndexIsUpdated: async () => true,
+        ensureAllOpenDocumentsParsed: async () => true,
+        ensureAllOpenDocumentsIndexed: async () => true
+    } as unknown as DocumentIndexer
+
+    const workspaceIndexer = {
+        ensureWorkspaceIndexed: async (): Promise<WorkspaceIndexState> => ({
+            state: indexWorkspace ? 'complete' : 'idle',
+            epoch: 1,
+            mutationEpoch: workspaceMutationEpoch,
+            eligibleFileKeys: eligibleKeys,
+            failedFiles: [],
+            skippedFiles: []
+        }),
+        getState: (): WorkspaceIndexState => ({
+            state: indexWorkspace ? 'complete' : 'idle',
+            epoch: 1,
+            mutationEpoch: workspaceMutationEpoch,
+            eligibleFileKeys: eligibleKeys,
+            failedFiles: [],
+            skippedFiles: []
+        }),
+        awaitPendingMutations: async () => {},
+        indexClassFolderSiblings: async () => {},
+        getMutationEpoch: () => workspaceMutationEpoch,
+        getWorkspaceFolderUris: () => [toCanonicalFileUri('file:///ws')],
+        isUriEligibleForWorkspace: () => true
+    } as unknown as WorkspaceIndexer
+
+    const pathSynchronizer = {
+        ensurePathReady: async () => pathEpoch,
+        getPathEpoch: () => pathEpoch
+    } as unknown as PathSynchronizer
+
+    const pathResolver = {
+        getCacheEpoch: () => resolverCacheEpoch,
+        invalidateCache: () => { resolverCacheEpoch += 1 },
+        resolvePathDetailed: async (expr: string): Promise<PathResolutionResult> => {
+            resolveCalls += 1
+            const hookRes = resolveHook?.(expr, resolveCalls)
+            if (hookRes != null) {
+                return hookRes
+            }
+            const mapped = pathMap.get(expr)
+            if (mapped == null) {
+                return { status: 'not_found' }
+            }
+            const uri = toCanonicalFileUri(mapped)
+            return {
+                status: 'resolved',
+                uri,
+                canonicalKey: canonicalFileKey(uri),
+                fsPath: uri.replace('file:///', '/')
+            }
+        }
+    } as unknown as PathResolver
+
+    const matlabLifecycleManager = {
+        isMatlabConnected: () => true,
+        hasEstablishedMatlabSession: () => sessionRevision != null,
+        getEstablishedSessionRevision: () => sessionRevision,
+        getMatlabConnection: async () => ({} as MatlabConnection)
+    } as unknown as MatlabLifecycleManager
+
+    const renameEnvProvider: RenameEnvironmentProvider = {
+        getEnvironmentInfo: async () => ({
+            namelengthmax: 63,
+            keywords: new Set(['if', 'end', 'function']),
+            matlabRelease: 'R2026b',
+            isR2019bOrLater: true,
+            isR2026aOrLater: true
+        }),
+        probeSymbolCollisions: async () => []
+    }
+
+    const definitionProvider = new DefinitionProvider({
+        matlabLifecycleManager,
+        fileInfoIndex,
+        indexer,
+        documentIndexer,
+        pathResolver,
+        workspaceIndexer,
+        pathSynchronizer
+    })
+
+    const session = new MatlabNavigationSession(
+        {
+            matlabLifecycleManager,
+            fileInfoIndex,
+            indexer,
+            documentIndexer,
+            pathResolver,
+            workspaceIndexer,
+            pathSynchronizer,
+            renameEnvProvider,
+            readDiskBytes: async (fsPath: string) => {
+                const candidateKey = canonicalFileKey(toCanonicalFileUri(fsPath))
+                const exact = diskFiles.get(candidateKey)
+                if (exact != null) {
+                    return exact
+                }
+                const normalizedFs = fsPath.replace(/\\/g, '/').toLowerCase()
+                for (const [k, buf] of diskFiles.entries()) {
+                    const decodedKey = decodeURIComponent(k).replace(/\\/g, '/').toLowerCase()
+                    if (decodedKey.endsWith(normalizedFs)) {
+                        return buf
+                    }
+                }
+                throw new Error(`Disk file not found in harness: ${fsPath}`)
+            }
+        },
+        definitionProvider
+    )
+
+    return {
+        fileInfoIndex,
+        documentManager,
+        openDocs,
+        diskFiles,
+        pathMap,
+        eligibleKeys,
+        session,
+        setPathEpoch: (next: number) => { pathEpoch = next },
+        setSessionRevision: (next: string | null) => { sessionRevision = next },
+        setResolveHook: (fn) => { resolveHook = fn },
+        setIndexHook: (fn) => { indexHook = fn },
+        getResolveCalls: () => resolveCalls,
+        getIndexCalls: () => indexCalls,
+        seedClosed,
+        seedOpen
+    }
+}
+
+describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)', () => {
+    afterEach(() => {
+        sinon.restore()
+    })
+
+    it('N05: rejects bound open version mismatch, same-version text digest mismatch, lifecycle mismatch, and in-flight transition as terminal ContentModified with 0 retries', async () => {
+        const h = createHarness(true)
+        const callerUri = toCanonicalFileUri('file:///ws/caller.m')
+        const calleeUri = toCanonicalFileUri('file:///ws/callee.m')
+        const callerSrc = 'function y = caller(x)\n    y = callee(x);\nend\n'
+        const calleeSrc = 'function y = callee(x)\n    y = x + 1;\nend\n'
+        const callerSha = h.seedOpen(callerUri, callerSrc, 2)
+        h.seedClosed(calleeUri, calleeSrc)
+        h.pathMap.set('callee', calleeUri)
+
+        // 1. Open version mismatch -> ContentModified, 0 resolvePath calls
+        const badVersionParams: DefinitionV6Params = {
+            target: {
+                kind: 'position',
+                source: { uri: callerUri, lifecycleState: 'open', openVersion: 1, textUtf8Sha256: callerSha },
+                position: Position.create(1, 10)
+            }
+        }
+        await assert.rejects(
+            async () => await h.session.resolveDefinitionV6(badVersionParams, h.documentManager),
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+        )
+        assert.strictEqual(h.getResolveCalls(), 0)
+
+        // 2. Same-version text digest mismatch -> ContentModified, 0 resolvePath calls
+        const badDigestParams: DefinitionV6Params = {
+            target: {
+                kind: 'position',
+                source: { uri: callerUri, lifecycleState: 'open', openVersion: 2, textUtf8Sha256: sha256Hex('different text') },
+                position: Position.create(1, 10)
+            }
+        }
+        await assert.rejects(
+            async () => await h.session.resolveDefinitionV6(badDigestParams, h.documentManager),
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+        )
+        assert.strictEqual(h.getResolveCalls(), 0)
+
+        // 3. Closed source record when document is actually open -> ContentModified
+        const lifecycleMismatchParams: DefinitionV6Params = {
+            target: {
+                kind: 'position',
+                source: { uri: callerUri, lifecycleState: 'closed', rawByteSha256: callerSha },
+                position: Position.create(1, 10)
+            }
+        }
+        await assert.rejects(
+            async () => await h.session.resolveDefinitionV6(lifecycleMismatchParams, h.documentManager),
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+        )
+        assert.strictEqual(h.getResolveCalls(), 0)
+
+        // 4. In-flight bound-input lifecycle transition (close + reopen with same text/version during resolvePath) -> terminal ContentModified, 1 call (no retry)
+        h.setResolveHook((_expr, callNum) => {
+            if (callNum === 1) {
+                h.fileInfoIndex.markDocumentClosed(callerUri)
+                h.seedOpen(callerUri, callerSrc, 2)
+            }
+        })
+        const validOpenParams: DefinitionV6Params = {
+            target: {
+                kind: 'position',
+                source: { uri: callerUri, lifecycleState: 'open', openVersion: 2, textUtf8Sha256: callerSha },
+                position: Position.create(1, 10)
+            }
+        }
+        await assert.rejects(
+            async () => await h.session.resolveDefinitionV6(validOpenParams, h.documentManager),
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+        )
+        assert.strictEqual(h.getResolveCalls(), 1, 'Bound input transition must be terminal with 0 retries')
+    })
+
+    it('N15 & N16: retries once on a dependency change and fails with ContentModified after two changes', async () => {
+        const h = createHarness(true)
+        const callerUri = toCanonicalFileUri('file:///ws/caller.m')
+        const calleeUri = toCanonicalFileUri('file:///ws/callee.m')
+        const callerSrc = 'function y = caller(x)\n    y = callee(x);\nend\n'
+        const calleeV1 = 'function y = callee(x)\n    y = x + 1;\nend\n'
+        const calleeV2 = '% header comment\nfunction y = callee(x)\n    y = x + 2;\nend\n'
+        const callerSha = h.seedClosed(callerUri, callerSrc)
+        h.seedClosed(calleeUri, calleeV1)
+        h.pathMap.set('callee', calleeUri)
+
+        // N15: 1 dependency change during attempt 1 (pathEpoch + calleeV2) -> attempt 1 discarded, attempt 2 returns fresh v2 range & digest
+        let v2Sha = ''
+        h.setResolveHook((_expr, callNum) => {
+            if (callNum === 1) {
+                h.setPathEpoch(2)
+                v2Sha = h.seedClosed(calleeUri, calleeV2)
+            }
+        })
+        const params: DefinitionV6Params = {
+            target: {
+                kind: 'position',
+                source: { uri: callerUri, lifecycleState: 'closed', rawByteSha256: callerSha },
+                position: Position.create(1, 10)
+            }
+        }
+        const res = await h.session.resolveDefinitionV6(params, h.documentManager)
+        assert.strictEqual(res.status, 'resolved')
+        assert.strictEqual(h.getResolveCalls(), 2)
+        const decl = res.entities.find(e => e.id === res.declarationIds[0])!
+        assert.strictEqual(decl.selectionRange.start.line, 1)
+        const calleeSource = res.sources.find(s => s.uri === calleeUri)!
+        assert.strictEqual(calleeSource.lifecycleState, 'closed')
+        assert.strictEqual(calleeSource.rawByteSha256, v2Sha)
+
+        // N16: 2 consecutive dependency changes (then stability) -> terminal ContentModified after attempt 2
+        let localCalls = 0
+        h.setResolveHook(() => {
+            localCalls += 1
+            if (localCalls <= 2) {
+                h.setPathEpoch(2 + localCalls)
+                h.seedClosed(calleeUri, `% rev ${localCalls}\nfunction y = callee(x)\n    y = x + ${localCalls};\nend\n`)
+            }
+        })
+        await assert.rejects(
+            async () => await h.session.resolveDefinitionV6(params, h.documentManager),
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+        )
+        assert.strictEqual(localCalls, 2, 'Must stop after 2 attempts without a 3rd retry')
+    })
+
+    it('N16 scope transition: shares the single 2-attempt budget when a reference target changes from local_class to workspace scope', async () => {
+        const h = createHarness(true)
+        const clsUri = toCanonicalFileUri('file:///ws/MyClass.m')
+        const callerUri = toCanonicalFileUri('file:///ws/use_cls.m')
+
+        // Initially MyClass.secret is private static -> local_class / private_static_method scope
+        const privateClsSrc = [
+            'classdef MyClass',
+            '    methods (Static, Access = private)',
+            '        function y = helper(x)',
+            '            y = x + 1;',
+            '        end',
+            '    end',
+            'end'
+        ].join('\n') + '\n'
+        const publicClsSrc = [
+            'classdef MyClass',
+            '    methods (Static)',
+            '        function y = helper(x)',
+            '            y = x + 1;',
+            '        end',
+            '    end',
+            'end'
+        ].join('\n') + '\n'
+        const callerSrc = 'function y = use_cls()\n    y = MyClass.helper(1);\nend\n'
+
+        h.seedClosed(clsUri, privateClsSrc)
+        h.seedClosed(callerUri, callerSrc)
+        h.pathMap.set('MyClass', clsUri)
+
+        // On attempt 1 (local_class / private_static_method), mutate MyClass from private to public
+        // after tracker pins MyClass.m (during ensureAllOpenDocumentsIndexed);
+        // on attempt 2 (now workspace scope!), mutate pathEpoch during ensureWorkspaceIndexed -> terminal ContentModified!
+        let flushCalls = 0
+        const deps = (h.session as unknown as {
+            deps: { documentIndexer: DocumentIndexer, workspaceIndexer: WorkspaceIndexer }
+        }).deps
+        const origFlush = deps.documentIndexer.ensureAllOpenDocumentsIndexed
+        deps.documentIndexer.ensureAllOpenDocumentsIndexed = async (docs) => {
+            flushCalls += 1
+            if (flushCalls === 1) {
+                h.seedClosed(clsUri, publicClsSrc)
+            }
+            return await origFlush(docs)
+        }
+
+        let wsEnsureCalls = 0
+        const origEnsureWs = deps.workspaceIndexer.ensureWorkspaceIndexed
+        deps.workspaceIndexer.ensureWorkspaceIndexed = async () => {
+            wsEnsureCalls += 1
+            if (wsEnsureCalls === 1) {
+                h.setPathEpoch(2)
+            }
+            return await origEnsureWs()
+        }
+
+        const refParams: ReferencesV6Params = {
+            target: {
+                kind: 'name',
+                uri: clsUri,
+                selector: { kind: 'namePath', segments: [{ name: 'helper' }], matchMode: 'suffix' }
+            },
+            includeDeclaration: false,
+            includeImports: false
+        }
+
+        await assert.rejects(
+            async () => await h.session.resolveReferencesV6(refParams, h.documentManager),
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+        )
+        assert.strictEqual(flushCalls, 2, 'Scope transition from local_class to workspace must consume attempt 1 and share the 2-attempt budget')
+        assert.strictEqual(wsEnsureCalls, 1, 'Workspace branch must run only on the single remaining attempt 2')
+    })
+
+    it('N17: invalidates pinned state when an @Class sibling replaces CodeInfo identity without changing original file bytes', async () => {
+        const h = createHarness(true)
+        const widgetDir = toCanonicalFileUri('file:///ws/@Widget')
+        const classdefUri = toCanonicalFileUri('file:///ws/@Widget/Widget.m')
+        const methodUri = toCanonicalFileUri('file:///ws/@Widget/compute.m')
+        const helperUri = toCanonicalFileUri('file:///ws/callee.m')
+
+        const classdefSrc = 'classdef Widget\n    methods\n        y = compute(obj, x)\n    end\nend\n'
+        const methodV1 = 'function y = compute(obj, x)\n    y = callee(x);\nend\n'
+        const methodV2 = 'function y = compute(obj, x)\n    % updated sibling\n    y = callee(x);\nend\n'
+        const helperSrc = 'function y = callee(x)\n    y = x + 1;\nend\n'
+
+        const classdefSha = h.seedClosed(classdefUri, classdefSrc, { classDefFolder: widgetDir })
+        h.seedClosed(methodUri, methodV1, { classDefFolder: widgetDir, isExternalClassMethod: true })
+        h.seedClosed(helperUri, helperSrc)
+        h.pathMap.set('Widget', classdefUri)
+
+        const beforeClassdefEntry = h.fileInfoIndex.getEntry(classdefUri)!
+        const beforeCodeInfo = beforeClassdefEntry.codeInfo
+        const beforeGen = beforeClassdefEntry.generation
+
+        // Mutate sibling @Widget/compute.m during attempt 1 (rebuilds @Widget class aggregate & replaces Widget.m CodeInfo without changing Widget.m bytes or generation!)
+        let siblingMutated = false
+        let methodV2Sha = ''
+        h.setResolveHook((_expr, callNum) => {
+            if (callNum === 1 && !siblingMutated) {
+                siblingMutated = true
+                methodV2Sha = h.seedClosed(methodUri, methodV2, { classDefFolder: widgetDir, isExternalClassMethod: true })
+            }
+        })
+
+        // Trigger via resolvePath inside an @Widget method call or prototype lookup
+        const origGetClassInfo = h.fileInfoIndex.getClassInfo.bind(h.fileInfoIndex)
+        let classInfoReads = 0
+        sinon.stub(h.fileInfoIndex, 'getClassInfo').callsFake((classKey: string) => {
+            classInfoReads += 1
+            if (classInfoReads === 2 && !siblingMutated) {
+                siblingMutated = true
+                methodV2Sha = h.seedClosed(methodUri, methodV2, { classDefFolder: widgetDir, isExternalClassMethod: true })
+            }
+            return origGetClassInfo(classKey)
+        })
+
+        const params: DefinitionV6Params = {
+            target: {
+                kind: 'position',
+                source: { uri: classdefUri, lifecycleState: 'closed', rawByteSha256: classdefSha },
+                position: Position.create(2, 13)
+            }
+        }
+        const res = await h.session.resolveDefinitionV6(params, h.documentManager)
+        assert.strictEqual(siblingMutated, true, 'Expected sibling mutation during attempt 1')
+        assert.strictEqual(h.fileInfoIndex.getEntry(classdefUri)!.generation, beforeGen, 'Original Widget.m generation stayed unchanged')
+        assert.notStrictEqual(h.fileInfoIndex.getEntry(classdefUri)!.codeInfo, beforeCodeInfo, 'Aggregate rebuild replaced Widget.m CodeInfo identity')
+        assert.strictEqual(res.status, 'resolved')
+        // Must have retried and returned fresh compute.m v2 digest!
+        const implSource = res.sources.find(s => s.uri === methodUri)!
+        assert.strictEqual(implSource.lifecycleState, 'closed')
+        assert.strictEqual(implSource.rawByteSha256, methodV2Sha)
+    })
+
+    it('N18: completes targeted definition with lazy indexing of unread dependency without self-invalidation', async () => {
+        const h = createHarness(false) // indexWorkspace = false
+        const callerUri = toCanonicalFileUri('file:///ws/caller.m')
+        const calleeUri = toCanonicalFileUri('file:///ws/callee.m')
+        const callerSrc = 'function y = caller(x)\n    y = callee(x);\nend\n'
+        const calleeSrc = 'function y = callee(x)\n    y = x + 1;\nend\n'
+
+        const callerSha = h.seedClosed(callerUri, callerSrc)
+        // Put callee.m on disk ONLY — NOT yet in FileInfoIndex!
+        const calleeBuf = Buffer.from(calleeSrc, 'utf8')
+        h.diskFiles.set(canonicalFileKey(calleeUri), calleeBuf)
+        h.pathMap.set('callee', calleeUri)
+        assert.strictEqual(h.fileInfoIndex.getEntry(calleeUri), undefined)
+
+        const params: DefinitionV6Params = {
+            target: {
+                kind: 'position',
+                source: { uri: callerUri, lifecycleState: 'closed', rawByteSha256: callerSha },
+                position: Position.create(1, 10)
+            }
+        }
+        const res = await h.session.resolveDefinitionV6(params, h.documentManager)
+        assert.strictEqual(res.status, 'resolved')
+        assert.strictEqual(h.getResolveCalls(), 1, 'Lazy load must complete on attempt 1 without self-invalidation')
+        assert.strictEqual(h.getIndexCalls(), 1)
+        const decl = res.entities.find(e => e.id === res.declarationIds[0])!
+        assert.strictEqual(decl.uri, calleeUri)
+        const calleeSource = res.sources.find(s => s.uri === calleeUri)!
+        assert.strictEqual(calleeSource.lifecycleState, 'closed')
+        assert.strictEqual(calleeSource.rawByteSha256, sha256Hex(calleeBuf))
+    })
+
+    it('N22: preserves exact hashes and UTF-16 coordinates for BOM, CRLF, bare CR, and astral/non-BMP vectors', async () => {
+        const vecPath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v6.json')
+        const vecData = JSON.parse(fs.readFileSync(vecPath, 'utf8')) as {
+            protocolVersion: number
+            vectors: Record<string, { rawBytesBase64?: string, rawByteSha256?: string, text?: string, textUtf8Sha256?: string }>
+        }
+        assert.strictEqual(vecData.protocolVersion, 6)
+
+        const h = createHarness(true)
+        const callerUri = toCanonicalFileUri('file:///ws/caller.m')
+        const callerSrc = 'function y = caller()\n    demo();\nend\n'
+        const callerSha = h.seedClosed(callerUri, callerSrc)
+
+        for (const name of ['bom_crlf', 'bare_cr', 'non_bmp'] as const) {
+            const vec = vecData.vectors[name]
+            const rawBuf = Buffer.from(vec.rawBytesBase64!, 'base64')
+            assert.strictEqual(sha256Hex(rawBuf), vec.rawByteSha256)
+
+            const demoUri = toCanonicalFileUri(`file:///ws/demo_${name}.m`)
+            h.seedClosed(demoUri, rawBuf)
+            h.pathMap.set('demo', demoUri)
+
+            const res = await h.session.resolveDefinitionV6(
+                {
+                    target: {
+                        kind: 'position',
+                        source: { uri: callerUri, lifecycleState: 'closed', rawByteSha256: callerSha },
+                        position: Position.create(1, 5)
+                    }
+                },
+                h.documentManager
+            )
+            assert.strictEqual(res.status, 'resolved', `Expected resolved for ${name}`)
+            const srcRec = res.sources.find(s => s.uri === demoUri)!
+            assert.strictEqual(srcRec.lifecycleState, 'closed')
+            assert.strictEqual(srcRec.rawByteSha256, vec.rawByteSha256)
+            const decl = res.entities.find(e => e.id === res.declarationIds[0])!
+            assert.strictEqual(decl.selectionRange.start.line, 0)
+            assert.strictEqual(decl.selectionRange.start.character, 9)
+            assert.strictEqual(decl.selectionRange.end.character, 13)
+        }
+    })
+
+    it('N26: incomplete named scope returns target_incomplete rather than target_not_found or complete empty references', async () => {
+        const h = createHarness(true)
+        const brokenUri = toCanonicalFileUri('file:///ws/broken.m')
+        h.fileInfoIndex.markFileFailed(brokenUri, 'Syntax error during parse')
+
+        const params: ReferencesV6Params = {
+            target: {
+                kind: 'name',
+                uri: brokenUri,
+                selector: { kind: 'namePath', segments: [{ name: 'anything' }], matchMode: 'suffix' }
+            },
+            includeDeclaration: false,
+            includeImports: false
+        }
+
+        await assert.rejects(
+            async () => await h.session.resolveReferencesV6(params, h.documentManager),
+            (err: unknown) => {
+                if (!(err instanceof ResponseError) || err.code !== LSPErrorCodes.RequestFailed) {
+                    return false
+                }
+                const data = err.data as { reason?: string, failedFiles?: Array<{ uri: string, reason: string }> } | undefined
+                return data?.reason === 'target_incomplete' && Array.isArray(data.failedFiles) && data.failedFiles.length === 1
+            }
+        )
+    })
+
+    it('N28: invalidates on MATLAB session change during await and preserves non-retryable PathResolver error without retry', async () => {
+        const h = createHarness(true)
+        const callerUri = toCanonicalFileUri('file:///ws/caller.m')
+        const calleeUri = toCanonicalFileUri('file:///ws/callee.m')
+        const callerSrc = 'function y = caller(x)\n    y = callee(x);\nend\n'
+        const calleeSrc = 'function y = callee(x)\n    y = x + 1;\nend\n'
+        const callerSha = h.seedClosed(callerUri, callerSrc)
+        h.seedClosed(calleeUri, calleeSrc)
+        h.pathMap.set('callee', calleeUri)
+
+        const params: DefinitionV6Params = {
+            target: {
+                kind: 'position',
+                source: { uri: callerUri, lifecycleState: 'closed', rawByteSha256: callerSha },
+                position: Position.create(1, 10)
+            }
+        }
+
+        // 1. MATLAB established session changes during attempt 1 -> retries and succeeds on attempt 2
+        h.setResolveHook((_expr, callNum) => {
+            if (callNum === 1) {
+                h.setSessionRevision('2:1')
+            }
+        })
+        const res = await h.session.resolveDefinitionV6(params, h.documentManager)
+        assert.strictEqual(res.status, 'resolved')
+        assert.strictEqual(h.getResolveCalls(), 2, 'Session change during attempt 1 must trigger retry')
+
+        // 2. Non-retryable PathResolver error -> fails immediately with InternalError (NO retry!)
+        let errCalls = 0
+        h.setResolveHook(() => {
+            errCalls += 1
+            return { status: 'error', message: 'MATLAB worker crashed' }
+        })
+        await assert.rejects(
+            async () => await h.session.resolveDefinitionV6(params, h.documentManager),
+            (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InternalError && /MATLAB worker crashed/.test(err.message)
+        )
+        assert.strictEqual(errCalls, 1, 'Non-retryable PathResolver error must not consume a consistency retry')
+    })
+})

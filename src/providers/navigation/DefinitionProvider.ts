@@ -22,8 +22,15 @@ import FileInfoIndex, {
     MatlabFunctionInfo,
     MatlabFunctionScopeInfo,
     MatlabGlobalScopeInfo,
-    NamedRange
+    NamedRange,
+    TrackedFileInfoView
 } from '../../indexing/FileInfoIndex'
+import { PrepareDefinitionSessionOptions } from '../../indexing/MatlabDefinitionResolver'
+import MatlabNavigationSession, { NavigationSessionDependencies } from '../../indexing/MatlabNavigationSession'
+import {
+    DefinitionV6Result,
+    parseDefinitionV6Params
+} from './MatlabNavigationProtocol'
 import DocumentIndexer from '../../indexing/DocumentIndexer'
 import Indexer from '../../indexing/Indexer'
 import WorkspaceIndexer from '../../indexing/WorkspaceIndexer'
@@ -952,7 +959,11 @@ async function isFilePath (fsPath: string): Promise<boolean> {
 }
 
 class DefinitionProvider {
-    constructor (private readonly deps: DefinitionDependencies) {}
+    private readonly navigationSession: MatlabNavigationSession
+
+    constructor (private readonly deps: NavigationSessionDependencies) {
+        this.navigationSession = new MatlabNavigationSession(deps, this)
+    }
 
     /**
      * Handles standard LSP `textDocument/definition` requests.
@@ -992,11 +1003,23 @@ class DefinitionProvider {
     }
 
     /**
-     * Handles custom `matlab/definitionWithStatus` requests returning structured status
-     * (`resolved | external | ambiguous | unsupported | not_found`), exact member ranges,
-     * and external MATLAB/toolbox metadata. Hard failures throw LSP ResponseError.
+     * Handles custom `matlab/definitionWithStatus` (protocol v6) requests with exact
+     * bound source evidence, source-backed navigation entities, and a bounded 2-attempt
+     * server consistency budget.
      */
     async handleDefinitionWithStatusRequest (
+        rawParams: unknown,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<DefinitionV6Result> {
+        const params = parseDefinitionV6Params(rawParams)
+        return await this.navigationSession.resolveDefinitionV6(params, documentManager)
+    }
+
+    /**
+     * Resolves definition status for an open document (internal location projection used
+     * by standard LSP `textDocument/definition` and passive hover).
+     */
+    async resolveDefinitionStatusForDocument (
         params: DefinitionParams,
         documentManager: TextDocuments<TextDocument>
     ): Promise<DefinitionWithStatusResult> {
@@ -1063,42 +1086,68 @@ class DefinitionProvider {
         textDocument: TextDocument,
         documentManager: TextDocuments<TextDocument>
     ): Promise<PreparedDefinitionSession> {
-        const canonicalUri = toCanonicalFileUri(textDocument.uri)
+        return await this.prepareTargetSession(textDocument.uri, textDocument, documentManager)
+    }
 
-        // Targeted on-demand readiness: drain any pending watched-file mutations
-        // and flush open-buffer AST parses WITHOUT joining an active full-workspace scan.
-        if (this.deps.workspaceIndexer != null && typeof this.deps.workspaceIndexer.awaitPendingMutations === 'function') {
-            await this.deps.workspaceIndexer.awaitPendingMutations()
-        }
+    /**
+     * Prepares a semantic definition session for either an open `TextDocument` or a closed
+     * file URI without creating synthetic open documents, optionally pinning every semantic
+     * read through `options.trackedView`.
+     */
+    async prepareTargetSession (
+        targetUri: string,
+        openDocument: TextDocument | null,
+        documentManager: TextDocuments<TextDocument>,
+        options: PrepareDefinitionSessionOptions = {}
+    ): Promise<PreparedDefinitionSession> {
+        const canonicalUri = toCanonicalFileUri(targetUri)
+        const trackedView: TrackedFileInfoView | undefined = options.trackedView
+        const readEntry = (uri: string): Readonly<FileIndexEntry> | undefined =>
+            trackedView != null ? trackedView.getEntry(uri) : this.deps.fileInfoIndex.getEntry(uri)
+
         const flushOpenDocumentParse = async (doc: TextDocument): Promise<boolean> => {
             if (typeof this.deps.documentIndexer.ensureDocumentParsed === 'function') {
                 return await this.deps.documentIndexer.ensureDocumentParsed(doc)
             }
             return await this.deps.documentIndexer.ensureDocumentIndexIsUpdated(doc)
         }
-        const flushedTarget = await flushOpenDocumentParse(textDocument)
-        if (typeof this.deps.documentIndexer.ensureAllOpenDocumentsParsed === 'function') {
-            await this.deps.documentIndexer.ensureAllOpenDocumentsParsed(documentManager.all())
-        } else {
-            await this.deps.documentIndexer.ensureAllOpenDocumentsIndexed(documentManager.all())
+
+        if (options.skipInitialTargetPreparation !== true) {
+            // Targeted on-demand readiness: drain any pending watched-file mutations
+            // and flush open-buffer AST parses WITHOUT joining an active full-workspace scan.
+            if (this.deps.workspaceIndexer != null && typeof this.deps.workspaceIndexer.awaitPendingMutations === 'function') {
+                await this.deps.workspaceIndexer.awaitPendingMutations()
+            }
+            let flushedTarget = true
+            if (openDocument != null) {
+                flushedTarget = await flushOpenDocumentParse(openDocument)
+            }
+            if (typeof this.deps.documentIndexer.ensureAllOpenDocumentsParsed === 'function') {
+                await this.deps.documentIndexer.ensureAllOpenDocumentsParsed(documentManager.all())
+            } else {
+                await this.deps.documentIndexer.ensureAllOpenDocumentsIndexed(documentManager.all())
+            }
+
+            const targetEntry = readEntry(canonicalUri)
+            if (!flushedTarget || targetEntry == null || targetEntry.status !== 'ok' || targetEntry.codeInfo == null) {
+                const reason = targetEntry?.status === 'skippedSizeLimit'
+                    ? `Target file exceeds MATLAB.maxFileSizeForAnalysis: ${canonicalUri}`
+                    : (targetEntry?.errorInfo ?? `Failed to index target document: ${canonicalUri}`)
+                reportTelemetry(RequestType.Definition, 'File not indexed')
+                throw new ResponseError(ErrorCodes.InternalError, reason)
+            }
         }
 
-        const targetEntry = this.deps.fileInfoIndex.getEntry(canonicalUri)
-        if (!flushedTarget || targetEntry == null || targetEntry.status !== 'ok' || targetEntry.codeInfo == null) {
-            const reason = targetEntry?.status === 'skippedSizeLimit'
-                ? `Target file exceeds MATLAB.maxFileSizeForAnalysis: ${canonicalUri}`
-                : (targetEntry?.errorInfo ?? `Failed to index target document: ${canonicalUri}`)
-            reportTelemetry(RequestType.Definition, 'File not indexed')
-            throw new ResponseError(ErrorCodes.InternalError, reason)
-        }
-
-        const syncedClassFolders = new Set<string>()
+        const syncedClassFolders = new Set<string>(
+            (options.preSyncedClassFolders ?? []).map(folder => canonicalFileKey(folder))
+        )
         const ensureFileIndexed = async (uri: string): Promise<Readonly<FileIndexEntry> | undefined> => {
             const targetCanonical = toCanonicalFileUri(uri)
             const openDoc = findOpenDocumentByUri(documentManager, targetCanonical)
             if (openDoc != null) {
                 await flushOpenDocumentParse(openDoc)
             } else {
+                // Pre-check raw index before pinning so a first lazy load does not pin absence and invalidate itself.
                 const existing = this.deps.fileInfoIndex.getEntry(targetCanonical)
                 if (existing == null || (existing.status == null && existing.lifecycleState === 'closed')) {
                     if (typeof this.deps.indexer.indexFileFromDisk === 'function') {
@@ -1109,8 +1158,8 @@ class DefinitionProvider {
                 }
             }
 
-            let entry = this.deps.fileInfoIndex.getEntry(targetCanonical)
-            const classDefFolder = entry?.codeInfo?.classDefFolder ??
+            const rawAfterIndex = this.deps.fileInfoIndex.getEntry(targetCanonical)
+            const classDefFolder = rawAfterIndex?.codeInfo?.classDefFolder ??
                 (() => {
                     const assoc = getAssociatedClassdefUriFromClassFolder(targetCanonical)
                     if (assoc == null) {
@@ -1129,19 +1178,20 @@ class DefinitionProvider {
                     } else if (typeof this.deps.indexer.indexFolders === 'function') {
                         await this.deps.indexer.indexFolders([classDefFolder])
                     }
-                    entry = this.deps.fileInfoIndex.getEntry(targetCanonical)
                 }
+                trackedView?.recordClassFolderDependency(classDefFolder)
             }
 
-            return entry
+            return readEntry(targetCanonical)
         }
 
-        // Ensure @Class siblings for the active document itself if it is inside an @Class folder
-        if (targetEntry.codeInfo.classDefFolder != null || getAssociatedClassdefUriFromClassFolder(canonicalUri) != null) {
+        // Ensure @Class siblings for the active target itself if it is inside an @Class folder
+        const initialEntry = this.deps.fileInfoIndex.getEntry(canonicalUri)
+        if (initialEntry?.codeInfo?.classDefFolder != null || getAssociatedClassdefUriFromClassFolder(canonicalUri) != null) {
             await ensureFileIndexed(canonicalUri)
         }
 
-        const refreshedEntry = this.deps.fileInfoIndex.getEntry(canonicalUri)
+        const refreshedEntry = readEntry(canonicalUri)
         const codeInfo = refreshedEntry?.status === 'ok' ? refreshedEntry.codeInfo : undefined
         if (codeInfo == null) {
             throw new ResponseError(
@@ -1150,7 +1200,7 @@ class DefinitionProvider {
             )
         }
 
-        const sourceIndex = getSourceIndexForEntry(refreshedEntry, documentManager)
+        const sourceIndex = getSourceIndexForEntry(refreshedEntry, documentManager, trackedView)
         let releaseMode: 'r2019b_plus' | 'pre_r2019b' | 'unknown' = 'unknown'
         if (this.deps.renameEnvProvider != null) {
             const envInfo = await this.deps.renameEnvProvider.getEnvironmentInfo()
@@ -1231,7 +1281,7 @@ class DefinitionProvider {
             if (ctxFs != null) {
                 candidateDirs.push(dirnameNormalizedPath(ctxFs))
             }
-            const ctxEntry = this.deps.fileInfoIndex.getEntry(contextUri)
+            const ctxEntry = readEntry(contextUri)
             const classFolder = ctxEntry?.codeInfo?.classDefFolder
             if (classFolder != null) {
                 const classFolderFs = tryGetNormalizedFsPath(classFolder)
@@ -1291,6 +1341,7 @@ class DefinitionProvider {
         // =====================================================================
         const classResolutionDeps = {
             fileInfoIndex: this.deps.fileInfoIndex,
+            trackedView,
             pathResolver: this.deps.pathResolver,
             documentManager,
             externalMetadataProvider: this.deps.externalMetadataProvider,
@@ -1455,8 +1506,8 @@ class DefinitionProvider {
                 const extOwnerClassdef = extOwnerClass?.classdefInfo
                 if (extOwnerClass != null && extOwnerClassdef != null) {
                     const extOwnerUri = extOwnerClassdef.parentScope.codeInfo.uri
-                    const extOwnerEntry = this.deps.fileInfoIndex.getEntry(extOwnerUri)
-                    const extSourceIndex = getSourceIndexForEntry(extOwnerEntry, documentManager)
+                    const extOwnerEntry = readEntry(extOwnerUri)
+                    const extSourceIndex = getSourceIndexForEntry(extOwnerEntry, documentManager, trackedView)
                     const method = extOwnerClass.functionScopes.get(symbolName)
                     if (method != null && !method.isConstructor) {
                         const methodLoc = getPreferredMethodLocation(method)
@@ -2147,7 +2198,7 @@ class DefinitionProvider {
                 const ownerClassdef = ownerClassInfo?.classdefInfo
                 if (ownerClassInfo != null && ownerClassdef != null) {
                     const ownerUri = ownerClassdef.parentScope.codeInfo.uri
-                    const ownerEntry = this.deps.fileInfoIndex.getEntry(ownerUri)
+                    const ownerEntry = readEntry(ownerUri)
                     const pkg = ownerClassdef.parentScope.codeInfo.package
                     const qName = pkg.length > 0 ? `${pkg}.${ownerClassdef.declarationNameId.name}` : ownerClassdef.declarationNameId.name
                     const ownerHandle: Extract<ResolvedClassHandle, { kind: 'workspace_class' }> = {
@@ -2158,7 +2209,7 @@ class DefinitionProvider {
                         codeInfo: ownerClassdef.parentScope.codeInfo,
                         classInfo: ownerClassInfo,
                         classdefInfo: ownerClassdef,
-                        sourceIndex: getSourceIndexForEntry(ownerEntry, documentManager)
+                        sourceIndex: getSourceIndexForEntry(ownerEntry, documentManager, trackedView)
                     }
                     const memberRes = await resolveMemberInClassHierarchy(ownerHandle, selectedName)
                     if (memberRes.kind === 'workspace') {
@@ -3024,7 +3075,8 @@ class DefinitionProvider {
                             documentManager,
                             this.deps.pathResolver,
                             this.deps.indexer,
-                            RequestType.Definition
+                            RequestType.Definition,
+                            trackedView
                         )
                         if (localDefs.length > 0) {
                             return { locations: deduplicateLocations(localDefs), status: 'resolved' }
@@ -3128,7 +3180,8 @@ class DefinitionProvider {
                             documentManager,
                             this.deps.pathResolver,
                             this.deps.indexer,
-                            RequestType.Definition
+                            RequestType.Definition,
+                            trackedView
                         )
                         if (localDefs.length > 0) {
                             return { locations: deduplicateLocations(localDefs), status: 'resolved' }
@@ -3198,7 +3251,8 @@ class DefinitionProvider {
                 documentManager,
                 this.deps.pathResolver,
                 this.deps.indexer,
-                RequestType.Definition
+                RequestType.Definition,
+                trackedView
             )
             if (fallbackLocs.length > 0) {
                 const first = fallbackLocs[0]

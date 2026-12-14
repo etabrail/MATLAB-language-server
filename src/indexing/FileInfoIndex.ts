@@ -181,6 +181,20 @@ export interface FileIndexEntry {
     errorInfo?: string
 }
 
+/**
+ * Typed read-tracking facade over `FileInfoIndex` used by authoritative navigation
+ * analysis sessions so every intermediate semantic dependency (including delegated
+ * resolvers) is pinned on first read and checked for consistency before returning.
+ */
+export interface TrackedFileInfoView {
+    readonly strictCommittedSourceOnly: boolean
+    getEntry: (uri: string) => Readonly<FileIndexEntry> | undefined
+    getEntryByCanonicalKey: (canonicalKey: string) => Readonly<FileIndexEntry> | undefined
+    getCodeInfo: (uri: string) => MatlabCodeInfo | undefined
+    getCommittedNormalizedSourceText: (uri: string) => string | undefined
+    recordClassFolderDependency: (classDefFolderUri: string) => void
+}
+
 export interface ClearFolderOptions {
     preserveOpen?: boolean
 }
@@ -246,9 +260,23 @@ function convertScopedNamedRange (rawScopedNamedRange: RawScopedNamedRange): Sco
     }
 }
 
+function normalizeRawSectionName (rawName: unknown): string {
+    if (typeof rawName === 'string') {
+        return rawName.trim()
+    }
+    if (Array.isArray(rawName)) {
+        return rawName
+            .filter((part): part is string => typeof part === 'string')
+            .map(part => part.trim())
+            .filter(part => part.length > 0)
+            .join(' ')
+    }
+    return ''
+}
+
 function convertSectionInfo (rawSectionInfo: RawSectionInfo): SectionInfo {
     return {
-        name: rawSectionInfo.name,
+        name: normalizeRawSectionName(rawSectionInfo.name),
         range: convertRange(rawSectionInfo.range),
         isExplicit: rawSectionInfo.isExplicit
     }

@@ -1,0 +1,116 @@
+{
+  "protocolVersion": 6,
+  "fixtures": {
+    "basic_function": {
+      "callee": {
+        "relativePath": "callee.m",
+        "source": "function y = callee(x)\n    y = x + 1;\nend\n",
+        "sha256": "4da2ddc26fd34a85d463210868cbd2220a29fb90bd91c8cdde8d0ffda23bb113",
+        "declarationName": "callee",
+        "declarationRange": [0, 0, 2, 3],
+        "selectionRange": [0, 13, 0, 19]
+      },
+      "caller": {
+        "relativePath": "caller.m",
+        "source": "function out = caller(a)\n    out = callee(a);\nend\n",
+        "sha256": "4d2a12ddc56575d65aba5ed1924e8babfe899eab98169fa57fe61895db3d81e6",
+        "ownerName": "caller",
+        "ownerRange": [0, 0, 2, 3],
+        "ownerSelectionRange": [0, 15, 0, 21],
+        "callPosition": [1, 12],
+        "callRange": [1, 10, 1, 16]
+      }
+    },
+    "stale_replacement": {
+      "alpha": {
+        "relativePath": "alpha.m",
+        "source": "function y = alpha()\n    y = 1;\nend\n",
+        "sha256": "8261cc69c34fc3230918957f74249dd1897ce9f18b25d4f0902619d4faa39bb0",
+        "declarationRange": [0, 0, 2, 3],
+        "selectionRange": [0, 13, 0, 18]
+      },
+      "beta_": {
+        "relativePath": "beta_.m",
+        "source": "function y = beta_()\n    y = 2;\nend\n",
+        "sha256": "5e89a19ef708bdc87b2cd22e6cb640d15ba5f319ccac7ac51ee4df22a3431753",
+        "declarationRange": [0, 0, 2, 3],
+        "selectionRange": [0, 13, 0, 18]
+      },
+      "callerBefore": {
+        "relativePath": "stale_caller.m",
+        "source": "function out = stale_caller()\n    out = alpha();\nend\n",
+        "sha256": "8032a9c5dbd5feadc7cc4fe3edf816eed2c5c49bfa99a30bc94859eca3f099ed",
+        "callPosition": [1, 10],
+        "callRange": [1, 10, 1, 15]
+      },
+      "callerAfter": {
+        "relativePath": "stale_caller.m",
+        "source": "function out = stale_caller()\n    out = beta_();\nend\n",
+        "sha256": "b96b8ffdcbc4fd4ab6c94377a19c47445c1cea85fbb0ebf4edd3f13760b9c807",
+        "callPosition": [1, 10],
+        "callRange": [1, 10, 1, 15]
+      }
+    },
+    "multi_field_writes": {
+      "relativePath": "multi_writes.m",
+      "source": "function v = multi_writes()\n    s.field = 1;\n    s.field = 2;\n    v = s.field;\nend\n",
+      "sha256": "eae1400df6db9d3c067eda4f72314b69ceffb81346d919bea6de235f8da5ff3b",
+      "write1FieldRange": [1, 6, 1, 11],
+      "write2FieldRange": [2, 6, 2, 11],
+      "readFieldPosition": [3, 11],
+      "readFieldRange": [3, 10, 3, 15]
+    },
+    "script_and_sections": {
+      "relativePath": "run_analysis.m",
+      "source": "topRes = callee(0);\n%% Compute\nsecRes = callee(1);\nfunction r = localHelper()\n    r = callee(2);\nend\n",
+      "sha256": "d8fb51d30d82246fd813ecd95a4ae49e9dfdb9bbeecd1cdf71cc5b6263553b18",
+      "topLevelCallRange": [0, 9, 0, 15],
+      "sectionName": "Compute",
+      "sectionRange": [1, 0, 2, 19],
+      "sectionCallRange": [2, 9, 2, 15],
+      "localHelperName": "localHelper",
+      "localHelperRange": [3, 0, 5, 3],
+      "localHelperSelectionRange": [3, 13, 3, 24],
+      "localHelperCallRange": [4, 8, 4, 14]
+    },
+    "external_class_method": {
+      "classdef": {
+        "relativePath": "@Widget/Widget.m",
+        "source": "classdef Widget\n    methods\n        y = compute(obj, x)\n    end\nend\n",
+        "sha256": "6f4be89c248fa6729cd68385bfdb3ac87f35212f38c59e0ddbca36afe02cd56f",
+        "className": "Widget",
+        "classRange": [0, 0, 4, 3],
+        "classSelectionRange": [0, 9, 0, 15],
+        "prototypeRange": [2, 8, 2, 27],
+        "prototypeSelectionRange": [2, 12, 2, 19]
+      },
+      "implementation": {
+        "relativePath": "@Widget/compute.m",
+        "source": "function y = compute(obj, x)\n    y = callee(x);\nend\n",
+        "sha256": "7a77f98a77da23e2462d1557c3bb74831148668dbfae875424d21d49a2cb7635",
+        "methodName": "compute",
+        "methodRange": [0, 0, 2, 3],
+        "methodSelectionRange": [0, 13, 0, 20],
+        "callRange": [1, 8, 1, 14]
+      }
+    },
+    "recursive_and_imports": {
+      "pkgTarget": {
+        "relativePath": "+pkg/target.m",
+        "package": "pkg",
+        "source": "function y = target(n)\n    if n > 0\n        y = target(n - 1);\n    else\n        y = 0;\n    end\nend\n",
+        "sha256": "a2c1870b7b6777799a4262318521ff8dbc7b8ca97f36d73e65f947d80c23d6e9",
+        "declarationRange": [0, 0, 6, 3],
+        "selectionRange": [0, 13, 0, 19],
+        "recursiveCallRange": [2, 12, 2, 18]
+      },
+      "usesPkg": {
+        "relativePath": "uses_pkg.m",
+        "source": "function y = uses_pkg()\n    import pkg.target\n    y = target(2);\nend\n",
+        "sha256": "c55e8adc16544180f63265ddf235ea24c490c67690697c3d16d34406996adcfb",
+        "importRange": [1, 15, 1, 21],
+        "callRange": [2, 8, 2, 14]
+      }
+    }
+  }
+}

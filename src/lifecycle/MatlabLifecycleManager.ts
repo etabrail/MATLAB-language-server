@@ -11,6 +11,7 @@ export default class MatlabLifecycleManager {
 
     private matlabSession: MatlabSession | null = null
     private connectionPromise: Promise<MatlabSession> | null = null
+    private establishedSessionGeneration = 0
 
     /**
      * Gets the current connection to MATLAB.
@@ -99,6 +100,7 @@ export default class MatlabLifecycleManager {
 
         this.matlabSession.shutdown()
         this.matlabSession = null
+        this.establishedSessionGeneration += 1
 
         this.eventEmitter.emit('disconnected')
     }
@@ -121,6 +123,21 @@ export default class MatlabLifecycleManager {
     }
 
     /**
+     * Synchronously returns a revision token identifying the currently established MATLAB
+     * session (combining a monotonic lifecycle transition generation with the session ID),
+     * or `null` when no MATLAB session is established.
+     *
+     * Detects disconnect/reconnect transitions occurring across an `await`, even if a session
+     * is re-established before the check runs.
+     */
+    getEstablishedSessionRevision (): string | null {
+        if (this.matlabSession == null) {
+            return null
+        }
+        return `${this.establishedSessionGeneration}:${this.matlabSession.sessionId}`
+    }
+
+    /**
      * Gets the release of the currently connected MATLAB.
      *
      * @returns The MATLAB release (e.g. "R2023b") of the active session, or null if unknown
@@ -140,8 +157,10 @@ export default class MatlabLifecycleManager {
         return await new Promise<MatlabSession>((resolve, reject) => {
             this.connectionPromise?.then(matlabSession => {
                 this.matlabSession = matlabSession
+                this.establishedSessionGeneration += 1
                 this.matlabSession.eventEmitter.on('shutdown', () => {
                     this.matlabSession = null
+                    this.establishedSessionGeneration += 1
                     this.eventEmitter.emit('disconnected')
                 })
                 this.eventEmitter.emit('connected')
@@ -166,8 +185,10 @@ export default class MatlabLifecycleManager {
         return await new Promise<MatlabSession>((resolve, reject) => {
             this.connectionPromise?.then(matlabSession => {
                 this.matlabSession = matlabSession
+                this.establishedSessionGeneration += 1
                 this.matlabSession.eventEmitter.on('shutdown', () => {
                     this.matlabSession = null
+                    this.establishedSessionGeneration += 1
                     this.eventEmitter.emit('disconnected')
                 })
                 this.eventEmitter.emit('connected')

@@ -23,7 +23,8 @@ import FileInfoIndex, {
     MatlabFunctionScopeInfo,
     MatlabGlobalScopeInfo,
     NamedRange,
-    ScopedNamedRange
+    ScopedNamedRange,
+    TrackedFileInfoView
 } from './FileInfoIndex'
 import DocumentIndexer from './DocumentIndexer'
 import WorkspaceIndexer, { WorkspaceIndexState } from './WorkspaceIndexer'
@@ -123,6 +124,8 @@ export interface CrossFileReferencesDependencies {
     readonly workspaceIndexTimeoutMs?: number
     /** True on MATLAB R2019b+ (nested functions inherit enclosing imports); false on pre-R2019b. Defaults to true. */
     readonly inheritNestedImports?: boolean
+    /** Optional tracked read view used by authoritative v6 navigation sessions (enforces committed-only source reads). */
+    readonly trackedView?: TrackedFileInfoView
 }
 
 export interface CrossFileReferencesDetailedOptions {
@@ -396,10 +399,18 @@ function filterDeclarationsIfExcluded (
 
 function getSourceIndexForEntry (
     entry: Readonly<FileIndexEntry> | undefined,
-    documentManager?: TextDocuments<TextDocument>
+    documentManager?: TextDocuments<TextDocument>,
+    trackedView?: TrackedFileInfoView
 ): SourceIndex | null {
+    if (trackedView != null && entry != null) {
+        const committed = trackedView.getCommittedNormalizedSourceText(entry.uri)
+        return committed != null ? new SourceIndex(committed) : null
+    }
     if (entry?.normalizedSourceText != null) {
         return new SourceIndex(entry.normalizedSourceText)
+    }
+    if (trackedView?.strictCommittedSourceOnly === true) {
+        return null
     }
     if (entry != null && documentManager != null) {
         const openDoc = findOpenDocumentByUri(documentManager, entry.uri)
@@ -1522,16 +1533,17 @@ export function inspectTargetLocally (
     fileInfoIndex: FileInfoIndex,
     documentManager: TextDocuments<TextDocument>,
     requestType: RequestType,
-    inheritNestedImports: boolean = true
+    inheritNestedImports: boolean = true,
+    trackedView?: TrackedFileInfoView
 ): LocalTargetInspection {
-    const entry = fileInfoIndex.getEntry(uri)
+    const entry = trackedView != null ? trackedView.getEntry(uri) : fileInfoIndex.getEntry(uri)
     const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
     if (codeInfo == null) {
         return { kind: 'none' }
     }
 
-    const sourceIndex = getSourceIndexForEntry(entry, documentManager)
-    const localRes = findLocalReferencesAndDefinitions(uri, position, fileInfoIndex, documentManager, requestType)
+    const sourceIndex = getSourceIndexForEntry(entry, documentManager, trackedView)
+    const localRes = findLocalReferencesAndDefinitions(uri, position, fileInfoIndex, documentManager, requestType, trackedView)
     const localLocations = localRes.references
     const localDeclarations = localRes.definitions
 
@@ -6878,12 +6890,720 @@ export async function resolveTargetDescriptor (
         deps.fileInfoIndex,
         deps.documentManager,
         deps.requestType,
-        deps.inheritNestedImports !== false
+        deps.inheritNestedImports !== false,
+        deps.trackedView
     )
     if (localInspection.kind !== 'external_usage') {
         return localInspection
     }
     return await resolveExternalUsageToTarget(localInspection, uri, deps)
+}
+
+export type SingleReferenceAttemptOutcome =
+    | {
+        readonly kind: 'invalidated'
+        readonly reason: string
+    }
+    | {
+        readonly kind: 'completed'
+        readonly detailed: CrossFileReferencesDetailedResult
+        readonly targetDeclarations: readonly Location[]
+        readonly allMatchedSites: readonly MatchedReferenceSiteMetadata[]
+        readonly snapshot?: WorkspaceAnalysisSnapshot
+    }
+
+function extractTargetDeclarations (target: TargetDescriptor): readonly Location[] {
+    switch (target.kind) {
+        case 'none':
+            return []
+        case 'local_file':
+        case 'local_class':
+        case 'unsupported':
+            return target.localDeclarations
+        case 'private_static_method':
+        case 'public_function':
+        case 'class':
+        case 'static_method':
+            return target.declarations
+    }
+}
+
+function buildMatchedSitesForDetailedResult (
+    detailed: CrossFileReferencesDetailedResult,
+    targetDeclarations: readonly Location[]
+): MatchedReferenceSiteMetadata[] {
+    const sites: MatchedReferenceSiteMetadata[] = []
+    const seen = new Set<string>()
+
+    const addSite = (site: MatchedReferenceSiteMetadata): void => {
+        const canonicalUri = toCanonicalFileUri(site.location.uri)
+        const key = `${canonicalFileKey(canonicalUri)}|${site.location.range.start.line}:${site.location.range.start.character}-${site.location.range.end.line}:${site.location.range.end.character}|${site.source}`
+        if (!seen.has(key)) {
+            seen.add(key)
+            sites.push({
+                ...site,
+                location: Location.create(canonicalUri, site.location.range)
+            })
+        }
+    }
+
+    // 1. Add declaration sites first with 'identifier' provenance (caller filters by includeDeclaration)
+    for (const decl of targetDeclarations) {
+        addSite({
+            location: decl,
+            source: 'identifier',
+            scopeKey: 'declaration',
+            rawExpression: ''
+        })
+    }
+
+    // 2. Add provenance-tagged sites from workspace / private-static scans
+    if (detailed.matchedSites != null) {
+        for (const s of detailed.matchedSites) {
+            addSite(s)
+        }
+    }
+
+    // 3. Add non-identifier matches (string_dispatch / run_script)
+    if (detailed.nonIdentifierMatches != null) {
+        for (const nonId of detailed.nonIdentifierMatches) {
+            addSite({
+                location: nonId.location,
+                source: nonId.source,
+                scopeKey: 'non_identifier',
+                rawExpression: nonId.expression
+            })
+        }
+    }
+
+    // 4. Add remaining locations from local-file / local-class branches with 'identifier' provenance
+    for (const loc of detailed.result.locations) {
+        const canonicalUri = toCanonicalFileUri(loc.uri)
+        const hasAnyProvenance = sites.some(
+            s => canonicalFileKey(s.location.uri) === canonicalFileKey(canonicalUri) && areRangesEqual(s.location.range, loc.range)
+        )
+        if (!hasAnyProvenance) {
+            addSite({
+                location: loc,
+                source: 'identifier',
+                scopeKey: 'local',
+                rawExpression: ''
+            })
+        }
+    }
+
+    return sites
+}
+
+/**
+ * Executes ONE single reference-analysis attempt on an already-prepared open or closed
+ * target `(canonicalUri, position)` with NO internal retry loops.
+ *
+ * Returns `{ kind: 'invalidated', reason }` on any snapshot change, class-folder indexing
+ * concurrency, or mid-attempt scope transition so the single orchestrator
+ * (`MatlabNavigationSession`) enforces the shared 2-attempt budget across all branches.
+ */
+export async function runSingleCrossFileReferencesAttempt (
+    uri: string,
+    position: Position,
+    deps: CrossFileReferencesDependencies
+): Promise<SingleReferenceAttemptOutcome> {
+    const canonicalUri = toCanonicalFileUri(uri)
+    const targetEntry = deps.trackedView != null
+        ? deps.trackedView.getEntry(canonicalUri)
+        : deps.fileInfoIndex.getEntry(canonicalUri)
+    if (targetEntry == null || targetEntry.status !== 'ok' || targetEntry.codeInfo == null) {
+        const reason = targetEntry?.status === 'skippedSizeLimit'
+            ? `Target file exceeds MATLAB.maxFileSizeForAnalysis: ${canonicalUri}`
+            : (targetEntry?.errorInfo ?? `Failed to index target document: ${canonicalUri}`)
+        throw new ResponseError(LSPErrorCodes.RequestFailed, reason)
+    }
+
+    const initialInspection = inspectTargetLocally(
+        canonicalUri,
+        position,
+        deps.fileInfoIndex,
+        deps.documentManager,
+        deps.requestType,
+        deps.inheritNestedImports !== false,
+        deps.trackedView
+    )
+
+    if (initialInspection.kind === 'none' || initialInspection.kind === 'unsupported') {
+        const snapshot = captureWorkspaceAnalysisSnapshot(deps, { includeContentHashes: false })
+        const fin = finalizeTargetOnlyResultDetailed(initialInspection, true, canonicalUri, position, deps)
+        const detailed: CrossFileReferencesDetailedResult = {
+            result: fin.result,
+            target: initialInspection,
+            snapshot,
+            nonIdentifierMatches: fin.nonIdentifierMatches
+        }
+        const decls = extractTargetDeclarations(initialInspection)
+        return {
+            kind: 'completed',
+            detailed,
+            targetDeclarations: decls,
+            allMatchedSites: buildMatchedSitesForDetailedResult(detailed, decls),
+            snapshot
+        }
+    }
+
+    if (initialInspection.kind === 'local_file') {
+        const isVarLocal =
+            initialInspection.localSubtype === 'function_local_var' ||
+            initialInspection.localSubtype === 'nested_shared_var' ||
+            initialInspection.localSubtype === 'persistent_var'
+
+        let workspaceKeysForCallerCheck: Set<string> | undefined
+        let callerWorkspaceCoverage: LocalCallerWorkspaceCoverage | undefined
+        if (isVarLocal) {
+            await deps.documentIndexer.ensureAllOpenDocumentsIndexed(deps.documentManager.all())
+            const cfg = await ConfigurationManager.getConfiguration()
+            if (!cfg.indexWorkspace || typeof deps.workspaceIndexer.ensureWorkspaceIndexed !== 'function') {
+                callerWorkspaceCoverage = {
+                    failedFiles: [],
+                    skippedFiles: [],
+                    isIncomplete: true,
+                    reason: 'Workspace indexing is disabled or unavailable for cross-workspace caller analysis.'
+                }
+            } else {
+                let wsState: WorkspaceIndexState | null = null
+                let wsEnsureError: string | undefined
+                try {
+                    wsState = await deps.workspaceIndexer.ensureWorkspaceIndexed(
+                        deps.workspaceIndexTimeoutMs ?? DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS
+                    )
+                } catch (err: unknown) {
+                    wsEnsureError = err instanceof Error ? err.message : String(err)
+                }
+                if (wsState == null || (wsState.state !== 'complete' && wsState.state !== 'partial')) {
+                    callerWorkspaceCoverage = {
+                        failedFiles: wsState?.failedFiles ?? [],
+                        skippedFiles: wsState?.skippedFiles ?? [],
+                        isIncomplete: true,
+                        reason: wsEnsureError ?? wsState?.error ?? `Workspace indexing is unavailable (${wsState?.state ?? 'error'}) for cross-workspace caller analysis.`
+                    }
+                } else {
+                    workspaceKeysForCallerCheck = new Set<string>(wsState.eligibleFileKeys)
+                    const extraOpenFailedByKey = new Map<string, string>()
+                    const extraOpenSkippedByKey = new Map<string, string>()
+                    const eligibleOpenOkKeys = new Set<string>()
+                    for (const doc of deps.documentManager.all()) {
+                        const canonicalDocUri = toCanonicalFileUri(doc.uri)
+                        const docKey = canonicalFileKey(canonicalDocUri)
+                        const isDiscovered = workspaceKeysForCallerCheck.has(docKey)
+                        const isEligibleOpen = isDiscovered || (
+                            (doc.languageId === 'matlab' || FileNameUtils.isMFile(canonicalDocUri)) &&
+                            (
+                                typeof deps.workspaceIndexer.isUriEligibleForWorkspace !== 'function' ||
+                                deps.workspaceIndexer.isUriEligibleForWorkspace(canonicalDocUri, cfg)
+                            )
+                        )
+                        if (!isEligibleOpen) {
+                            continue
+                        }
+                        workspaceKeysForCallerCheck.add(docKey)
+                        const docEntry = deps.fileInfoIndex.getEntryByCanonicalKey(docKey)
+                        const isCurrentVersion = docEntry != null &&
+                            (docEntry.lifecycleState !== 'open' || docEntry.indexedOpenVersion === doc.version)
+                        if (isCurrentVersion && docEntry.status === 'ok' && docEntry.codeInfo != null) {
+                            eligibleOpenOkKeys.add(docKey)
+                        } else if (isCurrentVersion && docEntry.status === 'skippedSizeLimit') {
+                            extraOpenSkippedByKey.set(docKey, canonicalDocUri)
+                        } else {
+                            extraOpenFailedByKey.set(docKey, canonicalDocUri)
+                        }
+                    }
+                    const failedByKey = new Map<string, string>()
+                    for (const f of wsState.failedFiles) {
+                        const fk = canonicalFileKey(f)
+                        if (!eligibleOpenOkKeys.has(fk) && !extraOpenSkippedByKey.has(fk)) {
+                            failedByKey.set(fk, f)
+                        }
+                    }
+                    for (const [fk, fu] of extraOpenFailedByKey.entries()) {
+                        failedByKey.set(fk, fu)
+                    }
+                    const skippedByKey = new Map<string, string>()
+                    for (const s of wsState.skippedFiles) {
+                        const sk = canonicalFileKey(s)
+                        if (!eligibleOpenOkKeys.has(sk) && !extraOpenFailedByKey.has(sk)) {
+                            skippedByKey.set(sk, s)
+                        }
+                    }
+                    for (const [sk, su] of extraOpenSkippedByKey.entries()) {
+                        skippedByKey.set(sk, su)
+                    }
+                    const failedFiles = Array.from(failedByKey.values())
+                    const skippedFiles = Array.from(skippedByKey.values())
+                    if (wsState.state === 'partial' || failedFiles.length > 0 || skippedFiles.length > 0) {
+                        callerWorkspaceCoverage = {
+                            failedFiles,
+                            skippedFiles,
+                            isIncomplete: true,
+                            reason: wsState.error
+                        }
+                    }
+                }
+            }
+        }
+
+        const snapshot = captureWorkspaceAnalysisSnapshot(deps, { includeContentHashes: false })
+        const fin = finalizeTargetOnlyResultDetailed(
+            initialInspection,
+            true,
+            canonicalUri,
+            position,
+            deps,
+            workspaceKeysForCallerCheck,
+            callerWorkspaceCoverage
+        )
+        if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
+            return { kind: 'invalidated', reason: 'Index state changed during local-file reference analysis.' }
+        }
+        const detailed: CrossFileReferencesDetailedResult = {
+            result: fin.result,
+            target: initialInspection,
+            snapshot,
+            effectiveEligibleKeys: workspaceKeysForCallerCheck,
+            nonIdentifierMatches: fin.nonIdentifierMatches
+        }
+        const decls = extractTargetDeclarations(initialInspection)
+        return {
+            kind: 'completed',
+            detailed,
+            targetDeclarations: decls,
+            allMatchedSites: buildMatchedSitesForDetailedResult(detailed, decls),
+            snapshot
+        }
+    }
+
+    if (initialInspection.kind === 'local_class') {
+        if (initialInspection.classDefFolder == null) {
+            const snapshot = captureWorkspaceAnalysisSnapshot(deps, { includeContentHashes: false })
+            const fin = finalizeTargetOnlyResultDetailed(initialInspection, true, canonicalUri, position, deps)
+            if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
+                return { kind: 'invalidated', reason: 'Index state changed during single-file class reference analysis.' }
+            }
+            const detailed: CrossFileReferencesDetailedResult = {
+                result: fin.result,
+                target: initialInspection,
+                snapshot,
+                nonIdentifierMatches: fin.nonIdentifierMatches
+            }
+            const decls = extractTargetDeclarations(initialInspection)
+            return {
+                kind: 'completed',
+                detailed,
+                targetDeclarations: decls,
+                allMatchedSites: buildMatchedSitesForDetailedResult(detailed, decls),
+                snapshot
+            }
+        }
+
+        await deps.documentIndexer.ensureAllOpenDocumentsIndexed(deps.documentManager.all())
+        const wsState = await awaitActiveClassFolderIndexing(initialInspection.classDefFolder, deps)
+        if (resolveClassFolderErrorState(initialInspection.classDefFolder, deps.workspaceIndexer, wsState).status === 'indexing') {
+            return { kind: 'invalidated', reason: 'Class folder indexing was in progress during local-class reference analysis.' }
+        }
+        const pathEpoch = deps.pathSynchronizer.getPathEpoch()
+        const snapshot = captureWorkspaceAnalysisSnapshot(deps, {
+            workspaceEpoch: wsState.epoch,
+            pathEpoch,
+            classDefFolder: initialInspection.classDefFolder,
+            includeContentHashes: false
+        })
+        const refreshed = inspectTargetLocally(
+            canonicalUri,
+            position,
+            deps.fileInfoIndex,
+            deps.documentManager,
+            deps.requestType,
+            deps.inheritNestedImports !== false,
+            deps.trackedView
+        )
+        if (
+            !isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps) ||
+            resolveClassFolderErrorState(initialInspection.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing'
+        ) {
+            return { kind: 'invalidated', reason: 'Class folder or open documents changed during local-class reference analysis.' }
+        }
+        if (refreshed.kind === 'local_class') {
+            const lc = buildLocalClassResultDetailed(refreshed, true, deps, wsState)
+            const detailed: CrossFileReferencesDetailedResult = {
+                result: lc.result,
+                target: refreshed,
+                snapshot,
+                nonIdentifierMatches: lc.nonIdentifierMatches
+            }
+            const decls = extractTargetDeclarations(refreshed)
+            return {
+                kind: 'completed',
+                detailed,
+                targetDeclarations: decls,
+                allMatchedSites: buildMatchedSitesForDetailedResult(detailed, decls),
+                snapshot
+            }
+        }
+        if (refreshed.kind === 'none' || refreshed.kind === 'local_file' || refreshed.kind === 'unsupported') {
+            const fin = finalizeTargetOnlyResultDetailed(refreshed, true, canonicalUri, position, deps)
+            const detailed: CrossFileReferencesDetailedResult = {
+                result: fin.result,
+                target: refreshed,
+                snapshot,
+                nonIdentifierMatches: fin.nonIdentifierMatches
+            }
+            const decls = extractTargetDeclarations(refreshed)
+            return {
+                kind: 'completed',
+                detailed,
+                targetDeclarations: decls,
+                allMatchedSites: buildMatchedSitesForDetailedResult(detailed, decls),
+                snapshot
+            }
+        }
+        // Scope transitioned from local_class to workspace/private_static_method -> consumes this attempt!
+        return { kind: 'invalidated', reason: `Target scope transitioned from local_class to ${refreshed.kind} during attempt.` }
+    }
+
+    if (initialInspection.kind === 'private_static_method') {
+        await deps.documentIndexer.ensureAllOpenDocumentsIndexed(deps.documentManager.all())
+        const wsState = await awaitActiveClassFolderIndexing(initialInspection.classDefFolder, deps)
+        if (resolveClassFolderErrorState(initialInspection.classDefFolder, deps.workspaceIndexer, wsState).status === 'indexing') {
+            return { kind: 'invalidated', reason: 'Class folder indexing was in progress during private-static reference analysis.' }
+        }
+        let pathEpoch: number
+        try {
+            pathEpoch = await deps.pathSynchronizer.ensurePathReady()
+        } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : String(err)
+            throw new ResponseError(ErrorCodes.InternalError, `MATLAB path synchronization failed: ${msg}`)
+        }
+        const snapshot = captureWorkspaceAnalysisSnapshot(deps, {
+            workspaceEpoch: wsState.epoch,
+            pathEpoch,
+            classDefFolder: initialInspection.classDefFolder,
+            includeContentHashes: false
+        })
+        const refreshed = inspectTargetLocally(
+            canonicalUri,
+            position,
+            deps.fileInfoIndex,
+            deps.documentManager,
+            deps.requestType,
+            deps.inheritNestedImports !== false,
+            deps.trackedView
+        )
+        if (refreshed.kind !== 'private_static_method') {
+            // Scope transitioned from private_static_method -> consumes this attempt!
+            return { kind: 'invalidated', reason: `Target scope transitioned from private_static_method to ${refreshed.kind} during attempt.` }
+        }
+        const privateOutcome = await executePrivateStaticMethodSearchDetailed(refreshed, true, deps, wsState)
+        if (
+            !isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps) ||
+            resolveClassFolderErrorState(refreshed.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing'
+        ) {
+            return { kind: 'invalidated', reason: 'Class folder or open documents changed during private-static reference analysis.' }
+        }
+        const detailed: CrossFileReferencesDetailedResult = {
+            result: privateOutcome.result,
+            target: refreshed,
+            snapshot,
+            nonIdentifierMatches: privateOutcome.nonIdentifierMatches,
+            matchedSites: privateOutcome.matchedSites
+        }
+        const decls = extractTargetDeclarations(refreshed)
+        return {
+            kind: 'completed',
+            detailed,
+            targetDeclarations: decls,
+            allMatchedSites: buildMatchedSitesForDetailedResult(detailed, decls),
+            snapshot
+        }
+    }
+
+    // Workspace-scoped target or external usage site: single attempt!
+    const config = await ConfigurationManager.getConfiguration()
+    if (!config.indexWorkspace) {
+        throw new ResponseError(
+            LSPErrorCodes.ServerCancelled,
+            'Cross-file references require MATLAB.indexWorkspace to be enabled.'
+        )
+    }
+
+    const timeoutMs = deps.workspaceIndexTimeoutMs ?? DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS
+    await deps.documentIndexer.ensureAllOpenDocumentsIndexed(deps.documentManager.all())
+
+    const refreshedTargetEntry = deps.fileInfoIndex.getEntry(canonicalUri)
+    if (refreshedTargetEntry == null || refreshedTargetEntry.status !== 'ok' || refreshedTargetEntry.codeInfo == null) {
+        const reason = refreshedTargetEntry?.errorInfo ?? `Target document failed to index: ${canonicalUri}`
+        throw new ResponseError(ErrorCodes.InternalError, reason)
+    }
+
+    let wsState: WorkspaceIndexState
+    try {
+        wsState = await deps.workspaceIndexer.ensureWorkspaceIndexed(timeoutMs)
+    } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err)
+        throw new ResponseError(ErrorCodes.InternalError, msg)
+    }
+    if (wsState.state === 'failed') {
+        throw new ResponseError(ErrorCodes.InternalError, wsState.error ?? 'Workspace indexing failed.')
+    }
+    if (wsState.state === 'idle') {
+        throw new ResponseError(LSPErrorCodes.ServerCancelled, 'Workspace indexing is disabled or unsupported by the client.')
+    }
+
+    let pathEpoch: number
+    try {
+        pathEpoch = await deps.pathSynchronizer.ensurePathReady()
+    } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err)
+        throw new ResponseError(ErrorCodes.InternalError, `MATLAB path synchronization failed: ${msg}`)
+    }
+
+    const effectiveEligibleKeys = new Set<string>(wsState.eligibleFileKeys)
+    const extraOpenFailedByKey = new Map<string, string>()
+    const extraOpenSkippedByKey = new Map<string, string>()
+    const eligibleOpenOkKeys = new Set<string>()
+
+    for (const doc of deps.documentManager.all()) {
+        const canonicalDocUri = toCanonicalFileUri(doc.uri)
+        const key = canonicalFileKey(canonicalDocUri)
+        const isDiscovered = effectiveEligibleKeys.has(key)
+        const isEligibleOpen = isDiscovered || (
+            (doc.languageId === 'matlab' || FileNameUtils.isMFile(canonicalDocUri)) &&
+            typeof deps.workspaceIndexer.isUriEligibleForWorkspace === 'function' &&
+            deps.workspaceIndexer.isUriEligibleForWorkspace(canonicalDocUri, config)
+        )
+        if (!isEligibleOpen) {
+            continue
+        }
+        effectiveEligibleKeys.add(key)
+        const entry = deps.fileInfoIndex.getEntryByCanonicalKey(key)
+        const isCurrentVersion = entry != null &&
+            (entry.lifecycleState !== 'open' || entry.indexedOpenVersion === doc.version)
+        if (isCurrentVersion && entry.status === 'ok' && entry.codeInfo != null) {
+            eligibleOpenOkKeys.add(key)
+        } else if (isCurrentVersion && entry.status === 'skippedSizeLimit') {
+            extraOpenSkippedByKey.set(key, canonicalDocUri)
+        } else {
+            extraOpenFailedByKey.set(key, canonicalDocUri)
+        }
+    }
+
+    const snapshot = captureWorkspaceAnalysisSnapshot(deps, {
+        workspaceEpoch: wsState.epoch,
+        pathEpoch,
+        includeContentHashes: false
+    })
+
+    const target = await resolveTargetDescriptor(canonicalUri, position, deps)
+
+    if (target.kind === 'none' || target.kind === 'local_file' || target.kind === 'unsupported') {
+        if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
+            return { kind: 'invalidated', reason: 'Workspace changed while resolving target descriptor.' }
+        }
+        const fin = finalizeTargetOnlyResultDetailed(target, true, canonicalUri, position, deps, effectiveEligibleKeys)
+        const detailed: CrossFileReferencesDetailedResult = {
+            result: fin.result,
+            target,
+            snapshot,
+            effectiveEligibleKeys,
+            nonIdentifierMatches: fin.nonIdentifierMatches
+        }
+        const decls = extractTargetDeclarations(target)
+        return {
+            kind: 'completed',
+            detailed,
+            targetDeclarations: decls,
+            allMatchedSites: buildMatchedSitesForDetailedResult(detailed, decls),
+            snapshot
+        }
+    }
+
+    if (target.kind === 'local_class') {
+        if (
+            !isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps) ||
+            resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing'
+        ) {
+            return { kind: 'invalidated', reason: 'Class folder changed during workspace-resolved local-class reference analysis.' }
+        }
+        const lc = buildLocalClassResultDetailed(target, true, deps, wsState)
+        const detailed: CrossFileReferencesDetailedResult = {
+            result: lc.result,
+            target,
+            snapshot,
+            effectiveEligibleKeys,
+            nonIdentifierMatches: lc.nonIdentifierMatches
+        }
+        const decls = extractTargetDeclarations(target)
+        return {
+            kind: 'completed',
+            detailed,
+            targetDeclarations: decls,
+            allMatchedSites: buildMatchedSitesForDetailedResult(detailed, decls),
+            snapshot
+        }
+    }
+
+    if (target.kind === 'private_static_method') {
+        if (resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing') {
+            return { kind: 'invalidated', reason: 'Class folder indexing started during private-static reference analysis.' }
+        }
+        const classSnapshot = captureWorkspaceAnalysisSnapshot(deps, {
+            workspaceEpoch: wsState.epoch,
+            pathEpoch,
+            classDefFolder: target.classDefFolder,
+            includeContentHashes: false
+        })
+        const privateOutcome = await executePrivateStaticMethodSearchDetailed(target, true, deps, wsState)
+        if (
+            !isWorkspaceAnalysisSnapshotUnchanged(classSnapshot, deps) ||
+            resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing'
+        ) {
+            return { kind: 'invalidated', reason: 'Class folder changed during private-static reference analysis.' }
+        }
+        const detailed: CrossFileReferencesDetailedResult = {
+            result: privateOutcome.result,
+            target,
+            snapshot: classSnapshot,
+            effectiveEligibleKeys,
+            nonIdentifierMatches: privateOutcome.nonIdentifierMatches,
+            matchedSites: privateOutcome.matchedSites
+        }
+        const decls = extractTargetDeclarations(target)
+        return {
+            kind: 'completed',
+            detailed,
+            targetDeclarations: decls,
+            allMatchedSites: buildMatchedSitesForDetailedResult(detailed, decls),
+            snapshot: classSnapshot
+        }
+    }
+
+    const targetFileKey = target.kind === 'static_method'
+        ? target.canonicalClassDefKey
+        : target.canonicalDefKey
+
+    if (!effectiveEligibleKeys.has(targetFileKey)) {
+        if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
+            return { kind: 'invalidated', reason: 'Workspace changed while checking target eligibility.' }
+        }
+        const detailed: CrossFileReferencesDetailedResult = {
+            result: {
+                locations: [],
+                status: 'unsupported',
+                reason: 'Target declaration is outside the indexed workspace or excluded by workspace ignore rules.',
+                symbolScope: 'workspace'
+            },
+            target,
+            snapshot,
+            effectiveEligibleKeys
+        }
+        return {
+            kind: 'completed',
+            detailed,
+            targetDeclarations: extractTargetDeclarations(target),
+            allMatchedSites: [],
+            snapshot
+        }
+    }
+
+    let hierarchy: ClassHierarchyIndex | undefined = deps.classHierarchyIndex
+    let staticInheritance: StaticInheritanceContext | undefined
+    if (target.kind === 'static_method') {
+        if (hierarchy == null) {
+            hierarchy = await buildClassHierarchyIndex(
+                {
+                    fileInfoIndex: deps.fileInfoIndex,
+                    documentManager: deps.documentManager,
+                    pathResolver: deps.pathResolver,
+                    externalMetadataProvider: deps.externalMetadataProvider
+                },
+                snapshot,
+                effectiveEligibleKeys
+            )
+        }
+        staticInheritance = computeStaticInheritanceContext(
+            target,
+            hierarchy,
+            deps.fileInfoIndex,
+            deps.documentManager
+        )
+    }
+
+    const mergedSkippedByKey = new Map<string, string>()
+    for (const u of wsState.skippedFiles) {
+        const k = canonicalFileKey(u)
+        if (!eligibleOpenOkKeys.has(k) && !extraOpenFailedByKey.has(k)) {
+            mergedSkippedByKey.set(k, toCanonicalFileUri(u))
+        }
+    }
+    for (const [k, u] of extraOpenSkippedByKey.entries()) {
+        mergedSkippedByKey.set(k, u)
+    }
+
+    const skippedKeySet = new Set(mergedSkippedByKey.keys())
+    const scan = await verifyAndScanEntries(effectiveEligibleKeys, target, deps, skippedKeySet, staticInheritance)
+
+    if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
+        return { kind: 'invalidated', reason: 'Workspace or open documents changed during cross-file reference scan.' }
+    }
+
+    const mergedFailedByKey = new Map<string, string>()
+    for (const u of wsState.failedFiles) {
+        const k = canonicalFileKey(u)
+        if (!eligibleOpenOkKeys.has(k) && !mergedSkippedByKey.has(k)) {
+            mergedFailedByKey.set(k, toCanonicalFileUri(u))
+        }
+    }
+    for (const [k, u] of extraOpenFailedByKey.entries()) {
+        mergedFailedByKey.set(k, u)
+    }
+    for (const u of scan.extraFailedFiles) {
+        const k = canonicalFileKey(u)
+        if (!mergedSkippedByKey.has(k)) {
+            mergedFailedByKey.set(k, toCanonicalFileUri(u))
+        }
+    }
+
+    const failedFiles = Array.from(mergedFailedByKey.values()).sort()
+    const skippedFiles = Array.from(mergedSkippedByKey.values()).sort()
+    const unresolvedCandidates = scan.unresolvedCandidates
+    const isPartial =
+        wsState.state === 'partial' ||
+        failedFiles.length > 0 ||
+        skippedFiles.length > 0 ||
+        unresolvedCandidates.length > 0
+
+    const detailed: CrossFileReferencesDetailedResult = {
+        result: {
+            locations: deduplicateAndSortLocations([...target.declarations, ...scan.matchedLocations]),
+            status: isPartial ? 'partial' : 'complete',
+            reason: isPartial
+                ? buildPartialReason(failedFiles, skippedFiles, unresolvedCandidates, wsState.error)
+                : undefined,
+            failedFiles: failedFiles.length > 0 ? failedFiles : undefined,
+            skippedFiles: skippedFiles.length > 0 ? skippedFiles : undefined,
+            unresolvedCandidates: unresolvedCandidates.length > 0 ? unresolvedCandidates : undefined,
+            symbolScope: 'workspace'
+        },
+        target,
+        snapshot,
+        effectiveEligibleKeys,
+        hierarchy,
+        nonIdentifierMatches: scan.nonIdentifierMatches.length > 0 ? scan.nonIdentifierMatches : undefined,
+        matchedSites: scan.matchedSites.length > 0 ? scan.matchedSites : undefined
+    }
+    const decls = extractTargetDeclarations(target)
+    return {
+        kind: 'completed',
+        detailed,
+        targetDeclarations: decls,
+        allMatchedSites: buildMatchedSitesForDetailedResult(detailed, decls),
+        snapshot
+    }
 }
 
 /**
