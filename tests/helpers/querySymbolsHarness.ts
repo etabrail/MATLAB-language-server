@@ -34,6 +34,8 @@ interface HarnessFileFixture {
     readonly codeInfo: CodeInfo
     readonly normalizedSourceText?: string
     readonly rawByteSha256?: string
+    readonly textUtf8Sha256?: string
+    readonly omitDigestForTest?: boolean
     readonly openDocument?: OpenDocumentFixture
 }
 
@@ -144,6 +146,10 @@ async function main (): Promise<void> {
     const applyFileFixture = (file: HarnessFileFixture): void => {
         const key = canonicalFileKey(file.uri)
         if (file.openDocument != null) {
+            if (file.omitDigestForTest !== true && (typeof file.textUtf8Sha256 !== 'string' || file.textUtf8Sha256.length === 0)) {
+                throw new Error(`Open fixture ${file.uri} requires explicit textUtf8Sha256 unless omitDigestForTest is true`)
+            }
+            const digest = file.omitDigestForTest === true ? undefined : file.textUtf8Sha256
             const doc = TextDocument.create(file.uri, 'matlab', file.openDocument.version, file.openDocument.text)
             openDocs.set(key, doc)
             const tok = fileInfoIndex.markDocumentOpen(file.uri, file.openDocument.version)
@@ -152,12 +158,16 @@ async function main (): Promise<void> {
                 file.codeInfo,
                 tok,
                 file.normalizedSourceText ?? file.openDocument.text,
-                file.rawByteSha256
+                digest
             )
             if (committed == null) {
                 throw new Error(`Failed to commit open fixture for ${file.uri}`)
             }
         } else {
+            if (file.omitDigestForTest !== true && (typeof file.rawByteSha256 !== 'string' || file.rawByteSha256.length === 0)) {
+                throw new Error(`Closed fixture ${file.uri} requires explicit rawByteSha256 unless omitDigestForTest is true`)
+            }
+            const digest = file.omitDigestForTest === true ? undefined : file.rawByteSha256
             if (openDocs.delete(key)) {
                 fileInfoIndex.markDocumentClosed(file.uri)
             }
@@ -165,7 +175,7 @@ async function main (): Promise<void> {
                 file.uri,
                 file.codeInfo,
                 file.normalizedSourceText,
-                file.rawByteSha256
+                digest
             )
         }
         eligibleKeys.add(key)

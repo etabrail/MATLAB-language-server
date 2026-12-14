@@ -1,6 +1,9 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import assert from 'assert'
+import * as crypto from 'crypto'
+import * as fs from 'fs'
+import * as path from 'path'
 import { SymbolKind } from 'vscode-languageserver'
 
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
@@ -166,9 +169,14 @@ describe('MatlabSymbolCatalog', () => {
     const CLASS_PRIVATE_URI = 'file:///repo/src/+pkg/@Widget/private/internalOp.m'
     const OVERLOAD_URI = 'file:///repo/src/overloads.m'
 
+    function storeClosedFixture (uri: string, codeInfo: CodeInfo, sourceText: string): void {
+        const digest = crypto.createHash('sha256').update(Buffer.from(sourceText, 'utf8')).digest('hex')
+        fileInfoIndex.parseAndStoreCodeInfo(uri, codeInfo, sourceText, digest)
+    }
+
     function populateFixture (): void {
         // 1. +aa/+scenario/compile.m
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             COMPILE_URI,
             createCodeInfo({ package: 'aa.scenario' }, [
                 createRawFunction('compile', [0, 9, 0, 16], [0, 0, 10, 3], {
@@ -178,11 +186,12 @@ describe('MatlabSymbolCatalog', () => {
                     ]
                 }),
                 createRawFunction('buildResult', [12, 9, 12, 20], [12, 0, 16, 3], { isPublic: false })
-            ])
+            ]),
+            'function compile()\n    function inner()\n    end\nend\nfunction buildResult()\nend\n'
         )
 
         // 2. +testutil/typedJsonCodec.m
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             CODEC_URI,
             createCodeInfo({
                 package: 'testutil',
@@ -211,7 +220,8 @@ describe('MatlabSymbolCatalog', () => {
                         createRawFunction('encodeStruct', [45, 9, 45, 21], [45, 0, 55, 3], { isPublic: false })
                     ]
                 }
-            })
+            }),
+            'classdef typedJsonCodec\n    methods\n        function encode()\n        end\n    end\nend\nfunction encodeStruct()\nend\n'
         )
 
         // 3. +pkg/@Widget/Widget.m (including prototype for ignoredSibling + helper + unlinkedProto)
@@ -239,7 +249,7 @@ describe('MatlabSymbolCatalog', () => {
             '    end',
             'end'
         ].join('\n')
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             WIDGET_CLASS_URI,
             createCodeInfo({
                 package: 'pkg',
@@ -286,7 +296,7 @@ describe('MatlabSymbolCatalog', () => {
         )
 
         // 4. +pkg/@Widget/helper.m
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             WIDGET_HELPER_URI,
             createCodeInfo({
                 package: 'pkg',
@@ -295,11 +305,12 @@ describe('MatlabSymbolCatalog', () => {
             }, [
                 createRawFunction('helper', [0, 15, 0, 21], [0, 0, 4, 3], { isPublic: true }),
                 createRawFunction('localHelper', [6, 9, 6, 20], [6, 0, 8, 3], { isPublic: false })
-            ])
+            ]),
+            'function out = helper(obj)\n    out = obj;\nend\nfunction localHelper()\nend\n'
         )
 
         // 5. +pkg/@Widget/unprototyped.m
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             WIDGET_UNPROTO_URI,
             createCodeInfo({
                 package: 'pkg',
@@ -307,12 +318,13 @@ describe('MatlabSymbolCatalog', () => {
                 classDefFolder: 'file:///repo/src/+pkg/@Widget'
             }, [
                 createRawFunction('unprototyped', [0, 15, 0, 27], [0, 0, 3, 3], { isPublic: true })
-            ])
+            ]),
+            'function out = unprototyped(obj)\n    out = obj;\nend\n'
         )
 
         // 6. +pkg/@Widget/ignoredSibling.m: present in FileInfoIndex (and thus MatlabClassInfo!)
         //    but intentionally NOT added to eligibleKeys.
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             WIDGET_IGNORED_URI,
             createCodeInfo({
                 package: 'pkg',
@@ -320,11 +332,12 @@ describe('MatlabSymbolCatalog', () => {
                 classDefFolder: 'file:///repo/src/+pkg/@Widget'
             }, [
                 createRawFunction('ignoredSibling', [0, 15, 0, 29], [0, 0, 3, 3], { isPublic: true })
-            ])
+            ]),
+            'function out = ignoredSibling(obj)\n    out = obj;\nend\n'
         )
 
         // 7. Duplicate qualified name in alt/+pkg/@Widget
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             WIDGET_ALT_CLASS_URI,
             createCodeInfo({
                 package: 'pkg',
@@ -355,9 +368,10 @@ describe('MatlabSymbolCatalog', () => {
                     },
                     functionScopes: []
                 }
-            })
+            }),
+            'classdef Widget\n    methods\n        out = helper(obj)\n    end\nend\n'
         )
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             WIDGET_ALT_HELPER_URI,
             createCodeInfo({
                 package: 'pkg',
@@ -365,25 +379,28 @@ describe('MatlabSymbolCatalog', () => {
                 classDefFolder: 'file:///repo/alt/+pkg/@Widget'
             }, [
                 createRawFunction('helper', [0, 15, 0, 21], [0, 0, 3, 3], { isPublic: true })
-            ])
+            ]),
+            'function out = helper(obj)\n    out = obj;\nend\n'
         )
 
         // 8. private/ folders
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             PKG_PRIVATE_URI,
             createCodeInfo({ package: 'pkg' }, [
                 createRawFunction('secret', [0, 9, 0, 15], [0, 0, 2, 3], { isPublic: false })
-            ])
+            ]),
+            'function secret()\nend\n'
         )
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             CLASS_PRIVATE_URI,
             createCodeInfo({ package: 'pkg' }, [
                 createRawFunction('internalOp', [0, 9, 0, 19], [0, 0, 2, 3], { isPublic: false })
-            ])
+            ]),
+            'function internalOp()\nend\n'
         )
 
         // 9. Duplicate sibling names (function + explicit section) for overloadIndex testing
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             OVERLOAD_URI,
             createCodeInfo({
                 sections: [
@@ -391,7 +408,8 @@ describe('MatlabSymbolCatalog', () => {
                 ]
             }, [
                 createRawFunction('dup', [0, 9, 0, 12], [0, 0, 2, 3], { isPublic: true })
-            ])
+            ]),
+            'function dup()\nend\n%% dup\nx = 1;\n'
         )
 
         eligibleKeys = new Set([
@@ -770,7 +788,7 @@ describe('MatlabSymbolCatalog', () => {
 
     it('emits canonical file:// URIs for missing index entries and supports bare opaque get.Prop inside private/ classes without leaking qualification', () => {
         const privClassUri = 'file:///repo/src/+pkg/private/PrivWidget.m'
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             privClassUri,
             createCodeInfo({
                 package: 'pkg',
@@ -797,7 +815,8 @@ describe('MatlabSymbolCatalog', () => {
                     },
                     functionScopes: []
                 }
-            })
+            }),
+            'classdef PrivWidget\n    methods\n        function v = get.Prop(obj)\n            v = obj;\n        end\n    end\nend\n'
         )
         const missingUri = 'file:///repo/src/missingFromIndex.m'
         const keys = new Set<string>([
@@ -853,7 +872,7 @@ describe('MatlabSymbolCatalog', () => {
 
     it('preserves matched root count and exact childIds when a matched root is also a descendant', () => {
         const nestedUri = 'file:///repo/src/nestedChain.m'
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             nestedUri,
             createCodeInfo({}, [
                 createRawFunction('outerFn', [0, 9, 0, 16], [0, 0, 12, 3], {
@@ -867,7 +886,8 @@ describe('MatlabSymbolCatalog', () => {
                         })
                     ]
                 })
-            ])
+            ]),
+            'function outerFn()\n    function midFn()\n        function innerFn()\n        end\n    end\nend\n'
         )
         const catalog = MatlabSymbolCatalog.build({
             eligibleKeys: new Set([canonicalFileKey(nestedUri)]),
@@ -905,6 +925,255 @@ describe('MatlabSymbolCatalog', () => {
         assert.strictEqual(depth0.matchedRootIds.length, 3)
         for (const sym of depth0.symbols) {
             assert.strictEqual(sym.childIds, undefined)
+        }
+    })
+
+    it('excludes malformed digests, missing indexedOpenVersion, and outdated open versions with partial coverage', () => {
+        const localIndex = new FileInfoIndex()
+        const shaOf = (text: string): string => crypto.createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex')
+
+        // 1. Malformed stored hashes (uppercase, short, non-hex) -> all excluded, partial even when empty
+        const badUpperUri = 'file:///repo/src/badUpper.m'
+        const badShortUri = 'file:///repo/src/badShort.m'
+        const badHexUri = 'file:///repo/src/badHex.m'
+        localIndex.parseAndStoreCodeInfo(badUpperUri, createCodeInfo({}, [createRawFunction('badUpper', [0, 9, 0, 17], [0, 0, 2, 3])]), 'function badUpper()\nend\n', 'A'.repeat(64))
+        localIndex.parseAndStoreCodeInfo(badShortUri, createCodeInfo({}, [createRawFunction('badShort', [0, 9, 0, 17], [0, 0, 2, 3])]), 'function badShort()\nend\n', 'a'.repeat(63))
+        localIndex.parseAndStoreCodeInfo(badHexUri, createCodeInfo({}, [createRawFunction('badHex', [0, 9, 0, 15], [0, 0, 2, 3])]), 'function badHex()\nend\n', 'g'.repeat(64))
+
+        // 2. Open entry with absent indexedOpenVersion (opened with undefined version)
+        const noVerUri = 'file:///repo/src/openNoVer.m'
+        const noVerText = 'function openNoVer()\nend\n'
+        const noVerTok = localIndex.markDocumentOpen(noVerUri, undefined)
+        assert.ok(localIndex.commitCodeInfo(noVerUri, createCodeInfo({}, [createRawFunction('openNoVer', [0, 9, 0, 18], [0, 0, 2, 3])]), noVerTok, noVerText, shaOf(noVerText)) != null)
+
+        // 3. Open entry whose indexedOpenVersion is behind openVersion even if a valid hash exists
+        const staleVerUri = 'file:///repo/src/openStaleVer.m'
+        const staleVerText = 'function openStaleVer()\nend\n'
+        const staleTok = localIndex.markDocumentOpen(staleVerUri, 1)
+        assert.ok(localIndex.commitCodeInfo(staleVerUri, createCodeInfo({}, [createRawFunction('openStaleVer', [0, 9, 0, 21], [0, 0, 2, 3])]), staleTok, staleVerText, shaOf(staleVerText)) != null)
+        const staleEntry = localIndex.getEntry(staleVerUri)!
+        staleEntry.openVersion = 2
+
+        const allBadKeys = new Set([
+            canonicalFileKey(badUpperUri),
+            canonicalFileKey(badShortUri),
+            canonicalFileKey(badHexUri),
+            canonicalFileKey(noVerUri),
+            canonicalFileKey(staleVerUri)
+        ])
+        const emptyPartialCatalog = MatlabSymbolCatalog.build({
+            eligibleKeys: allBadKeys,
+            failedFiles: [],
+            skippedFiles: [],
+            fileInfoIndex: localIndex
+        })
+        const emptyRes = emptyPartialCatalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: { kind: 'all' },
+            depth: 0
+        })
+        assert.strictEqual(emptyRes.status, 'partial')
+        assertProjectedViewInvariants(emptyRes, 0)
+        assert.deepStrictEqual(emptyRes.matchedRootIds, [])
+        assert.deepStrictEqual(emptyRes.symbols, [])
+        assert.deepStrictEqual(emptyRes.sources, [])
+        assert.strictEqual(emptyRes.failedFiles.length, 5)
+    })
+
+    it('preserves logical class prototype and healthy external member when another external member lacks valid evidence', () => {
+        const localIndex = new FileInfoIndex()
+        const shaOf = (text: string): string => crypto.createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex')
+
+        const ownerUri = 'file:///repo/src/+pkg/@Gadget/Gadget.m'
+        const goodExtUri = 'file:///repo/src/+pkg/@Gadget/goodExt.m'
+        const badExtUri = 'file:///repo/src/+pkg/@Gadget/badExt.m'
+
+        const ownerText = 'classdef Gadget\n    methods\n        out = badExt(obj)\n    end\nend\n'
+        const goodExtText = 'function out = goodExt(obj)\n    out = obj;\nend\n'
+        const badExtText = 'function out = badExt(obj)\n    out = obj;\nend\n'
+
+        localIndex.parseAndStoreCodeInfo(
+            ownerUri,
+            createCodeInfo({
+                package: 'pkg',
+                hasClassInfo: true,
+                classDefFolder: 'file:///repo/src/+pkg/@Gadget',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    classScope: {
+                        declarationNameId: { name: 'Gadget', range: [0, 9, 0, 15] },
+                        range: [0, 0, 4, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 3, 7] }],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            createRawFunction('badExt', [2, 14, 2, 20], [2, 8, 2, 25], {
+                                isPublic: true,
+                                isPrototype: true
+                            })
+                        ]
+                    },
+                    functionScopes: []
+                }
+            }),
+            ownerText,
+            shaOf(ownerText)
+        )
+        localIndex.parseAndStoreCodeInfo(
+            goodExtUri,
+            createCodeInfo({
+                package: 'pkg',
+                hasClassInfo: true,
+                classDefFolder: 'file:///repo/src/+pkg/@Gadget'
+            }, [
+                createRawFunction('goodExt', [0, 15, 0, 22], [0, 0, 2, 3], { isPublic: true })
+            ]),
+            goodExtText,
+            shaOf(goodExtText)
+        )
+        // Deliberately omit digest evidence on badExt.m
+        localIndex.parseAndStoreCodeInfo(
+            badExtUri,
+            createCodeInfo({
+                package: 'pkg',
+                hasClassInfo: true,
+                classDefFolder: 'file:///repo/src/+pkg/@Gadget'
+            }, [
+                createRawFunction('badExt', [0, 15, 0, 21], [0, 0, 2, 3], { isPublic: true })
+            ]),
+            badExtText
+        )
+
+        const catalog = MatlabSymbolCatalog.build({
+            eligibleKeys: new Set([canonicalFileKey(ownerUri), canonicalFileKey(goodExtUri), canonicalFileKey(badExtUri)]),
+            failedFiles: [],
+            skippedFiles: [],
+            fileInfoIndex: localIndex
+        })
+        const res = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: { kind: 'qualifiedName', qualifiedPath: 'pkg.Gadget', matchMode: 'exact' },
+            depth: 1
+        })
+
+        assert.strictEqual(res.status, 'partial')
+        assertProjectedViewInvariants(res, 1)
+        assert.ok(res.failedFiles.some(u => canonicalFileKey(u) === canonicalFileKey(badExtUri)))
+        assert.ok(!res.sources.some(s => canonicalFileKey(s.uri) === canonicalFileKey(badExtUri)))
+        assert.ok(!res.symbols.some(s => canonicalFileKey(s.uri) === canonicalFileKey(badExtUri)))
+
+        const byId = new Map(res.symbols.map(s => [s.id, s]))
+        assert.strictEqual(res.matchedRootIds.length, 1)
+        const ownerSym = byId.get(res.matchedRootIds[0])!
+        const members = (ownerSym.childIds ?? []).map(id => byId.get(id)!)
+        // Valid external member is linked; prototype for excluded badExt stays unlinked inside Gadget.m
+        const goodMember = members.find(m => m.name === 'goodExt')
+        assert.ok(goodMember != null)
+        assert.strictEqual(canonicalFileKey(goodMember.uri), canonicalFileKey(goodExtUri))
+        const retainedProto = members.find(m => m.name === 'badExt')
+        assert.ok(retainedProto != null, 'Expected valid class prototype to remain when external implementation is excluded')
+        assert.strictEqual(canonicalFileKey(retainedProto.uri), canonicalFileKey(ownerUri))
+        assert.strictEqual(retainedProto.namePath, 'Gadget/badExt')
+    })
+
+    it('emits exact v4 open and closed source record shapes with independent fixed digests and signed int32 version bounds', () => {
+        const fixturePath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v4.json')
+        const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as {
+            vectors: {
+                bom_crlf: { rawBytesBase64: string, rawByteSha256: string }
+                open_bom_crlf: { text: string, textUtf8Sha256: string }
+            }
+        }
+        const localIndex = new FileInfoIndex()
+        const closedUri = 'file:///repo/src/closedBomCrlf.m'
+        const openZeroUri = 'file:///repo/src/openZero.m'
+        const openMinUri = 'file:///repo/src/openMin.m'
+        const openMaxUri = 'file:///repo/src/openMax.m'
+        const openOutOfRangeUri = 'file:///repo/src/openOverflow.m'
+
+        const closedRaw = Buffer.from(fixture.vectors.bom_crlf.rawBytesBase64, 'base64')
+        const closedSha = crypto.createHash('sha256').update(closedRaw).digest('hex')
+        assert.strictEqual(closedSha, fixture.vectors.bom_crlf.rawByteSha256)
+        localIndex.parseAndStoreCodeInfo(
+            closedUri,
+            createCodeInfo({}, [createRawFunction('demo', [0, 9, 0, 13], [0, 0, 2, 3])]),
+            'function demo()\n    x = 1;\nend\n% keep\n',
+            closedSha
+        )
+
+        const openText = fixture.vectors.open_bom_crlf.text
+        const openSha = crypto.createHash('sha256').update(Buffer.from(openText, 'utf8')).digest('hex')
+        assert.strictEqual(openSha, fixture.vectors.open_bom_crlf.textUtf8Sha256)
+
+        for (const [uri, fnName, ver] of [
+            [openZeroUri, 'openZero', 0],
+            [openMinUri, 'openMin', -2147483648],
+            [openMaxUri, 'openMax', 2147483647],
+            [openOutOfRangeUri, 'openOverflow', 2147483648]
+        ] as const) {
+            const tok = localIndex.markDocumentOpen(uri, ver)
+            assert.ok(
+                localIndex.commitCodeInfo(
+                    uri,
+                    createCodeInfo({}, [createRawFunction(fnName, [0, 9, 0, 9 + fnName.length], [0, 0, 2, 3])]),
+                    tok,
+                    'function liveBuf()\n    v = 42;\nend\n',
+                    openSha
+                ) != null
+            )
+        }
+
+        const catalog = MatlabSymbolCatalog.build({
+            eligibleKeys: new Set([
+                canonicalFileKey(closedUri),
+                canonicalFileKey(openZeroUri),
+                canonicalFileKey(openMinUri),
+                canonicalFileKey(openMaxUri),
+                canonicalFileKey(openOutOfRangeUri)
+            ]),
+            failedFiles: [],
+            skippedFiles: [],
+            fileInfoIndex: localIndex
+        })
+        const res = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: { kind: 'all' },
+            depth: 0
+        })
+
+        assert.strictEqual(res.status, 'partial')
+        assertProjectedViewInvariants(res, 0)
+        assert.ok(res.failedFiles.some(u => canonicalFileKey(u) === canonicalFileKey(openOutOfRangeUri)))
+
+        const byKey = new Map(res.sources.map(s => [canonicalFileKey(s.uri), s as unknown as Record<string, unknown>]))
+        assert.strictEqual(byKey.size, 4)
+
+        const closedRec = byKey.get(canonicalFileKey(closedUri))!
+        assert.deepStrictEqual(Object.keys(closedRec).sort(), ['lifecycleState', 'rawByteSha256', 'uri'])
+        assert.strictEqual(closedRec.lifecycleState, 'closed')
+        assert.strictEqual(closedRec.rawByteSha256, fixture.vectors.bom_crlf.rawByteSha256)
+
+        for (const [uri, expectedVer] of [
+            [openZeroUri, 0],
+            [openMinUri, -2147483648],
+            [openMaxUri, 2147483647]
+        ] as const) {
+            const openRec = byKey.get(canonicalFileKey(uri))!
+            assert.deepStrictEqual(Object.keys(openRec).sort(), ['lifecycleState', 'openVersion', 'textUtf8Sha256', 'uri'])
+            assert.strictEqual(openRec.lifecycleState, 'open')
+            assert.strictEqual(openRec.openVersion, expectedVer)
+            assert.strictEqual(openRec.textUtf8Sha256, fixture.vectors.open_bom_crlf.textUtf8Sha256)
         }
     })
 })

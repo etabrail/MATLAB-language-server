@@ -1,7 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import { Range, SymbolInformation, SymbolKind } from 'vscode-languageserver'
-import FileInfoIndex from './FileInfoIndex'
+import FileInfoIndex, { FileIndexEntry } from './FileInfoIndex'
 import { SourceIndex } from './MatlabSourceRecovery'
 import {
     buildPhysicalFileSymbolTree,
@@ -53,12 +53,20 @@ export interface SymbolQueryParams {
     readonly depth: number
 }
 
-export interface SymbolSourceRecord {
+export interface OpenSymbolSourceRecord {
     readonly uri: string
-    readonly lifecycleState: 'open' | 'closed'
-    readonly openVersion?: number
-    readonly rawByteSha256?: string
+    readonly lifecycleState: 'open'
+    readonly openVersion: number
+    readonly textUtf8Sha256: string
 }
+
+export interface ClosedSymbolSourceRecord {
+    readonly uri: string
+    readonly lifecycleState: 'closed'
+    readonly rawByteSha256: string
+}
+
+export type SymbolSourceRecord = OpenSymbolSourceRecord | ClosedSymbolSourceRecord
 
 export interface CatalogSymbolRecord {
     readonly id: string
@@ -169,6 +177,44 @@ export function makePartialEmptySymbolQueryResult (
         sources: [],
         failedFiles: [...failedFiles].sort(compareStrings),
         skippedFiles: [...skippedFiles].sort(compareStrings)
+    }
+}
+
+const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/
+const LSP_INT32_MIN = -2147483648
+const LSP_INT32_MAX = 2147483647
+
+function isValidSha256Hex (value: unknown): value is string {
+    return typeof value === 'string' && SHA256_HEX_REGEX.test(value)
+}
+
+function isValidLspInt32 (value: unknown): value is number {
+    return typeof value === 'number' && Number.isInteger(value) && value >= LSP_INT32_MIN && value <= LSP_INT32_MAX
+}
+
+function buildSourceRecord (entry: FileIndexEntry, uri: string): SymbolSourceRecord | null {
+    if (!isValidSha256Hex(entry.rawByteSha256)) {
+        return null
+    }
+    if (entry.lifecycleState === 'open') {
+        if (
+            !isValidLspInt32(entry.indexedOpenVersion) ||
+            !isValidLspInt32(entry.openVersion) ||
+            entry.indexedOpenVersion !== entry.openVersion
+        ) {
+            return null
+        }
+        return {
+            uri,
+            lifecycleState: 'open',
+            openVersion: entry.indexedOpenVersion,
+            textUtf8Sha256: entry.rawByteSha256
+        }
+    }
+    return {
+        uri,
+        lifecycleState: 'closed',
+        rawByteSha256: entry.rawByteSha256
     }
 }
 
@@ -390,6 +436,12 @@ export default class MatlabSymbolCatalog {
             }
 
             const codeInfo = entry.codeInfo
+            const sourceRecord = buildSourceRecord(entry, codeInfo.uri)
+            if (sourceRecord == null) {
+                failedSet.add(entry.uri)
+                continue
+            }
+
             const classdef = codeInfo.globalScopeInfo.classScope?.classdefInfo
             const needsSourceIndex =
                 classdef != null &&
@@ -405,14 +457,7 @@ export default class MatlabSymbolCatalog {
             const fsPath = tryGetNormalizedFsPath(codeInfo.uri)
             const dirKey = fsPath != null ? normalizeDirKey(dirnameNormalizedPath(fsPath)) : null
 
-            sourcesByUri.set(codeInfo.uri, {
-                uri: codeInfo.uri,
-                lifecycleState: entry.lifecycleState,
-                ...(entry.lifecycleState === 'open' && entry.indexedOpenVersion != null
-                    ? { openVersion: entry.indexedOpenVersion }
-                    : {}),
-                ...(entry.rawByteSha256 != null ? { rawByteSha256: entry.rawByteSha256 } : {})
-            })
+            sourcesByUri.set(codeInfo.uri, sourceRecord)
 
             const visit = (
                 node: PhysicalSymbolNode,

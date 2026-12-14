@@ -1,6 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import assert from 'assert'
+import * as crypto from 'crypto'
 import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
@@ -119,8 +120,13 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
     const PKG_PRIVATE_URI = 'file:///repo/matlab/src/+pkg/private/secret.m'
     const CLASS_PRIVATE_URI = 'file:///repo/matlab/src/+pkg/@Widget/private/internalOp.m'
 
+    function storeClosedFixture (uri: string, codeInfo: CodeInfo, sourceText: string): void {
+        const digest = crypto.createHash('sha256').update(Buffer.from(sourceText, 'utf8')).digest('hex')
+        fileInfoIndex.parseAndStoreCodeInfo(uri, codeInfo, sourceText, digest)
+    }
+
     function populateFixtureWorkspace (): void {
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             COMPILE_URI,
             createCodeInfo({ package: 'aa.scenario' }, [
                 createRawFunction('compile', [0, 9, 0, 16], [0, 0, 10, 3], {
@@ -130,10 +136,11 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
                     ]
                 }),
                 createRawFunction('buildResult', [12, 9, 12, 20], [12, 0, 16, 3], { isPublic: false })
-            ])
+            ]),
+            'function compile()\n    function inner()\n    end\nend\nfunction buildResult()\nend\n'
         )
 
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             CODEC_URI,
             createCodeInfo({
                 package: 'testutil',
@@ -162,7 +169,8 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
                         createRawFunction('encodeStruct', [45, 9, 45, 21], [45, 0, 55, 3], { isPublic: false })
                     ]
                 }
-            })
+            }),
+            'classdef typedJsonCodec\n    methods\n        function encode()\n        end\n    end\nend\nfunction encodeStruct()\nend\n'
         )
 
         const widgetSrc = [
@@ -184,7 +192,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             '    end',
             'end'
         ].join('\n')
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             WIDGET_CLASS_URI,
             createCodeInfo({
                 package: 'pkg',
@@ -221,7 +229,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             widgetSrc
         )
 
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             WIDGET_HELPER_URI,
             createCodeInfo({
                 package: 'pkg',
@@ -230,10 +238,11 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             }, [
                 createRawFunction('helper', [0, 15, 0, 21], [0, 0, 4, 3], { isPublic: true }),
                 createRawFunction('localHelper', [6, 9, 6, 20], [6, 0, 8, 3], { isPublic: false })
-            ])
+            ]),
+            'function out = helper(obj)\n    out = obj;\nend\nfunction localHelper()\nend\n'
         )
 
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             WIDGET_UNPROTO_URI,
             createCodeInfo({
                 package: 'pkg',
@@ -241,20 +250,23 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
                 classDefFolder: 'file:///repo/matlab/src/+pkg/@Widget'
             }, [
                 createRawFunction('unprototyped', [0, 15, 0, 27], [0, 0, 3, 3], { isPublic: true })
-            ])
+            ]),
+            'function out = unprototyped(obj)\n    out = obj;\nend\n'
         )
 
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             PKG_PRIVATE_URI,
             createCodeInfo({ package: 'pkg' }, [
                 createRawFunction('secret', [0, 9, 0, 15], [0, 0, 2, 3], { isPublic: false })
-            ])
+            ]),
+            'function secret()\nend\n'
         )
-        fileInfoIndex.parseAndStoreCodeInfo(
+        storeClosedFixture(
             CLASS_PRIVATE_URI,
             createCodeInfo({ package: 'pkg' }, [
                 createRawFunction('internalOp', [0, 9, 0, 19], [0, 0, 2, 3], { isPublic: false })
-            ])
+            ]),
+            'function internalOp()\nend\n'
         )
 
         eligibleKeys = new Set([
@@ -613,7 +625,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             if (token != null) {
                 localIndex.commitCodeInfo(uri, codeInfo, token, text, sha)
             } else {
-                localIndex.parseAndStoreCodeInfo(uri, codeInfo, text, { lifecycleState: 'closed', rawByteSha256: sha })
+                localIndex.parseAndStoreCodeInfo(uri, codeInfo, text, sha)
             }
             return { status: 'ok' }
         })
@@ -642,5 +654,149 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         assert.ok(entry3 != null)
         assert.ok(entry3.generation > gen1, `Expected generation ${entry3.generation} > ${gen1}`)
         assert.notStrictEqual(entry3.rawByteSha256, sha1)
+    })
+
+    it('excludes closed sources missing digest evidence and returns partial coverage with healthy symbols', async () => {
+        const localIndex = new FileInfoIndex()
+        const healthyUri = 'file:///repo/matlab/src/healthy.m'
+        const missingDigestUri = 'file:///repo/matlab/src/hashless.m'
+        const healthyText = 'function healthy()\n    x = 1;\nend\n'
+        const healthySha = crypto.createHash('sha256').update(Buffer.from(healthyText, 'utf8')).digest('hex')
+
+        localIndex.parseAndStoreCodeInfo(
+            healthyUri,
+            createCodeInfo({}, [createRawFunction('healthy', [0, 9, 0, 16], [0, 0, 2, 3])]),
+            healthyText,
+            healthySha
+        )
+        localIndex.parseAndStoreCodeInfo(
+            missingDigestUri,
+            createCodeInfo({}, [createRawFunction('hashless', [0, 9, 0, 17], [0, 0, 2, 3])]),
+            'function hashless()\n    y = 2;\nend\n'
+        )
+
+        const localEligible = new Set<string>([canonicalFileKey(healthyUri), canonicalFileKey(missingDigestUri)])
+        const localWsState = {
+            state: 'complete' as const,
+            epoch: 1,
+            mutationEpoch: 0,
+            eligibleFileKeys: localEligible,
+            failedFiles: [] as string[],
+            skippedFiles: [] as string[]
+        }
+        const localWsIndexer = {
+            ...workspaceIndexer,
+            ensureWorkspaceIndexed: sinon.stub().resolves(localWsState),
+            getState: sinon.stub().returns(localWsState)
+        } as unknown as WorkspaceIndexer
+
+        const localProvider = new WorkspaceSymbolProvider({
+            matlabLifecycleManager,
+            fileInfoIndex: localIndex,
+            documentIndexer,
+            indexer,
+            workspaceIndexer: localWsIndexer,
+            pathSynchronizer,
+            pathResolver
+        })
+
+        const res = await localProvider.handleQuerySymbolsRequest({
+            scope: { kind: 'workspace' },
+            selector: { kind: 'all' },
+            view: 'logical',
+            depth: 0
+        }, documentManager)
+
+        assert.strictEqual(res.status, 'partial')
+        assert.deepStrictEqual(res.symbols.map(s => s.name), ['healthy'])
+        assert.strictEqual(res.sources.length, 1)
+        assert.strictEqual(canonicalFileKey(res.sources[0].uri), canonicalFileKey(healthyUri))
+        assert.ok(res.failedFiles.some(u => canonicalFileKey(u) === canonicalFileKey(missingDigestUri)))
+        assert.ok(!res.symbols.some(s => canonicalFileKey(s.uri) === canonicalFileKey(missingDigestUri)))
+        assert.ok(!res.sources.some(s => canonicalFileKey(s.uri) === canonicalFileKey(missingDigestUri)))
+    })
+
+    it('excludes open sources invalidated by document change when indexing barrier does not commit latest version', async () => {
+        const localIndex = new FileInfoIndex()
+        const healthyUri = 'file:///repo/matlab/src/healthy.m'
+        const openUri = 'file:///repo/matlab/src/staleOpen.m'
+        const healthyText = 'function healthy()\n    x = 1;\nend\n'
+        const healthySha = crypto.createHash('sha256').update(Buffer.from(healthyText, 'utf8')).digest('hex')
+        const openV1Text = 'function staleOpen()\n    v = 1;\nend\n'
+        const openV1Sha = crypto.createHash('sha256').update(Buffer.from(openV1Text, 'utf8')).digest('hex')
+        const openV2Text = 'function staleOpen()\n    v = 2;\nend\n'
+
+        localIndex.parseAndStoreCodeInfo(
+            healthyUri,
+            createCodeInfo({}, [createRawFunction('healthy', [0, 9, 0, 16], [0, 0, 2, 3])]),
+            healthyText,
+            healthySha
+        )
+        const tokV1 = localIndex.markDocumentOpen(openUri, 1)
+        assert.ok(
+            localIndex.commitCodeInfo(
+                openUri,
+                createCodeInfo({}, [createRawFunction('staleOpen', [0, 9, 0, 18], [0, 0, 2, 3])]),
+                tokV1,
+                openV1Text,
+                openV1Sha
+            ) != null
+        )
+
+        // Real document-change invalidation advances openVersion to 2 while leaving v1 CodeInfo behind.
+        const openDocV2 = TextDocument.create(openUri, 'matlab', 2, openV2Text)
+        const localDocMgr = {
+            all: () => [openDocV2],
+            get: (u: string) => (canonicalFileKey(u) === canonicalFileKey(openUri) ? openDocV2 : undefined)
+        } as unknown as TextDocuments<TextDocument>
+        const controlledDocIndexer = {
+            ensureAllOpenDocumentsIndexed: sinon.stub().callsFake(async () => {
+                // Controlled indexing barrier observes document change to v2 without committing v2 AST
+                localIndex.markDocumentChanged(openUri, 2)
+                return false
+            }),
+            ensureDocumentIndexed: sinon.stub().resolves(),
+            awaitCloseReindexForUris: sinon.stub().resolves()
+        } as unknown as DocumentIndexer
+
+        const localEligible = new Set<string>([canonicalFileKey(healthyUri), canonicalFileKey(openUri)])
+        const localWsState = {
+            state: 'complete' as const,
+            epoch: 1,
+            mutationEpoch: 0,
+            eligibleFileKeys: localEligible,
+            failedFiles: [] as string[],
+            skippedFiles: [] as string[]
+        }
+        const localWsIndexer = {
+            ...workspaceIndexer,
+            ensureWorkspaceIndexed: sinon.stub().resolves(localWsState),
+            getState: sinon.stub().returns(localWsState)
+        } as unknown as WorkspaceIndexer
+
+        const localProvider = new WorkspaceSymbolProvider({
+            matlabLifecycleManager,
+            fileInfoIndex: localIndex,
+            documentIndexer: controlledDocIndexer,
+            indexer,
+            workspaceIndexer: localWsIndexer,
+            pathSynchronizer,
+            pathResolver
+        })
+
+        const res = await localProvider.handleQuerySymbolsRequest({
+            scope: { kind: 'workspace' },
+            selector: { kind: 'all' },
+            view: 'logical',
+            depth: 0
+        }, localDocMgr)
+
+        assert.strictEqual(res.status, 'partial')
+        assert.deepStrictEqual(res.symbols.map(s => s.name), ['healthy'])
+        assert.strictEqual(res.sources.length, 1)
+        assert.strictEqual(canonicalFileKey(res.sources[0].uri), canonicalFileKey(healthyUri))
+        assert.ok(res.failedFiles.some(u => canonicalFileKey(u) === canonicalFileKey(openUri)))
+        assert.ok(!res.symbols.some(s => canonicalFileKey(s.uri) === canonicalFileKey(openUri)))
+        assert.ok(!res.sources.some(s => canonicalFileKey(s.uri) === canonicalFileKey(openUri)))
     })
 })
