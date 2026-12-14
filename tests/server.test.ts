@@ -40,6 +40,7 @@ import LintingSupportProvider from '../src/providers/linting/LintingSupportProvi
 import NavigationSupportProvider from '../src/providers/navigation/NavigationSupportProvider'
 import FieldPathProvider from '../src/providers/navigation/FieldPathProvider'
 import ImplementationProvider from '../src/providers/navigation/ImplementationProvider'
+import WorkspaceSymbolProvider from '../src/providers/navigation/WorkspaceSymbolProvider'
 import HoverProvider from '../src/providers/hover/HoverProvider'
 import { MvmExternalHelpProvider } from '../src/providers/hover/MvmExternalHelpProvider'
 import { MvmExternalClassMetadataProvider } from '../src/indexing/ClassHierarchyIndex'
@@ -127,6 +128,7 @@ function createMockLspConnection (): MockLspConnection {
         onImplementation: sinon.stub(),
         onReferences: sinon.stub(),
         onDocumentSymbol: sinon.stub(),
+        onWorkspaceSymbol: sinon.stub(),
         onPrepareRename: sinon.stub(),
         onRenameRequest: sinon.stub(),
         onDocumentHighlight: sinon.stub(),
@@ -887,5 +889,98 @@ describe('server lifecycle and diagnostics orchestration', () => {
         const customRes = await customReqCall.args[1](params)
         assert.deepStrictEqual(customRes, mockFieldResult)
         assert.strictEqual(fieldStub.calledOnce, true)
+    })
+
+    it('advertises experimental.matlabCallHierarchy v1 (without standard callHierarchyProvider) and routes matlab/outgoingCallsWithStatus (Wave 10)', async () => {
+        const lsp = createMockLspConnection()
+        ClientConnection._setConnection(lsp.connection)
+
+        const mockOutgoingResult = {
+            status: 'complete' as const,
+            analysisScope: 'targeted_depth_one' as const,
+            caller: {
+                uri: 'file:///C:/repo/caller.m',
+                name: 'caller',
+                qualifiedName: 'caller',
+                kind: 'function' as const,
+                range: { start: { line: 0, character: 0 }, end: { line: 2, character: 3 } },
+                selectionRange: { start: { line: 0, character: 9 }, end: { line: 0, character: 15 } }
+            },
+            workspaceCallees: [],
+            externalCallees: [],
+            unresolvedCalls: []
+        }
+        const outgoingStub = sinon.stub(
+            NavigationSupportProvider.prototype,
+            'handleOutgoingCallsWithStatusRequest'
+        ).resolves(mockOutgoingResult)
+
+        await startServer()
+
+        const initResult = lsp.triggerInitialize({
+            workspace: { workspaceFolders: true, configuration: true }
+        })
+        assert.strictEqual(initResult.capabilities.callHierarchyProvider, undefined)
+        assert.deepStrictEqual(initResult.capabilities.experimental?.matlabCallHierarchy, {
+            version: 1,
+            supportsOutgoingCallsStatus: true
+        })
+
+        const customReqCall = lsp.connection.onRequest.getCalls()
+            .find((call: any) => call.args[0] === 'matlab/outgoingCallsWithStatus')
+        assert.ok(customReqCall != null, 'Expected matlab/outgoingCallsWithStatus handler to be registered')
+
+        const params = {
+            textDocument: { uri: 'file:///C:/repo/caller.m' },
+            position: { line: 0, character: 10 }
+        }
+        const customRes = await customReqCall.args[1](params)
+        assert.deepStrictEqual(customRes, mockOutgoingResult)
+        assert.strictEqual(outgoingStub.calledOnce, true)
+    })
+
+    it('advertises workspaceSymbolProvider and experimental.matlabWorkspaceSymbols v1 and routes handlers (Wave 11)', async () => {
+        const lsp = createMockLspConnection()
+        ClientConnection._setConnection(lsp.connection)
+
+        const mockWorkspaceRes = {
+            status: 'complete' as const,
+            workspaceScope: 'closed_world_indexed_workspace' as const,
+            symbols: [],
+            failedFiles: [],
+            skippedFiles: []
+        }
+        const stdStub = sinon.stub(
+            WorkspaceSymbolProvider.prototype,
+            'handleWorkspaceSymbolRequest'
+        ).resolves([])
+        const statusStub = sinon.stub(
+            WorkspaceSymbolProvider.prototype,
+            'handleWorkspaceSymbolsWithStatusRequest'
+        ).resolves(mockWorkspaceRes)
+
+        await startServer()
+
+        const initResult = lsp.triggerInitialize({
+            workspace: { workspaceFolders: true, configuration: true }
+        })
+        assert.strictEqual(initResult.capabilities.workspaceSymbolProvider, true)
+        assert.deepStrictEqual(initResult.capabilities.experimental?.matlabWorkspaceSymbols, {
+            version: 1,
+            supportsWorkspaceSymbolStatus: true
+        })
+
+        assert.strictEqual(lsp.connection.onWorkspaceSymbol.calledOnce, true)
+        const stdHandler = lsp.connection.onWorkspaceSymbol.firstCall.args[0]
+        const stdRes = await stdHandler({ query: 'compile' })
+        assert.deepStrictEqual(stdRes, [])
+        assert.strictEqual(stdStub.calledOnce, true)
+
+        const customReqCall = lsp.connection.onRequest.getCalls()
+            .find((call: any) => call.args[0] === 'matlab/workspaceSymbolsWithStatus')
+        assert.ok(customReqCall != null, 'Expected matlab/workspaceSymbolsWithStatus handler to be registered')
+        const customRes = await customReqCall.args[1]({ query: 'aa.scenario.compile' })
+        assert.deepStrictEqual(customRes, mockWorkspaceRes)
+        assert.strictEqual(statusStub.calledOnce, true)
     })
 })

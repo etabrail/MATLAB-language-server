@@ -30,6 +30,8 @@ import ExecuteCommandProvider, { MatlabLSCommands } from './providers/lspCommand
 import NavigationSupportProvider from './providers/navigation/NavigationSupportProvider'
 import ImplementationProvider from './providers/navigation/ImplementationProvider'
 import FieldPathProvider, { FieldPathUsagesParams } from './providers/navigation/FieldPathProvider'
+import { OutgoingCallsParams } from './providers/navigation/OutgoingCallsProvider'
+import WorkspaceSymbolProvider, { WorkspaceSymbolsWithStatusParams } from './providers/navigation/WorkspaceSymbolProvider'
 import SafeDeleteProvider, { SafeDeleteParams } from './providers/refactoring/SafeDeleteProvider'
 import MutationPlanManager, {
     SyncAfterWorkspaceMutationParams,
@@ -164,6 +166,14 @@ export async function startServer (): Promise<void> {
         externalMetadataProvider: externalClassMetadataProvider,
         renameEnvProvider: renameEnvironmentService
     })
+    const workspaceSymbolProvider = new WorkspaceSymbolProvider({
+        matlabLifecycleManager,
+        fileInfoIndex,
+        documentIndexer,
+        workspaceIndexer,
+        pathSynchronizer,
+        pathResolver
+    })
     const documentManager: TextDocuments<TextDocument> = new TextDocuments(TextDocument)
     const mutationPlanManager = new MutationPlanManager({
         fileInfoIndex,
@@ -287,6 +297,7 @@ export async function startServer (): Promise<void> {
                     triggerCharacters: ['(', ',']
                 },
                 documentSymbolProvider: true,
+                workspaceSymbolProvider: true,
                 renameProvider: {
                     prepareProvider: true
                 },
@@ -327,6 +338,14 @@ export async function startServer (): Promise<void> {
                     matlabFieldPaths: {
                         version: 1,
                         supportsFieldPathStatus: true
+                    },
+                    matlabCallHierarchy: {
+                        version: 1,
+                        supportsOutgoingCallsStatus: true
+                    },
+                    matlabWorkspaceSymbols: {
+                        version: 1,
+                        supportsWorkspaceSymbolStatus: true
                     }
                 }
             }
@@ -635,10 +654,22 @@ export async function startServer (): Promise<void> {
         return await fieldPathProvider.handleFieldPathUsagesWithStatusRequest(params, documentManager)
     })
 
+    connection.onRequest('matlab/outgoingCallsWithStatus', async (params: OutgoingCallsParams) => {
+        return await navigationSupportProvider.handleOutgoingCallsWithStatusRequest(params, documentManager)
+    })
+
     connection.onDocumentSymbol(async params => {
         return await navigationSupportProvider.handleDocumentSymbol(
             params.textDocument.uri, documentManager, RequestType.DocumentSymbol, supportsHierarchicalDocumentSymbols
         )
+    })
+
+    connection.onWorkspaceSymbol(async params => {
+        return await workspaceSymbolProvider.handleWorkspaceSymbolRequest(params, documentManager)
+    })
+
+    connection.onRequest('matlab/workspaceSymbolsWithStatus', async (params: WorkspaceSymbolsWithStatusParams) => {
+        return await workspaceSymbolProvider.handleWorkspaceSymbolsWithStatusRequest(params, documentManager)
     })
 
     // Start listening to open/change/close text document events

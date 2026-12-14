@@ -30,6 +30,7 @@ export type PathResolutionResult =
 class PathResolver {
     private cacheEpoch = 0
     private readonly cache = new Map<string, PathResolutionResult>()
+    private readonly builtinCache = new Map<string, boolean>()
 
     constructor (
         private readonly mvm: MVM,
@@ -47,6 +48,7 @@ class PathResolver {
     invalidateCache (): void {
         this.cacheEpoch += 1
         this.cache.clear()
+        this.builtinCache.clear()
     }
 
     getCacheEpoch (): number {
@@ -136,6 +138,76 @@ class PathResolver {
             this.cache.set(cacheKey, result)
         }
 
+        return result
+    }
+
+    /**
+     * Batch-checks which bare identifiers are MATLAB C++ built-ins (`exist(name, 'builtin') == 5`),
+     * caching results per cacheEpoch so outgoing-calls analysis does not flag MATLAB built-ins
+     * (e.g. `nargin`, `error`, `size`, `zeros`) as unresolved `not_found`.
+     */
+    async checkBuiltins (names: readonly string[]): Promise<ReadonlySet<string>> {
+        const result = new Set<string>()
+        const uncached: string[] = []
+        for (const raw of names) {
+            if (raw.length === 0 || raw.includes('.')) {
+                continue
+            }
+            const cached = this.builtinCache.get(raw)
+            if (cached === true) {
+                result.add(raw)
+            } else if (cached === undefined && !uncached.includes(raw)) {
+                uncached.push(raw)
+            }
+        }
+        if (uncached.length === 0 || !this.mvm.isReady()) {
+            return result
+        }
+
+        const snapshotEpoch = this.cacheEpoch
+        const executeCheck = async (): Promise<Set<string> | null> => {
+            try {
+                const response = await this.mvm.feval(
+                    'matlabls.handlers.navigation.checkBuiltinNames',
+                    1,
+                    [uncached.join(',')]
+                )
+                if (response == null || 'error' in response) {
+                    return null
+                }
+                const parsed = parse(response.result[0]) as unknown
+                if (typeof parsed !== 'string') {
+                    return null
+                }
+                const matched = new Set<string>()
+                if (parsed.length > 0) {
+                    for (const token of parsed.split(',')) {
+                        if (token.length > 0) {
+                            matched.add(token)
+                        }
+                    }
+                }
+                return matched
+            } catch {
+                return null
+            }
+        }
+
+        const matchedSet = this.pathSynchronizer != null
+            ? await this.pathSynchronizer.runSerializedPathOp(executeCheck)
+            : await executeCheck()
+
+        if (matchedSet != null) {
+            for (const nm of uncached) {
+                const isBuiltin = matchedSet.has(nm)
+                if (this.cacheEpoch === snapshotEpoch) {
+                    this.builtinCache.set(nm, isBuiltin)
+                }
+                if (isBuiltin) {
+                    result.add(nm)
+                }
+            }
+        }
         return result
     }
 

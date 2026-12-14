@@ -38,12 +38,16 @@ import { ExternalClassMetadataProvider } from '../../indexing/ClassHierarchyInde
 import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
 import NotificationService, { Notification } from '../../notifications/NotificationService'
 import { parseEventDeclarations, SourceIndex } from '../../indexing/MatlabSourceRecovery'
+import { createHierarchicalDocumentSymbols } from '../../indexing/MatlabSymbolTree'
 import { canonicalFileKey, normalizeMatlabSourceText } from '../../utils/CanonicalUriUtils'
 import { DocumentUri } from 'vscode-languageserver-types'
 import DefinitionProvider, { DefinitionWithStatusResult } from './DefinitionProvider'
+import OutgoingCallsProvider, { OutgoingCallsParams } from './OutgoingCallsProvider'
+import { OutgoingCallsWithStatusResult } from '../../indexing/OutgoingCallsEngine'
 
 class NavigationSupportProvider {
     private readonly definitionProvider: DefinitionProvider
+    private readonly outgoingCallsProvider: OutgoingCallsProvider
 
     constructor (
         protected matlabLifecycleManager: MatlabLifecycleManager,
@@ -66,6 +70,11 @@ class NavigationSupportProvider {
             pathSynchronizer,
             externalMetadataProvider: externalClassMetadataProvider,
             renameEnvProvider
+        })
+        this.outgoingCallsProvider = new OutgoingCallsProvider({
+            matlabLifecycleManager,
+            fileInfoIndex,
+            definitionProvider: this.definitionProvider
         })
     }
 
@@ -100,6 +109,17 @@ class NavigationSupportProvider {
         documentManager: TextDocuments<TextDocument>
     ): Promise<DefinitionWithStatusResult | null> {
         return await this.definitionProvider.resolveDefinitionForHover(params, documentManager)
+    }
+
+    /**
+     * Handles custom `matlab/outgoingCallsWithStatus` requests returning depth-1 outgoing
+     * workspace callees, external callees, and unresolved call sites with tri-state status.
+     */
+    async handleOutgoingCallsWithStatusRequest (
+        params: OutgoingCallsParams,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<OutgoingCallsWithStatusResult> {
+        return await this.outgoingCallsProvider.handleOutgoingCallsWithStatusRequest(params, documentManager)
     }
 
     /**
@@ -318,80 +338,7 @@ class NavigationSupportProvider {
     }
 
     private _createHierarchicalDocumentSymbols (codeInfo: MatlabCodeInfo, sourceIndex: SourceIndex | null = null): DocumentSymbol[] {
-        const result: DocumentSymbol[] = []
-
-        const classdef: MatlabClassdefInfo | undefined = codeInfo.globalScopeInfo.classScope?.classdefInfo
-        if (classdef != null) {
-            const children: DocumentSymbol[] = []
-            const classInfo = classdef.classInfo
-
-            classInfo.enumerations.forEach(enumInfo => children.push(
-                DocumentSymbol.create(enumInfo.name, undefined, SymbolKind.EnumMember, enumInfo.range, enumInfo.range)
-            ))
-            classInfo.properties.forEach(propInfo => children.push(
-                DocumentSymbol.create(propInfo.name, undefined, SymbolKind.Property, propInfo.range, propInfo.range)
-            ))
-            if (sourceIndex != null && classdef.eventsBlocks.length > 0) {
-                parseEventDeclarations(sourceIndex, classdef).forEach(eventInfo => children.push(
-                    DocumentSymbol.create(eventInfo.name, undefined, SymbolKind.Event, eventInfo.range, eventInfo.range)
-                ))
-            }
-            const fileKey = canonicalFileKey(codeInfo.uri)
-            classInfo.functionScopes.forEach(functionInfo => {
-                const functionScopeInfo = functionInfo.functionScopeInfo
-                if (functionScopeInfo != null && functionScopeInfo.parentScope === classdef) {
-                    children.push(this._createFunctionDocumentSymbol(functionScopeInfo))
-                } else if (
-                    functionInfo.prototypeDeclaration != null &&
-                    canonicalFileKey(functionInfo.prototypeDeclaration.uri) === fileKey
-                ) {
-                    const proto = functionInfo.prototypeDeclaration
-                    children.push(DocumentSymbol.create(
-                        proto.declarationNameId.name,
-                        undefined,
-                        SymbolKind.Method,
-                        proto.range,
-                        proto.declarationNameId.range
-                    ))
-                }
-            })
-
-            result.push(DocumentSymbol.create(
-                classdef.declarationNameId.name, undefined, SymbolKind.Class,
-                classdef.range, classdef.declarationNameId.range, children
-            ))
-        }
-
-        codeInfo.globalScopeInfo.functionScopes.forEach(functionInfo => {
-            if (functionInfo.functionScopeInfo != null) {
-                result.push(this._createFunctionDocumentSymbol(functionInfo.functionScopeInfo))
-            }
-        })
-
-        codeInfo.sections.forEach(sectionInfo => {
-            if (sectionInfo.isExplicit) {
-                result.push(DocumentSymbol.create(
-                    sectionInfo.name, undefined, SymbolKind.Module, sectionInfo.range, sectionInfo.range
-                ))
-            }
-        })
-
-        return result
-    }
-
-    private _createFunctionDocumentSymbol (functionScopeInfo: MatlabFunctionScopeInfo): DocumentSymbol {
-        const children: DocumentSymbol[] = []
-        functionScopeInfo.functionScopes.forEach(functionInfo => {
-            if (functionInfo.functionScopeInfo != null) {
-                children.push(this._createFunctionDocumentSymbol(functionInfo.functionScopeInfo))
-            }
-        })
-
-        return DocumentSymbol.create(
-            functionScopeInfo.declarationNameId.name, undefined,
-            functionScopeInfo.functionInfo.isMethod ? SymbolKind.Method : SymbolKind.Function,
-            functionScopeInfo.range, functionScopeInfo.declarationNameId.range, children
-        )
+        return createHierarchicalDocumentSymbols(codeInfo, sourceIndex)
     }
 
     private _getAllFunctionScopesInFile (codeInfo: MatlabCodeInfo): MatlabFunctionScopeInfo[] {
