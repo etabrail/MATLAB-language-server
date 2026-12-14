@@ -607,6 +607,67 @@ export default class Indexer {
     }
 
     /**
+     * Ensures a closed file's cached `FileInfoIndex` entry matches current on-disk bytes.
+     *
+     * Returns immediately when an up-to-date `closed` `'ok'` entry already matches the file's
+     * raw SHA-256 digest; otherwise invalidates any stale closed generation so `generation`
+     * advances monotonically and re-indexes from disk.
+     */
+    async ensureClosedFileIndexedFromDisk (uri: string): Promise<IndexSingleResult> {
+        const existing = this.fileInfoIndex.getEntry(uri)
+        if (existing != null && existing.lifecycleState === 'open') {
+            return { status: 'stale' }
+        }
+
+        const filePath = FileNameUtils.getFilePathFromUri(uri)
+        let buffer: Buffer
+        try {
+            buffer = await fs.readFile(filePath)
+        } catch (err: unknown) {
+            const errCode = (err as { code?: unknown } | null)?.code
+            if (errCode === 'ENOENT' || errCode === 'ENOTDIR') {
+                const token = this.fileInfoIndex.invalidateForDiskMutation(uri)
+                if (token == null) {
+                    return { status: 'stale' }
+                }
+                const deleted = this.fileInfoIndex.deleteFileIfTokenMatches(uri, token)
+                return deleted ? { status: 'deleted' } : { status: 'stale' }
+            }
+            const errMsg = `Failed to read file ${filePath}: ${String(err)}`
+            const token = this.fileInfoIndex.invalidateForDiskMutation(uri)
+            if (token == null) {
+                return { status: 'stale' }
+            }
+            const applied = this.fileInfoIndex.markFileFailed(uri, errMsg, token)
+            return applied
+                ? { status: 'error', errorInfo: errMsg }
+                : { status: 'stale' }
+        }
+
+        const diskSha256 = computeRawByteSha256(buffer)
+        if (
+            existing != null &&
+            existing.lifecycleState === 'closed' &&
+            existing.status === 'ok' &&
+            existing.codeInfo != null &&
+            existing.rawByteSha256 === diskSha256
+        ) {
+            return {
+                status: 'ok',
+                classDefFolder: existing.codeInfo.classDefFolder
+            }
+        }
+
+        const token = existing != null
+            ? this.fileInfoIndex.invalidateForDiskMutation(uri)
+            : this.fileInfoIndex.beginDiskIndex(uri)
+        if (token == null) {
+            return { status: 'stale' }
+        }
+        return await this.indexFileFromDisk(uri, token)
+    }
+
+    /**
      * Indexes the file for the given URI and caches the data.
      */
     async indexFile (uri: string, writeToken?: IndexWriteToken): Promise<void> {

@@ -1,23 +1,30 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import assert from 'assert'
+import * as fs from 'fs/promises'
+import * as os from 'os'
+import * as path from 'path'
 import sinon from 'sinon'
 import {
+    ErrorCodes,
     LSPErrorCodes,
     ResponseError,
     SymbolKind,
     TextDocuments
 } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
+import { URI } from 'vscode-uri'
 
 import DocumentIndexer from '../../../src/indexing/DocumentIndexer'
 import FileInfoIndex, { CodeInfo } from '../../../src/indexing/FileInfoIndex'
+import Indexer from '../../../src/indexing/Indexer'
 import { createHierarchicalDocumentSymbols } from '../../../src/indexing/MatlabSymbolTree'
 import { SourceIndex } from '../../../src/indexing/MatlabSourceRecovery'
 import WorkspaceIndexer from '../../../src/indexing/WorkspaceIndexer'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../../../src/lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from '../../../src/lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../../src/lifecycle/PathSynchronizer'
+import MVM from '../../../src/mvm/impl/MVM'
 import PathResolver from '../../../src/providers/navigation/PathResolver'
 import WorkspaceSymbolProvider from '../../../src/providers/navigation/WorkspaceSymbolProvider'
 import { canonicalFileKey } from '../../../src/utils/CanonicalUriUtils'
@@ -90,16 +97,19 @@ function createCodeInfo (
     }
 }
 
-describe('WorkspaceSymbolProvider & MatlabSymbolTree (Wave 11)', () => {
+describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
     let fileInfoIndex: FileInfoIndex
     let matlabLifecycleManager: MatlabLifecycleManager
     let documentIndexer: DocumentIndexer
+    let indexer: Indexer
     let workspaceIndexer: WorkspaceIndexer
     let pathSynchronizer: PathSynchronizer
     let pathResolver: PathResolver
     let documentManager: TextDocuments<TextDocument>
     let provider: WorkspaceSymbolProvider
     let eligibleKeys: Set<string>
+    let classFolderErrors: Map<string, string>
+    let tempDirs: string[]
 
     const COMPILE_URI = 'file:///repo/matlab/src/+aa/+scenario/compile.m'
     const CODEC_URI = 'file:///repo/matlab/tests/+testutil/typedJsonCodec.m'
@@ -110,10 +120,9 @@ describe('WorkspaceSymbolProvider & MatlabSymbolTree (Wave 11)', () => {
     const CLASS_PRIVATE_URI = 'file:///repo/matlab/src/+pkg/@Widget/private/internalOp.m'
 
     function populateFixtureWorkspace (): void {
-        // 1. +aa/+scenario/compile.m: primary compile (with nested inner) + file-local buildResult
-        const compileCode = createCodeInfo(
-            { package: 'aa.scenario' },
-            [
+        fileInfoIndex.parseAndStoreCodeInfo(
+            COMPILE_URI,
+            createCodeInfo({ package: 'aa.scenario' }, [
                 createRawFunction('compile', [0, 9, 0, 16], [0, 0, 10, 3], {
                     isPublic: true,
                     nestedScopes: [
@@ -121,13 +130,12 @@ describe('WorkspaceSymbolProvider & MatlabSymbolTree (Wave 11)', () => {
                     ]
                 }),
                 createRawFunction('buildResult', [12, 9, 12, 20], [12, 0, 16, 3], { isPublic: false })
-            ]
+            ])
         )
-        fileInfoIndex.parseAndStoreCodeInfo(COMPILE_URI, compileCode)
 
-        // 2. +testutil/typedJsonCodec.m: classdef with encode method + file-local encodeStruct outside classdef
-        const codecCode = createCodeInfo(
-            {
+        fileInfoIndex.parseAndStoreCodeInfo(
+            CODEC_URI,
+            createCodeInfo({
                 package: 'testutil',
                 hasClassInfo: true,
                 globalScope: {
@@ -154,11 +162,9 @@ describe('WorkspaceSymbolProvider & MatlabSymbolTree (Wave 11)', () => {
                         createRawFunction('encodeStruct', [45, 9, 45, 21], [45, 0, 55, 3], { isPublic: false })
                     ]
                 }
-            }
+            })
         )
-        fileInfoIndex.parseAndStoreCodeInfo(CODEC_URI, codecCode)
 
-        // 3. +pkg/@Widget/Widget.m: classdef with property, event, get.Prop, converter pkg.Type, prototype helper
         const widgetSrc = [
             'classdef Widget',
             '    properties',
@@ -178,8 +184,9 @@ describe('WorkspaceSymbolProvider & MatlabSymbolTree (Wave 11)', () => {
             '    end',
             'end'
         ].join('\n')
-        const widgetCode = createCodeInfo(
-            {
+        fileInfoIndex.parseAndStoreCodeInfo(
+            WIDGET_CLASS_URI,
+            createCodeInfo({
                 package: 'pkg',
                 hasClassInfo: true,
                 classDefFolder: 'file:///repo/matlab/src/+pkg/@Widget',
@@ -210,38 +217,33 @@ describe('WorkspaceSymbolProvider & MatlabSymbolTree (Wave 11)', () => {
                     },
                     functionScopes: []
                 }
-            }
+            }),
+            widgetSrc
         )
-        fileInfoIndex.parseAndStoreCodeInfo(WIDGET_CLASS_URI, widgetCode, widgetSrc)
 
-        // 4. +pkg/@Widget/helper.m: concrete sibling method + file-local localHelper
-        const helperCode = createCodeInfo(
-            {
+        fileInfoIndex.parseAndStoreCodeInfo(
+            WIDGET_HELPER_URI,
+            createCodeInfo({
                 package: 'pkg',
                 hasClassInfo: true,
                 classDefFolder: 'file:///repo/matlab/src/+pkg/@Widget'
-            },
-            [
+            }, [
                 createRawFunction('helper', [0, 15, 0, 21], [0, 0, 4, 3], { isPublic: true }),
                 createRawFunction('localHelper', [6, 9, 6, 20], [6, 0, 8, 3], { isPublic: false })
-            ]
+            ])
         )
-        fileInfoIndex.parseAndStoreCodeInfo(WIDGET_HELPER_URI, helperCode)
 
-        // 5. +pkg/@Widget/unprototyped.m: unprototyped sibling method
-        const unprotoCode = createCodeInfo(
-            {
+        fileInfoIndex.parseAndStoreCodeInfo(
+            WIDGET_UNPROTO_URI,
+            createCodeInfo({
                 package: 'pkg',
                 hasClassInfo: true,
                 classDefFolder: 'file:///repo/matlab/src/+pkg/@Widget'
-            },
-            [
+            }, [
                 createRawFunction('unprototyped', [0, 15, 0, 27], [0, 0, 3, 3], { isPublic: true })
-            ]
+            ])
         )
-        fileInfoIndex.parseAndStoreCodeInfo(WIDGET_UNPROTO_URI, unprotoCode)
 
-        // 6. +pkg/private/secret.m and +pkg/@Widget/private/internalOp.m
         fileInfoIndex.parseAndStoreCodeInfo(
             PKG_PRIVATE_URI,
             createCodeInfo({ package: 'pkg' }, [
@@ -267,8 +269,10 @@ describe('WorkspaceSymbolProvider & MatlabSymbolTree (Wave 11)', () => {
     }
 
     beforeEach(() => {
+        tempDirs = []
         fileInfoIndex = new FileInfoIndex()
         eligibleKeys = new Set()
+        classFolderErrors = new Map()
         populateFixtureWorkspace()
 
         matlabLifecycleManager = new MatlabLifecycleManager()
@@ -276,8 +280,14 @@ describe('WorkspaceSymbolProvider & MatlabSymbolTree (Wave 11)', () => {
         sinon.stub(matlabLifecycleManager, 'getMatlabConnection').resolves(null)
 
         documentIndexer = {
-            ensureAllOpenDocumentsIndexed: sinon.stub().resolves(true)
+            ensureAllOpenDocumentsIndexed: sinon.stub().resolves(true),
+            ensureDocumentIndexed: sinon.stub().resolves(),
+            awaitCloseReindexForUris: sinon.stub().resolves()
         } as unknown as DocumentIndexer
+
+        indexer = {
+            ensureClosedFileIndexedFromDisk: sinon.stub().resolves({ status: 'ok' })
+        } as unknown as Indexer
 
         const wsState = {
             state: 'complete' as const,
@@ -289,9 +299,14 @@ describe('WorkspaceSymbolProvider & MatlabSymbolTree (Wave 11)', () => {
         }
         workspaceIndexer = {
             ensureWorkspaceIndexed: sinon.stub().resolves(wsState),
+            awaitPendingMutations: sinon.stub().resolves(),
             getState: sinon.stub().returns(wsState),
             getMutationEpoch: sinon.stub().returns(0),
-            getWorkspaceFolderUris: sinon.stub().returns(['file:///repo'])
+            getWorkspaceFolderUris: sinon.stub().returns(['file:///repo']),
+            getClassFolderErrorState: sinon.stub().callsFake((dir: string) => {
+                const err = classFolderErrors.get(dir)
+                return err != null ? { status: 'error', error: err } : { status: 'ok' }
+            })
         } as unknown as WorkspaceIndexer
 
         pathSynchronizer = {
@@ -313,14 +328,16 @@ describe('WorkspaceSymbolProvider & MatlabSymbolTree (Wave 11)', () => {
             matlabLifecycleManager,
             fileInfoIndex,
             documentIndexer,
+            indexer,
             workspaceIndexer,
             pathSynchronizer,
             pathResolver
         })
     })
 
-    afterEach(() => {
+    afterEach(async () => {
         sinon.restore()
+        await Promise.all(tempDirs.map(dir => fs.rm(dir, { recursive: true, force: true })))
     })
 
     it('shared hierarchical walker excludes block pseudo-symbols and emits Event, get.Prop, converter, and prototypes', () => {
@@ -338,71 +355,117 @@ describe('WorkspaceSymbolProvider & MatlabSymbolTree (Wave 11)', () => {
         assert.ok(childNamesAndKinds.includes(`get.Prop:${SymbolKind.Method}`))
         assert.ok(childNamesAndKinds.includes(`pkg.Type:${SymbolKind.Method}`))
         assert.ok(childNamesAndKinds.includes(`helper:${SymbolKind.Method}`))
-        // Must NOT emit synthetic properties/methods/events block pseudo-symbols
         assert.ok(!childNamesAndKinds.some(s => s.startsWith('properties:') || s.startsWith('methods:') || s.startsWith('events:')))
     })
 
-    it('computes accurate qualifiedName for packages, file-local helpers, classdef members, @Class methods, and private/ folders', async () => {
-        const res = await provider.handleWorkspaceSymbolsWithStatusRequest({ query: '' }, documentManager)
-        assert.strictEqual(res.status, 'complete')
-        assert.strictEqual(res.workspaceScope, 'closed_world_indexed_workspace')
+    it('handles workspace, directory, physical file, and logical @Class file queries with source revisions', async () => {
+        // 1. Directory-scoped query restricts results to +aa/+scenario
+        const dirRes = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'directory', uri: 'file:///repo/matlab/src/+aa' },
+            selector: { kind: 'all' },
+            view: 'logical',
+            depth: 0
+        }, documentManager)
+        assert.strictEqual(dirRes.status, 'complete')
+        assert.strictEqual(dirRes.scopeKind, 'directory')
+        assert.ok(dirRes.symbols.every(s => canonicalFileKey(s.uri) === canonicalFileKey(COMPILE_URI)))
+        assert.strictEqual(dirRes.sources.length, 1)
+        assert.strictEqual(canonicalFileKey(dirRes.sources[0].uri), canonicalFileKey(COMPILE_URI))
 
-        const byKey = new Map(res.symbols.map(s => [`${canonicalFileKey(s.uri)}#${s.namePath}`, s]))
+        // 2. Explicit physical file query on @Widget/Widget.m preserves the prototype inside Widget.m
+        const physFileRes = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'file', uri: WIDGET_CLASS_URI },
+            selector: { kind: 'namePath', segments: [{ name: 'Widget' }, { name: 'helper' }], matchMode: 'exact' },
+            view: 'physical',
+            depth: 0
+        }, documentManager)
+        assert.strictEqual(physFileRes.status, 'complete')
+        assert.strictEqual(physFileRes.matchedRootIds.length, 1)
+        const protoSym = physFileRes.symbols.find(s => s.id === physFileRes.matchedRootIds[0])!
+        assert.strictEqual(protoSym.role, 'prototype')
+        assert.strictEqual(canonicalFileKey(protoSym.uri), canonicalFileKey(WIDGET_CLASS_URI))
+        assert.strictEqual(protoSym.namePath, 'Widget/helper')
 
-        assert.strictEqual(byKey.get(`${canonicalFileKey(COMPILE_URI)}#compile`)?.qualifiedName, 'aa.scenario.compile')
-        assert.strictEqual(byKey.get(`${canonicalFileKey(COMPILE_URI)}#compile/inner`)?.qualifiedName, 'aa.scenario.compile/inner')
-        assert.strictEqual(byKey.get(`${canonicalFileKey(COMPILE_URI)}#buildResult`)?.qualifiedName, 'aa.scenario.compile/buildResult')
+        // 3. Logical overview of @Widget/Widget.m (depth=1) projects external methods while preserving physical URIs/namePaths
+        const logicalOverview = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'file', uri: WIDGET_CLASS_URI },
+            selector: { kind: 'all', topLevelOnly: true },
+            view: 'logical',
+            depth: 1
+        }, documentManager)
+        assert.strictEqual(logicalOverview.status, 'complete')
+        assert.strictEqual(logicalOverview.matchedRootIds.length, 1)
+        const byId = new Map(logicalOverview.symbols.map(s => [s.id, s]))
+        const widgetRoot = byId.get(logicalOverview.matchedRootIds[0])!
+        assert.strictEqual(widgetRoot.name, 'Widget')
+        const members = (widgetRoot.logicalMemberIds ?? []).map(id => byId.get(id)!)
+        const helperImpl = members.find(m => m.name === 'helper')!
+        assert.strictEqual(helperImpl.role, 'implementation')
+        assert.strictEqual(canonicalFileKey(helperImpl.uri), canonicalFileKey(WIDGET_HELPER_URI))
+        assert.strictEqual(helperImpl.namePath, 'helper')
+        const unprotoImpl = members.find(m => m.name === 'unprototyped')!
+        assert.strictEqual(canonicalFileKey(unprotoImpl.uri), canonicalFileKey(WIDGET_UNPROTO_URI))
+        assert.strictEqual(unprotoImpl.namePath, 'unprototyped')
 
-        // typedJsonCodec: classdef member vs file-local helper outside classdef
-        assert.strictEqual(byKey.get(`${canonicalFileKey(CODEC_URI)}#typedJsonCodec`)?.qualifiedName, 'testutil.typedJsonCodec')
-        assert.strictEqual(byKey.get(`${canonicalFileKey(CODEC_URI)}#typedJsonCodec/encode`)?.qualifiedName, 'testutil.typedJsonCodec.encode')
-        assert.strictEqual(byKey.get(`${canonicalFileKey(CODEC_URI)}#encodeStruct`)?.qualifiedName, 'testutil.typedJsonCodec/encodeStruct')
-
-        // @Widget classdef members, opaque dotted names, prototype linking, external concrete & unprototyped methods
-        assert.strictEqual(byKey.get(`${canonicalFileKey(WIDGET_CLASS_URI)}#Widget/get.Prop`)?.qualifiedName, 'pkg.Widget.get.Prop')
-        assert.strictEqual(byKey.get(`${canonicalFileKey(WIDGET_CLASS_URI)}#Widget/pkg.Type`)?.qualifiedName, 'pkg.Widget.pkg.Type')
-        assert.strictEqual(byKey.get(`${canonicalFileKey(WIDGET_CLASS_URI)}#Widget/Changed`)?.qualifiedName, 'pkg.Widget.Changed')
-        const protoHelper = byKey.get(`${canonicalFileKey(WIDGET_CLASS_URI)}#Widget/helper`)
-        assert.strictEqual(protoHelper?.isPrototype, true)
-        assert.strictEqual(protoHelper?.hasConcreteSibling, true)
-
-        const concreteHelper = byKey.get(`${canonicalFileKey(WIDGET_HELPER_URI)}#helper`)
-        assert.strictEqual(concreteHelper?.qualifiedName, 'pkg.Widget.helper')
-        assert.strictEqual(concreteHelper?.isPrototype, false)
-        assert.strictEqual(byKey.get(`${canonicalFileKey(WIDGET_HELPER_URI)}#localHelper`)?.qualifiedName, 'pkg.Widget.helper/localHelper')
-        assert.strictEqual(byKey.get(`${canonicalFileKey(WIDGET_UNPROTO_URI)}#unprototyped`)?.qualifiedName, 'pkg.Widget.unprototyped')
-
-        // private/ folders MUST omit qualifiedName and mark isPrivateFolder=true
-        const pkgPrivate = byKey.get(`${canonicalFileKey(PKG_PRIVATE_URI)}#secret`)
-        assert.strictEqual(pkgPrivate?.qualifiedName, undefined)
-        assert.strictEqual(pkgPrivate?.isPrivateFolder, true)
-        const classPrivate = byKey.get(`${canonicalFileKey(CLASS_PRIVATE_URI)}#internalOp`)
-        assert.strictEqual(classPrivate?.qualifiedName, undefined)
-        assert.strictEqual(classPrivate?.isPrivateFolder, true)
+        // sources cover Widget.m, helper.m, and unprototyped.m
+        const sourceKeys = new Set(logicalOverview.sources.map(s => canonicalFileKey(s.uri)))
+        assert.ok(sourceKeys.has(canonicalFileKey(WIDGET_CLASS_URI)))
+        assert.ok(sourceKeys.has(canonicalFileKey(WIDGET_HELPER_URI)))
+        assert.ok(sourceKeys.has(canonicalFileKey(WIDGET_UNPROTO_URI)))
     })
 
-    it('conservative filtering never drops valid matches for dotted, slash, mixed, overload, or opaque accessor queries', async () => {
-        const queries = [
-            { query: 'aa.scenario.compile', expectedUri: COMPILE_URI, expectedName: 'compile' },
-            { query: 'aa.scenario.compile/buildResult', expectedUri: COMPILE_URI, expectedName: 'buildResult' },
-            { query: 'testutil.typedJsonCodec.encode', expectedUri: CODEC_URI, expectedName: 'encode' },
-            { query: 'testutil.typedJsonCodec/encodeStruct', expectedUri: CODEC_URI, expectedName: 'encodeStruct' },
-            { query: 'pkg.Widget.get.Prop', expectedUri: WIDGET_CLASS_URI, expectedName: 'get.Prop' },
-            { query: 'pkg.Widget.get.', expectedUri: WIDGET_CLASS_URI, expectedName: 'get.Prop' },
-            { query: 'pkg.Widget.pkg.Type', expectedUri: WIDGET_CLASS_URI, expectedName: 'pkg.Type' },
-            { query: 'Widget/unprototyped', expectedUri: WIDGET_UNPROTO_URI, expectedName: 'unprototyped' },
-            { query: 'testutil.typedJsonCodec.code', expectedUri: CODEC_URI, expectedName: 'encode' },
-            { query: 'compile[0]', expectedUri: COMPILE_URI, expectedName: 'compile' }
-        ]
+    it('supports single-file physical and non-@Class queries when indexWorkspace is false, but reports unsupported for workspace/directory and logical @Class expansion', async () => {
+        ;(ConfigurationManager.getConfiguration as sinon.SinonStub).resolves(createSettings({ indexWorkspace: false }))
 
-        for (const tc of queries) {
-            const res = await provider.handleWorkspaceSymbolsWithStatusRequest({ query: tc.query }, documentManager)
-            assert.strictEqual(res.status, 'complete')
-            const found = res.symbols.some(
-                s => canonicalFileKey(s.uri) === canonicalFileKey(tc.expectedUri) && s.name === tc.expectedName
-            )
-            assert.ok(found, `Expected query "${tc.query}" to retain ${tc.expectedName} in ${tc.expectedUri}`)
-        }
+        // Standard workspace/symbol returns []
+        const stdSymbols = await provider.handleWorkspaceSymbolRequest({ query: 'compile' }, documentManager)
+        assert.deepStrictEqual(stdSymbols, [])
+
+        // Workspace and directory queries return unsupported
+        const wsRes = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'workspace' },
+            selector: { kind: 'all' },
+            view: 'logical',
+            depth: 0
+        }, documentManager)
+        assert.strictEqual(wsRes.status, 'unsupported')
+
+        const dirRes = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'directory', uri: 'file:///repo/matlab/src' },
+            selector: { kind: 'all' },
+            view: 'logical',
+            depth: 0
+        }, documentManager)
+        assert.strictEqual(dirRes.status, 'unsupported')
+
+        // Single-file physical query succeeds even with indexWorkspace=false
+        const filePhysRes = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'file', uri: WIDGET_CLASS_URI },
+            selector: { kind: 'all', topLevelOnly: true },
+            view: 'physical',
+            depth: 1
+        }, documentManager)
+        assert.strictEqual(filePhysRes.status, 'complete')
+        assert.strictEqual(filePhysRes.matchedRootIds.length, 1)
+
+        // Single-file logical overview on a non-@Class file succeeds with indexWorkspace=false
+        const nonAtClassLogical = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'file', uri: CODEC_URI },
+            selector: { kind: 'all', topLevelOnly: true },
+            view: 'logical',
+            depth: 1
+        }, documentManager)
+        assert.strictEqual(nonAtClassLogical.status, 'complete')
+        assert.strictEqual(nonAtClassLogical.matchedRootIds.length, 2)
+
+        // Single-file logical overview with depth>0 on @Class classdef returns unsupported when indexWorkspace=false
+        const atClassLogical = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'file', uri: WIDGET_CLASS_URI },
+            selector: { kind: 'all', topLevelOnly: true },
+            view: 'logical',
+            depth: 1
+        }, documentManager)
+        assert.strictEqual(atClassLogical.status, 'unsupported')
     })
 
     it('standard workspace/symbol is strictly passive and never triggers MATLAB launch when disconnected', async () => {
@@ -413,34 +476,62 @@ describe('WorkspaceSymbolProvider & MatlabSymbolTree (Wave 11)', () => {
         assert.deepStrictEqual(stdSymbols, [])
         assert.strictEqual(getConnStub.called, false, 'workspace/symbol must never call getMatlabConnection')
 
-        const statusRes = await provider.handleWorkspaceSymbolsWithStatusRequest({ query: 'compile' }, documentManager)
+        const statusRes = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'workspace' },
+            selector: { kind: 'namePath', segments: [{ name: 'compile' }], matchMode: 'substring' },
+            view: 'logical',
+            depth: 0
+        }, documentManager)
         assert.strictEqual(statusRes.status, 'unsupported')
         assert.strictEqual(getConnStub.called, false)
     })
 
-    it('returns unsupported (custom) and [] (standard) when indexWorkspace is false', async () => {
-        ;(ConfigurationManager.getConfiguration as sinon.SinonStub).resolves(createSettings({ indexWorkspace: false }))
-
-        const stdSymbols = await provider.handleWorkspaceSymbolRequest({ query: 'compile' }, documentManager)
-        assert.deepStrictEqual(stdSymbols, [])
-
-        const statusRes = await provider.handleWorkspaceSymbolsWithStatusRequest({ query: 'compile' }, documentManager)
-        assert.strictEqual(statusRes.status, 'unsupported')
-    })
-
-    it('returns partial when a dirty open document fails to parse', async () => {
+    it('returns partial WITH available healthy symbols when a dirty open document fails to parse', async () => {
         const dirtyUri = 'file:///repo/matlab/src/broken.m'
         const dirtyDoc = TextDocument.create(dirtyUri, 'matlab', 2, 'function broken(\n')
-        fileInfoIndex.markFileFailed(dirtyUri, 'Syntax error in broken.m', { lifecycleState: 'open', version: 2 })
+        const dirtyTok = fileInfoIndex.markDocumentOpen(dirtyUri, 2)
+        assert.strictEqual(fileInfoIndex.markFileFailed(dirtyUri, 'Syntax error in broken.m', dirtyTok), true)
         eligibleKeys.add(canonicalFileKey(dirtyUri))
         documentManager = {
             all: () => [dirtyDoc],
             get: (uri: string) => (uri === dirtyUri ? dirtyDoc : undefined)
         } as unknown as TextDocuments<TextDocument>
 
-        const res = await provider.handleWorkspaceSymbolsWithStatusRequest({ query: 'compile' }, documentManager)
+        const res = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'workspace' },
+            selector: { kind: 'qualifiedName', qualifiedPath: 'aa.scenario.compile', matchMode: 'exact' },
+            view: 'logical',
+            depth: 0
+        }, documentManager)
         assert.strictEqual(res.status, 'partial')
         assert.ok(res.failedFiles.some(f => canonicalFileKey(f) === canonicalFileKey(dirtyUri)))
+        // Healthy symbols are still returned alongside partial completeness
+        assert.strictEqual(res.matchedRootIds.length, 1)
+        assert.strictEqual(res.symbols[0].qualifiedName, 'aa.scenario.compile')
+
+        // Single-file Path A query on the dirty open document reports partial with failedFiles
+        const dirtyFileRes = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'file', uri: dirtyUri },
+            selector: { kind: 'all' },
+            view: 'physical',
+            depth: 0
+        }, documentManager)
+        assert.strictEqual(dirtyFileRes.status, 'partial')
+        assert.deepStrictEqual(dirtyFileRes.symbols, [])
+        assert.ok(dirtyFileRes.failedFiles.some(f => canonicalFileKey(f) === canonicalFileKey(dirtyUri)))
+
+        // Path B logical @Widget overview preserves healthy Widget + unprototyped when helper.m fails
+        assert.strictEqual(fileInfoIndex.markFileFailed(WIDGET_HELPER_URI, 'Syntax error in helper.m'), true)
+        const partialWidgetOverview = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'file', uri: WIDGET_CLASS_URI },
+            selector: { kind: 'all', topLevelOnly: true },
+            view: 'logical',
+            depth: 1
+        }, documentManager)
+        assert.strictEqual(partialWidgetOverview.status, 'partial')
+        assert.ok(partialWidgetOverview.failedFiles.some(f => canonicalFileKey(f) === canonicalFileKey(WIDGET_HELPER_URI)))
+        assert.strictEqual(partialWidgetOverview.matchedRootIds.length, 1)
+        assert.ok(partialWidgetOverview.symbols.some(s => s.name === 'unprototyped'))
     })
 
     it('retries once on mid-query snapshot mutation and throws ContentModified if mutation persists', async () => {
@@ -452,7 +543,12 @@ describe('WorkspaceSymbolProvider & MatlabSymbolTree (Wave 11)', () => {
 
         await assert.rejects(
             async () => {
-                await provider.handleWorkspaceSymbolsWithStatusRequest({ query: 'compile' }, documentManager)
+                await provider.handleQuerySymbolsRequest({
+                    scope: { kind: 'workspace' },
+                    selector: { kind: 'all' },
+                    view: 'logical',
+                    depth: 0
+                }, documentManager)
             },
             (err: unknown) => {
                 assert.ok(err instanceof ResponseError)
@@ -461,5 +557,90 @@ describe('WorkspaceSymbolProvider & MatlabSymbolTree (Wave 11)', () => {
             }
         )
         assert.strictEqual((workspaceIndexer.ensureWorkspaceIndexed as sinon.SinonStub).callCount, 2)
+    })
+
+    it('returns unsupported for directory outside workspace folders and throws InvalidParams for malformed queries', async () => {
+        const outsideDir = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'directory', uri: 'file:///other_repo/src' },
+            selector: { kind: 'all' },
+            view: 'logical',
+            depth: 0
+        }, documentManager)
+        assert.strictEqual(outsideDir.status, 'unsupported')
+
+        // Malformed queries throw InvalidParams
+        const badPayloads: unknown[] = [
+            null,
+            { scope: { kind: 'workspace' }, selector: { kind: 'all' }, view: 'invalid', depth: 0 },
+            { scope: { kind: 'workspace' }, selector: { kind: 'all' }, view: 'logical', depth: -1 },
+            { scope: { kind: 'directory', uri: 'not-a-file-uri' }, selector: { kind: 'all' }, view: 'logical', depth: 0 },
+            { scope: { kind: 'workspace' }, selector: { kind: 'namePath', segments: [], matchMode: 'exact' }, view: 'logical', depth: 0 },
+            { scope: { kind: 'workspace' }, selector: { kind: 'qualifiedName', qualifiedPath: '', matchMode: 'exact' }, view: 'logical', depth: 0 },
+            { scope: { kind: 'workspace' }, selector: { kind: 'all' }, view: 'logical', depth: 0, includeKinds: [99999] }
+        ]
+        for (const payload of badPayloads) {
+            await assert.rejects(
+                async () => await provider.handleQuerySymbolsRequest(payload as any, documentManager),
+                (err: unknown) => {
+                    assert.ok(err instanceof ResponseError, `Expected ResponseError for ${JSON.stringify(payload)}`)
+                    assert.strictEqual(err.code, ErrorCodes.InvalidParams)
+                    return true
+                }
+            )
+        }
+    })
+
+    it('Indexer.ensureClosedFileIndexedFromDisk advances FileIndexEntry generation on out-of-band disk change', async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mls-disk-refresh-'))
+        tempDirs.push(dir)
+        const filePath = path.join(dir, 'sample.m')
+        const fileUri = URI.file(filePath).toString()
+
+        const v1 = 'function sample()\n    x = 1;\nend\n'
+        const v2 = 'function sample()\n    x = 2;\nend\n'
+        await fs.writeFile(filePath, v1, 'utf8')
+
+        const localIndex = new FileInfoIndex()
+        const stubLifecycle = new MatlabLifecycleManager()
+        const stubMvm = { isReady: () => true } as unknown as MVM
+        const realIndexer = new Indexer(stubLifecycle, stubMvm, localIndex)
+        const indexFromDiskStub = sinon.stub(realIndexer, 'indexFileFromDisk').callsFake(async (uri: string, token) => {
+            const raw = await fs.readFile(URI.parse(uri).fsPath)
+            const text = raw.toString('utf8')
+            const crypto = await import('crypto')
+            const sha = crypto.createHash('sha256').update(raw).digest('hex')
+            const codeInfo = createCodeInfo({}, [createRawFunction('sample', [0, 9, 0, 15], [0, 0, 2, 3])])
+            if (token != null) {
+                localIndex.commitCodeInfo(uri, codeInfo, token, text, sha)
+            } else {
+                localIndex.parseAndStoreCodeInfo(uri, codeInfo, text, { lifecycleState: 'closed', rawByteSha256: sha })
+            }
+            return { status: 'ok' }
+        })
+
+        // First call indexes from disk
+        const res1 = await realIndexer.ensureClosedFileIndexedFromDisk(fileUri)
+        assert.strictEqual(res1.status, 'ok')
+        assert.strictEqual(indexFromDiskStub.callCount, 1)
+        const entry1 = localIndex.getEntry(fileUri)
+        assert.ok(entry1 != null)
+        const gen1 = entry1.generation
+        const sha1 = entry1.rawByteSha256
+
+        // Second call with unchanged bytes is a cache hit (does not re-index)
+        const res2 = await realIndexer.ensureClosedFileIndexedFromDisk(fileUri)
+        assert.strictEqual(res2.status, 'ok')
+        assert.strictEqual(indexFromDiskStub.callCount, 1)
+        assert.strictEqual(localIndex.getEntry(fileUri)?.generation, gen1)
+
+        // Modify file on disk out-of-band -> SHA mismatch -> invalidates and re-indexes with bumped generation
+        await fs.writeFile(filePath, v2, 'utf8')
+        const res3 = await realIndexer.ensureClosedFileIndexedFromDisk(fileUri)
+        assert.strictEqual(res3.status, 'ok')
+        assert.strictEqual(indexFromDiskStub.callCount, 2)
+        const entry3 = localIndex.getEntry(fileUri)
+        assert.ok(entry3 != null)
+        assert.ok(entry3.generation > gen1, `Expected generation ${entry3.generation} > ${gen1}`)
+        assert.notStrictEqual(entry3.rawByteSha256, sha1)
     })
 })

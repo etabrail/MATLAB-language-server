@@ -1,11 +1,10 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { DocumentSymbol, Range, SymbolKind } from 'vscode-languageserver'
+import { DocumentSymbol, SymbolKind } from 'vscode-languageserver'
 import {
     MatlabClassdefInfo,
     MatlabCodeInfo,
-    MatlabFunctionScopeInfo,
-    MatlabGlobalScopeInfo
+    MatlabFunctionScopeInfo
 } from './FileInfoIndex'
 import { parseEventDeclarations, SourceIndex } from './MatlabSourceRecovery'
 import { canonicalFileKey, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
@@ -19,21 +18,29 @@ export interface MatlabPathContext {
     readonly isPrivate: boolean
 }
 
-export interface MatlabWorkspaceSymbolEntry {
-    readonly uri: string
+export interface SymbolPathSegment {
     readonly name: string
-    readonly namePath: string
-    readonly qualifiedName?: string
-    readonly containerName: string
-    readonly kind: SymbolKind
-    readonly range: Range
-    readonly selectionRange: Range
-    readonly isPrototype: boolean
-    readonly hasConcreteSibling: boolean
-    readonly isPrivateFolder: boolean
+    readonly overloadIndex?: number
 }
 
-const CLASS_MEMBER_KINDS = new Set<SymbolKind>([
+export interface SymbolQualifiedSegmentsWire {
+    readonly dotComponents: readonly string[]
+    readonly slashComponents: readonly string[]
+}
+
+export interface StructuredQualifiedSegments {
+    readonly dotComponents: readonly SymbolPathSegment[]
+    readonly slashComponents: readonly SymbolPathSegment[]
+}
+
+export interface PhysicalSymbolNode {
+    readonly symbol: DocumentSymbol
+    readonly overloadIndex?: number
+    readonly isPrototype: boolean
+    readonly children: readonly PhysicalSymbolNode[]
+}
+
+export const CLASS_MEMBER_KINDS = new Set<SymbolKind>([
     SymbolKind.Method,
     SymbolKind.Constructor,
     SymbolKind.Property,
@@ -43,7 +50,7 @@ const CLASS_MEMBER_KINDS = new Set<SymbolKind>([
     SymbolKind.Constant
 ])
 
-const CALLABLE_KINDS = new Set<SymbolKind>([
+export const CALLABLE_KINDS = new Set<SymbolKind>([
     SymbolKind.Function,
     SymbolKind.Method,
     SymbolKind.Constructor
@@ -104,23 +111,14 @@ export function parseMatlabPathContext (uriOrFsPath: string): MatlabPathContext 
     }
 }
 
-interface InternalSymbolNode {
+interface RawPhysicalNode {
     readonly symbol: DocumentSymbol
     readonly isPrototype: boolean
-    readonly hasConcreteSibling: boolean
-    readonly children: InternalSymbolNode[]
+    readonly children: RawPhysicalNode[]
 }
 
-function getFunctionScopeOwnerUri (fnScope: MatlabFunctionScopeInfo): string {
-    let parent = fnScope.parentScope
-    while (!(parent instanceof MatlabGlobalScopeInfo)) {
-        parent = parent.parentScope
-    }
-    return parent.codeInfo.uri
-}
-
-function createFunctionSymbolNode (functionScopeInfo: MatlabFunctionScopeInfo): InternalSymbolNode {
-    const childNodes: InternalSymbolNode[] = []
+function createFunctionSymbolNode (functionScopeInfo: MatlabFunctionScopeInfo): RawPhysicalNode {
+    const childNodes: RawPhysicalNode[] = []
     functionScopeInfo.functionScopes.forEach(functionInfo => {
         if (functionInfo.functionScopeInfo != null) {
             childNodes.push(createFunctionSymbolNode(functionInfo.functionScopeInfo))
@@ -138,27 +136,54 @@ function createFunctionSymbolNode (functionScopeInfo: MatlabFunctionScopeInfo): 
     return {
         symbol,
         isPrototype: false,
-        hasConcreteSibling: false,
         children: childNodes
     }
 }
 
-function buildInternalSymbolTree (
+function assignOverloadIndices (rawNodes: readonly RawPhysicalNode[]): PhysicalSymbolNode[] {
+    const counts = new Map<string, number>()
+    for (const node of rawNodes) {
+        counts.set(node.symbol.name, (counts.get(node.symbol.name) ?? 0) + 1)
+    }
+    const seen = new Map<string, number>()
+    return rawNodes.map(node => {
+        const total = counts.get(node.symbol.name) ?? 0
+        let overloadIndex: number | undefined
+        if (total > 1) {
+            overloadIndex = seen.get(node.symbol.name) ?? 0
+            seen.set(node.symbol.name, overloadIndex + 1)
+        }
+        return {
+            symbol: node.symbol,
+            ...(overloadIndex != null ? { overloadIndex } : {}),
+            isPrototype: node.isPrototype,
+            children: assignOverloadIndices(node.children)
+        }
+    })
+}
+
+/**
+ * Builds the physical, file-local hierarchical symbol tree for a single indexed MATLAB file,
+ * assigning 0-based `overloadIndex` values only when lexical siblings share the same name.
+ *
+ * Strictly reflects declarations physically present in `codeInfo.uri` without pulling
+ * unfiltered cross-file links from shared `MatlabClassInfo` aggregates.
+ */
+export function buildPhysicalFileSymbolTree (
     codeInfo: MatlabCodeInfo,
     sourceIndex: SourceIndex | null = null
-): InternalSymbolNode[] {
-    const roots: InternalSymbolNode[] = []
+): PhysicalSymbolNode[] {
+    const roots: RawPhysicalNode[] = []
 
     const classdef: MatlabClassdefInfo | undefined = codeInfo.globalScopeInfo.classScope?.classdefInfo
     if (classdef != null) {
-        const childNodes: InternalSymbolNode[] = []
+        const childNodes: RawPhysicalNode[] = []
         const classInfo = classdef.classInfo
 
         classInfo.enumerations.forEach(enumInfo => {
             childNodes.push({
                 symbol: DocumentSymbol.create(enumInfo.name, undefined, SymbolKind.EnumMember, enumInfo.range, enumInfo.range),
                 isPrototype: false,
-                hasConcreteSibling: false,
                 children: []
             })
         })
@@ -166,7 +191,6 @@ function buildInternalSymbolTree (
             childNodes.push({
                 symbol: DocumentSymbol.create(propInfo.name, undefined, SymbolKind.Property, propInfo.range, propInfo.range),
                 isPrototype: false,
-                hasConcreteSibling: false,
                 children: []
             })
         })
@@ -175,7 +199,6 @@ function buildInternalSymbolTree (
                 childNodes.push({
                     symbol: DocumentSymbol.create(eventInfo.name, undefined, SymbolKind.Event, eventInfo.range, eventInfo.range),
                     isPrototype: false,
-                    hasConcreteSibling: false,
                     children: []
                 })
             })
@@ -191,9 +214,6 @@ function buildInternalSymbolTree (
                 canonicalFileKey(functionInfo.prototypeDeclaration.uri) === fileKey
             ) {
                 const proto = functionInfo.prototypeDeclaration
-                const hasConcreteSibling =
-                    functionScopeInfo != null &&
-                    canonicalFileKey(getFunctionScopeOwnerUri(functionScopeInfo)) !== fileKey
                 childNodes.push({
                     symbol: DocumentSymbol.create(
                         proto.declarationNameId.name,
@@ -203,7 +223,6 @@ function buildInternalSymbolTree (
                         proto.declarationNameId.range
                     ),
                     isPrototype: true,
-                    hasConcreteSibling,
                     children: []
                 })
             }
@@ -219,7 +238,6 @@ function buildInternalSymbolTree (
                 childNodes.map(c => c.symbol)
             ),
             isPrototype: false,
-            hasConcreteSibling: false,
             children: childNodes
         })
     }
@@ -241,18 +259,17 @@ function buildInternalSymbolTree (
                     sectionInfo.range
                 ),
                 isPrototype: false,
-                hasConcreteSibling: false,
                 children: []
             })
         }
     })
 
-    return roots
+    return assignOverloadIndices(roots)
 }
 
 /**
- * Shared hierarchical document symbol builder used by both `textDocument/documentSymbol`
- * and workspace symbol indexing (`workspace/symbol`, `matlab/workspaceSymbolsWithStatus`).
+ * Shared hierarchical document symbol builder used by `textDocument/documentSymbol`
+ * and `MatlabSymbolCatalog`.
  *
  * Guarantees zero drift on class-block pseudo-symbol exclusion, `SymbolKind.Event`
  * declarations, nested functions, `get.`/`set.` accessors, and `@Class` prototypes.
@@ -261,86 +278,148 @@ export function createHierarchicalDocumentSymbols (
     codeInfo: MatlabCodeInfo,
     sourceIndex: SourceIndex | null = null
 ): DocumentSymbol[] {
-    return buildInternalSymbolTree(codeInfo, sourceIndex).map(node => node.symbol)
+    return buildPhysicalFileSymbolTree(codeInfo, sourceIndex).map(node => node.symbol)
 }
 
-function computeQualifiedNameFromChain (
+export function formatPathSegment (seg: SymbolPathSegment): string {
+    return seg.overloadIndex != null ? `${seg.name}[${seg.overloadIndex}]` : seg.name
+}
+
+export function formatNamePathSegments (segments: readonly SymbolPathSegment[]): string {
+    return segments.map(formatPathSegment).join('/')
+}
+
+function nodeToSegment (node: PhysicalSymbolNode): SymbolPathSegment {
+    return node.overloadIndex != null
+        ? { name: node.symbol.name, overloadIndex: node.overloadIndex }
+        : { name: node.symbol.name }
+}
+
+/**
+ * Computes structured MATLAB qualified segments (`dotComponents` + `slashComponents`)
+ * from a file's path context and a lexical symbol chain, preserving opaque dotted names
+ * such as `get.Prop`, `set.Prop`, and converter methods (`pkg.Type`).
+ */
+export function computeQualifiedSegmentsFromChain (
     ctx: MatlabPathContext,
-    chain: readonly DocumentSymbol[]
-): string | undefined {
+    chain: readonly PhysicalSymbolNode[]
+): StructuredQualifiedSegments | undefined {
     if (ctx.isPrivate || chain.length === 0) {
         return undefined
     }
-    const leaf = chain[chain.length - 1]
-    if (leaf.kind === SymbolKind.Module || leaf.kind === SymbolKind.File || leaf.kind === SymbolKind.Package) {
+    const leaf = chain[chain.length - 1].symbol
+    if (
+        leaf.kind === SymbolKind.Module ||
+        leaf.kind === SymbolKind.File ||
+        leaf.kind === SymbolKind.Package ||
+        leaf.kind === SymbolKind.Namespace
+    ) {
         return undefined
     }
 
-    const top = chain[0]
-    const pkgPrefix = ctx.packageParts.length > 0 ? `${ctx.packageParts.join('.')}.` : ''
+    const topNode = chain[0]
+    const top = topNode.symbol
+    const pkgComps: SymbolPathSegment[] = ctx.packageParts.map(name => ({ name }))
 
     // Case 1: Top-level classdef
     if (top.kind === SymbolKind.Class) {
-        const classQual = `${pkgPrefix}${top.name}`
+        const classDot: SymbolPathSegment[] = [...pkgComps, nodeToSegment(topNode)]
         if (chain.length === 1) {
-            return classQual
+            return { dotComponents: classDot, slashComponents: [] }
         }
-        const member = chain[1]
-        if (CLASS_MEMBER_KINDS.has(member.kind)) {
-            const memberQual = `${classQual}.${member.name}`
+        const memberNode = chain[1]
+        if (CLASS_MEMBER_KINDS.has(memberNode.symbol.kind)) {
+            const memberDot: SymbolPathSegment[] = [...classDot, nodeToSegment(memberNode)]
             if (chain.length === 2) {
-                return memberQual
+                return { dotComponents: memberDot, slashComponents: [] }
             }
-            return `${memberQual}/${chain.slice(2).map(c => c.name).join('/')}`
+            return {
+                dotComponents: memberDot,
+                slashComponents: chain.slice(2).map(nodeToSegment)
+            }
         }
-        return `${classQual}/${chain.slice(1).map(c => c.name).join('/')}`
+        return {
+            dotComponents: classDot,
+            slashComponents: chain.slice(1).map(nodeToSegment)
+        }
     }
 
     // Case 2: External `@Class/method.m` file
     if (ctx.classFolder != null && !ctx.isClassdefFile) {
-        const classQual = `${pkgPrefix}${ctx.classFolder}`
+        const classDot: SymbolPathSegment[] = [...pkgComps, { name: ctx.classFolder }]
         if (CALLABLE_KINDS.has(top.kind) && top.name === ctx.fileStem) {
-            const methodQual = `${classQual}.${top.name}`
+            const methodDot: SymbolPathSegment[] = [...classDot, nodeToSegment(topNode)]
             if (chain.length === 1) {
-                return methodQual
+                return { dotComponents: methodDot, slashComponents: [] }
             }
-            return `${methodQual}/${chain.slice(1).map(c => c.name).join('/')}`
+            return {
+                dotComponents: methodDot,
+                slashComponents: chain.slice(1).map(nodeToSegment)
+            }
         }
         if (CALLABLE_KINDS.has(top.kind)) {
-            return `${classQual}.${ctx.fileStem}/${chain.map(c => c.name).join('/')}`
+            return {
+                dotComponents: [...classDot, { name: ctx.fileStem }],
+                slashComponents: chain.map(nodeToSegment)
+            }
         }
         return undefined
     }
 
-    // Case 3: Top-level function (primary function or file-local helper)
+    // Case 3: Top-level callable (primary function or file-local helper)
     if (CALLABLE_KINDS.has(top.kind)) {
         const hasNamespace = ctx.packageParts.length > 0 || ctx.classFolder != null
         if (!hasNamespace) {
             return undefined
         }
         if (top.name === ctx.fileStem) {
-            const primaryQual = `${pkgPrefix}${top.name}`
+            const primaryDot: SymbolPathSegment[] = [...pkgComps, nodeToSegment(topNode)]
             if (chain.length === 1) {
-                return primaryQual
+                return { dotComponents: primaryDot, slashComponents: [] }
             }
-            return `${primaryQual}/${chain.slice(1).map(c => c.name).join('/')}`
+            return {
+                dotComponents: primaryDot,
+                slashComponents: chain.slice(1).map(nodeToSegment)
+            }
         }
         const ownerStem = ctx.isClassdefFile && ctx.classFolder != null ? ctx.classFolder : ctx.fileStem
-        const ownerQual = `${pkgPrefix}${ownerStem}`
-        return `${ownerQual}/${chain.map(c => c.name).join('/')}`
+        return {
+            dotComponents: [...pkgComps, { name: ownerStem }],
+            slashComponents: chain.map(nodeToSegment)
+        }
     }
 
     return undefined
 }
 
-function computeContainerNameFromChain (
+export function toWireQualifiedSegments (
+    segments: StructuredQualifiedSegments
+): SymbolQualifiedSegmentsWire {
+    return {
+        dotComponents: segments.dotComponents.map(c => c.name),
+        slashComponents: segments.slashComponents.map(c => c.name)
+    }
+}
+
+export function formatQualifiedSegments (segments: StructuredQualifiedSegments): string {
+    const dotPart = segments.dotComponents.map(c => c.name).join('.')
+    if (segments.slashComponents.length === 0) {
+        return dotPart
+    }
+    const slashPart = segments.slashComponents.map(c => c.name).join('/')
+    return `${dotPart}/${slashPart}`
+}
+
+export function computeContainerNameFromChain (
     ctx: MatlabPathContext,
-    chain: readonly DocumentSymbol[]
+    chain: readonly PhysicalSymbolNode[]
 ): string {
     if (chain.length > 1) {
         const parentChain = chain.slice(0, -1)
-        const parentQual = computeQualifiedNameFromChain(ctx, parentChain)
-        return parentQual ?? parentChain.map(c => c.name).join('/')
+        const parentSegs = computeQualifiedSegmentsFromChain(ctx, parentChain)
+        return parentSegs != null
+            ? formatQualifiedSegments(parentSegs)
+            : parentChain.map(c => c.symbol.name).join('/')
     }
     if (ctx.isPrivate) {
         return 'private'
@@ -351,48 +430,4 @@ function computeContainerNameFromChain (
             : ctx.classFolder
     }
     return ctx.packageParts.join('.')
-}
-
-/**
- * Flattens a single indexed MATLAB file's shared hierarchical symbol tree into
- * `MatlabWorkspaceSymbolEntry` entries with package/class qualification metadata.
- */
-export function collectWorkspaceSymbolEntriesForFile (
-    codeInfo: MatlabCodeInfo,
-    sourceIndex: SourceIndex | null = null
-): MatlabWorkspaceSymbolEntry[] {
-    const ctx = parseMatlabPathContext(codeInfo.uri)
-    const tree = buildInternalSymbolTree(codeInfo, sourceIndex)
-    const entries: MatlabWorkspaceSymbolEntry[] = []
-
-    const visit = (node: InternalSymbolNode, ancestors: readonly DocumentSymbol[]): void => {
-        const chain = [...ancestors, node.symbol]
-        const namePath = chain.map(s => s.name).join('/')
-        const qualifiedName = computeQualifiedNameFromChain(ctx, chain)
-        const containerName = computeContainerNameFromChain(ctx, chain)
-
-        entries.push({
-            uri: codeInfo.uri,
-            name: node.symbol.name,
-            namePath,
-            ...(qualifiedName != null ? { qualifiedName } : {}),
-            containerName,
-            kind: node.symbol.kind,
-            range: node.symbol.range,
-            selectionRange: node.symbol.selectionRange,
-            isPrototype: node.isPrototype,
-            hasConcreteSibling: node.hasConcreteSibling,
-            isPrivateFolder: ctx.isPrivate
-        })
-
-        for (const child of node.children) {
-            visit(child, chain)
-        }
-    }
-
-    for (const root of tree) {
-        visit(root, [])
-    }
-
-    return entries
 }

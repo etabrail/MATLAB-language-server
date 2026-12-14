@@ -1,0 +1,819 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import assert from 'assert'
+import { SymbolKind } from 'vscode-languageserver'
+
+import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
+import MatlabSymbolCatalog, { CatalogSymbolRecord, SymbolQueryResult } from '../../src/indexing/MatlabSymbolCatalog'
+import { canonicalFileKey } from '../../src/utils/CanonicalUriUtils'
+
+type RangeTuple = [startLine: number, startCharacter: number, endLine: number, endCharacter: number]
+type RawFunctionInfo = CodeInfo['globalScope']['functionScopes'][number]
+
+function createRawFunction (
+    name: string,
+    nameRange: RangeTuple,
+    functionRange: RangeTuple,
+    options: {
+        isPublic?: boolean
+        isPrototype?: boolean
+        nestedScopes?: RawFunctionInfo[]
+    } = {}
+): RawFunctionInfo {
+    return {
+        declarationNameId: { name, range: nameRange },
+        range: functionRange,
+        isPublic: options.isPublic ?? true,
+        isPrototype: options.isPrototype ?? false,
+        isConstructor: false,
+        isStaticMethod: false,
+        variableDefinitions: [],
+        variableReferences: [],
+        functionOrUnboundReferences: [],
+        globals: [],
+        nestedScopes: options.nestedScopes ?? [],
+        inputArgs: [],
+        outputArgs: [],
+        argumentsBlocks: []
+    }
+}
+
+function createCodeInfo (
+    overrides: Partial<CodeInfo> = {},
+    functionScopes: RawFunctionInfo[] = []
+): CodeInfo {
+    return {
+        package: '',
+        sections: [],
+        classReferences: [],
+        conditionalBlocks: [],
+        hasClassInfo: false,
+        ...overrides,
+        globalScope: {
+            variableDefinitions: [],
+            variableReferences: [],
+            functionOrUnboundReferences: [],
+            globals: [],
+            functionScopes,
+            ...(overrides.globalScope ?? {})
+        }
+    }
+}
+
+function assertReferentialClosure (result: SymbolQueryResult): void {
+    const byId = new Map<string, CatalogSymbolRecord>(result.symbols.map(s => [s.id, s]))
+    const sourceKeys = new Set(result.sources.map(s => canonicalFileKey(s.uri)))
+    const symbolKeys = new Set(result.symbols.map(s => canonicalFileKey(s.uri)))
+
+    assert.strictEqual(sourceKeys.size, result.sources.length, 'Expected unique URIs in sources')
+    assert.deepStrictEqual(sourceKeys, symbolKeys, 'Expected sources to match emitted symbol URIs 1-to-1')
+
+    for (const rootId of result.matchedRootIds) {
+        assert.ok(byId.has(rootId), `matchedRootId ${rootId} missing from symbols`)
+    }
+    for (const sym of result.symbols) {
+        if (sym.lexicalParentId !== undefined) {
+            assert.ok(byId.has(sym.lexicalParentId), `lexicalParentId ${sym.lexicalParentId} missing`)
+        }
+        if (sym.lexicalChildIds !== undefined) {
+            for (const cid of sym.lexicalChildIds) {
+                assert.ok(byId.has(cid), `lexicalChildId ${cid} missing`)
+            }
+        }
+        if (sym.logicalOwnerId !== undefined) {
+            assert.ok(byId.has(sym.logicalOwnerId), `logicalOwnerId ${sym.logicalOwnerId} missing`)
+        }
+        if (sym.logicalMemberIds !== undefined) {
+            for (const mid of sym.logicalMemberIds) {
+                assert.ok(byId.has(mid), `logicalMemberId ${mid} missing`)
+            }
+        }
+        if (sym.implementationId !== undefined) {
+            assert.ok(byId.has(sym.implementationId), `implementationId ${sym.implementationId} missing`)
+        }
+        if (sym.prototypeId !== undefined) {
+            assert.ok(byId.has(sym.prototypeId), `prototypeId ${sym.prototypeId} missing`)
+        }
+    }
+}
+
+describe('MatlabSymbolCatalog', () => {
+    let fileInfoIndex: FileInfoIndex
+    let eligibleKeys: Set<string>
+
+    const COMPILE_URI = 'file:///repo/src/+aa/+scenario/compile.m'
+    const CODEC_URI = 'file:///repo/tests/+testutil/typedJsonCodec.m'
+    const WIDGET_CLASS_URI = 'file:///repo/src/+pkg/@Widget/Widget.m'
+    const WIDGET_HELPER_URI = 'file:///repo/src/+pkg/@Widget/helper.m'
+    const WIDGET_UNPROTO_URI = 'file:///repo/src/+pkg/@Widget/unprototyped.m'
+    const WIDGET_IGNORED_URI = 'file:///repo/src/+pkg/@Widget/ignoredSibling.m'
+    const WIDGET_ALT_CLASS_URI = 'file:///repo/alt/+pkg/@Widget/Widget.m'
+    const WIDGET_ALT_HELPER_URI = 'file:///repo/alt/+pkg/@Widget/helper.m'
+    const PKG_PRIVATE_URI = 'file:///repo/src/+pkg/private/secret.m'
+    const CLASS_PRIVATE_URI = 'file:///repo/src/+pkg/@Widget/private/internalOp.m'
+    const OVERLOAD_URI = 'file:///repo/src/overloads.m'
+
+    function populateFixture (): void {
+        // 1. +aa/+scenario/compile.m
+        fileInfoIndex.parseAndStoreCodeInfo(
+            COMPILE_URI,
+            createCodeInfo({ package: 'aa.scenario' }, [
+                createRawFunction('compile', [0, 9, 0, 16], [0, 0, 10, 3], {
+                    isPublic: true,
+                    nestedScopes: [
+                        createRawFunction('inner', [3, 13, 3, 18], [3, 4, 5, 7], { isPublic: false })
+                    ]
+                }),
+                createRawFunction('buildResult', [12, 9, 12, 20], [12, 0, 16, 3], { isPublic: false })
+            ])
+        )
+
+        // 2. +testutil/typedJsonCodec.m
+        fileInfoIndex.parseAndStoreCodeInfo(
+            CODEC_URI,
+            createCodeInfo({
+                package: 'testutil',
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    classScope: {
+                        declarationNameId: { name: 'typedJsonCodec', range: [0, 9, 0, 23] },
+                        range: [0, 0, 40, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [2, 4, 38, 7] }],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            createRawFunction('encode', [4, 17, 4, 23], [4, 8, 20, 11], { isPublic: true })
+                        ]
+                    },
+                    functionScopes: [
+                        createRawFunction('encodeStruct', [45, 9, 45, 21], [45, 0, 55, 3], { isPublic: false })
+                    ]
+                }
+            })
+        )
+
+        // 3. +pkg/@Widget/Widget.m (including prototype for ignoredSibling + helper + unlinkedProto)
+        const widgetSrc = [
+            'classdef Widget',
+            '    properties',
+            '        Prop',
+            '    end',
+            '    events',
+            '        Changed',
+            '    end',
+            '    methods',
+            '        function v = get.Prop(obj)',
+            '            v = obj.Prop;',
+            '        end',
+            '        function set.Prop(obj, v)',
+            '            obj.Prop = v;',
+            '        end',
+            '        function out = pkg.Type(obj)',
+            '            out = obj;',
+            '        end',
+            '        out = helper(obj)',
+            '        out = ignoredSibling(obj)',
+            '        out = unlinkedProto(obj)',
+            '    end',
+            'end'
+        ].join('\n')
+        fileInfoIndex.parseAndStoreCodeInfo(
+            WIDGET_CLASS_URI,
+            createCodeInfo({
+                package: 'pkg',
+                hasClassInfo: true,
+                classDefFolder: 'file:///repo/src/+pkg/@Widget',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    classScope: {
+                        declarationNameId: { name: 'Widget', range: [0, 9, 0, 15] },
+                        range: [0, 0, 21, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [{ name: 'properties', range: [1, 4, 3, 7] }],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [7, 4, 20, 7] }],
+                        eventsBlocks: [{ name: 'events', range: [4, 4, 6, 7] }],
+                        properties: [{ name: 'Prop', range: [2, 8, 2, 12], isPublic: true }],
+                        enumerations: [],
+                        nestedScopes: [
+                            createRawFunction('get.Prop', [8, 21, 8, 29], [8, 8, 10, 11], { isPublic: true }),
+                            createRawFunction('set.Prop', [11, 17, 11, 25], [11, 8, 13, 11], { isPublic: true }),
+                            createRawFunction('pkg.Type', [14, 23, 14, 31], [14, 8, 16, 11], { isPublic: true }),
+                            createRawFunction('helper', [17, 14, 17, 20], [17, 8, 17, 25], {
+                                isPublic: true,
+                                isPrototype: true
+                            }),
+                            createRawFunction('ignoredSibling', [18, 14, 18, 28], [18, 8, 18, 33], {
+                                isPublic: true,
+                                isPrototype: true
+                            }),
+                            createRawFunction('unlinkedProto', [19, 14, 19, 27], [19, 8, 19, 32], {
+                                isPublic: true,
+                                isPrototype: true
+                            })
+                        ]
+                    },
+                    functionScopes: []
+                }
+            }),
+            widgetSrc
+        )
+
+        // 4. +pkg/@Widget/helper.m
+        fileInfoIndex.parseAndStoreCodeInfo(
+            WIDGET_HELPER_URI,
+            createCodeInfo({
+                package: 'pkg',
+                hasClassInfo: true,
+                classDefFolder: 'file:///repo/src/+pkg/@Widget'
+            }, [
+                createRawFunction('helper', [0, 15, 0, 21], [0, 0, 4, 3], { isPublic: true }),
+                createRawFunction('localHelper', [6, 9, 6, 20], [6, 0, 8, 3], { isPublic: false })
+            ])
+        )
+
+        // 5. +pkg/@Widget/unprototyped.m
+        fileInfoIndex.parseAndStoreCodeInfo(
+            WIDGET_UNPROTO_URI,
+            createCodeInfo({
+                package: 'pkg',
+                hasClassInfo: true,
+                classDefFolder: 'file:///repo/src/+pkg/@Widget'
+            }, [
+                createRawFunction('unprototyped', [0, 15, 0, 27], [0, 0, 3, 3], { isPublic: true })
+            ])
+        )
+
+        // 6. +pkg/@Widget/ignoredSibling.m: present in FileInfoIndex (and thus MatlabClassInfo!)
+        //    but intentionally NOT added to eligibleKeys.
+        fileInfoIndex.parseAndStoreCodeInfo(
+            WIDGET_IGNORED_URI,
+            createCodeInfo({
+                package: 'pkg',
+                hasClassInfo: true,
+                classDefFolder: 'file:///repo/src/+pkg/@Widget'
+            }, [
+                createRawFunction('ignoredSibling', [0, 15, 0, 29], [0, 0, 3, 3], { isPublic: true })
+            ])
+        )
+
+        // 7. Duplicate qualified name in alt/+pkg/@Widget
+        fileInfoIndex.parseAndStoreCodeInfo(
+            WIDGET_ALT_CLASS_URI,
+            createCodeInfo({
+                package: 'pkg',
+                hasClassInfo: true,
+                classDefFolder: 'file:///repo/alt/+pkg/@Widget',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    classScope: {
+                        declarationNameId: { name: 'Widget', range: [0, 9, 0, 15] },
+                        range: [0, 0, 6, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 5, 7] }],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            createRawFunction('helper', [2, 14, 2, 20], [2, 8, 2, 25], {
+                                isPublic: true,
+                                isPrototype: true
+                            })
+                        ]
+                    },
+                    functionScopes: []
+                }
+            })
+        )
+        fileInfoIndex.parseAndStoreCodeInfo(
+            WIDGET_ALT_HELPER_URI,
+            createCodeInfo({
+                package: 'pkg',
+                hasClassInfo: true,
+                classDefFolder: 'file:///repo/alt/+pkg/@Widget'
+            }, [
+                createRawFunction('helper', [0, 15, 0, 21], [0, 0, 3, 3], { isPublic: true })
+            ])
+        )
+
+        // 8. private/ folders
+        fileInfoIndex.parseAndStoreCodeInfo(
+            PKG_PRIVATE_URI,
+            createCodeInfo({ package: 'pkg' }, [
+                createRawFunction('secret', [0, 9, 0, 15], [0, 0, 2, 3], { isPublic: false })
+            ])
+        )
+        fileInfoIndex.parseAndStoreCodeInfo(
+            CLASS_PRIVATE_URI,
+            createCodeInfo({ package: 'pkg' }, [
+                createRawFunction('internalOp', [0, 9, 0, 19], [0, 0, 2, 3], { isPublic: false })
+            ])
+        )
+
+        // 9. Duplicate sibling names (function + explicit section) for overloadIndex testing
+        fileInfoIndex.parseAndStoreCodeInfo(
+            OVERLOAD_URI,
+            createCodeInfo({
+                sections: [
+                    { name: 'dup', range: [4, 0, 6, 3], isExplicit: true }
+                ]
+            }, [
+                createRawFunction('dup', [0, 9, 0, 12], [0, 0, 2, 3], { isPublic: true })
+            ])
+        )
+
+        eligibleKeys = new Set([
+            canonicalFileKey(COMPILE_URI),
+            canonicalFileKey(CODEC_URI),
+            canonicalFileKey(WIDGET_CLASS_URI),
+            canonicalFileKey(WIDGET_HELPER_URI),
+            canonicalFileKey(WIDGET_UNPROTO_URI),
+            canonicalFileKey(WIDGET_ALT_CLASS_URI),
+            canonicalFileKey(WIDGET_ALT_HELPER_URI),
+            canonicalFileKey(PKG_PRIVATE_URI),
+            canonicalFileKey(CLASS_PRIVATE_URI),
+            canonicalFileKey(OVERLOAD_URI)
+        ])
+    }
+
+    function buildCatalog (): MatlabSymbolCatalog {
+        return MatlabSymbolCatalog.build({
+            eligibleKeys,
+            failedFiles: [],
+            skippedFiles: [],
+            fileInfoIndex
+        })
+    }
+
+    beforeEach(() => {
+        fileInfoIndex = new FileInfoIndex()
+        eligibleKeys = new Set()
+        populateFixture()
+    })
+
+    it('computes qualifiedName, structured qualifiedSegments, and private folder semantics accurately', () => {
+        const catalog = buildCatalog()
+        const res = catalog.query({
+            scopeKind: 'workspace',
+            view: 'physical',
+            selector: { kind: 'all' },
+            depth: 0
+        })
+        assert.strictEqual(res.status, 'complete')
+        assertReferentialClosure(res)
+
+        const byUriAndPath = new Map(res.symbols.map(s => [`${canonicalFileKey(s.uri)}#${s.namePath}`, s]))
+
+        const compileSym = byUriAndPath.get(`${canonicalFileKey(COMPILE_URI)}#compile`)
+        assert.strictEqual(compileSym?.qualifiedName, 'aa.scenario.compile')
+        assert.deepStrictEqual(compileSym?.qualifiedSegments, {
+            dotComponents: ['aa', 'scenario', 'compile'],
+            slashComponents: []
+        })
+
+        const innerSym = byUriAndPath.get(`${canonicalFileKey(COMPILE_URI)}#compile/inner`)
+        assert.strictEqual(innerSym?.qualifiedName, 'aa.scenario.compile/inner')
+        assert.deepStrictEqual(innerSym?.qualifiedSegments, {
+            dotComponents: ['aa', 'scenario', 'compile'],
+            slashComponents: ['inner']
+        })
+
+        const buildResultSym = byUriAndPath.get(`${canonicalFileKey(COMPILE_URI)}#buildResult`)
+        assert.strictEqual(buildResultSym?.qualifiedName, 'aa.scenario.compile/buildResult')
+        assert.deepStrictEqual(buildResultSym?.qualifiedSegments, {
+            dotComponents: ['aa', 'scenario', 'compile'],
+            slashComponents: ['buildResult']
+        })
+
+        assert.strictEqual(byUriAndPath.get(`${canonicalFileKey(CODEC_URI)}#typedJsonCodec`)?.qualifiedName, 'testutil.typedJsonCodec')
+        assert.strictEqual(byUriAndPath.get(`${canonicalFileKey(CODEC_URI)}#typedJsonCodec/encode`)?.qualifiedName, 'testutil.typedJsonCodec.encode')
+        assert.strictEqual(byUriAndPath.get(`${canonicalFileKey(CODEC_URI)}#encodeStruct`)?.qualifiedName, 'testutil.typedJsonCodec/encodeStruct')
+
+        // Opaque dotted names stay single namespace components
+        const getPropSym = byUriAndPath.get(`${canonicalFileKey(WIDGET_CLASS_URI)}#Widget/get.Prop`)
+        assert.strictEqual(getPropSym?.qualifiedName, 'pkg.Widget.get.Prop')
+        assert.deepStrictEqual(getPropSym?.qualifiedSegments, {
+            dotComponents: ['pkg', 'Widget', 'get.Prop'],
+            slashComponents: []
+        })
+        const setPropSym = byUriAndPath.get(`${canonicalFileKey(WIDGET_CLASS_URI)}#Widget/set.Prop`)
+        assert.strictEqual(setPropSym?.qualifiedName, 'pkg.Widget.set.Prop')
+        const convSym = byUriAndPath.get(`${canonicalFileKey(WIDGET_CLASS_URI)}#Widget/pkg.Type`)
+        assert.strictEqual(convSym?.qualifiedName, 'pkg.Widget.pkg.Type')
+        assert.deepStrictEqual(convSym?.qualifiedSegments, {
+            dotComponents: ['pkg', 'Widget', 'pkg.Type'],
+            slashComponents: []
+        })
+
+        // Local helper inside external @Class method file stays a local helper, not a class member
+        const localHelperSym = byUriAndPath.get(`${canonicalFileKey(WIDGET_HELPER_URI)}#localHelper`)
+        assert.strictEqual(localHelperSym?.qualifiedName, 'pkg.Widget.helper/localHelper')
+        assert.strictEqual(localHelperSym?.logicalOwnerId, undefined)
+
+        // Private folders omit qualifiedName & qualifiedSegments
+        const pkgPrivate = byUriAndPath.get(`${canonicalFileKey(PKG_PRIVATE_URI)}#secret`)
+        assert.strictEqual(pkgPrivate?.qualifiedName, undefined)
+        assert.strictEqual(pkgPrivate?.qualifiedSegments, undefined)
+        assert.strictEqual(pkgPrivate?.isPrivateFolder, true)
+        const classPrivate = byUriAndPath.get(`${canonicalFileKey(CLASS_PRIVATE_URI)}#internalOp`)
+        assert.strictEqual(classPrivate?.qualifiedName, undefined)
+        assert.strictEqual(classPrivate?.isPrivateFolder, true)
+    })
+
+    it('links @Class logical ownership and prototype <-> implementation strictly over eligible files', () => {
+        const catalog = buildCatalog()
+        const res = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: { kind: 'qualifiedName', qualifiedPath: 'pkg.Widget', matchMode: 'exact' },
+            depth: 1
+        })
+        assert.strictEqual(res.status, 'complete')
+        assertReferentialClosure(res)
+
+        // Two distinct pkg.Widget classes (src and alt)
+        assert.strictEqual(res.matchedRootIds.length, 2)
+        const byId = new Map(res.symbols.map(s => [s.id, s]))
+
+        const srcWidget = res.matchedRootIds
+            .map(id => byId.get(id)!)
+            .find(s => canonicalFileKey(s.uri) === canonicalFileKey(WIDGET_CLASS_URI))
+        assert.ok(srcWidget != null)
+        assert.ok(srcWidget.logicalMemberIds != null)
+
+        const memberRecords = srcWidget.logicalMemberIds.map(id => byId.get(id)!)
+        const memberKey = (s: CatalogSymbolRecord): string => `${s.name}:${s.role}:${canonicalFileKey(s.uri)}`
+        const memberKeys = memberRecords.map(memberKey)
+
+        // helper: concrete external implementation replaces prototype in logical view
+        assert.ok(memberKeys.includes(`helper:implementation:${canonicalFileKey(WIDGET_HELPER_URI)}`))
+        assert.ok(!memberKeys.includes(`helper:prototype:${canonicalFileKey(WIDGET_CLASS_URI)}`))
+
+        // unprototyped: external concrete method appears as logical member
+        assert.ok(memberKeys.includes(`unprototyped:implementation:${canonicalFileKey(WIDGET_UNPROTO_URI)}`))
+
+        // localHelper inside helper.m must NOT be a logical member of Widget
+        assert.ok(!memberRecords.some(m => m.name === 'localHelper'))
+
+        // unlinkedProto: kept as prototype since no concrete sibling exists
+        assert.ok(memberKeys.includes(`unlinkedProto:prototype:${canonicalFileKey(WIDGET_CLASS_URI)}`))
+
+        // ignoredSibling: ignored file in FileInfoIndex MUST NOT leak into logicalMemberIds or implementationId!
+        const ignoredProto = memberRecords.find(m => m.name === 'ignoredSibling')
+        assert.ok(ignoredProto != null, 'Expected ignoredSibling prototype to remain unlinked')
+        assert.strictEqual(ignoredProto.role, 'prototype')
+        assert.strictEqual(ignoredProto.implementationId, undefined)
+        assert.ok(!res.symbols.some(s => canonicalFileKey(s.uri) === canonicalFileKey(WIDGET_IGNORED_URI)))
+
+        // helper implementation points back to its prototype, which is emitted for referential closure
+        const helperImpl = memberRecords.find(m => m.name === 'helper')!
+        assert.strictEqual(helperImpl.logicalOwnerId, srcWidget.id)
+        assert.strictEqual(helperImpl.namePath, 'helper')
+        assert.ok(helperImpl.prototypeId != null)
+        const helperProto = byId.get(helperImpl.prototypeId)!
+        assert.strictEqual(helperProto.role, 'prototype')
+        assert.strictEqual(helperProto.implementationId, helperImpl.id)
+        assert.strictEqual(canonicalFileKey(helperProto.uri), canonicalFileKey(WIDGET_CLASS_URI))
+
+        // Duplicate qualified names in src and alt must NOT cross-link or deduplicate
+        const altWidget = res.matchedRootIds
+            .map(id => byId.get(id)!)
+            .find(s => canonicalFileKey(s.uri) === canonicalFileKey(WIDGET_ALT_CLASS_URI))
+        assert.ok(altWidget != null)
+        assert.notStrictEqual(altWidget.id, srcWidget.id)
+        const altHelper = (altWidget.logicalMemberIds ?? []).map(id => byId.get(id)!).find(m => m.name === 'helper')!
+        assert.strictEqual(canonicalFileKey(altHelper.uri), canonicalFileKey(WIDGET_ALT_HELPER_URI))
+        assert.strictEqual(altHelper.logicalOwnerId, altWidget.id)
+        assert.notStrictEqual(altHelper.prototypeId, helperImpl.prototypeId)
+    })
+
+    it('matches exact, suffix, substring, and anchoredSubstring selectors and rejects legacy mixed dot/slash aliases', () => {
+        const catalog = buildCatalog()
+
+        // Exact qualifiedName matches
+        const qExact = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: { kind: 'qualifiedName', qualifiedPath: 'aa.scenario.compile', matchMode: 'exact' },
+            depth: 0
+        })
+        assert.strictEqual(qExact.matchedRootIds.length, 1)
+        assert.strictEqual(qExact.symbols.find(s => s.id === qExact.matchedRootIds[0])?.name, 'compile')
+
+        // Suffix qualifiedName matches
+        const qSuffix = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: { kind: 'qualifiedName', qualifiedPath: 'scenario.compile', matchMode: 'suffix' },
+            depth: 0
+        })
+        assert.strictEqual(qSuffix.matchedRootIds.length, 1)
+
+        // Substring on final segment (opaque dotted name 'get.Prop' matches 'get.' and 'Prop' suffix)
+        const qGetPrefix = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: { kind: 'qualifiedName', qualifiedPath: 'pkg.Widget.get.', matchMode: 'substring' },
+            depth: 0
+        })
+        assert.strictEqual(qGetPrefix.matchedRootIds.length, 1)
+        assert.strictEqual(qGetPrefix.symbols.find(s => s.id === qGetPrefix.matchedRootIds[0])?.name, 'get.Prop')
+
+        // Exact opaque dotted names: get.Prop, set.Prop, pkg.Type
+        for (const [qPath, expectedName] of [
+            ['pkg.Widget.get.Prop', 'get.Prop'],
+            ['pkg.Widget.set.Prop', 'set.Prop'],
+            ['pkg.Widget.pkg.Type', 'pkg.Type']
+        ] as const) {
+            const r = catalog.query({
+                scopeKind: 'workspace',
+                view: 'logical',
+                selector: { kind: 'qualifiedName', qualifiedPath: qPath, matchMode: 'exact' },
+                depth: 0
+            })
+            assert.strictEqual(r.matchedRootIds.length, 1, `Expected 1 match for ${qPath}`)
+            assert.strictEqual(r.symbols.find(s => s.id === r.matchedRootIds[0])?.name, expectedName)
+        }
+
+        // Strict '/' boundary: local helper matches with '/', NOT with '.'
+        const qLocal = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: {
+                kind: 'qualifiedName',
+                qualifiedPath: 'aa.scenario.compile',
+                localSegments: [{ name: 'buildResult' }],
+                matchMode: 'exact'
+            },
+            depth: 0
+        })
+        assert.strictEqual(qLocal.matchedRootIds.length, 1)
+        assert.strictEqual(qLocal.symbols.find(s => s.id === qLocal.matchedRootIds[0])?.name, 'buildResult')
+
+        const qWrongDotForLocal = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: { kind: 'qualifiedName', qualifiedPath: 'aa.scenario.compile.buildResult', matchMode: 'exact' },
+            depth: 0
+        })
+        assert.strictEqual(qWrongDotForLocal.matchedRootIds.length, 0)
+
+        // Legacy mixed dot/slash aliases MUST NOT match:
+        // 1. aa/scenario/compile
+        const legacySlashPkg = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: {
+                kind: 'namePath',
+                segments: [{ name: 'aa' }, { name: 'scenario' }, { name: 'compile' }],
+                matchMode: 'suffix'
+            },
+            depth: 0
+        })
+        assert.strictEqual(legacySlashPkg.matchedRootIds.length, 0)
+
+        // 2. testutil.typedJsonCodec/encode (encode is a class member, NOT a local function!)
+        const legacyMixedMember = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: {
+                kind: 'qualifiedName',
+                qualifiedPath: 'testutil.typedJsonCodec',
+                localSegments: [{ name: 'encode' }],
+                matchMode: 'suffix'
+            },
+            depth: 0
+        })
+        assert.strictEqual(legacyMixedMember.matchedRootIds.length, 0)
+
+        // 3. Widget/unprototyped (unprototyped is an external file-local path 'unprototyped', NOT lexically inside Widget)
+        const legacyWidgetSlash = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: {
+                kind: 'namePath',
+                segments: [{ name: 'Widget' }, { name: 'unprototyped' }],
+                matchMode: 'suffix'
+            },
+            depth: 0
+        })
+        assert.strictEqual(legacyWidgetSlash.matchedRootIds.length, 0)
+
+        // Logical workspace query for pkg.Widget.helper returns the two concrete implementations (not prototypes)
+        const qLogicalHelper = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: { kind: 'qualifiedName', qualifiedPath: 'pkg.Widget.helper', matchMode: 'exact' },
+            depth: 0
+        })
+        assert.strictEqual(qLogicalHelper.matchedRootIds.length, 2)
+        for (const id of qLogicalHelper.matchedRootIds) {
+            const sym = qLogicalHelper.symbols.find(s => s.id === id)!
+            assert.strictEqual(sym.role, 'implementation')
+        }
+
+        // Physical query for pkg.Widget.helper returns prototypes AND implementations
+        const qPhysicalHelper = catalog.query({
+            scopeKind: 'workspace',
+            view: 'physical',
+            selector: { kind: 'qualifiedName', qualifiedPath: 'pkg.Widget.helper', matchMode: 'exact' },
+            depth: 0
+        })
+        assert.strictEqual(qPhysicalHelper.matchedRootIds.length, 4)
+
+        // anchoredSubstring matches only from the start of the qualified path / root namePath
+        const qAnchoredSub = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: { kind: 'qualifiedName', qualifiedPath: 'scenario.comp', matchMode: 'anchoredSubstring' },
+            depth: 0
+        })
+        assert.strictEqual(qAnchoredSub.matchedRootIds.length, 0)
+        const qAnchoredSubOk = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: { kind: 'qualifiedName', qualifiedPath: 'aa.scenario.comp', matchMode: 'anchoredSubstring' },
+            depth: 0
+        })
+        assert.strictEqual(qAnchoredSubOk.matchedRootIds.length, 1)
+
+        // Case sensitivity: MATLAB symbols must match case-sensitively
+        const qWrongCase = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: { kind: 'qualifiedName', qualifiedPath: 'aa.scenario.COMPILE', matchMode: 'exact' },
+            depth: 0
+        })
+        assert.strictEqual(qWrongCase.matchedRootIds.length, 0)
+    })
+
+    it('counts matchedRootIds separately from expanded children, omits child lists on unexpanded nodes, and honors kind filters and overloadIndex', () => {
+        const catalog = buildCatalog()
+
+        // Depth 0: Widget is matched, logicalMemberIds omitted because not expanded
+        const depth0 = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: { kind: 'qualifiedName', qualifiedPath: 'pkg.Widget', matchMode: 'exact' },
+            depth: 0
+        })
+        assertReferentialClosure(depth0)
+        assert.strictEqual(depth0.matchedRootIds.length, 2)
+        for (const id of depth0.matchedRootIds) {
+            const sym = depth0.symbols.find(s => s.id === id)!
+            assert.strictEqual(sym.logicalMemberIds, undefined)
+            assert.strictEqual(sym.lexicalChildIds, undefined)
+        }
+
+        // Explicit empty includeKinds: [] matches nothing
+        const emptyInclude = catalog.query({
+            scopeKind: 'workspace',
+            view: 'physical',
+            selector: { kind: 'all' },
+            includeKinds: [],
+            depth: 0
+        })
+        assert.deepStrictEqual(emptyInclude.matchedRootIds, [])
+        assert.deepStrictEqual(emptyInclude.symbols, [])
+        assert.deepStrictEqual(emptyInclude.sources, [])
+
+        // excludeKinds takes precedence over includeKinds
+        const kindPrecedence = catalog.query({
+            scopeKind: 'workspace',
+            view: 'physical',
+            selector: { kind: 'all' },
+            includeKinds: [SymbolKind.Class, SymbolKind.Method],
+            excludeKinds: [SymbolKind.Method],
+            depth: 0
+        })
+        assert.ok(kindPrecedence.matchedRootIds.length > 0)
+        for (const id of kindPrecedence.matchedRootIds) {
+            assert.strictEqual(kindPrecedence.symbols.find(s => s.id === id)?.kind, SymbolKind.Class)
+        }
+
+        // Duplicate lexical sibling names get 0-based overloadIndex
+        const overload0 = catalog.query({
+            scopeKind: 'workspace',
+            view: 'physical',
+            selector: { kind: 'namePath', segments: [{ name: 'dup', overloadIndex: 0 }], matchMode: 'exact' },
+            depth: 0
+        })
+        assert.strictEqual(overload0.matchedRootIds.length, 1)
+        const dup0 = overload0.symbols.find(s => s.id === overload0.matchedRootIds[0])!
+        assert.strictEqual(dup0.overloadIndex, 0)
+        assert.strictEqual(dup0.namePath, 'dup[0]')
+
+        const overload1 = catalog.query({
+            scopeKind: 'workspace',
+            view: 'physical',
+            selector: { kind: 'namePath', segments: [{ name: 'dup', overloadIndex: 1 }], matchMode: 'exact' },
+            depth: 0
+        })
+        assert.strictEqual(overload1.matchedRootIds.length, 1)
+        const dup1 = overload1.symbols.find(s => s.id === overload1.matchedRootIds[0])!
+        assert.strictEqual(dup1.overloadIndex, 1)
+        assert.strictEqual(dup1.namePath, 'dup[1]')
+    })
+
+    it('emits canonical file:// URIs for missing index entries and supports bare opaque get.Prop inside private/ classes without leaking qualification', () => {
+        const privClassUri = 'file:///repo/src/+pkg/private/PrivWidget.m'
+        fileInfoIndex.parseAndStoreCodeInfo(
+            privClassUri,
+            createCodeInfo({
+                package: 'pkg',
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    classScope: {
+                        declarationNameId: { name: 'PrivWidget', range: [0, 9, 0, 19] },
+                        range: [0, 0, 10, 3],
+                        isPublic: false,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 9, 7] }],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            createRawFunction('get.Prop', [2, 21, 2, 29], [2, 8, 4, 11], { isPublic: true })
+                        ]
+                    },
+                    functionScopes: []
+                }
+            })
+        )
+        const missingUri = 'file:///repo/src/missingFromIndex.m'
+        const keys = new Set<string>([
+            canonicalFileKey(privClassUri),
+            canonicalFileKey(PKG_PRIVATE_URI),
+            canonicalFileKey(missingUri)
+        ])
+        const catalog = MatlabSymbolCatalog.build({
+            eligibleKeys: keys,
+            failedFiles: [],
+            skippedFiles: [],
+            fileInfoIndex
+        })
+
+        // Missing entry is reported as a valid file:// URI, never raw canonicalFileKey (`file:...`)
+        const allRes = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: { kind: 'all' },
+            depth: 0
+        })
+        assert.strictEqual(allRes.status, 'partial')
+        assert.strictEqual(allRes.failedFiles.length, 1)
+        assert.ok(allRes.failedFiles[0].startsWith('file://'), `Expected file:// URI, got ${allRes.failedFiles[0]}`)
+
+        // Bare unanchored get.Prop matches private class accessor, while qualified/anchored forms remain rejected
+        const bareGetProp = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: { kind: 'qualifiedName', qualifiedPath: 'get.Prop', matchMode: 'suffix' },
+            depth: 0
+        })
+        assert.strictEqual(bareGetProp.matchedRootIds.length, 1)
+        assert.strictEqual(bareGetProp.symbols.find(s => s.id === bareGetProp.matchedRootIds[0])?.name, 'get.Prop')
+
+        for (const qPath of ['PrivWidget.get.Prop', 'pkg.PrivWidget.get.Prop', 'pkg.secret']) {
+            const rejected = catalog.query({
+                scopeKind: 'workspace',
+                view: 'logical',
+                selector: { kind: 'qualifiedName', qualifiedPath: qPath, matchMode: 'suffix' },
+                depth: 0
+            })
+            assert.strictEqual(rejected.matchedRootIds.length, 0, `Expected 0 matches for private qualified query ${qPath}`)
+        }
+        const anchoredRejected = catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: { kind: 'qualifiedName', qualifiedPath: 'get.Prop', matchMode: 'exact' },
+            depth: 0
+        })
+        assert.strictEqual(anchoredRejected.matchedRootIds.length, 0)
+    })
+})

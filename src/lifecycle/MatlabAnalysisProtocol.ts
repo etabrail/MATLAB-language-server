@@ -3,7 +3,7 @@
 import { ClientCapabilities, ErrorCodes, ResponseError } from 'vscode-languageserver/node'
 
 export const MATLAB_ANALYSIS_PROTOCOL_KEY = 'matlabAnalysisProtocol' as const
-export const MATLAB_ANALYSIS_PROTOCOL_VERSION = 1 as const
+export const MATLAB_ANALYSIS_PROTOCOL_VERSION = 2 as const
 
 export interface MatlabAnalysisProtocolCapability {
     readonly version: typeof MATLAB_ANALYSIS_PROTOCOL_VERSION
@@ -25,7 +25,7 @@ export class MatlabAnalysisProtocolSession {
         }
 
         const raw = (experimental as Record<string, unknown>)[MATLAB_ANALYSIS_PROTOCOL_KEY]
-        if (!isExactProtocolV1(raw)) {
+        if (!isExactProtocolVersion(raw)) {
             throw new ResponseError(
                 ErrorCodes.InvalidParams,
                 `Unsupported or malformed experimental.${MATLAB_ANALYSIS_PROTOCOL_KEY}; expected {"version": ${MATLAB_ANALYSIS_PROTOCOL_VERSION}}.`,
@@ -51,7 +51,7 @@ export class MatlabAnalysisProtocolSession {
     }
 }
 
-function isExactProtocolV1 (value: unknown): value is MatlabAnalysisProtocolCapability {
+function isExactProtocolVersion (value: unknown): value is MatlabAnalysisProtocolCapability {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) {
         return false
     }

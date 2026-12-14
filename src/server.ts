@@ -32,7 +32,8 @@ import NavigationSupportProvider from './providers/navigation/NavigationSupportP
 import ImplementationProvider from './providers/navigation/ImplementationProvider'
 import FieldPathProvider, { FieldPathUsagesParams, StructShapeParams } from './providers/navigation/FieldPathProvider'
 import { OutgoingCallsParams } from './providers/navigation/OutgoingCallsProvider'
-import WorkspaceSymbolProvider, { WorkspaceSymbolsWithStatusParams } from './providers/navigation/WorkspaceSymbolProvider'
+import WorkspaceSymbolProvider from './providers/navigation/WorkspaceSymbolProvider'
+import { SymbolQueryParams } from './indexing/MatlabSymbolCatalog'
 import SafeDeleteProvider, { SafeDeleteParams } from './providers/refactoring/SafeDeleteProvider'
 import MutationPlanManager, {
     SyncAfterWorkspaceMutationParams,
@@ -171,6 +172,7 @@ export async function startServer (): Promise<void> {
         matlabLifecycleManager,
         fileInfoIndex,
         documentIndexer,
+        indexer,
         workspaceIndexer,
         pathSynchronizer,
         pathResolver
@@ -652,8 +654,8 @@ export async function startServer (): Promise<void> {
         return await workspaceSymbolProvider.handleWorkspaceSymbolRequest(params, documentManager)
     })
 
-    registerAnalysisRequest('matlab/workspaceSymbolsWithStatus', async (params: WorkspaceSymbolsWithStatusParams) => {
-        return await workspaceSymbolProvider.handleWorkspaceSymbolsWithStatusRequest(params, documentManager)
+    registerAnalysisRequest('matlab/querySymbols', async (params: SymbolQueryParams) => {
+        return await workspaceSymbolProvider.handleQuerySymbolsRequest(params, documentManager)
     })
 
     // Start listening to open/change/close text document events
