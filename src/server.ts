@@ -18,6 +18,7 @@ import {
 import DocumentIndexer from './indexing/DocumentIndexer'
 import WorkspaceIndexer from './indexing/WorkspaceIndexer'
 import ClientCapabilitiesManager from './lifecycle/ClientCapabilitiesManager'
+import { MATLAB_ANALYSIS_PROTOCOL_KEY, MatlabAnalysisProtocolSession } from './lifecycle/MatlabAnalysisProtocol'
 import ConfigurationManager, { ConnectionTiming } from './lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from './lifecycle/MatlabLifecycleManager'
 import Logger from './logging/Logger'
@@ -29,7 +30,7 @@ import LintingSupportProvider from './providers/linting/LintingSupportProvider'
 import ExecuteCommandProvider, { MatlabLSCommands } from './providers/lspCommands/ExecuteCommandProvider'
 import NavigationSupportProvider from './providers/navigation/NavigationSupportProvider'
 import ImplementationProvider from './providers/navigation/ImplementationProvider'
-import FieldPathProvider, { FieldPathUsagesParams } from './providers/navigation/FieldPathProvider'
+import FieldPathProvider, { FieldPathUsagesParams, StructShapeParams } from './providers/navigation/FieldPathProvider'
 import { OutgoingCallsParams } from './providers/navigation/OutgoingCallsProvider'
 import WorkspaceSymbolProvider, { WorkspaceSymbolsWithStatusParams } from './providers/navigation/WorkspaceSymbolProvider'
 import SafeDeleteProvider, { SafeDeleteParams } from './providers/refactoring/SafeDeleteProvider'
@@ -200,6 +201,14 @@ export async function startServer (): Promise<void> {
     })
     let supportsHierarchicalDocumentSymbols = false
     let supportsPullDiagnostics = false
+    const analysisProtocol = new MatlabAnalysisProtocolSession()
+
+    function registerAnalysisRequest<P, R> (method: string, handler: (params: P) => Promise<R> | R): void {
+        connection.onRequest(method, async (params: P): Promise<R> => {
+            analysisProtocol.requireAccepted(method)
+            return await handler(params)
+        })
+    }
     const renameSymbolProvider = new RenameSymbolProvider(
         matlabLifecycleManager,
         documentIndexer,
@@ -265,8 +274,10 @@ export async function startServer (): Promise<void> {
 
     // Handles an initialization request
     connection.onInitialize((params: InitializeParams) => {
-        supportsHierarchicalDocumentSymbols = params.capabilities.textDocument?.documentSymbol?.hierarchicalDocumentSymbolSupport === true
-        ClientCapabilitiesManager.initialize(params.capabilities)
+        const acceptedProtocol = analysisProtocol.negotiateFromInitialize(params?.capabilities)
+        const clientCapabilities = params?.capabilities ?? {}
+        supportsHierarchicalDocumentSymbols = clientCapabilities.textDocument?.documentSymbol?.hierarchicalDocumentSymbolSupport === true
+        ClientCapabilitiesManager.initialize(clientCapabilities)
         supportsPullDiagnostics = ClientCapabilitiesManager.hasPullDiagnostics()
 
         // Defines the capabilities supported by this language server
@@ -308,46 +319,13 @@ export async function startServer (): Promise<void> {
                         tokenModifiers: SEMANTIC_TOKEN_MODIFIERS
                     },
                     full: true
-                },
-                experimental: {
-                    matlabCrossFileReferences: {
-                        version: 1,
-                        supportsReferenceStatus: true
-                    },
-                    matlabImplementations: {
-                        version: 1,
-                        supportsImplementationStatus: true
-                    },
-                    matlabSafeDelete: {
-                        version: 1,
-                        supportsDeletePlan: true,
-                        supportsFreshnessValidation: true,
-                        supportsMutationBarrier: true
-                    },
-                    matlabCrossFileRename: {
-                        version: 1,
-                        supportsFileAndClassFolderRename: true,
-                        supportsRenameStatus: true,
-                        supportsFreshnessValidation: true,
-                        supportsMutationBarrier: true
-                    },
-                    matlabDefinition: {
-                        version: 1,
-                        supportsDefinitionStatus: true
-                    },
-                    matlabFieldPaths: {
-                        version: 1,
-                        supportsFieldPathStatus: true
-                    },
-                    matlabCallHierarchy: {
-                        version: 1,
-                        supportsOutgoingCallsStatus: true
-                    },
-                    matlabWorkspaceSymbols: {
-                        version: 1,
-                        supportsWorkspaceSymbolStatus: true
-                    }
                 }
+            }
+        }
+
+        if (acceptedProtocol != null) {
+            initResult.capabilities.experimental = {
+                [MATLAB_ANALYSIS_PROTOCOL_KEY]: acceptedProtocol
             }
         }
 
@@ -447,6 +425,8 @@ export async function startServer (): Promise<void> {
 
     // Handles a shutdown request
     connection.onShutdown(async () => {
+        analysisProtocol.reset()
+
         // Shut down MATLAB
         matlabLifecycleManager.disconnectFromMatlab()
 
@@ -630,7 +610,7 @@ export async function startServer (): Promise<void> {
         return await navigationSupportProvider.handleDefinitionRequest(params, documentManager)
     })
 
-    connection.onRequest('matlab/definitionWithStatus', async (params: DefinitionParams) => {
+    registerAnalysisRequest('matlab/definitionWithStatus', async (params: DefinitionParams) => {
         return await navigationSupportProvider.handleDefinitionWithStatusRequest(params, documentManager)
     })
 
@@ -638,7 +618,7 @@ export async function startServer (): Promise<void> {
         return await implementationProvider.handleImplementationRequest(params, documentManager)
     })
 
-    connection.onRequest('matlab/implementationsWithStatus', async (params: ImplementationParams) => {
+    registerAnalysisRequest('matlab/implementationsWithStatus', async (params: ImplementationParams) => {
         return await implementationProvider.handleImplementationsWithStatusRequest(params, documentManager)
     })
 
@@ -646,15 +626,19 @@ export async function startServer (): Promise<void> {
         return await navigationSupportProvider.handleReferencesRequest(params, documentManager)
     })
 
-    connection.onRequest('matlab/referencesWithStatus', async (params: ReferenceParams) => {
+    registerAnalysisRequest('matlab/referencesWithStatus', async (params: ReferenceParams) => {
         return await navigationSupportProvider.handleReferencesWithStatusRequest(params, documentManager)
     })
 
-    connection.onRequest('matlab/fieldPathUsagesWithStatus', async (params: FieldPathUsagesParams) => {
+    registerAnalysisRequest('matlab/fieldPathUsagesWithStatus', async (params: FieldPathUsagesParams) => {
         return await fieldPathProvider.handleFieldPathUsagesWithStatusRequest(params, documentManager)
     })
 
-    connection.onRequest('matlab/outgoingCallsWithStatus', async (params: OutgoingCallsParams) => {
+    registerAnalysisRequest('matlab/structShapeWithStatus', async (params: StructShapeParams) => {
+        return await fieldPathProvider.handleStructShapeWithStatusRequest(params, documentManager)
+    })
+
+    registerAnalysisRequest('matlab/outgoingCallsWithStatus', async (params: OutgoingCallsParams) => {
         return await navigationSupportProvider.handleOutgoingCallsWithStatusRequest(params, documentManager)
     })
 
@@ -668,7 +652,7 @@ export async function startServer (): Promise<void> {
         return await workspaceSymbolProvider.handleWorkspaceSymbolRequest(params, documentManager)
     })
 
-    connection.onRequest('matlab/workspaceSymbolsWithStatus', async (params: WorkspaceSymbolsWithStatusParams) => {
+    registerAnalysisRequest('matlab/workspaceSymbolsWithStatus', async (params: WorkspaceSymbolsWithStatusParams) => {
         return await workspaceSymbolProvider.handleWorkspaceSymbolsWithStatusRequest(params, documentManager)
     })
 
@@ -684,19 +668,19 @@ export async function startServer (): Promise<void> {
         return await renameSymbolProvider.handleRenameRequest(params, documentManager)
     })
 
-    connection.onRequest('matlab/renameWithStatus', async (params: RenameParams) => {
+    registerAnalysisRequest('matlab/renameWithStatus', async (params: RenameParams) => {
         return await renameSymbolProvider.handleRenameWithStatusRequest(params, documentManager)
     })
 
-    connection.onRequest('matlab/safeDelete', async (params: SafeDeleteParams) => {
+    registerAnalysisRequest('matlab/safeDelete', async (params: SafeDeleteParams) => {
         return await safeDeleteProvider.handleSafeDeleteRequest(params, documentManager)
     })
 
-    connection.onRequest('matlab/validatePlanFreshness', async (params: ValidatePlanFreshnessParams) => {
+    registerAnalysisRequest('matlab/validatePlanFreshness', async (params: ValidatePlanFreshnessParams) => {
         return await mutationPlanManager.validatePlanFreshness(params)
     })
 
-    connection.onRequest('matlab/syncAfterWorkspaceMutation', async (params: SyncAfterWorkspaceMutationParams) => {
+    registerAnalysisRequest('matlab/syncAfterWorkspaceMutation', async (params: SyncAfterWorkspaceMutationParams) => {
         return await mutationPlanManager.syncAfterWorkspaceMutation(params)
     })
 

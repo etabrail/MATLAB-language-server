@@ -7,11 +7,16 @@ import { ExternalClassMetadataProvider } from './ClassHierarchyIndex'
 import PathResolver from '../providers/navigation/PathResolver'
 import {
     AssignLhsTarget,
+    collectVarMentionsInStmts,
+    collectWrittenVarsInStmts,
     FieldExpr,
     FieldStmt,
     FileFieldPathIR,
+    findSafeLoopKeyAlias,
     getCachedOrExtractFileFieldPathIR,
+    isValidMatlabFieldName,
     KeyLiteralItem,
+    parseStaticRowStringArrayLiterals,
     ScopeFieldIR
 } from './FieldPathExtractor'
 import {
@@ -80,6 +85,7 @@ export type FieldPathUnresolvedKind =
     | 'loop_carried_taint'
     | 'try_catch_ambiguous'
     | 'unsupported_syntax'
+    | 'unbound_param'
 
 export interface FieldPathUnresolvedCandidate {
     readonly uri: string
@@ -114,6 +120,62 @@ export interface FieldPathUsagesWithStatusResult {
     readonly producers: FieldPathCategoryResult
     readonly readers: FieldPathCategoryResult
     readonly existenceChecks: FieldPathCategoryResult
+    readonly unresolvedCandidates: readonly FieldPathUnresolvedCandidate[]
+    readonly failedFiles: readonly string[]
+    readonly skippedFiles: readonly string[]
+}
+
+export type StructFieldPresence = 'always' | 'conditional' | 'never'
+export type StructFieldConsumption = 'required' | 'optional' | 'never'
+
+export interface StructShapeSite {
+    readonly uri: string
+    readonly range: Range
+    readonly expression: string
+    readonly enclosingScope: string
+    readonly syntaxKind: FieldOccurrenceSyntaxKind
+    readonly conditional: boolean
+    readonly viaHelper?: string
+}
+
+export interface StructShapeFieldNode {
+    readonly name: string
+    readonly path: string
+    readonly produced: StructFieldPresence
+    readonly consumed: StructFieldConsumption
+    readonly hasExistenceCheck: boolean
+    readonly status: FieldPathCompletenessStatus
+    readonly truncatedByDepth?: boolean
+    readonly producerCount: number
+    readonly readerCount: number
+    readonly existenceCheckCount: number
+    readonly producers: readonly StructShapeSite[]
+    readonly readers: readonly StructShapeSite[]
+    readonly existenceChecks: readonly StructShapeSite[]
+    readonly children: Readonly<Record<string, StructShapeFieldNode>>
+}
+
+export interface StructShapeQueryInfo {
+    readonly uri: string
+    readonly range: Range
+    readonly rootVariable: string
+    readonly prefixPath: readonly string[]
+    readonly canonicalPrefix: string
+    readonly enclosingScope: string
+    readonly origins: readonly string[]
+}
+
+export interface StructShapeWithStatusResult {
+    readonly status: FieldPathCompletenessStatus
+    readonly reason?: string
+    readonly workspaceScope: 'closed_world_indexed_workspace'
+    readonly query?: StructShapeQueryInfo
+    readonly producedStatus: FieldPathCompletenessStatus
+    readonly consumedStatus: FieldPathCompletenessStatus
+    readonly maxDepth: number
+    readonly truncatedByDepth: boolean
+    readonly fieldCount: number
+    readonly fields: Readonly<Record<string, StructShapeFieldNode>>
     readonly unresolvedCandidates: readonly FieldPathUnresolvedCandidate[]
     readonly failedFiles: readonly string[]
     readonly skippedFiles: readonly string[]
@@ -243,6 +305,18 @@ type ValueVersionNode =
         readonly kind: 'branch_join'
         readonly id: VersionId
         readonly branches: readonly VersionSet[]
+        readonly hasAbsentBranch?: boolean
+    }
+    | {
+        readonly kind: 'merge'
+        readonly id: VersionId
+        readonly dst: VersionSet
+        readonly src: VersionSet
+        readonly mode: 'fill_missing' | 'overwrite'
+        readonly uri: string
+        readonly range: Range
+        readonly expression: string
+        readonly enclosingScope: string
     }
     | {
         readonly kind: 'persistent'
@@ -271,6 +345,7 @@ interface NodeTaint {
     readonly kind: FieldPathUnresolvedKind
     readonly role: 'producer' | 'reader' | 'existence_check' | 'all'
     readonly reason: string
+    readonly onlyForScopeKey?: string
 }
 
 interface RecordedAccess {
@@ -279,6 +354,8 @@ interface RecordedAccess {
     readonly path: readonly string[]
     readonly occurrence: FieldPathOccurrence
     readonly rootVarName: string
+    readonly enforcesPresence?: boolean
+    readonly onlyForFormalQueryScope?: string
 }
 
 interface RecordedCursorSite {
@@ -291,6 +368,35 @@ interface RecordedCursorSite {
     readonly cursorKind: 'read' | 'write' | 'struct_key' | 'rmfield_key' | 'isfield_key' | 'helper_key' | 'unsupported'
     readonly versions: VersionSet
     readonly unsupportedReason?: string
+}
+
+interface RecordedStructCursorSite {
+    readonly uri: string
+    readonly range: Range
+    readonly rootVarName: string
+    readonly prefixPath: readonly string[]
+    readonly enclosingScope: string
+    readonly scopeKey: string
+    readonly cursorKind: 'param' | 'output' | 'var_read' | 'var_write' | 'dotted_root' | 'dotted_segment' | 'unsupported'
+    readonly versions: VersionSet
+    readonly unsupportedReason?: string
+}
+
+interface PendingStructMerge {
+    readonly mergeId: VersionId
+    readonly dstVs: VersionSet
+    readonly srcVs: VersionSet
+    readonly mode: 'fill_missing' | 'overwrite'
+    readonly dstVar: string
+    readonly srcRootName: string
+    readonly uri: string
+    readonly range: Range
+    readonly expression: string
+    readonly enclosingScope: string
+    readonly enclosingScopeKey: string
+    readonly conditional: boolean
+    readonly viaHelper?: string
+    wasInstantiated: boolean
 }
 
 interface UnlinkedAccessRecord {
@@ -342,6 +448,14 @@ const HARMLESS_PURE_EXTERNAL_BUILTINS = new Set([
 ])
 
 const MAX_FIXED_POINT_ITERS = 8
+const MAX_SHAPE_FIELDS = 500
+const MAX_SHAPE_VISITS = 20_000
+const MAX_MATERIALIZED_FIELD_NODES = 50_000
+const MAX_TRAVERSAL_PREFIX_DEPTH = 16
+const MAX_SAME_NODE_ACTIVE_STACK = 4
+const MAX_SCOPE_UNROLL_STEPS = 256
+const MAX_WORKSPACE_UNROLL_STEPS = 2_048
+const MAX_SCOPE_LOOP_ITERS = 64
 
 // ============================================================================
 // Path Utilities
@@ -417,9 +531,27 @@ class VersionGraph {
     readonly nodeTaints = new Map<VersionId, NodeTaint[]>()
     readonly paramNodes = new Map<string, VersionId>() // `${scopeKey}::param::${idx}` -> VersionId
     readonly paramIncomingArgs = new Map<VersionId, Set<VersionId>>()
+    readonly paramIncomingEdgeConditional = new Map<VersionId, Map<VersionId, boolean>>()
+    readonly paramIncomingEdgeFromSpecializedOnly = new Map<VersionId, Map<VersionId, boolean>>()
+    readonly symbolicOutputInstances = new Map<VersionId, Map<VersionId, boolean>>()
     readonly persistentNodes = new Map<string, VersionId>() // `${scopeKey}::pers::${varName}` -> VersionId
     readonly forwardAdj = new Map<VersionId, Set<VersionId>>()
     readonly reverseAdj = new Map<VersionId, Set<VersionId>>()
+    private readonly pathPresenceMemo = new Map<string, 'always' | 'conditional' | 'never' | 'unknown'>()
+    private readonly knownKeysMemo = new Map<string, { readonly keys: ReadonlySet<string>, readonly isComplete: boolean }>()
+    private readonly projectNonScalarFalseMemo = new Set<string>()
+
+    private clearQueryCaches (): void {
+        if (this.pathPresenceMemo.size > 0) {
+            this.pathPresenceMemo.clear()
+        }
+        if (this.knownKeysMemo.size > 0) {
+            this.knownKeysMemo.clear()
+        }
+        if (this.projectNonScalarFalseMemo.size > 0) {
+            this.projectNonScalarFalseMemo.clear()
+        }
+    }
 
     allocId (prefix: string): VersionId {
         const id = `${prefix}#${this.nextId}`
@@ -495,6 +627,14 @@ class VersionGraph {
                     }
                 }
                 break
+            case 'merge':
+                for (const p of node.dst) {
+                    this.addEdge(p, node.id)
+                }
+                for (const s of node.src) {
+                    this.addEdge(s, node.id)
+                }
+                break
             case 'persistent':
                 for (const p of node.init) {
                     this.addEdge(p, node.id)
@@ -529,24 +669,594 @@ class VersionGraph {
         return id
     }
 
-    linkCallArgToParam (paramId: VersionId, argVersions: VersionSet): boolean {
+    linkCallArgToParam (
+        paramId: VersionId,
+        argVersions: VersionSet,
+        isConditional = false,
+        specializedOnly = false
+    ): boolean {
         let incoming = this.paramIncomingArgs.get(paramId)
         if (incoming == null) {
             incoming = new Set()
             this.paramIncomingArgs.set(paramId, incoming)
+        }
+        let condMap = this.paramIncomingEdgeConditional.get(paramId)
+        if (condMap == null) {
+            condMap = new Map()
+            this.paramIncomingEdgeConditional.set(paramId, condMap)
+        }
+        let specOnlyMap = this.paramIncomingEdgeFromSpecializedOnly.get(paramId)
+        if (specOnlyMap == null) {
+            specOnlyMap = new Map()
+            this.paramIncomingEdgeFromSpecializedOnly.set(paramId, specOnlyMap)
         }
         let changed = false
         for (const v of argVersions) {
             if (!incoming.has(v)) {
                 incoming.add(v)
                 this.addEdge(v, paramId)
+                specOnlyMap.set(v, specializedOnly)
+                if (!specializedOnly) {
+                    condMap.set(v, isConditional)
+                }
                 changed = true
+            } else {
+                const prevSpec = specOnlyMap.get(v) === true
+                const nextSpec = prevSpec && specializedOnly
+                if (nextSpec !== prevSpec) {
+                    specOnlyMap.set(v, nextSpec)
+                    changed = true
+                }
+                if (!specializedOnly) {
+                    const prevCond = condMap.get(v)
+                    const nextCond = prevCond == null ? isConditional : (prevCond && isConditional)
+                    if (nextCond !== prevCond) {
+                        condMap.set(v, nextCond)
+                        changed = true
+                    }
+                }
             }
+        }
+        if (changed) {
+            this.clearQueryCaches()
         }
         return changed
     }
 
-    addTaint (versions: VersionSet, taint: NodeTaint): void {
+    isParamEdgeConditional (paramId: VersionId, argId: VersionId): boolean {
+        return this.paramIncomingEdgeConditional.get(paramId)?.get(argId) === true
+    }
+
+    isParamEdgeSpecializedOnly (paramId: VersionId, argId: VersionId): boolean {
+        return this.paramIncomingEdgeFromSpecializedOnly.get(paramId)?.get(argId) === true
+    }
+
+    linkSymbolicOutputInstance (origId: VersionId, instId: VersionId, isConditional = false): void {
+        let instMap = this.symbolicOutputInstances.get(origId)
+        if (instMap == null) {
+            instMap = new Map()
+            this.symbolicOutputInstances.set(origId, instMap)
+        }
+        const prev = instMap.get(instId)
+        const next = prev == null ? isConditional : (prev && isConditional)
+        if (next !== prev) {
+            instMap.set(instId, next)
+        }
+    }
+
+    getTopLevelKeyPresence (
+        vs: VersionSet,
+        key: string,
+        seen?: Set<string>
+    ): 'always' | 'conditional' | 'never' | 'unknown' {
+        return this.getPathPresence(vs, [key], seen)
+    }
+
+    getPathPresence (
+        vs: VersionSet,
+        path: readonly string[],
+        seen?: Set<string>
+    ): 'always' | 'conditional' | 'never' | 'unknown' {
+        const inProgress = seen ?? new Set<string>()
+        return this.getPathPresenceInner(vs, path, inProgress, new Map()).val
+    }
+
+    private getPathPresenceInner (
+        vs: VersionSet,
+        path: readonly string[],
+        inProgress: Set<string>,
+        activeNodeCounts: Map<VersionId, number>
+    ): { readonly val: 'always' | 'conditional' | 'never' | 'unknown', readonly hitCycle: boolean } {
+        if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
+            return { val: 'unknown', hitCycle: true }
+        }
+        if (path.length === 0) {
+            return { val: vs.size > 0 ? 'always' : 'never', hitCycle: false }
+        }
+        if (vs.size === 0) {
+            return { val: 'never', hitCycle: false }
+        }
+        const combineOutcomes = (
+            outcomes: ReadonlyArray<'always' | 'conditional' | 'never' | 'unknown'>
+        ): 'always' | 'conditional' | 'never' | 'unknown' => {
+            if (outcomes.length === 0) {
+                return 'never'
+            }
+            if (outcomes.some(o => o === 'unknown')) {
+                return 'unknown'
+            }
+            if (outcomes.every(o => o === 'always')) {
+                return 'always'
+            }
+            if (outcomes.every(o => o === 'never')) {
+                return 'never'
+            }
+            return 'conditional'
+        }
+
+        const pathKey = pathToKey(path)
+        const nodeOutcomes: Array<'always' | 'conditional' | 'never' | 'unknown'> = []
+        let anyCycle = false
+        for (const id of vs) {
+            const memoKey = `${id}|${pathKey}`
+            const cached = this.pathPresenceMemo.get(memoKey)
+            if (cached != null) {
+                nodeOutcomes.push(cached)
+                continue
+            }
+            const curStackCount = activeNodeCounts.get(id) ?? 0
+            if (inProgress.has(memoKey) || curStackCount >= MAX_SAME_NODE_ACTIVE_STACK) {
+                nodeOutcomes.push('unknown')
+                anyCycle = true
+                continue
+            }
+            const node = this.nodes.get(id)
+            if (node == null) {
+                nodeOutcomes.push('unknown')
+                continue
+            }
+            // Check producer-affecting taints on this node overlapping path
+            const taints = this.nodeTaints.get(id)
+            if (taints?.some(t =>
+                t.onlyForScopeKey == null &&
+                (t.role === 'producer' || t.role === 'all') &&
+                pathScopeOverlaps(t.pathScope, path) &&
+                (
+                    t.kind === 'dynamic_field_access' ||
+                    t.kind === 'dynamic_rmfield' ||
+                    t.kind === 'dynamic_setfield_getfield' ||
+                    t.kind === 'non_scalar_indexing' ||
+                    t.kind === 'eval_or_assignin_taint' ||
+                    t.kind === 'mutated_persistent_storage' ||
+                    t.kind === 'nested_shared_mutation'
+                )
+            ) === true) {
+                this.pathPresenceMemo.set(memoKey, 'unknown')
+                nodeOutcomes.push('unknown')
+                continue
+            }
+
+            inProgress.add(memoKey)
+            activeNodeCounts.set(id, curStackCount + 1)
+            let nodeVal: 'always' | 'conditional' | 'never' | 'unknown' = 'unknown'
+            let nodeCycle = false
+            try {
+                switch (node.kind) {
+                    case 'struct_literal': {
+                        if (node.shape !== 'scalar') {
+                            nodeVal = 'unknown'
+                            break
+                        }
+                        const head = path[0]
+                        const child = node.fields.get(head)
+                        if (child == null) {
+                            nodeVal = 'never'
+                        } else if (path.length === 1) {
+                            nodeVal = 'always'
+                        } else {
+                            const sub = this.getPathPresenceInner(child, path.slice(1), inProgress, activeNodeCounts)
+                            nodeVal = sub.val
+                            nodeCycle = sub.hitCycle
+                        }
+                        break
+                    }
+                    case 'write': {
+                        if (pathsEqual(node.path, path) || isPathPrefix(path, node.path)) {
+                            nodeVal = 'always'
+                        } else if (isPathPrefix(node.path, path)) {
+                            const sub = this.getPathPresenceInner(node.rhs, path.slice(node.path.length), inProgress, activeNodeCounts)
+                            nodeVal = sub.val
+                            nodeCycle = sub.hitCycle
+                        } else {
+                            const sub = this.getPathPresenceInner(node.prev, path, inProgress, activeNodeCounts)
+                            nodeVal = sub.val
+                            nodeCycle = sub.hitCycle
+                        }
+                        break
+                    }
+                    case 'kill': {
+                        if (isPathPrefix(node.path, path)) {
+                            nodeVal = 'never'
+                        } else {
+                            const sub = this.getPathPresenceInner(node.prev, path, inProgress, activeNodeCounts)
+                            nodeVal = sub.val
+                            nodeCycle = sub.hitCycle
+                        }
+                        break
+                    }
+                    case 'copy': {
+                        const sub = this.getPathPresenceInner(node.from, path, inProgress, activeNodeCounts)
+                        nodeVal = sub.val
+                        nodeCycle = sub.hitCycle
+                        break
+                    }
+                    case 'project': {
+                        const sub = this.getPathPresenceInner(node.base, [...node.prefix, ...path], inProgress, activeNodeCounts)
+                        nodeVal = sub.val
+                        nodeCycle = sub.hitCycle
+                        break
+                    }
+                    case 'call_return': {
+                        const sub = this.getPathPresenceInner(node.body, path, inProgress, activeNodeCounts)
+                        nodeVal = sub.val
+                        nodeCycle = sub.hitCycle
+                        break
+                    }
+                    case 'branch_join': {
+                        const brOutcomes: Array<'always' | 'conditional' | 'never' | 'unknown'> = []
+                        for (const br of node.branches) {
+                            const sub = this.getPathPresenceInner(br, path, inProgress, activeNodeCounts)
+                            brOutcomes.push(sub.val)
+                            if (sub.hitCycle) {
+                                nodeCycle = true
+                            }
+                        }
+                        if (node.hasAbsentBranch === true) {
+                            brOutcomes.push('never')
+                        }
+                        nodeVal = combineOutcomes(brOutcomes)
+                        break
+                    }
+                    case 'merge': {
+                        const topKey = path[0]
+                        const dTopRes = this.getPathPresenceInner(node.dst, [topKey], inProgress, activeNodeCounts)
+                        const sTopRes = this.getPathPresenceInner(node.src, [topKey], inProgress, activeNodeCounts)
+                        nodeCycle = dTopRes.hitCycle || sTopRes.hitCycle
+                        const dTop = dTopRes.val
+                        const sTop = sTopRes.val
+                        if (path.length === 1) {
+                            if (dTop === 'always' || sTop === 'always') {
+                                nodeVal = 'always'
+                            } else if (dTop === 'unknown' || sTop === 'unknown') {
+                                nodeVal = 'unknown'
+                            } else if (dTop === 'never' && sTop === 'never') {
+                                nodeVal = 'never'
+                            } else {
+                                nodeVal = 'conditional'
+                            }
+                        } else if (node.mode === 'fill_missing') {
+                            if (dTop === 'always') {
+                                const sub = this.getPathPresenceInner(node.dst, path, inProgress, activeNodeCounts)
+                                nodeVal = sub.val
+                                nodeCycle = nodeCycle || sub.hitCycle
+                            } else if (dTop === 'never') {
+                                const sub = this.getPathPresenceInner(node.src, path, inProgress, activeNodeCounts)
+                                nodeVal = sub.val
+                                nodeCycle = nodeCycle || sub.hitCycle
+                            } else if (dTop === 'conditional') {
+                                const subD = this.getPathPresenceInner(node.dst, path, inProgress, activeNodeCounts)
+                                const subS = this.getPathPresenceInner(node.src, path, inProgress, activeNodeCounts)
+                                nodeVal = combineOutcomes([subD.val, subS.val])
+                                nodeCycle = nodeCycle || subD.hitCycle || subS.hitCycle
+                            } else {
+                                nodeVal = 'unknown'
+                            }
+                        } else {
+                            if (sTop === 'always') {
+                                const sub = this.getPathPresenceInner(node.src, path, inProgress, activeNodeCounts)
+                                nodeVal = sub.val
+                                nodeCycle = nodeCycle || sub.hitCycle
+                            } else if (sTop === 'never') {
+                                const sub = this.getPathPresenceInner(node.dst, path, inProgress, activeNodeCounts)
+                                nodeVal = sub.val
+                                nodeCycle = nodeCycle || sub.hitCycle
+                            } else if (sTop === 'conditional') {
+                                const subS = this.getPathPresenceInner(node.src, path, inProgress, activeNodeCounts)
+                                const subD = this.getPathPresenceInner(node.dst, path, inProgress, activeNodeCounts)
+                                nodeVal = combineOutcomes([subS.val, subD.val])
+                                nodeCycle = nodeCycle || subS.hitCycle || subD.hitCycle
+                            } else {
+                                nodeVal = 'unknown'
+                            }
+                        }
+                        break
+                    }
+                    case 'persistent': {
+                        if (node.mode === 'init_once') {
+                            const sub = this.getPathPresenceInner(node.init, path, inProgress, activeNodeCounts)
+                            nodeVal = sub.val
+                            nodeCycle = sub.hitCycle
+                        } else {
+                            nodeVal = 'unknown'
+                        }
+                        break
+                    }
+                    case 'param': {
+                        const incoming = this.paramIncomingArgs.get(node.id)
+                        if (incoming != null && incoming.size > 0) {
+                            const sub = this.getPathPresenceInner(incoming, path, inProgress, activeNodeCounts)
+                            nodeVal = sub.val
+                            nodeCycle = sub.hitCycle
+                        } else {
+                            nodeVal = 'unknown'
+                        }
+                        break
+                    }
+                    case 'dynamic_write':
+                    case 'dynamic_kill':
+                    case 'dynamic_project':
+                    case 'unknown':
+                        nodeVal = 'unknown'
+                        break
+                }
+            } finally {
+                inProgress.delete(memoKey)
+                if (curStackCount === 0) {
+                    activeNodeCounts.delete(id)
+                } else {
+                    activeNodeCounts.set(id, curStackCount)
+                }
+            }
+            if (!nodeCycle) {
+                this.pathPresenceMemo.set(memoKey, nodeVal)
+            } else {
+                anyCycle = true
+            }
+            nodeOutcomes.push(nodeVal)
+        }
+        return { val: combineOutcomes(nodeOutcomes), hitCycle: anyCycle }
+    }
+
+    collectKnownTopLevelKeys (
+        vs: VersionSet,
+        prefix: readonly string[] = [],
+        seen?: Set<string>
+    ): { readonly keys: Set<string>, readonly isComplete: boolean } {
+        const inProgress = seen ?? new Set<string>()
+        const res = this.collectKnownTopLevelKeysInner(vs, prefix, inProgress, new Map())
+        return { keys: new Set(res.keys), isComplete: res.isComplete }
+    }
+
+    private collectKnownTopLevelKeysInner (
+        vs: VersionSet,
+        prefix: readonly string[],
+        inProgress: Set<string>,
+        activeNodeCounts: Map<VersionId, number>
+    ): { readonly keys: Set<string>, readonly isComplete: boolean, readonly hitCycle: boolean } {
+        if (prefix.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
+            return { keys: new Set(), isComplete: false, hitCycle: true }
+        }
+        const keys = new Set<string>()
+        let isComplete = true
+        let anyCycle = false
+        const prefixKey = pathToKey(prefix)
+
+        for (const id of vs) {
+            const visitKey = `${id}|${prefixKey}`
+            const cached = this.knownKeysMemo.get(visitKey)
+            if (cached != null) {
+                for (const k of cached.keys) {
+                    keys.add(k)
+                }
+                if (!cached.isComplete) {
+                    isComplete = false
+                }
+                continue
+            }
+            const curStackCount = activeNodeCounts.get(id) ?? 0
+            if (inProgress.has(visitKey) || curStackCount >= MAX_SAME_NODE_ACTIVE_STACK) {
+                isComplete = false
+                anyCycle = true
+                continue
+            }
+            const node = this.nodes.get(id)
+            if (node == null) {
+                isComplete = false
+                continue
+            }
+
+            const nodeKeys = new Set<string>()
+            let nodeComplete = true
+            let nodeCycle = false
+            const taints = this.nodeTaints.get(id)
+            if (taints?.some(t =>
+                t.onlyForScopeKey == null &&
+                (t.role === 'producer' || t.role === 'all') &&
+                pathScopeOverlaps(t.pathScope, prefix) &&
+                (
+                    t.kind === 'dynamic_field_access' ||
+                    t.kind === 'dynamic_rmfield' ||
+                    t.kind === 'dynamic_setfield_getfield' ||
+                    t.kind === 'non_scalar_indexing' ||
+                    t.kind === 'eval_or_assignin_taint' ||
+                    t.kind === 'mutated_persistent_storage' ||
+                    t.kind === 'nested_shared_mutation'
+                )
+            ) === true) {
+                nodeComplete = false
+            }
+
+            inProgress.add(visitKey)
+            activeNodeCounts.set(id, curStackCount + 1)
+            try {
+                const mergeSub = (sub: { readonly keys: ReadonlySet<string>, readonly isComplete: boolean, readonly hitCycle: boolean }): void => {
+                    for (const k of sub.keys) {
+                        nodeKeys.add(k)
+                    }
+                    if (!sub.isComplete) {
+                        nodeComplete = false
+                    }
+                    if (sub.hitCycle) {
+                        nodeCycle = true
+                    }
+                }
+
+                switch (node.kind) {
+                    case 'struct_literal': {
+                        if (node.shape !== 'scalar') {
+                            nodeComplete = false
+                        }
+                        if (prefix.length === 0) {
+                            for (const k of node.fields.keys()) {
+                                nodeKeys.add(k)
+                            }
+                        } else {
+                            const child = node.fields.get(prefix[0])
+                            if (child != null && child.size > 0) {
+                                mergeSub(this.collectKnownTopLevelKeysInner(child, prefix.slice(1), inProgress, activeNodeCounts))
+                            }
+                        }
+                        break
+                    }
+                    case 'write': {
+                        if (pathsEqual(node.path, prefix)) {
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.rhs, [], inProgress, activeNodeCounts))
+                        } else if (isPathPrefix(node.path, prefix)) {
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.rhs, prefix.slice(node.path.length), inProgress, activeNodeCounts))
+                        } else if (isPathPrefix(prefix, node.path)) {
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts))
+                            const rel = node.path.slice(prefix.length)
+                            if (rel.length > 0) {
+                                nodeKeys.add(rel[0])
+                            }
+                        } else {
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts))
+                        }
+                        break
+                    }
+                    case 'kill': {
+                        if (isPathPrefix(node.path, prefix)) {
+                            // Killed completely
+                        } else if (isPathPrefix(prefix, node.path)) {
+                            const rel = node.path.slice(prefix.length)
+                            const prevSub = this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts)
+                            for (const k of prevSub.keys) {
+                                if (rel.length === 1 && rel[0] === k) {
+                                    continue
+                                }
+                                nodeKeys.add(k)
+                            }
+                            if (!prevSub.isComplete) {
+                                nodeComplete = false
+                            }
+                            if (prevSub.hitCycle) {
+                                nodeCycle = true
+                            }
+                        } else {
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts))
+                        }
+                        break
+                    }
+                    case 'copy':
+                        mergeSub(this.collectKnownTopLevelKeysInner(node.from, prefix, inProgress, activeNodeCounts))
+                        break
+                    case 'project':
+                        mergeSub(this.collectKnownTopLevelKeysInner(node.base, [...node.prefix, ...prefix], inProgress, activeNodeCounts))
+                        break
+                    case 'call_return':
+                        mergeSub(this.collectKnownTopLevelKeysInner(node.body, prefix, inProgress, activeNodeCounts))
+                        break
+                    case 'branch_join':
+                        for (const br of node.branches) {
+                            mergeSub(this.collectKnownTopLevelKeysInner(br, prefix, inProgress, activeNodeCounts))
+                        }
+                        break
+                    case 'merge': {
+                        if (prefix.length === 0) {
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.dst, [], inProgress, activeNodeCounts))
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.src, [], inProgress, activeNodeCounts))
+                        } else {
+                            const k = prefix[0]
+                            if (node.mode === 'fill_missing') {
+                                const dP = this.getTopLevelKeyPresence(node.dst, k)
+                                if (dP !== 'never') {
+                                    mergeSub(this.collectKnownTopLevelKeysInner(node.dst, prefix, inProgress, activeNodeCounts))
+                                }
+                                if (dP !== 'always') {
+                                    mergeSub(this.collectKnownTopLevelKeysInner(node.src, prefix, inProgress, activeNodeCounts))
+                                }
+                                if (dP === 'unknown') {
+                                    nodeComplete = false
+                                }
+                            } else {
+                                const sP = this.getTopLevelKeyPresence(node.src, k)
+                                if (sP !== 'never') {
+                                    mergeSub(this.collectKnownTopLevelKeysInner(node.src, prefix, inProgress, activeNodeCounts))
+                                }
+                                if (sP !== 'always') {
+                                    mergeSub(this.collectKnownTopLevelKeysInner(node.dst, prefix, inProgress, activeNodeCounts))
+                                }
+                                if (sP === 'unknown') {
+                                    nodeComplete = false
+                                }
+                            }
+                        }
+                        break
+                    }
+                    case 'persistent':
+                        if (node.mode === 'mutated') {
+                            nodeComplete = false
+                            break
+                        }
+                        mergeSub(this.collectKnownTopLevelKeysInner(node.init, prefix, inProgress, activeNodeCounts))
+                        break
+                    case 'param': {
+                        const incoming = this.paramIncomingArgs.get(node.id)
+                        if (incoming != null && incoming.size > 0) {
+                            mergeSub(this.collectKnownTopLevelKeysInner(incoming, prefix, inProgress, activeNodeCounts))
+                        } else {
+                            nodeComplete = false
+                        }
+                        break
+                    }
+                    case 'dynamic_write':
+                    case 'dynamic_kill':
+                    case 'dynamic_project':
+                        nodeComplete = false
+                        if (node.kind !== 'dynamic_project') {
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts))
+                        }
+                        break
+                    case 'unknown':
+                        nodeComplete = false
+                        break
+                }
+            } finally {
+                inProgress.delete(visitKey)
+                if (curStackCount === 0) {
+                    activeNodeCounts.delete(id)
+                } else {
+                    activeNodeCounts.set(id, curStackCount)
+                }
+            }
+
+            if (!nodeCycle) {
+                this.knownKeysMemo.set(visitKey, { keys: nodeKeys, isComplete: nodeComplete })
+            } else {
+                anyCycle = true
+            }
+            for (const k of nodeKeys) {
+                keys.add(k)
+            }
+            if (!nodeComplete) {
+                isComplete = false
+            }
+        }
+        return { keys, isComplete, hitCycle: anyCycle }
+    }
+
+    addTaint (versions: VersionSet, taint: NodeTaint, skipCacheClear = false): void {
+        let added = false
         for (const id of versions) {
             let list = this.nodeTaints.get(id)
             if (list == null) {
@@ -557,209 +1267,164 @@ class VersionGraph {
                 t.uri === taint.uri &&
                 t.kind === taint.kind &&
                 t.role === taint.role &&
+                t.onlyForScopeKey === taint.onlyForScopeKey &&
                 t.range.start.line === taint.range.start.line &&
                 t.range.start.character === taint.range.start.character &&
                 t.reason === taint.reason
             )
             if (!dup) {
                 list.push(taint)
+                added = true
             }
+        }
+        if (added && !skipCacheClear) {
+            this.clearQueryCaches()
         }
     }
 
+    private canProjectAsNonScalar (
+        baseSet: VersionSet,
+        prefix: readonly string[],
+        inProgress: Set<string> = new Set(),
+        activeNodeCounts: Map<VersionId, number> = new Map()
+    ): boolean {
+        if (baseSet.size === 0) {
+            return false
+        }
+        if (prefix.length === 0 || prefix.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
+            return true
+        }
+        const pathKey = pathToKey(prefix)
+        for (const id of baseSet) {
+            const memoKey = `${id}|${pathKey}`
+            if (this.projectNonScalarFalseMemo.has(memoKey)) {
+                continue
+            }
+            const curStackCount = activeNodeCounts.get(id) ?? 0
+            if (inProgress.has(memoKey) || curStackCount >= MAX_SAME_NODE_ACTIVE_STACK) {
+                return true
+            }
+            const node = this.nodes.get(id)
+            if (node == null) {
+                continue
+            }
+            inProgress.add(memoKey)
+            activeNodeCounts.set(id, curStackCount + 1)
+            let canProj = false
+            try {
+                switch (node.kind) {
+                    case 'struct_literal': {
+                        if (node.shape !== 'scalar') {
+                            canProj = true
+                            break
+                        }
+                        const child = node.fields.get(prefix[0])
+                        if (child != null && child.size > 0 && this.canProjectAsNonScalar(child, prefix.slice(1), inProgress, activeNodeCounts)) {
+                            canProj = true
+                        }
+                        break
+                    }
+                    case 'write': {
+                        if (pathsEqual(node.path, prefix)) {
+                            if (node.rhs.size > 0) {
+                                canProj = true
+                            }
+                        } else if (isPathPrefix(node.path, prefix)) {
+                            if (this.canProjectAsNonScalar(node.rhs, prefix.slice(node.path.length), inProgress, activeNodeCounts)) {
+                                canProj = true
+                            }
+                        } else if (isPathPrefix(prefix, node.path)) {
+                            canProj = true
+                        } else if (this.canProjectAsNonScalar(node.prev, prefix, inProgress, activeNodeCounts)) {
+                            canProj = true
+                        }
+                        break
+                    }
+                    case 'kill': {
+                        if (isPathPrefix(node.path, prefix)) {
+                            break
+                        }
+                        if (isPathPrefix(prefix, node.path)) {
+                            canProj = true
+                            break
+                        }
+                        if (this.canProjectAsNonScalar(node.prev, prefix, inProgress, activeNodeCounts)) {
+                            canProj = true
+                        }
+                        break
+                    }
+                    case 'copy':
+                        canProj = this.canProjectAsNonScalar(node.from, prefix, inProgress, activeNodeCounts)
+                        break
+                    case 'project':
+                        canProj = this.canProjectAsNonScalar(node.base, [...node.prefix, ...prefix], inProgress, activeNodeCounts)
+                        break
+                    case 'call_return':
+                        canProj = this.canProjectAsNonScalar(node.body, prefix, inProgress, activeNodeCounts)
+                        break
+                    case 'branch_join':
+                        canProj = node.branches.some(br => this.canProjectAsNonScalar(br, prefix, inProgress, activeNodeCounts))
+                        break
+                    case 'merge': {
+                        // Order-independent check: do NOT consult paramIncomingArgs via getTopLevelKeyPresence
+                        // while symbolic summaries are still being built across callers.
+                        canProj =
+                            this.canProjectAsNonScalar(node.dst, prefix, inProgress, activeNodeCounts) ||
+                            this.canProjectAsNonScalar(node.src, prefix, inProgress, activeNodeCounts)
+                        break
+                    }
+                    case 'persistent':
+                        canProj = node.mode === 'mutated' || this.canProjectAsNonScalar(node.init, prefix, inProgress, activeNodeCounts)
+                        break
+                    case 'param':
+                    case 'dynamic_write':
+                    case 'dynamic_kill':
+                    case 'dynamic_project':
+                    case 'unknown':
+                        canProj = true
+                        break
+                }
+            } finally {
+                inProgress.delete(memoKey)
+                if (curStackCount === 0) {
+                    activeNodeCounts.delete(id)
+                } else {
+                    activeNodeCounts.set(id, curStackCount)
+                }
+            }
+            if (canProj) {
+                return true
+            }
+            this.projectNonScalarFalseMemo.add(memoKey)
+        }
+        return false
+    }
+
     /**
-     * Projects `baseSet` along `prefix` with exact-prefix precedence (never resurrecting overwritten
-     * fields, re-rooting strict-descendant writes and kills, and preserving dynamic nodes & branches).
+     * Projects `baseSet` along `prefix` while preserving forward `project` edges for downstream
+     * consumers and keeping provably scalar/killed leaves empty (avoiding spurious external-call taint).
      */
     projectVersions (
         baseSet: VersionSet,
         prefix: readonly string[],
         uri: string,
-        range: Range,
-        seen: Set<string> = new Set()
+        range: Range
     ): VersionSet {
         if (prefix.length === 0 || baseSet.size === 0) {
             return baseSet
         }
-        const result = new Set<VersionId>()
-
-        for (const id of baseSet) {
-            const memoKey = `${id}|${pathToKey(prefix)}`
-            if (seen.has(memoKey)) {
-                continue
-            }
-            seen.add(memoKey)
-
-            const node = this.nodes.get(id)
-            if (node == null) {
-                continue
-            }
-
-            switch (node.kind) {
-                case 'struct_literal': {
-                    const head = prefix[0]
-                    const child = node.fields.get(head)
-                    if (child != null && child.size > 0) {
-                        const sub = prefix.length === 1
-                            ? child
-                            : this.projectVersions(child, prefix.slice(1), uri, range, seen)
-                        for (const s of sub) {
-                            result.add(s)
-                        }
-                    } else {
-                        const projId = this.addNode({
-                            kind: 'project',
-                            id: this.allocId('proj'),
-                            base: new Set([id]),
-                            prefix,
-                            uri,
-                            range
-                        })
-                        result.add(projId)
-                    }
-                    break
-                }
-                case 'write': {
-                    if (pathsEqual(node.path, prefix)) {
-                        // Exact-prefix RHS takes precedence — NEVER merge with prev!
-                        for (const r of node.rhs) {
-                            result.add(r)
-                        }
-                    } else if (isPathPrefix(node.path, prefix)) {
-                        // Ancestor write replaces the whole subtree under node.path
-                        const rem = prefix.slice(node.path.length)
-                        const sub = this.projectVersions(node.rhs, rem, uri, range, seen)
-                        for (const s of sub) {
-                            result.add(s)
-                        }
-                    } else if (isPathPrefix(prefix, node.path)) {
-                        // Strict descendant write -> re-root over projected prev
-                        const rem = node.path.slice(prefix.length)
-                        const projPrev = this.projectVersions(node.prev, prefix, uri, range, seen)
-                        const rerootId = this.addNode({
-                            kind: 'write',
-                            id: this.allocId('wr_proj'),
-                            prev: projPrev,
-                            path: rem,
-                            occurrence: node.occurrence,
-                            rhs: node.rhs
-                        })
-                        result.add(rerootId)
-                    } else {
-                        const sub = this.projectVersions(node.prev, prefix, uri, range, seen)
-                        for (const s of sub) {
-                            result.add(s)
-                        }
-                    }
-                    break
-                }
-                case 'kill': {
-                    if (isPathPrefix(node.path, prefix)) {
-                        // Exact or ancestor kill stops projection on this branch!
-                    } else if (isPathPrefix(prefix, node.path)) {
-                        // Strict descendant kill -> re-root symmetrically with descendant writes!
-                        const rem = node.path.slice(prefix.length)
-                        const projPrev = this.projectVersions(node.prev, prefix, uri, range, seen)
-                        const rerootKill = this.addNode({
-                            kind: 'kill',
-                            id: this.allocId('kill_proj'),
-                            prev: projPrev,
-                            path: rem,
-                            uri: node.uri,
-                            range: node.range,
-                            reason: node.reason
-                        })
-                        result.add(rerootKill)
-                    } else {
-                        const sub = this.projectVersions(node.prev, prefix, uri, range, seen)
-                        for (const s of sub) {
-                            result.add(s)
-                        }
-                    }
-                    break
-                }
-                case 'dynamic_write': {
-                    const projPrev = this.projectVersions(node.prev, prefix, uri, range, seen)
-                    if (pathScopeOverlaps(node.pathScope, prefix)) {
-                        const dynId = this.addNode({
-                            kind: 'dynamic_write',
-                            id: this.allocId('dynwr_proj'),
-                            prev: projPrev,
-                            sourceVersions: node.sourceVersions,
-                            keyExpr: node.keyExpr,
-                            uri: node.uri,
-                            range: node.range,
-                            pathScope: { kind: 'all' },
-                            kindTag: node.kindTag,
-                            reason: node.reason
-                        })
-                        result.add(dynId)
-                    } else {
-                        for (const s of projPrev) {
-                            result.add(s)
-                        }
-                    }
-                    break
-                }
-                case 'dynamic_kill': {
-                    const projPrev = this.projectVersions(node.prev, prefix, uri, range, seen)
-                    if (pathScopeOverlaps(node.pathScope, prefix)) {
-                        const dynId = this.addNode({
-                            kind: 'dynamic_kill',
-                            id: this.allocId('dynkill_proj'),
-                            prev: projPrev,
-                            keyExpr: node.keyExpr,
-                            uri: node.uri,
-                            range: node.range,
-                            pathScope: { kind: 'all' },
-                            reason: node.reason
-                        })
-                        result.add(dynId)
-                    } else {
-                        for (const s of projPrev) {
-                            result.add(s)
-                        }
-                    }
-                    break
-                }
-                case 'branch_join': {
-                    const projectedBranches: VersionSet[] = []
-                    for (const br of node.branches) {
-                        const pb = this.projectVersions(br, prefix, uri, range, new Set(seen))
-                        if (pb.size > 0) {
-                            projectedBranches.push(pb)
-                        }
-                    }
-                    if (projectedBranches.length === 1) {
-                        for (const s of projectedBranches[0]) {
-                            result.add(s)
-                        }
-                    } else if (projectedBranches.length > 1) {
-                        const joinId = this.addNode({
-                            kind: 'branch_join',
-                            id: this.allocId('join_proj'),
-                            branches: projectedBranches
-                        })
-                        result.add(joinId)
-                    }
-                    break
-                }
-                default: {
-                    const projId = this.addNode({
-                        kind: 'project',
-                        id: this.allocId('proj'),
-                        base: new Set([id]),
-                        prefix,
-                        uri,
-                        range
-                    })
-                    result.add(projId)
-                    break
-                }
-            }
+        if (!this.canProjectAsNonScalar(baseSet, prefix)) {
+            return new Set()
         }
-
-        return result
+        const projId = this.addNode({
+            kind: 'project',
+            id: this.allocId('proj'),
+            base: new Set(baseSet),
+            prefix,
+            uri,
+            range
+        })
+        return new Set([projId])
     }
 
     /**
@@ -773,11 +1438,22 @@ class VersionGraph {
         callSiteId: string,
         uri: string,
         range: Range,
-        memo: Map<VersionId, VersionSet> = new Map()
+        memo: Map<VersionId, VersionSet> = new Map(),
+        onMergeInstantiated?: (origMergeId: VersionId, clonedMergeId: VersionId, dst: VersionSet, src: VersionSet) => void
     ): VersionSet {
         const out = new Set<VersionId>()
         for (const id of rootSet) {
-            const sub = this.instantiateNode(id, calleeScopeKey, callerArgs, callSiteId, uri, range, memo, new Set())
+            const sub = this.instantiateNode(
+                id,
+                calleeScopeKey,
+                callerArgs,
+                callSiteId,
+                uri,
+                range,
+                memo,
+                new Set(),
+                onMergeInstantiated
+            )
             for (const s of sub) {
                 out.add(s)
             }
@@ -793,7 +1469,8 @@ class VersionGraph {
         uri: string,
         range: Range,
         memo: Map<VersionId, VersionSet>,
-        visiting: Set<VersionId>
+        visiting: Set<VersionId>,
+        onMergeInstantiated?: (origMergeId: VersionId, clonedMergeId: VersionId, dst: VersionSet, src: VersionSet) => void
     ): VersionSet {
         const cached = memo.get(id)
         if (cached != null) {
@@ -831,7 +1508,17 @@ class VersionGraph {
             const next = new Set<VersionId>()
             let changed = false
             for (const item of s) {
-                const sub = this.instantiateNode(item, calleeScopeKey, callerArgs, callSiteId, uri, range, memo, visiting)
+                const sub = this.instantiateNode(
+                    item,
+                    calleeScopeKey,
+                    callerArgs,
+                    callSiteId,
+                    uri,
+                    range,
+                    memo,
+                    visiting,
+                    onMergeInstantiated
+                )
                 if (sub.size !== 1 || !sub.has(item)) {
                     changed = true
                 }
@@ -905,7 +1592,27 @@ class VersionGraph {
                     nextBranches.push(nb.set)
                 }
                 if (anyChanged) {
-                    res = new Set([this.addNode({ kind: 'branch_join', id: this.allocId('join_i'), branches: nextBranches })])
+                    res = new Set([this.addNode({
+                        kind: 'branch_join',
+                        id: this.allocId('join_i'),
+                        branches: nextBranches,
+                        hasAbsentBranch: node.hasAbsentBranch
+                    })])
+                }
+                break
+            }
+            case 'merge': {
+                const d = instSet(node.dst)
+                const s = instSet(node.src)
+                if (d.changed || s.changed) {
+                    const clonedId = this.addNode({
+                        ...node,
+                        id: this.allocId('merge_i'),
+                        dst: d.set,
+                        src: s.set
+                    })
+                    onMergeInstantiated?.(node.id, clonedId, d.set, s.set)
+                    res = new Set([clonedId])
                 }
                 break
             }
@@ -931,8 +1638,27 @@ class VersionGraph {
                 }
                 break
             }
+            case 'unknown': {
+                if (node.inputVersions.size > 0) {
+                    const inp = instSet(node.inputVersions)
+                    if (inp.changed) {
+                        res = new Set([this.addNode({ ...node, id: this.allocId('unk_i'), inputVersions: inp.set })])
+                    }
+                }
+                break
+            }
             default:
                 break
+        }
+
+        // Preserve node-local taints (e.g. dynamic keys / non-scalar struct literals) onto freshly allocated clones
+        if (!(res.size === 1 && res.has(id)) && res.size > 0) {
+            const origTaints = this.nodeTaints.get(id)
+            if (origTaints != null && origTaints.length > 0) {
+                for (const t of origTaints) {
+                    this.addTaint(res, t, true)
+                }
+            }
         }
 
         visiting.delete(id)
@@ -970,22 +1696,53 @@ function joinEnvs (envs: readonly VarEnv[], graph: VersionGraph): VarEnv {
     }
     const joined: VarEnv = new Map()
     for (const v of allVars) {
+        // Fast path: if every incoming env carries the exact same non-empty VersionSet,
+        // reuse it directly instead of allocating a fresh duplicate branch_join node!
+        const firstVs = envs[0].get(v)
+        if (
+            firstVs != null &&
+            firstVs.size > 0 &&
+            envs.every(e => {
+                const cur = e.get(v)
+                return cur != null && setsEqual(cur, firstVs)
+            })
+        ) {
+            joined.set(v, new Set(firstVs))
+            continue
+        }
+
         const distinctBranches: VersionSet[] = []
-        for (const e of envs) {
-            const vs = e.get(v)
-            if (vs != null && vs.size > 0) {
-                if (!distinctBranches.some(b => setsEqual(b, vs))) {
-                    distinctBranches.push(vs)
-                }
+        let hasAbsentBranch = false
+
+        const addBranchSet = (bSet: VersionSet): void => {
+            if (bSet.size === 0) {
+                hasAbsentBranch = true
+                return
+            }
+            // Retain nested branch_join nodes directly so intermediate join identity and node-local
+            // taints (try_catch_ambiguous, loop_carried_taint) are never bypassed or discarded;
+            // convergence signatures normalize nested joins read-only instead.
+            if (!distinctBranches.some(b => setsEqual(b, bSet))) {
+                distinctBranches.push(bSet)
             }
         }
-        if (distinctBranches.length === 1) {
+
+        for (const e of envs) {
+            const vs = e.get(v)
+            if (vs == null || vs.size === 0) {
+                hasAbsentBranch = true
+            } else {
+                addBranchSet(vs)
+            }
+        }
+        if (distinctBranches.length === 1 && !hasAbsentBranch) {
             joined.set(v, new Set(distinctBranches[0]))
-        } else if (distinctBranches.length > 1) {
+        } else if (distinctBranches.length > 0) {
             const joinId = graph.addNode({
                 kind: 'branch_join',
                 id: graph.allocId('join'),
-                branches: distinctBranches
+                branches: distinctBranches,
+                hasAbsentBranch: hasAbsentBranch || undefined
             })
             joined.set(v, new Set([joinId]))
         }
@@ -995,7 +1752,9 @@ function joinEnvs (envs: readonly VarEnv[], graph: VersionGraph): VarEnv {
 
 interface ExecResult {
     readonly env: VarEnv
-    readonly terminated: boolean
+    readonly canFallThrough: boolean
+    readonly hasNormalReturn: boolean
+    readonly allPathsThrow: boolean
     readonly breakEnvs: VarEnv[]
     readonly continueEnvs: VarEnv[]
     readonly throwEnvs: VarEnv[]
@@ -1012,20 +1771,118 @@ export interface FindFieldPathUsagesOptions {
     readonly deps: FieldPathEngineDependencies
 }
 
-export async function findFieldPathUsages (
-    options: FindFieldPathUsagesOptions
-): Promise<FieldPathUsagesWithStatusResult> {
-    const {
-        targetUri,
-        position,
-        eligibleKeys,
-        failedFiles,
-        skippedFiles,
-        discoveryError,
-        missingReleaseEnv,
-        deps
-    } = options
+export interface DescribeStructShapeOptions {
+    readonly targetUri: string
+    readonly position: Position
+    readonly maxDepth: number
+    readonly eligibleKeys: ReadonlySet<string>
+    readonly failedFiles: readonly string[]
+    readonly skippedFiles: readonly string[]
+    readonly discoveryError?: string
+    readonly missingReleaseEnv: boolean
+    readonly deps: FieldPathEngineDependencies
+}
 
+interface WorkspaceFieldGraphBuildResult {
+    readonly canonicalTargetUri: string
+    readonly targetKey: string
+    readonly targetIR: FileFieldPathIR
+    readonly allScopesByKey: ReadonlyMap<string, ScopeFieldIR>
+    readonly graph: VersionGraph
+    readonly recordedAccesses: readonly RecordedAccess[]
+    readonly recordedCursors: readonly RecordedCursorSite[]
+    readonly recordedStructCursors: readonly RecordedStructCursorSite[]
+    readonly unlinkedAccesses: readonly UnlinkedAccessRecord[]
+    readonly allWorkspaceSyntaxIssues: readonly FieldPathUnresolvedCandidate[]
+    readonly nonConvergedScopes: ReadonlySet<string>
+    readonly unspecializedLocalHelperScopes: ReadonlySet<string>
+}
+
+function collectEnforcingIsfieldNodes (
+    condExpr: FieldExpr,
+    keySubst: ReadonlyMap<string, KeyLiteralItem> | null,
+    out: Set<FieldExpr>,
+    negated = false
+): void {
+    if (!negated) {
+        if (condExpr.kind === 'short_circuit' && (condExpr.operator === '||' || condExpr.operator === '|')) {
+            for (const op of condExpr.operands) {
+                collectEnforcingIsfieldNodes(op, keySubst, out, false)
+            }
+        } else if (condExpr.kind === 'unary_not') {
+            collectEnforcingIsfieldNodes(condExpr.operand, keySubst, out, true)
+        }
+        return
+    }
+    if (condExpr.kind === 'short_circuit' && (condExpr.operator === '&&' || condExpr.operator === '&')) {
+        for (const op of condExpr.operands) {
+            collectEnforcingIsfieldNodes(op, keySubst, out, true)
+        }
+    } else if (condExpr.kind === 'isfield') {
+        if (condExpr.literalKeys != null) {
+            if (condExpr.literalKeys.length === 1) {
+                out.add(condExpr)
+            }
+        } else if (condExpr.keyVarName != null && keySubst?.has(condExpr.keyVarName) === true) {
+            out.add(condExpr)
+        }
+    }
+}
+
+async function checkNonStructClassReceiver (
+    rootVarName: string,
+    scopeKey: string,
+    canonicalTargetUri: string,
+    targetIR: FileFieldPathIR,
+    deps: FieldPathEngineDependencies
+): Promise<string | null> {
+    if (rootVarName === '<struct>' || rootVarName === '<expr>') {
+        return null
+    }
+    const ownedScopeContexts: StaticReceiverScopeContext[] = targetIR.scopes.map(s => ({
+        scope: s.scope,
+        scopeKey: s.scopeKey,
+        importTable: s.importTable,
+        parentFunctionScopes: s.parentFunctionScopes,
+        parentImportTables: s.parentFunctionScopes.map(
+            pFn => targetIR.scopes.find(ts => ts.scope === pFn)?.importTable ?? s.importTable
+        )
+    }))
+    const curCtx = ownedScopeContexts.find(c => c.scopeKey === scopeKey)
+    if (curCtx == null) {
+        return null
+    }
+    const classDeps: ClassNameResolutionDeps = {
+        fileInfoIndex: deps.fileInfoIndex,
+        pathResolver: deps.pathResolver,
+        documentManager: deps.documentManager,
+        externalMetadataProvider: deps.externalMetadataProvider,
+        pathEpoch: deps.pathEpoch,
+        isUriInWorkspace: deps.isUriInWorkspace
+    }
+    const receiverClass = await resolveStaticReceiverClass(
+        rootVarName,
+        curCtx,
+        targetIR.codeInfo,
+        canonicalTargetUri,
+        targetIR.sourceIndex,
+        ownedScopeContexts,
+        classDeps
+    )
+    if (
+        (receiverClass.kind === 'workspace_class' || receiverClass.kind === 'external_class') &&
+        receiverClass.qualifiedName.toLowerCase() !== 'struct'
+    ) {
+        return receiverClass.qualifiedName
+    }
+    return null
+}
+
+async function buildWorkspaceFieldGraph (
+    targetUri: string,
+    eligibleKeys: ReadonlySet<string>,
+    deps: FieldPathEngineDependencies
+): Promise<{ readonly ok: true, readonly data: WorkspaceFieldGraphBuildResult } | { readonly ok: false, readonly reason: string }> {
     const canonicalTargetUri = toCanonicalFileUri(targetUri)
     const targetKey = canonicalFileKey(canonicalTargetUri)
 
@@ -1034,13 +1891,28 @@ export async function findFieldPathUsages (
     const allScopesByKey = new Map<string, ScopeFieldIR>()
     const scopesByFileKey = new Map<string, ScopeFieldIR[]>()
     const allWorkspaceSyntaxIssues: FieldPathUnresolvedCandidate[] = []
+    const workspaceResolvableNamesLower = new Set<string>()
+
+    if (!eligibleKeys.has(targetKey)) {
+        return {
+            ok: false,
+            reason: `Target file is excluded from indexed workspace analysis: ${canonicalTargetUri}`
+        }
+    }
 
     const keysToScan = new Set<string>(eligibleKeys)
-    keysToScan.add(targetKey)
 
     for (const key of keysToScan) {
         const entry = deps.fileInfoIndex.getEntryByCanonicalKey(key)
-        if (entry == null || entry.status !== 'ok' || entry.codeInfo == null) {
+        if (entry == null) {
+            continue
+        }
+        const entryFsPath = tryGetNormalizedFsPath(entry.uri) ?? entry.uri
+        const baseMatch = /([^/\\]+)\.m$/i.exec(entryFsPath)
+        if (baseMatch != null) {
+            workspaceResolvableNamesLower.add(baseMatch[1].toLowerCase())
+        }
+        if (entry.status !== 'ok' || entry.codeInfo == null) {
             continue
         }
         let sourceText = entry.normalizedSourceText
@@ -1053,12 +1925,15 @@ export async function findFieldPathUsages (
         if (sourceText == null) {
             continue
         }
-        const fsPath = tryGetNormalizedFsPath(entry.uri) ?? entry.uri
+        const fsPath = entryFsPath
         const ir = getCachedOrExtractFileFieldPathIR(entry.codeInfo, sourceText, fsPath, deps.inheritNestedImports)
         fileIRs.set(key, ir)
         scopesByFileKey.set(key, [...ir.scopes])
         for (const sc of ir.scopes) {
             allScopesByKey.set(sc.scopeKey, sc)
+            if (sc.isPrimaryFunction || (sc.isClassMethod && sc.isStaticMethod)) {
+                workspaceResolvableNamesLower.add(sc.shortName.toLowerCase())
+            }
         }
         for (const issue of ir.syntaxIssues) {
             allWorkspaceSyntaxIssues.push({
@@ -1074,26 +1949,15 @@ export async function findFieldPathUsages (
 
     const targetIR = fileIRs.get(targetKey)
     if (targetIR == null) {
-        return makeUnsupportedResult(
-            `Target file is not indexed or has no source text: ${canonicalTargetUri}`,
-            failedFiles,
-            skippedFiles
-        )
-    }
-
-    // Fail closed immediately if cursor is directly on a syntax issue in the target file
-    for (const issue of targetIR.syntaxIssues) {
-        if (isPositionWithinRange(position, issue.range)) {
-            return makeUnsupportedResult(
-                `Target expression failed syntax recovery (${issue.reason}).`,
-                failedFiles,
-                skippedFiles
-            )
+        return {
+            ok: false,
+            reason: `Target file is not indexed or has no source text: ${canonicalTargetUri}`
         }
     }
 
     // 2. Pre-resolve all direct workspace calls (cached per (callerUri, calleeExpr))
     const callResolveCache = new Map<string, ScopeFieldIR | 'external' | 'ambiguous'>()
+    const shadowedWorkspaceBuiltins = new Set<string>()
     const resolveCallTarget = async (
         callerScope: ScopeFieldIR,
         calleeName: string
@@ -1145,8 +2009,22 @@ export async function findFieldPathUsages (
         const seenScopeKeys = new Set<string>()
 
         for (const expr of candidateExprs) {
+            const exprParts = expr.split('.')
+            const lastLower = exprParts[exprParts.length - 1].toLowerCase()
+            const prevLower = exprParts.length >= 2 ? exprParts[exprParts.length - 2].toLowerCase() : null
+            if (
+                !workspaceResolvableNamesLower.has(lastLower) &&
+                (prevLower == null || !workspaceResolvableNamesLower.has(prevLower))
+            ) {
+                continue
+            }
             const res = await deps.pathResolver.resolvePathDetailed(expr, callerScope.uri, '')
+            if (res.status === 'error') {
+                shadowedWorkspaceBuiltins.add(cacheKey)
+                continue
+            }
             if (res.status === 'resolved' && deps.isUriInWorkspace(res.uri)) {
+                shadowedWorkspaceBuiltins.add(cacheKey)
                 const targetFileScopes = scopesByFileKey.get(res.canonicalKey) ?? []
                 // Primary function match
                 const primary = targetFileScopes.find(s => s.isPrimaryFunction)
@@ -1244,6 +2122,14 @@ export async function findFieldPathUsages (
                     collectCallsInExpr(el, localVars, out)
                 }
                 break
+            case 'short_circuit':
+                for (const op of expr.operands) {
+                    collectCallsInExpr(op, localVars, out)
+                }
+                break
+            case 'unary_not':
+                collectCallsInExpr(expr.operand, localVars, out)
+                break
             case 'composite':
                 for (const s of expr.subExprs) {
                     collectCallsInExpr(s, localVars, out)
@@ -1294,12 +2180,22 @@ export async function findFieldPathUsages (
                 if (s.iterOrCondExpr != null) {
                     collectCallsInExpr(s.iterOrCondExpr, localVars, out)
                 }
+                if (s.loopKind === 'for' && s.isParfor !== true && s.loopVar != null) {
+                    out.add('char')
+                    out.add('string')
+                }
                 collectCallsInStmts(s.body, localVars, out)
             } else if (s.kind === 'try_catch') {
                 collectCallsInStmts(s.tryBody, localVars, out)
                 if (s.catchBody != null) {
                     collectCallsInStmts(s.catchBody, localVars, out)
                 }
+            } else if (s.kind === 'struct_merge') {
+                collectCallsInExpr(s.srcExpr, localVars, out)
+                for (const b of s.requiredBuiltins) {
+                    out.add(b)
+                }
+                collectCallsInStmts(s.fallbackStmts, localVars, out)
             }
         }
     }
@@ -1313,6 +2209,18 @@ export async function findFieldPathUsages (
         }
     }
 
+    const isBuiltinShadowedInWorkspace = (sc: ScopeFieldIR, builtinName: string): boolean => {
+        if (sc.shadowedBuiltins.has(builtinName)) {
+            return true
+        }
+        const key = `${sc.scopeKey}|${builtinName}`
+        if (shadowedWorkspaceBuiltins.has(key)) {
+            return true
+        }
+        const resolved = preResolvedCalls.get(key)
+        return resolved != null && resolved !== 'external'
+    }
+
     // Cross-file transitive alwaysThrows fixed point across all resolved call edges
     const alwaysThrowsScopes = new Set<string>()
     for (const sc of allScopesByKey.values()) {
@@ -1323,7 +2231,7 @@ export async function findFieldPathUsages (
     const isDirectAlwaysThrowExprCrossFile = (sc: ScopeFieldIR, expr: FieldExpr): boolean => {
         if (expr.kind === 'call') {
             const cname = expr.calleeName
-            if ((cname === 'error' || cname === 'rethrow') && !sc.shadowedBuiltins.has(cname)) {
+            if ((cname === 'error' || cname === 'rethrow') && !isBuiltinShadowedInWorkspace(sc, cname)) {
                 return true
             }
             const resolved = preResolvedCalls.get(`${sc.scopeKey}|${cname}`)
@@ -1343,30 +2251,65 @@ export async function findFieldPathUsages (
     const analyzeBlockThrowOutcomeCrossFile = (
         sc: ScopeFieldIR,
         stmts: readonly FieldStmt[]
-    ): { readonly alwaysThrows: boolean, readonly mayReturn: boolean } => {
+    ): { readonly alwaysThrows: boolean, readonly mayReturn: boolean, readonly mayBreakOrContinue: boolean } => {
         let sawMayReturn = false
+        let sawMayBreakOrContinue = false
         for (const stmt of stmts) {
             if (stmt.kind === 'return') {
-                return { alwaysThrows: false, mayReturn: true }
+                return { alwaysThrows: false, mayReturn: true, mayBreakOrContinue: sawMayBreakOrContinue }
+            }
+            if (stmt.kind === 'break' || stmt.kind === 'continue') {
+                return { alwaysThrows: false, mayReturn: sawMayReturn, mayBreakOrContinue: true }
             }
             if (stmt.kind === 'expr' && isDirectAlwaysThrowExprCrossFile(sc, stmt.expr)) {
-                return { alwaysThrows: !sawMayReturn, mayReturn: sawMayReturn }
+                return { alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue, mayReturn: sawMayReturn, mayBreakOrContinue: sawMayBreakOrContinue }
             }
             if ((stmt.kind === 'assign' || stmt.kind === 'multi_assign') && isDirectAlwaysThrowExprCrossFile(sc, stmt.rhs)) {
-                return { alwaysThrows: !sawMayReturn, mayReturn: sawMayReturn }
+                return { alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue, mayReturn: sawMayReturn, mayBreakOrContinue: sawMayBreakOrContinue }
             }
-            if (stmt.kind === 'branch') {
+            if (stmt.kind === 'struct_merge' && stmt.requiredBuiltins.some(b => isBuiltinShadowedInWorkspace(sc, b))) {
+                const fbOutcome = analyzeBlockThrowOutcomeCrossFile(sc, stmt.fallbackStmts)
+                if (fbOutcome.alwaysThrows) {
+                    return { alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue, mayReturn: sawMayReturn || fbOutcome.mayReturn, mayBreakOrContinue: sawMayBreakOrContinue || fbOutcome.mayBreakOrContinue }
+                }
+                if (fbOutcome.mayReturn) {
+                    sawMayReturn = true
+                }
+                if (fbOutcome.mayBreakOrContinue) {
+                    sawMayBreakOrContinue = true
+                }
+            } else if (stmt.kind === 'branch') {
                 const bOutcomes = stmt.branches.map(b => analyzeBlockThrowOutcomeCrossFile(sc, b.body))
                 const branchAlwaysThrows = stmt.hasElseOrOtherwise && bOutcomes.length > 0 && bOutcomes.every(o => o.alwaysThrows)
                 const branchMayReturn = bOutcomes.some(o => o.mayReturn)
+                const branchMayBreakOrContinue = bOutcomes.some(o => o.mayBreakOrContinue)
                 if (branchAlwaysThrows) {
-                    return { alwaysThrows: !sawMayReturn, mayReturn: sawMayReturn }
+                    return { alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue, mayReturn: sawMayReturn, mayBreakOrContinue: sawMayBreakOrContinue }
                 }
                 if (branchMayReturn) {
                     sawMayReturn = true
                 }
+                if (branchMayBreakOrContinue) {
+                    sawMayBreakOrContinue = true
+                }
             } else if (stmt.kind === 'loop') {
                 const bodyOutcome = analyzeBlockThrowOutcomeCrossFile(sc, stmt.body)
+                if (
+                    stmt.loopKind === 'for' &&
+                    stmt.isParfor !== true &&
+                    stmt.iterOrCondExpr != null
+                ) {
+                    const staticKeys = parseStaticRowStringArrayLiterals(stmt.iterOrCondExpr)
+                    if (
+                        staticKeys != null &&
+                        staticKeys.length >= 1 &&
+                        bodyOutcome.alwaysThrows &&
+                        !bodyOutcome.mayReturn &&
+                        !bodyOutcome.mayBreakOrContinue
+                    ) {
+                        return { alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue, mayReturn: sawMayReturn, mayBreakOrContinue: sawMayBreakOrContinue }
+                    }
+                }
                 if (bodyOutcome.mayReturn) {
                     sawMayReturn = true
                 }
@@ -1376,14 +2319,17 @@ export async function findFieldPathUsages (
                     ? analyzeBlockThrowOutcomeCrossFile(sc, stmt.catchBody)
                     : null
                 if (tryOutcome.alwaysThrows && catchOutcome?.alwaysThrows === true) {
-                    return { alwaysThrows: !sawMayReturn, mayReturn: sawMayReturn }
+                    return { alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue, mayReturn: sawMayReturn, mayBreakOrContinue: sawMayBreakOrContinue }
                 }
                 if (tryOutcome.mayReturn || catchOutcome?.mayReturn === true) {
                     sawMayReturn = true
                 }
+                if (tryOutcome.mayBreakOrContinue || catchOutcome?.mayBreakOrContinue === true) {
+                    sawMayBreakOrContinue = true
+                }
             }
         }
-        return { alwaysThrows: false, mayReturn: sawMayReturn }
+        return { alwaysThrows: false, mayReturn: sawMayReturn, mayBreakOrContinue: sawMayBreakOrContinue }
     }
     let atChanged = true
     while (atChanged) {
@@ -1407,6 +2353,7 @@ export async function findFieldPathUsages (
     let prevCallEdgeSigs = new Set<string>()
     let recordedAccesses: RecordedAccess[] = []
     let recordedCursors: RecordedCursorSite[] = []
+    let recordedStructCursors: RecordedStructCursorSite[] = []
     let unlinkedAccesses: UnlinkedAccessRecord[] = []
     const scopeCallerEvalTainted = new Set<string>()
     const scopeBaseEvalTainted = new Set<string>()
@@ -1414,57 +2361,108 @@ export async function findFieldPathUsages (
     const nonConvergedScopes = new Set<string>()
     const recursiveCycleScopes = new Set<string>()
     const helperCalledUnspecialized = new Set<string>()
+    let unspecializedLocalHelperScopes = new Set<string>()
 
-    const describeVersionSetSig = (g: VersionGraph, vs: VersionSet, depth = 0): string => {
+    const collectFlattenedBranchJoinIds = (
+        g: VersionGraph,
+        joinNode: Extract<ValueVersionNode, { kind: 'branch_join' }>,
+        outIds: Set<VersionId>,
+        seenJoins: Set<VersionId> = new Set()
+    ): boolean => {
+        let hasAbsent = joinNode.hasAbsentBranch === true
+        seenJoins.add(joinNode.id)
+        for (const br of joinNode.branches) {
+            if (br.size === 0) {
+                hasAbsent = true
+                continue
+            }
+            for (const bid of br) {
+                const bNode = g.nodes.get(bid)
+                if (bNode?.kind === 'branch_join') {
+                    if (!seenJoins.has(bid)) {
+                        if (collectFlattenedBranchJoinIds(g, bNode, outIds, seenJoins)) {
+                            hasAbsent = true
+                        }
+                    }
+                } else {
+                    outIds.add(bid)
+                }
+            }
+        }
+        return hasAbsent
+    }
+
+    const describeVersionSetSig = (g: VersionGraph, vs: VersionSet, depth = 0, memo: Map<string, string> = new Map()): string => {
         if (vs.size === 0 || depth > 3) {
             return ''
         }
         const parts: string[] = []
         for (const id of vs) {
+            const mKey = `${id}|${depth}`
+            const cached = memo.get(mKey)
+            if (cached != null) {
+                if (cached.length > 0) {
+                    parts.push(cached)
+                }
+                continue
+            }
             const n = g.nodes.get(id)
             if (n == null) {
                 continue
             }
+            memo.set(mKey, '')
+            let sig = ''
             switch (n.kind) {
                 case 'struct_literal':
-                    parts.push(`sl:${n.label}:${Array.from(n.fields.keys()).sort().join(',')}`)
+                    sig = `sl:${n.label}:${Array.from(n.fields.keys()).sort().join(',')}`
                     break
                 case 'param':
-                    parts.push(`p:${n.scopeKey}:${n.paramIndex}`)
+                    sig = `p:${n.scopeKey}:${n.paramIndex}`
                     break
                 case 'write':
-                    parts.push(`w:${n.path.join('.')}(${describeVersionSetSig(g, n.prev, depth + 1)})`)
+                    sig = `w:${n.path.join('.')}(${describeVersionSetSig(g, n.prev, depth + 1, memo)})`
                     break
                 case 'kill':
-                    parts.push(`k:${n.path.join('.')}(${describeVersionSetSig(g, n.prev, depth + 1)})`)
+                    sig = `k:${n.path.join('.')}(${describeVersionSetSig(g, n.prev, depth + 1, memo)})`
                     break
                 case 'copy':
-                    parts.push(`c(${describeVersionSetSig(g, n.from, depth + 1)})`)
+                    sig = `c(${describeVersionSetSig(g, n.from, depth + 1, memo)})`
                     break
                 case 'project':
-                    parts.push(`pr:${n.prefix.join('.')}(${describeVersionSetSig(g, n.base, depth + 1)})`)
+                    sig = `pr:${n.prefix.join('.')}(${describeVersionSetSig(g, n.base, depth + 1, memo)})`
                     break
                 case 'call_return':
-                    parts.push(`r:${n.calleeScopeKey}:${n.outputIndex}(${describeVersionSetSig(g, n.body, depth + 1)})`)
+                    sig = `r:${n.calleeScopeKey}:${n.outputIndex}(${describeVersionSetSig(g, n.body, depth + 1, memo)})`
                     break
                 case 'persistent':
-                    parts.push(`ps:${n.varName}:${n.mode}(${describeVersionSetSig(g, n.init, depth + 1)})`)
+                    sig = `ps:${n.varName}:${n.mode}(${describeVersionSetSig(g, n.init, depth + 1, memo)})`
                     break
-                case 'branch_join':
-                    parts.push(`bj[${n.branches.map(b => describeVersionSetSig(g, b, depth + 1)).sort().join('|')}]`)
+                case 'branch_join': {
+                    const flatIds = new Set<VersionId>()
+                    const flatHasAbsent = collectFlattenedBranchJoinIds(g, n, flatIds)
+                    const flatSigs = Array.from(flatIds).map(fid => describeVersionSetSig(g, new Set([fid]), depth + 1, memo))
+                    sig = `bj${flatHasAbsent ? ':abs' : ''}[${Array.from(new Set(flatSigs)).sort().join('|')}]`
+                    break
+                }
+                case 'merge':
+                    sig = `mg:${n.mode}(${describeVersionSetSig(g, n.dst, depth + 1, memo)}|${describeVersionSetSig(g, n.src, depth + 1, memo)})`
                     break
                 case 'dynamic_write':
-                    parts.push(`dw:${n.keyExpr}`)
+                    sig = `dw:${n.keyExpr}`
                     break
                 case 'dynamic_kill':
-                    parts.push(`dk:${n.keyExpr}`)
+                    sig = `dk:${n.keyExpr}`
                     break
                 case 'dynamic_project':
-                    parts.push(`dp:${n.keyExpr}`)
+                    sig = `dp:${n.keyExpr}`
                     break
                 case 'unknown':
-                    parts.push(`u:${n.originClass}`)
+                    sig = `u:${n.originClass}`
                     break
+            }
+            memo.set(mKey, sig)
+            if (sig.length > 0) {
+                parts.push(sig)
             }
         }
         return Array.from(new Set(parts)).sort().join(';')
@@ -1478,9 +2476,14 @@ export async function findFieldPathUsages (
         const iterCallEdgeSigs = new Set<string>()
         const iterAccesses: RecordedAccess[] = []
         const iterCursors: RecordedCursorSite[] = []
+        const iterStructCursors: RecordedStructCursorSite[] = []
         const iterUnlinked: UnlinkedAccessRecord[] = []
+        const iterPendingMerges: PendingStructMerge[] = []
+        const iterPendingMergesById = new Map<VersionId, PendingStructMerge>()
+        const iterUnspecializedHelpers = new Set<string>()
         const dirtyScopes = new Set<string>()
         let changed = false
+        let iterUnrollSteps = 0
 
         const isRecordable = recordSites
         // Pre-compute symbolic output summaries in the current iterGraph on demand (memoized per scopeKey)
@@ -1490,17 +2493,23 @@ export async function findFieldPathUsages (
             sc: ScopeFieldIR,
             argBindings: readonly VersionSet[] | null,
             keySubst: ReadonlyMap<string, KeyLiteralItem> | null,
+            keyListSubst: ReadonlyMap<string, readonly KeyLiteralItem[]> | null,
             helperContext: { readonly helperName: string, readonly callSiteUri: string, readonly callSiteRange: Range, readonly callSiteExpr: string } | null,
             callStack: ReadonlySet<string>,
-            specializationDepth: number
+            specializationDepth: number,
+            callSiteConditional = false
         ): { readonly outputs: VersionSet[], readonly callerEvalMutated: boolean, readonly baseEvalMutated: boolean } => {
+            const hasKeySpecParams = sc.keyParamIndices.length > 0 || sc.keyListParamIndices.length > 0
             const isUnspecializedLocalHelper =
                 helperContext == null &&
-                sc.keyParamIndices.length > 0 &&
+                hasKeySpecParams &&
                 !sc.isPrimaryFunction &&
                 !sc.isClassMethod &&
                 !sc.isScriptGlobal &&
                 !helperCalledUnspecialized.has(sc.scopeKey)
+            if (isUnspecializedLocalHelper) {
+                iterUnspecializedHelpers.add(sc.scopeKey)
+            }
             const specializedKeyParamNames = new Set<string>(
                 isUnspecializedLocalHelper
                     ? sc.keyParamIndices
@@ -1508,11 +2517,22 @@ export async function findFieldPathUsages (
                         .filter((n): n is string => n != null)
                     : []
             )
+            let activeKeySubst: ReadonlyMap<string, KeyLiteralItem> | null = keySubst
+            let activeEnforcingIsfields: ReadonlySet<FieldExpr> | null = null
+            let activeEnforcedIndices: number[] | null = null
+            let scopeUnrollSteps = 0
+            let scopeLoopIters = 0
             const emitUnlinkedHere = isRecordable && !isUnspecializedLocalHelper
             const env: VarEnv = new Map()
             const returnExitEnvs: VarEnv[] = []
             let callerEvalMutated = sc.hasCallerWorkspaceMutation
             let baseEvalMutated = sc.hasBaseWorkspaceMutation
+
+            const recordStructCursorIfTargetFile = (site: RecordedStructCursorSite): void => {
+                if (isRecordable && helperContext == null && canonicalFileKey(site.uri) === targetKey) {
+                    iterStructCursors.push(site)
+                }
+            }
 
             // Initialize formal input parameters
             const isGuaranteedSelfReceiver =
@@ -1542,6 +2562,19 @@ export async function findFieldPathUsages (
                 } else {
                     const paramId = iterGraph.getOrCreateParam(sc.scopeKey, k, `${sc.qualifiedName}#param[${k}](${pName})`)
                     env.set(pName, new Set([paramId]))
+                }
+                const paramRange = sc.inputParamRanges[k]
+                if (paramRange != null) {
+                    recordStructCursorIfTargetFile({
+                        uri: sc.uri,
+                        range: paramRange,
+                        rootVarName: pName,
+                        prefixPath: [],
+                        enclosingScope: sc.qualifiedName,
+                        scopeKey: sc.scopeKey,
+                        cursorKind: 'param',
+                        versions: env.get(pName) ?? new Set()
+                    })
                 }
             }
             if (sc.isConstructor && sc.outputParams.length > 0 && sc.outputParams[0] != null) {
@@ -1800,6 +2833,9 @@ export async function findFieldPathUsages (
                     case 'literal':
                         return new Set()
                     case 'var': {
+                        if (activeKeySubst?.has(expr.name) === true) {
+                            return new Set()
+                        }
                         if (
                             !curEnv.has(expr.name) &&
                             !sc.localVarNames.has(expr.name) &&
@@ -1820,10 +2856,38 @@ export async function findFieldPathUsages (
                                 return outs[0] ?? new Set()
                             }
                         }
-                        return getVar(expr.name, expr.range)
+                        const varVs = getVar(expr.name, expr.range)
+                        if (
+                            curEnv.has(expr.name) ||
+                            sc.localVarNames.has(expr.name) ||
+                            sc.globalVars.has(expr.name) ||
+                            sc.persistentVars.has(expr.name)
+                        ) {
+                            recordStructCursorIfTargetFile({
+                                uri: sc.uri,
+                                range: expr.range,
+                                rootVarName: expr.name,
+                                prefixPath: [],
+                                enclosingScope: sc.qualifiedName,
+                                scopeKey: sc.scopeKey,
+                                cursorKind: 'var_read',
+                                versions: varVs
+                            })
+                        }
+                        return varVs
                     }
                     case 'dotted_access': {
                         const rootVs = getVar(expr.rootName, expr.componentRanges[0])
+                        recordStructCursorIfTargetFile({
+                            uri: sc.uri,
+                            range: expr.componentRanges[0],
+                            rootVarName: expr.rootName,
+                            prefixPath: [],
+                            enclosingScope: sc.qualifiedName,
+                            scopeKey: sc.scopeKey,
+                            cursorKind: 'dotted_root',
+                            versions: rootVs
+                        })
                         // Record cursor site for each field segment in the dotted chain!
                         for (let i = 0; i < expr.path.length; i++) {
                             const prefixPath = expr.path.slice(0, i + 1)
@@ -1835,6 +2899,16 @@ export async function findFieldPathUsages (
                                 enclosingScope: sc.qualifiedName,
                                 scopeKey: sc.scopeKey,
                                 cursorKind: 'read',
+                                versions: rootVs
+                            })
+                            recordStructCursorIfTargetFile({
+                                uri: sc.uri,
+                                range: expr.componentRanges[i + 1],
+                                rootVarName: expr.rootName,
+                                prefixPath,
+                                enclosingScope: sc.qualifiedName,
+                                scopeKey: sc.scopeKey,
+                                cursorKind: 'dotted_segment',
                                 versions: rootVs
                             })
                         }
@@ -1854,11 +2928,26 @@ export async function findFieldPathUsages (
                     case 'dynamic_field': {
                         const baseVs = evalExpr(expr.base, conditional, curEnv, true)
                         // Check parametric key substitution!
-                        const subst = expr.keyVarName != null ? keySubst?.get(expr.keyVarName) : undefined
+                        const subst = expr.keyVarName != null ? activeKeySubst?.get(expr.keyVarName) : undefined
                         if (subst != null) {
+                            if (!isValidMatlabFieldName(subst.key)) {
+                                return new Set()
+                            }
                             const rootName = expr.base.kind === 'var'
                                 ? expr.base.name
                                 : (expr.base.kind === 'dotted_access' ? expr.base.rootName : '<expr>')
+                            if (helperContext == null) {
+                                recordSiteIfTargetFile({
+                                    uri: sc.uri,
+                                    range: subst.range,
+                                    rootVarName: rootName,
+                                    path: [subst.key],
+                                    enclosingScope: sc.qualifiedName,
+                                    scopeKey: sc.scopeKey,
+                                    cursorKind: 'helper_key',
+                                    versions: baseVs
+                                })
+                            }
                             emitRead(baseVs, [subst.key], rootName, subst.range, expr.rawText, 'helper_read', conditional)
                             return iterGraph.projectVersions(baseVs, [subst.key], sc.uri, expr.range)
                         }
@@ -1998,6 +3087,9 @@ export async function findFieldPathUsages (
 
                         for (const entry of expr.entries) {
                             const valVs = evalExpr(entry.value, conditional, curEnv)
+                            if (!isValidMatlabFieldName(entry.key)) {
+                                continue
+                            }
                             fields.set(entry.key, valVs)
                             fieldWrites.set(entry.key, {
                                 uri: sc.uri,
@@ -2027,6 +3119,9 @@ export async function findFieldPathUsages (
 
                         // Register cursor sites directly on StructLiteralVersion.fields/fieldWrites (not synthetic WriteVersion!)
                         for (const entry of expr.entries) {
+                            if (!isValidMatlabFieldName(entry.key)) {
+                                continue
+                            }
                             recordSiteIfTargetFile({
                                 uri: sc.uri,
                                 range: entry.keyRange,
@@ -2068,8 +3163,13 @@ export async function findFieldPathUsages (
                         const rootName = expr.base.kind === 'var'
                             ? expr.base.name
                             : (expr.base.kind === 'dotted_access' ? expr.base.rootName : '<expr>')
+                        const isEnforcedNode = activeEnforcingIsfields?.has(expr) === true
                         if (expr.literalKeys != null) {
                             for (const lk of expr.literalKeys) {
+                                // Skip legal MATLAB probes of impossible field names (e.g. "", "__proto__", "1bad")
+                                if (!isValidMatlabFieldName(lk.key)) {
+                                    continue
+                                }
                                 recordSiteIfTargetFile({
                                     uri: sc.uri,
                                     range: lk.range,
@@ -2080,12 +3180,34 @@ export async function findFieldPathUsages (
                                     cursorKind: 'isfield_key',
                                     versions: baseVs
                                 })
+                                const accessIdx = iterAccesses.length
                                 emitExistenceCheck(baseVs, [lk.key], rootName, lk.range, expr.rawText, conditional)
+                                if (isEnforcedNode && isRecordable && activeEnforcedIndices != null && iterAccesses.length > accessIdx) {
+                                    activeEnforcedIndices.push(accessIdx)
+                                }
                             }
                         } else {
-                            const subst = expr.keyVarName != null ? keySubst?.get(expr.keyVarName) : undefined
+                            const subst = expr.keyVarName != null ? activeKeySubst?.get(expr.keyVarName) : undefined
                             if (subst != null) {
-                                emitExistenceCheck(baseVs, [subst.key], rootName, subst.range, expr.rawText, conditional)
+                                if (isValidMatlabFieldName(subst.key)) {
+                                    if (helperContext == null) {
+                                        recordSiteIfTargetFile({
+                                            uri: sc.uri,
+                                            range: subst.range,
+                                            rootVarName: rootName,
+                                            path: [subst.key],
+                                            enclosingScope: sc.qualifiedName,
+                                            scopeKey: sc.scopeKey,
+                                            cursorKind: 'helper_key',
+                                            versions: baseVs
+                                        })
+                                    }
+                                    const accessIdx = iterAccesses.length
+                                    emitExistenceCheck(baseVs, [subst.key], rootName, subst.range, expr.rawText, conditional)
+                                    if (isEnforcedNode && isRecordable && activeEnforcedIndices != null && iterAccesses.length > accessIdx) {
+                                        activeEnforcedIndices.push(accessIdx)
+                                    }
+                                }
                             } else if (expr.keyVarName != null && specializedKeyParamNames.has(expr.keyVarName) && hasParamDependency(baseVs)) {
                                 // Handled by per-call-site specialization; skip symbolic taint when no unspecialized call exists
                             } else {
@@ -2161,6 +3283,9 @@ export async function findFieldPathUsages (
                         if (expr.literalKeys != null) {
                             let curVs = baseVs
                             for (const lk of expr.literalKeys) {
+                                if (!isValidMatlabFieldName(lk.key)) {
+                                    continue
+                                }
                                 // Cursor on rmfield key selects pre-kill `(prev, [key])`!
                                 recordSiteIfTargetFile({
                                     uri: sc.uri,
@@ -2199,8 +3324,23 @@ export async function findFieldPathUsages (
                             }
                             return curVs
                         }
-                        const subst = expr.keyVarName != null ? keySubst?.get(expr.keyVarName) : undefined
+                        const subst = expr.keyVarName != null ? activeKeySubst?.get(expr.keyVarName) : undefined
                         if (subst != null) {
+                            if (!isValidMatlabFieldName(subst.key)) {
+                                return baseVs
+                            }
+                            if (helperContext == null) {
+                                recordSiteIfTargetFile({
+                                    uri: sc.uri,
+                                    range: subst.range,
+                                    rootVarName: rootName,
+                                    path: [subst.key],
+                                    enclosingScope: sc.qualifiedName,
+                                    scopeKey: sc.scopeKey,
+                                    cursorKind: 'helper_key',
+                                    versions: baseVs
+                                })
+                            }
                             const killReason = `Field "${subst.key}" removed via helper ${expr.rawText}.`
                             const killId = iterGraph.addNode({
                                 kind: 'kill',
@@ -2273,14 +3413,14 @@ export async function findFieldPathUsages (
                                 ? [...expr.literalPath]
                                 : undefined
                         let viaSubst = false
-                        if (resolvedLiteralPath == null && keySubst != null && keyArgExprs.length > 0) {
+                        if (resolvedLiteralPath == null && activeKeySubst != null && keyArgExprs.length > 0) {
                             const substPath: KeyLiteralItem[] = []
                             let allResolved = true
                             for (const kArg of keyArgExprs) {
                                 if (kArg.kind === 'literal' && kArg.scalarType === 'string' && kArg.stringValue != null) {
                                     substPath.push({ key: kArg.stringValue, range: kArg.innerRange ?? kArg.range })
                                 } else if (kArg.kind === 'var') {
-                                    const substItem = keySubst.get(kArg.name)
+                                    const substItem = activeKeySubst.get(kArg.name)
                                     if (substItem != null) {
                                         substPath.push(substItem)
                                         viaSubst = true
@@ -2298,7 +3438,7 @@ export async function findFieldPathUsages (
                             }
                         }
 
-                        if (resolvedLiteralPath != null && resolvedLiteralPath.length > 0) {
+                        if (resolvedLiteralPath != null && resolvedLiteralPath.length > 0 && resolvedLiteralPath.every(k => isValidMatlabFieldName(k.key))) {
                             const path = resolvedLiteralPath.map(k => k.key)
                             const lastKey = resolvedLiteralPath[resolvedLiteralPath.length - 1]
                             const occ: FieldPathOccurrence = {
@@ -2320,7 +3460,7 @@ export async function findFieldPathUsages (
                                 occurrence: occ,
                                 rhs: valVs
                             })
-                            if (!viaSubst) {
+                            if (!viaSubst || helperContext == null) {
                                 for (let i = 0; i < resolvedLiteralPath.length; i++) {
                                     recordSiteIfTargetFile({
                                         uri: sc.uri,
@@ -2329,7 +3469,7 @@ export async function findFieldPathUsages (
                                         path: path.slice(0, i + 1),
                                         enclosingScope: sc.qualifiedName,
                                         scopeKey: sc.scopeKey,
-                                        cursorKind: 'write',
+                                        cursorKind: viaSubst ? 'helper_key' : 'write',
                                         versions: new Set([wrId])
                                     })
                                 }
@@ -2402,14 +3542,14 @@ export async function findFieldPathUsages (
                                 ? [...expr.literalPath]
                                 : undefined
                         let viaSubst = false
-                        if (resolvedLiteralPath == null && keySubst != null && keyArgExprs.length > 0) {
+                        if (resolvedLiteralPath == null && activeKeySubst != null && keyArgExprs.length > 0) {
                             const substPath: KeyLiteralItem[] = []
                             let allResolved = true
                             for (const kArg of keyArgExprs) {
                                 if (kArg.kind === 'literal' && kArg.scalarType === 'string' && kArg.stringValue != null) {
                                     substPath.push({ key: kArg.stringValue, range: kArg.innerRange ?? kArg.range })
                                 } else if (kArg.kind === 'var') {
-                                    const substItem = keySubst.get(kArg.name)
+                                    const substItem = activeKeySubst.get(kArg.name)
                                     if (substItem != null) {
                                         substPath.push(substItem)
                                         viaSubst = true
@@ -2427,10 +3567,10 @@ export async function findFieldPathUsages (
                             }
                         }
 
-                        if (resolvedLiteralPath != null && resolvedLiteralPath.length > 0) {
+                        if (resolvedLiteralPath != null && resolvedLiteralPath.length > 0 && resolvedLiteralPath.every(k => isValidMatlabFieldName(k.key))) {
                             const path = resolvedLiteralPath.map(k => k.key)
                             const lastKey = resolvedLiteralPath[resolvedLiteralPath.length - 1]
-                            if (!viaSubst) {
+                            if (!viaSubst || helperContext == null) {
                                 for (let i = 0; i < resolvedLiteralPath.length; i++) {
                                     recordSiteIfTargetFile({
                                         uri: sc.uri,
@@ -2439,7 +3579,7 @@ export async function findFieldPathUsages (
                                         path: path.slice(0, i + 1),
                                         enclosingScope: sc.qualifiedName,
                                         scopeKey: sc.scopeKey,
-                                        cursorKind: 'read',
+                                        cursorKind: viaSubst ? 'helper_key' : 'read',
                                         versions: baseVs
                                     })
                                 }
@@ -2563,6 +3703,16 @@ export async function findFieldPathUsages (
                             reason: 'Cell array literal.'
                         })
                         return new Set([cellId])
+                    }
+                    case 'short_circuit': {
+                        for (let i = 0; i < expr.operands.length; i++) {
+                            evalExpr(expr.operands[i], i === 0 ? conditional : true, curEnv)
+                        }
+                        return new Set()
+                    }
+                    case 'unary_not': {
+                        evalExpr(expr.operand, conditional, curEnv)
+                        return new Set()
                     }
                     case 'composite': {
                         const inputs = new Set<VersionId>()
@@ -2779,8 +3929,8 @@ export async function findFieldPathUsages (
                         role: 'all',
                         reason
                     })
-                    return Array.from({ length: outCount }, () => new Set([
-                        iterGraph.addNode({
+                    return Array.from({ length: outCount }, () => {
+                        const cycleId = iterGraph.addNode({
                             kind: 'unknown',
                             id: iterGraph.allocId('cycle_ret'),
                             uri: sc.uri,
@@ -2789,12 +3939,23 @@ export async function findFieldPathUsages (
                             inputVersions: allInputs,
                             reason
                         })
-                    ]))
+                        iterGraph.addTaint(new Set([cycleId]), {
+                            uri: sc.uri,
+                            range: callExpr.range,
+                            expression: callExpr.rawText,
+                            pathScope: { kind: 'all' },
+                            kind: 'recursive_cycle',
+                            role: 'all',
+                            reason
+                        })
+                        return new Set([cycleId])
+                    })
                 }
 
-                // Parametric 1-level literal-key helper specialization (e.g., `getField`, `copyConfiguredKnobs`)
-                if (callee.keyParamIndices.length > 0 && specializationDepth < 1) {
+                // Parametric 1-level literal-key / static key-list helper specialization (e.g., `getField`, `copyConfiguredKnobs`, `resolveNumericAxis`)
+                if ((callee.keyParamIndices.length > 0 || callee.keyListParamIndices.length > 0) && specializationDepth < 1) {
                     const literalSubst = new Map<string, KeyLiteralItem>()
+                    const listSubst = new Map<string, readonly KeyLiteralItem[]>()
                     let allKeyParamsLiteral = true
                     for (const kIdx of callee.keyParamIndices) {
                         const kParamName = callee.inputParams[kIdx]
@@ -2815,17 +3976,43 @@ export async function findFieldPathUsages (
                             break
                         }
                     }
+                    if (allKeyParamsLiteral) {
+                        for (const klIdx of callee.keyListParamIndices) {
+                            const klParamName = callee.inputParams[klIdx]
+                            const klArgExpr = callExpr.args[klIdx]
+                            const parsedList = klArgExpr != null ? parseStaticRowStringArrayLiterals(klArgExpr) : null
+                            if (klParamName != null && parsedList != null && parsedList.length > 0) {
+                                listSubst.set(klParamName, parsedList)
+                            } else {
+                                allKeyParamsLiteral = false
+                                break
+                            }
+                        }
+                    }
 
-                    if (allKeyParamsLiteral && literalSubst.size > 0) {
-                        // Also link non-key caller arguments to callee's symbolic ParamVersion nodes so
-                        // queries placed directly on static accesses inside a mixed helper still see callers!
+                    if (allKeyParamsLiteral && (literalSubst.size > 0 || listSubst.size > 0)) {
+                        // Always link non-key caller arguments to callee's symbolic ParamVersion nodes so
+                        // formal producer queries inside primary or mixed helpers see specialized callers.
+                        // Mark edges as specializedOnly when the callee's unspecialized body carries dynamic
+                        // taints so forward consumption walks from specialized callers stay isolated!
+                        const calleeSuppressesUnspecialized =
+                            !callee.isPrimaryFunction &&
+                            !callee.isClassMethod &&
+                            !callee.isScriptGlobal &&
+                            !helperCalledUnspecialized.has(callee.scopeKey)
                         if (!isUnspecializedLocalHelper) {
+                            const specializedOnly = !calleeSuppressesUnspecialized
                             for (let k = 0; k < Math.min(argVersions.length, callee.inputParams.length); k++) {
                                 const pName = callee.inputParams[k]
-                                if (pName != null && !callee.keyParamIndices.includes(k) && argVersions[k].size > 0) {
+                                if (
+                                    pName != null &&
+                                    !callee.keyParamIndices.includes(k) &&
+                                    !callee.keyListParamIndices.includes(k) &&
+                                    argVersions[k].size > 0
+                                ) {
                                     const paramId = iterGraph.getOrCreateParam(callee.scopeKey, k, `${callee.qualifiedName}#param[${k}](${pName})`)
-                                    iterGraph.linkCallArgToParam(paramId, argVersions[k])
-                                    const edgeSig = `${callSiteId}|${k}|${describeVersionSetSig(iterGraph, argVersions[k])}`
+                                    iterGraph.linkCallArgToParam(paramId, argVersions[k], conditional, specializedOnly)
+                                    const edgeSig = `${callSiteId}|${k}|${conditional ? '1' : '0'}|${specializedOnly ? 's' : 'u'}|${describeVersionSetSig(iterGraph, argVersions[k])}`
                                     iterCallEdgeSigs.add(edgeSig)
                                     if (!prevCallEdgeSigs.has(edgeSig)) {
                                         changed = true
@@ -2873,13 +4060,54 @@ export async function findFieldPathUsages (
                                 })
                             }
                         }
+                        for (const klIdx of callee.keyListParamIndices) {
+                            const klParamName = callee.inputParams[klIdx]
+                            const items = klParamName != null ? listSubst.get(klParamName) : undefined
+                            if (items == null) {
+                                continue
+                            }
+                            const targetSpec = callee.keyListTargetSpecByParam.get(klIdx)
+                            for (const item of items) {
+                                if (targetSpec == null || targetSpec === 'ambiguous') {
+                                    recordSiteIfTargetFile({
+                                        uri: sc.uri,
+                                        range: item.range,
+                                        rootVarName: '<expr>',
+                                        path: [item.key],
+                                        enclosingScope: sc.qualifiedName,
+                                        scopeKey: sc.scopeKey,
+                                        cursorKind: 'unsupported',
+                                        versions: new Set(),
+                                        unsupportedReason: `Helper key-list parameter in "${callee.qualifiedName}" targets multiple or non-parameter structs and cannot be uniquely bound at the call site.`
+                                    })
+                                    continue
+                                }
+                                const structArgIdx = targetSpec.paramIndex
+                                const targetStructVs = argVersions[structArgIdx] ?? new Set<VersionId>()
+                                const structArgExpr = callExpr.args[structArgIdx]
+                                const rootVarName = structArgExpr?.kind === 'var'
+                                    ? structArgExpr.name
+                                    : (structArgExpr?.kind === 'dotted_access' ? structArgExpr.rootName : '<expr>')
+                                recordSiteIfTargetFile({
+                                    uri: sc.uri,
+                                    range: item.range,
+                                    rootVarName,
+                                    path: [...targetSpec.prefix, item.key],
+                                    enclosingScope: sc.qualifiedName,
+                                    scopeKey: sc.scopeKey,
+                                    cursorKind: 'helper_key',
+                                    versions: targetStructVs
+                                })
+                            }
+                        }
 
                         const nextStack = new Set(callStack)
                         nextStack.add(callee.scopeKey)
                         const specRes = evaluateScope(
                             callee,
                             argVersions,
-                            literalSubst,
+                            literalSubst.size > 0 ? literalSubst : null,
+                            listSubst.size > 0 ? listSubst : null,
                             {
                                 helperName: callee.qualifiedName,
                                 callSiteUri: sc.uri,
@@ -2887,7 +4115,8 @@ export async function findFieldPathUsages (
                                 callSiteExpr: callExpr.rawText
                             },
                             nextStack,
-                            specializationDepth + 1
+                            specializationDepth + 1,
+                            conditional
                         )
                         if (specRes.callerEvalMutated) {
                             callerEvalMutated = true
@@ -2934,15 +4163,19 @@ export async function findFieldPathUsages (
 
                 // Normal workspace call: link caller arg versions -> callee ParamVersion nodes!
                 if (!isUnspecializedLocalHelper) {
-                    if (callee.keyParamIndices.length > 0) {
-                        helperCalledUnspecialized.add(callee.scopeKey)
+                    if (callee.keyParamIndices.length > 0 || callee.keyListParamIndices.length > 0) {
+                        if (!helperCalledUnspecialized.has(callee.scopeKey)) {
+                            helperCalledUnspecialized.add(callee.scopeKey)
+                            changed = true
+                            dirtyScopes.add(callee.scopeKey)
+                        }
                     }
                     for (let k = 0; k < Math.min(argVersions.length, callee.inputParams.length); k++) {
                         const pName = callee.inputParams[k]
                         if (pName != null && argVersions[k].size > 0) {
                             const paramId = iterGraph.getOrCreateParam(callee.scopeKey, k, `${callee.qualifiedName}#param[${k}](${pName})`)
-                            iterGraph.linkCallArgToParam(paramId, argVersions[k])
-                            const edgeSig = `${callSiteId}|${k}|${describeVersionSetSig(iterGraph, argVersions[k])}`
+                            iterGraph.linkCallArgToParam(paramId, argVersions[k], conditional)
+                            const edgeSig = `${callSiteId}|${k}|${conditional ? '1' : '0'}|${describeVersionSetSig(iterGraph, argVersions[k])}`
                             iterCallEdgeSigs.add(edgeSig)
                             if (!prevCallEdgeSigs.has(edgeSig)) {
                                 changed = true
@@ -2958,7 +4191,7 @@ export async function findFieldPathUsages (
                 if (curCalleeSummary == null) {
                     const nextStack = new Set(callStack)
                     nextStack.add(callee.scopeKey)
-                    curCalleeSummary = evaluateScope(callee, null, null, null, nextStack, specializationDepth)
+                    curCalleeSummary = evaluateScope(callee, null, null, null, null, nextStack, specializationDepth, false)
                     currentIterSummaries.set(callee.scopeKey, curCalleeSummary)
                 }
 
@@ -3007,7 +4240,36 @@ export async function findFieldPathUsages (
                         argVersions,
                         callSiteId,
                         sc.uri,
-                        callExpr.range
+                        callExpr.range,
+                        new Map(),
+                        (origMergeId, clonedMergeId, clonedDst, clonedSrc) => {
+                            if (!isRecordable || isUnspecializedLocalHelper) {
+                                return
+                            }
+                            const origPending = iterPendingMergesById.get(origMergeId)
+                            if (origPending == null) {
+                                return
+                            }
+                            origPending.wasInstantiated = true
+                            const clonedPending: PendingStructMerge = {
+                                mergeId: clonedMergeId,
+                                dstVs: clonedDst,
+                                srcVs: clonedSrc,
+                                mode: origPending.mode,
+                                dstVar: origPending.dstVar,
+                                srcRootName: origPending.srcRootName,
+                                uri: origPending.uri,
+                                range: origPending.range,
+                                expression: origPending.expression,
+                                enclosingScope: origPending.enclosingScope,
+                                enclosingScopeKey: origPending.enclosingScopeKey,
+                                conditional: origPending.conditional || conditional,
+                                viaHelper: origPending.viaHelper ?? callee.qualifiedName,
+                                wasInstantiated: false
+                            }
+                            iterPendingMerges.push(clonedPending)
+                            iterPendingMergesById.set(clonedMergeId, clonedPending)
+                        }
                     )
                     if (instantiated.size === 0) {
                         return new Set()
@@ -3021,6 +4283,11 @@ export async function findFieldPathUsages (
                         body: instantiated,
                         label: `${callee.qualifiedName}#out[${r}]`
                     })
+                    for (const origOutId of symOut) {
+                        if (!instantiated.has(origOutId)) {
+                            iterGraph.linkSymbolicOutputInstance(origOutId, retId, conditional)
+                        }
+                    }
                     return new Set([retId])
                 })
             }
@@ -3038,6 +4305,16 @@ export async function findFieldPathUsages (
                     case 'var': {
                         if (rhsVs.size === 0) {
                             curEnv.delete(lhs.name)
+                            recordStructCursorIfTargetFile({
+                                uri: sc.uri,
+                                range: lhs.range,
+                                rootVarName: lhs.name,
+                                prefixPath: [],
+                                enclosingScope: sc.qualifiedName,
+                                scopeKey: sc.scopeKey,
+                                cursorKind: 'var_write',
+                                versions: new Set()
+                            })
                             return
                         }
                         // Copy-on-assign value semantics!
@@ -3048,7 +4325,18 @@ export async function findFieldPathUsages (
                             uri: sc.uri,
                             range: lhs.range
                         })
-                        curEnv.set(lhs.name, new Set([cpId]))
+                        const nextSet = new Set([cpId])
+                        curEnv.set(lhs.name, nextSet)
+                        recordStructCursorIfTargetFile({
+                            uri: sc.uri,
+                            range: lhs.range,
+                            rootVarName: lhs.name,
+                            prefixPath: [],
+                            enclosingScope: sc.qualifiedName,
+                            scopeKey: sc.scopeKey,
+                            cursorKind: 'var_write',
+                            versions: nextSet
+                        })
                         return
                     }
                     case 'dotted': {
@@ -3101,15 +4389,36 @@ export async function findFieldPathUsages (
                             })
                         }
                         curEnv.set(lhs.rootName, nextSet)
+                        recordStructCursorIfTargetFile({
+                            uri: sc.uri,
+                            range: lhs.componentRanges[0],
+                            rootVarName: lhs.rootName,
+                            prefixPath: [],
+                            enclosingScope: sc.qualifiedName,
+                            scopeKey: sc.scopeKey,
+                            cursorKind: 'dotted_root',
+                            versions: nextSet
+                        })
                         for (let i = 0; i < lhs.path.length; i++) {
+                            const prefixPath = lhs.path.slice(0, i + 1)
                             recordSiteIfTargetFile({
                                 uri: sc.uri,
                                 range: lhs.componentRanges[i + 1],
                                 rootVarName: lhs.rootName,
-                                path: lhs.path.slice(0, i + 1),
+                                path: prefixPath,
                                 enclosingScope: sc.qualifiedName,
                                 scopeKey: sc.scopeKey,
                                 cursorKind: 'write',
+                                versions: nextSet
+                            })
+                            recordStructCursorIfTargetFile({
+                                uri: sc.uri,
+                                range: lhs.componentRanges[i + 1],
+                                rootVarName: lhs.rootName,
+                                prefixPath,
+                                enclosingScope: sc.qualifiedName,
+                                scopeKey: sc.scopeKey,
+                                cursorKind: 'dotted_segment',
                                 versions: nextSet
                             })
                         }
@@ -3139,8 +4448,11 @@ export async function findFieldPathUsages (
                         for (const te of lhs.trailingExprs ?? []) {
                             evalExpr(te, conditional, curEnv)
                         }
-                        const subst = lhs.keyVarName != null && lhs.hasTrailingDynamicOrIndex !== true ? keySubst?.get(lhs.keyVarName) : undefined
+                        const subst = lhs.keyVarName != null && lhs.hasTrailingDynamicOrIndex !== true ? activeKeySubst?.get(lhs.keyVarName) : undefined
                         if (subst != null) {
+                            if (!isValidMatlabFieldName(subst.key)) {
+                                return
+                            }
                             const fullPath = [...lhs.staticPrefix, subst.key, ...lhs.trailingStatic]
                             const occ: FieldPathOccurrence = {
                                 uri: helperContext?.callSiteUri ?? sc.uri,
@@ -3161,6 +4473,18 @@ export async function findFieldPathUsages (
                                 occurrence: occ,
                                 rhs: rhsVs
                             })
+                            if (helperContext == null) {
+                                recordSiteIfTargetFile({
+                                    uri: sc.uri,
+                                    range: subst.range,
+                                    rootVarName: lhs.rootName,
+                                    path: fullPath,
+                                    enclosingScope: sc.qualifiedName,
+                                    scopeKey: sc.scopeKey,
+                                    cursorKind: 'helper_key',
+                                    versions: new Set([wrId])
+                                })
+                            }
                             curEnv.set(lhs.rootName, new Set([wrId]))
                             return
                         }
@@ -3330,6 +4654,11 @@ export async function findFieldPathUsages (
                                 return true
                             }
                             break
+                        case 'merge':
+                            if (hasParamDependency(node.dst, seen) || hasParamDependency(node.src, seen)) {
+                                return true
+                            }
+                            break
                         case 'persistent':
                             if (node.mode === 'mutated' || hasParamDependency(node.init, seen)) {
                                 return true
@@ -3350,6 +4679,7 @@ export async function findFieldPathUsages (
                     return { sig: '', truncated: false }
                 }
                 let truncated = false
+                const nodeMemo = new Map<string, string>()
                 const walkSig = (s: VersionSet, d: number): string => {
                     if (s.size === 0) {
                         return ''
@@ -3360,50 +4690,71 @@ export async function findFieldPathUsages (
                     }
                     const parts: string[] = []
                     for (const id of s) {
+                        const mKey = `${id}|${d}`
+                        const cached = nodeMemo.get(mKey)
+                        if (cached != null) {
+                            if (cached.length > 0) {
+                                parts.push(cached)
+                            }
+                            continue
+                        }
                         const n = iterGraph.nodes.get(id)
                         if (n == null) {
                             continue
                         }
+                        nodeMemo.set(mKey, '')
+                        let sig = ''
                         switch (n.kind) {
                             case 'struct_literal':
-                                parts.push(`sl:${n.label}:${Array.from(n.fields.entries()).map(([k, fv]) => `${k}=${walkSig(fv, d + 1)}`).sort().join(',')}`)
+                                sig = `sl:${n.label}:${Array.from(n.fields.entries()).map(([k, fv]) => `${k}=${walkSig(fv, d + 1)}`).sort().join(',')}`
                                 break
                             case 'param':
-                                parts.push(`p:${n.scopeKey}:${n.paramIndex}`)
+                                sig = `p:${n.scopeKey}:${n.paramIndex}`
                                 break
                             case 'write':
-                                parts.push(`w:${n.path.join('.')}(${walkSig(n.prev, d + 1)}|${walkSig(n.rhs, d + 1)})`)
+                                sig = `w:${n.path.join('.')}(${walkSig(n.prev, d + 1)}|${walkSig(n.rhs, d + 1)})`
                                 break
                             case 'kill':
-                                parts.push(`k:${n.path.join('.')}(${walkSig(n.prev, d + 1)})`)
+                                sig = `k:${n.path.join('.')}(${walkSig(n.prev, d + 1)})`
                                 break
                             case 'copy':
-                                parts.push(`c(${walkSig(n.from, d + 1)})`)
+                                sig = `c(${walkSig(n.from, d + 1)})`
                                 break
                             case 'project':
-                                parts.push(`pr:${n.prefix.join('.')}(${walkSig(n.base, d + 1)})`)
+                                sig = `pr:${n.prefix.join('.')}(${walkSig(n.base, d + 1)})`
                                 break
                             case 'call_return':
-                                parts.push(`r:${n.calleeScopeKey}:${n.outputIndex}(${walkSig(n.body, d + 1)})`)
+                                sig = `r:${n.calleeScopeKey}:${n.outputIndex}(${walkSig(n.body, d + 1)})`
                                 break
                             case 'persistent':
-                                parts.push(`ps:${n.varName}:${n.mode}(${walkSig(n.init, d + 1)})`)
+                                sig = `ps:${n.varName}:${n.mode}(${walkSig(n.init, d + 1)})`
                                 break
-                            case 'branch_join':
-                                parts.push(`bj[${n.branches.map(b => walkSig(b, d + 1)).sort().join('|')}]`)
+                            case 'branch_join': {
+                                const flatIds = new Set<VersionId>()
+                                const flatHasAbsent = collectFlattenedBranchJoinIds(iterGraph, n, flatIds)
+                                const flatSigs = Array.from(flatIds).map(fid => walkSig(new Set([fid]), d + 1))
+                                sig = `bj${flatHasAbsent ? ':abs' : ''}[${Array.from(new Set(flatSigs)).sort().join('|')}]`
+                                break
+                            }
+                            case 'merge':
+                                sig = `mg:${n.mode}(${walkSig(n.dst, d + 1)}|${walkSig(n.src, d + 1)})`
                                 break
                             case 'dynamic_write':
-                                parts.push(`dw:${n.keyExpr}(${walkSig(n.prev, d + 1)})`)
+                                sig = `dw:${n.keyExpr}(${walkSig(n.prev, d + 1)})`
                                 break
                             case 'dynamic_kill':
-                                parts.push(`dk:${n.keyExpr}(${walkSig(n.prev, d + 1)})`)
+                                sig = `dk:${n.keyExpr}(${walkSig(n.prev, d + 1)})`
                                 break
                             case 'dynamic_project':
-                                parts.push(`dp:${n.keyExpr}(${walkSig(n.base, d + 1)})`)
+                                sig = `dp:${n.keyExpr}(${walkSig(n.base, d + 1)})`
                                 break
                             case 'unknown':
-                                parts.push(`u:${n.originClass}`)
+                                sig = `u:${n.originClass}`
                                 break
+                        }
+                        nodeMemo.set(mKey, sig)
+                        if (sig.length > 0) {
+                            parts.push(sig)
                         }
                     }
                     return Array.from(new Set(parts)).sort().join(';')
@@ -3418,11 +4769,20 @@ export async function findFieldPathUsages (
                 captureThrowPoints = false
             ): ExecResult => {
                 let curEnv = startEnv
+                let effConditional = conditional
+                let sawNormalReturn = false
                 const breakEnvs: VarEnv[] = []
                 const continueEnvs: VarEnv[] = []
                 const throwEnvs: VarEnv[] = []
+                const outputParamSet = new Set(sc.outputParams.filter((o): o is string => o != null))
+                const keyListParamNames = new Set(
+                    sc.keyListParamIndices
+                        .map(idx => sc.inputParams[idx])
+                        .filter((n): n is string => n != null)
+                )
 
-                for (const stmt of stmts) {
+                for (let stmtIdx = 0; stmtIdx < stmts.length; stmtIdx++) {
+                    const stmt = stmts[stmtIdx]
                     if (captureThrowPoints) {
                         throwEnvs.push(cloneEnv(curEnv))
                     }
@@ -3430,15 +4790,39 @@ export async function findFieldPathUsages (
                         case 'return': {
                             attachScopeTaints(curEnv)
                             returnExitEnvs.push(cloneEnv(curEnv))
-                            return { env: curEnv, terminated: true, breakEnvs, continueEnvs, throwEnvs }
+                            return {
+                                env: curEnv,
+                                canFallThrough: false,
+                                hasNormalReturn: true,
+                                allPathsThrow: false,
+                                breakEnvs,
+                                continueEnvs,
+                                throwEnvs
+                            }
                         }
                         case 'break': {
                             breakEnvs.push(cloneEnv(curEnv))
-                            return { env: curEnv, terminated: true, breakEnvs, continueEnvs, throwEnvs }
+                            return {
+                                env: curEnv,
+                                canFallThrough: false,
+                                hasNormalReturn: sawNormalReturn,
+                                allPathsThrow: false,
+                                breakEnvs,
+                                continueEnvs,
+                                throwEnvs
+                            }
                         }
                         case 'continue': {
                             continueEnvs.push(cloneEnv(curEnv))
-                            return { env: curEnv, terminated: true, breakEnvs, continueEnvs, throwEnvs }
+                            return {
+                                env: curEnv,
+                                canFallThrough: false,
+                                hasNormalReturn: sawNormalReturn,
+                                allPathsThrow: false,
+                                breakEnvs,
+                                continueEnvs,
+                                throwEnvs
+                            }
                         }
                         case 'clear': {
                             if (stmt.targets === 'all') {
@@ -3469,42 +4853,132 @@ export async function findFieldPathUsages (
                         case 'syntax_error':
                             break
                         case 'expr': {
-                            evalExpr(stmt.expr, conditional, curEnv)
+                            evalExpr(stmt.expr, effConditional, curEnv)
                             if (isDirectAlwaysThrowExprCrossFile(sc, stmt.expr)) {
                                 throwEnvs.push(cloneEnv(curEnv))
-                                return { env: curEnv, terminated: true, breakEnvs, continueEnvs, throwEnvs }
+                                return {
+                                    env: curEnv,
+                                    canFallThrough: false,
+                                    hasNormalReturn: sawNormalReturn,
+                                    allPathsThrow: !sawNormalReturn && breakEnvs.length === 0 && continueEnvs.length === 0,
+                                    breakEnvs,
+                                    continueEnvs,
+                                    throwEnvs
+                                }
                             }
                             break
                         }
                         case 'assign': {
-                            const rhsVs = evalExpr(stmt.rhs, conditional, curEnv)
+                            const rhsVs = evalExpr(stmt.rhs, effConditional, curEnv)
                             if (isDirectAlwaysThrowExprCrossFile(sc, stmt.rhs)) {
                                 throwEnvs.push(cloneEnv(curEnv))
-                                return { env: curEnv, terminated: true, breakEnvs, continueEnvs, throwEnvs }
+                                return {
+                                    env: curEnv,
+                                    canFallThrough: false,
+                                    hasNormalReturn: sawNormalReturn,
+                                    allPathsThrow: !sawNormalReturn && breakEnvs.length === 0 && continueEnvs.length === 0,
+                                    breakEnvs,
+                                    continueEnvs,
+                                    throwEnvs
+                                }
                             }
-                            applyAssignTarget(stmt.lhs, rhsVs, stmt.rawText, conditional, curEnv)
+                            applyAssignTarget(stmt.lhs, rhsVs, stmt.rawText, effConditional, curEnv)
                             break
                         }
                         case 'multi_assign': {
                             let outs: VersionSet[]
                             if (stmt.rhs.kind === 'call') {
-                                outs = evalCallExpr(stmt.rhs, conditional, curEnv, stmt.targets.length)
+                                outs = evalCallExpr(stmt.rhs, effConditional, curEnv, stmt.targets.length)
                             } else {
-                                const single = evalExpr(stmt.rhs, conditional, curEnv)
+                                const single = evalExpr(stmt.rhs, effConditional, curEnv)
                                 outs = [single]
                             }
                             if (isDirectAlwaysThrowExprCrossFile(sc, stmt.rhs)) {
                                 throwEnvs.push(cloneEnv(curEnv))
-                                return { env: curEnv, terminated: true, breakEnvs, continueEnvs, throwEnvs }
+                                return {
+                                    env: curEnv,
+                                    canFallThrough: false,
+                                    hasNormalReturn: sawNormalReturn,
+                                    allPathsThrow: !sawNormalReturn && breakEnvs.length === 0 && continueEnvs.length === 0,
+                                    breakEnvs,
+                                    continueEnvs,
+                                    throwEnvs
+                                }
                             }
                             for (let i = 0; i < stmt.targets.length; i++) {
-                                applyAssignTarget(stmt.targets[i], outs[i] ?? new Set(), stmt.rawText, conditional, curEnv)
+                                applyAssignTarget(stmt.targets[i], outs[i] ?? new Set(), stmt.rawText, effConditional, curEnv)
+                            }
+                            break
+                        }
+                        case 'struct_merge': {
+                            if (stmt.requiredBuiltins.some(b => isBuiltinShadowedInWorkspace(sc, b))) {
+                                const fbRes = execStmts(stmt.fallbackStmts, curEnv, effConditional, captureThrowPoints)
+                                curEnv = fbRes.env
+                                breakEnvs.push(...fbRes.breakEnvs)
+                                continueEnvs.push(...fbRes.continueEnvs)
+                                throwEnvs.push(...fbRes.throwEnvs)
+                                if (!fbRes.canFallThrough) {
+                                    return {
+                                        env: curEnv,
+                                        canFallThrough: false,
+                                        hasNormalReturn: sawNormalReturn || fbRes.hasNormalReturn,
+                                        allPathsThrow: !sawNormalReturn && fbRes.allPathsThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
+                                        breakEnvs,
+                                        continueEnvs,
+                                        throwEnvs
+                                    }
+                                }
+                                if (fbRes.hasNormalReturn) {
+                                    sawNormalReturn = true
+                                    effConditional = true
+                                }
+                                if (fbRes.breakEnvs.length > 0 || fbRes.continueEnvs.length > 0) {
+                                    effConditional = true
+                                }
+                                break
+                            }
+                            const dstVs = curEnv.get(stmt.dstVar) ?? new Set<VersionId>()
+                            const srcVs = evalExpr(stmt.srcExpr, effConditional, curEnv, true)
+                            const mergeId = iterGraph.addNode({
+                                kind: 'merge',
+                                id: iterGraph.allocId('merge'),
+                                dst: dstVs,
+                                src: srcVs,
+                                mode: stmt.mode,
+                                uri: sc.uri,
+                                range: stmt.range,
+                                expression: stmt.rawText,
+                                enclosingScope: sc.qualifiedName
+                            })
+                            curEnv.set(stmt.dstVar, new Set([mergeId]))
+                            if (isRecordable && !isUnspecializedLocalHelper) {
+                                const srcRootName = stmt.srcExpr.kind === 'var'
+                                    ? stmt.srcExpr.name
+                                    : (stmt.srcExpr.kind === 'dotted_access' ? stmt.srcExpr.rootName : '<expr>')
+                                const pending: PendingStructMerge = {
+                                    mergeId,
+                                    dstVs,
+                                    srcVs,
+                                    mode: stmt.mode,
+                                    dstVar: stmt.dstVar,
+                                    srcRootName,
+                                    uri: helperContext?.callSiteUri ?? sc.uri,
+                                    range: helperContext?.callSiteRange ?? stmt.range,
+                                    expression: helperContext?.callSiteExpr ?? stmt.rawText,
+                                    enclosingScope: sc.qualifiedName,
+                                    enclosingScopeKey: sc.scopeKey,
+                                    conditional: effConditional,
+                                    viaHelper: helperContext?.helperName,
+                                    wasInstantiated: false
+                                }
+                                iterPendingMerges.push(pending)
+                                iterPendingMergesById.set(mergeId, pending)
                             }
                             break
                         }
                         case 'branch': {
                             if (stmt.switchExpr != null) {
-                                evalExpr(stmt.switchExpr, conditional, curEnv)
+                                evalExpr(stmt.switchExpr, effConditional, curEnv)
                             }
                             // Special handling: shared persistent init-once guard (`if isempty(expected) ... end`)
                             if (
@@ -3559,16 +5033,67 @@ export async function findFieldPathUsages (
 
                             const liveBranchEnvs: VarEnv[] = []
                             let allTerminated = stmt.hasElseOrOtherwise && stmt.branches.length > 0
-                            for (const br of stmt.branches) {
+                            let allBranchesThrow = stmt.hasElseOrOtherwise && stmt.branches.length > 0
+                            let branchHadNormalReturn = false
+                            let branchHadBreakOrContinue = false
+                            const isSingleUncondIf =
+                                !effConditional &&
+                                stmt.branchKind === 'if' &&
+                                stmt.branches.length === 1 &&
+                                !stmt.hasElseOrOtherwise
+
+                            for (let brIdx = 0; brIdx < stmt.branches.length; brIdx++) {
+                                const br = stmt.branches[brIdx]
                                 const brEnv = cloneEnv(curEnv)
+                                const condEvalConditional = stmt.branchKind === 'if' && brIdx === 0 ? effConditional : true
+                                const enforcedCandidateIndices: number[] = []
+
                                 if (br.condExpr != null) {
-                                    evalExpr(br.condExpr, true, brEnv)
+                                    if (isSingleUncondIf && brIdx === 0) {
+                                        const enforcingNodes = new Set<FieldExpr>()
+                                        collectEnforcingIsfieldNodes(br.condExpr, activeKeySubst, enforcingNodes, false)
+                                        const prevEnforcing = activeEnforcingIsfields
+                                        const prevIndices = activeEnforcedIndices
+                                        activeEnforcingIsfields = enforcingNodes.size > 0 ? enforcingNodes : null
+                                        activeEnforcedIndices = enforcedCandidateIndices
+                                        try {
+                                            evalExpr(br.condExpr, condEvalConditional, brEnv)
+                                        } finally {
+                                            activeEnforcingIsfields = prevEnforcing
+                                            activeEnforcedIndices = prevIndices
+                                        }
+                                    } else {
+                                        evalExpr(br.condExpr, condEvalConditional, brEnv)
+                                    }
                                 }
                                 const brRes = execStmts(br.body, brEnv, true, captureThrowPoints)
                                 breakEnvs.push(...brRes.breakEnvs)
                                 continueEnvs.push(...brRes.continueEnvs)
                                 throwEnvs.push(...brRes.throwEnvs)
-                                if (!brRes.terminated) {
+                                if (brRes.hasNormalReturn) {
+                                    branchHadNormalReturn = true
+                                }
+                                if (brRes.breakEnvs.length > 0 || brRes.continueEnvs.length > 0) {
+                                    branchHadBreakOrContinue = true
+                                }
+                                const brStrictlyThrows =
+                                    brRes.allPathsThrow &&
+                                    !brRes.canFallThrough &&
+                                    !brRes.hasNormalReturn &&
+                                    brRes.breakEnvs.length === 0 &&
+                                    brRes.continueEnvs.length === 0
+                                if (isSingleUncondIf && brIdx === 0 && brStrictlyThrows && enforcedCandidateIndices.length > 0) {
+                                    for (const idx of enforcedCandidateIndices) {
+                                        const prevAcc = iterAccesses[idx]
+                                        if (prevAcc != null) {
+                                            iterAccesses[idx] = { ...prevAcc, enforcesPresence: true }
+                                        }
+                                    }
+                                }
+                                if (!brStrictlyThrows) {
+                                    allBranchesThrow = false
+                                }
+                                if (brRes.canFallThrough) {
                                     allTerminated = false
                                     liveBranchEnvs.push(brRes.env)
                                 }
@@ -3576,68 +5101,327 @@ export async function findFieldPathUsages (
                             if (!stmt.hasElseOrOtherwise) {
                                 // Implicit fallthrough when condition is false
                                 liveBranchEnvs.push(cloneEnv(curEnv))
+                                allTerminated = false
+                                allBranchesThrow = false
                             }
                             if (allTerminated) {
-                                return { env: curEnv, terminated: true, breakEnvs, continueEnvs, throwEnvs }
+                                return {
+                                    env: curEnv,
+                                    canFallThrough: false,
+                                    hasNormalReturn: sawNormalReturn || branchHadNormalReturn,
+                                    allPathsThrow: !sawNormalReturn && allBranchesThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
+                                    breakEnvs,
+                                    continueEnvs,
+                                    throwEnvs
+                                }
+                            }
+                            if (branchHadNormalReturn) {
+                                sawNormalReturn = true
+                                effConditional = true
+                            }
+                            if (branchHadBreakOrContinue) {
+                                effConditional = true
                             }
                             curEnv = joinEnvs(liveBranchEnvs, iterGraph)
                             break
                         }
                         case 'loop': {
+                            // Evaluate iterable/condition under effConditional (not hardcoded true)
                             if (stmt.iterOrCondExpr != null) {
-                                evalExpr(stmt.iterOrCondExpr, true, curEnv)
+                                evalExpr(stmt.iterOrCondExpr, effConditional, curEnv)
                             }
+
+                            // Check row-only non-empty static string-array `for`-loop unrolling!
+                            let staticKeys: readonly KeyLiteralItem[] | null = null
+                            if (
+                                stmt.loopKind === 'for' &&
+                                stmt.isParfor !== true &&
+                                stmt.loopVar != null &&
+                                stmt.iterOrCondExpr != null
+                            ) {
+                                const directList = parseStaticRowStringArrayLiterals(stmt.iterOrCondExpr)
+                                if (directList != null) {
+                                    staticKeys = directList
+                                } else if (stmt.iterOrCondExpr.kind === 'var' && keyListSubst != null) {
+                                    staticKeys = keyListSubst.get(stmt.iterOrCondExpr.name) ?? null
+                                }
+                            }
+
+                            let canUnroll = false
+                            let unrollBudgetExceeded = false
+                            let safeAlias: { readonly aliasVar: string, readonly assignStmtIdx: number, readonly builtinName: 'char' | 'string' } | null = null
+                            if (staticKeys != null && staticKeys.length >= 1 && stmt.loopVar != null) {
+                                const bodyWritten = new Set<string>()
+                                collectWrittenVarsInStmts(stmt.body, bodyWritten)
+                                const laterMentions = new Set<string>()
+                                collectVarMentionsInStmts(stmts.slice(stmtIdx + 1), laterMentions)
+                                if (
+                                    !bodyWritten.has(stmt.loopVar) &&
+                                    !sc.nestedMutatedVars.has(stmt.loopVar) &&
+                                    !sc.persistentVars.has(stmt.loopVar) &&
+                                    !sc.globalVars.has(stmt.loopVar) &&
+                                    !outputParamSet.has(stmt.loopVar) &&
+                                    !laterMentions.has(stmt.loopVar)
+                                ) {
+                                    if (
+                                        scopeUnrollSteps >= MAX_SCOPE_UNROLL_STEPS ||
+                                        iterUnrollSteps >= MAX_WORKSPACE_UNROLL_STEPS
+                                    ) {
+                                        unrollBudgetExceeded = true
+                                    } else {
+                                        canUnroll = true
+                                        safeAlias = findSafeLoopKeyAlias(stmt.body, stmt.loopVar, {
+                                            shadowedBuiltins: sc.shadowedBuiltins,
+                                            hasWildcardImport: sc.hasWildcardImport,
+                                            nestedMutatedVars: sc.nestedMutatedVars,
+                                            persistentVars: sc.persistentVars,
+                                            globalVars: sc.globalVars,
+                                            outputParams: sc.outputParams,
+                                            laterMentionedVars: laterMentions
+                                        })
+                                        if (safeAlias != null && isBuiltinShadowedInWorkspace(sc, safeAlias.builtinName)) {
+                                            safeAlias = null
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (canUnroll && staticKeys != null && stmt.loopVar != null) {
+                                let iterEnv = cloneEnv(curEnv)
+                                let iterConditional = effConditional
+                                const unrollBreakEnvs: VarEnv[] = []
+                                let unrollHadNormalReturn = false
+                                let stoppedByThrow = false
+                                let stoppedByReturn = false
+                                let loopCanFallThrough = true
+                                let abortedByBudget = false
+
+                                for (let kIdx = 0; kIdx < staticKeys.length; kIdx++) {
+                                    if (
+                                        scopeUnrollSteps >= MAX_SCOPE_UNROLL_STEPS ||
+                                        iterUnrollSteps >= MAX_WORKSPACE_UNROLL_STEPS
+                                    ) {
+                                        abortedByBudget = true
+                                        unrollBudgetExceeded = true
+                                        break
+                                    }
+                                    scopeUnrollSteps += 1
+                                    iterUnrollSteps += 1
+                                    const keyItem = staticKeys[kIdx]
+                                    const iterMap = new Map<string, KeyLiteralItem>(activeKeySubst ?? [])
+                                    iterMap.set(stmt.loopVar, keyItem)
+                                    if (safeAlias != null) {
+                                        iterMap.set(safeAlias.aliasVar, keyItem)
+                                    }
+                                    const bodyStart = cloneEnv(iterEnv)
+                                    bodyStart.delete(stmt.loopVar)
+                                    if (safeAlias != null) {
+                                        bodyStart.delete(safeAlias.aliasVar)
+                                    }
+                                    const prevKeySubst = activeKeySubst
+                                    activeKeySubst = iterMap
+                                    let iterRes: ExecResult
+                                    try {
+                                        iterRes = execStmts(stmt.body, bodyStart, iterConditional, captureThrowPoints)
+                                    } finally {
+                                        activeKeySubst = prevKeySubst
+                                    }
+                                    throwEnvs.push(...iterRes.throwEnvs)
+                                    unrollBreakEnvs.push(...iterRes.breakEnvs)
+                                    if (iterRes.hasNormalReturn) {
+                                        unrollHadNormalReturn = true
+                                        iterConditional = true
+                                    }
+                                    if (iterRes.breakEnvs.length > 0) {
+                                        iterConditional = true
+                                    }
+                                    const nextIterEntries: VarEnv[] = [...iterRes.continueEnvs]
+                                    if (iterRes.canFallThrough) {
+                                        nextIterEntries.push(iterRes.env)
+                                    }
+                                    if (nextIterEntries.length === 0) {
+                                        loopCanFallThrough = false
+                                        if (iterRes.breakEnvs.length === 0) {
+                                            if (iterRes.allPathsThrow && !iterRes.hasNormalReturn) {
+                                                stoppedByThrow = true
+                                            } else if (iterRes.hasNormalReturn) {
+                                                stoppedByReturn = true
+                                            }
+                                        }
+                                        break
+                                    }
+                                    iterEnv = joinEnvs(nextIterEntries, iterGraph)
+                                }
+
+                                if (!abortedByBudget) {
+                                    const exitEnvs: VarEnv[] = [...unrollBreakEnvs]
+                                    if (loopCanFallThrough) {
+                                        exitEnvs.push(iterEnv)
+                                    }
+                                    for (const ex of exitEnvs) {
+                                        ex.delete(stmt.loopVar)
+                                        if (safeAlias != null) {
+                                            ex.delete(safeAlias.aliasVar)
+                                        }
+                                    }
+                                    if (exitEnvs.length === 0) {
+                                        return {
+                                            env: curEnv,
+                                            canFallThrough: false,
+                                            hasNormalReturn: sawNormalReturn || unrollHadNormalReturn || stoppedByReturn,
+                                            allPathsThrow: !sawNormalReturn && !unrollHadNormalReturn && stoppedByThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
+                                            breakEnvs,
+                                            continueEnvs,
+                                            throwEnvs
+                                        }
+                                    }
+                                    curEnv = joinEnvs(exitEnvs, iterGraph)
+                                    if (unrollHadNormalReturn) {
+                                        sawNormalReturn = true
+                                        effConditional = true
+                                    }
+                                    break
+                                }
+                                // Budget exhausted mid-unroll: merge partial progress with pre-loop state and fall back to conservative loop!
+                                curEnv = joinEnvs([curEnv, iterEnv, ...unrollBreakEnvs], iterGraph)
+                                if (unrollHadNormalReturn) {
+                                    sawNormalReturn = true
+                                    effConditional = true
+                                }
+                            }
+
+                            // During unspecialized symbolic pass of a keyList helper (e.g. resolveNumericAxis),
+                            // avoid tainting symbolic struct params from the loop variable / safe alias.
+                            const tempSpecKeyVars: string[] = []
+                            if (
+                                isUnspecializedLocalHelper &&
+                                stmt.loopKind === 'for' &&
+                                stmt.isParfor !== true &&
+                                stmt.loopVar != null &&
+                                stmt.iterOrCondExpr?.kind === 'var' &&
+                                keyListParamNames.has(stmt.iterOrCondExpr.name)
+                            ) {
+                                if (!specializedKeyParamNames.has(stmt.loopVar)) {
+                                    specializedKeyParamNames.add(stmt.loopVar)
+                                    tempSpecKeyVars.push(stmt.loopVar)
+                                }
+                                const laterMentions = new Set<string>()
+                                collectVarMentionsInStmts(stmts.slice(stmtIdx + 1), laterMentions)
+                                const unspecAlias = findSafeLoopKeyAlias(stmt.body, stmt.loopVar, {
+                                    shadowedBuiltins: sc.shadowedBuiltins,
+                                    hasWildcardImport: sc.hasWildcardImport,
+                                    nestedMutatedVars: sc.nestedMutatedVars,
+                                    persistentVars: sc.persistentVars,
+                                    globalVars: sc.globalVars,
+                                    outputParams: sc.outputParams,
+                                    laterMentionedVars: laterMentions
+                                })
+                                if (
+                                    unspecAlias != null &&
+                                    !isBuiltinShadowedInWorkspace(sc, unspecAlias.builtinName) &&
+                                    !specializedKeyParamNames.has(unspecAlias.aliasVar)
+                                ) {
+                                    specializedKeyParamNames.add(unspecAlias.aliasVar)
+                                    tempSpecKeyVars.push(unspecAlias.aliasVar)
+                                }
+                            }
+
                             // Bounded fixed-point iteration over loop-carried environments with break/continue separation!
-                            const MAX_LOOP_ITERS = 4
+                            const MAX_LOOP_ITERS = (unrollBudgetExceeded || scopeLoopIters >= MAX_SCOPE_LOOP_ITERS) ? 1 : 4
                             const preLoopEnv = cloneEnv(curEnv)
                             let loopEntry = cloneEnv(curEnv)
                             const loopBreakEnvs: VarEnv[] = []
                             const loopExitCandidates: VarEnv[] = [preLoopEnv]
                             let loopConverged = false
+                            let loopHadNormalReturn = false
 
-                            for (let lIter = 0; lIter < MAX_LOOP_ITERS; lIter++) {
-                                const bodyStart = cloneEnv(loopEntry)
-                                if (stmt.loopVar != null) {
-                                    bodyStart.delete(stmt.loopVar)
-                                }
-                                const bodyRes = execStmts(stmt.body, bodyStart, true, captureThrowPoints)
-                                throwEnvs.push(...bodyRes.throwEnvs)
-                                loopBreakEnvs.push(...bodyRes.breakEnvs)
-
-                                const backEdges: VarEnv[] = [...bodyRes.continueEnvs]
-                                if (!bodyRes.terminated) {
-                                    backEdges.push(bodyRes.env)
-                                    loopExitCandidates.push(bodyRes.env)
-                                }
-                                if (backEdges.length === 0) {
-                                    loopConverged = true
-                                    break
-                                }
-                                const nextEntry = joinEnvs([preLoopEnv, ...backEdges], iterGraph)
-
-                                // Check structural convergence across all variables in nextEntry
-                                let envChanged = false
-                                let hitDepthCap = false
-                                const allVars = new Set<string>([...loopEntry.keys(), ...nextEntry.keys()])
-                                for (const v of allVars) {
-                                    const sPrev = computeEnvVarSig(loopEntry.get(v))
-                                    const sNext = computeEnvVarSig(nextEntry.get(v))
-                                    if (sNext.truncated) {
-                                        hitDepthCap = true
+                            try {
+                                for (let lIter = 0; lIter < MAX_LOOP_ITERS; lIter++) {
+                                    scopeLoopIters += 1
+                                    const bodyStart = cloneEnv(loopEntry)
+                                    if (stmt.loopVar != null) {
+                                        bodyStart.delete(stmt.loopVar)
                                     }
-                                    if (sPrev.sig !== sNext.sig) {
-                                        envChanged = true
+                                    const bodyRes = execStmts(stmt.body, bodyStart, true, captureThrowPoints)
+                                    throwEnvs.push(...bodyRes.throwEnvs)
+                                    loopBreakEnvs.push(...bodyRes.breakEnvs)
+                                    if (bodyRes.hasNormalReturn) {
+                                        loopHadNormalReturn = true
+                                    }
+
+                                    const backEdges: VarEnv[] = [...bodyRes.continueEnvs]
+                                    for (const ce of bodyRes.continueEnvs) {
+                                        loopExitCandidates.push(ce)
+                                    }
+                                    if (bodyRes.canFallThrough) {
+                                        backEdges.push(bodyRes.env)
+                                        loopExitCandidates.push(bodyRes.env)
+                                    }
+                                    if (backEdges.length === 0) {
+                                        loopConverged = true
+                                        break
+                                    }
+                                    const nextEntry = joinEnvs([preLoopEnv, ...backEdges], iterGraph)
+
+                                    if (unrollBudgetExceeded || scopeLoopIters >= MAX_SCOPE_LOOP_ITERS) {
+                                        loopEntry = nextEntry
+                                        break
+                                    }
+
+                                    // Check structural convergence across all variables in nextEntry
+                                    let envChanged = false
+                                    let hitDepthCap = false
+                                    const allVars = new Set<string>([...loopEntry.keys(), ...nextEntry.keys()])
+                                    for (const v of allVars) {
+                                        const sPrev = computeEnvVarSig(loopEntry.get(v))
+                                        const sNext = computeEnvVarSig(nextEntry.get(v))
+                                        if (sNext.truncated) {
+                                            hitDepthCap = true
+                                        }
+                                        if (sPrev.sig !== sNext.sig) {
+                                            envChanged = true
+                                        }
+                                    }
+                                    loopEntry = nextEntry
+                                    if (!envChanged && !hitDepthCap) {
+                                        loopConverged = true
+                                        break
                                     }
                                 }
-                                loopEntry = nextEntry
-                                if (!envChanged && !hitDepthCap) {
-                                    loopConverged = true
-                                    break
+                            } finally {
+                                for (const tv of tempSpecKeyVars) {
+                                    specializedKeyParamNames.delete(tv)
                                 }
                             }
 
                             const allLoopExits = [...loopExitCandidates, ...loopBreakEnvs]
                             curEnv = joinEnvs(allLoopExits, iterGraph)
+
+                            if (loopHadNormalReturn) {
+                                sawNormalReturn = true
+                                effConditional = true
+                            }
+
+                            if (unrollBudgetExceeded) {
+                                const touchedVars = new Set<string>()
+                                collectVarMentionsInStmts(stmt.body, touchedVars)
+                                collectWrittenVarsInStmts(stmt.body, touchedVars)
+                                const budgetReason = `Static loop unrolling exceeded aggregate budget (${MAX_SCOPE_UNROLL_STEPS} per scope / ${MAX_WORKSPACE_UNROLL_STEPS} per workspace pass); fell back to conservative loop analysis.`
+                                for (const v of touchedVars) {
+                                    const vs = unionSets(preLoopEnv.get(v) ?? new Set<VersionId>(), curEnv.get(v) ?? new Set<VersionId>())
+                                    if (vs.size > 0) {
+                                        iterGraph.addTaint(vs, {
+                                            uri: sc.uri,
+                                            range: stmt.range,
+                                            expression: v,
+                                            pathScope: { kind: 'all' },
+                                            kind: 'loop_carried_taint',
+                                            role: 'all',
+                                            reason: budgetReason
+                                        })
+                                    }
+                                }
+                            }
 
                             if (!loopConverged) {
                                 // Attach loop_carried_taint to every variable whose state changed across loop iterations!
@@ -3667,14 +5451,17 @@ export async function findFieldPathUsages (
                             const preTry = cloneEnv(curEnv)
                             const tryRes = execStmts(stmt.tryBody, cloneEnv(curEnv), true, true)
                             const exitEnvs: VarEnv[] = []
+                            let tryCatchHadNormalReturn = tryRes.hasNormalReturn
+                            let tryCatchHadBreakOrContinue = tryRes.breakEnvs.length > 0 || tryRes.continueEnvs.length > 0
+                            let tryCatchAllThrow = false
                             breakEnvs.push(...tryRes.breakEnvs)
                             continueEnvs.push(...tryRes.continueEnvs)
-                            if (!tryRes.terminated) {
+                            if (tryRes.canFallThrough) {
                                 exitEnvs.push(tryRes.env)
                             }
                             if (stmt.catchBody != null) {
                                 const catchEntrySources: VarEnv[] = [preTry, ...tryRes.throwEnvs]
-                                if (!tryRes.terminated) {
+                                if (tryRes.canFallThrough) {
                                     catchEntrySources.push(tryRes.env)
                                 }
                                 const catchEntry = joinEnvs(catchEntrySources, iterGraph)
@@ -3702,35 +5489,99 @@ export async function findFieldPathUsages (
                                 breakEnvs.push(...catchRes.breakEnvs)
                                 continueEnvs.push(...catchRes.continueEnvs)
                                 throwEnvs.push(...catchRes.throwEnvs)
-                                if (!catchRes.terminated) {
+                                if (catchRes.hasNormalReturn) {
+                                    tryCatchHadNormalReturn = true
+                                }
+                                if (catchRes.breakEnvs.length > 0 || catchRes.continueEnvs.length > 0) {
+                                    tryCatchHadBreakOrContinue = true
+                                }
+                                if (catchRes.canFallThrough) {
                                     exitEnvs.push(catchRes.env)
                                 }
+                                tryCatchAllThrow =
+                                    tryRes.allPathsThrow &&
+                                    !tryRes.canFallThrough &&
+                                    !tryRes.hasNormalReturn &&
+                                    catchRes.allPathsThrow &&
+                                    !catchRes.canFallThrough &&
+                                    !catchRes.hasNormalReturn
                             } else {
                                 throwEnvs.push(...tryRes.throwEnvs)
                             }
                             if (exitEnvs.length === 0) {
-                                return { env: curEnv, terminated: true, breakEnvs, continueEnvs, throwEnvs }
+                                return {
+                                    env: curEnv,
+                                    canFallThrough: false,
+                                    hasNormalReturn: sawNormalReturn || tryCatchHadNormalReturn,
+                                    allPathsThrow: !sawNormalReturn && tryCatchAllThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
+                                    breakEnvs,
+                                    continueEnvs,
+                                    throwEnvs
+                                }
+                            }
+                            if (tryCatchHadNormalReturn) {
+                                sawNormalReturn = true
+                                effConditional = true
+                            }
+                            if (tryCatchHadBreakOrContinue) {
+                                effConditional = true
                             }
                             curEnv = joinEnvs(exitEnvs, iterGraph)
                             break
                         }
                     }
                 }
-                return { env: curEnv, terminated: false, breakEnvs, continueEnvs, throwEnvs }
+                return {
+                    env: curEnv,
+                    canFallThrough: true,
+                    hasNormalReturn: sawNormalReturn,
+                    allPathsThrow: false,
+                    breakEnvs,
+                    continueEnvs,
+                    throwEnvs
+                }
             }
 
-            const finalRes = execStmts(sc.statements, env, false)
-            if (!finalRes.terminated) {
+            const finalRes = execStmts(sc.statements, env, helperContext != null ? callSiteConditional : false)
+            if (finalRes.canFallThrough) {
                 attachScopeTaints(finalRes.env)
                 returnExitEnvs.push(finalRes.env)
             }
 
             const mergedExit = joinEnvs(returnExitEnvs, iterGraph)
-            const outputs: VersionSet[] = sc.outputParams.map(outName => {
+            const outputs: VersionSet[] = sc.outputParams.map((outName, outIdx) => {
+                const outRange = sc.outputParamRanges[outIdx]
                 if (outName == null) {
                     return new Set<VersionId>()
                 }
-                return mergedExit.get(outName) ?? new Set<VersionId>()
+                const outVs = mergedExit.get(outName) ?? new Set<VersionId>()
+                if (outRange != null) {
+                    if (returnExitEnvs.length === 0) {
+                        recordStructCursorIfTargetFile({
+                            uri: sc.uri,
+                            range: outRange,
+                            rootVarName: outName,
+                            prefixPath: [],
+                            enclosingScope: sc.qualifiedName,
+                            scopeKey: sc.scopeKey,
+                            cursorKind: 'unsupported',
+                            versions: new Set(),
+                            unsupportedReason: `Function "${sc.qualifiedName}" never returns normally (always throws); output struct shape is unreachable.`
+                        })
+                    } else {
+                        recordStructCursorIfTargetFile({
+                            uri: sc.uri,
+                            range: outRange,
+                            rootVarName: outName,
+                            prefixPath: [],
+                            enclosingScope: sc.qualifiedName,
+                            scopeKey: sc.scopeKey,
+                            cursorKind: 'output',
+                            versions: outVs
+                        })
+                    }
+                }
+                return outVs
             })
             return { outputs, callerEvalMutated, baseEvalMutated }
         }
@@ -3738,7 +5589,7 @@ export async function findFieldPathUsages (
         for (const sc of allScopesByKey.values()) {
             let res = currentIterSummaries.get(sc.scopeKey)
             if (res == null) {
-                res = evaluateScope(sc, null, null, null, new Set([sc.scopeKey]), 0)
+                res = evaluateScope(sc, null, null, null, null, new Set([sc.scopeKey]), 0, false)
                 currentIterSummaries.set(sc.scopeKey, res)
             }
             const outKindsSig = res.outputs.map(o => describeVersionSetSig(iterGraph, o)).join(',')
@@ -3757,13 +5608,154 @@ export async function findFieldPathUsages (
             })
         }
 
+        // Synthesize merge-local consumption AFTER all scope call edges are populated so
+        // evaluation order never affects top-level key discovery or per-call-site instantiation.
+        if (isRecordable && iterPendingMerges.length > 0) {
+            for (const pm of iterPendingMerges) {
+                const onlyForScope = pm.wasInstantiated ? pm.enclosingScopeKey : undefined
+                const srcKeyInfo = iterGraph.collectKnownTopLevelKeys(pm.srcVs)
+                for (const key of srcKeyInfo.keys) {
+                    if (!isValidMatlabFieldName(key)) {
+                        continue
+                    }
+                    if (pm.mode === 'overwrite') {
+                        const occ: FieldPathOccurrence = {
+                            uri: pm.uri,
+                            range: pm.range,
+                            expression: pm.expression,
+                            enclosingScope: pm.enclosingScope,
+                            syntaxKind: 'helper_read',
+                            matchRole: 'exact',
+                            // Iterating `fieldnames(src)` only reads keys present in `src` at runtime — never requires `src.<key>` to exist.
+                            conditional: true,
+                            viaHelper: pm.viaHelper
+                        }
+                        iterAccesses.push({
+                            role: 'reader',
+                            baseVersions: pm.srcVs,
+                            path: [key],
+                            occurrence: occ,
+                            rootVarName: pm.srcRootName,
+                            onlyForFormalQueryScope: onlyForScope
+                        })
+                    } else {
+                        const checkOcc: FieldPathOccurrence = {
+                            uri: pm.uri,
+                            range: pm.range,
+                            expression: pm.expression,
+                            enclosingScope: pm.enclosingScope,
+                            syntaxKind: 'helper_existence_check',
+                            matchRole: 'exact',
+                            conditional: pm.conditional,
+                            viaHelper: pm.viaHelper
+                        }
+                        iterAccesses.push({
+                            role: 'existence_check',
+                            baseVersions: pm.dstVs,
+                            path: [key],
+                            occurrence: checkOcc,
+                            rootVarName: pm.dstVar,
+                            onlyForFormalQueryScope: onlyForScope
+                        })
+                        const dstPres = iterGraph.getTopLevelKeyPresence(pm.dstVs, key)
+                        if (dstPres !== 'always') {
+                            const readOcc: FieldPathOccurrence = {
+                                uri: pm.uri,
+                                range: pm.range,
+                                expression: pm.expression,
+                                enclosingScope: pm.enclosingScope,
+                                syntaxKind: 'helper_read',
+                                matchRole: 'exact',
+                                // Iterating `fieldnames(src)` only reads keys present in `src` at runtime — never requires `src.<key>` to exist.
+                                conditional: true,
+                                viaHelper: pm.viaHelper
+                            }
+                            iterAccesses.push({
+                                role: 'reader',
+                                baseVersions: pm.srcVs,
+                                path: [key],
+                                occurrence: readOcc,
+                                rootVarName: pm.srcRootName,
+                                onlyForFormalQueryScope: onlyForScope
+                            })
+                        }
+                    }
+                }
+                if (!srcKeyInfo.isComplete) {
+                    const reason = `Struct merge "${pm.expression}" copies fields from a source struct with statically unknown or dynamic keys.`
+                    iterGraph.addTaint(pm.srcVs, {
+                        uri: pm.uri,
+                        range: pm.range,
+                        expression: pm.expression,
+                        pathScope: { kind: 'all' },
+                        kind: 'fieldnames_introspection',
+                        role: 'reader',
+                        reason,
+                        onlyForScopeKey: onlyForScope
+                    })
+                    if (pm.mode === 'fill_missing') {
+                        iterGraph.addTaint(pm.dstVs, {
+                            uri: pm.uri,
+                            range: pm.range,
+                            expression: pm.expression,
+                            pathScope: { kind: 'all' },
+                            kind: 'fieldnames_introspection',
+                            role: 'existence_check',
+                            reason,
+                            onlyForScopeKey: onlyForScope
+                        })
+                    }
+                    // Preserve equivalent unknown-origin anti-exclusion records for Wave 9a when not superseded by instantiated clones
+                    if (!pm.wasInstantiated) {
+                        iterUnlinked.push({
+                            uri: pm.uri,
+                            range: pm.range,
+                            expression: pm.expression,
+                            role: 'reader',
+                            isDynamic: true,
+                            path: [],
+                            baseVersions: pm.srcVs,
+                            kind: 'fieldnames_introspection',
+                            reason
+                        })
+                        iterUnlinked.push({
+                            uri: pm.uri,
+                            range: pm.range,
+                            expression: pm.expression,
+                            role: 'producer',
+                            isDynamic: true,
+                            path: [],
+                            baseVersions: new Set([pm.mergeId]),
+                            kind: 'fieldnames_introspection',
+                            reason
+                        })
+                        if (pm.mode === 'fill_missing') {
+                            iterUnlinked.push({
+                                uri: pm.uri,
+                                range: pm.range,
+                                expression: pm.expression,
+                                role: 'existence_check',
+                                isDynamic: true,
+                                path: [],
+                                baseVersions: pm.dstVs,
+                                kind: 'fieldnames_introspection',
+                                reason
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
         graph = iterGraph
         summaries = nextSummaries
         prevCallEdgeSigs = iterCallEdgeSigs
         if (isRecordable) {
             recordedAccesses = iterAccesses
             recordedCursors = iterCursors
+            recordedStructCursors = iterStructCursors
             unlinkedAccesses = iterUnlinked
+            unspecializedLocalHelperScopes = iterUnspecializedHelpers
         }
         return { changed, dirtyScopes }
     }
@@ -3787,6 +5779,67 @@ export async function findFieldPathUsages (
     // Final recording pass over converged summaries
     runFixedPointIteration(true)
 
+    return {
+        ok: true,
+        data: {
+            canonicalTargetUri,
+            targetKey,
+            targetIR,
+            allScopesByKey,
+            graph,
+            recordedAccesses,
+            recordedCursors,
+            recordedStructCursors,
+            unlinkedAccesses,
+            allWorkspaceSyntaxIssues,
+            nonConvergedScopes,
+            unspecializedLocalHelperScopes
+        }
+    }
+}
+
+export async function findFieldPathUsages (
+    options: FindFieldPathUsagesOptions
+): Promise<FieldPathUsagesWithStatusResult> {
+    const {
+        targetUri,
+        position,
+        eligibleKeys,
+        failedFiles,
+        skippedFiles,
+        discoveryError,
+        missingReleaseEnv,
+        deps
+    } = options
+
+    const built = await buildWorkspaceFieldGraph(targetUri, eligibleKeys, deps)
+    if (!built.ok) {
+        return makeUnsupportedResult(built.reason, failedFiles, skippedFiles)
+    }
+
+    const {
+        canonicalTargetUri,
+        targetIR,
+        allScopesByKey,
+        graph,
+        recordedAccesses,
+        recordedCursors,
+        unlinkedAccesses,
+        allWorkspaceSyntaxIssues,
+        nonConvergedScopes
+    } = built.data
+
+    // Fail closed immediately if cursor is directly on a syntax issue in the target file
+    for (const issue of targetIR.syntaxIssues) {
+        if (isPositionWithinRange(position, issue.range)) {
+            return makeUnsupportedResult(
+                `Target expression failed syntax recovery (${issue.reason}).`,
+                failedFiles,
+                skippedFiles
+            )
+        }
+    }
+
     // 4. Locate innermost cursor target at `(canonicalTargetUri, position)`
     const matchingCursors = recordedCursors.filter(c => isPositionWithinRange(position, c.range))
     if (matchingCursors.length === 0) {
@@ -3797,7 +5850,36 @@ export async function findFieldPathUsages (
         )
     }
     matchingCursors.sort((a, b) => rangeSpanSize(a.range) - rangeSpanSize(b.range))
-    const selected = matchingCursors[0]
+    const bestCursor = matchingCursors[0]
+    const sameRangeCursors = matchingCursors.filter(c =>
+        c.scopeKey === bestCursor.scopeKey &&
+        c.range.start.line === bestCursor.range.start.line &&
+        c.range.start.character === bestCursor.range.start.character &&
+        c.range.end.line === bestCursor.range.end.line &&
+        c.range.end.character === bestCursor.range.end.character
+    )
+    if (
+        bestCursor.cursorKind === 'helper_key' &&
+        sameRangeCursors.some(c =>
+            c.cursorKind === 'helper_key' &&
+            (c.rootVarName !== bestCursor.rootVarName || !pathsEqual(c.path, bestCursor.path))
+        )
+    ) {
+        return makeUnsupportedResult(
+            'Literal key in unrolled loop or helper targets multiple distinct struct targets and cannot be uniquely bound.',
+            failedFiles,
+            skippedFiles
+        )
+    }
+    const mergedCursorVersions = new Set<VersionId>()
+    for (const c of sameRangeCursors) {
+        if (c.cursorKind === bestCursor.cursorKind && c.rootVarName === bestCursor.rootVarName && pathsEqual(c.path, bestCursor.path)) {
+            for (const v of c.versions) {
+                mergedCursorVersions.add(v)
+            }
+        }
+    }
+    const selected: RecordedCursorSite = { ...bestCursor, versions: mergedCursorVersions }
 
     if (selected.cursorKind === 'unsupported') {
         return makeUnsupportedResult(
@@ -3808,47 +5890,19 @@ export async function findFieldPathUsages (
     }
 
     // 5. Reject non-struct class receivers via shared StaticReceiverTypeResolver!
-    if (selected.rootVarName !== '<struct>' && selected.rootVarName !== '<expr>') {
-        const targetScopeIR = allScopesByKey.get(selected.scopeKey)
-        if (targetScopeIR != null) {
-            const ownedScopeContexts: StaticReceiverScopeContext[] = targetIR.scopes.map(s => ({
-                scope: s.scope,
-                scopeKey: s.scopeKey,
-                importTable: s.importTable,
-                parentFunctionScopes: s.parentFunctionScopes,
-                parentImportTables: s.parentFunctionScopes.map(() => targetIR.scopes[0].importTable)
-            }))
-            const curCtx = ownedScopeContexts.find(c => c.scopeKey === selected.scopeKey)
-            if (curCtx != null) {
-                const classDeps: ClassNameResolutionDeps = {
-                    fileInfoIndex: deps.fileInfoIndex,
-                    pathResolver: deps.pathResolver,
-                    documentManager: deps.documentManager,
-                    externalMetadataProvider: deps.externalMetadataProvider,
-                    pathEpoch: deps.pathEpoch,
-                    isUriInWorkspace: deps.isUriInWorkspace
-                }
-                const receiverClass = await resolveStaticReceiverClass(
-                    selected.rootVarName,
-                    curCtx,
-                    targetIR.codeInfo,
-                    canonicalTargetUri,
-                    targetIR.sourceIndex,
-                    ownedScopeContexts,
-                    classDeps
-                )
-                if (
-                    (receiverClass.kind === 'workspace_class' || receiverClass.kind === 'external_class') &&
-                    receiverClass.qualifiedName.toLowerCase() !== 'struct'
-                ) {
-                    return makeUnsupportedResult(
-                        `Target is an object property or method of class "${receiverClass.qualifiedName}", not a struct field; use find_declaration or find_referencing_symbols instead.`,
-                        failedFiles,
-                        skippedFiles
-                    )
-                }
-            }
-        }
+    const nonStructClass = await checkNonStructClassReceiver(
+        selected.rootVarName,
+        selected.scopeKey,
+        canonicalTargetUri,
+        targetIR,
+        deps
+    )
+    if (nonStructClass != null) {
+        return makeUnsupportedResult(
+            `Target is an object property or method of class "${nonStructClass}", not a struct field; use find_declaration or find_referencing_symbols instead.`,
+            failedFiles,
+            skippedFiles
+        )
     }
 
     // 6. Execute Directed Value-Version Cone Queries!
@@ -3904,9 +5958,22 @@ export async function findFieldPathUsages (
     const backwardVisited = new Set<string>()
     const backwardVisitedNodes = new Set<VersionId>()
     const backwardOriginNodes = new Set<VersionId>()
+    const backProdActive = new Map<VersionId, number>()
     let backwardHasUncertainFieldPresence = false
 
     const walkBackwardProducers = (nodeId: VersionId, path: readonly string[]): void => {
+        if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || (backProdActive.get(nodeId) ?? 0) >= MAX_SAME_NODE_ACTIVE_STACK) {
+            backwardHasUncertainFieldPresence = true
+            addUnresolved({
+                uri: canonicalTargetUri,
+                range: selected.range,
+                expression: selected.rootVarName,
+                category: 'producer',
+                kind: 'recursive_cycle',
+                reason: 'Recursive or growing-prefix struct cycle encountered during backward producer walk.'
+            })
+            return
+        }
         const memoKey = `${nodeId}|${pathToKey(path)}`
         if (backwardVisited.has(memoKey)) {
             return
@@ -3921,6 +5988,9 @@ export async function findFieldPathUsages (
 
         // Check taints attached to this node
         for (const t of graph.nodeTaints.get(nodeId) ?? []) {
+            if (t.onlyForScopeKey != null && t.onlyForScopeKey !== selected.scopeKey) {
+                continue
+            }
             if (!pathScopeOverlaps(t.pathScope, path)) {
                 continue
             }
@@ -3939,194 +6009,276 @@ export async function findFieldPathUsages (
             }
         }
 
-        switch (node.kind) {
-            case 'struct_literal': {
-                originLabels.add(node.label)
-                backwardOriginNodes.add(nodeId)
-                if (path.length === 0) {
-                    for (const fw of node.fieldWrites.values()) {
-                        addOccurrence(producerItems, { ...fw, matchRole: 'descendant_write' })
-                    }
-                    return
-                }
-                const head = path[0]
-                const fw = node.fieldWrites.get(head)
-                const childVs = node.fields.get(head)
-                if (fw != null) {
-                    if (path.length === 1) {
-                        addOccurrence(producerItems, { ...fw, matchRole: 'exact' })
-                    } else if (childVs != null && childVs.size > 0) {
-                        for (const c of childVs) {
-                            walkBackwardProducers(c, path.slice(1))
+        const prevActive = backProdActive.get(nodeId) ?? 0
+        backProdActive.set(nodeId, prevActive + 1)
+        try {
+            switch (node.kind) {
+                case 'struct_literal': {
+                    originLabels.add(node.label)
+                    backwardOriginNodes.add(nodeId)
+                    if (path.length === 0) {
+                        for (const fw of node.fieldWrites.values()) {
+                            addOccurrence(producerItems, { ...fw, matchRole: 'descendant_write' })
                         }
-                    } else {
-                        addOccurrence(producerItems, { ...fw, matchRole: 'ancestor_write' })
+                        return
                     }
+                    const head = path[0]
+                    const fw = node.fieldWrites.get(head)
+                    const childVs = node.fields.get(head)
+                    if (fw != null) {
+                        if (path.length === 1) {
+                            addOccurrence(producerItems, { ...fw, matchRole: 'exact' })
+                        } else if (childVs != null && childVs.size > 0) {
+                            for (const c of childVs) {
+                                walkBackwardProducers(c, path.slice(1))
+                            }
+                        } else {
+                            addOccurrence(producerItems, { ...fw, matchRole: 'ancestor_write' })
+                        }
+                    }
+                    break
                 }
-                break
-            }
-            case 'write': {
-                if (pathsEqual(node.path, path)) {
-                    originLabels.add(node.occurrence.originLabel ?? node.occurrence.enclosingScope)
-                    addOccurrence(producerItems, { ...node.occurrence, matchRole: 'exact' })
-                    // STOP: exact write completely defines this path!
-                    return
-                }
-                if (isPathPrefix(node.path, path)) {
+                case 'write': {
+                    if (pathsEqual(node.path, path)) {
+                        originLabels.add(node.occurrence.originLabel ?? node.occurrence.enclosingScope)
+                        addOccurrence(producerItems, { ...node.occurrence, matchRole: 'exact' })
+                        // STOP: exact write completely defines this path!
+                        return
+                    }
+                    if (isPathPrefix(node.path, path)) {
                     // Ancestor write replaces the whole subtree: switch into rhs with remaining path and STOP on prev!
-                    const rem = path.slice(node.path.length)
-                    if (node.rhs.size > 0) {
-                        for (const r of node.rhs) {
-                            walkBackwardProducers(r, rem)
+                        const rem = path.slice(node.path.length)
+                        if (node.rhs.size > 0) {
+                            for (const r of node.rhs) {
+                                walkBackwardProducers(r, rem)
+                            }
+                        } else {
+                            addOccurrence(producerItems, { ...node.occurrence, matchRole: 'ancestor_write' })
                         }
-                    } else {
-                        addOccurrence(producerItems, { ...node.occurrence, matchRole: 'ancestor_write' })
+                        return
                     }
-                    return
-                }
-                if (isPathPrefix(path, node.path)) {
+                    if (isPathPrefix(path, node.path)) {
                     // Querying an intermediate struct: descendant write contributes descendant_write AND continue into prev
-                    addOccurrence(producerItems, { ...node.occurrence, matchRole: 'descendant_write' })
+                        addOccurrence(producerItems, { ...node.occurrence, matchRole: 'descendant_write' })
+                        for (const p of node.prev) {
+                            walkBackwardProducers(p, path)
+                        }
+                        return
+                    }
+                    // Disjoint write: continue into prev
                     for (const p of node.prev) {
                         walkBackwardProducers(p, path)
                     }
-                    return
+                    break
                 }
-                // Disjoint write: continue into prev
-                for (const p of node.prev) {
-                    walkBackwardProducers(p, path)
-                }
-                break
-            }
-            case 'kill': {
-                if (isPathPrefix(node.path, path)) {
+                case 'kill': {
+                    if (isPathPrefix(node.path, path)) {
                     // Killed on this branch -> STOP!
-                    return
+                        return
+                    }
+                    for (const p of node.prev) {
+                        walkBackwardProducers(p, path)
+                    }
+                    break
                 }
-                for (const p of node.prev) {
-                    walkBackwardProducers(p, path)
+                case 'dynamic_write': {
+                    if (pathScopeOverlaps(node.pathScope, path)) {
+                        backwardHasUncertainFieldPresence = true
+                        addUnresolved({
+                            uri: node.uri,
+                            range: node.range,
+                            expression: node.keyExpr,
+                            category: 'producer',
+                            kind: node.kindTag,
+                            reason: node.reason
+                        })
+                    }
+                    for (const p of node.prev) {
+                        walkBackwardProducers(p, path)
+                    }
+                    break
                 }
-                break
-            }
-            case 'dynamic_write': {
-                if (pathScopeOverlaps(node.pathScope, path)) {
+                case 'dynamic_kill': {
+                    if (pathScopeOverlaps(node.pathScope, path)) {
+                        backwardHasUncertainFieldPresence = true
+                        addUnresolved({
+                            uri: node.uri,
+                            range: node.range,
+                            expression: node.keyExpr,
+                            category: 'producer',
+                            kind: 'dynamic_rmfield',
+                            reason: node.reason
+                        })
+                    }
+                    for (const p of node.prev) {
+                        walkBackwardProducers(p, path)
+                    }
+                    break
+                }
+                case 'dynamic_project': {
                     backwardHasUncertainFieldPresence = true
                     addUnresolved({
                         uri: node.uri,
                         range: node.range,
                         expression: node.keyExpr,
                         category: 'producer',
-                        kind: node.kindTag,
+                        kind: 'dynamic_field_access',
                         reason: node.reason
                     })
+                    break
                 }
-                for (const p of node.prev) {
-                    walkBackwardProducers(p, path)
+                case 'copy':
+                    for (const p of node.from) {
+                        walkBackwardProducers(p, path)
+                    }
+                    break
+                case 'project':
+                    for (const b of node.base) {
+                        walkBackwardProducers(b, [...node.prefix, ...path])
+                    }
+                    break
+                case 'branch_join':
+                    for (const br of node.branches) {
+                        for (const b of br) {
+                            walkBackwardProducers(b, path)
+                        }
+                    }
+                    break
+                case 'merge': {
+                    if (path.length === 0) {
+                        for (const d of node.dst) {
+                            walkBackwardProducers(d, [])
+                        }
+                        for (const s of node.src) {
+                            walkBackwardProducers(s, [])
+                        }
+                        break
+                    }
+                    const topKey = path[0]
+                    if (node.mode === 'fill_missing') {
+                        const dP = graph.getTopLevelKeyPresence(node.dst, topKey)
+                        if (dP === 'always') {
+                            for (const d of node.dst) {
+                                walkBackwardProducers(d, path)
+                            }
+                        } else if (dP === 'never') {
+                            for (const s of node.src) {
+                                walkBackwardProducers(s, path)
+                            }
+                        } else {
+                            for (const d of node.dst) {
+                                walkBackwardProducers(d, path)
+                            }
+                            for (const s of node.src) {
+                                walkBackwardProducers(s, path)
+                            }
+                            if (dP === 'unknown') {
+                                backwardHasUncertainFieldPresence = true
+                                addUnresolved({
+                                    uri: node.uri,
+                                    range: node.range,
+                                    expression: node.expression,
+                                    category: 'producer',
+                                    kind: 'fieldnames_introspection',
+                                    reason: `Destination presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
+                                })
+                            }
+                        }
+                    } else {
+                        const sP = graph.getTopLevelKeyPresence(node.src, topKey)
+                        if (sP === 'always') {
+                            for (const s of node.src) {
+                                walkBackwardProducers(s, path)
+                            }
+                        } else if (sP === 'never') {
+                            for (const d of node.dst) {
+                                walkBackwardProducers(d, path)
+                            }
+                        } else {
+                            for (const s of node.src) {
+                                walkBackwardProducers(s, path)
+                            }
+                            for (const d of node.dst) {
+                                walkBackwardProducers(d, path)
+                            }
+                            if (sP === 'unknown') {
+                                backwardHasUncertainFieldPresence = true
+                                addUnresolved({
+                                    uri: node.uri,
+                                    range: node.range,
+                                    expression: node.expression,
+                                    category: 'producer',
+                                    kind: 'fieldnames_introspection',
+                                    reason: `Source presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
+                                })
+                            }
+                        }
+                    }
+                    break
                 }
-                break
-            }
-            case 'dynamic_kill': {
-                if (pathScopeOverlaps(node.pathScope, path)) {
-                    backwardHasUncertainFieldPresence = true
-                    addUnresolved({
-                        uri: node.uri,
-                        range: node.range,
-                        expression: node.keyExpr,
-                        category: 'producer',
-                        kind: 'dynamic_rmfield',
-                        reason: node.reason
-                    })
-                }
-                for (const p of node.prev) {
-                    walkBackwardProducers(p, path)
-                }
-                break
-            }
-            case 'dynamic_project': {
-                backwardHasUncertainFieldPresence = true
-                addUnresolved({
-                    uri: node.uri,
-                    range: node.range,
-                    expression: node.keyExpr,
-                    category: 'producer',
-                    kind: 'dynamic_field_access',
-                    reason: node.reason
-                })
-                break
-            }
-            case 'copy':
-                for (const p of node.from) {
-                    walkBackwardProducers(p, path)
-                }
-                break
-            case 'project':
-                for (const b of node.base) {
-                    walkBackwardProducers(b, [...node.prefix, ...path])
-                }
-                break
-            case 'branch_join':
-                for (const br of node.branches) {
-                    for (const b of br) {
+                case 'call_return':
+                    originLabels.add(node.label)
+                    for (const b of node.body) {
                         walkBackwardProducers(b, path)
                     }
-                }
-                break
-            case 'call_return':
-                originLabels.add(node.label)
-                for (const b of node.body) {
-                    walkBackwardProducers(b, path)
-                }
-                break
-            case 'param': {
-                const incoming = graph.paramIncomingArgs.get(node.id)
-                if (incoming != null && incoming.size > 0) {
-                    for (const argId of incoming) {
-                        walkBackwardProducers(argId, path)
+                    break
+                case 'param': {
+                    const incoming = graph.paramIncomingArgs.get(node.id)
+                    if (incoming != null && incoming.size > 0) {
+                        for (const argId of incoming) {
+                            walkBackwardProducers(argId, path)
+                        }
+                    } else {
+                        originLabels.add(node.label)
+                        backwardOriginNodes.add(nodeId)
                     }
-                } else {
+                    break
+                }
+                case 'persistent': {
                     originLabels.add(node.label)
-                    backwardOriginNodes.add(nodeId)
-                }
-                break
-            }
-            case 'persistent': {
-                originLabels.add(node.label)
-                if (node.mode === 'mutated') {
-                    backwardHasUncertainFieldPresence = true
-                    addUnresolved({
-                        uri: canonicalTargetUri,
-                        range: selected.range,
-                        expression: node.label,
-                        category: 'all',
-                        kind: 'mutated_persistent_storage',
-                        reason: `Persistent variable "${node.varName}" is mutated across invocations.`
-                    })
-                }
-                for (const i of node.init) {
-                    walkBackwardProducers(i, path)
-                }
-                break
-            }
-            case 'unknown': {
-                backwardOriginNodes.add(nodeId)
-                if (node.originClass !== 'independent_external_api') {
-                    backwardHasUncertainFieldPresence = true
-                    addUnresolved({
-                        uri: node.uri,
-                        range: node.range,
-                        expression: node.originClass,
-                        category: 'producer',
-                        kind: node.originClass === 'aggregate_element'
-                            ? 'non_scalar_indexing'
-                            : (node.originClass === 'dependent_external_api' ? 'unresolved_call_edge' : 'unknown_origin_access'),
-                        reason: node.reason
-                    })
-                    // Also trace into aggregate/dependent inputs to report possible producers while staying partial
-                    for (const inp of node.inputVersions) {
-                        walkBackwardProducers(inp, path)
+                    if (node.mode === 'mutated') {
+                        backwardHasUncertainFieldPresence = true
+                        addUnresolved({
+                            uri: canonicalTargetUri,
+                            range: selected.range,
+                            expression: node.label,
+                            category: 'all',
+                            kind: 'mutated_persistent_storage',
+                            reason: `Persistent variable "${node.varName}" is mutated across invocations.`
+                        })
                     }
+                    for (const i of node.init) {
+                        walkBackwardProducers(i, path)
+                    }
+                    break
                 }
-                break
+                case 'unknown': {
+                    backwardOriginNodes.add(nodeId)
+                    if (node.originClass !== 'independent_external_api') {
+                        backwardHasUncertainFieldPresence = true
+                        addUnresolved({
+                            uri: node.uri,
+                            range: node.range,
+                            expression: node.originClass,
+                            category: 'producer',
+                            kind: node.originClass === 'aggregate_element'
+                                ? 'non_scalar_indexing'
+                                : (node.originClass === 'dependent_external_api' ? 'unresolved_call_edge' : 'unknown_origin_access'),
+                            reason: node.reason
+                        })
+                        // Also trace into aggregate/dependent inputs to report possible producers while staying partial
+                        for (const inp of node.inputVersions) {
+                            walkBackwardProducers(inp, path)
+                        }
+                    }
+                    break
+                }
+            }
+        } finally {
+            if (prevActive === 0) {
+                backProdActive.delete(nodeId)
+            } else {
+                backProdActive.set(nodeId, prevActive)
             }
         }
     }
@@ -4157,6 +6309,9 @@ export async function findFieldPathUsages (
 
     const collectSliceNodeTaints = (nodeId: VersionId, path: readonly string[]): void => {
         for (const t of graph.nodeTaints.get(nodeId) ?? []) {
+            if (t.onlyForScopeKey != null && t.onlyForScopeKey !== selected.scopeKey) {
+                continue
+            }
             if (!pathScopeOverlaps(t.pathScope, path)) {
                 continue
             }
@@ -4194,9 +6349,30 @@ export async function findFieldPathUsages (
     // Separate backward version-preserving walk (only for non-write cursors so we reach the owning version anchor
     // without crossing any overlapping write/kill or bouncing across BranchJoin branches)
     const backVpVisited = new Set<string>()
+    const backVpActive = new Map<VersionId, number>()
     const backVpAnchors: Array<{ readonly nodeId: VersionId, readonly path: readonly string[] }> = []
 
     const walkBackwardVersionPreserving = (nodeId: VersionId, path: readonly string[]): void => {
+        if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || (backVpActive.get(nodeId) ?? 0) >= MAX_SAME_NODE_ACTIVE_STACK) {
+            const reason = 'Recursive or growing-prefix struct cycle encountered during version-preserving walk.'
+            addUnresolved({
+                uri: canonicalTargetUri,
+                range: selected.range,
+                expression: selected.rootVarName,
+                category: 'reader',
+                kind: 'recursive_cycle',
+                reason
+            })
+            addUnresolved({
+                uri: canonicalTargetUri,
+                range: selected.range,
+                expression: selected.rootVarName,
+                category: 'existence_check',
+                kind: 'recursive_cycle',
+                reason
+            })
+            return
+        }
         const key = `${nodeId}|${pathToKey(path)}`
         if (backVpVisited.has(key)) {
             return
@@ -4210,104 +6386,237 @@ export async function findFieldPathUsages (
             return
         }
 
-        switch (node.kind) {
-            case 'write':
-                if (pathsOverlap(node.path, path)) {
+        const prevActive = backVpActive.get(nodeId) ?? 0
+        backVpActive.set(nodeId, prevActive + 1)
+        try {
+            switch (node.kind) {
+                case 'write':
+                    if (pathsOverlap(node.path, path)) {
                     // Stop at EVERY overlapping write (ancestor, exact, OR descendant)!
                     // Record this node itself as a forward anchor ONLY if it is exact (the selected value's direct writer).
-                    if (pathsEqual(node.path, path)) {
-                        backVpAnchors.push({ nodeId, path })
+                        if (pathsEqual(node.path, path)) {
+                            backVpAnchors.push({ nodeId, path })
+                        } else if (isPathPrefix(node.path, path) && node.rhs.size > 0) {
+                            const rem = path.slice(node.path.length)
+                            for (const r of node.rhs) {
+                                walkBackwardVersionPreserving(r, rem)
+                            }
+                        }
+                        return
                     }
-                    return
-                }
-                for (const p of node.prev) {
-                    walkBackwardVersionPreserving(p, path)
-                }
-                break
-            case 'kill':
-                if (pathsOverlap(node.path, path)) {
-                    return
-                }
-                for (const p of node.prev) {
-                    walkBackwardVersionPreserving(p, path)
-                }
-                break
-            case 'dynamic_write':
-            case 'dynamic_kill':
-                if (pathScopeOverlaps(node.pathScope, path)) {
-                    addUnresolved({
-                        uri: node.uri,
-                        range: node.range,
-                        expression: node.keyExpr,
-                        category: 'reader',
-                        kind: node.kind === 'dynamic_write' ? node.kindTag : 'dynamic_rmfield',
-                        reason: node.reason
-                    })
-                    addUnresolved({
-                        uri: node.uri,
-                        range: node.range,
-                        expression: node.keyExpr,
-                        category: 'existence_check',
-                        kind: node.kind === 'dynamic_write' ? node.kindTag : 'dynamic_rmfield',
-                        reason: node.reason
-                    })
-                    return
-                }
-                for (const p of node.prev) {
-                    walkBackwardVersionPreserving(p, path)
-                }
-                break
-            case 'copy':
-                for (const p of node.from) {
-                    walkBackwardVersionPreserving(p, path)
-                }
-                break
-            case 'project':
-                for (const b of node.base) {
-                    walkBackwardVersionPreserving(b, [...node.prefix, ...path])
-                }
-                break
-            case 'call_return':
-                for (const b of node.body) {
-                    walkBackwardVersionPreserving(b, path)
-                }
-                break
-            case 'param': {
-                const incoming = graph.paramIncomingArgs.get(node.id)
-                if (incoming != null && incoming.size > 0) {
-                    for (const argId of incoming) {
-                        walkBackwardVersionPreserving(argId, path)
+                    for (const p of node.prev) {
+                        walkBackwardVersionPreserving(p, path)
                     }
-                }
-                break
-            }
-            case 'persistent':
-                if (node.mode === 'init_once') {
-                    for (const i of node.init) {
-                        walkBackwardVersionPreserving(i, path)
+                    break
+                case 'kill':
+                    if (pathsOverlap(node.path, path)) {
+                        return
                     }
-                }
-                break
-            case 'struct_literal':
-                backVpAnchors.push({ nodeId, path })
-                break
-            case 'branch_join':
-                // Walk backward into incoming branches (never bouncing forward out of sibling branches)
-                for (const br of node.branches) {
-                    for (const b of br) {
+                    for (const p of node.prev) {
+                        walkBackwardVersionPreserving(p, path)
+                    }
+                    break
+                case 'dynamic_write':
+                case 'dynamic_kill':
+                    if (pathScopeOverlaps(node.pathScope, path)) {
+                        addUnresolved({
+                            uri: node.uri,
+                            range: node.range,
+                            expression: node.keyExpr,
+                            category: 'reader',
+                            kind: node.kind === 'dynamic_write' ? node.kindTag : 'dynamic_rmfield',
+                            reason: node.reason
+                        })
+                        addUnresolved({
+                            uri: node.uri,
+                            range: node.range,
+                            expression: node.keyExpr,
+                            category: 'existence_check',
+                            kind: node.kind === 'dynamic_write' ? node.kindTag : 'dynamic_rmfield',
+                            reason: node.reason
+                        })
+                        return
+                    }
+                    for (const p of node.prev) {
+                        walkBackwardVersionPreserving(p, path)
+                    }
+                    break
+                case 'copy':
+                    for (const p of node.from) {
+                        walkBackwardVersionPreserving(p, path)
+                    }
+                    break
+                case 'project':
+                    for (const b of node.base) {
+                        walkBackwardVersionPreserving(b, [...node.prefix, ...path])
+                    }
+                    break
+                case 'call_return':
+                    for (const b of node.body) {
                         walkBackwardVersionPreserving(b, path)
                     }
+                    break
+                case 'param': {
+                    const incoming = graph.paramIncomingArgs.get(node.id)
+                    if (incoming != null && incoming.size > 0) {
+                        for (const argId of incoming) {
+                            walkBackwardVersionPreserving(argId, path)
+                        }
+                    }
+                    break
                 }
-                break
-            default:
-                break
+                case 'persistent':
+                    if (node.mode === 'init_once') {
+                        for (const i of node.init) {
+                            walkBackwardVersionPreserving(i, path)
+                        }
+                    }
+                    break
+                case 'struct_literal':
+                    if (path.length > 1) {
+                        const child = node.fields.get(path[0])
+                        if (child != null && child.size > 0) {
+                            for (const c of child) {
+                                walkBackwardVersionPreserving(c, path.slice(1))
+                            }
+                            break
+                        }
+                    }
+                    backVpAnchors.push({ nodeId, path })
+                    break
+                case 'branch_join':
+                // Walk backward into incoming branches (never bouncing forward out of sibling branches)
+                    for (const br of node.branches) {
+                        for (const b of br) {
+                            walkBackwardVersionPreserving(b, path)
+                        }
+                    }
+                    break
+                case 'merge': {
+                    if (path.length === 0) {
+                        for (const d of node.dst) {
+                            walkBackwardVersionPreserving(d, [])
+                        }
+                        for (const s of node.src) {
+                            walkBackwardVersionPreserving(s, [])
+                        }
+                        break
+                    }
+                    const topKey = path[0]
+                    if (node.mode === 'fill_missing') {
+                        const dP = graph.getTopLevelKeyPresence(node.dst, topKey)
+                        if (dP === 'always') {
+                            for (const d of node.dst) {
+                                walkBackwardVersionPreserving(d, path)
+                            }
+                        } else if (dP === 'never') {
+                            for (const s of node.src) {
+                                walkBackwardVersionPreserving(s, path)
+                            }
+                        } else if (dP === 'conditional') {
+                            for (const d of node.dst) {
+                                walkBackwardVersionPreserving(d, path)
+                            }
+                            for (const s of node.src) {
+                                walkBackwardVersionPreserving(s, path)
+                            }
+                        } else {
+                            addUnresolved({
+                                uri: node.uri,
+                                range: node.range,
+                                expression: node.expression,
+                                category: 'reader',
+                                kind: 'fieldnames_introspection',
+                                reason: `Destination presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
+                            })
+                            addUnresolved({
+                                uri: node.uri,
+                                range: node.range,
+                                expression: node.expression,
+                                category: 'existence_check',
+                                kind: 'fieldnames_introspection',
+                                reason: `Destination presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
+                            })
+                        }
+                    } else {
+                        const sP = graph.getTopLevelKeyPresence(node.src, topKey)
+                        if (sP === 'always') {
+                            for (const s of node.src) {
+                                walkBackwardVersionPreserving(s, path)
+                            }
+                        } else if (sP === 'never') {
+                            for (const d of node.dst) {
+                                walkBackwardVersionPreserving(d, path)
+                            }
+                        } else if (sP === 'conditional') {
+                            for (const s of node.src) {
+                                walkBackwardVersionPreserving(s, path)
+                            }
+                            for (const d of node.dst) {
+                                walkBackwardVersionPreserving(d, path)
+                            }
+                        } else {
+                            addUnresolved({
+                                uri: node.uri,
+                                range: node.range,
+                                expression: node.expression,
+                                category: 'reader',
+                                kind: 'fieldnames_introspection',
+                                reason: `Source presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
+                            })
+                            addUnresolved({
+                                uri: node.uri,
+                                range: node.range,
+                                expression: node.expression,
+                                category: 'existence_check',
+                                kind: 'fieldnames_introspection',
+                                reason: `Source presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
+                            })
+                        }
+                    }
+                    break
+                }
+                default:
+                    break
+            }
+        } finally {
+            if (prevActive === 0) {
+                backVpActive.delete(nodeId)
+            } else {
+                backVpActive.set(nodeId, prevActive)
+            }
         }
     }
 
     // Separate forward version-preserving walk
     const fwdVpVisited = new Set<string>()
-    const walkForwardVersionPreserving = (nodeId: VersionId, path: readonly string[]): void => {
-        const key = `${nodeId}|${pathToKey(path)}`
+    const fwdVpActive = new Map<VersionId, number>()
+    const walkForwardVersionPreserving = (
+        nodeId: VersionId,
+        path: readonly string[],
+        canCrossSymbolicOutput = true
+    ): void => {
+        if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || (fwdVpActive.get(nodeId) ?? 0) >= MAX_SAME_NODE_ACTIVE_STACK) {
+            const reason = 'Recursive or growing-prefix struct cycle encountered during forward version-preserving walk.'
+            addUnresolved({
+                uri: canonicalTargetUri,
+                range: selected.range,
+                expression: selected.rootVarName,
+                category: 'reader',
+                kind: 'recursive_cycle',
+                reason
+            })
+            addUnresolved({
+                uri: canonicalTargetUri,
+                range: selected.range,
+                expression: selected.rootVarName,
+                category: 'existence_check',
+                kind: 'recursive_cycle',
+                reason
+            })
+            return
+        }
+        const key = `${nodeId}|${pathToKey(path)}|${canCrossSymbolicOutput ? '1' : '0'}`
         if (fwdVpVisited.has(key)) {
             return
         }
@@ -4315,134 +6624,261 @@ export async function findFieldPathUsages (
         addToSlice(nodeId, path)
         collectSliceNodeTaints(nodeId, path)
 
-        const children = graph.forwardAdj.get(nodeId)
-        if (children == null) {
-            return
-        }
-
-        for (const childId of children) {
-            const child = graph.nodes.get(childId)
-            if (child == null) {
-                continue
+        const prevActive = fwdVpActive.get(nodeId) ?? 0
+        fwdVpActive.set(nodeId, prevActive + 1)
+        try {
+            if (canCrossSymbolicOutput) {
+                const symInsts = graph.symbolicOutputInstances.get(nodeId)
+                if (symInsts != null) {
+                    for (const instId of symInsts.keys()) {
+                        walkForwardVersionPreserving(instId, path, true)
+                    }
+                }
             }
-            switch (child.kind) {
-                case 'copy':
-                case 'call_return':
-                case 'branch_join':
-                    walkForwardVersionPreserving(childId, path)
-                    break
-                case 'param':
-                    if (graph.paramIncomingArgs.get(childId)?.has(nodeId) === true) {
-                        walkForwardVersionPreserving(childId, path)
-                    }
-                    break
-                case 'persistent':
-                    if (child.mode === 'init_once') {
-                        walkForwardVersionPreserving(childId, path)
-                    }
-                    break
-                case 'struct_literal': {
-                    // Parent struct wraps this value under one of its fields
-                    for (const [fieldName, fv] of child.fields.entries()) {
-                        if (fv.has(nodeId)) {
-                            walkForwardVersionPreserving(childId, [fieldName, ...path])
+
+            const children = graph.forwardAdj.get(nodeId)
+            if (children == null) {
+                return
+            }
+
+            for (const childId of children) {
+                const child = graph.nodes.get(childId)
+                if (child == null) {
+                    continue
+                }
+                switch (child.kind) {
+                    case 'copy':
+                    case 'call_return':
+                    case 'branch_join':
+                        walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                        break
+                    case 'param':
+                        if (
+                            graph.paramIncomingArgs.get(childId)?.has(nodeId) === true &&
+                            !graph.isParamEdgeSpecializedOnly(childId, nodeId)
+                        ) {
+                            walkForwardVersionPreserving(childId, path, false)
                         }
+                        break
+                    case 'persistent':
+                        if (child.mode === 'init_once') {
+                            walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                        }
+                        break
+                    case 'struct_literal': {
+                        // Parent struct wraps this value under one of its fields
+                        for (const [fieldName, fv] of child.fields.entries()) {
+                            if (fv.has(nodeId)) {
+                                walkForwardVersionPreserving(childId, [fieldName, ...path], canCrossSymbolicOutput)
+                            }
+                        }
+                        break
                     }
-                    break
-                }
-                case 'project': {
-                    if (isPathPrefix(child.prefix, path)) {
-                        walkForwardVersionPreserving(childId, path.slice(child.prefix.length))
-                    } else if (isPathPrefix(path, child.prefix)) {
-                        // Querying an intermediate struct, e.g. `cfg.jammer`, and code extracts `cfg.jammer.follower`:
-                        // propagate with remaining `[]` to capture descendant accesses
-                        walkForwardVersionPreserving(childId, [])
+                    case 'project': {
+                        if (isPathPrefix(child.prefix, path)) {
+                            walkForwardVersionPreserving(childId, path.slice(child.prefix.length), canCrossSymbolicOutput)
+                        } else if (isPathPrefix(path, child.prefix)) {
+                            // Querying an intermediate struct, e.g. `cfg.jammer`, and code extracts `cfg.jammer.follower`:
+                            // propagate with remaining `[]` to capture descendant accesses
+                            walkForwardVersionPreserving(childId, [], canCrossSymbolicOutput)
+                        }
+                        break
                     }
-                    break
-                }
-                case 'write': {
-                    // If this node is the RHS of `parent.k = node`, track under `[...child.path, ...path]`
-                    if (child.rhs.has(nodeId) && !child.prev.has(nodeId)) {
-                        walkForwardVersionPreserving(childId, [...child.path, ...path])
-                    } else if (child.prev.has(nodeId)) {
-                        // STOP at EVERY overlapping write (ancestor, exact, OR descendant)!
+                    case 'write': {
+                        // If this node is the RHS of `parent.k = node`, track under `[...child.path, ...path]`
+                        if (child.rhs.has(nodeId) && !child.prev.has(nodeId)) {
+                            walkForwardVersionPreserving(childId, [...child.path, ...path], canCrossSymbolicOutput)
+                        } else if (child.prev.has(nodeId)) {
+                            // STOP at EVERY overlapping write (ancestor, exact, OR descendant)!
+                            if (pathsOverlap(child.path, path)) {
+                                break
+                            }
+                            // Strictly disjoint write: version of `path` is preserved!
+                            walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                        }
+                        break
+                    }
+                    case 'kill': {
+                        // STOP at EVERY overlapping kill (ancestor, exact, OR descendant)!
                         if (pathsOverlap(child.path, path)) {
                             break
                         }
-                        // Strictly disjoint write: version of `path` is preserved!
-                        walkForwardVersionPreserving(childId, path)
-                    }
-                    break
-                }
-                case 'kill': {
-                    // STOP at EVERY overlapping kill (ancestor, exact, OR descendant)!
-                    if (pathsOverlap(child.path, path)) {
+                        walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
                         break
                     }
-                    walkForwardVersionPreserving(childId, path)
-                    break
-                }
-                case 'dynamic_write':
-                case 'dynamic_kill': {
-                    // Treat overlapping dynamic mutation as a non-traversable taint boundary for readers/existence checks
-                    if (pathScopeOverlaps(child.pathScope, path)) {
+                    case 'merge': {
+                        if (path.length === 0) {
+                            if (child.dst.has(nodeId)) {
+                                walkForwardVersionPreserving(childId, [], canCrossSymbolicOutput)
+                            }
+                            if (child.src.has(nodeId)) {
+                                const srcKeys = graph.collectKnownTopLevelKeys(child.src)
+                                if (srcKeys.isComplete) {
+                                    for (const k of srcKeys.keys) {
+                                        if (child.mode === 'fill_missing' && graph.getTopLevelKeyPresence(child.dst, k) === 'always') {
+                                            continue
+                                        }
+                                        walkForwardVersionPreserving(childId, [k], canCrossSymbolicOutput)
+                                    }
+                                } else {
+                                    walkForwardVersionPreserving(childId, [], canCrossSymbolicOutput)
+                                }
+                            }
+                            break
+                        }
+                        const topKey = path[0]
+                        if (child.dst.has(nodeId)) {
+                            if (child.mode === 'fill_missing') {
+                                walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                            } else {
+                                const sP = graph.getTopLevelKeyPresence(child.src, topKey)
+                                if (sP === 'never' || sP === 'conditional') {
+                                    walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                                } else if (sP === 'unknown') {
+                                    addUnresolved({
+                                        uri: child.uri,
+                                        range: child.range,
+                                        expression: child.expression,
+                                        category: 'reader',
+                                        kind: 'fieldnames_introspection',
+                                        reason: `Source presence of top-level key "${topKey}" in ${child.expression} is statically unknown.`
+                                    })
+                                    addUnresolved({
+                                        uri: child.uri,
+                                        range: child.range,
+                                        expression: child.expression,
+                                        category: 'existence_check',
+                                        kind: 'fieldnames_introspection',
+                                        reason: `Source presence of top-level key "${topKey}" in ${child.expression} is statically unknown.`
+                                    })
+                                    walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                                }
+                            }
+                        }
+                        if (child.src.has(nodeId)) {
+                            if (child.mode === 'overwrite') {
+                                if (graph.getTopLevelKeyPresence(child.src, topKey) !== 'never') {
+                                    walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                                }
+                            } else {
+                                const dP = graph.getTopLevelKeyPresence(child.dst, topKey)
+                                if (dP === 'never' || dP === 'conditional') {
+                                    if (graph.getTopLevelKeyPresence(child.src, topKey) !== 'never') {
+                                        walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                                    }
+                                } else if (dP === 'unknown') {
+                                    addUnresolved({
+                                        uri: child.uri,
+                                        range: child.range,
+                                        expression: child.expression,
+                                        category: 'reader',
+                                        kind: 'fieldnames_introspection',
+                                        reason: `Destination presence of top-level key "${topKey}" in ${child.expression} is statically unknown.`
+                                    })
+                                    addUnresolved({
+                                        uri: child.uri,
+                                        range: child.range,
+                                        expression: child.expression,
+                                        category: 'existence_check',
+                                        kind: 'fieldnames_introspection',
+                                        reason: `Destination presence of top-level key "${topKey}" in ${child.expression} is statically unknown.`
+                                    })
+                                    walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                                }
+                            }
+                        }
+                        break
+                    }
+                    case 'dynamic_write':
+                    case 'dynamic_kill': {
                         const kindTag: FieldPathUnresolvedKind = child.kind === 'dynamic_write' ? child.kindTag : 'dynamic_rmfield'
-                        addUnresolved({
-                            uri: child.uri,
-                            range: child.range,
-                            expression: child.keyExpr,
-                            category: 'reader',
-                            kind: kindTag,
-                            reason: child.reason
-                        })
-                        addUnresolved({
-                            uri: child.uri,
-                            range: child.range,
-                            expression: child.keyExpr,
-                            category: 'existence_check',
-                            kind: kindTag,
-                            reason: child.reason
-                        })
+                        if (child.kind === 'dynamic_write' && child.sourceVersions.has(nodeId)) {
+                            addUnresolved({
+                                uri: child.uri,
+                                range: child.range,
+                                expression: child.keyExpr,
+                                category: 'reader',
+                                kind: kindTag,
+                                reason: child.reason
+                            })
+                            addUnresolved({
+                                uri: child.uri,
+                                range: child.range,
+                                expression: child.keyExpr,
+                                category: 'existence_check',
+                                kind: kindTag,
+                                reason: child.reason
+                            })
+                        }
+                        if (child.prev.has(nodeId)) {
+                            // Treat overlapping dynamic mutation as a non-traversable taint boundary; propagate over strictly disjoint mutations!
+                            if (pathScopeOverlaps(child.pathScope, path)) {
+                                addUnresolved({
+                                    uri: child.uri,
+                                    range: child.range,
+                                    expression: child.keyExpr,
+                                    category: 'reader',
+                                    kind: kindTag,
+                                    reason: child.reason
+                                })
+                                addUnresolved({
+                                    uri: child.uri,
+                                    range: child.range,
+                                    expression: child.keyExpr,
+                                    category: 'existence_check',
+                                    kind: kindTag,
+                                    reason: child.reason
+                                })
+                            } else {
+                                walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                            }
+                        }
+                        break
                     }
-                    break
-                }
-                case 'dynamic_project': {
-                    if (pathScopeOverlaps(child.pathScope, path)) {
-                        addUnresolved({
-                            uri: child.uri,
-                            range: child.range,
-                            expression: child.keyExpr,
-                            category: 'reader',
-                            kind: 'dynamic_field_access',
-                            reason: child.reason
-                        })
+                    case 'dynamic_project': {
+                        if (pathScopeOverlaps(child.pathScope, path)) {
+                            addUnresolved({
+                                uri: child.uri,
+                                range: child.range,
+                                expression: child.keyExpr,
+                                category: 'reader',
+                                kind: 'dynamic_field_access',
+                                reason: child.reason
+                            })
+                        }
+                        break
                     }
-                    break
-                }
-                case 'unknown': {
-                    if (child.originClass === 'aggregate_element' || child.originClass === 'dependent_external_api') {
-                        const kindTag: FieldPathUnresolvedKind = child.originClass === 'aggregate_element'
-                            ? 'non_scalar_indexing'
-                            : 'unresolved_call_edge'
-                        addUnresolved({
-                            uri: child.uri,
-                            range: child.range,
-                            expression: child.originClass,
-                            category: 'reader',
-                            kind: kindTag,
-                            reason: child.reason
-                        })
-                        addUnresolved({
-                            uri: child.uri,
-                            range: child.range,
-                            expression: child.originClass,
-                            category: 'existence_check',
-                            kind: kindTag,
-                            reason: child.reason
-                        })
+                    case 'unknown': {
+                        if (child.originClass === 'aggregate_element' || child.originClass === 'dependent_external_api') {
+                            const kindTag: FieldPathUnresolvedKind = child.originClass === 'aggregate_element'
+                                ? 'non_scalar_indexing'
+                                : 'unresolved_call_edge'
+                            addUnresolved({
+                                uri: child.uri,
+                                range: child.range,
+                                expression: child.originClass,
+                                category: 'reader',
+                                kind: kindTag,
+                                reason: child.reason
+                            })
+                            addUnresolved({
+                                uri: child.uri,
+                                range: child.range,
+                                expression: child.originClass,
+                                category: 'existence_check',
+                                kind: kindTag,
+                                reason: child.reason
+                            })
+                        }
+                        break
                     }
-                    break
                 }
+            }
+        } finally {
+            if (prevActive === 0) {
+                fwdVpActive.delete(nodeId)
+            } else {
+                fwdVpActive.set(nodeId, prevActive)
             }
         }
     }
@@ -4473,6 +6909,9 @@ export async function findFieldPathUsages (
 
     // Match all recorded reader & existence-check occurrences against the version-preserving slice
     for (const acc of recordedAccesses) {
+        if (acc.onlyForFormalQueryScope != null && acc.onlyForFormalQueryScope !== selected.scopeKey) {
+            continue
+        }
         let matchedRole: FieldMatchRole | null = null
         for (const bv of acc.baseVersions) {
             const pKeys = slicePairs.get(bv)
@@ -4514,9 +6953,10 @@ export async function findFieldPathUsages (
         baseSet: VersionSet,
         accessPath: readonly string[],
         isDynamic: boolean,
-        seen: Set<string> = new Set()
+        seen: Set<string> = new Set(),
+        activeNodeCounts: Map<VersionId, number> = new Map()
     ): boolean => {
-        if (baseSet.size === 0) {
+        if (baseSet.size === 0 || accessPath.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
             return false
         }
         const pathKey = isDynamic ? '*' : accessPath.join('.')
@@ -4524,6 +6964,10 @@ export async function findFieldPathUsages (
             const visitKey = `${id}|${pathKey}`
             if (seen.has(visitKey)) {
                 continue
+            }
+            const curStack = activeNodeCounts.get(id) ?? 0
+            if (curStack >= MAX_SAME_NODE_ACTIVE_STACK) {
+                return false
             }
             seen.add(visitKey)
             const node = graph.nodes.get(id)
@@ -4533,118 +6977,74 @@ export async function findFieldPathUsages (
             if (slicePairs.has(id) || backwardOriginNodes.has(id) || backwardVisitedNodes.has(id)) {
                 continue // Already accounted for in primary slice / backward cone
             }
-            if (node.kind === 'struct_literal') {
-                if (isDynamic || accessPath.length === 0) {
-                    let allFieldsDisjoint = true
-                    for (const fv of node.fields.values()) {
-                        if (fv.size > 0 && !isProvenDisjointBase(fv, [], true, seen)) {
-                            allFieldsDisjoint = false
-                            break
+            activeNodeCounts.set(id, curStack + 1)
+            let disjoint = false
+            try {
+                if (node.kind === 'struct_literal') {
+                    if (isDynamic || accessPath.length === 0) {
+                        disjoint = true
+                        for (const fv of node.fields.values()) {
+                            if (fv.size > 0 && !isProvenDisjointBase(fv, [], true, seen, activeNodeCounts)) {
+                                disjoint = false
+                                break
+                            }
                         }
+                    } else {
+                        const firstSeg = accessPath[0]
+                        const fieldVal = node.fields.get(firstSeg)
+                        disjoint = fieldVal == null || fieldVal.size === 0 || isProvenDisjointBase(fieldVal, accessPath.slice(1), false, seen, activeNodeCounts)
                     }
-                    if (allFieldsDisjoint) {
-                        continue
+                } else if (node.kind === 'unknown' && node.originClass === 'independent_external_api') {
+                    disjoint = true
+                } else if (node.kind === 'copy') {
+                    disjoint = isProvenDisjointBase(node.from, accessPath, isDynamic, seen, activeNodeCounts)
+                } else if (node.kind === 'project') {
+                    disjoint = isProvenDisjointBase(node.base, [...node.prefix, ...accessPath], isDynamic, seen, activeNodeCounts)
+                } else if (node.kind === 'dynamic_project') {
+                    disjoint = isProvenDisjointBase(node.base, [], true, seen, activeNodeCounts)
+                } else if (node.kind === 'write') {
+                    if (isDynamic || accessPath.length === 0) {
+                        const prevOk = node.prev.size === 0 || isProvenDisjointBase(node.prev, [], true, seen, activeNodeCounts)
+                        const rhsOk = node.rhs.size === 0 || isProvenDisjointBase(node.rhs, [], true, seen, activeNodeCounts)
+                        disjoint = prevOk && rhsOk
+                    } else if (isPathPrefix(node.path, accessPath)) {
+                        const suffix = accessPath.slice(node.path.length)
+                        disjoint = node.rhs.size === 0 || isProvenDisjointBase(node.rhs, suffix, false, seen, activeNodeCounts)
+                    } else if (isPathPrefix(accessPath, node.path)) {
+                        const prevOk = node.prev.size === 0 || isProvenDisjointBase(node.prev, accessPath, false, seen, activeNodeCounts)
+                        const rhsOk = node.rhs.size === 0 || isProvenDisjointBase(node.rhs, [], true, seen, activeNodeCounts)
+                        disjoint = prevOk && rhsOk
+                    } else {
+                        disjoint = node.prev.size === 0 || isProvenDisjointBase(node.prev, accessPath, false, seen, activeNodeCounts)
                     }
-                    return false
-                }
-                const firstSeg = accessPath[0]
-                const fieldVal = node.fields.get(firstSeg)
-                if (fieldVal == null || fieldVal.size === 0 || isProvenDisjointBase(fieldVal, accessPath.slice(1), false, seen)) {
-                    continue
-                }
-                return false
-            }
-            if (node.kind === 'unknown' && node.originClass === 'independent_external_api') {
-                continue
-            }
-            if (node.kind === 'copy') {
-                if (isProvenDisjointBase(node.from, accessPath, isDynamic, seen)) {
-                    continue
-                }
-                return false
-            }
-            if (node.kind === 'project') {
-                const nextPath = [...node.prefix, ...accessPath]
-                if (isProvenDisjointBase(node.base, nextPath, isDynamic, seen)) {
-                    continue
-                }
-                return false
-            }
-            if (node.kind === 'dynamic_project') {
-                if (isProvenDisjointBase(node.base, [], true, seen)) {
-                    continue
-                }
-                return false
-            }
-            if (node.kind === 'write') {
-                if (isDynamic || accessPath.length === 0) {
-                    const prevOk = node.prev.size === 0 || isProvenDisjointBase(node.prev, [], true, seen)
-                    const rhsOk = node.rhs.size === 0 || isProvenDisjointBase(node.rhs, [], true, seen)
-                    if (prevOk && rhsOk) {
-                        continue
+                } else if (node.kind === 'kill' || node.kind === 'dynamic_write' || node.kind === 'dynamic_kill') {
+                    if (node.prev.size > 0 && isProvenDisjointBase(node.prev, accessPath, isDynamic, seen, activeNodeCounts)) {
+                        disjoint = !(node.kind === 'dynamic_write' && node.sourceVersions.size > 0 && !isProvenDisjointBase(node.sourceVersions, [], true, seen, activeNodeCounts))
                     }
-                    return false
+                } else if (node.kind === 'call_return') {
+                    disjoint = isProvenDisjointBase(node.body, accessPath, isDynamic, seen, activeNodeCounts)
+                } else if (node.kind === 'branch_join') {
+                    disjoint = node.branches.length > 0 && node.branches.every(br => isProvenDisjointBase(br, accessPath, isDynamic, seen, activeNodeCounts))
+                } else if (node.kind === 'merge') {
+                    const dstOk = node.dst.size === 0 || isProvenDisjointBase(node.dst, accessPath, isDynamic, seen, activeNodeCounts)
+                    const srcOk = node.src.size === 0 || isProvenDisjointBase(node.src, accessPath, isDynamic, seen, activeNodeCounts)
+                    disjoint = (node.dst.size > 0 || node.src.size > 0) && dstOk && srcOk
+                } else if (node.kind === 'persistent' && node.mode === 'init_once') {
+                    disjoint = isProvenDisjointBase(node.init, accessPath, isDynamic, seen, activeNodeCounts)
+                } else if (node.kind === 'param') {
+                    const incoming = graph.paramIncomingArgs.get(id)
+                    disjoint = incoming != null && incoming.size > 0 && isProvenDisjointBase(incoming, accessPath, isDynamic, seen, activeNodeCounts)
                 }
-                if (isPathPrefix(node.path, accessPath)) {
-                    // Accessed path lies inside or equals the written field -> check RHS value at remaining suffix!
-                    const suffix = accessPath.slice(node.path.length)
-                    if (node.rhs.size === 0 || isProvenDisjointBase(node.rhs, suffix, false, seen)) {
-                        continue
-                    }
-                    return false
+            } finally {
+                if (curStack === 0) {
+                    activeNodeCounts.delete(id)
+                } else {
+                    activeNodeCounts.set(id, curStack)
                 }
-                if (isPathPrefix(accessPath, node.path)) {
-                    // Accessed path is an ancestor of the written field -> check both prev and rhs!
-                    const prevOk = node.prev.size === 0 || isProvenDisjointBase(node.prev, accessPath, false, seen)
-                    const rhsOk = node.rhs.size === 0 || isProvenDisjointBase(node.rhs, [], true, seen)
-                    if (prevOk && rhsOk) {
-                        continue
-                    }
-                    return false
-                }
-                // Disjoint write path -> check prev at accessPath
-                if (node.prev.size === 0 || isProvenDisjointBase(node.prev, accessPath, false, seen)) {
-                    continue
-                }
+            }
+            if (!disjoint) {
                 return false
             }
-            if (node.kind === 'kill' || node.kind === 'dynamic_write' || node.kind === 'dynamic_kill') {
-                if (node.prev.size > 0 && isProvenDisjointBase(node.prev, accessPath, isDynamic, seen)) {
-                    if (node.kind === 'dynamic_write' && node.sourceVersions.size > 0) {
-                        if (!isProvenDisjointBase(node.sourceVersions, [], true, seen)) {
-                            return false
-                        }
-                    }
-                    continue
-                }
-                return false
-            }
-            if (node.kind === 'call_return') {
-                if (isProvenDisjointBase(node.body, accessPath, isDynamic, seen)) {
-                    continue
-                }
-                return false
-            }
-            if (node.kind === 'branch_join') {
-                if (node.branches.length > 0 && node.branches.every(br => isProvenDisjointBase(br, accessPath, isDynamic, seen))) {
-                    continue
-                }
-                return false
-            }
-            if (node.kind === 'persistent' && node.mode === 'init_once') {
-                if (isProvenDisjointBase(node.init, accessPath, isDynamic, seen)) {
-                    continue
-                }
-                return false
-            }
-            if (node.kind === 'param') {
-                const incoming = graph.paramIncomingArgs.get(id)
-                if (incoming != null && incoming.size > 0 && isProvenDisjointBase(incoming, accessPath, isDynamic, seen)) {
-                    continue
-                }
-                return false
-            }
-            return false
         }
         return true
     }
@@ -4806,6 +7206,2569 @@ export function makeUnsupportedResult (
         readers: emptyCat,
         existenceChecks: emptyCat,
         unresolvedCandidates: [],
+        failedFiles,
+        skippedFiles
+    }
+}
+
+export function makeUnsupportedStructShapeResult (
+    reason: string,
+    maxDepth = 4,
+    failedFiles: readonly string[] = [],
+    skippedFiles: readonly string[] = []
+): StructShapeWithStatusResult {
+    const clampedDepth = Number.isInteger(maxDepth) ? Math.min(8, Math.max(1, maxDepth)) : 4
+    return {
+        status: 'unsupported',
+        reason,
+        workspaceScope: 'closed_world_indexed_workspace',
+        producedStatus: 'unsupported',
+        consumedStatus: 'unsupported',
+        maxDepth: clampedDepth,
+        truncatedByDepth: false,
+        fieldCount: 0,
+        fields: {},
+        unresolvedCandidates: [],
+        failedFiles,
+        skippedFiles
+    }
+}
+
+// ============================================================================
+// Wave 9b: Cross-File Struct Shape / Contract Discovery
+// ============================================================================
+
+type KilledMask = ReadonlyArray<readonly string[]>
+
+function canonicalizeKilledMask (paths: ReadonlyArray<readonly string[]>): KilledMask {
+    if (paths.length === 0) {
+        return []
+    }
+    const sorted = [...paths].sort((a, b) => {
+        if (a.length !== b.length) {
+            return a.length - b.length
+        }
+        return pathToKey(a).localeCompare(pathToKey(b))
+    })
+    const minimal: Array<readonly string[]> = []
+    for (const p of sorted) {
+        if (minimal.some(existing => isPathPrefix(existing, p))) {
+            continue
+        }
+        minimal.push(p)
+    }
+    minimal.sort((a, b) => pathToKey(a).localeCompare(pathToKey(b)))
+    return minimal
+}
+
+function intersectKilledMasks (a: KilledMask, b: KilledMask): KilledMask {
+    if (a.length === 0 || b.length === 0) {
+        return []
+    }
+    const candidates: Array<readonly string[]> = []
+    for (const pa of a) {
+        for (const pb of b) {
+            if (isPathPrefix(pa, pb)) {
+                candidates.push(pb)
+            } else if (isPathPrefix(pb, pa)) {
+                candidates.push(pa)
+            }
+        }
+    }
+    return canonicalizeKilledMask(candidates)
+}
+
+function killedMasksEqual (a: KilledMask, b: KilledMask): boolean {
+    if (a.length !== b.length) {
+        return false
+    }
+    for (let i = 0; i < a.length; i++) {
+        if (!pathsEqual(a[i], b[i])) {
+            return false
+        }
+    }
+    return true
+}
+
+function nullableKilledMasksEqual (a: KilledMask | null, b: KilledMask | null): boolean {
+    if (a == null && b == null) {
+        return true
+    }
+    if (a == null || b == null) {
+        return false
+    }
+    return killedMasksEqual(a, b)
+}
+
+function rebaseKilledMask (mask: KilledMask, extra: readonly string[]): KilledMask {
+    const out: Array<readonly string[]> = []
+    for (const k of mask) {
+        if (isPathPrefix(extra, k)) {
+            out.push(k.slice(extra.length))
+        }
+    }
+    return canonicalizeKilledMask(out)
+}
+
+function maskCoversPath (mask: KilledMask, path: readonly string[]): boolean {
+    return mask.some(k => isPathPrefix(k, path))
+}
+
+function hasTransitiveStructProvenanceAt (
+    graph: VersionGraph,
+    vs: VersionSet,
+    prefix: readonly string[] = [],
+    seen: Set<string> = new Set(),
+    activeNodeCounts: Map<VersionId, number> = new Map()
+): boolean {
+    if (prefix.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
+        return true
+    }
+    const pKey = pathToKey(prefix)
+    for (const id of vs) {
+        const visitKey = `${id}|${pKey}`
+        if (seen.has(visitKey)) {
+            continue
+        }
+        const curStack = activeNodeCounts.get(id) ?? 0
+        if (curStack >= MAX_SAME_NODE_ACTIVE_STACK) {
+            return true
+        }
+        seen.add(visitKey)
+        const node = graph.nodes.get(id)
+        if (node == null) {
+            continue
+        }
+        activeNodeCounts.set(id, curStack + 1)
+        let found = false
+        try {
+            switch (node.kind) {
+                case 'struct_literal':
+                    if (prefix.length === 0) {
+                        found = true
+                    } else {
+                        const child = node.fields.get(prefix[0])
+                        if (child != null && child.size > 0 && hasTransitiveStructProvenanceAt(graph, child, prefix.slice(1), seen, activeNodeCounts)) {
+                            found = true
+                        }
+                    }
+                    break
+                case 'write':
+                    if (prefix.length === 0) {
+                        found = true
+                    } else if (pathsEqual(node.path, prefix)) {
+                        found = hasTransitiveStructProvenanceAt(graph, node.rhs, [], seen, activeNodeCounts)
+                    } else if (isPathPrefix(node.path, prefix)) {
+                        found = hasTransitiveStructProvenanceAt(graph, node.rhs, prefix.slice(node.path.length), seen, activeNodeCounts)
+                    } else if (isPathPrefix(prefix, node.path)) {
+                        found = true
+                    } else {
+                        found = hasTransitiveStructProvenanceAt(graph, node.prev, prefix, seen, activeNodeCounts)
+                    }
+                    break
+                case 'kill':
+                    if (prefix.length === 0) {
+                        found = true
+                    } else if (isPathPrefix(node.path, prefix)) {
+                        found = false
+                    } else if (isPathPrefix(prefix, node.path)) {
+                        found = true
+                    } else {
+                        found = hasTransitiveStructProvenanceAt(graph, node.prev, prefix, seen, activeNodeCounts)
+                    }
+                    break
+                case 'merge':
+                    if (prefix.length === 0) {
+                        found = true
+                    } else {
+                        found =
+                            hasTransitiveStructProvenanceAt(graph, node.dst, prefix, seen, activeNodeCounts) ||
+                            hasTransitiveStructProvenanceAt(graph, node.src, prefix, seen, activeNodeCounts)
+                    }
+                    break
+                case 'dynamic_write':
+                case 'dynamic_kill':
+                    if (prefix.length === 0 || pathScopeOverlaps(node.pathScope, prefix)) {
+                        found = true
+                    } else {
+                        found = hasTransitiveStructProvenanceAt(graph, node.prev, prefix, seen, activeNodeCounts)
+                    }
+                    break
+                case 'dynamic_project':
+                    found = true
+                    break
+                case 'copy':
+                    found = hasTransitiveStructProvenanceAt(graph, node.from, prefix, seen, activeNodeCounts)
+                    break
+                case 'project':
+                    found = hasTransitiveStructProvenanceAt(graph, node.base, [...node.prefix, ...prefix], seen, activeNodeCounts)
+                    break
+                case 'call_return':
+                    found = hasTransitiveStructProvenanceAt(graph, node.body, prefix, seen, activeNodeCounts)
+                    break
+                case 'branch_join':
+                    found = node.branches.some(br => hasTransitiveStructProvenanceAt(graph, br, prefix, seen, activeNodeCounts))
+                    break
+                case 'persistent':
+                    found = node.mode === 'mutated' || hasTransitiveStructProvenanceAt(graph, node.init, prefix, seen, activeNodeCounts)
+                    break
+                case 'param': {
+                    const incoming = graph.paramIncomingArgs.get(id)
+                    if (incoming != null && incoming.size > 0) {
+                        found = hasTransitiveStructProvenanceAt(graph, incoming, prefix, seen, activeNodeCounts)
+                    }
+                    break
+                }
+                case 'unknown':
+                    if (node.originClass === 'aggregate_element' || node.originClass === 'dependent_external_api') {
+                        found = hasTransitiveStructProvenanceAt(graph, node.inputVersions, prefix, seen, activeNodeCounts)
+                    }
+                    break
+            }
+        } finally {
+            if (curStack === 0) {
+                activeNodeCounts.delete(id)
+            } else {
+                activeNodeCounts.set(id, curStack)
+            }
+        }
+        if (found) {
+            return true
+        }
+    }
+    return false
+}
+
+function hasStructSpecificNodeTaint (graph: VersionGraph, vs: VersionSet, scopeKey?: string): boolean {
+    for (const id of vs) {
+        for (const t of graph.nodeTaints.get(id) ?? []) {
+            if (t.onlyForScopeKey != null && scopeKey != null && t.onlyForScopeKey !== scopeKey) {
+                continue
+            }
+            if (
+                t.kind === 'fieldnames_introspection' ||
+                t.kind === 'dynamic_field_access' ||
+                t.kind === 'dynamic_rmfield' ||
+                t.kind === 'dynamic_setfield_getfield' ||
+                t.kind === 'recursive_cycle'
+            ) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+interface ProducedFieldAcc {
+    presence: 'always' | 'conditional'
+    readonly sites: FieldPathOccurrence[]
+    readonly children: Map<string, ProducedFieldAcc>
+    truncatedByDepth: boolean
+    readonly partialReasons: Set<string>
+    readonly unresolved: FieldPathUnresolvedCandidate[]
+}
+
+interface ProducedTreeAcc {
+    readonly fields: Map<string, ProducedFieldAcc>
+    truncatedByDepth: boolean
+    readonly reasons: Set<string>
+    readonly unresolved: FieldPathUnresolvedCandidate[]
+    readonly origins: Set<string>
+}
+
+interface MaterializationBudget {
+    remaining: number
+    exhausted: boolean
+}
+
+function chargeMaterialization (budget: MaterializationBudget, count = 1): boolean {
+    if (budget.exhausted || budget.remaining < count) {
+        budget.remaining = 0
+        budget.exhausted = true
+        return false
+    }
+    budget.remaining -= count
+    return true
+}
+
+interface ConsumedFieldAcc {
+    consumed: StructFieldConsumption
+    hasExistenceCheck: boolean
+    truncatedByDepth: boolean
+    readonly readers: FieldPathOccurrence[]
+    readonly existenceChecks: FieldPathOccurrence[]
+    readonly children: Map<string, ConsumedFieldAcc>
+    readonly partialReasons: Set<string>
+}
+
+function dedupPushOccurrence (list: FieldPathOccurrence[], occ: FieldPathOccurrence): void {
+    const dup = list.some(o =>
+        o.uri === occ.uri &&
+        o.syntaxKind === occ.syntaxKind &&
+        o.conditional === occ.conditional &&
+        o.range.start.line === occ.range.start.line &&
+        o.range.start.character === occ.range.start.character
+    )
+    if (!dup) {
+        list.push(occ)
+    }
+}
+
+function dedupPushCandidate (list: FieldPathUnresolvedCandidate[], cand: FieldPathUnresolvedCandidate): void {
+    const dup = list.some(u =>
+        u.uri === cand.uri &&
+        u.kind === cand.kind &&
+        u.category === cand.category &&
+        u.range.start.line === cand.range.start.line &&
+        u.range.start.character === cand.range.start.character &&
+        u.reason === cand.reason
+    )
+    if (!dup) {
+        list.push(cand)
+    }
+}
+
+function shallowCopyProducedFieldAcc (src: ProducedFieldAcc, budget: MaterializationBudget): ProducedFieldAcc {
+    chargeMaterialization(budget, 1)
+    return {
+        presence: src.presence,
+        sites: [...src.sites],
+        children: new Map(src.children),
+        truncatedByDepth: src.truncatedByDepth,
+        partialReasons: new Set(src.partialReasons),
+        unresolved: [...src.unresolved]
+    }
+}
+
+function shallowCloneProducedTreeAcc (src: ProducedTreeAcc): ProducedTreeAcc {
+    return {
+        fields: new Map(src.fields),
+        truncatedByDepth: src.truncatedByDepth,
+        reasons: new Set(src.reasons),
+        unresolved: [...src.unresolved],
+        origins: new Set(src.origins)
+    }
+}
+
+function downgradeProducedFieldMap (
+    fields: ReadonlyMap<string, ProducedFieldAcc>,
+    reasonsToAdd: readonly string[],
+    unresolvedToAdd: readonly FieldPathUnresolvedCandidate[],
+    budget: MaterializationBudget
+): Map<string, ProducedFieldAcc> {
+    const out = new Map<string, ProducedFieldAcc>()
+    for (const [k, f] of fields.entries()) {
+        if (!chargeMaterialization(budget, 1)) {
+            break
+        }
+        const partialReasons = new Set(f.partialReasons)
+        for (const r of reasonsToAdd) {
+            partialReasons.add(r)
+        }
+        const unresolved = [...f.unresolved]
+        for (const u of unresolvedToAdd) {
+            dedupPushCandidate(unresolved, u)
+        }
+        const children = f.children.size > 0
+            ? downgradeProducedFieldMap(f.children, reasonsToAdd, unresolvedToAdd, budget)
+            : new Map<string, ProducedFieldAcc>()
+        out.set(k, {
+            presence: 'conditional',
+            sites: [...f.sites],
+            children,
+            truncatedByDepth: f.truncatedByDepth,
+            partialReasons,
+            unresolved
+        })
+    }
+    return out
+}
+
+function anyFieldTruncatedByDepth (
+    fields: ReadonlyMap<string, ProducedFieldAcc>,
+    seen: Set<ReadonlyMap<string, ProducedFieldAcc>> = new Set()
+): boolean {
+    if (seen.has(fields)) {
+        return false
+    }
+    seen.add(fields)
+    for (const f of fields.values()) {
+        if (f.truncatedByDepth || (f.children.size > 0 && anyFieldTruncatedByDepth(f.children, seen))) {
+            return true
+        }
+    }
+    return false
+}
+
+function collectSurvivingProducedDiagnostics (
+    fields: ReadonlyMap<string, ProducedFieldAcc>,
+    outReasons: Set<string>,
+    outUnresolved: FieldPathUnresolvedCandidate[],
+    seen: Set<ReadonlyMap<string, ProducedFieldAcc>> = new Set()
+): void {
+    if (seen.has(fields)) {
+        return
+    }
+    seen.add(fields)
+    for (const f of fields.values()) {
+        for (const r of f.partialReasons) {
+            outReasons.add(r)
+        }
+        for (const u of f.unresolved) {
+            dedupPushCandidate(outUnresolved, u)
+        }
+        if (f.children.size > 0) {
+            collectSurvivingProducedDiagnostics(f.children, outReasons, outUnresolved, seen)
+        }
+    }
+}
+
+function makeEmptyProducedTree (): ProducedTreeAcc {
+    return {
+        fields: new Map(),
+        truncatedByDepth: false,
+        reasons: new Set(),
+        unresolved: [],
+        origins: new Set()
+    }
+}
+
+function joinProducedFieldMaps (
+    maps: ReadonlyArray<ReadonlyMap<string, ProducedFieldAcc>>,
+    hasAbsentBranch: boolean,
+    budget: MaterializationBudget
+): Map<string, ProducedFieldAcc> {
+    if (maps.length === 0) {
+        return new Map()
+    }
+    if (!hasAbsentBranch && maps.every(m => m === maps[0])) {
+        return new Map(maps[0])
+    }
+    const allKeys = new Set<string>()
+    for (const m of maps) {
+        for (const k of m.keys()) {
+            allKeys.add(k)
+        }
+    }
+    const out = new Map<string, ProducedFieldAcc>()
+    for (const k of allKeys) {
+        if (!chargeMaterialization(budget, 1)) {
+            break
+        }
+        const presentCount = maps.reduce((acc, m) => acc + (m.has(k) ? 1 : 0), 0)
+        const alwaysPresent =
+            !hasAbsentBranch &&
+            maps.length > 0 &&
+            presentCount === maps.length &&
+            maps.every(m => m.get(k)?.presence === 'always')
+        const sites: FieldPathOccurrence[] = []
+        const partialReasons = new Set<string>()
+        const unresolved: FieldPathUnresolvedCandidate[] = []
+        let truncatedByDepth = false
+        const childMaps: Array<ReadonlyMap<string, ProducedFieldAcc>> = []
+        let childHasAbsent = hasAbsentBranch
+
+        for (const m of maps) {
+            const f = m.get(k)
+            if (f == null) {
+                childHasAbsent = true
+                continue
+            }
+            for (const s of f.sites) {
+                dedupPushOccurrence(sites, s)
+            }
+            for (const r of f.partialReasons) {
+                partialReasons.add(r)
+            }
+            for (const u of f.unresolved) {
+                dedupPushCandidate(unresolved, u)
+            }
+            if (f.truncatedByDepth) {
+                truncatedByDepth = true
+            }
+            if (f.presence === 'conditional') {
+                childHasAbsent = true
+            }
+            childMaps.push(f.children)
+        }
+
+        const joinedChildren = joinProducedFieldMaps(childMaps, childHasAbsent, budget)
+        out.set(k, {
+            presence: alwaysPresent ? 'always' : 'conditional',
+            sites,
+            children: joinedChildren,
+            truncatedByDepth,
+            partialReasons,
+            unresolved
+        })
+    }
+    return out
+}
+
+function joinProducedTrees (
+    trees: readonly ProducedTreeAcc[],
+    hasAbsentBranch: boolean,
+    budget: MaterializationBudget
+): ProducedTreeAcc {
+    if (trees.length === 0) {
+        return makeEmptyProducedTree()
+    }
+    if (trees.length === 1 && !hasAbsentBranch) {
+        return shallowCloneProducedTreeAcc(trees[0])
+    }
+    const reasons = new Set<string>()
+    const unresolved: FieldPathUnresolvedCandidate[] = []
+    const origins = new Set<string>()
+    let truncatedByDepth = false
+    for (const t of trees) {
+        if (t.truncatedByDepth) {
+            truncatedByDepth = true
+        }
+        for (const r of t.reasons) {
+            reasons.add(r)
+        }
+        for (const u of t.unresolved) {
+            dedupPushCandidate(unresolved, u)
+        }
+        for (const o of t.origins) {
+            origins.add(o)
+        }
+    }
+    const fields = joinProducedFieldMaps(trees.map(t => t.fields), hasAbsentBranch, budget)
+    if (budget.exhausted) {
+        reasons.add(`Backward produced shape materialization exceeded node budget (${MAX_MATERIALIZED_FIELD_NODES}).`)
+    }
+    return { fields, truncatedByDepth, reasons, unresolved, origins }
+}
+
+function sortAndCapSites (
+    items: readonly FieldPathOccurrence[],
+    cap: number
+): StructShapeSite[] {
+    const sorted = [...items].sort((a, b) => {
+        const condCmp = (a.conditional ? 1 : 0) - (b.conditional ? 1 : 0)
+        if (condCmp !== 0) {
+            return condCmp
+        }
+        const uriCmp = a.uri.localeCompare(b.uri)
+        if (uriCmp !== 0) {
+            return uriCmp
+        }
+        const lineCmp = a.range.start.line - b.range.start.line
+        if (lineCmp !== 0) {
+            return lineCmp
+        }
+        const charCmp = a.range.start.character - b.range.start.character
+        if (charCmp !== 0) {
+            return charCmp
+        }
+        return a.syntaxKind.localeCompare(b.syntaxKind)
+    })
+    return sorted.slice(0, cap).map(o => ({
+        uri: o.uri,
+        range: o.range,
+        expression: o.expression,
+        enclosingScope: o.enclosingScope,
+        syntaxKind: o.syntaxKind,
+        conditional: o.conditional,
+        viaHelper: o.viaHelper
+    }))
+}
+
+export async function describeStructShape (
+    options: DescribeStructShapeOptions
+): Promise<StructShapeWithStatusResult> {
+    const {
+        targetUri,
+        position,
+        eligibleKeys,
+        failedFiles,
+        skippedFiles,
+        discoveryError,
+        missingReleaseEnv,
+        deps
+    } = options
+    const maxDepth = Number.isInteger(options.maxDepth)
+        ? Math.min(8, Math.max(1, options.maxDepth))
+        : 4
+
+    const built = await buildWorkspaceFieldGraph(targetUri, eligibleKeys, deps)
+    if (!built.ok) {
+        return makeUnsupportedStructShapeResult(built.reason, maxDepth, failedFiles, skippedFiles)
+    }
+
+    const {
+        canonicalTargetUri,
+        targetIR,
+        allScopesByKey,
+        graph,
+        recordedAccesses,
+        recordedStructCursors,
+        unlinkedAccesses,
+        allWorkspaceSyntaxIssues,
+        nonConvergedScopes,
+        unspecializedLocalHelperScopes
+    } = built.data
+
+    // Fail closed if cursor is directly on a syntax issue in the target file
+    for (const issue of targetIR.syntaxIssues) {
+        if (isPositionWithinRange(position, issue.range)) {
+            return makeUnsupportedStructShapeResult(
+                `Target expression failed syntax recovery (${issue.reason}).`,
+                maxDepth,
+                failedFiles,
+                skippedFiles
+            )
+        }
+    }
+
+    // Reject cursors inside arguments blocks or persistent/global declaration statements
+    for (const sc of targetIR.scopes) {
+        for (const declRange of sc.nonStructDeclRanges) {
+            if (isPositionWithinRange(position, declRange)) {
+                return makeUnsupportedStructShapeResult(
+                    'Cursor is inside an arguments block or persistent/global declaration rather than an executable struct variable or parameter.',
+                    maxDepth,
+                    failedFiles,
+                    skippedFiles
+                )
+            }
+        }
+    }
+
+    // Locate innermost struct cursor target
+    const cursorPriority = (kind: RecordedStructCursorSite['cursorKind']): number => {
+        switch (kind) {
+            case 'param': return 0
+            case 'output': return 1
+            case 'dotted_segment': return 2
+            case 'var_write': return 3
+            case 'var_read': return 4
+            case 'dotted_root': return 5
+            case 'unsupported': return 6
+        }
+    }
+    const matchingCursors = recordedStructCursors.filter(c => isPositionWithinRange(position, c.range))
+    if (matchingCursors.length === 0) {
+        return makeUnsupportedStructShapeResult(
+            'No struct variable, function parameter, output parameter, or dotted struct prefix found at cursor position.',
+            maxDepth,
+            failedFiles,
+            skippedFiles
+        )
+    }
+    matchingCursors.sort((a, b) => {
+        const spanCmp = rangeSpanSize(a.range) - rangeSpanSize(b.range)
+        if (spanCmp !== 0) {
+            return spanCmp
+        }
+        return cursorPriority(a.cursorKind) - cursorPriority(b.cursorKind)
+    })
+    const bestCursor = matchingCursors[0]
+    const mergedStructVersions = new Set<VersionId>()
+    for (const c of matchingCursors) {
+        if (
+            c.cursorKind === bestCursor.cursorKind &&
+            c.scopeKey === bestCursor.scopeKey &&
+            c.rootVarName === bestCursor.rootVarName &&
+            pathsEqual(c.prefixPath, bestCursor.prefixPath) &&
+            c.range.start.line === bestCursor.range.start.line &&
+            c.range.start.character === bestCursor.range.start.character &&
+            c.range.end.line === bestCursor.range.end.line &&
+            c.range.end.character === bestCursor.range.end.character
+        ) {
+            for (const v of c.versions) {
+                mergedStructVersions.add(v)
+            }
+        }
+    }
+    const selected: RecordedStructCursorSite = { ...bestCursor, versions: mergedStructVersions }
+
+    if (selected.cursorKind === 'unsupported') {
+        return makeUnsupportedStructShapeResult(
+            selected.unsupportedReason ?? 'Selected target is not supported for struct shape analysis.',
+            maxDepth,
+            failedFiles,
+            skippedFiles
+        )
+    }
+
+    // Reject statically typed non-struct class receivers
+    const nonStructClass = await checkNonStructClassReceiver(
+        selected.rootVarName,
+        selected.scopeKey,
+        canonicalTargetUri,
+        targetIR,
+        deps
+    )
+    if (nonStructClass != null) {
+        return makeUnsupportedStructShapeResult(
+            `Target is an object of class "${nonStructClass}", not a struct; use get_symbols_overview or find_declaration instead.`,
+            maxDepth,
+            failedFiles,
+            skippedFiles
+        )
+    }
+
+    const projVs = selected.prefixPath.length > 0
+        ? graph.projectVersions(selected.versions, selected.prefixPath, canonicalTargetUri, selected.range)
+        : selected.versions
+
+    // ========================================================================
+    // Step 1: Monotone Worklist Forward Consumed Tree (Correlated Two-Mask Lattice)
+    // ========================================================================
+    interface ConsumedReachState {
+        readonly nodeId: VersionId
+        readonly currentPath: readonly string[]
+        readonly consumerRelPrefix: readonly string[]
+        readonly canCrossSymbolicOutput: boolean
+        anyMask: KilledMask
+        uncondMask: KilledMask | null
+    }
+
+    const convergedStates = new Map<string, ConsumedReachState>()
+    const queue: string[] = []
+    const queuedSet = new Set<string>()
+    const consumedVisitedNodes = new Set<VersionId>()
+    const consumedReasons = new Set<string>()
+    const consumedUnresolved: FieldPathUnresolvedCandidate[] = []
+    const consumedTree = new Map<string, ConsumedFieldAcc>()
+    const consumedSubtreeTaints = new Map<string, Set<string>>()
+    let consumedTruncatedByDepth = false
+    let consumedHasEscapeTaint = false
+    let sawStructTaintInForward = false
+    let consumedVisitCount = 0
+
+    const addConsumedUnresolved = (cand: FieldPathUnresolvedCandidate, relScopePath?: readonly string[]): void => {
+        dedupPushCandidate(consumedUnresolved, cand)
+        consumedReasons.add(cand.reason)
+        if (relScopePath != null && relScopePath.length > 0) {
+            const pk = pathToKey(relScopePath.slice(0, maxDepth))
+            let s = consumedSubtreeTaints.get(pk)
+            if (s == null) {
+                s = new Set()
+                consumedSubtreeTaints.set(pk, s)
+            }
+            s.add(cand.reason)
+        }
+    }
+
+    const enqueueConsumedState = (
+        nodeId: VersionId,
+        currentPath: readonly string[],
+        consumerRelPrefix: readonly string[],
+        canCrossSymbolicOutput: boolean,
+        incomingAnyMask: KilledMask,
+        incomingUncondMask: KilledMask | null
+    ): void => {
+        if (currentPath.length > MAX_TRAVERSAL_PREFIX_DEPTH || consumerRelPrefix.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
+            addConsumedUnresolved({
+                uri: canonicalTargetUri,
+                range: selected.range,
+                expression: selected.rootVarName,
+                category: 'reader',
+                kind: 'recursive_cycle',
+                reason: 'Recursive or growing-prefix struct cycle encountered during forward consumption walk.'
+            }, consumerRelPrefix.slice(0, maxDepth))
+            return
+        }
+        const canonAny = canonicalizeKilledMask(incomingAnyMask)
+        const canonUncond = incomingUncondMask != null ? canonicalizeKilledMask(incomingUncondMask) : null
+        const stateKey = `${nodeId}|${pathToKey(currentPath)}|${pathToKey(consumerRelPrefix)}|${canCrossSymbolicOutput ? '1' : '0'}`
+        const existing = convergedStates.get(stateKey)
+        if (existing == null) {
+            convergedStates.set(stateKey, {
+                nodeId,
+                currentPath,
+                consumerRelPrefix,
+                canCrossSymbolicOutput,
+                anyMask: canonAny,
+                uncondMask: canonUncond
+            })
+            queue.push(stateKey)
+            queuedSet.add(stateKey)
+            return
+        }
+        const mergedAny = intersectKilledMasks(existing.anyMask, canonAny)
+        let mergedUncond: KilledMask | null
+        if (existing.uncondMask == null && canonUncond == null) {
+            mergedUncond = null
+        } else if (existing.uncondMask == null) {
+            mergedUncond = canonUncond
+        } else if (canonUncond == null) {
+            mergedUncond = existing.uncondMask
+        } else {
+            mergedUncond = intersectKilledMasks(existing.uncondMask, canonUncond)
+        }
+        if (!killedMasksEqual(existing.anyMask, mergedAny) || !nullableKilledMasksEqual(existing.uncondMask, mergedUncond)) {
+            existing.anyMask = mergedAny
+            existing.uncondMask = mergedUncond
+            if (!queuedSet.has(stateKey)) {
+                queue.push(stateKey)
+                queuedSet.add(stateKey)
+            }
+        }
+    }
+
+    for (const v of selected.versions) {
+        enqueueConsumedState(v, selected.prefixPath, [], true, [], [])
+    }
+
+    let qHead = 0
+    while (qHead < queue.length) {
+        const stateKey = queue[qHead]
+        qHead += 1
+        queuedSet.delete(stateKey)
+        consumedVisitCount += 1
+        if (consumedVisitCount > MAX_SHAPE_VISITS) {
+            consumedReasons.add(`Forward struct consumption traversal exceeded visit budget (${MAX_SHAPE_VISITS}).`)
+            break
+        }
+
+        const st = convergedStates.get(stateKey)
+        if (st == null) {
+            continue
+        }
+        consumedVisitedNodes.add(st.nodeId)
+
+        // Check taints attached to st.nodeId
+        for (const t of graph.nodeTaints.get(st.nodeId) ?? []) {
+            if (t.onlyForScopeKey != null && t.onlyForScopeKey !== selected.scopeKey) {
+                continue
+            }
+            if (!pathScopeOverlaps(t.pathScope, st.currentPath)) {
+                continue
+            }
+            if (t.role !== 'reader' && t.role !== 'existence_check' && t.role !== 'all') {
+                continue
+            }
+            if (
+                t.kind === 'fieldnames_introspection' ||
+                t.kind === 'dynamic_field_access' ||
+                t.kind === 'dynamic_rmfield' ||
+                t.kind === 'dynamic_setfield_getfield'
+            ) {
+                sawStructTaintInForward = true
+            }
+            if (
+                t.kind === 'eval_or_assignin_taint' ||
+                t.kind === 'unresolved_call_edge' ||
+                t.kind === 'nested_shared_mutation' ||
+                t.kind === 'mutated_persistent_storage' ||
+                t.kind === 'non_scalar_indexing'
+            ) {
+                consumedHasEscapeTaint = true
+            }
+            let relScope: readonly string[] | undefined = st.consumerRelPrefix.length > 0 ? st.consumerRelPrefix : undefined
+            if (t.pathScope.kind !== 'all' && isPathPrefix(st.currentPath, t.pathScope.path)) {
+                const sub = t.pathScope.path.slice(st.currentPath.length)
+                if (maskCoversPath(st.anyMask, sub)) {
+                    continue
+                }
+                relScope = [...st.consumerRelPrefix, ...sub]
+            }
+            addConsumedUnresolved({
+                uri: t.uri,
+                range: t.range,
+                expression: t.expression,
+                category: t.role === 'all' ? 'reader' : t.role,
+                kind: t.kind,
+                reason: t.reason
+            }, relScope)
+        }
+
+        // Bridge symbolic helper outputs to their call-site-instantiated returns without breaking call-site isolation
+        if (st.canCrossSymbolicOutput) {
+            const symInsts = graph.symbolicOutputInstances.get(st.nodeId)
+            if (symInsts != null) {
+                for (const [instId, instCond] of symInsts.entries()) {
+                    const nextUncond = (symInsts.size === 1 && !instCond) ? st.uncondMask : null
+                    enqueueConsumedState(instId, st.currentPath, st.consumerRelPrefix, true, st.anyMask, nextUncond)
+                }
+            }
+        }
+
+        const children = graph.forwardAdj.get(st.nodeId)
+        if (children == null) {
+            continue
+        }
+        for (const childId of children) {
+            const child = graph.nodes.get(childId)
+            if (child == null) {
+                continue
+            }
+            switch (child.kind) {
+                case 'copy':
+                case 'call_return':
+                case 'branch_join':
+                    enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask)
+                    break
+                case 'param':
+                    if (
+                        graph.paramIncomingArgs.get(childId)?.has(st.nodeId) === true &&
+                        !graph.isParamEdgeSpecializedOnly(childId, st.nodeId)
+                    ) {
+                        const edgeCond = graph.isParamEdgeConditional(childId, st.nodeId)
+                        enqueueConsumedState(
+                            childId,
+                            st.currentPath,
+                            st.consumerRelPrefix,
+                            false,
+                            st.anyMask,
+                            edgeCond ? null : st.uncondMask
+                        )
+                    }
+                    break
+                case 'persistent':
+                    if (child.mode === 'init_once') {
+                        enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask)
+                    } else {
+                        consumedHasEscapeTaint = true
+                        addConsumedUnresolved({
+                            uri: canonicalTargetUri,
+                            range: selected.range,
+                            expression: child.label,
+                            category: 'reader',
+                            kind: 'mutated_persistent_storage',
+                            reason: `Persistent variable "${child.varName}" is mutated across invocations.`
+                        }, st.consumerRelPrefix)
+                    }
+                    break
+                case 'struct_literal':
+                    for (const [fieldName, fv] of child.fields.entries()) {
+                        if (fv.has(st.nodeId)) {
+                            enqueueConsumedState(
+                                childId,
+                                [fieldName, ...st.currentPath],
+                                st.consumerRelPrefix,
+                                st.canCrossSymbolicOutput,
+                                st.anyMask,
+                                st.uncondMask
+                            )
+                        }
+                    }
+                    break
+                case 'project': {
+                    if (isPathPrefix(child.prefix, st.currentPath)) {
+                        enqueueConsumedState(
+                            childId,
+                            st.currentPath.slice(child.prefix.length),
+                            st.consumerRelPrefix,
+                            st.canCrossSymbolicOutput,
+                            st.anyMask,
+                            st.uncondMask
+                        )
+                    } else if (isPathPrefix(st.currentPath, child.prefix)) {
+                        const extra = child.prefix.slice(st.currentPath.length)
+                        if (maskCoversPath(st.anyMask, extra)) {
+                            break
+                        }
+                        const rebasedAny = rebaseKilledMask(st.anyMask, extra)
+                        const rebasedUncond = (st.uncondMask == null || maskCoversPath(st.uncondMask, extra))
+                            ? null
+                            : rebaseKilledMask(st.uncondMask, extra)
+                        enqueueConsumedState(
+                            childId,
+                            [],
+                            [...st.consumerRelPrefix, ...extra],
+                            st.canCrossSymbolicOutput,
+                            rebasedAny,
+                            rebasedUncond
+                        )
+                    }
+                    break
+                }
+                case 'write': {
+                    if (child.rhs.has(st.nodeId) && !child.prev.has(st.nodeId)) {
+                        enqueueConsumedState(
+                            childId,
+                            [...child.path, ...st.currentPath],
+                            st.consumerRelPrefix,
+                            st.canCrossSymbolicOutput,
+                            st.anyMask,
+                            st.uncondMask
+                        )
+                    }
+                    if (child.prev.has(st.nodeId)) {
+                        if (isPathPrefix(child.path, st.currentPath)) {
+                            break
+                        }
+                        if (isPathPrefix(st.currentPath, child.path)) {
+                            const killedRel = child.path.slice(st.currentPath.length)
+                            enqueueConsumedState(
+                                childId,
+                                st.currentPath,
+                                st.consumerRelPrefix,
+                                st.canCrossSymbolicOutput,
+                                [...st.anyMask, killedRel],
+                                st.uncondMask != null ? [...st.uncondMask, killedRel] : null
+                            )
+                        } else {
+                            enqueueConsumedState(
+                                childId,
+                                st.currentPath,
+                                st.consumerRelPrefix,
+                                st.canCrossSymbolicOutput,
+                                st.anyMask,
+                                st.uncondMask
+                            )
+                        }
+                    }
+                    break
+                }
+                case 'kill': {
+                    if (isPathPrefix(child.path, st.currentPath)) {
+                        break
+                    }
+                    if (isPathPrefix(st.currentPath, child.path)) {
+                        const killedRel = child.path.slice(st.currentPath.length)
+                        enqueueConsumedState(
+                            childId,
+                            st.currentPath,
+                            st.consumerRelPrefix,
+                            st.canCrossSymbolicOutput,
+                            [...st.anyMask, killedRel],
+                            st.uncondMask != null ? [...st.uncondMask, killedRel] : null
+                        )
+                    } else {
+                        enqueueConsumedState(
+                            childId,
+                            st.currentPath,
+                            st.consumerRelPrefix,
+                            st.canCrossSymbolicOutput,
+                            st.anyMask,
+                            st.uncondMask
+                        )
+                    }
+                    break
+                }
+                case 'merge': {
+                    const stepMerge = (fromDst: boolean): void => {
+                        const selfSet = fromDst ? child.dst : child.src
+                        const otherSet = fromDst ? child.src : child.dst
+                        const otherShadows = (fromDst && child.mode === 'overwrite') || (!fromDst && child.mode === 'fill_missing')
+                        if (st.currentPath.length > 0) {
+                            const topKey = st.currentPath[0]
+                            const selfP = graph.getTopLevelKeyPresence(selfSet, topKey)
+                            const otherP = graph.getTopLevelKeyPresence(otherSet, topKey)
+                            if (!fromDst && selfP === 'never') {
+                                return
+                            }
+                            if (fromDst && child.mode === 'fill_missing' && selfP === 'never' && otherP !== 'never') {
+                                return
+                            }
+                            let nextUncond = st.uncondMask
+                            if (otherShadows) {
+                                if (otherP === 'always') {
+                                    return
+                                }
+                                if (otherP === 'conditional') {
+                                    nextUncond = null
+                                } else if (otherP === 'unknown') {
+                                    nextUncond = null
+                                    sawStructTaintInForward = true
+                                    addConsumedUnresolved({
+                                        uri: child.uri,
+                                        range: child.range,
+                                        expression: child.expression,
+                                        category: 'reader',
+                                        kind: 'fieldnames_introspection',
+                                        reason: `Presence of top-level key "${topKey}" in ${child.expression} is statically unknown.`
+                                    }, st.consumerRelPrefix)
+                                }
+                            } else if (!fromDst && selfP === 'conditional' && otherP !== 'never') {
+                                nextUncond = null
+                            } else if (fromDst && selfP === 'conditional' && otherP === 'always') {
+                                nextUncond = null
+                            }
+                            enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, nextUncond)
+                            return
+                        }
+
+                        // Whole-struct propagation at currentPath === []: enforce shallow per-key ownership & conditional shadowing
+                        if (!fromDst) {
+                            const selfKeys = graph.collectKnownTopLevelKeys(child.src)
+                            if (selfKeys.isComplete) {
+                                for (const k of selfKeys.keys) {
+                                    if (!isValidMatlabFieldName(k) || maskCoversPath(st.anyMask, [k])) {
+                                        continue
+                                    }
+                                    const rebasedAny = rebaseKilledMask(st.anyMask, [k])
+                                    let nextUncond: KilledMask | null = (st.uncondMask == null || maskCoversPath(st.uncondMask, [k]))
+                                        ? null
+                                        : rebaseKilledMask(st.uncondMask, [k])
+                                    const otherP = graph.getTopLevelKeyPresence(child.dst, k)
+                                    const selfP = graph.getTopLevelKeyPresence(child.src, k)
+                                    if (child.mode === 'fill_missing') {
+                                        if (otherP === 'always') {
+                                            continue
+                                        }
+                                        if (otherP === 'conditional') {
+                                            nextUncond = null
+                                        } else if (otherP === 'unknown') {
+                                            nextUncond = null
+                                            sawStructTaintInForward = true
+                                            addConsumedUnresolved({
+                                                uri: child.uri,
+                                                range: child.range,
+                                                expression: child.expression,
+                                                category: 'reader',
+                                                kind: 'fieldnames_introspection',
+                                                reason: `Presence of top-level key "${k}" in ${child.expression} is statically unknown.`
+                                            }, [...st.consumerRelPrefix, k])
+                                        }
+                                    } else {
+                                        if ((selfP === 'conditional' && otherP !== 'never') || selfP === 'unknown') {
+                                            nextUncond = null
+                                        }
+                                    }
+                                    enqueueConsumedState(
+                                        childId,
+                                        [k],
+                                        [...st.consumerRelPrefix, k],
+                                        st.canCrossSymbolicOutput,
+                                        rebasedAny,
+                                        nextUncond
+                                    )
+                                }
+                                return
+                            }
+                            // Unknown/incomplete src keys: propagate at root while masking keys owned or shadowed by dst
+                            const otherKeys = graph.collectKnownTopLevelKeys(child.dst)
+                            const addedAny: Array<readonly string[]> = [...st.anyMask]
+                            let addedUncond: Array<readonly string[]> | null = st.uncondMask != null ? [...st.uncondMask] : null
+                            for (const ok of otherKeys.keys) {
+                                const otherP = graph.getTopLevelKeyPresence(child.dst, ok)
+                                if (child.mode === 'fill_missing') {
+                                    if (otherP === 'always') {
+                                        addedAny.push([ok])
+                                        addedUncond?.push([ok])
+                                    } else if (otherP === 'conditional' || otherP === 'unknown') {
+                                        addedUncond?.push([ok])
+                                    }
+                                } else if (otherP !== 'never') {
+                                    addedUncond?.push([ok])
+                                }
+                            }
+                            if (child.mode === 'fill_missing' && !otherKeys.isComplete) {
+                                sawStructTaintInForward = true
+                                addedUncond = null
+                                addConsumedUnresolved({
+                                    uri: child.uri,
+                                    range: child.range,
+                                    expression: child.expression,
+                                    category: 'reader',
+                                    kind: 'fieldnames_introspection',
+                                    reason: `Other operand of ${child.expression} has statically unknown top-level keys.`
+                                }, st.consumerRelPrefix)
+                            }
+                            enqueueConsumedState(childId, [], st.consumerRelPrefix, st.canCrossSymbolicOutput, addedAny, addedUncond)
+                            return
+                        }
+
+                        // Coming from dst at currentPath === []
+                        const otherKeys = graph.collectKnownTopLevelKeys(child.src)
+                        const addedAny: Array<readonly string[]> = [...st.anyMask]
+                        let addedUncond: Array<readonly string[]> | null = st.uncondMask != null ? [...st.uncondMask] : null
+                        for (const ok of otherKeys.keys) {
+                            const otherP = graph.getTopLevelKeyPresence(child.src, ok)
+                            if (child.mode === 'overwrite') {
+                                if (otherP === 'always') {
+                                    addedAny.push([ok])
+                                    addedUncond?.push([ok])
+                                } else if (otherP === 'conditional' || otherP === 'unknown') {
+                                    addedUncond?.push([ok])
+                                }
+                            } else {
+                                const dstP = graph.getTopLevelKeyPresence(child.dst, ok)
+                                if (dstP === 'never' && otherP !== 'never') {
+                                    addedAny.push([ok])
+                                    addedUncond?.push([ok])
+                                } else if (dstP === 'conditional' && otherP === 'always') {
+                                    addedUncond?.push([ok])
+                                }
+                            }
+                        }
+                        if (child.mode === 'overwrite' && !otherKeys.isComplete) {
+                            sawStructTaintInForward = true
+                            addedUncond = null
+                            addConsumedUnresolved({
+                                uri: child.uri,
+                                range: child.range,
+                                expression: child.expression,
+                                category: 'reader',
+                                kind: 'fieldnames_introspection',
+                                reason: `Other operand of ${child.expression} has statically unknown top-level keys.`
+                            }, st.consumerRelPrefix)
+                        }
+                        enqueueConsumedState(childId, [], st.consumerRelPrefix, st.canCrossSymbolicOutput, addedAny, addedUncond)
+                    }
+                    if (child.dst.has(st.nodeId)) {
+                        stepMerge(true)
+                    }
+                    if (child.src.has(st.nodeId)) {
+                        stepMerge(false)
+                    }
+                    break
+                }
+                case 'dynamic_write':
+                case 'dynamic_kill': {
+                    const kindTag: FieldPathUnresolvedKind = child.kind === 'dynamic_write' ? child.kindTag : 'dynamic_rmfield'
+                    if (child.kind === 'dynamic_write' && child.sourceVersions.has(st.nodeId)) {
+                        consumedHasEscapeTaint = true
+                        sawStructTaintInForward = true
+                        addConsumedUnresolved({
+                            uri: child.uri,
+                            range: child.range,
+                            expression: child.keyExpr,
+                            category: 'reader',
+                            kind: kindTag,
+                            reason: child.reason
+                        }, st.consumerRelPrefix)
+                    }
+                    if (child.prev.has(st.nodeId)) {
+                        if (!pathScopeOverlaps(child.pathScope, st.currentPath)) {
+                            enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask)
+                        } else if (
+                            child.pathScope.kind !== 'all' &&
+                            isPathPrefix(st.currentPath, child.pathScope.path) &&
+                            child.pathScope.path.length > st.currentPath.length
+                        ) {
+                            const killedRel = child.pathScope.path.slice(st.currentPath.length)
+                            if (maskCoversPath(st.anyMask, killedRel)) {
+                                enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask)
+                            } else {
+                                sawStructTaintInForward = true
+                                addConsumedUnresolved({
+                                    uri: child.uri,
+                                    range: child.range,
+                                    expression: child.keyExpr,
+                                    category: 'reader',
+                                    kind: kindTag,
+                                    reason: child.reason
+                                }, [...st.consumerRelPrefix, ...killedRel])
+                                enqueueConsumedState(
+                                    childId,
+                                    st.currentPath,
+                                    st.consumerRelPrefix,
+                                    st.canCrossSymbolicOutput,
+                                    [...st.anyMask, killedRel],
+                                    st.uncondMask != null ? [...st.uncondMask, killedRel] : null
+                                )
+                            }
+                        } else {
+                            sawStructTaintInForward = true
+                            addConsumedUnresolved({
+                                uri: child.uri,
+                                range: child.range,
+                                expression: child.keyExpr,
+                                category: 'reader',
+                                kind: kindTag,
+                                reason: child.reason
+                            }, st.consumerRelPrefix)
+                        }
+                    }
+                    break
+                }
+                case 'dynamic_project': {
+                    if (pathScopeOverlaps(child.pathScope, st.currentPath)) {
+                        sawStructTaintInForward = true
+                        addConsumedUnresolved({
+                            uri: child.uri,
+                            range: child.range,
+                            expression: child.keyExpr,
+                            category: 'reader',
+                            kind: 'dynamic_field_access',
+                            reason: child.reason
+                        }, st.consumerRelPrefix)
+                    }
+                    break
+                }
+                case 'unknown': {
+                    if (child.originClass === 'aggregate_element' || child.originClass === 'dependent_external_api') {
+                        consumedHasEscapeTaint = true
+                        const kindTag: FieldPathUnresolvedKind = child.originClass === 'aggregate_element'
+                            ? 'non_scalar_indexing'
+                            : 'unresolved_call_edge'
+                        addConsumedUnresolved({
+                            uri: child.uri,
+                            range: child.range,
+                            expression: child.originClass,
+                            category: 'reader',
+                            kind: kindTag,
+                            reason: child.reason
+                        }, st.consumerRelPrefix)
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    // Index converged states by nodeId and run final sweep over recordedAccesses
+    const statesByNode = new Map<VersionId, ConsumedReachState[]>()
+    for (const st of convergedStates.values()) {
+        let arr = statesByNode.get(st.nodeId)
+        if (arr == null) {
+            arr = []
+            statesByNode.set(st.nodeId, arr)
+        }
+        arr.push(st)
+    }
+
+    const ensureConsumedNode = (relPath: readonly string[]): ConsumedFieldAcc => {
+        let curMap = consumedTree
+        let curNode: ConsumedFieldAcc | undefined
+        for (const seg of relPath) {
+            curNode = curMap.get(seg)
+            if (curNode == null) {
+                curNode = {
+                    consumed: 'never',
+                    hasExistenceCheck: false,
+                    truncatedByDepth: false,
+                    readers: [],
+                    existenceChecks: [],
+                    children: new Map(),
+                    partialReasons: new Set()
+                }
+                curMap.set(seg, curNode)
+            }
+            curMap = curNode.children
+        }
+        return curNode as ConsumedFieldAcc
+    }
+
+    const consumedParentPaths = new Set<string>()
+    for (const acc of recordedAccesses) {
+        if (acc.onlyForFormalQueryScope != null && acc.onlyForFormalQueryScope !== selected.scopeKey) {
+            continue
+        }
+        for (const bv of acc.baseVersions) {
+            const states = statesByNode.get(bv)
+            if (states == null) {
+                continue
+            }
+            for (const st of states) {
+                if (!isPathPrefix(st.currentPath, acc.path)) {
+                    continue
+                }
+                const accSuffix = acc.path.slice(st.currentPath.length)
+                if (maskCoversPath(st.anyMask, accSuffix)) {
+                    continue
+                }
+                const rel = [...st.consumerRelPrefix, ...accSuffix]
+                if (rel.length === 0 || !rel.every(isValidMatlabFieldName)) {
+                    continue
+                }
+                for (let j = 1; j < rel.length; j++) {
+                    consumedParentPaths.add(pathToKey(rel.slice(0, j)))
+                }
+                const isRequiredHere =
+                    st.uncondMask != null &&
+                    !maskCoversPath(st.uncondMask, accSuffix) &&
+                    ((!acc.occurrence.conditional && acc.role === 'reader') || acc.enforcesPresence === true)
+
+                if (rel.length > maxDepth) {
+                    const capNode = ensureConsumedNode(rel.slice(0, maxDepth))
+                    capNode.truncatedByDepth = true
+                    consumedTruncatedByDepth = true
+                    if (isRequiredHere) {
+                        capNode.consumed = 'required'
+                    } else if (acc.role === 'reader' && capNode.consumed === 'never') {
+                        capNode.consumed = 'optional'
+                    }
+                    if (acc.role === 'existence_check') {
+                        capNode.hasExistenceCheck = true
+                    }
+                } else {
+                    const targetNode = ensureConsumedNode(rel)
+                    if (isRequiredHere) {
+                        targetNode.consumed = 'required'
+                    } else if (acc.role === 'reader' && targetNode.consumed === 'never') {
+                        targetNode.consumed = 'optional'
+                    }
+                    if (acc.role === 'existence_check') {
+                        targetNode.hasExistenceCheck = true
+                        dedupPushOccurrence(targetNode.existenceChecks, acc.occurrence)
+                    } else {
+                        dedupPushOccurrence(targetNode.readers, acc.occurrence)
+                    }
+                }
+            }
+        }
+    }
+
+    // Attach subtree-scoped consumed taints to matching nodes
+    for (const [pk, rSet] of consumedSubtreeTaints.entries()) {
+        const segs = pk.split('.').filter(s => s.length > 0)
+        if (segs.length > 0) {
+            const target = ensureConsumedNode(segs.slice(0, maxDepth))
+            for (const r of rSet) {
+                target.partialReasons.add(r)
+            }
+        }
+    }
+
+    // ========================================================================
+    // Step 2: Non-Struct / Scalar-Leaf Guard (on Projected Version!)
+    // ========================================================================
+    const hasStructProv = hasTransitiveStructProvenanceAt(graph, projVs, [])
+    const hasProjStructTaint = hasStructSpecificNodeTaint(graph, projVs, selected.scopeKey)
+    if (!hasStructProv && !hasProjStructTaint && consumedTree.size === 0 && !sawStructTaintInForward) {
+        return makeUnsupportedStructShapeResult(
+            'Target expression does not resolve to a struct value (it appears to be a scalar, array, or non-struct leaf).',
+            maxDepth,
+            failedFiles,
+            skippedFiles
+        )
+    }
+
+    // ========================================================================
+    // Step 3: Memoized, Bounded, Cycle-Safe Backward Produced Tree
+    // ========================================================================
+    const producedMemo = new Map<string, ProducedTreeAcc>()
+    const producedInProgress = new Set<string>()
+    const producedActiveNodeCounts = new Map<VersionId, number>()
+    const backwardVisitedNodes = new Set<VersionId>()
+    const materializationBudget: MaterializationBudget = {
+        remaining: MAX_MATERIALIZED_FIELD_NODES,
+        exhausted: false
+    }
+    let producedVisitCount = 0
+    let backwardHasEscapeTaint = false
+
+    const shouldTreatValueAsStruct = (valVs: VersionSet, relPath: readonly string[]): boolean => {
+        if (valVs.size === 0) {
+            return false
+        }
+        if (hasTransitiveStructProvenanceAt(graph, valVs, [])) {
+            return true
+        }
+        if (hasStructSpecificNodeTaint(graph, valVs, selected.scopeKey)) {
+            return true
+        }
+        return consumedParentPaths.has(pathToKey(relPath))
+    }
+
+    const getConsumedContextSig = (relPrefix: readonly string[]): string => {
+        if (consumedParentPaths.size === 0) {
+            return ''
+        }
+        const relKey = pathToKey(relPrefix)
+        const prefixDot = relKey.length === 0 ? '' : `${relKey}.`
+        const matched: string[] = []
+        for (const cp of consumedParentPaths) {
+            if (relKey.length === 0) {
+                matched.push(cp)
+            } else if (cp === relKey) {
+                matched.push('.')
+            } else if (cp.startsWith(prefixDot)) {
+                matched.push(cp.slice(prefixDot.length))
+            }
+        }
+        if (matched.length === 0) {
+            return ''
+        }
+        matched.sort()
+        return matched.join(',')
+    }
+
+    const overlayWriteOnProducedTree = (
+        base: ProducedTreeAcc,
+        rel: readonly string[],
+        occurrence: FieldPathOccurrence,
+        rhsVs: VersionSet,
+        baseDepth: number,
+        parentRelPrefix: readonly string[]
+    ): { readonly tree: ProducedTreeAcc, readonly hitCycle: boolean } => {
+        const out = shallowCloneProducedTreeAcc(base)
+        if (rel.length === 0) {
+            return { tree: out, hitCycle: false }
+        }
+        const remainingBudget = maxDepth - baseDepth
+        if (remainingBudget <= 0) {
+            out.truncatedByDepth = true
+            return { tree: out, hitCycle: false }
+        }
+        const effectiveLen = Math.min(rel.length, remainingBudget)
+        let curMap = out.fields
+        let curField: ProducedFieldAcc | undefined
+        for (let i = 0; i < effectiveLen; i++) {
+            const seg = rel[i]
+            if (!isValidMatlabFieldName(seg)) {
+                return { tree: out, hitCycle: false }
+            }
+            const existing = curMap.get(seg)
+            let f: ProducedFieldAcc
+            if (existing == null) {
+                if (!chargeMaterialization(materializationBudget, 1)) {
+                    out.reasons.add(`Backward produced shape materialization exceeded node budget (${MAX_MATERIALIZED_FIELD_NODES}).`)
+                    return { tree: out, hitCycle: true }
+                }
+                f = {
+                    presence: 'always',
+                    sites: [],
+                    children: new Map(),
+                    truncatedByDepth: false,
+                    partialReasons: new Set(),
+                    unresolved: []
+                }
+                curMap.set(seg, f)
+            } else {
+                f = shallowCopyProducedFieldAcc(existing, materializationBudget)
+                f.presence = 'always'
+                curMap.set(seg, f)
+                if (materializationBudget.exhausted) {
+                    out.reasons.add(`Backward produced shape materialization exceeded node budget (${MAX_MATERIALIZED_FIELD_NODES}).`)
+                    return { tree: out, hitCycle: true }
+                }
+            }
+            curField = f
+            curMap = f.children
+        }
+        if (curField == null) {
+            return { tree: out, hitCycle: false }
+        }
+        if (rel.length > remainingBudget) {
+            curField.truncatedByDepth = true
+            out.truncatedByDepth = true
+            return { tree: out, hitCycle: false }
+        }
+        // Exact write at rel: replace prior value, children, and subtree diagnostics at this node
+        curField.sites.length = 0
+        curField.sites.push(occurrence)
+        curField.children.clear()
+        curField.truncatedByDepth = false
+        curField.partialReasons.clear()
+        curField.unresolved.length = 0
+        let hitCycle = false
+        const fullRel = [...parentRelPrefix, ...rel]
+        if (shouldTreatValueAsStruct(rhsVs, fullRel)) {
+            const rhsRes = computeProducedSet(rhsVs, [], baseDepth + rel.length, fullRel)
+            hitCycle = rhsRes.hitCycle
+            for (const [ck, cf] of rhsRes.tree.fields.entries()) {
+                curField.children.set(ck, cf)
+            }
+            if (rhsRes.tree.truncatedByDepth) {
+                curField.truncatedByDepth = true
+            }
+            for (const r of rhsRes.tree.reasons) {
+                curField.partialReasons.add(r)
+            }
+            for (const u of rhsRes.tree.unresolved) {
+                dedupPushCandidate(curField.unresolved, u)
+            }
+            for (const o of rhsRes.tree.origins) {
+                out.origins.add(o)
+            }
+        }
+        out.truncatedByDepth = anyFieldTruncatedByDepth(out.fields)
+        return { tree: out, hitCycle }
+    }
+
+    const deletePathFromProducedTree = (base: ProducedTreeAcc, rel: readonly string[]): ProducedTreeAcc => {
+        const out = shallowCloneProducedTreeAcc(base)
+        if (rel.length === 0) {
+            out.fields.clear()
+            out.truncatedByDepth = false
+            return out
+        }
+        let curMap = out.fields
+        for (let i = 0; i < rel.length - 1; i++) {
+            const existing = curMap.get(rel[i])
+            if (existing == null) {
+                return out
+            }
+            const copy = shallowCopyProducedFieldAcc(existing, materializationBudget)
+            curMap.set(rel[i], copy)
+            curMap = copy.children
+        }
+        curMap.delete(rel[rel.length - 1])
+        out.truncatedByDepth = anyFieldTruncatedByDepth(out.fields)
+        return out
+    }
+
+    const computeProducedNode = (
+        nodeId: VersionId,
+        prefixPath: readonly string[],
+        depth: number,
+        relPrefix: readonly string[]
+    ): { readonly tree: ProducedTreeAcc, readonly hitCycle: boolean } => {
+        if (materializationBudget.exhausted) {
+            const cap = makeEmptyProducedTree()
+            cap.reasons.add(`Backward produced shape materialization exceeded node budget (${MAX_MATERIALIZED_FIELD_NODES}).`)
+            return { tree: cap, hitCycle: true }
+        }
+        const curStackCount = producedActiveNodeCounts.get(nodeId) ?? 0
+        if (prefixPath.length > MAX_TRAVERSAL_PREFIX_DEPTH || curStackCount >= MAX_SAME_NODE_ACTIVE_STACK) {
+            const cyc = makeEmptyProducedTree()
+            const reason = 'Recursive or growing-prefix struct value cycle encountered while reconstructing produced shape.'
+            cyc.reasons.add(reason)
+            dedupPushCandidate(cyc.unresolved, {
+                uri: canonicalTargetUri,
+                range: selected.range,
+                expression: selected.rootVarName,
+                category: 'producer',
+                kind: 'recursive_cycle',
+                reason
+            })
+            return { tree: cyc, hitCycle: true }
+        }
+        const memoKey = `${nodeId}|${pathToKey(prefixPath)}|${depth}|${getConsumedContextSig(relPrefix)}`
+
+        const cached = producedMemo.get(memoKey)
+        if (cached != null) {
+            return { tree: shallowCloneProducedTreeAcc(cached), hitCycle: false }
+        }
+        if (producedInProgress.has(memoKey)) {
+            const cyc = makeEmptyProducedTree()
+            const reason = 'Recursive struct value cycle encountered while reconstructing produced shape.'
+            cyc.reasons.add(reason)
+            dedupPushCandidate(cyc.unresolved, {
+                uri: canonicalTargetUri,
+                range: selected.range,
+                expression: selected.rootVarName,
+                category: 'producer',
+                kind: 'recursive_cycle',
+                reason
+            })
+            return { tree: cyc, hitCycle: true }
+        }
+        producedVisitCount += 1
+        if (producedVisitCount > MAX_SHAPE_VISITS) {
+            const cap = makeEmptyProducedTree()
+            cap.reasons.add(`Backward produced shape traversal exceeded visit budget (${MAX_SHAPE_VISITS}).`)
+            return { tree: cap, hitCycle: true }
+        }
+
+        const node = graph.nodes.get(nodeId)
+        if (node == null) {
+            return { tree: makeEmptyProducedTree(), hitCycle: false }
+        }
+
+        backwardVisitedNodes.add(nodeId)
+        producedInProgress.add(memoKey)
+        producedActiveNodeCounts.set(nodeId, curStackCount + 1)
+
+        let resTree = makeEmptyProducedTree()
+        let hitCycle = false
+
+        try {
+            // If at depth cap, detect whether any child fields exist under prefixPath without expanding them
+            if (depth >= maxDepth) {
+                const keyInfo = graph.collectKnownTopLevelKeys(new Set([nodeId]), prefixPath)
+                if (keyInfo.keys.size > 0) {
+                    resTree.truncatedByDepth = true
+                }
+            } else {
+                switch (node.kind) {
+                    case 'struct_literal': {
+                        resTree.origins.add(node.label)
+                        if (prefixPath.length > 0) {
+                            const head = prefixPath[0]
+                            const childVs = node.fields.get(head)
+                            if (childVs != null && childVs.size > 0) {
+                                const sub = computeProducedSet(childVs, prefixPath.slice(1), depth, relPrefix)
+                                resTree = sub.tree
+                                resTree.origins.add(node.label)
+                                hitCycle = sub.hitCycle
+                            }
+                        } else {
+                            for (const [k, valVs] of node.fields.entries()) {
+                                if (!isValidMatlabFieldName(k)) {
+                                    continue
+                                }
+                                if (!chargeMaterialization(materializationBudget, 1)) {
+                                    resTree.reasons.add(`Backward produced shape materialization exceeded node budget (${MAX_MATERIALIZED_FIELD_NODES}).`)
+                                    hitCycle = true
+                                    break
+                                }
+                                const fw = node.fieldWrites.get(k)
+                                const fieldAcc: ProducedFieldAcc = {
+                                    presence: 'always',
+                                    sites: fw != null ? [fw] : [],
+                                    children: new Map(),
+                                    truncatedByDepth: false,
+                                    partialReasons: new Set(),
+                                    unresolved: []
+                                }
+                                const childRel = [...relPrefix, k]
+                                if (shouldTreatValueAsStruct(valVs, childRel)) {
+                                    const sub = computeProducedSet(valVs, [], depth + 1, childRel)
+                                    if (sub.hitCycle) {
+                                        hitCycle = true
+                                    }
+                                    for (const [ck, cf] of sub.tree.fields.entries()) {
+                                        fieldAcc.children.set(ck, cf)
+                                    }
+                                    if (sub.tree.truncatedByDepth) {
+                                        fieldAcc.truncatedByDepth = true
+                                        resTree.truncatedByDepth = true
+                                    }
+                                    for (const r of sub.tree.reasons) {
+                                        fieldAcc.partialReasons.add(r)
+                                    }
+                                    for (const u of sub.tree.unresolved) {
+                                        dedupPushCandidate(fieldAcc.unresolved, u)
+                                    }
+                                    for (const o of sub.tree.origins) {
+                                        resTree.origins.add(o)
+                                    }
+                                }
+                                resTree.fields.set(k, fieldAcc)
+                            }
+                        }
+                        break
+                    }
+                    case 'write': {
+                        if (pathsEqual(node.path, prefixPath)) {
+                            resTree.origins.add(node.occurrence.originLabel ?? node.occurrence.enclosingScope)
+                            const sub = computeProducedSet(node.rhs, [], depth, relPrefix)
+                            resTree = sub.tree
+                            resTree.origins.add(node.occurrence.originLabel ?? node.occurrence.enclosingScope)
+                            hitCycle = sub.hitCycle
+                        } else if (isPathPrefix(node.path, prefixPath)) {
+                            const sub = computeProducedSet(node.rhs, prefixPath.slice(node.path.length), depth, relPrefix)
+                            resTree = sub.tree
+                            hitCycle = sub.hitCycle
+                        } else if (isPathPrefix(prefixPath, node.path)) {
+                            const prevSub = computeProducedSet(node.prev, prefixPath, depth, relPrefix)
+                            const rel = node.path.slice(prefixPath.length)
+                            const overlaid = overlayWriteOnProducedTree(
+                                prevSub.tree,
+                                rel,
+                                node.occurrence,
+                                node.rhs,
+                                depth,
+                                relPrefix
+                            )
+                            resTree = overlaid.tree
+                            resTree.origins.add(node.occurrence.originLabel ?? node.occurrence.enclosingScope)
+                            hitCycle = prevSub.hitCycle || overlaid.hitCycle
+                        } else {
+                            const prevSub = computeProducedSet(node.prev, prefixPath, depth, relPrefix)
+                            resTree = prevSub.tree
+                            hitCycle = prevSub.hitCycle
+                        }
+                        break
+                    }
+                    case 'kill': {
+                        if (isPathPrefix(node.path, prefixPath)) {
+                            resTree = makeEmptyProducedTree()
+                        } else if (isPathPrefix(prefixPath, node.path)) {
+                            const prevSub = computeProducedSet(node.prev, prefixPath, depth, relPrefix)
+                            resTree = deletePathFromProducedTree(prevSub.tree, node.path.slice(prefixPath.length))
+                            hitCycle = prevSub.hitCycle
+                        } else {
+                            const prevSub = computeProducedSet(node.prev, prefixPath, depth, relPrefix)
+                            resTree = prevSub.tree
+                            hitCycle = prevSub.hitCycle
+                        }
+                        break
+                    }
+                    case 'dynamic_write': {
+                        const prevSub = computeProducedSet(node.prev, prefixPath, depth, relPrefix)
+                        resTree = prevSub.tree
+                        hitCycle = prevSub.hitCycle
+                        if (pathScopeOverlaps(node.pathScope, prefixPath)) {
+                            resTree.reasons.add(node.reason)
+                            dedupPushCandidate(resTree.unresolved, {
+                                uri: node.uri,
+                                range: node.range,
+                                expression: node.keyExpr,
+                                category: 'producer',
+                                kind: node.kindTag,
+                                reason: node.reason
+                            })
+                        }
+                        break
+                    }
+                    case 'dynamic_kill': {
+                        const prevSub = computeProducedSet(node.prev, prefixPath, depth, relPrefix)
+                        resTree = prevSub.tree
+                        hitCycle = prevSub.hitCycle
+                        if (pathScopeOverlaps(node.pathScope, prefixPath)) {
+                            const killCand: FieldPathUnresolvedCandidate = {
+                                uri: node.uri,
+                                range: node.range,
+                                expression: node.keyExpr,
+                                category: 'producer',
+                                kind: 'dynamic_rmfield',
+                                reason: node.reason
+                            }
+                            resTree.reasons.add(node.reason)
+                            dedupPushCandidate(resTree.unresolved, killCand)
+                            if (node.pathScope.kind === 'all' || isPathPrefix(node.pathScope.path, prefixPath)) {
+                                const downgraded = downgradeProducedFieldMap(resTree.fields, [node.reason], [killCand], materializationBudget)
+                                resTree.fields.clear()
+                                for (const [dk, df] of downgraded.entries()) {
+                                    resTree.fields.set(dk, df)
+                                }
+                            } else if (isPathPrefix(prefixPath, node.pathScope.path)) {
+                                const relKill = node.pathScope.path.slice(prefixPath.length)
+                                let curMap = resTree.fields
+                                for (let i = 0; i < relKill.length - 1; i++) {
+                                    const existing = curMap.get(relKill[i])
+                                    if (existing == null) {
+                                        curMap = new Map()
+                                        break
+                                    }
+                                    const copy = shallowCopyProducedFieldAcc(existing, materializationBudget)
+                                    curMap.set(relKill[i], copy)
+                                    curMap = copy.children
+                                }
+                                const leafKey = relKill[relKill.length - 1]
+                                const leafField = curMap.get(leafKey)
+                                if (leafField != null) {
+                                    const copy = shallowCopyProducedFieldAcc(leafField, materializationBudget)
+                                    copy.presence = 'conditional'
+                                    copy.partialReasons.add(node.reason)
+                                    dedupPushCandidate(copy.unresolved, killCand)
+                                    const downgradedChildren = downgradeProducedFieldMap(copy.children, [node.reason], [killCand], materializationBudget)
+                                    copy.children.clear()
+                                    for (const [ck, cf] of downgradedChildren.entries()) {
+                                        copy.children.set(ck, cf)
+                                    }
+                                    curMap.set(leafKey, copy)
+                                }
+                            }
+                        }
+                        break
+                    }
+                    case 'dynamic_project': {
+                        resTree.reasons.add(node.reason)
+                        dedupPushCandidate(resTree.unresolved, {
+                            uri: node.uri,
+                            range: node.range,
+                            expression: node.keyExpr,
+                            category: 'producer',
+                            kind: 'dynamic_field_access',
+                            reason: node.reason
+                        })
+                        break
+                    }
+                    case 'copy': {
+                        const sub = computeProducedSet(node.from, prefixPath, depth, relPrefix)
+                        resTree = sub.tree
+                        hitCycle = sub.hitCycle
+                        break
+                    }
+                    case 'project': {
+                        const sub = computeProducedSet(node.base, [...node.prefix, ...prefixPath], depth, relPrefix)
+                        resTree = sub.tree
+                        hitCycle = sub.hitCycle
+                        break
+                    }
+                    case 'call_return': {
+                        const sub = computeProducedSet(node.body, prefixPath, depth, relPrefix)
+                        resTree = sub.tree
+                        resTree.origins.add(node.label)
+                        hitCycle = sub.hitCycle
+                        break
+                    }
+                    case 'branch_join': {
+                        const brTrees: ProducedTreeAcc[] = []
+                        for (const br of node.branches) {
+                            const sub = computeProducedSet(br, prefixPath, depth, relPrefix)
+                            if (sub.hitCycle) {
+                                hitCycle = true
+                            }
+                            brTrees.push(sub.tree)
+                        }
+                        resTree = joinProducedTrees(brTrees, node.hasAbsentBranch === true, materializationBudget)
+                        break
+                    }
+                    case 'merge': {
+                        if (prefixPath.length > 0) {
+                            const topKey = prefixPath[0]
+                            if (node.mode === 'fill_missing') {
+                                const dP = graph.getTopLevelKeyPresence(node.dst, topKey)
+                                if (dP === 'always') {
+                                    const sub = computeProducedSet(node.dst, prefixPath, depth, relPrefix)
+                                    resTree = sub.tree
+                                    hitCycle = sub.hitCycle
+                                } else if (dP === 'never') {
+                                    const sub = computeProducedSet(node.src, prefixPath, depth, relPrefix)
+                                    resTree = sub.tree
+                                    hitCycle = sub.hitCycle
+                                } else {
+                                    const dSub = computeProducedSet(node.dst, prefixPath, depth, relPrefix)
+                                    const sSub = computeProducedSet(node.src, prefixPath, depth, relPrefix)
+                                    resTree = joinProducedTrees([dSub.tree, sSub.tree], false, materializationBudget)
+                                    hitCycle = dSub.hitCycle || sSub.hitCycle
+                                    if (dP === 'unknown') {
+                                        const reason = `Destination presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
+                                        resTree.reasons.add(reason)
+                                        dedupPushCandidate(resTree.unresolved, {
+                                            uri: node.uri,
+                                            range: node.range,
+                                            expression: node.expression,
+                                            category: 'producer',
+                                            kind: 'fieldnames_introspection',
+                                            reason
+                                        })
+                                    }
+                                }
+                            } else {
+                                const sP = graph.getTopLevelKeyPresence(node.src, topKey)
+                                if (sP === 'always') {
+                                    const sub = computeProducedSet(node.src, prefixPath, depth, relPrefix)
+                                    resTree = sub.tree
+                                    hitCycle = sub.hitCycle
+                                } else if (sP === 'never') {
+                                    const sub = computeProducedSet(node.dst, prefixPath, depth, relPrefix)
+                                    resTree = sub.tree
+                                    hitCycle = sub.hitCycle
+                                } else {
+                                    const sSub = computeProducedSet(node.src, prefixPath, depth, relPrefix)
+                                    const dSub = computeProducedSet(node.dst, prefixPath, depth, relPrefix)
+                                    resTree = joinProducedTrees([sSub.tree, dSub.tree], false, materializationBudget)
+                                    hitCycle = sSub.hitCycle || dSub.hitCycle
+                                    if (sP === 'unknown') {
+                                        const reason = `Source presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
+                                        resTree.reasons.add(reason)
+                                        dedupPushCandidate(resTree.unresolved, {
+                                            uri: node.uri,
+                                            range: node.range,
+                                            expression: node.expression,
+                                            category: 'producer',
+                                            kind: 'fieldnames_introspection',
+                                            reason
+                                        })
+                                    }
+                                }
+                            }
+                            break
+                        }
+
+                        // Shallow 1-level merge at prefixPath === []
+                        const dSub = computeProducedSet(node.dst, [], depth, relPrefix)
+                        const sSub = computeProducedSet(node.src, [], depth, relPrefix)
+                        hitCycle = dSub.hitCycle || sSub.hitCycle
+                        const merged = makeEmptyProducedTree()
+                        merged.truncatedByDepth = dSub.tree.truncatedByDepth || sSub.tree.truncatedByDepth
+                        for (const r of [...dSub.tree.reasons, ...sSub.tree.reasons]) {
+                            merged.reasons.add(r)
+                        }
+                        for (const u of [...dSub.tree.unresolved, ...sSub.tree.unresolved]) {
+                            dedupPushCandidate(merged.unresolved, u)
+                        }
+                        for (const o of [...dSub.tree.origins, ...sSub.tree.origins]) {
+                            merged.origins.add(o)
+                        }
+                        const primaryTree = node.mode === 'fill_missing' ? dSub.tree : sSub.tree
+                        const primaryReasons = Array.from(primaryTree.reasons)
+                        const primaryTainted = primaryReasons.length > 0
+                        const allTopKeys = new Set<string>([...dSub.tree.fields.keys(), ...sSub.tree.fields.keys()])
+                        for (const k of allTopKeys) {
+                            if (!isValidMatlabFieldName(k)) {
+                                continue
+                            }
+                            const df = dSub.tree.fields.get(k)
+                            const sf = sSub.tree.fields.get(k)
+                            const primary = node.mode === 'fill_missing' ? df : sf
+                            const fallback = node.mode === 'fill_missing' ? sf : df
+
+                            if (primary != null && primary.presence === 'always' && !primaryTainted) {
+                                // Strictly shallow: primary wins whole-value without recursive child merge!
+                                merged.fields.set(k, shallowCopyProducedFieldAcc(primary, materializationBudget))
+                            } else if (primary == null && fallback != null) {
+                                if (!primaryTainted) {
+                                    merged.fields.set(k, shallowCopyProducedFieldAcc(fallback, materializationBudget))
+                                } else {
+                                    // Copying keys from an unknown primary cannot delete an existing fallback key:
+                                    // preserve fallback's top-level presence while marking value/children partial!
+                                    const preserved = shallowCopyProducedFieldAcc(fallback, materializationBudget)
+                                    for (const pr of primaryReasons) {
+                                        preserved.partialReasons.add(pr)
+                                    }
+                                    for (const pu of primaryTree.unresolved) {
+                                        dedupPushCandidate(preserved.unresolved, pu)
+                                    }
+                                    if (preserved.children.size > 0) {
+                                        const downgradedChildren = downgradeProducedFieldMap(
+                                            preserved.children,
+                                            primaryReasons,
+                                            primaryTree.unresolved,
+                                            materializationBudget
+                                        )
+                                        preserved.children.clear()
+                                        for (const [ck, cf] of downgradedChildren.entries()) {
+                                            preserved.children.set(ck, cf)
+                                        }
+                                    }
+                                    merged.fields.set(k, preserved)
+                                }
+                            } else if (primary != null && fallback == null) {
+                                merged.fields.set(k, shallowCopyProducedFieldAcc(primary, materializationBudget))
+                            } else if (primary != null && fallback != null) {
+                                // Primary may or may not exist: top-level key is always present if either is always,
+                                // while child subtrees come exclusively from whichever operand wins at runtime!
+                                if (!chargeMaterialization(materializationBudget, 1)) {
+                                    break
+                                }
+                                const sites: FieldPathOccurrence[] = []
+                                for (const s of [...primary.sites, ...fallback.sites]) {
+                                    dedupPushOccurrence(sites, s)
+                                }
+                                const partialReasons = new Set<string>([...primary.partialReasons, ...fallback.partialReasons])
+                                const unresolved: FieldPathUnresolvedCandidate[] = []
+                                for (const u of [...primary.unresolved, ...fallback.unresolved]) {
+                                    dedupPushCandidate(unresolved, u)
+                                }
+                                if (primaryTainted) {
+                                    for (const pr of primaryReasons) {
+                                        partialReasons.add(pr)
+                                    }
+                                    for (const pu of primaryTree.unresolved) {
+                                        dedupPushCandidate(unresolved, pu)
+                                    }
+                                }
+                                const children = joinProducedFieldMaps([primary.children, fallback.children], primaryTainted, materializationBudget)
+                                merged.fields.set(k, {
+                                    presence: (primary.presence === 'always' || fallback.presence === 'always') ? 'always' : 'conditional',
+                                    sites,
+                                    children,
+                                    truncatedByDepth: primary.truncatedByDepth || fallback.truncatedByDepth,
+                                    partialReasons,
+                                    unresolved
+                                })
+                            }
+                        }
+                        if (materializationBudget.exhausted) {
+                            merged.reasons.add(`Backward produced shape materialization exceeded node budget (${MAX_MATERIALIZED_FIELD_NODES}).`)
+                        }
+                        resTree = merged
+                        break
+                    }
+                    case 'param': {
+                        const incoming = graph.paramIncomingArgs.get(node.id)
+                        if (incoming != null && incoming.size > 0) {
+                            const argTrees: ProducedTreeAcc[] = []
+                            for (const argId of incoming) {
+                                const sub = computeProducedNode(argId, prefixPath, depth, relPrefix)
+                                if (sub.hitCycle) {
+                                    hitCycle = true
+                                }
+                                argTrees.push(sub.tree)
+                            }
+                            resTree = joinProducedTrees(argTrees, false, materializationBudget)
+                        } else {
+                            resTree.origins.add(node.label)
+                            const reason = `Input parameter "${node.label}" has no statically linked callers in the indexed workspace.`
+                            resTree.reasons.add(reason)
+                            dedupPushCandidate(resTree.unresolved, {
+                                uri: canonicalTargetUri,
+                                range: selected.range,
+                                expression: node.label,
+                                category: 'producer',
+                                kind: 'unbound_param',
+                                reason
+                            })
+                        }
+                        break
+                    }
+                    case 'persistent': {
+                        resTree.origins.add(node.label)
+                        if (node.mode === 'mutated') {
+                            backwardHasEscapeTaint = true
+                            const reason = `Persistent variable "${node.varName}" is mutated across invocations.`
+                            resTree.reasons.add(reason)
+                            dedupPushCandidate(resTree.unresolved, {
+                                uri: canonicalTargetUri,
+                                range: selected.range,
+                                expression: node.label,
+                                category: 'producer',
+                                kind: 'mutated_persistent_storage',
+                                reason
+                            })
+                            break
+                        }
+                        const sub = computeProducedSet(node.init, prefixPath, depth, relPrefix)
+                        resTree = sub.tree
+                        resTree.origins.add(node.label)
+                        hitCycle = sub.hitCycle
+                        break
+                    }
+                    case 'unknown': {
+                        if (node.originClass !== 'independent_external_api') {
+                            backwardHasEscapeTaint = true
+                        }
+                        if (node.inputVersions.size > 0) {
+                            const sub = computeProducedSet(node.inputVersions, prefixPath, depth, relPrefix)
+                            resTree = sub.tree
+                            hitCycle = sub.hitCycle
+                        }
+                        resTree.reasons.add(node.reason)
+                        dedupPushCandidate(resTree.unresolved, {
+                            uri: node.uri,
+                            range: node.range,
+                            expression: node.originClass,
+                            category: 'producer',
+                            kind: node.originClass === 'aggregate_element'
+                                ? 'non_scalar_indexing'
+                                : (node.originClass === 'dependent_external_api' ? 'unresolved_call_edge' : 'unknown_origin_access'),
+                            reason: node.reason
+                        })
+                        break
+                    }
+                }
+            }
+
+            // Apply node-level producer taints overlapping prefixPath
+            for (const t of graph.nodeTaints.get(nodeId) ?? []) {
+                if (t.onlyForScopeKey != null && t.onlyForScopeKey !== selected.scopeKey) {
+                    continue
+                }
+                if (!pathScopeOverlaps(t.pathScope, prefixPath)) {
+                    continue
+                }
+                if (t.role !== 'producer' && t.role !== 'all') {
+                    continue
+                }
+                if (
+                    t.kind === 'eval_or_assignin_taint' ||
+                    t.kind === 'unresolved_call_edge' ||
+                    t.kind === 'nested_shared_mutation' ||
+                    t.kind === 'mutated_persistent_storage' ||
+                    t.kind === 'non_scalar_indexing'
+                ) {
+                    backwardHasEscapeTaint = true
+                }
+                resTree.reasons.add(t.reason)
+                dedupPushCandidate(resTree.unresolved, {
+                    uri: t.uri,
+                    range: t.range,
+                    expression: t.expression,
+                    category: 'producer',
+                    kind: t.kind,
+                    reason: t.reason
+                })
+            }
+        } finally {
+            producedInProgress.delete(memoKey)
+            if (curStackCount === 0) {
+                producedActiveNodeCounts.delete(nodeId)
+            } else {
+                producedActiveNodeCounts.set(nodeId, curStackCount)
+            }
+        }
+
+        if (!hitCycle && !materializationBudget.exhausted) {
+            producedMemo.set(memoKey, shallowCloneProducedTreeAcc(resTree))
+        }
+        return { tree: resTree, hitCycle }
+    }
+
+    const computeProducedSet = (
+        vs: VersionSet,
+        prefixPath: readonly string[],
+        depth: number,
+        relPrefix: readonly string[]
+    ): { readonly tree: ProducedTreeAcc, readonly hitCycle: boolean } => {
+        if (vs.size === 0) {
+            return { tree: makeEmptyProducedTree(), hitCycle: false }
+        }
+        const trees: ProducedTreeAcc[] = []
+        let anyCycle = false
+        for (const id of vs) {
+            const sub = computeProducedNode(id, prefixPath, depth, relPrefix)
+            if (sub.hitCycle) {
+                anyCycle = true
+            }
+            trees.push(sub.tree)
+        }
+        return { tree: joinProducedTrees(trees, false, materializationBudget), hitCycle: anyCycle }
+    }
+
+    const producedRootRes = computeProducedSet(selected.versions, selected.prefixPath, 0, [])
+    const producedTree = producedRootRes.tree
+
+    // ========================================================================
+    // Step 4: Scoped Anti-Silent-Exclusion + Workspace Completeness Downgrades
+    // ========================================================================
+    const producedReasons = new Set<string>(producedTree.reasons)
+    const directUnresolved: FieldPathUnresolvedCandidate[] = []
+    const workspaceUnlinkedUnresolved: FieldPathUnresolvedCandidate[] = []
+    for (const u of producedTree.unresolved) {
+        dedupPushCandidate(directUnresolved, u)
+    }
+    collectSurvivingProducedDiagnostics(producedTree.fields, producedReasons, directUnresolved)
+    if (materializationBudget.exhausted) {
+        producedReasons.add(`Backward produced shape materialization exceeded node budget (${MAX_MATERIALIZED_FIELD_NODES}).`)
+    }
+    for (const u of consumedUnresolved) {
+        dedupPushCandidate(directUnresolved, u)
+    }
+
+    if (unspecializedLocalHelperScopes.has(selected.scopeKey)) {
+        consumedReasons.add(
+            `Struct cursor is inside key-parametric local helper "${selected.enclosingScope}"; dynamic accesses are evaluated at caller specialization sites rather than on the symbolic helper body.`
+        )
+    }
+
+    const addShapeUnresolved = (cand: FieldPathUnresolvedCandidate, isDirect = true): void => {
+        dedupPushCandidate(isDirect ? directUnresolved : workspaceUnlinkedUnresolved, cand)
+        if (cand.category === 'producer' || cand.category === 'all') {
+            producedReasons.add(cand.reason)
+        }
+        if (cand.category === 'reader' || cand.category === 'existence_check' || cand.category === 'all') {
+            consumedReasons.add(cand.reason)
+        }
+    }
+
+    const isProvenDisjointForShape = (
+        baseSet: VersionSet,
+        accessPath: readonly string[],
+        isDynamic: boolean,
+        seen: Set<string> = new Set(),
+        activeNodeCounts: Map<VersionId, number> = new Map()
+    ): boolean => {
+        if (baseSet.size === 0 || accessPath.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
+            return false
+        }
+        const pathKey = isDynamic ? '*' : accessPath.join('.')
+        for (const id of baseSet) {
+            const visitKey = `${id}|${pathKey}`
+            if (seen.has(visitKey)) {
+                continue
+            }
+            const curStack = activeNodeCounts.get(id) ?? 0
+            if (curStack >= MAX_SAME_NODE_ACTIVE_STACK) {
+                return false
+            }
+            seen.add(visitKey)
+            const node = graph.nodes.get(id)
+            if (node == null) {
+                return false
+            }
+            if (consumedVisitedNodes.has(id) || backwardVisitedNodes.has(id)) {
+                continue
+            }
+            activeNodeCounts.set(id, curStack + 1)
+            let disjoint = false
+            try {
+                if (node.kind === 'struct_literal') {
+                    if (isDynamic || accessPath.length === 0) {
+                        disjoint = true
+                        for (const fv of node.fields.values()) {
+                            if (fv.size > 0 && !isProvenDisjointForShape(fv, [], true, seen, activeNodeCounts)) {
+                                disjoint = false
+                                break
+                            }
+                        }
+                    } else {
+                        const fieldVal = node.fields.get(accessPath[0])
+                        disjoint = fieldVal == null || fieldVal.size === 0 || isProvenDisjointForShape(fieldVal, accessPath.slice(1), false, seen, activeNodeCounts)
+                    }
+                } else if (node.kind === 'unknown' && node.originClass === 'independent_external_api') {
+                    disjoint = true
+                } else if (node.kind === 'copy') {
+                    disjoint = isProvenDisjointForShape(node.from, accessPath, isDynamic, seen, activeNodeCounts)
+                } else if (node.kind === 'project') {
+                    disjoint = isProvenDisjointForShape(node.base, [...node.prefix, ...accessPath], isDynamic, seen, activeNodeCounts)
+                } else if (node.kind === 'dynamic_project') {
+                    disjoint = isProvenDisjointForShape(node.base, [], true, seen, activeNodeCounts)
+                } else if (node.kind === 'write') {
+                    if (isDynamic || accessPath.length === 0) {
+                        const prevOk = node.prev.size === 0 || isProvenDisjointForShape(node.prev, [], true, seen, activeNodeCounts)
+                        const rhsOk = node.rhs.size === 0 || isProvenDisjointForShape(node.rhs, [], true, seen, activeNodeCounts)
+                        disjoint = prevOk && rhsOk
+                    } else if (isPathPrefix(node.path, accessPath)) {
+                        const suffix = accessPath.slice(node.path.length)
+                        disjoint = node.rhs.size === 0 || isProvenDisjointForShape(node.rhs, suffix, false, seen, activeNodeCounts)
+                    } else if (isPathPrefix(accessPath, node.path)) {
+                        const prevOk = node.prev.size === 0 || isProvenDisjointForShape(node.prev, accessPath, false, seen, activeNodeCounts)
+                        const rhsOk = node.rhs.size === 0 || isProvenDisjointForShape(node.rhs, [], true, seen, activeNodeCounts)
+                        disjoint = prevOk && rhsOk
+                    } else {
+                        disjoint = node.prev.size === 0 || isProvenDisjointForShape(node.prev, accessPath, false, seen, activeNodeCounts)
+                    }
+                } else if (node.kind === 'kill' || node.kind === 'dynamic_write' || node.kind === 'dynamic_kill') {
+                    if (node.prev.size > 0 && isProvenDisjointForShape(node.prev, accessPath, isDynamic, seen, activeNodeCounts)) {
+                        disjoint = !(node.kind === 'dynamic_write' && node.sourceVersions.size > 0 && !isProvenDisjointForShape(node.sourceVersions, [], true, seen, activeNodeCounts))
+                    }
+                } else if (node.kind === 'call_return') {
+                    disjoint = isProvenDisjointForShape(node.body, accessPath, isDynamic, seen, activeNodeCounts)
+                } else if (node.kind === 'branch_join') {
+                    disjoint = node.branches.length > 0 && node.branches.every(br => isProvenDisjointForShape(br, accessPath, isDynamic, seen, activeNodeCounts))
+                } else if (node.kind === 'merge') {
+                    const dstOk = node.dst.size === 0 || isProvenDisjointForShape(node.dst, accessPath, isDynamic, seen, activeNodeCounts)
+                    const srcOk = node.src.size === 0 || isProvenDisjointForShape(node.src, accessPath, isDynamic, seen, activeNodeCounts)
+                    disjoint = (node.dst.size > 0 || node.src.size > 0) && dstOk && srcOk
+                } else if (node.kind === 'persistent' && node.mode === 'init_once') {
+                    disjoint = isProvenDisjointForShape(node.init, accessPath, isDynamic, seen, activeNodeCounts)
+                } else if (node.kind === 'param') {
+                    const incoming = graph.paramIncomingArgs.get(id)
+                    disjoint = incoming != null && incoming.size > 0 && isProvenDisjointForShape(incoming, accessPath, isDynamic, seen, activeNodeCounts)
+                }
+            } finally {
+                if (curStack === 0) {
+                    activeNodeCounts.delete(id)
+                } else {
+                    activeNodeCounts.set(id, curStack)
+                }
+            }
+            if (!disjoint) {
+                return false
+            }
+        }
+        return true
+    }
+
+    for (const ul of unlinkedAccesses) {
+        let directlyReachable = false
+        for (const bv of ul.baseVersions) {
+            if (backwardVisitedNodes.has(bv) || consumedVisitedNodes.has(bv)) {
+                directlyReachable = true
+                break
+            }
+        }
+        if (directlyReachable) {
+            // Directly reachable dynamic nodes & taints are already evaluated with exact
+            // direction, path-scope, and kill-mask precision in Steps 1 and 3.
+            continue
+        }
+        const escapeRelevant =
+            (ul.role === 'producer' && backwardHasEscapeTaint) ||
+            ((ul.role === 'reader' || ul.role === 'existence_check') && consumedHasEscapeTaint) ||
+            (ul.role === 'all' && (backwardHasEscapeTaint || consumedHasEscapeTaint))
+        if (!escapeRelevant) {
+            continue
+        }
+        if (isProvenDisjointForShape(ul.baseVersions, ul.path, ul.isDynamic)) {
+            continue
+        }
+        addShapeUnresolved({
+            uri: ul.uri,
+            range: ul.range,
+            expression: ul.expression,
+            category: ul.role,
+            kind: ul.kind ?? (ul.isDynamic ? 'dynamic_field_access' : 'unknown_origin_access'),
+            reason: ul.reason
+        }, false)
+    }
+
+    // Apply workspace-wide completeness downgrades
+    for (const syn of allWorkspaceSyntaxIssues) {
+        addShapeUnresolved(syn)
+    }
+    for (const scopeKey of nonConvergedScopes) {
+        const sc = allScopesByKey.get(scopeKey)
+        if (sc != null) {
+            addShapeUnresolved({
+                uri: sc.uri,
+                range: sc.range,
+                expression: sc.qualifiedName,
+                category: 'all',
+                kind: 'fixed_point_not_converged',
+                reason: `Fixed-point propagation did not converge within ${MAX_FIXED_POINT_ITERS} iterations for "${sc.qualifiedName}".`
+            })
+        }
+    }
+    if (failedFiles.length > 0) {
+        const msg = `${failedFiles.length} workspace file(s) failed to index.`
+        producedReasons.add(msg)
+        consumedReasons.add(msg)
+    }
+    if (skippedFiles.length > 0) {
+        const msg = `${skippedFiles.length} workspace file(s) were skipped due to size limits.`
+        producedReasons.add(msg)
+        consumedReasons.add(msg)
+    }
+    if (discoveryError != null && discoveryError.length > 0) {
+        const msg = `Workspace discovery was partial: ${discoveryError}`
+        producedReasons.add(msg)
+        consumedReasons.add(msg)
+    }
+    if (missingReleaseEnv) {
+        const msg = 'MATLAB release information unavailable; release-aware import precedence could not be verified as complete.'
+        producedReasons.add(msg)
+        consumedReasons.add(msg)
+    }
+
+    // ========================================================================
+    // Step 5: Assemble Unified Nested StructShapeFieldNode Tree (Capped)
+    // ========================================================================
+    let totalFieldCount = 0
+    let hitFieldCap = false
+
+    const mergeShapeNodes = (
+        pMap: ReadonlyMap<string, ProducedFieldAcc> | undefined,
+        cMap: ReadonlyMap<string, ConsumedFieldAcc> | undefined,
+        pathPrefix: readonly string[]
+    ): { readonly record: Record<string, StructShapeFieldNode>, readonly anyPartial: boolean } => {
+        const keySet = new Set<string>()
+        if (pMap != null) {
+            for (const k of pMap.keys()) {
+                keySet.add(k)
+            }
+        }
+        if (cMap != null) {
+            for (const k of cMap.keys()) {
+                keySet.add(k)
+            }
+        }
+        const sortedKeys = Array.from(keySet).filter(isValidMatlabFieldName).sort()
+        const record: Record<string, StructShapeFieldNode> = {}
+        let anyPartial = false
+
+        for (const k of sortedKeys) {
+            if (totalFieldCount >= MAX_SHAPE_FIELDS) {
+                hitFieldCap = true
+                anyPartial = true
+                break
+            }
+            totalFieldCount += 1
+
+            const pf = pMap?.get(k)
+            const cf = cMap?.get(k)
+            const curPath = [...pathPrefix, k]
+            const childRes = mergeShapeNodes(pf?.children, cf?.children, curPath)
+
+            const produced: StructFieldPresence = pf?.presence ?? 'never'
+            const consumed: StructFieldConsumption = cf?.consumed ?? 'never'
+            const hasExistenceCheck = cf?.hasExistenceCheck === true
+            const nodeTruncated = pf?.truncatedByDepth === true || cf?.truncatedByDepth === true
+
+            const rawProducers = produced === 'never' ? [] : (pf?.sites ?? [])
+            const rawReaders = consumed === 'never' ? [] : (cf?.readers ?? [])
+            const rawChecks = !hasExistenceCheck ? [] : (cf?.existenceChecks ?? [])
+
+            const nodeHasProducedPartial = (pf?.partialReasons.size ?? 0) > 0
+            const nodeHasConsumedPartial = (cf?.partialReasons.size ?? 0) > 0
+            if (nodeHasProducedPartial && pf != null) {
+                for (const r of pf.partialReasons) {
+                    producedReasons.add(r)
+                }
+            }
+            if (nodeHasConsumedPartial && cf != null) {
+                for (const r of cf.partialReasons) {
+                    consumedReasons.add(r)
+                }
+            }
+
+            const nodeStatus: FieldPathCompletenessStatus =
+                nodeHasProducedPartial || nodeHasConsumedPartial || childRes.anyPartial
+                    ? 'partial'
+                    : 'complete'
+            if (nodeStatus === 'partial') {
+                anyPartial = true
+            }
+
+            Object.defineProperty(record, k, {
+                value: {
+                    name: k,
+                    path: pathToKey(curPath),
+                    produced,
+                    consumed,
+                    hasExistenceCheck,
+                    status: nodeStatus,
+                    ...(nodeTruncated ? { truncatedByDepth: true } : {}),
+                    producerCount: rawProducers.length,
+                    readerCount: rawReaders.length,
+                    existenceCheckCount: rawChecks.length,
+                    producers: sortAndCapSites(rawProducers, 3),
+                    readers: sortAndCapSites(rawReaders, 3),
+                    existenceChecks: sortAndCapSites(rawChecks, 2),
+                    children: childRes.record
+                },
+                enumerable: true,
+                writable: true,
+                configurable: true
+            })
+        }
+        return { record, anyPartial }
+    }
+
+    const assembled = mergeShapeNodes(producedTree.fields, consumedTree, [])
+    if (hitFieldCap) {
+        const capMsg = `Struct shape exceeded maximum returned field node cap (${MAX_SHAPE_FIELDS}).`
+        producedReasons.add(capMsg)
+        consumedReasons.add(capMsg)
+    }
+
+    const compareCandidates = (a: FieldPathUnresolvedCandidate, b: FieldPathUnresolvedCandidate): number => {
+        const uriCmp = a.uri.localeCompare(b.uri)
+        if (uriCmp !== 0) {
+            return uriCmp
+        }
+        const lineCmp = a.range.start.line - b.range.start.line
+        if (lineCmp !== 0) {
+            return lineCmp
+        }
+        const charCmp = a.range.start.character - b.range.start.character
+        if (charCmp !== 0) {
+            return charCmp
+        }
+        const catCmp = a.category.localeCompare(b.category)
+        if (catCmp !== 0) {
+            return catCmp
+        }
+        const kindCmp = a.kind.localeCompare(b.kind)
+        if (kindCmp !== 0) {
+            return kindCmp
+        }
+        return a.expression.localeCompare(b.expression)
+    }
+    directUnresolved.sort(compareCandidates)
+    workspaceUnlinkedUnresolved.sort(compareCandidates)
+
+    const mergedUnresolved: FieldPathUnresolvedCandidate[] = []
+    for (const u of directUnresolved) {
+        dedupPushCandidate(mergedUnresolved, u)
+    }
+    for (const u of workspaceUnlinkedUnresolved) {
+        dedupPushCandidate(mergedUnresolved, u)
+    }
+    const MAX_SHAPE_UNRESOLVED_CANDIDATES = 40
+    const omittedUnresolvedCount = Math.max(0, mergedUnresolved.length - MAX_SHAPE_UNRESOLVED_CANDIDATES)
+    const allUnresolved = mergedUnresolved.slice(0, MAX_SHAPE_UNRESOLVED_CANDIDATES)
+
+    const producedStatus: FieldPathCompletenessStatus = producedReasons.size === 0 ? 'complete' : 'partial'
+    const consumedStatus: FieldPathCompletenessStatus = consumedReasons.size === 0 ? 'complete' : 'partial'
+    const overallStatus: FieldPathCompletenessStatus =
+        producedStatus === 'complete' &&
+        consumedStatus === 'complete' &&
+        mergedUnresolved.length === 0 &&
+        !assembled.anyPartial
+            ? 'complete'
+            : 'partial'
+
+    const normalizeReason = (r: string): string => {
+        const single = r.replace(/\s+/g, ' ').trim()
+        return single.length > 160 ? `${single.slice(0, 157)}...` : single
+    }
+    const allReasons = Array.from(new Set([...producedReasons, ...consumedReasons].map(normalizeReason)))
+    const baseSummary = allReasons.length === 0
+        ? (overallStatus === 'partial' ? 'Struct shape analysis completed with partial coverage.' : undefined)
+        : allReasons.length <= 3
+            ? allReasons.join(' ')
+            : `${allReasons.slice(0, 3).join(' ')} (+${allReasons.length - 3} more)`
+    const summaryReason = baseSummary != null && omittedUnresolvedCount > 0
+        ? `${baseSummary} (${omittedUnresolvedCount} additional unresolved candidates omitted)`
+        : baseSummary
+
+    return {
+        status: overallStatus,
+        reason: overallStatus === 'partial' ? summaryReason : undefined,
+        workspaceScope: 'closed_world_indexed_workspace',
+        query: {
+            uri: canonicalTargetUri,
+            range: selected.range,
+            rootVariable: selected.rootVarName,
+            prefixPath: selected.prefixPath,
+            canonicalPrefix: pathToKey(selected.prefixPath),
+            enclosingScope: selected.enclosingScope,
+            origins: Array.from(producedTree.origins).sort()
+        },
+        producedStatus,
+        consumedStatus,
+        maxDepth,
+        truncatedByDepth: producedTree.truncatedByDepth || consumedTruncatedByDepth,
+        fieldCount: totalFieldCount,
+        fields: assembled.record,
+        unresolvedCandidates: allUnresolved,
         failedFiles,
         skippedFiles
     }

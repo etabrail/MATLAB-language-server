@@ -20,9 +20,13 @@ import {
     isWorkspaceAnalysisSnapshotUnchanged
 } from '../../indexing/WorkspaceAnalysisSnapshot'
 import {
+    describeStructShape,
+    FieldPathEngineDependencies,
     FieldPathUsagesWithStatusResult,
     findFieldPathUsages,
-    makeUnsupportedResult
+    makeUnsupportedResult,
+    makeUnsupportedStructShapeResult,
+    StructShapeWithStatusResult
 } from '../../indexing/FieldPathEngine'
 import ConfigurationManager from '../../lifecycle/ConfigurationManager'
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
@@ -31,6 +35,7 @@ import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import PathResolver from './PathResolver'
 import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
 import {
+    canonicalFileKey,
     isPathWithinFolder,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
@@ -39,6 +44,12 @@ import {
 export interface FieldPathUsagesParams {
     readonly textDocument: TextDocumentIdentifier
     readonly position: Position
+}
+
+export interface StructShapeParams {
+    readonly textDocument: TextDocumentIdentifier
+    readonly position: Position
+    readonly maxDepth?: number
 }
 
 export interface FieldPathProviderDependencies {
@@ -52,6 +63,16 @@ export interface FieldPathProviderDependencies {
     readonly externalMetadataProvider?: ExternalClassMetadataProvider
     readonly renameEnvProvider?: RenameEnvironmentProvider
     readonly workspaceIndexTimeoutMs?: number
+}
+
+interface WorkspaceSnapshotExecutionContext {
+    readonly canonicalUri: string
+    readonly eligibleKeys: ReadonlySet<string>
+    readonly failedFiles: readonly string[]
+    readonly skippedFiles: readonly string[]
+    readonly discoveryError?: string
+    readonly missingReleaseEnv: boolean
+    readonly engineDeps: FieldPathEngineDependencies
 }
 
 const DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS = 60_000
@@ -69,6 +90,58 @@ class FieldPathProvider {
         params: FieldPathUsagesParams,
         documentManager: TextDocuments<TextDocument>
     ): Promise<FieldPathUsagesWithStatusResult> {
+        return await this.runWithWorkspaceSnapshot(
+            params.textDocument.uri,
+            documentManager,
+            reason => makeUnsupportedResult(reason),
+            async ctx => await findFieldPathUsages({
+                targetUri: ctx.canonicalUri,
+                position: params.position,
+                eligibleKeys: ctx.eligibleKeys,
+                failedFiles: ctx.failedFiles,
+                skippedFiles: ctx.skippedFiles,
+                discoveryError: ctx.discoveryError,
+                missingReleaseEnv: ctx.missingReleaseEnv,
+                deps: ctx.engineDeps
+            })
+        )
+    }
+
+    /**
+     * Handles custom `matlab/structShapeWithStatus` requests returning a unified
+     * cross-file produced & consumed struct contract tree with tri-state completeness.
+     */
+    async handleStructShapeWithStatusRequest (
+        params: StructShapeParams,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<StructShapeWithStatusResult> {
+        const maxDepth = typeof params.maxDepth === 'number' && Number.isInteger(params.maxDepth)
+            ? Math.min(8, Math.max(1, params.maxDepth))
+            : 4
+        return await this.runWithWorkspaceSnapshot(
+            params.textDocument.uri,
+            documentManager,
+            reason => makeUnsupportedStructShapeResult(reason, maxDepth),
+            async ctx => await describeStructShape({
+                targetUri: ctx.canonicalUri,
+                position: params.position,
+                maxDepth,
+                eligibleKeys: ctx.eligibleKeys,
+                failedFiles: ctx.failedFiles,
+                skippedFiles: ctx.skippedFiles,
+                discoveryError: ctx.discoveryError,
+                missingReleaseEnv: ctx.missingReleaseEnv,
+                deps: ctx.engineDeps
+            })
+        )
+    }
+
+    private async runWithWorkspaceSnapshot<T> (
+        uri: string,
+        documentManager: TextDocuments<TextDocument>,
+        makeUnsupported: (reason: string) => T,
+        execute: (ctx: WorkspaceSnapshotExecutionContext) => Promise<T>
+    ): Promise<T> {
         const matlabConnection = await this.deps.matlabLifecycleManager.getMatlabConnection(true)
         if (matlabConnection == null) {
             LifecycleNotificationHelper.notifyMatlabRequirement()
@@ -84,7 +157,7 @@ class FieldPathProvider {
 
         const config = await ConfigurationManager.getConfiguration()
         if (!config.indexWorkspace) {
-            return makeUnsupportedResult(
+            return makeUnsupported(
                 'MATLAB workspace indexing (indexWorkspace) is disabled; cross-file field-path analysis requires workspace indexing.'
             )
         }
@@ -100,7 +173,8 @@ class FieldPathProvider {
             }
         }
 
-        const canonicalUri = toCanonicalFileUri(params.textDocument.uri)
+        const canonicalUri = toCanonicalFileUri(uri)
+        const targetKey = canonicalFileKey(canonicalUri)
         const timeoutMs = this.deps.workspaceIndexTimeoutMs ?? DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS
         const workspaceIndexer = this.deps.workspaceIndexer
         const pathSynchronizer = this.deps.pathSynchronizer
@@ -139,7 +213,7 @@ class FieldPathProvider {
                 )
             }
             if (wsState.state === 'idle') {
-                return makeUnsupportedResult(
+                return makeUnsupported(
                     'Workspace indexing is disabled or unsupported by the client.'
                 )
             }
@@ -151,11 +225,11 @@ class FieldPathProvider {
             const workspaceRootPaths = workspaceRoots
                 .map(u => tryGetNormalizedFsPath(u))
                 .filter((p): p is string => p != null)
-            const isUriInWorkspace = (uri: string): boolean => {
+            const isUriInWorkspace = (targetUri: string): boolean => {
                 if (workspaceRootPaths.length === 0) {
-                    return this.deps.fileInfoIndex.getEntry(uri) != null
+                    return this.deps.fileInfoIndex.getEntry(targetUri) != null
                 }
-                const fsPath = tryGetNormalizedFsPath(uri)
+                const fsPath = tryGetNormalizedFsPath(targetUri)
                 if (fsPath == null) {
                     return false
                 }
@@ -183,6 +257,30 @@ class FieldPathProvider {
                 fileInfoIndex: this.deps.fileInfoIndex,
                 workspaceIndexer
             })
+
+            // 5b. Verify every eligible open document (including the target) is indexed at its
+            // current editor buffer version before executing analysis; retry if any changed
+            // during workspace indexing or MATLAB path readiness awaits.
+            let hasStaleOpenDocument = false
+            for (const doc of documentManager.all()) {
+                const docKey = canonicalFileKey(toCanonicalFileUri(doc.uri))
+                if (!eligible.keysToIndex.has(docKey) && docKey !== targetKey) {
+                    continue
+                }
+                const entry = this.deps.fileInfoIndex.getEntryByCanonicalKey(docKey)
+                if (entry == null) {
+                    hasStaleOpenDocument = true
+                    break
+                }
+                if (entry.lifecycleState === 'open' && entry.indexedOpenVersion !== doc.version) {
+                    hasStaleOpenDocument = true
+                    break
+                }
+            }
+            if (hasStaleOpenDocument) {
+                continue
+            }
+
             let discoveryError: string | undefined
             if (wsState.state === 'partial') {
                 if (wsState.error != null) {
@@ -192,16 +290,15 @@ class FieldPathProvider {
                 }
             }
 
-            // 6. Execute directed value-version field-path analysis
-            const result = await findFieldPathUsages({
-                targetUri: canonicalUri,
-                position: params.position,
+            // 6. Execute directed value-version analysis
+            const result = await execute({
+                canonicalUri,
                 eligibleKeys: eligible.keysToIndex,
                 failedFiles: eligible.failedFiles,
                 skippedFiles: eligible.skippedFiles,
                 discoveryError,
                 missingReleaseEnv,
-                deps: {
+                engineDeps: {
                     fileInfoIndex: this.deps.fileInfoIndex,
                     documentManager,
                     pathResolver: this.deps.pathResolver,

@@ -194,6 +194,19 @@ export type FieldExpr =
         readonly rawText: string
     }
     | {
+        readonly kind: 'short_circuit'
+        readonly operator: '&&' | '||' | '&' | '|'
+        readonly operands: readonly FieldExpr[]
+        readonly range: Range
+        readonly rawText: string
+    }
+    | {
+        readonly kind: 'unary_not'
+        readonly operand: FieldExpr
+        readonly range: Range
+        readonly rawText: string
+    }
+    | {
         readonly kind: 'composite'
         readonly subExprs: readonly FieldExpr[]
         readonly isProvenNonCellScalar: boolean
@@ -280,10 +293,21 @@ export type FieldStmt =
     | {
         readonly kind: 'loop'
         readonly loopKind: 'for' | 'while'
+        readonly isParfor?: boolean
         readonly loopVar?: string
         readonly iterOrCondExpr?: FieldExpr
         readonly body: readonly FieldStmt[]
         readonly range: Range
+    }
+    | {
+        readonly kind: 'struct_merge'
+        readonly dstVar: string
+        readonly srcExpr: FieldExpr
+        readonly mode: 'fill_missing' | 'overwrite'
+        readonly requiredBuiltins: readonly string[]
+        readonly fallbackStmts: readonly FieldStmt[]
+        readonly range: Range
+        readonly rawText: string
     }
     | {
         readonly kind: 'try_catch'
@@ -338,7 +362,9 @@ export interface ScopeFieldIR {
     readonly isStaticMethod: boolean
     readonly isConstructor: boolean
     readonly inputParams: ReadonlyArray<string | null>
+    readonly inputParamRanges: ReadonlyArray<Range | null>
     readonly outputParams: ReadonlyArray<string | null>
+    readonly outputParamRanges: ReadonlyArray<Range | null>
     readonly hasVarargin: boolean
     readonly hasVarargout: boolean
     readonly persistentVars: ReadonlySet<string>
@@ -348,9 +374,13 @@ export interface ScopeFieldIR {
     readonly nestedFunctionNames: ReadonlySet<string>
     readonly localVarNames: ReadonlySet<string>
     readonly shadowedBuiltins: ReadonlySet<string>
+    readonly hasWildcardImport: boolean
     readonly nestedMutatedVars: ReadonlySet<string>
     readonly keyParamIndices: readonly number[]
     readonly keyTargetSpecByKeyParam: ReadonlyMap<number, KeyTargetSpec>
+    readonly keyListParamIndices: readonly number[]
+    readonly keyListTargetSpecByParam: ReadonlyMap<number, KeyTargetSpec>
+    readonly nonStructDeclRanges: readonly Range[]
     readonly alwaysThrows: boolean
     readonly statements: readonly FieldStmt[]
     readonly syntaxIssues: readonly FieldSyntaxIssue[]
@@ -412,7 +442,7 @@ const MATLAB_KEYWORDS = new Set([
 
 const MAX_EXPR_DEPTH = 40
 
-const irCache = new WeakMap<MatlabCodeInfo, { readonly normalizedSourceText: string, readonly ir: FileFieldPathIR }>()
+const irCache = new WeakMap<MatlabCodeInfo, { readonly normalizedSourceText: string, readonly inheritNestedImports: boolean, readonly ir: FileFieldPathIR }>()
 
 export function getCachedOrExtractFileFieldPathIR (
     codeInfo: MatlabCodeInfo,
@@ -421,11 +451,15 @@ export function getCachedOrExtractFileFieldPathIR (
     inheritNestedImports = true
 ): FileFieldPathIR {
     const cached = irCache.get(codeInfo)
-    if (cached != null && cached.normalizedSourceText === normalizedSourceText) {
+    if (
+        cached != null &&
+        cached.normalizedSourceText === normalizedSourceText &&
+        cached.inheritNestedImports === inheritNestedImports
+    ) {
         return cached.ir
     }
     const ir = extractFileFieldPathIR(codeInfo, normalizedSourceText, fileFsPath, inheritNestedImports)
-    irCache.set(codeInfo, { normalizedSourceText, ir })
+    irCache.set(codeInfo, { normalizedSourceText, inheritNestedImports, ir })
     return ir
 }
 
@@ -435,19 +469,29 @@ export function getCachedOrExtractFileFieldPathIR (
 
 export interface ParsedFunctionHeader {
     readonly inputParams: ReadonlyArray<string | null>
+    readonly inputParamRanges: ReadonlyArray<Range | null>
     readonly outputParams: ReadonlyArray<string | null>
+    readonly outputParamRanges: ReadonlyArray<Range | null>
     readonly hasVarargin: boolean
     readonly hasVarargout: boolean
     readonly bodyStartOffset: number
     readonly malformedReason?: string
 }
 
-function parseParamList (text: string, start: number, end: number, allowWhitespaceSep: boolean): {
-    readonly params: Array<string | null>
-    readonly hasVararg: boolean
-    readonly malformed: boolean
-} {
+function parseParamList (
+    text: string,
+    start: number,
+    end: number,
+    allowWhitespaceSep: boolean,
+    sourceIndex?: SourceIndex
+): {
+        readonly params: Array<string | null>
+        readonly ranges: Array<Range | null>
+        readonly hasVararg: boolean
+        readonly malformed: boolean
+    } {
     const params: Array<string | null> = []
+    const ranges: Array<Range | null> = []
     let hasVararg = false
     let i = start
     let expectingParam = true
@@ -458,7 +502,7 @@ function parseParamList (text: string, start: number, end: number, allowWhitespa
         const beforeWs = i
         const ws = skipWhitespaceAndContinuations(text, i, false)
         if (ws.unterminatedContinuation) {
-            return { params, hasVararg, malformed: true }
+            return { params, ranges, hasVararg, malformed: true }
         }
         if (ws.offset > beforeWs) {
             sawSeparatorSinceParam = true
@@ -470,7 +514,7 @@ function parseParamList (text: string, start: number, end: number, allowWhitespa
         const ch = text[i]
         if (ch === ',') {
             if (expectingParam) {
-                return { params, hasVararg, malformed: true }
+                return { params, ranges, hasVararg, malformed: true }
             }
             expectingParam = true
             sawCommaSinceParam = true
@@ -479,10 +523,11 @@ function parseParamList (text: string, start: number, end: number, allowWhitespa
             continue
         }
         if (!expectingParam && (!allowWhitespaceSep || !sawSeparatorSinceParam)) {
-            return { params, hasVararg, malformed: true }
+            return { params, ranges, hasVararg, malformed: true }
         }
         if (ch === '~') {
             params.push(null)
+            ranges.push(null)
             expectingParam = false
             sawAnyParam = true
             sawCommaSinceParam = false
@@ -492,12 +537,13 @@ function parseParamList (text: string, start: number, end: number, allowWhitespa
         }
         const id = readIdentifierAt(text, i)
         if (id == null || id.endOffset > end) {
-            return { params, hasVararg, malformed: true }
+            return { params, ranges, hasVararg, malformed: true }
         }
         if (id.name === 'varargin' || id.name === 'varargout') {
             hasVararg = true
         }
         params.push(id.name)
+        ranges.push(sourceIndex != null ? sourceIndex.rangeFromOffsets(i, id.endOffset) : null)
         expectingParam = false
         sawAnyParam = true
         sawCommaSinceParam = false
@@ -505,9 +551,9 @@ function parseParamList (text: string, start: number, end: number, allowWhitespa
         i = id.endOffset
     }
     if (sawAnyParam && sawCommaSinceParam) {
-        return { params, hasVararg, malformed: true }
+        return { params, ranges, hasVararg, malformed: true }
     }
-    return { params, hasVararg, malformed: false }
+    return { params, ranges, hasVararg, malformed: false }
 }
 
 export function parseFunctionHeader (
@@ -521,6 +567,7 @@ export function parseFunctionHeader (
     const nameEnd = sourceIndex.positionToOffset(fnScope.declarationNameId.range.end)
 
     const outputParams: Array<string | null> = []
+    const outputParamRanges: Array<Range | null> = []
     let hasVarargout = false
     let malformedReason: string | undefined
 
@@ -536,18 +583,21 @@ export function parseFunctionHeader (
                 const lhsTrim = trimCodeSpan(text, prefixSpan.startOffset, prefixSpan.startOffset + eqIdx)
                 if (lhsTrim != null) {
                     if (text[lhsTrim.startOffset] === '[' && text[lhsTrim.endOffset - 1] === ']') {
-                        const parsed = parseParamList(text, lhsTrim.startOffset + 1, lhsTrim.endOffset - 1, true)
+                        const parsed = parseParamList(text, lhsTrim.startOffset + 1, lhsTrim.endOffset - 1, true, sourceIndex)
                         outputParams.push(...parsed.params)
+                        outputParamRanges.push(...parsed.ranges)
                         hasVarargout = parsed.hasVararg
                         if (parsed.malformed) {
                             malformedReason = 'Malformed function output parameter list.'
                         }
                     } else if (text[lhsTrim.startOffset] === '~') {
                         outputParams.push(null)
+                        outputParamRanges.push(null)
                     } else {
                         const singleOut = readIdentifierAt(text, lhsTrim.startOffset)
                         if (singleOut != null && singleOut.endOffset === lhsTrim.endOffset) {
                             outputParams.push(singleOut.name)
+                            outputParamRanges.push(sourceIndex.rangeFromOffsets(lhsTrim.startOffset, singleOut.endOffset))
                             if (singleOut.name === 'varargout') {
                                 hasVarargout = true
                             }
@@ -561,6 +611,7 @@ export function parseFunctionHeader (
     }
 
     const inputParams: Array<string | null> = []
+    const inputParamRanges: Array<Range | null> = []
     let hasVarargin = false
     let headerEnd = nameEnd
     const wsAfterName = skipWhitespaceAndContinuations(text, nameEnd, false)
@@ -569,8 +620,9 @@ export function parseFunctionHeader (
     } else if (text[wsAfterName.offset] === '(') {
         const closeParen = skipBalancedDelimited(text, wsAfterName.offset)
         if (closeParen > 0 && closeParen <= scopeEnd) {
-            const parsed = parseParamList(text, wsAfterName.offset + 1, closeParen - 1, false)
+            const parsed = parseParamList(text, wsAfterName.offset + 1, closeParen - 1, false, sourceIndex)
             inputParams.push(...parsed.params)
+            inputParamRanges.push(...parsed.ranges)
             hasVarargin = parsed.hasVararg
             headerEnd = closeParen
             if (parsed.malformed) {
@@ -599,7 +651,9 @@ export function parseFunctionHeader (
 
     return {
         inputParams,
+        inputParamRanges,
         outputParams,
+        outputParamRanges,
         hasVarargin,
         hasVarargout,
         bodyStartOffset: bodyStart,
@@ -804,6 +858,7 @@ interface ParseContext {
     readonly lambdaParams: ReadonlySet<string>
     readonly allowTrailingFunctionEnd: boolean
     readonly syntaxIssues: FieldSyntaxIssue[]
+    readonly nonStructDeclRanges: Range[]
 }
 
 function isUnshadowedBuiltin (name: string, ctx: ParseContext): boolean {
@@ -897,6 +952,62 @@ function parseStringArrayOrCellstrLiterals (expr: FieldExpr): KeyLiteralItem[] |
     return null
 }
 
+export function isValidMatlabFieldName (name: string): boolean {
+    return /^[A-Za-z][A-Za-z0-9_]*$/.test(name)
+}
+
+export function parseStaticRowStringArrayLiterals (expr: FieldExpr): readonly KeyLiteralItem[] | null {
+    if (
+        expr.kind !== 'composite' ||
+        expr.subExprs.length === 0 ||
+        expr.subExprs.length > 32 ||
+        !expr.rawText.startsWith('[') ||
+        !expr.rawText.endsWith(']')
+    ) {
+        return null
+    }
+    const raw = expr.rawText
+    let i = 1
+    const innerEnd = raw.length - 1
+    while (i < innerEnd) {
+        const ch = raw[i]
+        // Only spaces, tabs, and commas stay on the same row; uncontinued `\n`/`\r` starts a new MATLAB matrix row!
+        if (ch === ' ' || ch === '\t' || ch === ',') {
+            i += 1
+            continue
+        }
+        if (textStartsWithContinuation(raw, i)) {
+            const nl = skipLineComment(raw, i + 3)
+            i = Math.min(innerEnd, nl + 1)
+            continue
+        }
+        if (ch === '"') {
+            const next = skipDoubleQuotedString(raw, i)
+            if (next > innerEnd || next <= i + 1 || raw[next - 1] !== '"') {
+                return null
+            }
+            i = next
+            continue
+        }
+        // Any `;` or uncontinued newline (row separator), `%` comment, nested delimiter, single-quoted string, identifier, or operator -> reject
+        return null
+    }
+    const keys: KeyLiteralItem[] = []
+    for (const el of expr.subExprs) {
+        if (
+            el.kind !== 'literal' ||
+            el.scalarType !== 'string' ||
+            el.quoteStyle !== 'double' ||
+            el.stringValue == null ||
+            !isValidMatlabFieldName(el.stringValue)
+        ) {
+            return null
+        }
+        keys.push({ key: el.stringValue, range: el.innerRange ?? el.range })
+    }
+    return keys.length > 0 ? keys : null
+}
+
 function isProvenNonCellValueExpr (expr: FieldExpr, ctx: ParseContext): boolean {
     if (expr.kind === 'literal') {
         return true
@@ -904,7 +1015,7 @@ function isProvenNonCellValueExpr (expr: FieldExpr, ctx: ParseContext): boolean 
     if (expr.kind === 'struct_literal') {
         return expr.shape === 'scalar'
     }
-    if (expr.kind === 'isfield') {
+    if (expr.kind === 'isfield' || expr.kind === 'short_circuit' || expr.kind === 'unary_not') {
         return true
     }
     if (expr.kind === 'composite') {
@@ -1005,6 +1116,14 @@ function collectReferencedVarsInExpr (expr: FieldExpr, boundParams: ReadonlySet<
             for (const el of expr.elements) {
                 collectReferencedVarsInExpr(el, boundParams, out)
             }
+            break
+        case 'short_circuit':
+            for (const op of expr.operands) {
+                collectReferencedVarsInExpr(op, boundParams, out)
+            }
+            break
+        case 'unary_not':
+            collectReferencedVarsInExpr(expr.operand, boundParams, out)
             break
         case 'composite':
             for (const sub of expr.subExprs) {
@@ -1655,7 +1774,8 @@ function parseExpression (
     rawStart: number,
     rawEnd: number,
     ctx: ParseContext,
-    depth: number
+    depth: number,
+    allowSingleLogicalShortCircuit = false
 ): FieldExpr {
     const trimmed = trimCodeSpan(ctx.text, rawStart, rawEnd)
     if (trimmed == null) {
@@ -1730,7 +1850,7 @@ function parseExpression (
     if (ctx.text[trimmed.startOffset] === '(') {
         const closeOff = skipBalancedDelimited(ctx.text, trimmed.startOffset)
         if (closeOff === trimmed.endOffset) {
-            return parseExpression(trimmed.startOffset + 1, trimmed.endOffset - 1, ctx, depth + 1)
+            return parseExpression(trimmed.startOffset + 1, trimmed.endOffset - 1, ctx, depth + 1, allowSingleLogicalShortCircuit)
         }
     }
 
@@ -1764,6 +1884,113 @@ function parseExpression (
                 isProvenNonCellScalar: true,
                 range,
                 rawText
+            }
+        }
+    }
+
+    // 6b. Top-level short-circuit logical operators in strict MATLAB precedence order:
+    //     `||` < `&&` < `|` (in `if`/`while` conditions only) < `&` (in `if`/`while` conditions only)
+    const orSpans = splitTopLevelShortCircuit(ctx.text, trimmed.startOffset, trimmed.endOffset, '||')
+    if (orSpans != null && orSpans.length > 1) {
+        const operands = orSpans.map(sp => parseExpression(sp.startOffset, sp.endOffset, ctx, depth + 1, allowSingleLogicalShortCircuit))
+        return {
+            kind: 'short_circuit',
+            operator: '||',
+            operands,
+            range,
+            rawText
+        }
+    }
+    const andSpans = splitTopLevelShortCircuit(ctx.text, trimmed.startOffset, trimmed.endOffset, '&&')
+    if (andSpans != null && andSpans.length > 1) {
+        const operands = andSpans.map(sp => parseExpression(sp.startOffset, sp.endOffset, ctx, depth + 1, allowSingleLogicalShortCircuit))
+        return {
+            kind: 'short_circuit',
+            operator: '&&',
+            operands,
+            range,
+            rawText
+        }
+    }
+    if (allowSingleLogicalShortCircuit) {
+        const singleOrSpans = splitTopLevelShortCircuit(ctx.text, trimmed.startOffset, trimmed.endOffset, '|')
+        if (singleOrSpans != null && singleOrSpans.length > 1) {
+            const operands = singleOrSpans.map(sp => parseExpression(sp.startOffset, sp.endOffset, ctx, depth + 1, true))
+            return {
+                kind: 'short_circuit',
+                operator: '||',
+                operands,
+                range,
+                rawText
+            }
+        }
+        const singleAndSpans = splitTopLevelShortCircuit(ctx.text, trimmed.startOffset, trimmed.endOffset, '&')
+        if (singleAndSpans != null && singleAndSpans.length > 1) {
+            const operands = singleAndSpans.map(sp => parseExpression(sp.startOffset, sp.endOffset, ctx, depth + 1, true))
+            return {
+                kind: 'short_circuit',
+                operator: '&&',
+                operands,
+                range,
+                rawText
+            }
+        }
+    }
+
+    // 6c. Unary logical negation `~expr` (strictly NOT `~=`), only wrapping a single postfix or parenthesized span
+    if (
+        ctx.text[trimmed.startOffset] === '~' &&
+        (trimmed.startOffset + 1 >= trimmed.endOffset || ctx.text[trimmed.startOffset + 1] !== '=')
+    ) {
+        const wsAfterTilde = skipWhitespaceAndContinuations(ctx.text, trimmed.startOffset + 1, false)
+        if (!wsAfterTilde.unterminatedContinuation && wsAfterTilde.offset < trimmed.endOffset) {
+            const afterStart = wsAfterTilde.offset
+            if (ctx.text[afterStart] === '(') {
+                const closeOff = skipBalancedDelimited(ctx.text, afterStart)
+                if (closeOff > 0) {
+                    const afterParenWs = skipWhitespaceAndContinuations(ctx.text, closeOff, false)
+                    if (!afterParenWs.unterminatedContinuation && afterParenWs.offset >= trimmed.endOffset) {
+                        const operand = parseExpression(afterStart + 1, closeOff - 1, ctx, depth + 1, allowSingleLogicalShortCircuit)
+                        return {
+                            kind: 'unary_not',
+                            operand,
+                            range,
+                            rawText
+                        }
+                    }
+                }
+            } else {
+                const negLeadId = readIdentifierAt(ctx.text, afterStart)
+                if (negLeadId != null && !MATLAB_KEYWORDS.has(negLeadId.name) && negLeadId.endOffset <= trimmed.endOffset) {
+                    const negVarAtom: FieldExpr = {
+                        kind: 'var',
+                        name: negLeadId.name,
+                        range: ctx.sourceIndex.rangeFromOffsets(afterStart, negLeadId.endOffset)
+                    }
+                    const issueCountBefore = ctx.syntaxIssues.length
+                    const negChained = parsePostfixChainFromAtom(
+                        negVarAtom,
+                        negLeadId.endOffset,
+                        trimmed.endOffset,
+                        afterStart,
+                        ctx,
+                        depth + 1
+                    )
+                    const afterNegWs = skipWhitespaceAndContinuations(ctx.text, negChained.endOffset, false)
+                    if (
+                        ctx.syntaxIssues.length === issueCountBefore &&
+                        !afterNegWs.unterminatedContinuation &&
+                        afterNegWs.offset >= trimmed.endOffset
+                    ) {
+                        return {
+                            kind: 'unary_not',
+                            operand: negChained.expr,
+                            range,
+                            rawText
+                        }
+                    }
+                    ctx.syntaxIssues.length = issueCountBefore
+                }
             }
         }
     }
@@ -1881,6 +2108,85 @@ function parseExpression (
 
 function textStartsWithContinuation (text: string, offset: number): boolean {
     return text[offset] === '.' && text[offset + 1] === '.' && text[offset + 2] === '.'
+}
+
+function splitTopLevelShortCircuit (
+    text: string,
+    start: number,
+    end: number,
+    op: '||' | '&&' | '|' | '&'
+): TextSpan[] | null {
+    const opChar = op[0]
+    const isDouble = op.length === 2
+    const spans: TextSpan[] = []
+    let depth = 0
+    let curStart = start
+    let found = false
+    let i = start
+
+    while (i < end) {
+        const ch = text[i]
+        if (ch === '"') {
+            i = Math.min(end, skipDoubleQuotedString(text, i))
+            continue
+        }
+        if (ch === '\'' && !isTransposeQuote(text, i)) {
+            i = Math.min(end, skipSingleQuotedCharVector(text, i))
+            continue
+        }
+        if (ch === '%') {
+            i = Math.min(end, skipLineComment(text, i))
+            continue
+        }
+        if (textStartsWithContinuation(text, i)) {
+            const nl = skipLineComment(text, i + 3)
+            i = Math.min(end, nl + 1)
+            continue
+        }
+        if (depth === 0 && ch === '@') {
+            const wsAfterAt = skipWhitespaceAndContinuations(text, i + 1, false)
+            if (!wsAfterAt.unterminatedContinuation && text[wsAfterAt.offset] === '(') {
+                // Rest of expression belongs to anonymous function body — never split across `@(...)`
+                break
+            }
+        }
+        if (ch === '(' || ch === '[' || ch === '{') {
+            depth += 1
+            i += 1
+            continue
+        }
+        if (ch === ')' || ch === ']' || ch === '}') {
+            depth = Math.max(0, depth - 1)
+            i += 1
+            continue
+        }
+        if (depth === 0 && ch === opChar) {
+            const nextIsSame = i + 1 < end && text[i + 1] === opChar
+            const prevIsSame = i > start && text[i - 1] === opChar
+            if ((isDouble && nextIsSame) || (!isDouble && !nextIsSame && !prevIsSame)) {
+                const seg = trimCodeSpan(text, curStart, i)
+                if (seg == null) {
+                    return null
+                }
+                spans.push(seg)
+                found = true
+                i += isDouble ? 2 : 1
+                curStart = i
+                continue
+            }
+        }
+        i += 1
+    }
+
+    if (!found) {
+        return null
+    }
+    const lastSeg = trimCodeSpan(text, curStart, end)
+    if (lastSeg == null) {
+        return null
+    }
+    spans.push(lastSeg)
+    return spans
 }
 
 // ============================================================================
@@ -2193,6 +2499,9 @@ function parseSingleStatement (
     if (leadingId != null) {
         // Ignore declaration-only statements already parsed via MatlabSourceRecovery
         if (leadingId.name === 'persistent' || leadingId.name === 'global' || leadingId.name === 'import') {
+            if (leadingId.name === 'persistent' || leadingId.name === 'global') {
+                ctx.nonStructDeclRanges.push(range)
+            }
             return null
         }
         if (leadingId.name === 'return' && leadingId.endOffset === raw.endOffset) {
@@ -2386,7 +2695,7 @@ function parseStatementBlock (
 
             const firstCondSpan = trimCodeSpan(text, lead.endOffset, raw.endOffset)
             const firstCondExpr = firstCondSpan != null
-                ? parseExpression(firstCondSpan.startOffset, firstCondSpan.endOffset, ctx, 0)
+                ? parseExpression(firstCondSpan.startOffset, firstCondSpan.endOffset, ctx, 0, true)
                 : undefined
             const firstGuard = firstCondExpr != null
                 ? detectIsEmptyPersistentGuard(firstCondExpr, persistentVars)
@@ -2404,7 +2713,7 @@ function parseStatementBlock (
                 if (curLead?.name === 'elseif') {
                     const condSpan = trimCodeSpan(text, curLead.endOffset, curRaw.endOffset)
                     const condExpr = condSpan != null
-                        ? parseExpression(condSpan.startOffset, condSpan.endOffset, ctx, 0)
+                        ? parseExpression(condSpan.startOffset, condSpan.endOffset, ctx, 0, true)
                         : undefined
                     const b = parseStatementBlock(
                         rawStmts, idx + 1, new Set(['elseif', 'else', 'end']), ctx, persistentVars
@@ -2534,7 +2843,7 @@ function parseStatementBlock (
             } else {
                 const condTrim = trimCodeSpan(text, lead.endOffset, raw.endOffset)
                 if (condTrim != null) {
-                    iterOrCondExpr = parseExpression(condTrim.startOffset, condTrim.endOffset, ctx, 0)
+                    iterOrCondExpr = parseExpression(condTrim.startOffset, condTrim.endOffset, ctx, 0, true)
                 }
             }
 
@@ -2555,6 +2864,7 @@ function parseStatementBlock (
             stmts.push({
                 kind: 'loop',
                 loopKind: kw === 'while' ? 'while' : 'for',
+                isParfor: kw === 'parfor' ? true : undefined,
                 loopVar,
                 iterOrCondExpr,
                 body: bodyRes.stmts,
@@ -2743,7 +3053,7 @@ function collectLhsRootVar (lhs: AssignLhsTarget): string | null {
     }
 }
 
-function collectWrittenVarsInStmts (stmts: readonly FieldStmt[], out: Set<string>): void {
+export function collectWrittenVarsInStmts (stmts: readonly FieldStmt[], out: Set<string>): void {
     for (const s of stmts) {
         if (s.kind === 'assign') {
             const v = collectLhsRootVar(s.lhs)
@@ -2774,6 +3084,8 @@ function collectWrittenVarsInStmts (stmts: readonly FieldStmt[], out: Set<string
             if (s.catchBody != null) {
                 collectWrittenVarsInStmts(s.catchBody, out)
             }
+        } else if (s.kind === 'struct_merge') {
+            out.add(s.dstVar)
         }
     }
 }
@@ -2796,6 +3108,10 @@ function exprHasPossibleThrowCall (
             return expr.args.some(a => exprHasPossibleThrowCall(a, shadowedBuiltins, alwaysThrowsHelpers, localVarNames))
         case 'var':
             return !localVarNames.has(expr.name) && alwaysThrowsHelpers.has(expr.name)
+        case 'short_circuit':
+            return expr.operands.some(op => exprHasPossibleThrowCall(op, shadowedBuiltins, alwaysThrowsHelpers, localVarNames))
+        case 'unary_not':
+            return exprHasPossibleThrowCall(expr.operand, shadowedBuiltins, alwaysThrowsHelpers, localVarNames)
         case 'composite':
             return expr.subExprs.some(s => exprHasPossibleThrowCall(s, shadowedBuiltins, alwaysThrowsHelpers, localVarNames))
         case 'cell_literal':
@@ -2877,6 +3193,9 @@ function collectReferencedVarsInStmts (stmts: readonly FieldStmt[], out: Set<str
             if (s.catchBody != null) {
                 collectReferencedVarsInStmts(s.catchBody, out)
             }
+        } else if (s.kind === 'struct_merge') {
+            out.add(s.dstVar)
+            collectReferencedVarsInExpr(s.srcExpr, empty, out)
         }
     }
 }
@@ -3089,6 +3408,14 @@ function collectDynamicKeyVarsInExpr (expr: FieldExpr, out: Set<string>, targets
                 collectDynamicKeyVarsInExpr(el, out, targets)
             }
             break
+        case 'short_circuit':
+            for (const op of expr.operands) {
+                collectDynamicKeyVarsInExpr(op, out, targets)
+            }
+            break
+        case 'unary_not':
+            collectDynamicKeyVarsInExpr(expr.operand, out, targets)
+            break
         case 'composite':
             for (const s of expr.subExprs) {
                 collectDynamicKeyVarsInExpr(s, out, targets)
@@ -3160,8 +3487,615 @@ function collectDynamicKeyVarsInStmts (stmts: readonly FieldStmt[], out: Set<str
             if (s.catchBody != null) {
                 collectDynamicKeyVarsInStmts(s.catchBody, out, targets)
             }
+        } else if (s.kind === 'struct_merge') {
+            collectDynamicKeyVarsInExpr(s.srcExpr, out, targets)
         }
     }
+}
+
+// ============================================================================
+// Safe Loop Key Alias & Canonical Struct Merge (`copyKnobs`) Detection
+// ============================================================================
+
+export function collectVarMentionsInStmts (stmts: readonly FieldStmt[], out: Set<string>): void {
+    collectReferencedVarsInStmts(stmts, out)
+    const addLhsMutationRoot = (lhs: AssignLhsTarget): void => {
+        if (lhs.kind === 'dotted' || lhs.kind === 'dynamic_field' || lhs.kind === 'indexed') {
+            out.add(lhs.rootName)
+        }
+    }
+    for (const s of stmts) {
+        if (s.kind === 'assign') {
+            addLhsMutationRoot(s.lhs)
+        } else if (s.kind === 'multi_assign') {
+            for (const t of s.targets) {
+                addLhsMutationRoot(t)
+            }
+        } else if (s.kind === 'branch') {
+            for (const b of s.branches) {
+                collectVarMentionsInStmts(b.body, out)
+            }
+        } else if (s.kind === 'loop') {
+            collectVarMentionsInStmts(s.body, out)
+        } else if (s.kind === 'try_catch') {
+            collectVarMentionsInStmts(s.tryBody, out)
+            if (s.catchBody != null) {
+                collectVarMentionsInStmts(s.catchBody, out)
+            }
+        }
+    }
+}
+
+export interface LoopKeyAliasContext {
+    readonly shadowedBuiltins: ReadonlySet<string>
+    readonly hasWildcardImport: boolean
+    readonly nestedMutatedVars: ReadonlySet<string>
+    readonly persistentVars: ReadonlySet<string>
+    readonly globalVars: ReadonlySet<string>
+    readonly outputParams: ReadonlyArray<string | null>
+    readonly laterMentionedVars: ReadonlySet<string>
+}
+
+export function findSafeLoopKeyAlias (
+    body: readonly FieldStmt[],
+    loopVar: string,
+    ctx: LoopKeyAliasContext
+): { readonly aliasVar: string, readonly assignStmtIdx: number, readonly builtinName: 'char' | 'string' } | null {
+    if (ctx.hasWildcardImport) {
+        return null
+    }
+    const outputSet = new Set(ctx.outputParams.filter((o): o is string => o != null))
+    for (let idx = 0; idx < body.length; idx++) {
+        const s = body[idx]
+        if (
+            s.kind === 'assign' &&
+            s.lhs.kind === 'var' &&
+            s.rhs.kind === 'call' &&
+            (s.rhs.calleeName === 'char' || s.rhs.calleeName === 'string') &&
+            !ctx.shadowedBuiltins.has(s.rhs.calleeName) &&
+            s.rhs.args.length === 1 &&
+            s.rhs.args[0].kind === 'var' &&
+            s.rhs.args[0].name === loopVar
+        ) {
+            const aliasVar = s.lhs.name
+            if (
+                aliasVar === loopVar ||
+                ctx.nestedMutatedVars.has(aliasVar) ||
+                ctx.persistentVars.has(aliasVar) ||
+                ctx.globalVars.has(aliasVar) ||
+                outputSet.has(aliasVar) ||
+                ctx.laterMentionedVars.has(aliasVar)
+            ) {
+                continue
+            }
+            // Must not be referenced before this assignment or written anywhere else in body
+            const beforeRefs = new Set<string>()
+            collectVarMentionsInStmts(body.slice(0, idx), beforeRefs)
+            if (beforeRefs.has(aliasVar)) {
+                continue
+            }
+            const otherWritten = new Set<string>()
+            collectWrittenVarsInStmts([...body.slice(0, idx), ...body.slice(idx + 1)], otherWritten)
+            if (otherWritten.has(aliasVar)) {
+                continue
+            }
+            return { aliasVar, assignStmtIdx: idx, builtinName: s.rhs.calleeName }
+        }
+        // Only recognize unconditional top-level aliases before any branching/early-exit control flow
+        if (
+            s.kind === 'branch' ||
+            s.kind === 'loop' ||
+            s.kind === 'try_catch' ||
+            s.kind === 'return' ||
+            s.kind === 'break' ||
+            s.kind === 'continue'
+        ) {
+            break
+        }
+    }
+    return null
+}
+
+function normalizeSimpleIterText (rawText: string): string {
+    let out = ''
+    let i = 0
+    while (i < rawText.length) {
+        if (textStartsWithContinuation(rawText, i)) {
+            const nl = skipLineComment(rawText, i + 3)
+            i = Math.min(rawText.length, nl + 1)
+            continue
+        }
+        const ch = rawText[i]
+        if (ch === '%') {
+            return ''
+        }
+        if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+            i += 1
+            continue
+        }
+        out += ch
+        i += 1
+    }
+    return out
+}
+
+function isFnIdxBraceKey (keyExpr: FieldExpr, fn: string, idx: string): boolean {
+    return (
+        keyExpr.kind === 'indexed_access' &&
+        keyExpr.indexKind === 'brace' &&
+        keyExpr.trailingSegments.length === 0 &&
+        keyExpr.base.kind === 'var' &&
+        keyExpr.base.name === fn &&
+        keyExpr.indexExprs.length === 1 &&
+        keyExpr.indexExprs[0].kind === 'var' &&
+        keyExpr.indexExprs[0].name === idx
+    )
+}
+
+function isSamePureStructExpr (a: FieldExpr, b: FieldExpr): boolean {
+    if (a.kind === 'var' && b.kind === 'var') {
+        return a.name === b.name
+    }
+    if (a.kind === 'dotted_access' && b.kind === 'dotted_access') {
+        return (
+            a.rootName === b.rootName &&
+            a.path.length === b.path.length &&
+            a.path.every((seg, i) => seg === b.path[i])
+        )
+    }
+    return false
+}
+
+function matchStructMergeCopyAssign (
+    stmt: FieldStmt,
+    srcExpr: FieldExpr,
+    fn: string,
+    idx: string
+): string | null {
+    if (stmt.kind !== 'assign') {
+        return null
+    }
+    const lhs = stmt.lhs
+    const rhs = stmt.rhs
+    if (
+        lhs.kind !== 'dynamic_field' ||
+        lhs.staticPrefix.length !== 0 ||
+        lhs.trailingStatic.length !== 0 ||
+        lhs.hasTrailingDynamicOrIndex === true ||
+        (lhs.trailingExprs != null && lhs.trailingExprs.length > 0) ||
+        !isFnIdxBraceKey(lhs.keyExpr, fn, idx)
+    ) {
+        return null
+    }
+    if (
+        rhs.kind !== 'dynamic_field' ||
+        !isSamePureStructExpr(rhs.base, srcExpr) ||
+        !isFnIdxBraceKey(rhs.keyExpr, fn, idx)
+    ) {
+        return null
+    }
+    return lhs.rootName
+}
+
+interface StructMergeMatchContext {
+    readonly shadowedBuiltins: ReadonlySet<string>
+    readonly hasWildcardImport: boolean
+    readonly persistentVars: ReadonlySet<string>
+    readonly globalVars: ReadonlySet<string>
+    readonly outputParams: ReadonlySet<string>
+    readonly nestedMutatedVars: ReadonlySet<string>
+}
+
+function buildSuffixVarMentions (
+    stmts: readonly FieldStmt[],
+    baseFollowing: ReadonlySet<string>
+): ReadonlyArray<ReadonlySet<string>> {
+    // suffix[i] = union(baseFollowing, mentions(stmts[i+1..end])) in O(n) right-to-left
+    const suffix: Array<ReadonlySet<string>> = new Array(stmts.length)
+    let running: ReadonlySet<string> = baseFollowing
+    for (let i = stmts.length - 1; i >= 0; i--) {
+        suffix[i] = running
+        const nextSet = new Set<string>(running)
+        collectVarMentionsInStmts([stmts[i]], nextSet)
+        running = nextSet
+    }
+    return suffix
+}
+
+function collectWholeReassignedVarsInStmts (stmts: readonly FieldStmt[], out: Set<string>): void {
+    for (const s of stmts) {
+        if (s.kind === 'assign') {
+            if (s.lhs.kind === 'var') {
+                out.add(s.lhs.name)
+            }
+        } else if (s.kind === 'multi_assign') {
+            for (const t of s.targets) {
+                if (t.kind === 'var') {
+                    out.add(t.name)
+                }
+            }
+        } else if (s.kind === 'clear') {
+            if (s.targets !== 'all') {
+                for (const name of s.targets) {
+                    out.add(name)
+                }
+            }
+        } else if (s.kind === 'branch') {
+            for (const br of s.branches) {
+                collectWholeReassignedVarsInStmts(br.body, out)
+            }
+        } else if (s.kind === 'loop') {
+            if (s.loopVar != null) {
+                out.add(s.loopVar)
+            }
+            collectWholeReassignedVarsInStmts(s.body, out)
+        } else if (s.kind === 'try_catch') {
+            collectWholeReassignedVarsInStmts(s.tryBody, out)
+            if (s.catchVar != null) {
+                out.add(s.catchVar)
+            }
+            if (s.catchBody != null) {
+                collectWholeReassignedVarsInStmts(s.catchBody, out)
+            }
+        }
+    }
+}
+
+function collapseCanonicalStructMerges (
+    stmts: readonly FieldStmt[],
+    ctx: StructMergeMatchContext,
+    followingMentions: ReadonlySet<string>,
+    isLoopBody = false
+): FieldStmt[] {
+    const suffixMentions = buildSuffixVarMentions(stmts, followingMentions)
+    const prefixMentions = new Set<string>()
+    const out: FieldStmt[] = []
+    let i = 0
+    while (i < stmts.length) {
+        const s0 = stmts[i]
+        const s1 = i + 1 < stmts.length ? stmts[i + 1] : null
+
+        if (
+            s1 != null &&
+            !ctx.hasWildcardImport &&
+            !ctx.shadowedBuiltins.has('fieldnames') &&
+            s0.kind === 'assign' &&
+            s0.lhs.kind === 'var' &&
+            s0.rhs.kind === 'fieldnames' &&
+            (s0.rhs.base.kind === 'var' || s0.rhs.base.kind === 'dotted_access') &&
+            s1.kind === 'loop' &&
+            s1.loopKind === 'for' &&
+            s1.isParfor !== true &&
+            s1.loopVar != null &&
+            s1.iterOrCondExpr != null &&
+            s1.body.length === 1
+        ) {
+            const fn = s0.lhs.name
+            const idx = s1.loopVar
+            const srcExpr = s0.rhs.base
+            const srcRoot = srcExpr.kind === 'var' ? srcExpr.name : srcExpr.rootName
+
+            const iterRaw = 'rawText' in s1.iterOrCondExpr ? s1.iterOrCondExpr.rawText : ''
+            const normIter = normalizeSimpleIterText(iterRaw)
+            const usesNumel = normIter === `1:numel(${fn})` && !ctx.shadowedBuiltins.has('numel')
+            const usesLength = normIter === `1:length(${fn})` && !ctx.shadowedBuiltins.has('length')
+
+            if (usesNumel || usesLength) {
+                let matchedDst: string | null = null
+                let matchedMode: 'fill_missing' | 'overwrite' | null = null
+
+                const bodyStmt = s1.body[0]
+                const directDst = matchStructMergeCopyAssign(bodyStmt, srcExpr, fn, idx)
+                if (directDst != null) {
+                    matchedDst = directDst
+                    matchedMode = 'overwrite'
+                } else if (
+                    !ctx.shadowedBuiltins.has('isfield') &&
+                    bodyStmt.kind === 'branch' &&
+                    bodyStmt.branchKind === 'if' &&
+                    bodyStmt.branches.length === 1 &&
+                    !bodyStmt.hasElseOrOtherwise &&
+                    bodyStmt.branches[0].body.length === 1 &&
+                    bodyStmt.branches[0].condExpr?.kind === 'unary_not' &&
+                    bodyStmt.branches[0].condExpr.operand.kind === 'isfield' &&
+                    bodyStmt.branches[0].condExpr.operand.literalKeys == null &&
+                    bodyStmt.branches[0].condExpr.operand.base.kind === 'var' &&
+                    bodyStmt.branches[0].condExpr.operand.dynamicKey != null &&
+                    isFnIdxBraceKey(bodyStmt.branches[0].condExpr.operand.dynamicKey, fn, idx)
+                ) {
+                    const guardedDst = matchStructMergeCopyAssign(bodyStmt.branches[0].body[0], srcExpr, fn, idx)
+                    if (guardedDst != null && guardedDst === bodyStmt.branches[0].condExpr.operand.base.name) {
+                        matchedDst = guardedDst
+                        matchedMode = 'fill_missing'
+                    }
+                }
+
+                if (
+                    matchedDst != null &&
+                    matchedMode != null &&
+                    new Set([fn, idx, matchedDst, srcRoot]).size === 4 &&
+                    !ctx.persistentVars.has(fn) &&
+                    !ctx.globalVars.has(fn) &&
+                    !ctx.outputParams.has(fn) &&
+                    !ctx.nestedMutatedVars.has(fn) &&
+                    !ctx.persistentVars.has(idx) &&
+                    !ctx.globalVars.has(idx) &&
+                    !ctx.outputParams.has(idx) &&
+                    !ctx.nestedMutatedVars.has(idx) &&
+                    !ctx.persistentVars.has(matchedDst) &&
+                    !ctx.nestedMutatedVars.has(matchedDst)
+                ) {
+                    const afterPair = suffixMentions[i + 1]
+                    const usedLaterOrEarlier =
+                        afterPair.has(fn) ||
+                        afterPair.has(idx) ||
+                        (isLoopBody && (prefixMentions.has(fn) || prefixMentions.has(idx)))
+                    if (!usedLaterOrEarlier) {
+                        const srcRaw = srcExpr.kind === 'var' ? srcExpr.name : srcExpr.rawText
+                        const requiredBuiltins: string[] = ['fieldnames', usesNumel ? 'numel' : 'length']
+                        if (matchedMode === 'fill_missing') {
+                            requiredBuiltins.push('isfield')
+                        }
+                        const mergeStmt: FieldStmt = {
+                            kind: 'struct_merge',
+                            dstVar: matchedDst,
+                            srcExpr,
+                            mode: matchedMode,
+                            requiredBuiltins,
+                            fallbackStmts: [s0, s1],
+                            range: { start: s0.range.start, end: s1.range.end },
+                            rawText: `struct_merge(${matchedDst}, ${srcRaw}, '${matchedMode}')`
+                        }
+                        out.push(mergeStmt)
+                        if (isLoopBody) {
+                            collectVarMentionsInStmts([mergeStmt], prefixMentions)
+                        }
+                        i += 2
+                        continue
+                    }
+                }
+            }
+        }
+
+        const afterMentions = suffixMentions[i]
+
+        if (s0.kind === 'branch') {
+            out.push({
+                ...s0,
+                branches: s0.branches.map(br => ({
+                    ...br,
+                    body: collapseCanonicalStructMerges(br.body, ctx, afterMentions, isLoopBody)
+                }))
+            })
+        } else if (s0.kind === 'loop') {
+            const loopFollow = new Set<string>(afterMentions)
+            if (s0.iterOrCondExpr != null) {
+                collectReferencedVarsInExpr(s0.iterOrCondExpr, new Set(), loopFollow)
+            }
+            if (isLoopBody) {
+                for (const m of prefixMentions) {
+                    loopFollow.add(m)
+                }
+            }
+            out.push({
+                ...s0,
+                body: collapseCanonicalStructMerges(s0.body, ctx, loopFollow, true)
+            })
+        } else if (s0.kind === 'try_catch') {
+            const tryFollow = new Set<string>(afterMentions)
+            if (s0.catchBody != null) {
+                collectVarMentionsInStmts(s0.catchBody, tryFollow)
+            }
+            out.push({
+                ...s0,
+                tryBody: collapseCanonicalStructMerges(s0.tryBody, ctx, tryFollow, isLoopBody),
+                catchBody: s0.catchBody != null
+                    ? collapseCanonicalStructMerges(s0.catchBody, ctx, afterMentions, isLoopBody)
+                    : undefined
+            })
+        } else {
+            out.push(s0)
+        }
+        if (isLoopBody) {
+            collectVarMentionsInStmts([s0], prefixMentions)
+        }
+        i += 1
+    }
+    return out
+}
+
+function detectKeyListParams (
+    stmts: readonly FieldStmt[],
+    inputParams: ReadonlyArray<string | null>,
+    outputParams: ReadonlyArray<string | null>,
+    writtenVars: ReadonlySet<string>,
+    wholeReassignedVars: ReadonlySet<string>,
+    keyParamIndices: readonly number[],
+    ctx: {
+        readonly shadowedBuiltins: ReadonlySet<string>
+        readonly hasWildcardImport: boolean
+        readonly nestedMutatedVars: ReadonlySet<string>
+        readonly persistentVars: ReadonlySet<string>
+        readonly globalVars: ReadonlySet<string>
+    }
+): { readonly keyListParamIndices: number[], readonly keyListTargetSpecByParam: Map<number, KeyTargetSpec> } {
+    const keyListParamIndices: number[] = []
+    const keyListTargetSpecByParam = new Map<number, KeyTargetSpec>()
+    const outputSet = new Set(outputParams.filter((o): o is string => o != null))
+    const keyParamSet = new Set(keyParamIndices)
+
+    for (let k = 0; k < inputParams.length; k++) {
+        const pName = inputParams[k]
+        if (
+            pName == null ||
+            keyParamSet.has(k) ||
+            writtenVars.has(pName) ||
+            ctx.nestedMutatedVars.has(pName) ||
+            ctx.persistentVars.has(pName) ||
+            ctx.globalVars.has(pName) ||
+            outputSet.has(pName)
+        ) {
+            continue
+        }
+
+        let validLoopCount = 0
+        let invalidUse = false
+        const targetBox: { value: RawKeyTarget | null } = { value: null }
+
+        const mergeRawTarget = (cand: RawKeyTarget): void => {
+            if (targetBox.value == null) {
+                targetBox.value = cand
+                return
+            }
+            if (targetBox.value === 'ambiguous' || cand === 'ambiguous') {
+                targetBox.value = 'ambiguous'
+                return
+            }
+            if (
+                targetBox.value.root !== cand.root ||
+                targetBox.value.prefix.length !== cand.prefix.length ||
+                targetBox.value.prefix.some((seg, idx) => seg !== cand.prefix[idx])
+            ) {
+                targetBox.value = 'ambiguous'
+            }
+        }
+
+        const checkExprNoParam = (expr: FieldExpr): void => {
+            const refs = new Set<string>()
+            collectReferencedVarsInExpr(expr, new Set(), refs)
+            if (refs.has(pName)) {
+                invalidUse = true
+            }
+        }
+
+        const scanStmts = (list: readonly FieldStmt[], followingMentions: ReadonlySet<string>): void => {
+            const suffixMentions = buildSuffixVarMentions(list, followingMentions)
+            for (let idx = 0; idx < list.length; idx++) {
+                if (invalidUse) {
+                    return
+                }
+                const s = list[idx]
+                const laterMentions = suffixMentions[idx]
+
+                if (
+                    s.kind === 'loop' &&
+                    s.loopKind === 'for' &&
+                    s.isParfor !== true &&
+                    s.loopVar != null &&
+                    s.iterOrCondExpr?.kind === 'var' &&
+                    s.iterOrCondExpr.name === pName
+                ) {
+                    // Verify pName is not referenced inside the body itself
+                    const bodyRefs = new Set<string>()
+                    collectVarMentionsInStmts(s.body, bodyRefs)
+                    if (bodyRefs.has(pName)) {
+                        invalidUse = true
+                        return
+                    }
+                    const loopVar = s.loopVar
+                    const bodyWritten = new Set<string>()
+                    collectWrittenVarsInStmts(s.body, bodyWritten)
+                    if (
+                        bodyWritten.has(loopVar) ||
+                        ctx.nestedMutatedVars.has(loopVar) ||
+                        ctx.persistentVars.has(loopVar) ||
+                        ctx.globalVars.has(loopVar) ||
+                        outputSet.has(loopVar) ||
+                        laterMentions.has(loopVar)
+                    ) {
+                        invalidUse = true
+                        return
+                    }
+                    const alias = findSafeLoopKeyAlias(s.body, loopVar, {
+                        shadowedBuiltins: ctx.shadowedBuiltins,
+                        hasWildcardImport: ctx.hasWildcardImport,
+                        nestedMutatedVars: ctx.nestedMutatedVars,
+                        persistentVars: ctx.persistentVars,
+                        globalVars: ctx.globalVars,
+                        outputParams,
+                        laterMentionedVars: laterMentions
+                    })
+                    const bodyDynKeys = new Set<string>()
+                    const bodyDynTargets = new Map<string, RawKeyTarget>()
+                    collectDynamicKeyVarsInStmts(s.body, bodyDynKeys, bodyDynTargets)
+                    const loopVarUsed = bodyDynKeys.has(loopVar)
+                    const aliasUsed = alias != null && bodyDynKeys.has(alias.aliasVar)
+                    if (!loopVarUsed && !aliasUsed) {
+                        invalidUse = true
+                        return
+                    }
+                    if (loopVarUsed) {
+                        mergeRawTarget(bodyDynTargets.get(loopVar) ?? 'ambiguous')
+                    }
+                    if (aliasUsed && alias != null) {
+                        mergeRawTarget(bodyDynTargets.get(alias.aliasVar) ?? 'ambiguous')
+                    }
+                    validLoopCount += 1
+                    continue
+                }
+
+                if (s.kind === 'assign') {
+                    const m = new Set<string>()
+                    collectVarMentionsInStmts([s], m)
+                    if (m.has(pName)) {
+                        invalidUse = true
+                    }
+                } else if (s.kind === 'multi_assign' || s.kind === 'expr' || s.kind === 'struct_merge') {
+                    const m = new Set<string>()
+                    collectVarMentionsInStmts([s], m)
+                    if (m.has(pName)) {
+                        invalidUse = true
+                    }
+                } else if (s.kind === 'branch') {
+                    if (s.switchExpr != null) {
+                        checkExprNoParam(s.switchExpr)
+                    }
+                    for (const br of s.branches) {
+                        if (br.condExpr != null) {
+                            checkExprNoParam(br.condExpr)
+                        }
+                        scanStmts(br.body, laterMentions)
+                    }
+                } else if (s.kind === 'loop') {
+                    if (s.iterOrCondExpr != null) {
+                        checkExprNoParam(s.iterOrCondExpr)
+                    }
+                    scanStmts(s.body, laterMentions)
+                } else if (s.kind === 'try_catch') {
+                    const tryFollow = new Set<string>(laterMentions)
+                    if (s.catchBody != null) {
+                        collectVarMentionsInStmts(s.catchBody, tryFollow)
+                    }
+                    scanStmts(s.tryBody, tryFollow)
+                    if (s.catchBody != null) {
+                        scanStmts(s.catchBody, laterMentions)
+                    }
+                }
+            }
+        }
+
+        scanStmts(stmts, new Set())
+        if (!invalidUse && validLoopCount > 0) {
+            keyListParamIndices.push(k)
+            const resolvedTarget = targetBox.value
+            if (resolvedTarget == null || resolvedTarget === 'ambiguous') {
+                keyListTargetSpecByParam.set(k, 'ambiguous')
+            } else {
+                const targetIdx = inputParams.indexOf(resolvedTarget.root)
+                if (
+                    targetIdx >= 0 &&
+                    !wholeReassignedVars.has(resolvedTarget.root) &&
+                    !ctx.nestedMutatedVars.has(resolvedTarget.root)
+                ) {
+                    keyListTargetSpecByParam.set(k, { paramIndex: targetIdx, prefix: resolvedTarget.prefix })
+                } else {
+                    keyListTargetSpecByParam.set(k, 'ambiguous')
+                }
+            }
+        }
+    }
+
+    return { keyListParamIndices, keyListTargetSpecByParam }
 }
 
 // ============================================================================
@@ -3197,7 +4131,9 @@ export function extractFileFieldPathIR (
         bodyStartOffset: number
         bodyEndOffset: number
         inputParams: ReadonlyArray<string | null>
+        inputParamRanges: ReadonlyArray<Range | null>
         outputParams: ReadonlyArray<string | null>
+        outputParamRanges: ReadonlyArray<Range | null>
         hasVarargin: boolean
         hasVarargout: boolean
         malformedHeaderReason?: string
@@ -3277,7 +4213,9 @@ export function extractFileFieldPathIR (
             bodyStartOffset: header.bodyStartOffset,
             bodyEndOffset,
             inputParams: header.inputParams,
+            inputParamRanges: header.inputParamRanges,
             outputParams: header.outputParams,
+            outputParamRanges: header.outputParamRanges,
             hasVarargin: header.hasVarargin,
             hasVarargout: header.hasVarargout,
             malformedHeaderReason: header.malformedReason
@@ -3377,7 +4315,9 @@ export function extractFileFieldPathIR (
                 bodyStartOffset: 0,
                 bodyEndOffset: normalizedSourceText.length,
                 inputParams: [],
+                inputParamRanges: [],
                 outputParams: [],
+                outputParamRanges: [],
                 hasVarargin: false,
                 hasVarargout: false
             })
@@ -3407,7 +4347,9 @@ export function extractFileFieldPathIR (
         nestedFnNames: Set<string>
         localVarNames: Set<string>
         shadowedBuiltins: Set<string>
+        hasWildcardImport: boolean
         nestedMutatedVars: Set<string>
+        nonStructDeclRanges: Range[]
     }>()
 
     for (const entry of ownedScopeEntries) {
@@ -3511,6 +4453,12 @@ export function extractFileFieldPathIR (
             syntaxIssues
         )
 
+        const nonStructDeclRanges: Range[] = []
+        if (entry.scope instanceof MatlabFunctionScopeInfo) {
+            for (const argBlock of entry.scope.argumentsBlocks) {
+                nonStructDeclRanges.push(argBlock)
+            }
+        }
         const parseCtx: ParseContext = {
             uri,
             sourceIndex,
@@ -3520,20 +4468,35 @@ export function extractFileFieldPathIR (
             localVarNames,
             lambdaParams: new Set(),
             allowTrailingFunctionEnd: !entry.isScriptGlobal,
-            syntaxIssues
+            syntaxIssues,
+            nonStructDeclRanges
         }
         const blockRes = parseStatementBlock(rawStmts, 0, new Set(), parseCtx, persistentVars)
+        const collapsedStatements = collapseCanonicalStructMerges(
+            blockRes.stmts,
+            {
+                shadowedBuiltins,
+                hasWildcardImport,
+                persistentVars,
+                globalVars,
+                outputParams: new Set(entry.outputParams.filter((o): o is string => o != null)),
+                nestedMutatedVars
+            },
+            new Set()
+        )
 
         parsedByScopeKey.set(entry.scopeKey, {
             entry,
-            statements: blockRes.stmts,
+            statements: collapsedStatements,
             syntaxIssues,
             persistentVars,
             globalVars,
             nestedFnNames,
             localVarNames,
             shadowedBuiltins,
-            nestedMutatedVars
+            hasWildcardImport,
+            nestedMutatedVars,
+            nonStructDeclRanges
         })
     }
 
@@ -3576,6 +4539,8 @@ export function extractFileFieldPathIR (
         // Detect formal parameter indices used as dynamic field keys and never reassigned (including nested mutations)
         const writtenVars = new Set<string>()
         collectWrittenVarsInStmts(p.statements, writtenVars)
+        const wholeReassignedVars = new Set<string>()
+        collectWholeReassignedVarsInStmts(p.statements, wholeReassignedVars)
         const dynamicKeyVars = new Set<string>()
         const dynamicKeyTargets = new Map<string, RawKeyTarget>()
         collectDynamicKeyVarsInStmts(p.statements, dynamicKeyVars, dynamicKeyTargets)
@@ -3590,7 +4555,11 @@ export function extractFileFieldPathIR (
                     keyTargetSpecByKeyParam.set(k, 'ambiguous')
                 } else {
                     const targetIdx = p.entry.inputParams.indexOf(rawTarget.root)
-                    if (targetIdx >= 0) {
+                    if (
+                        targetIdx >= 0 &&
+                        !wholeReassignedVars.has(rawTarget.root) &&
+                        !p.nestedMutatedVars.has(rawTarget.root)
+                    ) {
                         keyTargetSpecByKeyParam.set(k, { paramIndex: targetIdx, prefix: rawTarget.prefix })
                     } else {
                         keyTargetSpecByKeyParam.set(k, 'ambiguous')
@@ -3598,6 +4567,22 @@ export function extractFileFieldPathIR (
                 }
             }
         }
+
+        const { keyListParamIndices, keyListTargetSpecByParam } = detectKeyListParams(
+            p.statements,
+            p.entry.inputParams,
+            p.entry.outputParams,
+            writtenVars,
+            wholeReassignedVars,
+            keyParamIndices,
+            {
+                shadowedBuiltins: p.shadowedBuiltins,
+                hasWildcardImport: p.hasWildcardImport,
+                nestedMutatedVars: p.nestedMutatedVars,
+                persistentVars: p.persistentVars,
+                globalVars: p.globalVars
+            }
+        )
 
         // Route Pass 5 eval/assignin/run taint per scope
         const localEvalRanges: Array<{ range: Range, expression: string, reason: string }> = []
@@ -3654,7 +4639,9 @@ export function extractFileFieldPathIR (
             isStaticMethod: p.entry.isStaticMethod,
             isConstructor: p.entry.isConstructor,
             inputParams: p.entry.inputParams,
+            inputParamRanges: p.entry.inputParamRanges,
             outputParams: p.entry.outputParams,
+            outputParamRanges: p.entry.outputParamRanges,
             hasVarargin: p.entry.hasVarargin,
             hasVarargout: p.entry.hasVarargout,
             persistentVars: p.persistentVars,
@@ -3664,9 +4651,13 @@ export function extractFileFieldPathIR (
             nestedFunctionNames: p.nestedFnNames,
             localVarNames: p.localVarNames,
             shadowedBuiltins: p.shadowedBuiltins,
+            hasWildcardImport: p.hasWildcardImport,
             nestedMutatedVars: p.nestedMutatedVars,
             keyParamIndices,
             keyTargetSpecByKeyParam,
+            keyListParamIndices,
+            keyListTargetSpecByParam,
+            nonStructDeclRanges: p.nonStructDeclRanges,
             alwaysThrows,
             statements: p.statements,
             syntaxIssues: p.syntaxIssues,

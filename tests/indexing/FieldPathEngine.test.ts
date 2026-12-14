@@ -7,6 +7,7 @@ import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import { ExternalClassMetadataProvider } from '../../src/indexing/ClassHierarchyIndex'
 import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
 import {
+    describeStructShape,
     FieldPathEngineDependencies,
     findFieldPathUsages
 } from '../../src/indexing/FieldPathEngine'
@@ -113,7 +114,7 @@ function autoCodeInfoForFunctions (source: string, pkg = '', extra: Partial<Code
                     components: [{ name: vName, range: [li, col, li, col + vName.length] }]
                 })
             }
-            for (const builtin of ['eval', 'evalc', 'evalin', 'assignin', 'run']) {
+            for (const builtin of ['eval', 'evalc', 'evalin', 'assignin', 'run', 'import']) {
                 const re = new RegExp(`\\b${builtin}\\b`, 'g')
                 let bm = re.exec(lines[li])
                 while (bm != null) {
@@ -236,7 +237,18 @@ function makeWorkspace (options: {
         deps
     })
 
-    return { addFile, query, deps, eligibleKeys }
+    const queryShape = async (uri: string, pos: Position, maxDepth = 4) => await describeStructShape({
+        targetUri: uri,
+        position: pos,
+        maxDepth,
+        eligibleKeys,
+        failedFiles: [],
+        skippedFiles: [],
+        missingReleaseEnv: false,
+        deps
+    })
+
+    return { addFile, query, queryShape, deps, eligibleKeys }
 }
 
 describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
@@ -509,12 +521,27 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         assert.ok(resGet.readers.items.some(r => r.syntaxKind === 'helper_read' && r.viaHelper === 'generateJammerBatch/getField'))
         assert.ok(resGet.existenceChecks.items.some(e => e.syntaxKind === 'helper_existence_check' && e.viaHelper === 'generateJammerBatch/getField'))
 
-        // Querying cfg.jammer.tone at copyConfiguredKnobs sees helper_read + helper_existence_check AND dynamic taint from copyKnobs!
+        // Querying cfg.jammer.tone at copyConfiguredKnobs resolves cleanly across canonical copyKnobs struct_merge!
         const resKnobs = await ws.query(nUri, findPos(normSrc, 'tone', 0))
         assert.ok(resKnobs.readers.items.some(r => r.syntaxKind === 'helper_read' && r.viaHelper === 'normalizeSpec/copyConfiguredKnobs'))
         assert.ok(resKnobs.existenceChecks.items.some(e => e.syntaxKind === 'helper_existence_check' && e.viaHelper === 'normalizeSpec/copyConfiguredKnobs'))
-        assert.strictEqual(resKnobs.readers.status, 'partial')
-        assert.strictEqual(resKnobs.existenceChecks.status, 'partial')
+        assert.strictEqual(resKnobs.readers.status, 'complete')
+        assert.strictEqual(resKnobs.existenceChecks.status, 'complete')
+
+        // Non-canonical copyKnobs (e.g., `2:numel(fn)` or escaped `fn`) must STILL fail closed to partial!
+        const nonCanonNormSrc = normSrc.replace('1:numel(fn)', '2:numel(fn)')
+        const wsNonCanon = makeWorkspace({
+            pathMap: {
+                generateJammerBatch: '/repo/generateJammerBatch.m',
+                normalizeSpec: '/repo/normalizeSpec.m'
+            }
+        })
+        wsNonCanon.addFile('/repo/generateJammerBatch.m', jammerSrc)
+        const nUriBad = wsNonCanon.addFile('/repo/normalizeSpec.m', nonCanonNormSrc)
+        wsNonCanon.addFile('/repo/main.m', mainSrc)
+        const resKnobsBad = await wsNonCanon.query(nUriBad, findPos(nonCanonNormSrc, 'tone', 0))
+        assert.strictEqual(resKnobsBad.readers.status, 'partial')
+        assert.strictEqual(resKnobsBad.existenceChecks.status, 'partial')
     })
 
     it('keeps backward-only producer status complete on iqScenarioModel while flagging forward dynamic writes, and separates independent jsondecode vs dependent externalIdentity', async () => {
@@ -1271,5 +1298,1131 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         assert.strictEqual(rMultiCall.status, 'complete', `Expected complete: ${rMultiCall.reason} | ${JSON.stringify(rMultiCall.unresolvedCandidates)}`)
         assert.strictEqual(rMultiCall.readers.items.length, 1)
         assert.ok(rMultiCall.readers.items[0].expression.includes('k.b'))
+    })
+})
+
+describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
+    it('preserves absent branch state in joinEnvs and projectVersions without loop false-taint', async () => {
+        const src = [
+            'function cfg = build(flag)',
+            'cfg = struct();',
+            'cfg.alwaysField = 1;',
+            'if flag',
+            '    sub = struct(\'x\', 1);',
+            '    cfg.optSub = sub;',
+            'end',
+            'for k = 1:3',
+            '    if flag',
+            '        loopVar = struct(\'a\', 1);',
+            '    end',
+            'end',
+            'afterLoop = loopVar;',
+            'if isfield(cfg, \'optSub\')',
+            '    v = cfg.optSub.x;',
+            'end',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/build.m', src)
+        const res = await ws.queryShape(uri, findPos(src, 'cfg', 0))
+        assert.strictEqual(res.status, 'complete', `Unexpected partial: ${res.reason}`)
+        assert.strictEqual(res.fields.alwaysField.produced, 'always')
+        assert.strictEqual(res.fields.optSub.produced, 'conditional')
+        assert.strictEqual(res.fields.optSub.children.x.produced, 'conditional')
+        assert.strictEqual(res.fields.optSub.children.x.consumed, 'optional')
+        assert.strictEqual(res.fields.optSub.hasExistenceCheck, true)
+
+        // Post-loop joined version `afterLoop = loopVar` carries absent branch from pre-loop -> conditional, not always!
+        const resLoop = await ws.queryShape(uri, findPos(src, 'afterLoop', 0))
+        assert.strictEqual(resLoop.status, 'complete', `Unexpected loop taint: ${resLoop.reason}`)
+        assert.strictEqual(resLoop.fields.a.produced, 'conditional')
+    })
+
+    it('tracks per-call-edge conditionality across function boundaries (outer optional vs inner required)', async () => {
+        const mainSrc = [
+            'function cfg = entry(L)',
+            'cfg = struct();',
+            'cfg.waveform = struct(\'nSymbols\', 200, \'rrcBeta\', 0.25, \'rrcSpan\', 20);',
+            'n = cfg.waveform.nSymbols;',
+            'if L ~= 1',
+            '    y = rrcChannel(cfg);',
+            'end',
+            'end'
+        ].join('\n')
+        const rrcSrc = [
+            'function y = rrcChannel(cfg)',
+            'y = cfg.waveform.rrcBeta + cfg.waveform.rrcSpan;',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace({ pathMap: { rrcChannel: '/repo/rrcChannel.m' } })
+        const mainUri = ws.addFile('/repo/entry.m', mainSrc)
+        const rrcUri = ws.addFile('/repo/rrcChannel.m', rrcSrc)
+
+        const outerRes = await ws.queryShape(mainUri, findPos(mainSrc, 'cfg', 0))
+        assert.strictEqual(outerRes.status, 'complete', `Unexpected partial: ${outerRes.reason}`)
+        assert.strictEqual(outerRes.fields.waveform.children.nSymbols.consumed, 'required')
+        assert.strictEqual(outerRes.fields.waveform.children.rrcBeta.consumed, 'optional')
+        assert.strictEqual(outerRes.fields.waveform.children.rrcSpan.consumed, 'optional')
+
+        const innerRes = await ws.queryShape(rrcUri, findPos(rrcSrc, 'cfg', 0))
+        assert.strictEqual(innerRes.status, 'complete', `Unexpected partial: ${innerRes.reason}`)
+        assert.strictEqual(innerRes.fields.waveform.children.rrcBeta.consumed, 'required')
+        assert.strictEqual(innerRes.fields.waveform.children.rrcSpan.consumed, 'required')
+    })
+
+    it('rebases consumerRelPrefix and killedMask across project nodes and converges branch_join masks in both orders', async () => {
+        const src = [
+            'function cfg = demo(c)',
+            'cfg = struct();',
+            'cfg.sub = struct(\'a\', 1, \'b\', 2, \'k\', 3);',
+            'cfg.sub.k = 99;',
+            's = cfg.sub;',
+            'x = s.a;',
+            'y = s.k;',
+            'if c',
+            '    cfg.sub.b = 20;',
+            'end',
+            'z = cfg.sub.b;',
+            'if c',
+            '    cfg.sub.a = 10;',
+            'else',
+            '    cfg.sub.a = 11;',
+            'end',
+            'w = cfg.sub.a;',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/demo.m', src)
+        // Query `cfg` right after `cfg.sub = struct(...)` (line 2) before `cfg.sub.k = 99`
+        const res = await ws.queryShape(uri, findPos(src, 'cfg', 2))
+        assert.strictEqual(res.status, 'complete', `Unexpected partial: ${res.reason}`)
+        // `s = cfg.sub; x = s.a` reads `cfg.sub.a` via project node -> rebased under `sub.a`!
+        assert.strictEqual(res.fields.sub.children.a.consumed, 'required')
+        // `cfg.sub.k = 99` overwrote `k` before `s = cfg.sub; y = s.k` -> masked out for line-2 version!
+        assert.strictEqual(res.fields.sub.children.k.consumed, 'never')
+        // `cfg.sub.b = 20` is only in one branch -> fallthrough reaches `z = cfg.sub.b`!
+        assert.strictEqual(res.fields.sub.children.b.consumed, 'required')
+    })
+
+    it('detects single-key multi-operand || enforcesPresence and De Morgan ~(&&) while rejecting && and multi-key isfield, and preserves ~ / @() precedence', async () => {
+        const src = [
+            'function consume(spec, flag)',
+            'if ~isstruct(spec) || ~isfield(spec, \'reqA\') || ~isfield(spec, \'reqB\')',
+            '    error(\'missing\');',
+            'end',
+            'if ~(isfield(spec, \'reqC\') && isfield(spec, \'reqD\'))',
+            '    error(\'missingCD\');',
+            'end',
+            'if ~isfield(spec, {\'multi1\', \'multi2\'})',
+            '    error(\'multi\');',
+            'end',
+            'if ~isfield(spec, \'andOnly\') && flag',
+            '    error(\'andOnly\');',
+            'end',
+            'if isfield(spec, \'optGuard\') && spec.optGuard > 0',
+            '    v = spec.optGuard;',
+            'end',
+            'if ~flag == 0',
+            '    w = spec.eqBranch;',
+            'end',
+            'if ~helperPred(spec) || helperPred(spec)',
+            '    z = 1;',
+            'end',
+            'fn = @(x) x || isfield(spec, \'lambdaField\');',
+            'end',
+            'function ok = helperPred(s)',
+            'ok = isfield(s, \'fromPred\');',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/consume.m', src)
+        const res = await ws.queryShape(uri, findPos(src, 'spec', 0))
+        // `spec` is unbound param + lambda capture -> partial, but consumed flags are exact
+        assert.strictEqual(res.fields.reqA.consumed, 'required')
+        assert.strictEqual(res.fields.reqA.hasExistenceCheck, true)
+        assert.strictEqual(res.fields.reqB.consumed, 'required')
+        assert.strictEqual(res.fields.reqC.consumed, 'required')
+        assert.strictEqual(res.fields.reqD.consumed, 'required')
+        assert.strictEqual(res.fields.multi1.consumed, 'never')
+        assert.strictEqual(res.fields.multi2.consumed, 'never')
+        assert.strictEqual(res.fields.andOnly.consumed, 'never')
+        assert.strictEqual(res.fields.optGuard.consumed, 'optional')
+        assert.strictEqual(res.fields.eqBranch.consumed, 'optional')
+        // Pre-resolution of `helperPred` inside `~helperPred(spec) || ...`!
+        assert.strictEqual(res.fields.fromPred.hasExistenceCheck, true)
+        assert.strictEqual(res.fields.lambdaField.hasExistenceCheck, true)
+    })
+
+    it('unrolls non-empty row string-array for loops, specializes keyListParamIndices, rejects column/parfor, and tracks post-return conditionality', async () => {
+        const src = [
+            'function out = runAll(spec, flag)',
+            'for fn = ["alpha", "beta"]',
+            '    name = char(fn);',
+            '    if ~isfield(spec, name)',
+            '        error(\'missing\');',
+            '    end',
+            'end',
+            'x = pickAxis(spec, ["snrDb", "snr"]);',
+            'if ~isfield(spec, \'earlyOpt\')',
+            '    out = struct();',
+            '    out.v = x;',
+            '    return',
+            'end',
+            'y = spec.earlyOpt;',
+            'out = struct();',
+            'out.v = y;',
+            'end',
+            'function val = pickAxis(s, candidates)',
+            'val = [];',
+            'for cand = candidates',
+            '    f = char(cand);',
+            '    if isfield(s, f)',
+            '        val = s.(f);',
+            '        break',
+            '    end',
+            'end',
+            'end'
+        ].join('\n')
+        const callerSrc = [
+            'function main()',
+            'sp = struct(\'alpha\', 1, \'beta\', 2, \'snrDb\', 10, \'earlyOpt\', 5);',
+            'r = runAll(sp, true);',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace({ pathMap: { runAll: '/repo/runAll.m' } })
+        const rUri = ws.addFile('/repo/runAll.m', src)
+        ws.addFile('/repo/main.m', callerSrc)
+
+        const res = await ws.queryShape(rUri, findPos(src, 'spec', 0))
+        assert.strictEqual(res.status, 'complete', `Expected complete: ${res.reason} | ${JSON.stringify(res.unresolvedCandidates)}`)
+        assert.strictEqual(res.fields.alpha.consumed, 'required')
+        assert.strictEqual(res.fields.beta.consumed, 'required')
+        assert.strictEqual(res.fields.snrDb.consumed, 'optional')
+        assert.strictEqual(res.fields.snrDb.hasExistenceCheck, true)
+        assert.strictEqual(res.fields.snr.consumed, 'optional')
+        assert.strictEqual(res.fields.snr.hasExistenceCheck, true)
+        // After conditional early return, `spec.earlyOpt` is optional!
+        assert.strictEqual(res.fields.earlyOpt.consumed, 'optional')
+
+        // Semicolon column `["a"; "b"]`, newline column `["a"\n"b"]`, and `parfor` MUST NOT unroll -> remain partial!
+        const colSrc = [
+            'function f(s)',
+            'for k = ["a"; "b"]',
+            '    v = s.(k);',
+            'end',
+            'end'
+        ].join('\n')
+        const wsCol = makeWorkspace()
+        const colUri = wsCol.addFile('/repo/col.m', colSrc)
+        const colRes = await wsCol.queryShape(colUri, findPos(colSrc, 's', 0))
+        assert.strictEqual(colRes.consumedStatus, 'partial')
+        assert.ok(colRes.unresolvedCandidates.some(u => u.kind === 'dynamic_field_access'))
+
+        const nlColSrc = [
+            'function f(s)',
+            'for k = ["a"',
+            '         "b"]',
+            '    if ~isfield(s, k)',
+            '        error(\'missing\');',
+            '    end',
+            'end',
+            'end'
+        ].join('\n')
+        const wsNl = makeWorkspace()
+        const nlUri = wsNl.addFile('/repo/nlCol.m', nlColSrc)
+        const nlRes = await wsNl.queryShape(nlUri, findPos(nlColSrc, 's', 0))
+        assert.strictEqual(nlRes.consumedStatus, 'partial')
+        assert.strictEqual(nlRes.fields.a, undefined)
+        assert.strictEqual(nlRes.fields.b, undefined)
+
+        const parforSrc = [
+            'function f(s)',
+            'parfor k = ["a", "b"]',
+            '    v = s.(k);',
+            'end',
+            'end'
+        ].join('\n')
+        const wsPar = makeWorkspace()
+        const parUri = wsPar.addFile('/repo/par.m', parforSrc)
+        const parRes = await wsPar.queryShape(parUri, findPos(parforSrc, 's', 0))
+        assert.strictEqual(parRes.consumedStatus, 'partial')
+        assert.ok(parRes.unresolvedCandidates.some(u => u.kind === 'dynamic_field_access'))
+    })
+
+    it('enforces shallow 1-level struct_merge semantics, merge-local consumption, and strict matcher rejections', async () => {
+        const src = [
+            'function out = testShallow()',
+            'dst = struct(\'shared\', struct(\'fromDst\', 1));',
+            'src = struct(\'shared\', struct(\'fromSrc\', 2), \'onlySrc\', 3);',
+            'out = fillMissing(dst, src);',
+            'end',
+            'function dst = fillMissing(dst, src)',
+            'fn = fieldnames(src);',
+            'for fi = 1:numel(fn)',
+            '    if ~isfield(dst, fn{fi})',
+            '        dst.(fn{fi}) = src.(fn{fi});',
+            '    end',
+            'end',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/testShallow.m', src)
+        const outRes = await ws.queryShape(uri, findPos(src, 'out', 0))
+        assert.strictEqual(outRes.status, 'complete', `Expected complete: ${outRes.reason}`)
+        // Shallow 1-level: `dst.shared` wins whole-value; `src.shared.fromSrc` MUST NOT leak into `out.shared`!
+        assert.strictEqual(outRes.fields.shared.produced, 'always')
+        assert.ok(outRes.fields.shared.children.fromDst != null)
+        assert.strictEqual(outRes.fields.shared.children.fromSrc, undefined)
+        assert.strictEqual(outRes.fields.onlySrc.produced, 'always')
+
+        // Merge-local consumption on `src`: `onlySrc` is read optionally (guarded by `fieldnames(src)`), `shared` is NOT read from src (always in dst)!
+        const srcRes = await ws.queryShape(uri, findPos(src, 'src', 0))
+        assert.strictEqual(srcRes.status, 'complete', `Expected complete: ${srcRes.reason}`)
+        assert.strictEqual(srcRes.fields.onlySrc.consumed, 'optional')
+        assert.strictEqual(srcRes.fields.onlySrc.readerCount, 1)
+        assert.strictEqual(srcRes.fields.shared.consumed, 'never')
+
+        // Wildcard import disables struct_merge -> fails closed to partial!
+        const wcSrc = [
+            'function out = testWc()',
+            'import pkg.*',
+            'dst = struct(\'a\', 1);',
+            'src = struct(\'b\', 2);',
+            'fn = fieldnames(src);',
+            'for fi = 1:numel(fn)',
+            '    dst.(fn{fi}) = src.(fn{fi});',
+            'end',
+            'out = dst;',
+            'end'
+        ].join('\n')
+        const wsWc = makeWorkspace()
+        const wcUri = wsWc.addFile('/repo/testWc.m', wcSrc)
+        const wcRes = await wsWc.queryShape(wcUri, findPos(wcSrc, 'out', 0))
+        assert.strictEqual(wcRes.producedStatus, 'partial')
+    })
+
+    it('handles maxDepth rollup, empty struct(), projected scalar-leaf unsupported, cycle partial, and scoped anti-silent-exclusion', async () => {
+        const src = [
+            'function [cfg, emptyS] = shapes()',
+            'cfg = struct();',
+            'cfg.a = struct(\'b\', struct(\'c\', 1));',
+            'v = cfg.a.b.c;',
+            'ok = isfield(cfg.a.b, \'c\');',
+            'emptyS = struct();',
+            'end',
+            'function unrelated(other)',
+            'z = other.unrelatedField;',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/shapes.m', src)
+
+        // maxDepth = 1 rolls up `cfg.a.b.c` onto `cfg.a` with truncatedByDepth=true, consumed='required', hasExistenceCheck=true
+        const d1 = await ws.queryShape(uri, findPos(src, 'cfg', 0), 1)
+        assert.strictEqual(d1.status, 'complete', `Unexpected partial: ${d1.reason}`)
+        assert.strictEqual(d1.truncatedByDepth, true)
+        assert.strictEqual(d1.fields.a.truncatedByDepth, true)
+        assert.strictEqual(d1.fields.a.consumed, 'required')
+        assert.strictEqual(d1.fields.a.hasExistenceCheck, true)
+        assert.strictEqual(d1.fieldCount, 1)
+        // Unrelated `other.unrelatedField` does NOT contaminate isolated `cfg`!
+        assert.strictEqual(d1.unresolvedCandidates.length, 0)
+
+        // Empty struct() -> complete with fields: {} and fieldCount: 0
+        const emptyRes = await ws.queryShape(uri, findPos(src, 'emptyS', 0))
+        assert.strictEqual(emptyRes.status, 'complete')
+        assert.strictEqual(emptyRes.fieldCount, 0)
+        assert.deepStrictEqual(emptyRes.fields, {})
+
+        // Projected scalar leaf `cfg.a.b.c` -> unsupported!
+        const leafStart = findPos(src, 'cfg.a.b.c', 0)
+        const leafRes = await ws.queryShape(uri, Position.create(leafStart.line, leafStart.character + 'cfg.a.b.'.length))
+        assert.strictEqual(leafRes.status, 'unsupported')
+
+        // Recursive function cycle -> partial with recursive_cycle (no stack overflow!)
+        const cycSrc = [
+            'function s = rec(n)',
+            's = struct(\'leaf\', 1);',
+            'if n > 0',
+            '    s.next = rec(n - 1);',
+            'end',
+            'end'
+        ].join('\n')
+        const wsCyc = makeWorkspace()
+        const cycUri = wsCyc.addFile('/repo/rec.m', cycSrc)
+        const cycRes = await wsCyc.queryShape(cycUri, findPos(cycSrc, 's', 0))
+        assert.strictEqual(cycRes.producedStatus, 'partial')
+        assert.ok(cycRes.unresolvedCandidates.some(u => u.kind === 'recursive_cycle'))
+    })
+
+    it('reconstructs jam-da-shaped cross-file contract cleanly (iqScenarioConfig -> normalizeSpec -> generateJammerBatch)', async () => {
+        const cfgSrc = [
+            'function cfg = iqScenarioConfig(profile)',
+            'cfg = struct();',
+            'cfg.waveform = struct(\'nSymbols\', 200, \'rrcBeta\', 0.25);',
+            'cfg.analysis = struct(\'blocksPerGroup\', 64, \'jammedBlockFraction\', 0.5);',
+            'cfg.jammer = struct();',
+            'cfg.jammer.tone = struct(\'toneFreq\', 0.11);',
+            'if profile == "targeted"',
+            '    cfg.jammer.tone.toneFreqJitterCyclesPerSample = 0.0625;',
+            '    cfg.jammer.broadband = struct(\'bandShiftMax\', 0.0625);',
+            'end',
+            'end'
+        ].join('\n')
+        const normSrc = [
+            'function out = normalizeSpec(cfg, spec)',
+            'if ~isfield(cfg, \'analysis\') || ~isfield(cfg, \'jammer\')',
+            '    error(\'invalid\');',
+            'end',
+            'out = struct();',
+            'out.snrDb = resolveAxis(spec, ["snrDb", "snr"]);',
+            'out.isJammed = spec.isJammed;',
+            'jammer = struct(\'type\', "tone");',
+            'jammer = copyConfiguredKnobs(jammer, cfg.jammer, \'tone\');',
+            'out.jammer = jammer;',
+            'out.groupIndex = resolveGroupIndex(spec);',
+            'end',
+            'function v = resolveAxis(spec, candidates)',
+            'v = 0;',
+            'for cand = candidates',
+            '    f = char(cand);',
+            '    if isfield(spec, f)',
+            '        v = spec.(f);',
+            '        break',
+            '    end',
+            'end',
+            'end',
+            'function dst = copyConfiguredKnobs(dst, cfgJammer, fieldName)',
+            'if isfield(cfgJammer, fieldName)',
+            '    src = cfgJammer.(fieldName);',
+            '    dst = copyKnobs(dst, src);',
+            'end',
+            'end',
+            'function dst = copyKnobs(dst, src)',
+            'fn = fieldnames(src);',
+            'for fi = 1:numel(fn)',
+            '    if ~isfield(dst, fn{fi})',
+            '        dst.(fn{fi}) = src.(fn{fi});',
+            '    end',
+            'end',
+            'end',
+            'function g = resolveGroupIndex(spec)',
+            'if ~isfield(spec, \'groupIndex\')',
+            '    g = NaN;',
+            '    return',
+            'end',
+            'g = spec.groupIndex;',
+            'end'
+        ].join('\n')
+        const jammerSrc = [
+            'function y = generateJammerBatch(jammerCfg)',
+            'if isfield(jammerCfg, \'toneFreqJitterCyclesPerSample\')',
+            '    y = jammerCfg.toneFreqJitterCyclesPerSample;',
+            'else',
+            '    y = jammerCfg.toneFreq;',
+            'end',
+            'end'
+        ].join('\n')
+        const driverSrc = [
+            'function scenario = driver(profile)',
+            'cfg = iqScenarioConfig(profile);',
+            'spec = struct(\'snrDb\', 5, \'isJammed\', true);',
+            'norm = normalizeSpec(cfg, spec);',
+            'y = generateJammerBatch(norm.jammer);',
+            'scenario = struct();',
+            'scenario.y = y;',
+            'scenario.jammer = norm.jammer;',
+            'end'
+        ].join('\n')
+
+        const ws = makeWorkspace({
+            pathMap: {
+                iqScenarioConfig: '/repo/iqScenarioConfig.m',
+                normalizeSpec: '/repo/normalizeSpec.m',
+                generateJammerBatch: '/repo/generateJammerBatch.m'
+            }
+        })
+        const cfgUri = ws.addFile('/repo/iqScenarioConfig.m', cfgSrc)
+        const normUri = ws.addFile('/repo/normalizeSpec.m', normSrc)
+        const jammerUri = ws.addFile('/repo/generateJammerBatch.m', jammerSrc)
+        ws.addFile('/repo/driver.m', driverSrc)
+
+        // 1. Shape of `cfg` in iqScenarioConfig.m -> complete!
+        const cfgShape = await ws.queryShape(cfgUri, findPos(cfgSrc, 'cfg', 0))
+        assert.strictEqual(cfgShape.status, 'complete', `Expected complete cfgShape: ${cfgShape.reason}`)
+        assert.strictEqual(cfgShape.fields.waveform.produced, 'always')
+        assert.strictEqual(cfgShape.fields.jammer.children.tone.produced, 'always')
+        assert.strictEqual(cfgShape.fields.jammer.children.tone.children.toneFreqJitterCyclesPerSample.produced, 'conditional')
+        assert.strictEqual(cfgShape.fields.jammer.children.broadband.produced, 'conditional')
+        assert.strictEqual(cfgShape.fields.analysis.consumed, 'required')
+        assert.strictEqual(cfgShape.fields.jammer.consumed, 'required')
+
+        // 2. Shape of `spec` in normalizeSpec.m -> complete!
+        const specShape = await ws.queryShape(normUri, findPos(normSrc, 'spec', 0))
+        assert.strictEqual(specShape.status, 'complete', `Expected complete specShape: ${specShape.reason}`)
+        assert.strictEqual(specShape.fields.isJammed.consumed, 'required')
+        assert.strictEqual(specShape.fields.snrDb.consumed, 'optional')
+        assert.strictEqual(specShape.fields.snr.consumed, 'optional')
+        assert.strictEqual(specShape.fields.groupIndex.consumed, 'optional')
+
+        // 3. Wave 9a `findFieldPathUsages` on `toneFreqJitterCyclesPerSample` reaches generateJammerBatch cleanly!
+        const fieldRes = await ws.query(cfgUri, findPos(cfgSrc, 'toneFreqJitterCyclesPerSample', 0))
+        assert.strictEqual(fieldRes.status, 'complete', `Expected complete fieldRes: ${fieldRes.reason}`)
+        assert.ok(fieldRes.readers.items.some(r => r.uri === jammerUri))
+    })
+
+    it('primary key-list helper specialization does not leak unspecialized dynamic taint back to specialized callers', async () => {
+        const helperSrc = [
+            'function dst = copySelected(dst, src, keys)',
+            '    for k = keys',
+            '        key = char(k);',
+            '        if isfield(src, key)',
+            '            dst.(key) = src.(key);',
+            '        end',
+            '    end',
+            'end'
+        ].join('\n')
+        const mainSrc = [
+            'function out = main()',
+            '    s = struct(\'freq\', 0.1, \'jitter\', 0.02);',
+            '    d = struct();',
+            '    d = copySelected(d, s, ["freq", "jitter"]);',
+            '    out = d.freq;',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace({
+            pathMap: { copySelected: '/repo/copySelected.m' }
+        })
+        const helperUri = ws.addFile('/repo/copySelected.m', helperSrc)
+        const mainUri = ws.addFile('/repo/main.m', mainSrc)
+
+        // Specialized caller stays complete with zero dynamic leak
+        const sShape = await ws.queryShape(mainUri, findPos(mainSrc, 's', 0))
+        assert.strictEqual(sShape.status, 'complete', `Expected complete specialized caller: ${sShape.reason}`)
+        assert.strictEqual(sShape.fields.freq.consumed, 'optional')
+        assert.strictEqual(sShape.fields.freq.hasExistenceCheck, true)
+        assert.strictEqual(sShape.fields.jitter.consumed, 'optional')
+
+        // Querying directly inside the primary helper itself still fails closed to partial
+        const helperShape = await ws.queryShape(helperUri, findPos(helperSrc, 'src', 0))
+        assert.strictEqual(helperShape.status, 'partial')
+        assert.strictEqual(helperShape.consumedStatus, 'partial')
+    })
+
+    it('H1 & H2: bounds shared exponential DAG materialization and handles growing-prefix aggregate/persistent cycles without stack overflow', async () => {
+        // H1: 10-way branching depth-8 shared DAG (10^8 logical paths!) + branch join
+        const dagLines = ['function out = buildDag(flag)', 'q0 = struct();']
+        for (let d = 1; d <= 8; d++) {
+            const p = `q${d - 1}`
+            dagLines.push(
+                `q${d} = struct('a',{${p}},'b',{${p}},'c',{${p}},'d',{${p}},'e',{${p}},'f',{${p}},'g',{${p}},'h',{${p}},'i',{${p}},'j',{${p}});`
+            )
+        }
+        dagLines.push('if flag', '    out = q8;', 'else', '    out = q7;', 'end', 'end')
+        const dagSrc = dagLines.join('\n')
+        const wsDag = makeWorkspace()
+        const dagUri = wsDag.addFile('/repo/buildDag.m', dagSrc)
+        const t0 = Date.now()
+        const dagRes = await wsDag.queryShape(dagUri, findPos(dagSrc, 'out', 0), 8)
+        assert.ok(Date.now() - t0 < 5000, 'Bounded DAG materialization took unexpectedly long')
+        assert.strictEqual(dagRes.status, 'partial')
+        assert.strictEqual(dagRes.producedStatus, 'partial')
+        assert.ok(dagRes.fieldCount <= 500)
+
+        // H2a: growing-prefix aggregate cycle via wrap(x) -> c={x}; y=c{1}
+        const aggCycSrc = [
+            'function z = entry()',
+            'a = wrap(struct(\'child\', struct(\'foo\', 1)));',
+            'b = wrap(a.child);',
+            'z = b.foo;',
+            'end',
+            'function y = wrap(x)',
+            'c = {x};',
+            'y = c{1};',
+            'end'
+        ].join('\n')
+        const wsAgg = makeWorkspace()
+        const aggUri = wsAgg.addFile('/repo/aggCyc.m', aggCycSrc)
+        const aggRes = await wsAgg.queryShape(aggUri, findPos(aggCycSrc, 'b', 0))
+        assert.strictEqual(aggRes.producedStatus, 'partial')
+        assert.strictEqual(aggRes.fields.foo.consumed, 'required')
+
+        // H2b: mutated persistent arg-dependent growing-prefix merge cycle does not stack-overflow
+        const persCycSrc = [
+            'function out = entry()',
+            'a = cacheWrap(struct(\'child\', struct(\'leaf\', 1)));',
+            'b = cacheWrap(a.child);',
+            'dst = struct(\'k\', 1);',
+            'fn = fieldnames(b);',
+            'for fi = 1:numel(fn)',
+            '    dst.(fn{fi}) = b.(fn{fi});',
+            'end',
+            'out = dst;',
+            'end',
+            'function y = cacheWrap(x)',
+            'persistent p',
+            'if isempty(p)',
+            '    p = x;',
+            'end',
+            'y = p;',
+            'end'
+        ].join('\n')
+        const wsPers = makeWorkspace()
+        const persUri = wsPers.addFile('/repo/persCyc.m', persCycSrc)
+        const persRes = await wsPers.queryShape(persUri, findPos(persCycSrc, 'out', 0))
+        assert.strictEqual(persRes.producedStatus, 'partial')
+        assert.strictEqual(persRes.fields.k.produced, 'always')
+    })
+
+    it('H3: caps nested static string-array loop unrolling with an aggregate budget and falls back with loop_carried_taint', async () => {
+        const keys32 = Array.from({ length: 32 }, (_, i) => `"k${i}"`).join(', ')
+        const src = [
+            'function s = nestedUnroll()',
+            's = struct(\'seed\', 1);',
+            `for k1 = [${keys32}]`,
+            `    for k2 = [${keys32}]`,
+            `        for k3 = [${keys32}]`,
+            `            for k4 = [${keys32}]`,
+            `                for k5 = [${keys32}]`,
+            '                    s.(k5) = 1;',
+            '                end',
+            '            end',
+            '        end',
+            '    end',
+            'end',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/nestedUnroll.m', src)
+        const t0 = Date.now()
+        const res = await ws.queryShape(uri, findPos(src, 's', 0))
+        assert.ok(Date.now() - t0 < 5000, 'Nested unrolling budget exceeded expected runtime')
+        assert.strictEqual(res.status, 'partial')
+        assert.ok(res.unresolvedCandidates.some(u => u.kind === 'loop_carried_taint'))
+    })
+
+    it('H5 & H6: preserves nested branch_join identity/taints and correlates killedMask with unconditionalReach in both adjacency orders', async () => {
+        // H5a: nested-join identity (`tmp = s` at first join still reaches `y = s.a` after second `if`)
+        const joinIdSrc = [
+            'function y = joinId(c1, c2)',
+            's = struct(\'a\', 1);',
+            'if c1',
+            '    s.a = 2;',
+            'end',
+            'tmp = s;',
+            'if c2',
+            '    s = struct(\'a\', 3);',
+            'end',
+            'y = s.a;',
+            'end'
+        ].join('\n')
+        const wsJ = makeWorkspace()
+        const jUri = wsJ.addFile('/repo/joinId.m', joinIdSrc)
+        const jRes = await wsJ.queryShape(jUri, findPos(joinIdSrc, 's', 2))
+        assert.strictEqual(jRes.status, 'complete', `Unexpected partial: ${jRes.reason}`)
+        assert.notStrictEqual(jRes.fields.a.consumed, 'never')
+
+        // H5b: try_catch_ambiguous attached to catchEntry join survives subsequent `if` join
+        const taintJoinSrc = [
+            'function out = tryJoin(flag)',
+            's = struct(\'a\', 1);',
+            'try',
+            '    s.a = 2;',
+            '    s.b = 3;',
+            'catch',
+            '    if flag',
+            '        s = struct(\'c\', 4);',
+            '    end',
+            '    out = s;',
+            '    return',
+            'end',
+            'out = s;',
+            'end'
+        ].join('\n')
+        const wsT = makeWorkspace()
+        const tUri = wsT.addFile('/repo/tryJoin.m', taintJoinSrc)
+        const tRes = await wsT.queryShape(tUri, findPos(taintJoinSrc, 'out', 0))
+        assert.strictEqual(tRes.producedStatus, 'partial')
+        assert.ok(tRes.unresolvedCandidates.some(u => u.kind === 'try_catch_ambiguous'))
+
+        // H6: correlated killedMask + uncondMask in BOTH call orders
+        const h6OrderA = [
+            'function demo(flag)',
+            's = struct(\'x\', 1);',
+            't = s;',
+            't.x = 2;',
+            'readIt(t);',
+            'if flag',
+            '    readIt(s);',
+            'end',
+            'end',
+            'function v = readIt(p)',
+            'v = p.x;',
+            'end'
+        ].join('\n')
+        const h6OrderB = [
+            'function demo(flag)',
+            's = struct(\'x\', 1);',
+            'if flag',
+            '    readIt(s);',
+            'end',
+            't = s;',
+            't.x = 2;',
+            'readIt(t);',
+            'end',
+            'function v = readIt(p)',
+            'v = p.x;',
+            'end'
+        ].join('\n')
+        for (const [label, code] of [['A', h6OrderA], ['B', h6OrderB]] as const) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile(`/repo/h6_${label}.m`, code)
+            const res = await ws.queryShape(uri, findPos(code, 's', 0))
+            assert.strictEqual(res.status, 'complete', `H6 order ${label}: ${res.reason}`)
+            assert.strictEqual(res.fields.x.consumed, 'optional', `H6 order ${label} falsely invented required read`)
+        }
+    })
+
+    it('H7, H8A/B/C, H9: preserves order-independent symbolic merge projections, formal/output bridges, and cloned producer taints', async () => {
+        // H7: caller order independence for symbolic merge projection
+        const pickHelper = [
+            'function out = pick(d)',
+            'defs = struct(\'x\', 0);',
+            'fn = fieldnames(defs);',
+            'for fi = 1:numel(fn)',
+            '    if ~isfield(d, fn{fi})',
+            '        d.(fn{fi}) = defs.(fn{fi});',
+            '    end',
+            'end',
+            'out = d.x;',
+            'end'
+        ].join('\n')
+        const callerAB = [
+            'function z = entry()',
+            'a = pick(struct());',
+            'b = pick(struct(\'x\', struct(\'leaf\', 1)));',
+            'z = b.leaf;',
+            'end'
+        ].join('\n')
+        const callerBA = [
+            'function z = entry()',
+            'b = pick(struct(\'x\', struct(\'leaf\', 1)));',
+            'a = pick(struct());',
+            'z = b.leaf;',
+            'end'
+        ].join('\n')
+        for (const [label, cSrc] of [['AB', callerAB], ['BA', callerBA]] as const) {
+            const ws = makeWorkspace({ pathMap: { pick: '/repo/pick.m' } })
+            ws.addFile('/repo/pick.m', pickHelper)
+            const cUri = ws.addFile(`/repo/entry_${label}.m`, cSrc)
+            const res = await ws.queryShape(cUri, findPos(cSrc, 'b', 0))
+            assert.strictEqual(res.status, 'complete', `H7 ${label}: ${res.reason}`)
+            assert.strictEqual(res.fields.leaf.produced, 'always')
+            assert.strictEqual(res.fields.leaf.consumed, 'required')
+        }
+
+        // H8A: mixed specialized + ordinary calls on primary helper preserve formal producer completeness while isolating specialized caller
+        const pickPrimSrc = [
+            'function [v, f] = pickPrim(s, k)',
+            'f = s.fixed;',
+            'v = s.(k);',
+            'end'
+        ].join('\n')
+        const mixCallerSrc = [
+            'function out = mixEntry(dynK)',
+            's1 = struct(\'fixed\', 1, \'specOnly\', 2);',
+            's2 = struct(\'fixed\', 3, \'dynOnly\', 4);',
+            '[v1, f1] = pickPrim(s1, \'specOnly\');',
+            '[v2, f2] = pickPrim(s2, dynK);',
+            'out = v1 + f1 + v2 + f2;',
+            'end'
+        ].join('\n')
+        const ws8A = makeWorkspace({ pathMap: { pickPrim: '/repo/pickPrim.m' } })
+        const pUri = ws8A.addFile('/repo/pickPrim.m', pickPrimSrc)
+        const mUri = ws8A.addFile('/repo/mixEntry.m', mixCallerSrc)
+        const formalRes = await ws8A.queryShape(pUri, findPos(pickPrimSrc, 's', 0))
+        assert.strictEqual(formalRes.producedStatus, 'complete', `H8A formal producedStatus: ${formalRes.reason}`)
+        assert.strictEqual(formalRes.fields.fixed.produced, 'always')
+        assert.strictEqual(formalRes.fields.specOnly.produced, 'conditional')
+        assert.strictEqual(formalRes.fields.dynOnly.produced, 'conditional')
+        const specCallerRes = await ws8A.queryShape(mUri, findPos(mixCallerSrc, 's1', 0))
+        assert.strictEqual(specCallerRes.status, 'complete', `H8A specialized caller leaked taint: ${specCallerRes.reason}`)
+        assert.strictEqual(specCallerRes.fields.fixed.consumed, 'required')
+        assert.strictEqual(specCallerRes.fields.specOnly.consumed, 'required')
+        // Static Wave 9a query on `s.fixed` inside primary helper sees BOTH callers
+        const fixedFieldRes = await ws8A.query(pUri, findPos(pickPrimSrc, 'fixed', 0))
+        assert.strictEqual(fixedFieldRes.producers.status, 'complete')
+        assert.strictEqual(fixedFieldRes.producers.items.length, 2)
+
+        // H8B: parameter-dependent output query inside `wrap` sees caller consumption while keeping distinct callers isolated
+        const wrapSrc = [
+            'function out = wrap(s)',
+            'out = struct();',
+            'out.cfg = s;',
+            'end'
+        ].join('\n')
+        const wrapSingleCaller = [
+            'function y = main()',
+            's = struct(\'a\', 1);',
+            'q = wrap(s);',
+            'y = q.cfg.a;',
+            'end'
+        ].join('\n')
+        const ws8B1 = makeWorkspace({ pathMap: { wrap: '/repo/wrap.m' } })
+        const wUri1 = ws8B1.addFile('/repo/wrap.m', wrapSrc)
+        ws8B1.addFile('/repo/main.m', wrapSingleCaller)
+        const outRes1 = await ws8B1.queryShape(wUri1, findPos(wrapSrc, 'out', 0))
+        assert.strictEqual(outRes1.status, 'complete', `H8B single caller: ${outRes1.reason}`)
+        assert.strictEqual(outRes1.fields.cfg.children.a.consumed, 'required')
+
+        const wrapTwoCallers = [
+            'function y = main()',
+            's1 = struct(\'a\', 1);',
+            's2 = struct(\'a\', 2);',
+            'q1 = wrap(s1);',
+            'q2 = wrap(s2);',
+            'y = q2.cfg.a;',
+            'end'
+        ].join('\n')
+        const ws8B2 = makeWorkspace({ pathMap: { wrap: '/repo/wrap.m' } })
+        const wUri2 = ws8B2.addFile('/repo/wrap.m', wrapSrc)
+        const cUri2 = ws8B2.addFile('/repo/main.m', wrapTwoCallers)
+        const s1Res = await ws8B2.queryShape(cUri2, findPos(wrapTwoCallers, 's1', 0))
+        assert.strictEqual(s1Res.status, 'complete')
+        assert.strictEqual(s1Res.fields.a.consumed, 'never', 'Caller 1 must stay isolated from Caller 2')
+        const outRes2 = await ws8B2.queryShape(wUri2, findPos(wrapSrc, 'out', 0))
+        assert.strictEqual(outRes2.fields.cfg.children.a.consumed, 'optional')
+
+        // H8C: formal `src` inside `fillMissing` observes merge-local optional read even when instantiated
+        const fillSrc = [
+            'function out = testShallow()',
+            'dst = struct(\'shared\', 1);',
+            'src = struct(\'shared\', 2, \'onlySrc\', 3);',
+            'out = fillMissing(dst, src);',
+            'end',
+            'function dst = fillMissing(dst, src)',
+            'fn = fieldnames(src);',
+            'for fi = 1:numel(fn)',
+            '    if ~isfield(dst, fn{fi})',
+            '        dst.(fn{fi}) = src.(fn{fi});',
+            '    end',
+            'end',
+            'end'
+        ].join('\n')
+        const ws8C = makeWorkspace()
+        const f8CUri = ws8C.addFile('/repo/fillFormal.m', fillSrc)
+        const formalSrcPos = findPos(fillSrc, 'src)', 0)
+        const formalSrcRes = await ws8C.queryShape(f8CUri, formalSrcPos)
+        assert.strictEqual(formalSrcRes.status, 'complete', `H8C formal src: ${formalSrcRes.reason}`)
+        assert.strictEqual(formalSrcRes.fields.onlySrc.consumed, 'optional')
+        assert.strictEqual(formalSrcRes.fields.onlySrc.readerCount, 1)
+
+        // H9: cloned struct literal preserves producer dynamic-key taint at caller
+        const dynLitSrc = [
+            'function out = wrapDyn(s)',
+            'key = \'extra\';',
+            'out = struct(\'payload\', {s}, key, 1);',
+            'end',
+            'function r = main()',
+            'r = wrapDyn(struct(\'x\', 1));',
+            'end'
+        ].join('\n')
+        const ws9 = makeWorkspace()
+        const w9Uri = ws9.addFile('/repo/wrapDyn.m', dynLitSrc)
+        const r9Res = await ws9.queryShape(w9Uri, findPos(dynLitSrc, 'r = wrapDyn', 0))
+        assert.strictEqual(r9Res.producedStatus, 'partial')
+        assert.ok(r9Res.unresolvedCandidates.some(u => u.kind === 'dynamic_field_access'))
+    })
+
+    it('H10, H11, H12: handles conditional break/continue, disjoint dynamic writes, and shallow merge fallback/ownership/shadowing', async () => {
+        // H10a: conditional continue & break inside unrolled loop keep subsequent read optional
+        const h10Src = [
+            'function out = loopExits(s, flag)',
+            'for k = ["a", "b"]',
+            '    if ~isfield(s, k)',
+            '        continue',
+            '    end',
+            '    v = s.(k);',
+            'end',
+            'for k2 = ["c", "d"]',
+            '    if flag',
+            '        break',
+            '    end',
+            '    w = s.(k2);',
+            'end',
+            'out = struct();',
+            'for i = 1:3',
+            '    out = struct(\'fromCont\', 1);',
+            '    continue',
+            'end',
+            'end'
+        ].join('\n')
+        const ws10 = makeWorkspace()
+        const u10 = ws10.addFile('/repo/loopExits.m', h10Src)
+        const s10Pos = findPos(h10Src, '(s, flag)', 0)
+        const s10Res = await ws10.queryShape(u10, Position.create(s10Pos.line, s10Pos.character + 1))
+        assert.strictEqual(s10Res.fields.a.consumed, 'optional')
+        assert.strictEqual(s10Res.fields.b.consumed, 'optional')
+        assert.strictEqual(s10Res.fields.c.consumed, 'optional')
+        assert.strictEqual(s10Res.fields.d.consumed, 'optional')
+        const out10Res = await ws10.queryShape(u10, findPos(h10Src, 'out', 0))
+        assert.strictEqual(out10Res.status, 'complete', `H10 final-iter continue: ${out10Res.reason}`)
+        assert.strictEqual(out10Res.fields.fromCont.produced, 'conditional')
+
+        // H11: disjoint dynamic write `s.other.(k) = 2` does not drop `y = s.good.x` or contaminate `s.good`
+        const h11Src = [
+            'function y = disjointDyn(k)',
+            's = struct(\'other\', struct());',
+            's.good = struct(\'x\', 1);',
+            's.other.(k) = 2;',
+            'y = s.good.x;',
+            'end'
+        ].join('\n')
+        const ws11 = makeWorkspace()
+        const u11 = ws11.addFile('/repo/disjointDyn.m', h11Src)
+        const goodShape = await ws11.queryShape(u11, findPos(h11Src, 'good', 0))
+        assert.strictEqual(goodShape.status, 'complete', `H11 good shape: ${goodShape.reason}`)
+        assert.strictEqual(goodShape.fields.x.produced, 'always')
+        assert.strictEqual(goodShape.fields.x.consumed, 'required')
+        assert.strictEqual(goodShape.unresolvedCandidates.length, 0)
+        const goodField = await ws11.query(u11, findPos(h11Src, 'x', 0))
+        assert.strictEqual(goodField.status, 'complete', `H11 Wave 9a: ${goodField.reason}`)
+        assert.strictEqual(goodField.readers.items.length, 1)
+
+        // H12a: unknown primary in overwrite merge preserves guaranteed fallback field `mustStay`
+        const h12aSrc = [
+            'function dst = overwriteUnknown(src)',
+            'dst = struct(\'mustStay\', 1);',
+            'fn = fieldnames(src);',
+            'for fi = 1:numel(fn)',
+            '    dst.(fn{fi}) = src.(fn{fi});',
+            'end',
+            'end'
+        ].join('\n')
+        const ws12a = makeWorkspace()
+        const u12a = ws12a.addFile('/repo/overwriteUnknown.m', h12aSrc)
+        const res12a = await ws12a.queryShape(u12a, findPos(h12aSrc, 'dst', 0))
+        assert.strictEqual(res12a.producedStatus, 'partial')
+        assert.ok(res12a.fields.mustStay != null, 'mustStay was dropped under unknown primary merge')
+        assert.strictEqual(res12a.fields.mustStay.produced, 'always')
+        assert.strictEqual(res12a.fields.mustStay.status, 'partial')
+
+        // H12b & H12c: overwrite key ownership (`src` does not inherit `dst.own`) + root conditional shadowing
+        const h12bcSrc = [
+            'function [y, z] = mergeOwnership(flag)',
+            'src = struct(\'new\', 2);',
+            'dst = struct(\'own\', 1);',
+            'fn = fieldnames(src);',
+            'for fi = 1:numel(fn)',
+            '    dst.(fn{fi}) = src.(fn{fi});',
+            'end',
+            'y = dst.own;',
+            'z = dst.new;',
+            'src2 = struct(\'k\', 1);',
+            'dst2 = struct();',
+            'if flag',
+            '    dst2.k = 9;',
+            'end',
+            'fn2 = fieldnames(src2);',
+            'for fi2 = 1:numel(fn2)',
+            '    if ~isfield(dst2, fn2{fi2})',
+            '        dst2.(fn2{fi2}) = src2.(fn2{fi2});',
+            '    end',
+            'end',
+            'w = dst2.k;',
+            'end'
+        ].join('\n')
+        const ws12bc = makeWorkspace()
+        const u12bc = ws12bc.addFile('/repo/mergeOwnership.m', h12bcSrc)
+        const srcShape = await ws12bc.queryShape(u12bc, findPos(h12bcSrc, 'src', 0))
+        assert.strictEqual(srcShape.status, 'complete', `H12b src: ${srcShape.reason}`)
+        assert.strictEqual(srcShape.fields.own, undefined, 'dst.own must not leak onto src')
+        assert.strictEqual(srcShape.fields.new.consumed, 'required')
+        const src2Shape = await ws12bc.queryShape(u12bc, findPos(h12bcSrc, 'src2', 0))
+        assert.strictEqual(src2Shape.status, 'complete', `H12c src2: ${src2Shape.reason}`)
+        assert.strictEqual(src2Shape.fields.k.consumed, 'optional', 'Conditionally shadowed key must be optional, not required')
+    })
+
+    it('M1, M2, M4, M5, M6, M7, M8, M12: validates invalid field probes, aliased memo contexts, builtin shadowing, direct/repeated cursors, dynamic rmfield/overwrite cleanup, single &/| and throwing loops, unknown merge anti-exclusion, and excluded targets', async () => {
+        // M1: legal empty and __proto__ isfield probes + Object.prototype field names serialize cleanly with exact fieldCount
+        const m1Src = [
+            'function s = probes()',
+            's = struct(\'a\', 1, \'constructor\', 2, \'toString\', 3);',
+            't1 = isfield(s, "");',
+            't2 = isfield(s, \'__proto__\');',
+            'end'
+        ].join('\n')
+        const wsM1 = makeWorkspace()
+        const uM1 = wsM1.addFile('/repo/probes.m', m1Src)
+        const rM1 = await wsM1.queryShape(uM1, findPos(m1Src, 's', 0))
+        assert.strictEqual(rM1.status, 'complete', `M1: ${rM1.reason}`)
+        const serializedM1 = JSON.parse(JSON.stringify(rM1))
+        assert.strictEqual(serializedM1.fieldCount, Object.keys(serializedM1.fields).length)
+        assert.strictEqual(serializedM1.fields[''], undefined)
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(serializedM1.fields, '__proto__'), false)
+        assert.strictEqual(serializedM1.fields.constructor.produced, 'always')
+        assert.strictEqual(serializedM1.fields.toString.produced, 'always')
+
+        // M2: aliased out.a = t; out.b = t expands distinct descendant consumption contexts in BOTH orders
+        const makeM2 = (swap: boolean) => [
+            'function out = aliasCtx(p)',
+            't = struct();',
+            't.u = p;',
+            't.v = struct(\'x\', 1);',
+            'out = struct();',
+            swap ? 'out.b = t;' : 'out.a = t;',
+            swap ? 'out.a = t;' : 'out.b = t;',
+            'x = out.a.v.x;',
+            'y = out.b.u.y;',
+            'end'
+        ].join('\n')
+        for (const swap of [false, true]) {
+            const code = makeM2(swap)
+            const ws = makeWorkspace()
+            const uri = ws.addFile(`/repo/m2_${swap ? 'ba' : 'ab'}.m`, code)
+            const res = await ws.queryShape(uri, findPos(code, 'out', 0))
+            assert.strictEqual(res.producedStatus, 'partial', `M2 swap=${swap} missed unbound p`)
+            assert.strictEqual(res.fields.b.children.u.status, 'partial')
+            assert.ok(res.unresolvedCandidates.some(u => u.kind === 'unbound_param'))
+        }
+
+        // M4: workspace private/length.m shadowing prevents canonical struct_merge collapse
+        const m4Src = [
+            'function dst = mergeShadow()',
+            'dst = struct(\'a\', 1);',
+            'src = struct(\'b\', 2);',
+            'fn = fieldnames(src);',
+            'for fi = 1:length(fn)',
+            '    dst.(fn{fi}) = src.(fn{fi});',
+            'end',
+            'end'
+        ].join('\n')
+        const shadowLenSrc = 'function n = length(x)\nn = 0;\nend\n'
+        const wsM4 = makeWorkspace({ pathMap: { length: '/repo/private/length.m' } })
+        wsM4.addFile('/repo/private/length.m', shadowLenSrc)
+        const uM4 = wsM4.addFile('/repo/mergeShadow.m', m4Src)
+        const rM4 = await wsM4.queryShape(uM4, findPos(m4Src, 'dst', 0))
+        assert.strictEqual(rM4.producedStatus, 'partial', 'Shadowed length must prevent canonical merge collapse')
+
+        // M5: direct loop literal cursor (`generateGroupBatch` pattern), repeated lexical cursor union, and reassigned formal rejection
+        const m5Src = [
+            'function demo(cfg)',
+            'for fieldName = ["waveform", "analysis"]',
+            '    name = char(fieldName);',
+            '    if ~isfield(cfg, name)',
+            '        error(\'missing\');',
+            '    end',
+            'end',
+            's = struct();',
+            's.left = struct(\'a\', 1);',
+            's.right = struct(\'b\', 1);',
+            'for k = ["left", "right"]',
+            '    item = s.(k);',
+            'end',
+            'end'
+        ].join('\n')
+        const wsM5 = makeWorkspace()
+        const uM5 = wsM5.addFile('/repo/m5.m', m5Src)
+        const directLitRes = await wsM5.query(uM5, findPos(m5Src, 'waveform', 0))
+        assert.notStrictEqual(directLitRes.status, 'unsupported', `M5 direct loop literal cursor failed: ${directLitRes.reason}`)
+        assert.strictEqual(directLitRes.query?.canonicalPath, 'waveform')
+        assert.ok(directLitRes.existenceChecks.items.length >= 1)
+        const itemShape = await wsM5.queryShape(uM5, findPos(m5Src, 'item', 0))
+        assert.strictEqual(itemShape.status, 'complete', `M5 repeated lexical cursor: ${itemShape.reason}`)
+        assert.strictEqual(itemShape.fields.a.produced, 'conditional')
+        assert.strictEqual(itemShape.fields.b.produced, 'conditional')
+
+        const m5ReassignSrc = [
+            'function main()',
+            's = struct(\'x\', 1);',
+            'v = badHelper(s, \'x\');',
+            'end',
+            'function v = badHelper(s, k)',
+            's = struct(\'x\', 99);',
+            'v = s.(k);',
+            'end'
+        ].join('\n')
+        const wsM5r = makeWorkspace()
+        const uM5r = wsM5r.addFile('/repo/m5r.m', m5ReassignSrc)
+        const badKeyCursor = await wsM5r.query(uM5r, findPos(m5ReassignSrc, '\'x\'', 1))
+        assert.strictEqual(badKeyCursor.status, 'unsupported')
+
+        // M6: dynamic rmfield downgrades always->conditional; exact overwrite clears stale truncatedByDepth and subtree uncertainty
+        const m6RmSrc = [
+            'function s = dynRm(k)',
+            's = struct(\'a\', 1, \'b\', 2);',
+            's = rmfield(s, k);',
+            'end'
+        ].join('\n')
+        const wsM6a = makeWorkspace()
+        const uM6a = wsM6a.addFile('/repo/dynRm.m', m6RmSrc)
+        const rM6a = await wsM6a.queryShape(uM6a, findPos(m6RmSrc, 's', 0))
+        assert.strictEqual(rM6a.producedStatus, 'partial')
+        assert.strictEqual(rM6a.fields.a.produced, 'conditional')
+        assert.strictEqual(rM6a.fields.a.status, 'partial')
+        assert.strictEqual(rM6a.fields.b.produced, 'conditional')
+
+        const m6OwSrc = [
+            'function s = overwriteClean(u)',
+            's = struct(\'a\', struct(\'b\', 1));',
+            's.c = u;',
+            's.a = 2;',
+            's.c = 3;',
+            'end'
+        ].join('\n')
+        const wsM6b = makeWorkspace()
+        const uM6b = wsM6b.addFile('/repo/overwriteClean.m', m6OwSrc)
+        const rM6b = await wsM6b.queryShape(uM6b, findPos(m6OwSrc, 's', 0), 1)
+        assert.strictEqual(rM6b.status, 'complete', `M6 overwrite should clear stale uncertainty/truncation: ${rM6b.reason}`)
+        assert.strictEqual(rM6b.truncatedByDepth, false)
+
+        // M7: single & / | short-circuiting in `if` + nonempty throwing literal-loop helper summary
+        const m7Src = [
+            'function checkGuard(s)',
+            'if isfield(s, \'optAnd\') & s.optAnd > 0',
+            '    v = s.optAnd;',
+            'end',
+            'if ~isfield(s, \'reqOr1\') | ~isfield(s, \'reqOr2\')',
+            '    alwaysFailLoop();',
+            'end',
+            'end',
+            'function alwaysFailLoop()',
+            'for k = ["a", "b"]',
+            '    error(\'boom\');',
+            'end',
+            'end'
+        ].join('\n')
+        const wsM7 = makeWorkspace()
+        const uM7 = wsM7.addFile('/repo/m7.m', m7Src)
+        const rM7 = await wsM7.queryShape(uM7, findPos(m7Src, 's', 0))
+        assert.strictEqual(rM7.fields.optAnd.consumed, 'optional')
+        assert.strictEqual(rM7.fields.reqOr1.consumed, 'required')
+        assert.strictEqual(rM7.fields.reqOr2.consumed, 'required')
+
+        // M8: unknown canonical merge in separate scope emits Wave 9a anti-exclusion unresolved candidate
+        const m8Src = [
+            'function y = main(x)',
+            'y = x.targetField;',
+            'end',
+            'function dst = unknownMerge(dst, src)',
+            'fn = fieldnames(src);',
+            'for fi = 1:numel(fn)',
+            '    dst.(fn{fi}) = src.(fn{fi});',
+            'end',
+            'end'
+        ].join('\n')
+        const wsM8 = makeWorkspace()
+        const uM8 = wsM8.addFile('/repo/m8.m', m8Src)
+        const rM8 = await wsM8.query(uM8, findPos(m8Src, 'targetField', 0))
+        assert.strictEqual(rM8.status, 'partial')
+        assert.ok(rM8.unresolvedCandidates.some(u => u.kind === 'fieldnames_introspection'))
+
+        // M12: excluded target file (absent from eligibleKeys) returns unsupported
+        const wsM12 = makeWorkspace()
+        const uM12 = wsM12.addFile('/repo/node_modules/excluded.m', 'function s = excluded()\ns = struct(\'a\', 1);\nend\n')
+        wsM12.eligibleKeys.delete(canonicalFileKey(uM12))
+        const rM12Shape = await wsM12.queryShape(uM12, findPos('function s = excluded()\ns = struct(\'a\', 1);\nend\n', 's', 0))
+        assert.strictEqual(rM12Shape.status, 'unsupported')
+        assert.ok((rM12Shape.reason ?? '').includes('excluded'))
     })
 })
