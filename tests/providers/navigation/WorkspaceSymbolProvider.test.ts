@@ -382,9 +382,9 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         assert.strictEqual(physFileRes.status, 'complete')
         assert.strictEqual(physFileRes.matchedRootIds.length, 1)
         const protoSym = physFileRes.symbols.find(s => s.id === physFileRes.matchedRootIds[0])!
-        assert.strictEqual(protoSym.role, 'prototype')
         assert.strictEqual(canonicalFileKey(protoSym.uri), canonicalFileKey(WIDGET_CLASS_URI))
         assert.strictEqual(protoSym.namePath, 'Widget/helper')
+        assert.strictEqual(protoSym.range.start.line, 14)
 
         // 3. Logical overview of @Widget/Widget.m (depth=1) projects external methods while preserving physical URIs/namePaths
         const logicalOverview = await provider.handleQuerySymbolsRequest({
@@ -398,11 +398,11 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         const byId = new Map(logicalOverview.symbols.map(s => [s.id, s]))
         const widgetRoot = byId.get(logicalOverview.matchedRootIds[0])!
         assert.strictEqual(widgetRoot.name, 'Widget')
-        const members = (widgetRoot.logicalMemberIds ?? []).map(id => byId.get(id)!)
+        const members = (widgetRoot.childIds ?? []).map(id => byId.get(id)!)
         const helperImpl = members.find(m => m.name === 'helper')!
-        assert.strictEqual(helperImpl.role, 'implementation')
         assert.strictEqual(canonicalFileKey(helperImpl.uri), canonicalFileKey(WIDGET_HELPER_URI))
         assert.strictEqual(helperImpl.namePath, 'helper')
+        assert.strictEqual(helperImpl.range.start.line, 0)
         const unprotoImpl = members.find(m => m.name === 'unprototyped')!
         assert.strictEqual(canonicalFileKey(unprotoImpl.uri), canonicalFileKey(WIDGET_UNPROTO_URI))
         assert.strictEqual(unprotoImpl.namePath, 'unprototyped')

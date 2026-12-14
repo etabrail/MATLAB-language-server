@@ -23,11 +23,6 @@ export interface SymbolPathSegment {
     readonly overloadIndex?: number
 }
 
-export interface SymbolQualifiedSegmentsWire {
-    readonly dotComponents: readonly string[]
-    readonly slashComponents: readonly string[]
-}
-
 export interface StructuredQualifiedSegments {
     readonly dotComponents: readonly SymbolPathSegment[]
     readonly slashComponents: readonly SymbolPathSegment[]
@@ -390,15 +385,6 @@ export function computeQualifiedSegmentsFromChain (
     }
 
     return undefined
-}
-
-export function toWireQualifiedSegments (
-    segments: StructuredQualifiedSegments
-): SymbolQualifiedSegmentsWire {
-    return {
-        dotComponents: segments.dotComponents.map(c => c.name),
-        slashComponents: segments.slashComponents.map(c => c.name)
-    }
 }
 
 export function formatQualifiedSegments (segments: StructuredQualifiedSegments): string {

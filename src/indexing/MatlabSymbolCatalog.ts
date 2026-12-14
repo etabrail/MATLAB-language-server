@@ -14,9 +14,7 @@ import {
     parseMatlabPathContext,
     PhysicalSymbolNode,
     StructuredQualifiedSegments,
-    SymbolPathSegment,
-    SymbolQualifiedSegmentsWire,
-    toWireQualifiedSegments
+    SymbolPathSegment
 } from './MatlabSymbolTree'
 import { dirnameNormalizedPath, toCanonicalFileUri, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
 
@@ -24,7 +22,7 @@ export type SymbolQueryCompletenessStatus = 'complete' | 'partial' | 'unsupporte
 export type SymbolQueryScopeKind = 'workspace' | 'directory' | 'file'
 export type SymbolQueryView = 'physical' | 'logical'
 export type SymbolMatchMode = 'exact' | 'suffix' | 'substring' | 'anchoredSubstring'
-export type SymbolDeclarationRole = 'definition' | 'prototype' | 'implementation'
+type SymbolDeclarationRole = 'definition' | 'prototype' | 'implementation'
 
 export type SymbolQueryScope =
     | { readonly kind: 'workspace' }
@@ -57,7 +55,6 @@ export interface SymbolQueryParams {
 
 export interface SymbolSourceRecord {
     readonly uri: string
-    readonly generation: number
     readonly lifecycleState: 'open' | 'closed'
     readonly openVersion?: number
     readonly rawByteSha256?: string
@@ -69,21 +66,12 @@ export interface CatalogSymbolRecord {
     readonly overloadIndex?: number
     readonly kind: SymbolKind
     readonly uri: string
-    readonly namePathSegments: readonly SymbolPathSegment[]
     readonly namePath: string
     readonly qualifiedName?: string
-    readonly qualifiedSegments?: SymbolQualifiedSegmentsWire
     readonly containerName: string
     readonly range: Range
     readonly selectionRange: Range
-    readonly role: SymbolDeclarationRole
-    readonly isPrivateFolder: boolean
-    readonly lexicalParentId?: string
-    readonly lexicalChildIds?: readonly string[]
-    readonly logicalOwnerId?: string
-    readonly logicalMemberIds?: readonly string[]
-    readonly implementationId?: string
-    readonly prototypeId?: string
+    readonly childIds?: readonly string[]
 }
 
 export interface SymbolQueryResult {
@@ -137,10 +125,13 @@ interface InternalCatalogRecord {
     readonly isPrivateFolder: boolean
     lexicalParentId?: string
     readonly allLexicalChildIds: string[]
-    logicalOwnerId?: string
     allLogicalMemberIds?: string[]
     implementationId?: string
-    prototypeId?: string
+}
+
+interface BfsQueueEntry {
+    readonly id: string
+    readonly remainingDepth: number
 }
 
 export function makeUnsupportedSymbolQueryResult (
@@ -416,7 +407,6 @@ export default class MatlabSymbolCatalog {
 
             sourcesByUri.set(codeInfo.uri, {
                 uri: codeInfo.uri,
-                generation: entry.generation,
                 lifecycleState: entry.lifecycleState,
                 ...(entry.lifecycleState === 'open' && entry.indexedOpenVersion != null
                     ? { openVersion: entry.indexedOpenVersion }
@@ -494,18 +484,12 @@ export default class MatlabSymbolCatalog {
             }
         }
 
-        // Wire logical class ownership and prototype <-> implementation links strictly within eligible files.
+        // Wire logical class ownership and prototype -> implementation links strictly within eligible files.
         const atClassClassdefsByDir = new Map<string, InternalCatalogRecord>()
         const allClassdefs: InternalCatalogRecord[] = []
         for (const rec of rawRecords) {
             if (rec.kind === SymbolKind.Class && rec.lexicalParentId == null) {
                 allClassdefs.push(rec)
-                for (const childId of rec.allLexicalChildIds) {
-                    const childRec = recordById.get(childId)
-                    if (childRec != null) {
-                        childRec.logicalOwnerId = rec.id
-                    }
-                }
                 if (
                     !rec.isPrivateFolder &&
                     rec.pathContext.isClassdefFile &&
@@ -533,7 +517,6 @@ export default class MatlabSymbolCatalog {
                 if (rec.dirKey != null) {
                     const ownerClass = atClassClassdefsByDir.get(rec.dirKey)
                     if (ownerClass != null) {
-                        rec.logicalOwnerId = ownerClass.id
                         let impls = externalImplsByClassId.get(ownerClass.id)
                         if (impls == null) {
                             impls = []
@@ -551,7 +534,6 @@ export default class MatlabSymbolCatalog {
                                 inlineRec.implementationId == null
                             ) {
                                 inlineRec.implementationId = rec.id
-                                rec.prototypeId = inlineRec.id
                                 break
                             }
                         }
@@ -623,50 +605,29 @@ export default class MatlabSymbolCatalog {
             matchedRootIds.push(rec.id)
         }
 
-        // Expand children up to `depth` hops and close upward/peer ID references.
-        const includedIds = new Set<string>()
-        const expandedIds = new Set<string>()
-
-        const expand = (id: string, remainingDepth: number): void => {
-            includedIds.add(id)
+        // Expand matched roots up to `depth` hops along the single view-selected child relation via multi-source BFS.
+        const maxRemainingDepth = new Map<string, number>()
+        const bfsQueue: BfsQueueEntry[] = []
+        for (const rootId of matchedRootIds) {
+            if (this.recordById.has(rootId) && !maxRemainingDepth.has(rootId)) {
+                maxRemainingDepth.set(rootId, depth)
+                bfsQueue.push({ id: rootId, remainingDepth: depth })
+            }
+        }
+        for (let qIdx = 0; qIdx < bfsQueue.length; qIdx++) {
+            const { id, remainingDepth } = bfsQueue[qIdx]
             if (remainingDepth <= 0) {
-                return
+                continue
             }
             const rec = this.recordById.get(id)
             if (rec == null) {
-                return
-            }
-            expandedIds.add(id)
-            const childrenToExpand = (options.view === 'logical' && rec.allLogicalMemberIds != null)
-                ? rec.allLogicalMemberIds
-                : rec.allLexicalChildIds
-            for (const childId of childrenToExpand) {
-                expand(childId, remainingDepth - 1)
-            }
-        }
-
-        for (const rootId of matchedRootIds) {
-            expand(rootId, depth)
-        }
-
-        // Referential closure over upward and peer links without expanding context-only nodes.
-        const closureQueue: string[] = Array.from(includedIds)
-        while (closureQueue.length > 0) {
-            const currentId = closureQueue.pop() as string
-            const rec = this.recordById.get(currentId)
-            if (rec == null) {
                 continue
             }
-            const linkedIds = [
-                rec.lexicalParentId,
-                rec.logicalOwnerId,
-                rec.implementationId,
-                rec.prototypeId
-            ]
-            for (const linkedId of linkedIds) {
-                if (linkedId != null && !includedIds.has(linkedId) && this.recordById.has(linkedId)) {
-                    includedIds.add(linkedId)
-                    closureQueue.push(linkedId)
+            const nextDepth = remainingDepth - 1
+            for (const childId of this.selectedChildIds(rec, options.view)) {
+                if (!maxRemainingDepth.has(childId) && this.recordById.has(childId)) {
+                    maxRemainingDepth.set(childId, nextDepth)
+                    bfsQueue.push({ id: childId, remainingDepth: nextDepth })
                 }
             }
         }
@@ -675,42 +636,23 @@ export default class MatlabSymbolCatalog {
         const referencedUris = new Set<string>()
 
         for (const rec of this.records) {
-            if (!includedIds.has(rec.id)) {
+            const remDepth = maxRemainingDepth.get(rec.id)
+            if (remDepth === undefined) {
                 continue
             }
             referencedUris.add(rec.uri)
-            const isExpanded = expandedIds.has(rec.id)
-            const emitLogicalMembers = isExpanded && options.view === 'logical' && rec.allLogicalMemberIds != null
-            const emitLexicalChildren = isExpanded && (
-                (options.view === 'physical' || rec.allLogicalMemberIds == null) ||
-                rec.allLexicalChildIds.every(cid => includedIds.has(cid))
-            )
-
             emittedSymbols.push({
                 id: rec.id,
                 name: rec.name,
                 ...(rec.overloadIndex != null ? { overloadIndex: rec.overloadIndex } : {}),
                 kind: rec.kind,
                 uri: rec.uri,
-                namePathSegments: rec.namePathSegments,
                 namePath: rec.namePath,
                 ...(rec.qualifiedName != null ? { qualifiedName: rec.qualifiedName } : {}),
-                ...(rec.structuredQualifiedSegments != null
-                    ? { qualifiedSegments: toWireQualifiedSegments(rec.structuredQualifiedSegments) }
-                    : {}),
                 containerName: rec.containerName,
                 range: rec.range,
                 selectionRange: rec.selectionRange,
-                role: rec.role,
-                isPrivateFolder: rec.isPrivateFolder,
-                ...(rec.lexicalParentId != null ? { lexicalParentId: rec.lexicalParentId } : {}),
-                ...(emitLexicalChildren ? { lexicalChildIds: [...rec.allLexicalChildIds] } : {}),
-                ...(rec.logicalOwnerId != null ? { logicalOwnerId: rec.logicalOwnerId } : {}),
-                ...(emitLogicalMembers && rec.allLogicalMemberIds != null
-                    ? { logicalMemberIds: [...rec.allLogicalMemberIds] }
-                    : {}),
-                ...(rec.implementationId != null ? { implementationId: rec.implementationId } : {}),
-                ...(rec.prototypeId != null ? { prototypeId: rec.prototypeId } : {})
+                ...(remDepth > 0 ? { childIds: [...this.selectedChildIds(rec, options.view)] } : {})
             })
         }
 
@@ -783,6 +725,12 @@ export default class MatlabSymbolCatalog {
             )
         }
         return results
+    }
+
+    private selectedChildIds (rec: InternalCatalogRecord, view: SymbolQueryView): readonly string[] {
+        return (view === 'logical' && rec.allLogicalMemberIds != null)
+            ? rec.allLogicalMemberIds
+            : rec.allLexicalChildIds
     }
 
     private matchesSelector (rec: InternalCatalogRecord, selector: SymbolSelector): boolean {

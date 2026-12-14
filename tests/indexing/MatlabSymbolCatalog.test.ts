@@ -60,40 +60,93 @@ function createCodeInfo (
     }
 }
 
-function assertReferentialClosure (result: SymbolQueryResult): void {
-    const byId = new Map<string, CatalogSymbolRecord>(result.symbols.map(s => [s.id, s]))
+function assertProjectedViewInvariants (result: SymbolQueryResult, depth: number): void {
+    const normalizedDepth = Math.max(0, depth)
+    const byId = new Map<string, CatalogSymbolRecord>()
+    for (const sym of result.symbols) {
+        assert.ok(!byId.has(sym.id), `Duplicate symbol id ${sym.id}`)
+        byId.set(sym.id, sym)
+    }
+
     const sourceKeys = new Set(result.sources.map(s => canonicalFileKey(s.uri)))
     const symbolKeys = new Set(result.symbols.map(s => canonicalFileKey(s.uri)))
-
     assert.strictEqual(sourceKeys.size, result.sources.length, 'Expected unique URIs in sources')
     assert.deepStrictEqual(sourceKeys, symbolKeys, 'Expected sources to match emitted symbol URIs 1-to-1')
 
+    const seenRoots = new Set<string>()
     for (const rootId of result.matchedRootIds) {
+        assert.ok(!seenRoots.has(rootId), `Duplicate matchedRootId ${rootId}`)
+        seenRoots.add(rootId)
         assert.ok(byId.has(rootId), `matchedRootId ${rootId} missing from symbols`)
     }
+
+    // Strict forest checks: unique childIds, valid targets, no self-loops, in-degree <= 1, acyclic.
+    const parentById = new Map<string, string>()
     for (const sym of result.symbols) {
-        if (sym.lexicalParentId !== undefined) {
-            assert.ok(byId.has(sym.lexicalParentId), `lexicalParentId ${sym.lexicalParentId} missing`)
-        }
-        if (sym.lexicalChildIds !== undefined) {
-            for (const cid of sym.lexicalChildIds) {
-                assert.ok(byId.has(cid), `lexicalChildId ${cid} missing`)
+        if (sym.childIds !== undefined) {
+            const seenChildren = new Set<string>()
+            for (const cid of sym.childIds) {
+                assert.ok(!seenChildren.has(cid), `Duplicate childId ${cid} on ${sym.id}`)
+                seenChildren.add(cid)
+                assert.ok(byId.has(cid), `childId ${cid} missing from symbols`)
+                assert.notStrictEqual(cid, sym.id, `Self-loop on ${sym.id}`)
+                assert.ok(!parentById.has(cid), `Multiple parents for ${cid}`)
+                parentById.set(cid, sym.id)
             }
         }
-        if (sym.logicalOwnerId !== undefined) {
-            assert.ok(byId.has(sym.logicalOwnerId), `logicalOwnerId ${sym.logicalOwnerId} missing`)
-        }
-        if (sym.logicalMemberIds !== undefined) {
-            for (const mid of sym.logicalMemberIds) {
-                assert.ok(byId.has(mid), `logicalMemberId ${mid} missing`)
+    }
+    const visitState = new Map<string, number>()
+    const checkAcyclic = (id: string): void => {
+        visitState.set(id, 1)
+        const sym = byId.get(id)
+        if (sym?.childIds !== undefined) {
+            for (const cid of sym.childIds) {
+                const st = visitState.get(cid) ?? 0
+                assert.notStrictEqual(st, 1, `Cycle detected involving ${cid}`)
+                if (st === 0) {
+                    checkAcyclic(cid)
+                }
             }
         }
-        if (sym.implementationId !== undefined) {
-            assert.ok(byId.has(sym.implementationId), `implementationId ${sym.implementationId} missing`)
+        visitState.set(id, 2)
+    }
+    for (const sym of result.symbols) {
+        if ((visitState.get(sym.id) ?? 0) === 0) {
+            checkAcyclic(sym.id)
         }
-        if (sym.prototypeId !== undefined) {
-            assert.ok(byId.has(sym.prototypeId), `prototypeId ${sym.prototypeId} missing`)
+    }
+
+    // Multi-source BFS reachability and bidirectional childIds presence invariant.
+    const maxRem = new Map<string, number>()
+    const queue: Array<{ readonly id: string, readonly rem: number }> = []
+    for (const rootId of result.matchedRootIds) {
+        maxRem.set(rootId, normalizedDepth)
+        queue.push({ id: rootId, rem: normalizedDepth })
+    }
+    for (let idx = 0; idx < queue.length; idx++) {
+        const { id, rem } = queue[idx]
+        if (rem <= 0) {
+            continue
         }
+        const sym = byId.get(id)
+        if (sym?.childIds !== undefined) {
+            for (const cid of sym.childIds) {
+                if (!maxRem.has(cid)) {
+                    maxRem.set(cid, rem - 1)
+                    queue.push({ id: cid, rem: rem - 1 })
+                }
+            }
+        }
+    }
+    assert.strictEqual(maxRem.size, result.symbols.length, 'Every emitted symbol must be reachable from matchedRootIds within depth')
+    for (const sym of result.symbols) {
+        const rem = maxRem.get(sym.id)
+        assert.notStrictEqual(rem, undefined)
+        assert.strictEqual(
+            sym.childIds === undefined,
+            rem === 0,
+            `Expected childIds omitted iff remaining depth is 0 for ${sym.id} (rem=${String(rem)})`
+        )
     }
 }
 
@@ -370,7 +423,7 @@ describe('MatlabSymbolCatalog', () => {
         populateFixture()
     })
 
-    it('computes qualifiedName, structured qualifiedSegments, and private folder semantics accurately', () => {
+    it('computes qualifiedName, opaque dotted names, and private folder semantics accurately', () => {
         const catalog = buildCatalog()
         const res = catalog.query({
             scopeKind: 'workspace',
@@ -379,30 +432,18 @@ describe('MatlabSymbolCatalog', () => {
             depth: 0
         })
         assert.strictEqual(res.status, 'complete')
-        assertReferentialClosure(res)
+        assertProjectedViewInvariants(res, 0)
 
         const byUriAndPath = new Map(res.symbols.map(s => [`${canonicalFileKey(s.uri)}#${s.namePath}`, s]))
 
         const compileSym = byUriAndPath.get(`${canonicalFileKey(COMPILE_URI)}#compile`)
         assert.strictEqual(compileSym?.qualifiedName, 'aa.scenario.compile')
-        assert.deepStrictEqual(compileSym?.qualifiedSegments, {
-            dotComponents: ['aa', 'scenario', 'compile'],
-            slashComponents: []
-        })
 
         const innerSym = byUriAndPath.get(`${canonicalFileKey(COMPILE_URI)}#compile/inner`)
         assert.strictEqual(innerSym?.qualifiedName, 'aa.scenario.compile/inner')
-        assert.deepStrictEqual(innerSym?.qualifiedSegments, {
-            dotComponents: ['aa', 'scenario', 'compile'],
-            slashComponents: ['inner']
-        })
 
         const buildResultSym = byUriAndPath.get(`${canonicalFileKey(COMPILE_URI)}#buildResult`)
         assert.strictEqual(buildResultSym?.qualifiedName, 'aa.scenario.compile/buildResult')
-        assert.deepStrictEqual(buildResultSym?.qualifiedSegments, {
-            dotComponents: ['aa', 'scenario', 'compile'],
-            slashComponents: ['buildResult']
-        })
 
         assert.strictEqual(byUriAndPath.get(`${canonicalFileKey(CODEC_URI)}#typedJsonCodec`)?.qualifiedName, 'testutil.typedJsonCodec')
         assert.strictEqual(byUriAndPath.get(`${canonicalFileKey(CODEC_URI)}#typedJsonCodec/encode`)?.qualifiedName, 'testutil.typedJsonCodec.encode')
@@ -411,35 +452,23 @@ describe('MatlabSymbolCatalog', () => {
         // Opaque dotted names stay single namespace components
         const getPropSym = byUriAndPath.get(`${canonicalFileKey(WIDGET_CLASS_URI)}#Widget/get.Prop`)
         assert.strictEqual(getPropSym?.qualifiedName, 'pkg.Widget.get.Prop')
-        assert.deepStrictEqual(getPropSym?.qualifiedSegments, {
-            dotComponents: ['pkg', 'Widget', 'get.Prop'],
-            slashComponents: []
-        })
         const setPropSym = byUriAndPath.get(`${canonicalFileKey(WIDGET_CLASS_URI)}#Widget/set.Prop`)
         assert.strictEqual(setPropSym?.qualifiedName, 'pkg.Widget.set.Prop')
         const convSym = byUriAndPath.get(`${canonicalFileKey(WIDGET_CLASS_URI)}#Widget/pkg.Type`)
         assert.strictEqual(convSym?.qualifiedName, 'pkg.Widget.pkg.Type')
-        assert.deepStrictEqual(convSym?.qualifiedSegments, {
-            dotComponents: ['pkg', 'Widget', 'pkg.Type'],
-            slashComponents: []
-        })
 
         // Local helper inside external @Class method file stays a local helper, not a class member
         const localHelperSym = byUriAndPath.get(`${canonicalFileKey(WIDGET_HELPER_URI)}#localHelper`)
         assert.strictEqual(localHelperSym?.qualifiedName, 'pkg.Widget.helper/localHelper')
-        assert.strictEqual(localHelperSym?.logicalOwnerId, undefined)
 
-        // Private folders omit qualifiedName & qualifiedSegments
+        // Private folders omit qualifiedName
         const pkgPrivate = byUriAndPath.get(`${canonicalFileKey(PKG_PRIVATE_URI)}#secret`)
         assert.strictEqual(pkgPrivate?.qualifiedName, undefined)
-        assert.strictEqual(pkgPrivate?.qualifiedSegments, undefined)
-        assert.strictEqual(pkgPrivate?.isPrivateFolder, true)
         const classPrivate = byUriAndPath.get(`${canonicalFileKey(CLASS_PRIVATE_URI)}#internalOp`)
         assert.strictEqual(classPrivate?.qualifiedName, undefined)
-        assert.strictEqual(classPrivate?.isPrivateFolder, true)
     })
 
-    it('links @Class logical ownership and prototype <-> implementation strictly over eligible files', () => {
+    it('projects @Class logical view strictly over eligible files without leaking prototypes or ignored siblings', () => {
         const catalog = buildCatalog()
         const res = catalog.query({
             scopeKind: 'workspace',
@@ -448,7 +477,7 @@ describe('MatlabSymbolCatalog', () => {
             depth: 1
         })
         assert.strictEqual(res.status, 'complete')
-        assertReferentialClosure(res)
+        assertProjectedViewInvariants(res, 1)
 
         // Two distinct pkg.Widget classes (src and alt)
         assert.strictEqual(res.matchedRootIds.length, 2)
@@ -458,41 +487,35 @@ describe('MatlabSymbolCatalog', () => {
             .map(id => byId.get(id)!)
             .find(s => canonicalFileKey(s.uri) === canonicalFileKey(WIDGET_CLASS_URI))
         assert.ok(srcWidget != null)
-        assert.ok(srcWidget.logicalMemberIds != null)
+        assert.ok(srcWidget.childIds != null)
 
-        const memberRecords = srcWidget.logicalMemberIds.map(id => byId.get(id)!)
-        const memberKey = (s: CatalogSymbolRecord): string => `${s.name}:${s.role}:${canonicalFileKey(s.uri)}`
+        const memberRecords = srcWidget.childIds.map(id => byId.get(id)!)
+        const memberKey = (s: CatalogSymbolRecord): string => `${s.name}:${s.namePath}:${canonicalFileKey(s.uri)}`
         const memberKeys = memberRecords.map(memberKey)
 
         // helper: concrete external implementation replaces prototype in logical view
-        assert.ok(memberKeys.includes(`helper:implementation:${canonicalFileKey(WIDGET_HELPER_URI)}`))
-        assert.ok(!memberKeys.includes(`helper:prototype:${canonicalFileKey(WIDGET_CLASS_URI)}`))
+        assert.ok(memberKeys.includes(`helper:helper:${canonicalFileKey(WIDGET_HELPER_URI)}`))
+        assert.ok(!memberKeys.includes(`helper:Widget/helper:${canonicalFileKey(WIDGET_CLASS_URI)}`))
 
         // unprototyped: external concrete method appears as logical member
-        assert.ok(memberKeys.includes(`unprototyped:implementation:${canonicalFileKey(WIDGET_UNPROTO_URI)}`))
+        assert.ok(memberKeys.includes(`unprototyped:unprototyped:${canonicalFileKey(WIDGET_UNPROTO_URI)}`))
 
         // localHelper inside helper.m must NOT be a logical member of Widget
         assert.ok(!memberRecords.some(m => m.name === 'localHelper'))
 
-        // unlinkedProto: kept as prototype since no concrete sibling exists
-        assert.ok(memberKeys.includes(`unlinkedProto:prototype:${canonicalFileKey(WIDGET_CLASS_URI)}`))
+        // unlinkedProto: kept as prototype in Widget.m since no concrete sibling exists
+        assert.ok(memberKeys.includes(`unlinkedProto:Widget/unlinkedProto:${canonicalFileKey(WIDGET_CLASS_URI)}`))
 
-        // ignoredSibling: ignored file in FileInfoIndex MUST NOT leak into logicalMemberIds or implementationId!
+        // ignoredSibling: ignored file in FileInfoIndex MUST NOT leak into childIds or sources!
         const ignoredProto = memberRecords.find(m => m.name === 'ignoredSibling')
-        assert.ok(ignoredProto != null, 'Expected ignoredSibling prototype to remain unlinked')
-        assert.strictEqual(ignoredProto.role, 'prototype')
-        assert.strictEqual(ignoredProto.implementationId, undefined)
+        assert.ok(ignoredProto != null, 'Expected ignoredSibling prototype to remain unlinked in Widget.m')
+        assert.strictEqual(canonicalFileKey(ignoredProto.uri), canonicalFileKey(WIDGET_CLASS_URI))
+        assert.strictEqual(ignoredProto.namePath, 'Widget/ignoredSibling')
         assert.ok(!res.symbols.some(s => canonicalFileKey(s.uri) === canonicalFileKey(WIDGET_IGNORED_URI)))
+        assert.ok(!res.sources.some(s => canonicalFileKey(s.uri) === canonicalFileKey(WIDGET_IGNORED_URI)))
 
-        // helper implementation points back to its prototype, which is emitted for referential closure
-        const helperImpl = memberRecords.find(m => m.name === 'helper')!
-        assert.strictEqual(helperImpl.logicalOwnerId, srcWidget.id)
-        assert.strictEqual(helperImpl.namePath, 'helper')
-        assert.ok(helperImpl.prototypeId != null)
-        const helperProto = byId.get(helperImpl.prototypeId)!
-        assert.strictEqual(helperProto.role, 'prototype')
-        assert.strictEqual(helperProto.implementationId, helperImpl.id)
-        assert.strictEqual(canonicalFileKey(helperProto.uri), canonicalFileKey(WIDGET_CLASS_URI))
+        // Superseded prototype helper in Widget.m is NOT emitted in logical view
+        assert.ok(!res.symbols.some(s => s.name === 'helper' && canonicalFileKey(s.uri) === canonicalFileKey(WIDGET_CLASS_URI)))
 
         // Duplicate qualified names in src and alt must NOT cross-link or deduplicate
         const altWidget = res.matchedRootIds
@@ -500,10 +523,9 @@ describe('MatlabSymbolCatalog', () => {
             .find(s => canonicalFileKey(s.uri) === canonicalFileKey(WIDGET_ALT_CLASS_URI))
         assert.ok(altWidget != null)
         assert.notStrictEqual(altWidget.id, srcWidget.id)
-        const altHelper = (altWidget.logicalMemberIds ?? []).map(id => byId.get(id)!).find(m => m.name === 'helper')!
+        const altHelper = (altWidget.childIds ?? []).map(id => byId.get(id)!).find(m => m.name === 'helper')!
         assert.strictEqual(canonicalFileKey(altHelper.uri), canonicalFileKey(WIDGET_ALT_HELPER_URI))
-        assert.strictEqual(altHelper.logicalOwnerId, altWidget.id)
-        assert.notStrictEqual(altHelper.prototypeId, helperImpl.prototypeId)
+        assert.strictEqual(altHelper.namePath, 'helper')
     })
 
     it('matches exact, suffix, substring, and anchoredSubstring selectors and rejects legacy mixed dot/slash aliases', () => {
@@ -618,18 +640,25 @@ describe('MatlabSymbolCatalog', () => {
         })
         assert.strictEqual(legacyWidgetSlash.matchedRootIds.length, 0)
 
-        // Logical workspace query for pkg.Widget.helper returns the two concrete implementations (not prototypes)
+        // Logical workspace query for pkg.Widget.helper returns only the two concrete implementations and their sources
         const qLogicalHelper = catalog.query({
             scopeKind: 'workspace',
             view: 'logical',
             selector: { kind: 'qualifiedName', qualifiedPath: 'pkg.Widget.helper', matchMode: 'exact' },
             depth: 0
         })
+        assertProjectedViewInvariants(qLogicalHelper, 0)
         assert.strictEqual(qLogicalHelper.matchedRootIds.length, 2)
-        for (const id of qLogicalHelper.matchedRootIds) {
-            const sym = qLogicalHelper.symbols.find(s => s.id === id)!
-            assert.strictEqual(sym.role, 'implementation')
-        }
+        assert.strictEqual(qLogicalHelper.symbols.length, 2)
+        const logicalHelperKeys = new Set(qLogicalHelper.symbols.map(s => canonicalFileKey(s.uri)))
+        assert.deepStrictEqual(
+            logicalHelperKeys,
+            new Set([canonicalFileKey(WIDGET_HELPER_URI), canonicalFileKey(WIDGET_ALT_HELPER_URI)])
+        )
+        assert.deepStrictEqual(
+            new Set(qLogicalHelper.sources.map(s => canonicalFileKey(s.uri))),
+            logicalHelperKeys
+        )
 
         // Physical query for pkg.Widget.helper returns prototypes AND implementations
         const qPhysicalHelper = catalog.query({
@@ -638,6 +667,7 @@ describe('MatlabSymbolCatalog', () => {
             selector: { kind: 'qualifiedName', qualifiedPath: 'pkg.Widget.helper', matchMode: 'exact' },
             depth: 0
         })
+        assertProjectedViewInvariants(qPhysicalHelper, 0)
         assert.strictEqual(qPhysicalHelper.matchedRootIds.length, 4)
 
         // anchoredSubstring matches only from the start of the qualified path / root namePath
@@ -669,19 +699,23 @@ describe('MatlabSymbolCatalog', () => {
     it('counts matchedRootIds separately from expanded children, omits child lists on unexpanded nodes, and honors kind filters and overloadIndex', () => {
         const catalog = buildCatalog()
 
-        // Depth 0: Widget is matched, logicalMemberIds omitted because not expanded
+        // Depth 0: Widget is matched, childIds omitted because not expanded, sources limited to Widget.m files
         const depth0 = catalog.query({
             scopeKind: 'workspace',
             view: 'logical',
             selector: { kind: 'qualifiedName', qualifiedPath: 'pkg.Widget', matchMode: 'exact' },
             depth: 0
         })
-        assertReferentialClosure(depth0)
+        assertProjectedViewInvariants(depth0, 0)
         assert.strictEqual(depth0.matchedRootIds.length, 2)
+        assert.strictEqual(depth0.symbols.length, 2)
+        assert.deepStrictEqual(
+            new Set(depth0.sources.map(s => canonicalFileKey(s.uri))),
+            new Set([canonicalFileKey(WIDGET_CLASS_URI), canonicalFileKey(WIDGET_ALT_CLASS_URI)])
+        )
         for (const id of depth0.matchedRootIds) {
             const sym = depth0.symbols.find(s => s.id === id)!
-            assert.strictEqual(sym.logicalMemberIds, undefined)
-            assert.strictEqual(sym.lexicalChildIds, undefined)
+            assert.strictEqual(sym.childIds, undefined)
         }
 
         // Explicit empty includeKinds: [] matches nothing
@@ -815,5 +849,62 @@ describe('MatlabSymbolCatalog', () => {
             depth: 0
         })
         assert.strictEqual(anchoredRejected.matchedRootIds.length, 0)
+    })
+
+    it('preserves matched root count and exact childIds when a matched root is also a descendant', () => {
+        const nestedUri = 'file:///repo/src/nestedChain.m'
+        fileInfoIndex.parseAndStoreCodeInfo(
+            nestedUri,
+            createCodeInfo({}, [
+                createRawFunction('outerFn', [0, 9, 0, 16], [0, 0, 12, 3], {
+                    isPublic: true,
+                    nestedScopes: [
+                        createRawFunction('midFn', [2, 13, 2, 18], [2, 4, 10, 7], {
+                            isPublic: false,
+                            nestedScopes: [
+                                createRawFunction('innerFn', [4, 17, 4, 24], [4, 8, 8, 11], { isPublic: false })
+                            ]
+                        })
+                    ]
+                })
+            ])
+        )
+        const catalog = MatlabSymbolCatalog.build({
+            eligibleKeys: new Set([canonicalFileKey(nestedUri)]),
+            failedFiles: [],
+            skippedFiles: [],
+            fileInfoIndex
+        })
+
+        // depth=1 with all three matched as roots: outerFn -> [midFn], midFn -> [innerFn], innerFn -> []
+        const depth1 = catalog.query({
+            scopeKind: 'file',
+            view: 'physical',
+            selector: { kind: 'all' },
+            depth: 1
+        })
+        assert.strictEqual(depth1.status, 'complete')
+        assertProjectedViewInvariants(depth1, 1)
+        assert.strictEqual(depth1.matchedRootIds.length, 3)
+        assert.strictEqual(depth1.symbols.length, 3)
+
+        const byName = new Map(depth1.symbols.map(s => [s.name, s]))
+        assert.deepStrictEqual(byName.get('outerFn')?.childIds, [byName.get('midFn')!.id])
+        assert.deepStrictEqual(byName.get('midFn')?.childIds, [byName.get('innerFn')!.id])
+        assert.deepStrictEqual(byName.get('innerFn')?.childIds, [])
+
+        // depth=0 with all three matched as roots: all omit childIds
+        const depth0 = catalog.query({
+            scopeKind: 'file',
+            view: 'physical',
+            selector: { kind: 'all' },
+            depth: 0
+        })
+        assert.strictEqual(depth0.status, 'complete')
+        assertProjectedViewInvariants(depth0, 0)
+        assert.strictEqual(depth0.matchedRootIds.length, 3)
+        for (const sym of depth0.symbols) {
+            assert.strictEqual(sym.childIds, undefined)
+        }
     })
 })

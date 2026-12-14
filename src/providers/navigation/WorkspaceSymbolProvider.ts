@@ -289,10 +289,10 @@ class WorkspaceSymbolProvider {
     }
 
     /**
-     * Handles custom `matlab/querySymbols` requests (protocol v2), serving authoritative
-     * MATLAB qualification, logical `@Class` membership, prototype-to-implementation links,
-     * exact selector matching, source revision records, and tri-state completeness verified
-     * against an immutable analysis snapshot.
+     * Handles custom `matlab/querySymbols` requests (protocol v3), serving authoritative
+     * MATLAB qualification, view-projected `@Class` membership, exact selector matching,
+     * source revision records, and tri-state completeness verified against an immutable
+     * analysis snapshot.
      */
     async handleQuerySymbolsRequest (
         rawParams: SymbolQueryParams,
