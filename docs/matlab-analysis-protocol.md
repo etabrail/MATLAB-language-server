@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v24
+# MATLAB Analysis Protocol v25
 
 ## Overview
 
@@ -8,13 +8,13 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 24
+      "version": 25
     }
   }
 }
 ```
 
-Serena and the server accept only the exact version 24 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
+Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
 Install both repositories as a matched pair. The server provides no translation, aliases or downgrade path. Standard LSP rename is independent of custom mutation planning.
 
@@ -25,7 +25,7 @@ Search and named actions use the same selector grammar. Reject unknown fields on
 - `namePath` requires a nonempty `segments` array and a `matchMode`. Each segment has a nonempty `name` and an optional nonnegative integer `overloadIndex`.
 - `qualifiedName` requires a nonempty `qualifiedPath` and a `matchMode`. It permits an optional `overloadIndex`. If `localSegments` is present, it must contain at least one segment.
 - Named actions require `exact` or `suffix` matching and a bound source. Only searches allow `substring`, `anchoredSubstring` and the `all` selector with its optional boolean `topLevelOnly`.
-- A workspace scope has only `kind`. File and directory scopes also require an absolute file URI. Apply the same URI checks as for bound sources before normalization. Reject query strings, fragments, malformed escapes, control characters, backslashes and parent traversal. Apply these checks to decoded path components as well. Reject encoded path separators and paths that start with more than one slash after the authority. A UNC path uses a named authority, for example `file://server/share/example.m`.
+- A workspace scope has only `kind`. File and directory scopes also require an absolute file URI. Apply the same URI checks as for bound sources before normalization. Reject query strings, fragments, malformed escapes, control characters, backslashes and parent traversal. Apply these checks to decoded path components as well. Reject encoded path separators and paths that start with more than one slash after the authority. Only an entire component equal to `..` refers to the parent directory. Names such as `..data` remain subject to the usual workspace, trust and ignore rules. A UNC path uses a named authority, for example `file://server/share/example.m`.
 
 ## Verified External Targets & Ambiguity Candidates
 
@@ -366,13 +366,13 @@ Before writing, Serena reserves the affected paths and rejects conflicts with op
 
 ## Paired Release Verification
 
-Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 24 in `tests/fixtures/matlab-source-revision-v24.json` and `tests/fixtures/matlab-navigation-v24.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
+Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in both `tests/fixtures/matlab-source-revision.json` and `tests/fixtures/matlab-navigation.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 114 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
+The gate requires all 118 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
 
 | Cases | Checks |
 | ---: | --- |
-| 1-6 | Built bundle handshake, catalog integration and attempt limits for symbol, field and shape queries |
+| 1-6 | Built bundle handshake, catalog integration including a `..data` directory, and attempt limits for symbol, field and shape queries |
 | 7-14 | Declaration, references, bound navigation, implementations and outgoing calls |
 | 15-26 | External targets with indexing enabled and disabled, rename and safe delete |
 | 27-35 | Source identity, symbol body revisions, target replacement and document lifecycle |
@@ -382,5 +382,6 @@ The gate requires all 114 cases to pass with zero skips. Each struct shape scena
 | 69-96 | Readers and existence checks from admitted and excluded helpers within and beyond sample limits |
 | 97-102 | Producers, ancestor coverage and changed sources referenced only by counts |
 | 103-114 | Known and unresolved helper reads with incomplete workspace discovery or unavailable release information |
+| 115-118 | One read from `..data/makeConfig.m` in an untrusted workspace, admitted or explicitly ignored in each site mode |
 
 Release or roll back the two builds together. There is no compatibility mode.

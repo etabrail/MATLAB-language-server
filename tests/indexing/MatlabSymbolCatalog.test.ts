@@ -2,13 +2,12 @@
 
 import assert from 'assert'
 import * as crypto from 'crypto'
-import * as fs from 'fs'
-import * as path from 'path'
 import { SymbolKind } from 'vscode-languageserver'
 
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import MatlabSymbolCatalog, { CatalogSymbolRecord, SymbolQueryResult } from '../../src/indexing/MatlabSymbolCatalog'
 import { canonicalFileKey } from '../../src/utils/CanonicalUriUtils'
+import { loadMatlabFixture } from '../helpers/matlabAnalysisFixtures'
 
 type RangeTuple = [startLine: number, startCharacter: number, endLine: number, endCharacter: number]
 type RawFunctionInfo = CodeInfo['globalScope']['functionScopes'][number]
@@ -1132,14 +1131,8 @@ describe('MatlabSymbolCatalog', () => {
         assert.strictEqual(retainedProto.namePath, 'Gadget/badExt')
     })
 
-    it('emits exact v7 open and closed source record shapes with independent fixed digests and signed int32 version bounds', () => {
-        const fixturePath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v24.json')
-        const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as {
-            vectors: {
-                bom_crlf: { rawBytesBase64: string, rawByteSha256: string }
-                open_bom_crlf: { text: string, textUtf8Sha256: string }
-            }
-        }
+    it('emits exact open and closed source record shapes with independent fixed digests and signed int32 version bounds', () => {
+        const { vectors } = loadMatlabFixture('matlab-source-revision')
         const localIndex = new FileInfoIndex()
         const closedUri = 'file:///repo/src/closedBomCrlf.m'
         const openZeroUri = 'file:///repo/src/openZero.m'
@@ -1147,9 +1140,9 @@ describe('MatlabSymbolCatalog', () => {
         const openMaxUri = 'file:///repo/src/openMax.m'
         const openOutOfRangeUri = 'file:///repo/src/openOverflow.m'
 
-        const closedRaw = Buffer.from(fixture.vectors.bom_crlf.rawBytesBase64, 'base64')
+        const closedRaw = Buffer.from(vectors.bom_crlf.rawBytesBase64, 'base64')
         const closedSha = crypto.createHash('sha256').update(closedRaw).digest('hex')
-        assert.strictEqual(closedSha, fixture.vectors.bom_crlf.rawByteSha256)
+        assert.strictEqual(closedSha, vectors.bom_crlf.rawByteSha256)
         localIndex.parseAndStoreCodeInfo(
             closedUri,
             createCodeInfo({}, [createRawFunction('demo', [0, 9, 0, 13], [0, 0, 2, 3])]),
@@ -1157,9 +1150,9 @@ describe('MatlabSymbolCatalog', () => {
             closedSha
         )
 
-        const openText = fixture.vectors.open_bom_crlf.text
+        const openText = vectors.open_bom_crlf.text
         const openSha = crypto.createHash('sha256').update(Buffer.from(openText, 'utf8')).digest('hex')
-        assert.strictEqual(openSha, fixture.vectors.open_bom_crlf.textUtf8Sha256)
+        assert.strictEqual(openSha, vectors.open_bom_crlf.textUtf8Sha256)
 
         for (const [uri, fnName, ver] of [
             [openZeroUri, 'openZero', 0],
@@ -1208,7 +1201,7 @@ describe('MatlabSymbolCatalog', () => {
         const closedRec = byKey.get(canonicalFileKey(closedUri))!
         assert.deepStrictEqual(Object.keys(closedRec).sort(), ['lifecycleState', 'rawByteSha256', 'uri'])
         assert.strictEqual(closedRec.lifecycleState, 'closed')
-        assert.strictEqual(closedRec.rawByteSha256, fixture.vectors.bom_crlf.rawByteSha256)
+        assert.strictEqual(closedRec.rawByteSha256, vectors.bom_crlf.rawByteSha256)
 
         for (const [uri, expectedVer] of [
             [openZeroUri, 0],
@@ -1219,7 +1212,7 @@ describe('MatlabSymbolCatalog', () => {
             assert.deepStrictEqual(Object.keys(openRec).sort(), ['lifecycleState', 'openVersion', 'textUtf8Sha256', 'uri'])
             assert.strictEqual(openRec.lifecycleState, 'open')
             assert.strictEqual(openRec.openVersion, expectedVer)
-            assert.strictEqual(openRec.textUtf8Sha256, fixture.vectors.open_bom_crlf.textUtf8Sha256)
+            assert.strictEqual(openRec.textUtf8Sha256, vectors.open_bom_crlf.textUtf8Sha256)
         }
     })
 })

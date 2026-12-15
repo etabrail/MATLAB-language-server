@@ -37,6 +37,7 @@ import ClientCapabilitiesManager from '../src/lifecycle/ClientCapabilitiesManage
 import DocumentIndexer from '../src/indexing/DocumentIndexer'
 import WorkspaceIndexer from '../src/indexing/WorkspaceIndexer'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../src/lifecycle/ConfigurationManager'
+import { MATLAB_ANALYSIS_PROTOCOL_VERSION } from '../src/lifecycle/MatlabAnalysisProtocol'
 import { MatlabConnection } from '../src/lifecycle/MatlabCommunicationManager'
 import MatlabLifecycleManager from '../src/lifecycle/MatlabLifecycleManager'
 import MVM, { IMVM, MatlabMVMConnectionState } from '../src/mvm/impl/MVM'
@@ -56,6 +57,8 @@ import { MatlabLSCommands } from '../src/providers/lspCommands/ExecuteCommandPro
 import PathSynchronizer from '../src/lifecycle/PathSynchronizer'
 import PathResolver from '../src/providers/navigation/PathResolver'
 import { startServer } from '../src/server'
+
+const analysisCapabilities = { matlabAnalysisProtocol: { version: MATLAB_ANALYSIS_PROTOCOL_VERSION } } as const
 
 interface MockLspConnection {
     connection: any
@@ -666,7 +669,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
         assert.ok(patterns.includes('**/*.M'))
     })
 
-    it('accepts experimental.matlabAnalysisProtocol v24 and routes matlab/referencesWithStatus (Phase 2)', async () => {
+    it('accepts experimental.matlabAnalysisProtocol and routes matlab/referencesWithStatus (Phase 2)', async () => {
         const lsp = createMockLspConnection()
         ClientConnection._setConnection(lsp.connection)
 
@@ -696,11 +699,9 @@ describe('server lifecycle and diagnostics orchestration', () => {
 
         const initResult = lsp.triggerInitialize({
             workspace: { workspaceFolders: true, configuration: true },
-            experimental: { matlabAnalysisProtocol: { version: 24 } }
+            experimental: analysisCapabilities
         })
-        assert.deepStrictEqual(initResult.capabilities.experimental, {
-            matlabAnalysisProtocol: { version: 24 }
-        })
+        assert.deepStrictEqual(initResult.capabilities.experimental, analysisCapabilities)
 
         // Verify custom `matlab/referencesWithStatus` request handler is registered and dispatches
         const customReqCall = lsp.connection.onRequest.getCalls()
@@ -736,7 +737,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
         assert.strictEqual(defStub.calledOnce, true)
     })
 
-    it('advertises implementationProvider and routes matlab/resolveImplementations under matlabAnalysisProtocol v24', async () => {
+    it('advertises implementationProvider and routes matlab/resolveImplementations under matlabAnalysisProtocol', async () => {
         const lsp = createMockLspConnection()
         ClientConnection._setConnection(lsp.connection)
 
@@ -768,12 +769,10 @@ describe('server lifecycle and diagnostics orchestration', () => {
 
         const initResult = lsp.triggerInitialize({
             workspace: { workspaceFolders: true, configuration: true },
-            experimental: { matlabAnalysisProtocol: { version: 24 } }
+            experimental: analysisCapabilities
         })
         assert.strictEqual(initResult.capabilities.implementationProvider, true)
-        assert.deepStrictEqual(initResult.capabilities.experimental, {
-            matlabAnalysisProtocol: { version: 24 }
-        })
+        assert.deepStrictEqual(initResult.capabilities.experimental, analysisCapabilities)
 
         const customReqCall = lsp.connection.onRequest.getCalls()
             .find((call: any) => call.args[0] === 'matlab/resolveImplementations')
@@ -808,7 +807,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
         assert.strictEqual(invalidateExtMetaSpy.calledTwice, true)
     })
 
-    it('routes matlab/definitionWithStatus under matlabAnalysisProtocol v24 (Wave 7)', async () => {
+    it('routes matlab/definitionWithStatus under matlabAnalysisProtocol (Wave 7)', async () => {
         const lsp = createMockLspConnection()
         ClientConnection._setConnection(lsp.connection)
 
@@ -831,12 +830,10 @@ describe('server lifecycle and diagnostics orchestration', () => {
 
         const initResult = lsp.triggerInitialize({
             workspace: { workspaceFolders: true, configuration: true },
-            experimental: { matlabAnalysisProtocol: { version: 24 } }
+            experimental: analysisCapabilities
         })
         assert.strictEqual(initResult.capabilities.definitionProvider, true)
-        assert.deepStrictEqual(initResult.capabilities.experimental, {
-            matlabAnalysisProtocol: { version: 24 }
-        })
+        assert.deepStrictEqual(initResult.capabilities.experimental, analysisCapabilities)
 
         const customReqCall = lsp.connection.onRequest.getCalls()
             .find((call: any) => call.args[0] === 'matlab/definitionWithStatus')
@@ -908,7 +905,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
         assert.ok(invalidateStub.callCount >= prevInvalidations + 5)
     })
 
-    it('routes matlab/fieldPathUsagesWithStatus & matlab/structShapeWithStatus under matlabAnalysisProtocol v24 (Waves 9a & 9b)', async () => {
+    it('routes matlab/fieldPathUsagesWithStatus & matlab/structShapeWithStatus under matlabAnalysisProtocol (Waves 9a & 9b)', async () => {
         const lsp = createMockLspConnection()
         ClientConnection._setConnection(lsp.connection)
 
@@ -932,11 +929,9 @@ describe('server lifecycle and diagnostics orchestration', () => {
 
         const initResult = lsp.triggerInitialize({
             workspace: { workspaceFolders: true, configuration: true },
-            experimental: { matlabAnalysisProtocol: { version: 24 } }
+            experimental: analysisCapabilities
         })
-        assert.deepStrictEqual(initResult.capabilities.experimental, {
-            matlabAnalysisProtocol: { version: 24 }
-        })
+        assert.deepStrictEqual(initResult.capabilities.experimental, analysisCapabilities)
 
         const customReqCall = lsp.connection.onRequest.getCalls()
             .find((call: any) => call.args[0] === 'matlab/fieldPathUsagesWithStatus')
@@ -963,7 +958,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
         assert.strictEqual(shapeStub.calledOnce, true)
     })
 
-    it('routes matlab/resolveOutgoingCalls (without standard callHierarchyProvider) under matlabAnalysisProtocol v24', async () => {
+    it('routes matlab/resolveOutgoingCalls (without standard callHierarchyProvider) under matlabAnalysisProtocol', async () => {
         const lsp = createMockLspConnection()
         ClientConnection._setConnection(lsp.connection)
 
@@ -984,12 +979,10 @@ describe('server lifecycle and diagnostics orchestration', () => {
 
         const initResult = lsp.triggerInitialize({
             workspace: { workspaceFolders: true, configuration: true },
-            experimental: { matlabAnalysisProtocol: { version: 24 } }
+            experimental: analysisCapabilities
         })
         assert.strictEqual(initResult.capabilities.callHierarchyProvider, undefined)
-        assert.deepStrictEqual(initResult.capabilities.experimental, {
-            matlabAnalysisProtocol: { version: 24 }
-        })
+        assert.deepStrictEqual(initResult.capabilities.experimental, analysisCapabilities)
 
         const customReqCall = lsp.connection.onRequest.getCalls()
             .find((call: any) => call.args[0] === 'matlab/resolveOutgoingCalls')
@@ -1011,7 +1004,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
         assert.strictEqual(outgoingStub.calledOnce, true)
     })
 
-    it('advertises workspaceSymbolProvider and routes matlab/querySymbols under matlabAnalysisProtocol v24', async () => {
+    it('advertises workspaceSymbolProvider and routes matlab/querySymbols under matlabAnalysisProtocol', async () => {
         const lsp = createMockLspConnection()
         ClientConnection._setConnection(lsp.connection)
 
@@ -1038,12 +1031,10 @@ describe('server lifecycle and diagnostics orchestration', () => {
 
         const initResult = lsp.triggerInitialize({
             workspace: { workspaceFolders: true, configuration: true },
-            experimental: { matlabAnalysisProtocol: { version: 24 } }
+            experimental: analysisCapabilities
         })
         assert.strictEqual(initResult.capabilities.workspaceSymbolProvider, true)
-        assert.deepStrictEqual(initResult.capabilities.experimental, {
-            matlabAnalysisProtocol: { version: 24 }
-        })
+        assert.deepStrictEqual(initResult.capabilities.experimental, analysisCapabilities)
 
         assert.strictEqual(lsp.connection.onWorkspaceSymbol.calledOnce, true)
         const stdHandler = lsp.connection.onWorkspaceSymbol.firstCall.args[0]
@@ -1080,7 +1071,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
             ClientConnection._setConnection(lsp.connection)
             const connect = sinon.stub(MatlabLifecycleManager.prototype, 'getMatlabConnection').resolves(null)
             await startServer()
-            lsp.triggerInitialize({ experimental: { matlabAnalysisProtocol: { version: 24 } } })
+            lsp.triggerInitialize({ experimental: analysisCapabilities })
             const route = lsp.connection.onRequest.getCalls().find((call: sinon.SinonSpyCall) => call.args[0] === method)
             assert.ok(route != null)
             connect.resetHistory()
@@ -1090,7 +1081,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
         })
     }
 
-    it('routes mutation protocol endpoints and enforces accepted matlabAnalysisProtocol v24 across all 10 custom methods', async () => {
+    it('routes mutation protocol endpoints and enforces accepted matlabAnalysisProtocol across all 10 custom methods', async () => {
         const allCustomMethods = [
             'matlab/definitionWithStatus',
             'matlab/resolveImplementations',
@@ -1167,15 +1158,13 @@ describe('server lifecycle and diagnostics orchestration', () => {
         assert.strictEqual(stdRenameStub.calledOnce, true)
         await assertAllCustomRejected(lsp)
 
-        // 3. Matching matlabAnalysisProtocol v24 accepts and routes mutation endpoints
+        // 3. Matching matlabAnalysisProtocol accepts and routes mutation endpoints
         const protoInit = lsp.triggerInitialize({
             workspace: { workspaceFolders: true, configuration: true },
             textDocument: { diagnostic: { dynamicRegistration: false } },
-            experimental: { matlabAnalysisProtocol: { version: 24 } }
+            experimental: analysisCapabilities
         })
-        assert.deepStrictEqual(protoInit.capabilities.experimental, {
-            matlabAnalysisProtocol: { version: 24 }
-        })
+        assert.deepStrictEqual(protoInit.capabilities.experimental, analysisCapabilities)
         assert.strictEqual(ClientCapabilitiesManager.hasPullDiagnostics(), true)
 
         const source = { uri: 'file:///C:/repo/a.m', lifecycleState: 'closed', rawByteSha256: 'a'.repeat(64) }
@@ -1194,35 +1183,12 @@ describe('server lifecycle and diagnostics orchestration', () => {
         // 4. Malformed or mismatched matlabAnalysisProtocol throws ResponseError(InvalidParams, retry=false),
         //    does NOT overwrite ClientCapabilitiesManager, and revokes any previously accepted session
         const invalidProtocolValues: unknown[] = [
-            { version: 1 },
-            { version: 2 },
-            { version: 3 },
-            { version: 4 },
-            { version: 5 },
-            { version: 6 },
-            { version: 7 },
-            { version: 8 },
-            { version: 9 },
-            { version: 10 },
-            { version: 11 },
-            { version: 12 },
-            { version: 13 },
-            { version: 14 },
-            { version: 15 },
-            { version: 16 },
-            { version: 17 },
-            { version: 18 },
-            { version: 19 },
-            { version: 20 },
-            { version: 21 },
-            { version: 22 },
-            { version: 23 },
-            { version: 25 },
-            { version: 0 },
-            { version: '24' },
-            { version: 24.5 },
+            ...Array.from({ length: MATLAB_ANALYSIS_PROTOCOL_VERSION }, (_, version) => ({ version })),
+            { version: MATLAB_ANALYSIS_PROTOCOL_VERSION + 1 },
+            { version: String(MATLAB_ANALYSIS_PROTOCOL_VERSION) },
+            { version: MATLAB_ANALYSIS_PROTOCOL_VERSION + 0.5 },
             { version: true },
-            { version: 24, extra: true },
+            { version: MATLAB_ANALYSIS_PROTOCOL_VERSION, extra: true },
             {},
             null,
             true,
@@ -1246,10 +1212,10 @@ describe('server lifecycle and diagnostics orchestration', () => {
         }
         await assertAllCustomRejected(lsp)
 
-        // 5. Re-accept v24, then verify onShutdown resets session synchronously BEFORE awaiting getConfiguration()
+        // 5. Re-accept the current version, then verify onShutdown resets session synchronously BEFORE awaiting getConfiguration()
         lsp.triggerInitialize({
             workspace: { workspaceFolders: true, configuration: true },
-            experimental: { matlabAnalysisProtocol: { version: 24 } }
+            experimental: analysisCapabilities
         })
         let resolveConfig!: (settings: Settings) => void
         const pendingConfig = new Promise<Settings>(resolve => {

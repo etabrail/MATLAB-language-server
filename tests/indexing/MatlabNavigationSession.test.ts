@@ -1,8 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import assert from 'assert'
-import * as fs from 'fs'
-import * as path from 'path'
 import sinon from 'sinon'
 import {
     ErrorCodes,
@@ -33,10 +31,10 @@ import { DefinitionV6Params, ImplementationsV7Params, NavigationSourceRecord, Ou
 import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
 import { RenameEnvironmentProvider } from '../../src/refactoring/MatlabRenameEnvironmentService'
 import { canonicalFileKey, isPathWithinFolder, toCanonicalFileUri, tryGetNormalizedFsPath } from '../../src/utils/CanonicalUriUtils'
+import { loadMatlabFixture } from '../helpers/matlabAnalysisFixtures'
 import {
     buildNavigationCodeInfo,
     commitNavigationFixtureSource,
-    loadNavigationFixture,
     makeRawIdentifier,
     sha256Hex
 } from '../helpers/navigationAnalysisTestSupport'
@@ -950,12 +948,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
     })
 
     it('N22: preserves exact hashes and UTF-16 coordinates for BOM, CRLF, bare CR, and astral/non-BMP vectors', async () => {
-        const vecPath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v24.json')
-        const vecData = JSON.parse(fs.readFileSync(vecPath, 'utf8')) as {
-            protocolVersion: number
-            vectors: Record<string, { rawBytesBase64?: string, rawByteSha256?: string, text?: string, textUtf8Sha256?: string }>
-        }
-        assert.strictEqual(vecData.protocolVersion, 24)
+        const { vectors } = loadMatlabFixture('matlab-source-revision')
 
         const h = createHarness(true)
         const callerUri = toCanonicalFileUri('file:///ws/caller.m')
@@ -963,8 +956,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         const callerSha = h.seedClosed(callerUri, callerSrc)
 
         for (const name of ['bom_crlf', 'bare_cr', 'non_bmp'] as const) {
-            const vec = vecData.vectors[name]
-            const rawBuf = Buffer.from(vec.rawBytesBase64!, 'base64')
+            const vec = vectors[name]
+            const rawBuf = Buffer.from(vec.rawBytesBase64, 'base64')
             assert.strictEqual(sha256Hex(rawBuf), vec.rawByteSha256)
 
             const demoUri = toCanonicalFileUri(`file:///ws/demo_${name}.m`)
@@ -1368,7 +1361,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         assert.strictEqual(decl.name, 'alpha')
     })
 
-    describe('matlab/resolveImplementations (protocol v7)', () => {
+    describe('matlab/resolveImplementations', () => {
         it('rejects replacement of Base.run by Base.log for bound positions and names', async () => {
             const h = createHarness(true)
             const baseUri = toCanonicalFileUri('file:///ws/Base.m')
@@ -1972,7 +1965,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         })
     })
 
-    describe('v8 resolveOutgoingCalls behavioral and consistency suite', () => {
+    describe('matlab/resolveOutgoingCalls behavior and consistency', () => {
         function assertEntitySourceClosure (res: Awaited<ReturnType<MatlabNavigationSession['resolveOutgoingCalls']>>): void {
             if (res.status === 'unsupported') {
                 assert.deepStrictEqual(res.sites, [])
@@ -2924,34 +2917,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             }
         })
 
-        it('exercises shared v8 outgoing_scripts, outgoing_sites, outgoing_races fixtures and @Class sibling invalidation', async () => {
-            const fixture = loadNavigationFixture() as {
-                protocolVersion: number
-                fixtures: {
-                    outgoing_scripts: {
-                        variants: Record<string, { relativePath: string, source: string, sha256: string, expectedStatus: string, expectedTargetKind: string, expectedEdgeKind: string }>
-                        callers: {
-                            bare_name: { relativePath: string, source: string, sha256: string, expectedStatus: string }
-                            relative_name: { relativePath: string, source: string, sha256: string, expectedStatus: string }
-                        }
-                    }
-                    outgoing_sites: {
-                        helper: { relativePath: string, source: string, sha256: string }
-                        nonBmpCaller: { relativePath: string, source: string, sha256: string, expectedHelperRange: [number, number, number, number] }
-                        bomCrlfScript: { relativePath: string, rawBytesBase64: string, rawByteSha256: string, expectedHelperRange: [number, number, number, number] }
-                        protoClassdef: { relativePath: string, source: string, sha256: string }
-                        protoBody: { relativePath: string, source: string, sha256: string, expectedHelperRange: [number, number, number, number] }
-                        unsupportedClass: { relativePath: string, source: string, sha256: string }
-                    }
-                    outgoing_races: {
-                        callerBefore: { relativePath: string, source: string, sha256: string, selectorName: string }
-                        callerAfter: { relativePath: string, source: string, sha256: string, selectorName: string }
-                        helperV1: { relativePath: string, source: string, sha256: string }
-                    }
-                }
-            }
-            assert.strictEqual(fixture.protocolVersion, 24)
-            const { outgoing_scripts: scripts, outgoing_sites: sites, outgoing_races: races } = fixture.fixtures
+        it('exercises shared outgoing_scripts, outgoing_sites, outgoing_races fixtures and @Class sibling invalidation', async () => {
+            const { outgoing_scripts: scripts, outgoing_sites: sites, outgoing_races: races } = loadMatlabFixture('matlab-navigation').fixtures
 
             // 1. Shared outgoing_scripts (first_column + bare_name)
             {

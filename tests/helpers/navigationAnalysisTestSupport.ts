@@ -1,8 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import * as crypto from 'crypto'
-import * as fs from 'fs'
-import * as path from 'path'
 import FileInfoIndex, { CodeInfo, FileIndexEntry } from '../../src/indexing/FileInfoIndex'
 import {
     normalizeMatlabSourceText,
@@ -27,11 +25,6 @@ export interface CommittedSourceSeedResult {
 export function sha256Hex (input: string | Buffer): string {
     const buf = typeof input === 'string' ? Buffer.from(input, 'utf8') : input
     return crypto.createHash('sha256').update(buf).digest('hex')
-}
-
-export function loadNavigationFixture (): Record<string, unknown> {
-    const fixturePath = path.resolve(__dirname, '../fixtures/matlab-navigation-v24.json')
-    return JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as Record<string, unknown>
 }
 
 /**
