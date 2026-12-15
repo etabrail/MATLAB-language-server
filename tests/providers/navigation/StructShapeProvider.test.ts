@@ -8,6 +8,8 @@ import {
     ResponseError
 } from 'vscode-languageserver'
 import {
+    buildFunctionCodeInfo,
+    computeSourceDigest,
     createFieldAnalysisProviderHarness,
     makeResolvedPathResult
 } from '../../helpers/fieldAnalysisTestSupport'
@@ -15,6 +17,39 @@ import {
 describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
     afterEach(() => {
         sinon.restore()
+    })
+
+    it('does not substitute live helper text for missing committed analysis text', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const uri = h.addFile('/repo/consumer.m', 'function out = consumer()\ncfg = makeConfig();\nout = cfg.value;\nend')
+        const src = 'function cfg = makeConfig()\ncfg = struct();\ncfg.value = 10;\nend'
+        const helper = h.addFile('/repo/makeConfig.m', src)
+        h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+        const token = h.fileInfoIndex.markDocumentOpen(helper, 1)
+        h.fileInfoIndex.commitCodeInfo(helper, buildFunctionCodeInfo(src), token, undefined, computeSourceDigest(src))
+
+        const target = h.target(uri, 1, 0)
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
+        assert.strictEqual(result.status, 'partial')
+        assert.deepStrictEqual(result.failedFiles, [helper])
+        assert.deepStrictEqual(result.sources, [target.source])
+        assert.strictEqual(result.fields.value?.producerCount ?? 0, 0)
+    })
+
+    it('reports only committed sources of the query and visible nested shape sites', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const uri = h.addFile('/repo/consumer.m', 'function out = consumer()\ncfg = makeConfig();\nout = cfg.inner.value;\nend', { openVersion: 0 })
+        const src = 'function cfg = makeConfig()\ncfg = struct();\ncfg.inner.value = 10;\nend'
+        const helper = h.addFile('/repo/makeConfig.m', src, { openInEditor: false })
+        h.addFile('/repo/other.m', 'function other()\nend')
+        h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+        const target = h.target(uri, 1, 0)
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
+        assert.ok(result.fields.inner.children.value.producers.some(item => item.uri === helper))
+        assert.deepStrictEqual(result.sources, [
+            target.source,
+            { uri: helper, lifecycleState: 'closed', rawByteSha256: computeSourceDigest(src) }
+        ])
     })
 
     it('rejects repeated watched helper changes during path synchronization', async () => {
@@ -53,6 +88,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.strictEqual(r1.maxDepth, 2)
         assert.strictEqual(r1.fieldCount, 0)
         assert.deepStrictEqual(r1.fields, {})
+        assert.deepStrictEqual(r1.sources, [])
 
         sinon.restore()
         const hIdle = createFieldAnalysisProviderHarness({ wsState: { state: 'idle' } })

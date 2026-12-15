@@ -1,7 +1,8 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { Position, Range, TextDocuments } from 'vscode-languageserver'
-import { TextDocument } from 'vscode-languageserver-textdocument'
+import { Position, Range } from 'vscode-languageserver'
+import type { NavigationSourceRecord } from '../providers/navigation/MatlabNavigationProtocol'
+import { buildNavigationSourceRecord } from './MatlabDefinitionResolver'
 import FileInfoIndex from './FileInfoIndex'
 import { ExternalClassMetadataProvider } from './ClassHierarchyIndex'
 import PathResolver from '../providers/navigation/PathResolver'
@@ -26,11 +27,9 @@ import {
 } from './StaticReceiverTypeResolver'
 import {
     canonicalFileKey,
-    normalizeMatlabSourceText,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../utils/CanonicalUriUtils'
-import { findOpenDocumentByUri } from './CrossFileReferenceEngine'
 import { isPositionWithinRange } from '../utils/PositionUtils'
 
 // ============================================================================
@@ -120,6 +119,7 @@ export interface FieldPathUsagesWithStatusResult {
     readonly producers: FieldPathCategoryResult
     readonly readers: FieldPathCategoryResult
     readonly existenceChecks: FieldPathCategoryResult
+    readonly sources: readonly NavigationSourceRecord[]
     readonly unresolvedCandidates: readonly FieldPathUnresolvedCandidate[]
     readonly failedFiles: readonly string[]
     readonly skippedFiles: readonly string[]
@@ -176,6 +176,7 @@ export interface StructShapeWithStatusResult {
     readonly truncatedByDepth: boolean
     readonly fieldCount: number
     readonly fields: Readonly<Record<string, StructShapeFieldNode>>
+    readonly sources: readonly NavigationSourceRecord[]
     readonly unresolvedCandidates: readonly FieldPathUnresolvedCandidate[]
     readonly failedFiles: readonly string[]
     readonly skippedFiles: readonly string[]
@@ -183,7 +184,6 @@ export interface StructShapeWithStatusResult {
 
 export interface FieldPathEngineDependencies {
     readonly fileInfoIndex: FileInfoIndex
-    readonly documentManager: TextDocuments<TextDocument>
     readonly pathResolver: PathResolver
     readonly externalMetadataProvider?: ExternalClassMetadataProvider
     readonly pathEpoch: number
@@ -1771,19 +1771,12 @@ export interface FindFieldPathUsagesOptions {
     readonly deps: FieldPathEngineDependencies
 }
 
-export interface DescribeStructShapeOptions {
-    readonly targetUri: string
-    readonly position: Position
+export interface DescribeStructShapeOptions extends FindFieldPathUsagesOptions {
     readonly maxDepth: number
-    readonly eligibleKeys: ReadonlySet<string>
-    readonly failedFiles: readonly string[]
-    readonly skippedFiles: readonly string[]
-    readonly discoveryError?: string
-    readonly missingReleaseEnv: boolean
-    readonly deps: FieldPathEngineDependencies
 }
 
 interface WorkspaceFieldGraphBuildResult {
+    readonly sourcesByKey: ReadonlyMap<string, NavigationSourceRecord>
     readonly canonicalTargetUri: string
     readonly targetKey: string
     readonly targetIR: FileFieldPathIR
@@ -1796,6 +1789,36 @@ interface WorkspaceFieldGraphBuildResult {
     readonly allWorkspaceSyntaxIssues: readonly FieldPathUnresolvedCandidate[]
     readonly nonConvergedScopes: ReadonlySet<string>
     readonly unspecializedLocalHelperScopes: ReadonlySet<string>
+}
+
+type FieldGraphOutcome = Pick<FindFieldPathUsagesOptions, 'failedFiles' | 'skippedFiles'> & (
+    | { readonly ok: true, readonly data: WorkspaceFieldGraphBuildResult }
+    | { readonly ok: false, readonly reason: string }
+)
+
+/** Project the graph's committed revisions onto only the locations that survived filtering and caps. */
+function fieldSources (
+    graph: WorkspaceFieldGraphBuildResult,
+    ...groups: Array<Iterable<{ readonly uri: string }>>
+): NavigationSourceRecord[] {
+    const keys = new Set([graph.targetKey])
+    for (const group of groups) {
+        for (const site of group) keys.add(canonicalFileKey(site.uri))
+    }
+    return Array.from(keys, key => {
+        const source = graph.sourcesByKey.get(key)
+        if (source == null) throw new Error(`Field location has no committed source: ${key}`)
+        return source
+    })
+}
+
+function * shapeSites (fields: Readonly<Record<string, StructShapeFieldNode>>): Iterable<StructShapeSite> {
+    for (const field of Object.values(fields)) {
+        yield * field.producers
+        yield * field.readers
+        yield * field.existenceChecks
+        yield * shapeSites(field.children)
+    }
 }
 
 function collectEnforcingIsfieldNodes (
@@ -1855,7 +1878,6 @@ async function checkNonStructClassReceiver (
     const classDeps: ClassNameResolutionDeps = {
         fileInfoIndex: deps.fileInfoIndex,
         pathResolver: deps.pathResolver,
-        documentManager: deps.documentManager,
         externalMetadataProvider: deps.externalMetadataProvider,
         pathEpoch: deps.pathEpoch,
         isUriInWorkspace: deps.isUriInWorkspace
@@ -1878,11 +1900,8 @@ async function checkNonStructClassReceiver (
     return null
 }
 
-async function buildWorkspaceFieldGraph (
-    targetUri: string,
-    eligibleKeys: ReadonlySet<string>,
-    deps: FieldPathEngineDependencies
-): Promise<{ readonly ok: true, readonly data: WorkspaceFieldGraphBuildResult } | { readonly ok: false, readonly reason: string }> {
+async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): Promise<FieldGraphOutcome> {
+    const { targetUri, eligibleKeys, deps } = options
     const canonicalTargetUri = toCanonicalFileUri(targetUri)
     const targetKey = canonicalFileKey(canonicalTargetUri)
 
@@ -1896,15 +1915,22 @@ async function buildWorkspaceFieldGraph (
     if (!eligibleKeys.has(targetKey)) {
         return {
             ok: false,
+            failedFiles: options.failedFiles,
+            skippedFiles: options.skippedFiles,
             reason: `Target file is excluded from indexed workspace analysis: ${canonicalTargetUri}`
         }
     }
 
-    const keysToScan = new Set<string>(eligibleKeys)
+    const sourcesByKey = new Map<string, NavigationSourceRecord>()
+    const failed = new Map(options.failedFiles.map(uri => [canonicalFileKey(uri), uri]))
+    const skipped = new Map(options.skippedFiles.map(uri => [canonicalFileKey(uri), uri]))
 
-    for (const key of keysToScan) {
+    for (const key of eligibleKeys) {
         const entry = deps.fileInfoIndex.getEntryByCanonicalKey(key)
         if (entry == null) {
+            if (!skipped.has(key) && !failed.has(key)) {
+                failed.set(key, key.startsWith('file:') ? toCanonicalFileUri(key.slice(5)) : key)
+            }
             continue
         }
         const entryFsPath = tryGetNormalizedFsPath(entry.uri) ?? entry.uri
@@ -1912,21 +1938,20 @@ async function buildWorkspaceFieldGraph (
         if (baseMatch != null) {
             workspaceResolvableNamesLower.add(baseMatch[1].toLowerCase())
         }
-        if (entry.status !== 'ok' || entry.codeInfo == null) {
+        if (entry.status === 'skippedSizeLimit') {
+            skipped.set(key, entry.uri)
+            failed.delete(key)
             continue
         }
-        let sourceText = entry.normalizedSourceText
-        if (sourceText == null) {
-            const openDoc = findOpenDocumentByUri(deps.documentManager, entry.uri)
-            if (openDoc != null) {
-                sourceText = normalizeMatlabSourceText(openDoc.getText())
-            }
-        }
-        if (sourceText == null) {
+        // Capture proof with the graph input, before asynchronous call resolution can change the index.
+        const source = buildNavigationSourceRecord(entry)
+        const sourceText = entry.normalizedSourceText
+        if (source == null || canonicalFileKey(source.uri) !== key || sourceText == null || entry.codeInfo == null) {
+            if (!skipped.has(key)) failed.set(key, entry.uri)
             continue
         }
-        const fsPath = entryFsPath
-        const ir = getCachedOrExtractFileFieldPathIR(entry.codeInfo, sourceText, fsPath, deps.inheritNestedImports)
+        sourcesByKey.set(key, source)
+        const ir = getCachedOrExtractFileFieldPathIR(entry.codeInfo, sourceText, entryFsPath, deps.inheritNestedImports)
         fileIRs.set(key, ir)
         scopesByFileKey.set(key, [...ir.scopes])
         for (const sc of ir.scopes) {
@@ -1947,11 +1972,16 @@ async function buildWorkspaceFieldGraph (
         }
     }
 
+    const coverage = {
+        failedFiles: Array.from(failed.values()).sort(),
+        skippedFiles: Array.from(skipped.values()).sort()
+    }
     const targetIR = fileIRs.get(targetKey)
     if (targetIR == null) {
         return {
             ok: false,
-            reason: `Target file is not indexed or has no source text: ${canonicalTargetUri}`
+            ...coverage,
+            reason: `Target file lacks a verified indexed source: ${canonicalTargetUri}`
         }
     }
 
@@ -5781,8 +5811,10 @@ async function buildWorkspaceFieldGraph (
 
     return {
         ok: true,
+        ...coverage,
         data: {
-            canonicalTargetUri,
+            sourcesByKey,
+            canonicalTargetUri: targetIR.uri,
             targetKey,
             targetIR,
             allScopesByKey,
@@ -5802,17 +5834,14 @@ export async function findFieldPathUsages (
     options: FindFieldPathUsagesOptions
 ): Promise<FieldPathUsagesWithStatusResult> {
     const {
-        targetUri,
         position,
-        eligibleKeys,
-        failedFiles,
-        skippedFiles,
         discoveryError,
         missingReleaseEnv,
         deps
     } = options
 
-    const built = await buildWorkspaceFieldGraph(targetUri, eligibleKeys, deps)
+    const built = await buildWorkspaceFieldGraph(options)
+    const { failedFiles, skippedFiles } = built
     if (!built.ok) {
         return makeUnsupportedResult(built.reason, failedFiles, skippedFiles)
     }
@@ -7179,6 +7208,7 @@ export async function findFieldPathUsages (
             enclosingScope: selected.enclosingScope,
             origins: Array.from(originLabels).sort()
         },
+        sources: fieldSources(built.data, producersResult.items, readersResult.items, existenceResult.items, unresolvedCandidates),
         producers: producersResult,
         readers: readersResult,
         existenceChecks: existenceResult,
@@ -7205,6 +7235,7 @@ export function makeUnsupportedResult (
         producers: emptyCat,
         readers: emptyCat,
         existenceChecks: emptyCat,
+        sources: [],
         unresolvedCandidates: [],
         failedFiles,
         skippedFiles
@@ -7228,6 +7259,7 @@ export function makeUnsupportedStructShapeResult (
         truncatedByDepth: false,
         fieldCount: 0,
         fields: {},
+        sources: [],
         unresolvedCandidates: [],
         failedFiles,
         skippedFiles
@@ -7779,11 +7811,7 @@ export async function describeStructShape (
     options: DescribeStructShapeOptions
 ): Promise<StructShapeWithStatusResult> {
     const {
-        targetUri,
         position,
-        eligibleKeys,
-        failedFiles,
-        skippedFiles,
         discoveryError,
         missingReleaseEnv,
         deps
@@ -7792,7 +7820,8 @@ export async function describeStructShape (
         ? Math.min(8, Math.max(1, options.maxDepth))
         : 4
 
-    const built = await buildWorkspaceFieldGraph(targetUri, eligibleKeys, deps)
+    const built = await buildWorkspaceFieldGraph(options)
+    const { failedFiles, skippedFiles } = built
     if (!built.ok) {
         return makeUnsupportedStructShapeResult(built.reason, maxDepth, failedFiles, skippedFiles)
     }
@@ -9767,6 +9796,7 @@ export async function describeStructShape (
         maxDepth,
         truncatedByDepth: producedTree.truncatedByDepth || consumedTruncatedByDepth,
         fieldCount: totalFieldCount,
+        sources: fieldSources(built.data, shapeSites(assembled.record), allUnresolved),
         fields: assembled.record,
         unresolvedCandidates: allUnresolved,
         failedFiles,

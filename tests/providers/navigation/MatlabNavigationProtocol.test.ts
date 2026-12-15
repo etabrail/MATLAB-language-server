@@ -24,7 +24,7 @@ import NavigationSupportProvider from '../../../src/providers/navigation/Navigat
 import PathResolver from '../../../src/providers/navigation/PathResolver'
 import { toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
 
-describe('MatlabNavigationProtocol (v11)', () => {
+describe('MatlabNavigationProtocol (v12)', () => {
     afterEach(() => {
         sinon.restore()
     })
@@ -51,6 +51,11 @@ describe('MatlabNavigationProtocol (v11)', () => {
         const target = { kind: 'position', source, position }
         assert.deepStrictEqual(parseFieldPathUsagesParams({ target }), { target })
         assert.deepStrictEqual(parseStructShapeParams({ target, maxDepth: 8 }), { target, maxDepth: 8 })
+        for (const badUri of ['file:///repo/ma\tin.m', 'file:///repo/ma\nin.m', 'file:///repo%5Cmain.m']) {
+            const input = { target: { ...target, source: { ...source, uri: badUri } } }
+            assert.throws(() => parseFieldPathUsagesParams(input), { code: ErrorCodes.InvalidParams })
+            assert.throws(() => parseStructShapeParams({ ...input, maxDepth: 4 }), { code: ErrorCodes.InvalidParams })
+        }
         for (const maxDepth of [undefined, null, 0, 9, 1.5, true, '4']) {
             assert.throws(() => parseStructShapeParams({ target, maxDepth }), { code: ErrorCodes.InvalidParams })
         }

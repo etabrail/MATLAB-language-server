@@ -217,7 +217,6 @@ class FieldPathProvider {
                 missingReleaseEnv,
                 deps: {
                     fileInfoIndex: this.deps.fileInfoIndex,
-                    documentManager,
                     pathResolver: this.deps.pathResolver,
                     externalMetadataProvider: this.deps.externalMetadataProvider,
                     pathEpoch,

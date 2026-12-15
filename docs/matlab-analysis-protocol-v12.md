@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v11
+# MATLAB Analysis Protocol v12
 
 ## Overview
 
@@ -8,13 +8,13 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 11
+      "version": 12
     }
   }
 }
 ```
 
-Serena and the server accept only the exact version 11 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
+Serena and the server accept only the exact version 12 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
 Install both repositories as a matched pair. The server provides no translation, aliases or downgrade path. Standard LSP rename is independent of custom mutation planning.
 
@@ -136,6 +136,21 @@ The server retains the original source and document lifecycle across both attemp
 
 Both methods require workspace indexing. They use the same source checks and a workspace snapshot for each attempt. A valid partial result reports incomplete coverage. A changed source produces an error, never an empty partial result.
 
+#### Source revisions for field results
+
+Every response to `matlab/fieldPathUsagesWithStatus` and `matlab/structShapeWithStatus` must include a `sources` array. Use the open and closed record formats defined above. Each distinct canonical URI in the following locations must have exactly one source record.
+
+- The query, when present
+- Each producer, reader and existence check
+- Each reported site at every level of the struct field tree
+- Each unresolved candidate
+
+A file that appears only in diagnostics, counts or omitted examples has no record. A result without locations has `sources: []`. The query source must match the revision in the request. Missing, extra or duplicate records and malformed evidence are protocol errors.
+
+The server takes the revision, normalized text and parse data from the same committed index entry. It cannot fill gaps with live document text or a new disk read. It discards the evidence when an attempt fails. Only the successful attempt supplies the response. Incomplete workspace coverage must be explicit.
+
+Serena checks the source table against all returned locations before it filters paths. It reads only admitted sources. For each admitted source, it verifies the revision and checks the UTF-16 ranges against that text. Endpoints beyond a line or within a surrogate pair are invalid. Local source drift during verification raises `StaleSymbolSourceError`. Serena extracts requested snippets from the verified text. A later file change cannot substitute a different line in the result.
+
 ### `matlab/definitionWithStatus` and `matlab/referencesWithStatus`
 
 - **Authoritative entity and source tables:** Responses return closed-key `entities` (`symbol`, `binding`, `file`, `section`) and `sources` tables with 1-to-1 closure against every returned `declarationIds` / `targetEntityId` / `occurrences` / local ambiguity candidate.
@@ -195,9 +210,9 @@ Before writing, Serena reserves the affected paths and rejects conflicts with op
 
 ## Paired Release Verification
 
-Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 11 in `tests/fixtures/matlab-source-revision-v11.json` and `tests/fixtures/matlab-navigation-v11.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
+Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 12 in `tests/fixtures/matlab-source-revision-v12.json` and `tests/fixtures/matlab-navigation-v12.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 31 cases to pass with zero skips.
+The gate requires all 34 cases to pass with zero skips.
 
 1. Built-bundle stdio protocol handshake, routing, and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
 2. Real TypeScript catalog producer to Python adapter consumer contract (`test_runtime_matlab_real_catalog_producer_through_python_adapter`).
@@ -218,5 +233,8 @@ The gate requires all 31 cases to pass with zero skips.
 26. Field usage target replacement (`test_runtime_matlab_field_path_target_revision`).
 27. Struct shape target replacement (`test_runtime_matlab_struct_shape_target_revision`).
 28-31. Close and reopen during path synchronization (`test_runtime_matlab_target_lifecycle` for definition, references, implementations and outgoing calls).
+32. A field usage result identifies the analyzed revision of each file (`test_runtime_matlab_field_result_revision[field_path]`).
+33. A struct shape result identifies the analyzed revision of each file (`test_runtime_matlab_field_result_revision[struct_shape]`).
+34. Snippets use the verified field result even if the file changes before rendering (`test_runtime_matlab_verified_field_snippets`).
 
 Release or roll back the two builds together. There is no compatibility mode.

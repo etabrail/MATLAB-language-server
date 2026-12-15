@@ -1,8 +1,8 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import assert from 'assert'
-import { Position, TextDocuments } from 'vscode-languageserver'
-import { TextDocument } from 'vscode-languageserver-textdocument'
+import { createHash } from 'crypto'
+import { Position } from 'vscode-languageserver'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import { ExternalClassMetadataProvider } from '../../src/indexing/ClassHierarchyIndex'
 import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
@@ -159,7 +159,6 @@ function makeWorkspace (options: {
     externalMetadata?: Record<string, { name: string, isSealed?: boolean, transitiveSuperclasses?: string[] }>
 } = {}) {
     const fileInfoIndex = new FileInfoIndex()
-    const documentManager = new TextDocuments(TextDocument)
     const eligibleKeys = new Set<string>()
     const pathMap = options.pathMap ?? {}
     const workspaceUris = new Set<string>()
@@ -167,7 +166,8 @@ function makeWorkspace (options: {
     const addFile = (fsPath: string, source: string, pkg = '', customCodeInfo?: CodeInfo): string => {
         const uri = toCanonicalFileUri(fsPath)
         const ci = customCodeInfo ?? autoCodeInfoForFunctions(source, pkg)
-        fileInfoIndex.parseAndStoreCodeInfo(uri, ci, source)
+        const digest = createHash('sha256').update(source, 'utf8').digest('hex')
+        fileInfoIndex.parseAndStoreCodeInfo(uri, ci, source, digest)
         const key = canonicalFileKey(uri)
         eligibleKeys.add(key)
         workspaceUris.add(key)
@@ -219,7 +219,6 @@ function makeWorkspace (options: {
 
     const deps: FieldPathEngineDependencies = {
         fileInfoIndex,
-        documentManager,
         pathResolver,
         externalMetadataProvider,
         pathEpoch: 1,

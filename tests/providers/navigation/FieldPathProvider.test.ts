@@ -9,6 +9,8 @@ import {
 } from 'vscode-languageserver'
 import { toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
 import {
+    buildFunctionCodeInfo,
+    computeSourceDigest,
     createDeferred,
     createFieldAnalysisProviderHarness,
     makeResolvedPathResult
@@ -17,6 +19,70 @@ import {
 describe('FieldPathProvider (Wave 9a)', () => {
     afterEach(() => {
         sinon.restore()
+    })
+
+    for (const operation of ['usages', 'shape']) {
+        it('uses the indexed URI for all ' + operation + ' locations when the request uses an alias', async () => {
+            const h = createFieldAnalysisProviderHarness()
+            const uri = h.addFile('/repo/main.m', 'function out = main(k)\ns = struct();\ns.value = 3;\nout = s.value;\nv = s.(k);\nend')
+            const alias = process.platform === 'win32' ? toCanonicalFileUri('/REPO/MAIN.m') : uri.replace('/main.m', '/%6Dain.m')
+            const target = h.target(alias, 3, operation === 'usages' ? 8 : 6)
+            const result = operation === 'usages'
+                ? await h.provider.handleFieldPathUsagesWithStatusRequest({ target }, h.documentManager)
+                : await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
+
+            assert.deepStrictEqual(result.sources, [{ ...target.source, uri }])
+            assert.strictEqual(result.query?.uri, uri)
+            assert.deepStrictEqual(result.unresolvedCandidates.map(candidate => candidate.uri), [uri])
+            const sites = 'fields' in result
+                ? [...result.fields.value.producers, ...result.fields.value.readers]
+                : [...result.producers.items, ...result.readers.items]
+            assert.deepStrictEqual(sites.map(site => site.uri), [uri, uri])
+        })
+    }
+
+    it('includes sources referenced only by unresolved candidates after applying the shape cap', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const uri = h.addFile('/repo/main.m', 'function out = main()\ns = struct();\ns.value = 3;\nout = s.value;\nend')
+        const digests = new Map<string, string>()
+        for (let i = 0; i < 41; i++) {
+            const src = 'function x = other' + i + '(cfg)\nx = cfg.(\nend'
+            const helper = h.addFile('/repo/other' + i + '.m', src, { openInEditor: false })
+            digests.set(helper, computeSourceDigest(src))
+        }
+        const target = h.target(uri, 3, 8)
+        const usage = await h.provider.handleFieldPathUsagesWithStatusRequest({ target }, h.documentManager)
+        const shape = await h.provider.handleStructShapeWithStatusRequest({
+            target: h.target(uri, 3, 6), maxDepth: 4
+        }, h.documentManager)
+        assert.strictEqual(usage.unresolvedCandidates.length, 41)
+        assert.strictEqual(shape.unresolvedCandidates.length, 40)
+        for (const result of [usage, shape]) {
+            assert.strictEqual(result.status, 'partial')
+            assert.deepStrictEqual(result.sources, [
+                target.source,
+                ...result.unresolvedCandidates.map(c => ({
+                    uri: c.uri, lifecycleState: 'closed', rawByteSha256: digests.get(c.uri)
+                }))
+            ])
+        }
+    })
+
+    it('excludes a helper without committed evidence and preserves verified locations', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const uri = h.addFile('/repo/consumer.m', 'function out = consumer()\ncfg = makeConfig();\nout = cfg.value;\nend')
+        const src = 'function cfg = makeConfig()\ncfg = struct();\ncfg.value = 10;\nend'
+        const helper = h.addFile('/repo/makeConfig.m', src, { openInEditor: false })
+        h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+        h.fileInfoIndex.commitCodeInfo(helper, buildFunctionCodeInfo(src), undefined, src)
+
+        const target = h.target(uri, 2, 10)
+        const result = await h.provider.handleFieldPathUsagesWithStatusRequest({ target }, h.documentManager)
+        assert.strictEqual(result.status, 'partial')
+        assert.deepStrictEqual(result.failedFiles, [helper])
+        assert.deepStrictEqual(result.sources, [target.source])
+        assert.ok(result.readers.items.some(item => item.uri === uri))
+        assert.ok(result.producers.items.every(item => item.uri !== helper))
     })
 
     it('refreshes producers after a watched helper changes during path synchronization', async () => {
@@ -63,6 +129,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
             h2.documentManager
         )
         assert.strictEqual(r2.status, 'unsupported')
+        assert.deepStrictEqual(r2.sources, [])
         sinon.restore()
 
         const h3 = createFieldAnalysisProviderHarness({ wsState: { state: 'idle' } })
@@ -195,6 +262,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
 
         const hStable = createFieldAnalysisProviderHarness()
         const consumerUri = hStable.addFile('/repo/consumer.m', consumerSrc)
+        hStable.addFile('/repo/unrelated.m', 'function unrelated()\nend')
         const helperUri = hStable.addFile('/repo/makeConfig.m', helperV1, { openInEditor: false })
         hStable.setOnResolvePathDetailed((name) => name === 'makeConfig'
             ? makeResolvedPathResult(helperUri)
@@ -206,6 +274,10 @@ describe('FieldPathProvider (Wave 9a)', () => {
             hStable.documentManager
         )
         assert.strictEqual(stableRes.status, 'complete')
+        assert.deepStrictEqual(stableRes.sources, [
+            hStable.target(consumerUri, 2, 10).source,
+            { uri: helperUri, lifecycleState: 'closed', rawByteSha256: computeSourceDigest(helperV1) }
+        ])
         assert.strictEqual(hStable.ensureAllOpenStub.callCount, 1)
         assert.strictEqual(hStable.ensureWorkspaceIndexedStub.callCount, 1)
         assert.strictEqual(hStable.ensurePathReadyStub.callCount, 1)
@@ -239,6 +311,10 @@ describe('FieldPathProvider (Wave 9a)', () => {
             hRetry.documentManager
         )
         assert.strictEqual(retryRes.status, 'complete')
+        assert.deepStrictEqual(retryRes.sources, [
+            hRetry.target(retryConsumerUri, 2, 10).source,
+            { uri: retryHelperUri, lifecycleState: 'closed', rawByteSha256: computeSourceDigest(helperV2) }
+        ])
         assert.strictEqual(hRetry.ensureAllOpenStub.callCount, 2)
         assert.strictEqual(hRetry.ensureWorkspaceIndexedStub.callCount, 2)
         assert.strictEqual(hRetry.ensurePathReadyStub.callCount, 2)

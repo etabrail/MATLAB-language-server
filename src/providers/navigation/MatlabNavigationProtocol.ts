@@ -497,6 +497,10 @@ function parseNonEmptyCanonicalFileUri (value: unknown, method: string, context:
     if (typeof value !== 'string' || !/^file:\/\/[^/?#]*\/[^?#]+$/i.test(value)) {
         invalidParams(method, `${context} must be an absolute file URI without a query or fragment.`)
     }
+    // Reject raw controls before a URI parser can silently remove them.
+    if (Array.from(value).some(c => c < ' ' || c === '\x7f')) {
+        invalidParams(method, 'Invalid control character in file URI.')
+    }
     // Validate the path before canonicalization removes traversal components.
     let decoded: string
     try {
