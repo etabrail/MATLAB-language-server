@@ -667,8 +667,9 @@ describe('NavigationSupportProvider', () => {
                 { onAttempt: () => { attempts += 1 } }
             )
             assert.strictEqual(attempts, 1)
-            assert.strictEqual(res.status, 'complete')
+            assert.ok(res.outcome === 'analyzed')
             assert.strictEqual(res.callerKind, 'script')
+            assert.deepStrictEqual(res.sites, [])
         })
     })
 })

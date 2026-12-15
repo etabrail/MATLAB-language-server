@@ -32,7 +32,7 @@ interface MatlabFixtures {
     'matlab-navigation': {
         fixtures: {
             outgoing_scripts: {
-                variants: Record<string, Script & { expectedStatus: string, expectedTargetKind: string, expectedEdgeKind: string }>
+                variants: Record<string, Script & { expectedTargetKind: string, expectedEdgeKind: string }>
                 callers: { bare_name: Script }
             }
             outgoing_sites: {

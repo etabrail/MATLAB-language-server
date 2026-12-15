@@ -67,8 +67,6 @@ export interface OutgoingParams {
     readonly target: OutgoingTarget
 }
 
-export type OutgoingCallsCompletenessStatus = 'complete' | 'partial' | 'unsupported'
-
 export type OutgoingCallEdgeKind =
     | 'direct_call'
     | 'constructor'
@@ -146,6 +144,7 @@ export interface UnresolvedCallSite {
 export type CallSite = ResolvedCallSite | UnresolvedCallSite
 
 export interface AnalyzedCalls {
+    readonly outcome: 'analyzed'
     readonly callerId: string
     readonly callerKind: OutgoingCallerKind
     readonly prototypeId?: string
@@ -155,15 +154,8 @@ export interface AnalyzedCalls {
 }
 
 export type OutgoingResult =
-    | (AnalyzedCalls & { readonly status: 'complete' })
-    | (AnalyzedCalls & { readonly status: 'partial', readonly reason: string })
-    | {
-        readonly status: 'unsupported'
-        readonly reason: string
-        readonly sites: readonly []
-        readonly entities: readonly []
-        readonly sources: readonly []
-    }
+    | AnalyzedCalls
+    | { readonly outcome: 'unsupported', readonly reason: string }
 
 export interface FieldPathUsagesParams {
     readonly target: BoundPositionTarget

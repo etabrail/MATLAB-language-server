@@ -590,7 +590,11 @@ describe('DefinitionProvider (Wave 7)', () => {
         )
         assert.strictEqual(ambRes.status, 'ambiguous')
         assert.strictEqual(ambRes.locations.length, 0)
-        assert.ok((ambRes.candidates?.length ?? 0) === 2)
+        assert.strictEqual(ambRes.reason, 'Multiple wildcard imports match "compute".')
+        assert.deepStrictEqual(ambRes.candidates?.map(({ kind, label }) => ({ kind, label })), [
+            { kind: 'local', label: 'pkgA.compute' },
+            { kind: 'local', label: 'pkgB.compute' }
+        ])
     })
 
     it('resolves typed receivers (arguments block, typed property, single-assignment constructor), inherited members, obj.method@Super(), and fails closed on untyped/reassigned receivers', async () => {
@@ -3884,7 +3888,9 @@ describe('DefinitionProvider (Wave 7)', () => {
             )
             assert.strictEqual(res.status, 'ambiguous')
             assert.ok(res.candidates != null && res.candidates.length === 2)
+            assert.strictEqual(res.reason, 'Multiple wildcard imports match "compute".')
             assert.strictEqual(res.candidates[0].kind, 'local')
+            assert.strictEqual(res.candidates[0].label, 'pkgA.compute')
             assert.deepStrictEqual(res.candidates[1], { kind: 'label', label: 'pkgB.compute' })
         })
 

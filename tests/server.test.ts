@@ -963,7 +963,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
         ClientConnection._setConnection(lsp.connection)
 
         const mockOutgoingResult = {
-            status: 'complete' as const,
+            outcome: 'analyzed' as const,
             callerId: 'e1',
             callerKind: 'function' as const,
             sites: [],

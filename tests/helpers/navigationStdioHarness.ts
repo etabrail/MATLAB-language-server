@@ -181,6 +181,7 @@ export interface NavigationStdioOutcomeRecord {
     readonly method: string
     readonly kind: 'result' | 'error'
     readonly status?: string
+    readonly outcome?: 'analyzed' | 'unsupported'
     readonly errorCode?: number
     readonly message?: string
 }
@@ -951,7 +952,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
                     }
                 }
             )
-            stats.outcomes.push({ method, kind: 'result', status: result.status })
+            stats.outcomes.push({ method, kind: 'result', outcome: result.outcome })
             writeStats()
             return result
         } catch (err: unknown) {

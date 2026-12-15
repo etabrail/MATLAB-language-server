@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v26
+# MATLAB Analysis Protocol v27
 
 ## Overview
 
@@ -8,7 +8,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 26
+      "version": 27
     }
   }
 }
@@ -40,7 +40,7 @@ Every verified `externalTarget` emitted across `matlab/definitionWithStatus`, `m
 Strict invariants enforced by both endpoints:
 
 - `qualifiedName` must be a non-blank string; `null` values, extra keys, legacy untagged records, and `fsPath` are rejected fail-closed as protocol errors.
-- Known workspace membership takes precedence over file extension and external metadata. Non-`.m` files inside the workspace (such as workspace `.mexw64` binaries) are never classified as external: declaration lookup returns `status: "unsupported"` and outgoing calls emit an explicit unresolved site with `issue: "unverified_target"` and `status: "partial"` while preserving all independently verified calls.
+- Known workspace membership takes precedence over file extension and external metadata. Non-`.m` files inside the workspace (such as workspace `.mexw64` binaries) are never classified as external. Declaration lookup returns `status: "unsupported"`. Outgoing calls preserve all independently verified calls and report the unresolved site with `issue: "unverified_target"`. Serena derives partial coverage from that site.
 - For external outgoing-call edges, `targetKind` must equal `externalTarget.kind`, property/event targets are non-callable, and `"unknown"` is permitted only for file-backed external targets.
 - Ambiguity candidates in `matlab/definitionWithStatus` and unresolved outgoing-call sites use a closed three-variant union:
   - `{ "kind": "local", "label": string, "entityId": string }` (backed by a verified local entity and source record)
@@ -199,6 +199,8 @@ Both methods count distinct unresolved candidates across the full analysis. The 
 Return the first `min(40, unresolvedCandidateCount)` examples. Put findings from the selected value first. Unlinked accesses and workspace-wide diagnostics follow. These diagnostics include unsupported syntax and scopes where fixed-point analysis did not converge. Within each group, sort by URI, start line, start character, category, kind, expression and reason. Compare strings by UTF-16 code unit. A file that occurs only in omitted examples has no source record. This limit applies only to unresolved examples. Return all confirmed field usages and apply the separate struct shape limits below.
 
 Serena combines the affected categories with the categories of excluded confirmed occurrences. The result is partial if this union is nonempty. Filtering an unresolved example changes only the example counts. Serena checks the example count before filtering. It keeps all server causes and reports the unresolved total as the sum of omitted, filtered and retained candidates. Excluding a known occurrence increments `filtered_occurrence_count` separately and makes the affected category and the overall result partial. A filtered query returns an unsupported result. Only admitted examples may appear in the answer.
+
+Serena validates the raw `failedFiles` and `skippedFiles` evidence before it applies project rules. It reports only admitted paths. For rejected diagnostics, detailed results give the total in `dropped_diagnostics_count` and group the counts by category and rejection reason in `dropped_diagnostics`. These records contain no paths. They do not count as filtered occurrences or unresolved examples. Filtering a diagnostic does not remove its coverage cause or change an unsupported outcome.
 
 The detailed JSON reports `coverage_causes`, `unresolved_candidate_count`, `unresolved_candidates_omitted`, `unresolved_candidates_filtered`, `unresolved_candidates_retained` and `filtered_occurrence_count`. Each cause includes its affected categories. The complete rendered answer, including any warning, must fit `max_answer_chars`. A warning requires at least eight characters. Short answers give priority to status and counts.
 
@@ -359,15 +361,22 @@ Implementation lookup requires workspace indexing. Standard `textDocument/implem
 
 Outgoing calls work with either workspace indexing setting. The server checks the working directory when it resolves a relative subfolder for `run`. A separate implementation file for a selected `@Class` prototype is a dependency. The submitted source identifies the prototype.
 
-- **Response (`OutgoingResult`):** Closed-key union discriminated by `status`:
-  - `status: "complete"` — `callerId`, `callerKind`, optional `prototypeId`, `sites` (resolved only), `entities`, `sources` (`reason` forbidden).
-  - `status: "partial"` — same plus non-empty `reason`; retains resolved and unresolved `sites` (including explicit `unverified_target` for lost local resolutions).
-  - `status: "unsupported"` — non-empty `reason` and empty `sites: []`, `entities: []`, `sources: []`.
-- **Site & closure invariants:**
-  - `callerId` identifies the physical executable symbol or proven script file; `prototypeId` is included only for a distinct, linked `@Class` method prototype; all site ranges use the physical caller's 0-based UTF-16 coordinates.
-  - Every local `CallTarget` edge points to a verified callable symbol (`symbol`) or proven script (`file`), never a `binding`, `section`, or unknown local target.
-  - Sites are deterministically ordered by `(range.start, range.end, expression)`. Identical edges at the same occurrence are deduplicated keeping first arrival order; distinct edge kinds, targets, and virtual flags are preserved; a failed proof at an occurrence cannot be overwritten by a resolved branch.
-  - `entities` matches the exact set of referenced IDs (`callerId`, optional `prototypeId`, resolved local edges, local unresolved candidates); `sources` matches the distinct local entity URIs 1-to-1.
+The response has one of two closed forms.
+
+- `outcome: "analyzed"` requires `callerId`, `callerKind`, `sites`, `entities` and `sources`. It permits an optional `prototypeId`. The sites can be resolved, unresolved or a mixture. Each unresolved site carries its own `issue`, nonempty `reason` and `candidates`.
+- `outcome: "unsupported"` has only `outcome` and a nonempty `reason`.
+
+`callerId` identifies the physical executable symbol or proven script file. Include `prototypeId` only for a distinct, linked `@Class` method prototype. All site ranges use the physical caller's zero-based UTF-16 coordinates.
+
+Each resolved site has at least one edge. Each local edge points to a verified callable symbol (`symbol`) or proven script (`file`). Order sites by range start, range end and expression. Keep the first occurrence of identical edges at one site. Preserve distinct edge kinds, targets and virtual flags. A resolved branch cannot erase a failed proof.
+
+The `entities` table contains exactly the caller, optional prototype, resolved local targets and local candidates. The `sources` table has one entry per distinct local entity URI.
+
+Serena derives completeness after it applies project rules. If a site loses its last edge, its issue becomes `filtered_target`. If an edge remains, the site stays resolved. Any unresolved site or rejected edge or candidate makes the result `partial`. All other analyzed results are `complete`. Hiding external callees for display does not change completeness.
+
+When several wildcard imports match a call, use qualified names as candidate labels. Keep the list of matches in the candidate records only. This lets Serena omit an ignored match without exposing its path in the reason.
+
+Serena emits one warning for a partial or unsupported result. It counts unresolved sites separately from rejected edges and candidates. The entire answer, including the warning, must fit `max_answer_chars`. A warning requires at least eight characters. For small budgets, prioritize the status and counts. Shortening the answer does not trigger another request.
 
 ### `matlab/planMutation`
 
@@ -390,7 +399,7 @@ Before writing, Serena reserves the affected paths and rejects conflicts with op
 
 Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in both `tests/fixtures/matlab-source-revision.json` and `tests/fixtures/matlab-navigation.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 122 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
+The gate requires all 128 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
 
 | Cases | Checks |
 | ---: | --- |
@@ -406,5 +415,7 @@ The gate requires all 122 cases to pass with zero skips. Each struct shape scena
 | 103-114 | Known and unresolved helper reads with incomplete workspace discovery or unavailable release information |
 | 115-118 | One read from `..data/makeConfig.m` in an untrusted workspace, admitted or explicitly ignored in each site mode |
 | 119-122 | References and implementations with unavailable release information and a rejected match or skipped-file diagnostic |
+| 123-126 | Outgoing calls with and without a missing call, an admitted or ignored helper in a second workspace, and a 60-character answer limit |
+| 127-128 | Ambiguous wildcard imports with both candidates admitted or one ignored in a second workspace |
 
 Release or roll back the two builds together. There is no compatibility mode.

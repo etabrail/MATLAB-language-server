@@ -27,7 +27,15 @@ import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../src/lifecycle/PathSynchronizer'
 import NotificationService from '../../src/notifications/NotificationService'
 import DefinitionProvider from '../../src/providers/navigation/DefinitionProvider'
-import { DefinitionV6Params, ImplementationsV7Params, NavigationSourceRecord, OutgoingParams, ReferencesParams } from '../../src/providers/navigation/MatlabNavigationProtocol'
+import {
+    AnalyzedCalls,
+    DefinitionV6Params,
+    ImplementationsV7Params,
+    NavigationSourceRecord,
+    OutgoingParams,
+    OutgoingResult,
+    ReferencesParams
+} from '../../src/providers/navigation/MatlabNavigationProtocol'
 import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
 import { RenameEnvironmentProvider } from '../../src/refactoring/MatlabRenameEnvironmentService'
 import { canonicalFileKey, isPathWithinFolder, toCanonicalFileUri, tryGetNormalizedFsPath } from '../../src/utils/CanonicalUriUtils'
@@ -2027,14 +2035,18 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
     })
 
     describe('matlab/resolveOutgoingCalls behavior and consistency', () => {
-        function assertEntitySourceClosure (res: Awaited<ReturnType<MatlabNavigationSession['resolveOutgoingCalls']>>): void {
-            if (res.status === 'unsupported') {
-                assert.deepStrictEqual(res.sites, [])
-                assert.deepStrictEqual(res.entities, [])
-                assert.deepStrictEqual(res.sources, [])
-                assert.ok(res.reason.trim().length > 0)
-                return
-            }
+        function assertUnsupportedCalls (res: OutgoingResult): void {
+            assert.ok(res.outcome === 'unsupported')
+            assert.deepStrictEqual(Object.keys(res).sort(), ['outcome', 'reason'])
+            assert.ok(res.reason.trim().length > 0)
+        }
+
+        function assertAnalyzedCalls (res: OutgoingResult): asserts res is AnalyzedCalls {
+            assert.ok(res.outcome === 'analyzed')
+            const keys = ['outcome', 'callerId', 'callerKind', 'entities', 'sites', 'sources']
+            if (res.prototypeId != null) keys.push('prototypeId')
+            assert.deepStrictEqual(Object.keys(res).sort(), keys.sort())
+
             const entityIds = new Set(res.entities.map(e => e.id))
             assert.strictEqual(entityIds.size, res.entities.length, 'Entity IDs must be unique')
 
@@ -2151,7 +2163,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                             }
                         }, h.documentManager, { onAttempt: () => { attempts += 1 } })
                         assert.strictEqual(attempts, 1)
-                        assertEntitySourceClosure(res)
+                        assertAnalyzedCalls(res)
                         assert.strictEqual(res.sites.length, 2)
                         const [first, second] = res.sites
                         if (first.kind !== 'resolved') {
@@ -2165,7 +2177,6 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                         assert.strictEqual(res.entities.find(e => e.id === local.entityId)?.uri, helper)
                         assert.strictEqual(second.expression, name)
                         if (localBinary || evidence === 'missing') {
-                            assert.strictEqual(res.status, 'partial')
                             if (second.kind !== 'unresolved') {
                                 throw new Error('Expected second.kind=unresolved, got ' + second.kind)
                             }
@@ -2173,7 +2184,6 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                             assert.ok(second.reason.trim().length > 0)
                             return
                         }
-                        assert.strictEqual(res.status, 'complete')
                         if (second.kind !== 'resolved') {
                             throw new Error('Expected second.kind=resolved, got ' + second.kind)
                         }
@@ -2230,9 +2240,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     )
 
                     assert.strictEqual(attempts, 1)
-                    assertEntitySourceClosure(res)
+                    assertAnalyzedCalls(res)
                     if (script.length > 0) {
-                        assert.ok(res.status === 'complete')
                         assert.strictEqual(res.callerKind, 'script')
                         assert.strictEqual(res.sites.length, 1)
                         assert.strictEqual(res.sites[0].kind, 'resolved')
@@ -2250,7 +2259,6 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                             }
                         }
                     } else {
-                        assert.ok(res.status === 'partial')
                         assert.strictEqual(res.callerKind, 'script')
                         assert.strictEqual(res.sites.length, 1)
                         assert.strictEqual(res.sites[0].kind, 'unresolved')
@@ -2371,8 +2379,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 h.documentManager
             )
 
-            assertEntitySourceClosure(res)
-            assert.ok(res.status === 'complete')
+            assertAnalyzedCalls(res)
+            assert.ok(res.sites.every(site => site.kind === 'resolved'))
             assert.strictEqual(res.callerKind, 'function')
             assert.strictEqual(res.prototypeId, undefined)
 
@@ -2500,8 +2508,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 },
                 h.documentManager
             )
-            assertEntitySourceClosure(res)
-            assert.ok(res.status === 'partial')
+            assertAnalyzedCalls(res)
             assert.strictEqual(h.getCheckBuiltinsCalls(), 1)
 
             const resolvedSites = res.sites.filter((s): s is Extract<typeof s, { kind: 'resolved' }> => s.kind === 'resolved')
@@ -2529,8 +2536,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 { onAttempt: () => { scriptOnFnAttempts += 1 } }
             )
             assert.strictEqual(scriptOnFnAttempts, 1)
-            assert.strictEqual(scriptOnFn.status, 'unsupported')
-            assertEntitySourceClosure(scriptOnFn)
+            assertUnsupportedCalls(scriptOnFn)
 
             // Virtual vs superclass dispatch + skipping property/struct indexing + untyped receiver + unsupported classdef/property/abstract prototype
             const baseUri = toCanonicalFileUri('file:///ws/BaseSvc.m')
@@ -2621,8 +2627,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     { target: { kind: 'name', source: sourceFor(h, baseUri), selector: { kind: 'namePath', segments: segs, matchMode: 'exact' } } },
                     h.documentManager
                 )
-                assert.strictEqual(unsup.status, 'unsupported')
-                assertEntitySourceClosure(unsup)
+                assertUnsupportedCalls(unsup)
             }
 
             const subUri = toCanonicalFileUri('file:///ws/SubSvc.m')
@@ -2699,8 +2704,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 { target: { kind: 'name', source: sourceFor(h, subUri), selector: { kind: 'namePath', segments: [{ name: 'SubSvc' }, { name: 'run' }], matchMode: 'exact' } } },
                 h.documentManager
             )
-            assertEntitySourceClosure(subRes)
-            assert.ok(subRes.status === 'partial')
+            assertAnalyzedCalls(subRes)
             const computeEnt = subRes.entities.find(e => e.name === 'compute')
             assert.ok(computeEnt != null)
             const computeSites = subRes.sites.filter(
@@ -2743,8 +2747,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 },
                 h.documentManager
             )
-            assertEntitySourceClosure(res)
-            assert.ok(res.status === 'complete')
+            assertAnalyzedCalls(res)
             assert.ok(res.prototypeId != null, 'Expected prototypeId for distinct linked prototype')
             assert.notStrictEqual(res.prototypeId, res.callerId)
 
@@ -2752,7 +2755,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             const protoEntity = res.entities.find(e => e.id === res.prototypeId)
             assert.strictEqual(callerEntity?.uri, bodyUri)
             assert.strictEqual(protoEntity?.uri, classdefUri)
-            assert.strictEqual(res.sites.length, 1)
+            assert.deepStrictEqual(res.sites.map(site => site.kind), ['resolved'])
             assert.strictEqual(res.sites[0].range.start.line, 1)
         })
 
@@ -2825,8 +2828,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     { onAttempt: () => { attempts += 1 } }
                 )
                 assert.strictEqual(attempts, 1)
-                assert.strictEqual(res.status, 'complete')
-                assertEntitySourceClosure(res)
+                assertAnalyzedCalls(res)
+                assert.deepStrictEqual(res.sites.map(site => site.kind), ['resolved'])
             }
 
             // 4. Resolver cache invalidation once -> succeeds in 2 attempts; twice -> ContentModified in 2 attempts
@@ -2850,7 +2853,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     { onAttempt: () => { attempts += 1 } }
                 )
                 assert.strictEqual(attempts, 2)
-                assert.strictEqual(res.status, 'complete')
+                assertAnalyzedCalls(res)
+                assert.deepStrictEqual(res.sites.map(site => site.kind), ['resolved'])
 
                 // Now invalidate on every call -> terminal ContentModified in 2 attempts
                 h.setResolveHook(() => { h.invalidateResolverCache() })
@@ -2893,8 +2897,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     { onAttempt: () => { attempts += 1 } }
                 )
                 assert.strictEqual(attempts, 2)
-                assert.strictEqual(res.status, 'complete')
-                assertEntitySourceClosure(res)
+                assertAnalyzedCalls(res)
+                assert.deepStrictEqual(res.sites.map(site => site.kind), ['resolved'])
                 assert.ok(res.entities.some(e => e.uri === sub2Uri))
                 assert.strictEqual(res.entities.some(e => e.uri === sub1Uri), false)
             }
@@ -2997,8 +3001,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     { target: { kind: 'script', source: { uri: callerUri, lifecycleState: 'closed', rawByteSha256: callerSha } } },
                     h.documentManager
                 )
-                assertEntitySourceClosure(res)
-                assert.strictEqual(res.status, scripts.variants.first_column.expectedStatus)
+                assertAnalyzedCalls(res)
                 assert.strictEqual(res.sites.length, 1)
                 assert.strictEqual(res.sites[0].kind, 'resolved')
                 if (res.sites[0].kind === 'resolved') {
@@ -3033,9 +3036,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     { target: { kind: 'name', source: sourceFor(h, nonBmpUri), selector: { kind: 'namePath', segments: [{ name: 'nonBmpCaller' }], matchMode: 'exact' } } },
                     h.documentManager
                 )
-                assertEntitySourceClosure(nonBmpRes)
-                assert.strictEqual(nonBmpRes.status, 'complete')
-                assert.strictEqual(nonBmpRes.sites.length, 1)
+                assertAnalyzedCalls(nonBmpRes)
+                assert.deepStrictEqual(nonBmpRes.sites.map(site => site.kind), ['resolved'])
                 const r = nonBmpRes.sites[0].range
                 assert.deepStrictEqual([r.start.line, r.start.character, r.end.line, r.end.character], sites.nonBmpCaller.expectedHelperRange)
 
@@ -3046,9 +3048,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     { target: { kind: 'script', source: { uri: bomScriptUri, lifecycleState: 'closed', rawByteSha256: bomSha } } },
                     h.documentManager
                 )
-                assertEntitySourceClosure(bomRes)
-                assert.strictEqual(bomRes.status, 'complete')
-                assert.strictEqual(bomRes.sites.length, 1)
+                assertAnalyzedCalls(bomRes)
+                assert.deepStrictEqual(bomRes.sites.map(site => site.kind), ['resolved'])
                 const br = bomRes.sites[0].range
                 assert.deepStrictEqual([br.start.line, br.start.character, br.end.line, br.end.character], sites.bomCrlfScript.expectedHelperRange)
 
@@ -3073,8 +3074,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     { onAttempt: () => { siblingAttempts += 1 } }
                 )
                 assert.strictEqual(siblingAttempts, 2)
-                assertEntitySourceClosure(protoRes)
-                assert.ok(protoRes.status === 'complete')
+                assertAnalyzedCalls(protoRes)
+                assert.deepStrictEqual(protoRes.sites.map(site => site.kind), ['resolved'])
                 assert.ok(protoRes.prototypeId != null)
             }
 

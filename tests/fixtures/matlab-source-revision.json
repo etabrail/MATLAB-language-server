@@ -1,5 +1,5 @@
 {
-  "protocolVersion": 26,
+  "protocolVersion": 27,
   "vectors": {
     "plain_utf8": {
       "rawBytesBase64": "ZnVuY3Rpb24gZGVtbygpCiAgICB4ID0gMTsKZW5kCg==",

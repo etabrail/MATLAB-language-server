@@ -1,5 +1,5 @@
 {
-  "protocolVersion": 26,
+  "protocolVersion": 27,
   "fixtures": {
     "basic_function": {
       "callee": {
@@ -420,7 +420,6 @@
           "relativePath": "setup.m",
           "source": "x = 1;\n",
           "sha256": "9a02156356e959f9b05a03bc691270d7ea11311ddf83b30b8757d3e212b18973",
-          "expectedStatus": "complete",
           "expectedTargetKind": "script",
           "expectedEdgeKind": "dynamic_literal_call"
         },
@@ -428,7 +427,6 @@
           "relativePath": "setup.m",
           "source": " x = 1;\n",
           "sha256": "133a6521c0747592f77cacb134a32f8789f514652db3dcea9526de6390d00aab",
-          "expectedStatus": "complete",
           "expectedTargetKind": "script",
           "expectedEdgeKind": "dynamic_literal_call"
         },
@@ -436,7 +434,6 @@
           "relativePath": "setup.m",
           "source": "% setup\nx = 1;\n",
           "sha256": "aac8d64dbdfd77d255526399890ad8801b66fe506dab80d0bd61f5ee3b245109",
-          "expectedStatus": "complete",
           "expectedTargetKind": "script",
           "expectedEdgeKind": "dynamic_literal_call"
         }

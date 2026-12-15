@@ -62,11 +62,11 @@ import * as FileNameUtils from '../utils/FileNameUtils'
 import { isPositionWithinRange } from '../utils/PositionUtils'
 
 import type {
+    AnalyzedCalls,
     CallEdge,
     DefinitionCandidateV6,
     OutgoingCallEdgeKind,
     OutgoingCallerKind,
-    OutgoingCallsCompletenessStatus,
     OutgoingCallTargetKind,
     OutgoingCallUnresolvedKind,
     OutgoingResult
@@ -75,13 +75,12 @@ import type {
 export type {
     OutgoingCallEdgeKind,
     OutgoingCallerKind,
-    OutgoingCallsCompletenessStatus,
     OutgoingCallTargetKind,
     OutgoingCallUnresolvedKind
 }
 
 // ============================================================================
-// Public Engine Types (Protocol v8)
+// Public Engine Types
 // ============================================================================
 
 export interface PreparedOutgoingCaller {
@@ -105,13 +104,7 @@ export interface PreparedOutgoingAttempt {
 }
 
 export function makeUnsupportedOutgoingResult (reason: string): OutgoingResult {
-    return {
-        status: 'unsupported',
-        reason,
-        sites: [],
-        entities: [],
-        sources: []
-    }
+    return { outcome: 'unsupported', reason }
 }
 
 // ============================================================================
@@ -1235,12 +1228,12 @@ function classifyWorkspaceLocation (
 }
 
 // ============================================================================
-// Main Outgoing Calls Analysis Engine (Depth-1, Protocol v8)
+// Main Outgoing Calls Analysis Engine (Depth-1)
 // ============================================================================
 
 export async function analyzeOutgoingCalls (
     attempt: PreparedOutgoingAttempt
-): Promise<OutgoingResult> {
+): Promise<AnalyzedCalls> {
     const { caller, session, trackedView, runResolver, getSynchronizedWorkingDirectory } = attempt
     const codeInfo = session.codeInfo
     const sourceIndex = session.sourceIndex
@@ -2099,44 +2092,13 @@ export async function analyzeOutgoingCalls (
         }
     }
 
-    // =========================================================================
-    // Finalize Deterministic Site Output & Tri-State Completeness
-    // =========================================================================
-    const sites = sitesCollector.finish()
-    const unresolvedSites = sites.filter(
-        (s): s is Extract<typeof s, { kind: 'unresolved' }> => s.kind === 'unresolved'
-    )
-    const entities = table.buildEntities()
-    const sources = table.buildSources()
-
-    if (unresolvedSites.length > 0) {
-        const kindCounts = new Map<OutgoingCallUnresolvedKind, number>()
-        for (const u of unresolvedSites) {
-            kindCounts.set(u.issue, (kindCounts.get(u.issue) ?? 0) + 1)
-        }
-        const summary = Array.from(kindCounts.entries())
-            .sort((a, b) => a[0].localeCompare(b[0]))
-            .map(([k, n]) => `${n} ${k}`)
-            .join(', ')
-        return {
-            status: 'partial',
-            reason: `Outgoing calls for "${caller.callerLabel}" are partial due to ${unresolvedSites.length} unresolved call site(s) (${summary}).`,
-            callerId,
-            callerKind: caller.callerKind,
-            ...(prototypeId != null ? { prototypeId } : {}),
-            sites,
-            entities,
-            sources
-        }
-    }
-
     return {
-        status: 'complete',
+        outcome: 'analyzed',
         callerId,
         callerKind: caller.callerKind,
         ...(prototypeId != null ? { prototypeId } : {}),
-        sites,
-        entities,
-        sources
+        sites: sitesCollector.finish(),
+        entities: table.buildEntities(),
+        sources: table.buildSources()
     }
 }

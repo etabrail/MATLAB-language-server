@@ -2487,7 +2487,7 @@ class DefinitionProvider {
                             if (h.status === 'resolved' && h.locations.length > 0) {
                                 return {
                                     kind: 'local',
-                                    label: FileNameUtils.getFilePathFromUri(h.locations[0].uri),
+                                    label: candidateLabel,
                                     uri: h.locations[0].uri,
                                     range: h.locations[0].range
                                 }
@@ -2507,7 +2507,7 @@ class DefinitionProvider {
                         return {
                             locations: [],
                             status: 'ambiguous',
-                            reason: `Multiple wildcard imports match "${rawJoined}": ${candidates.map(c => c.label).join(', ')}.`,
+                            reason: `Multiple wildcard imports match "${rawJoined}".`,
                             candidates
                         }
                     }
