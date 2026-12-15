@@ -1,9 +1,9 @@
 // Copyright 2026 The MathWorks, Inc.
 
 /**
- * Test-only framed JSON-RPC stdio peer for paired cross-repository MATLAB navigation v7
- * (`matlab/definitionWithStatus`, `matlab/referencesWithStatus`, and `matlab/resolveImplementations`)
- * verification.
+ * Test-only framed JSON-RPC stdio peer for paired cross-repository MATLAB navigation v8
+ * (`matlab/definitionWithStatus`, `matlab/referencesWithStatus`, `matlab/resolveImplementations`,
+ * and `matlab/resolveOutgoingCalls`) verification.
  *
  * Uses standard LSP stdio framing, real `MatlabAnalysisProtocolSession`, real
  * `FileInfoIndex`, real `NavigationSupportProvider`, real `DefinitionProvider`,
@@ -55,6 +55,7 @@ import {
 export interface NavigationStdioFileSpec {
     readonly uri: string
     readonly source: string
+    readonly rawBytesBase64?: string
     readonly pkg?: string
     readonly classDefFolder?: string
     readonly isExternalClassMethod?: boolean
@@ -117,6 +118,38 @@ export type NavigationScriptedMutation =
     | {
         readonly trigger: NavigationMutationTrigger
         readonly onCall: number
+        readonly kind: 'resolver_cache_epoch'
+    }
+    | {
+        readonly trigger: NavigationMutationTrigger
+        readonly onCall: number
+        readonly kind: 'working_directory'
+        readonly workingDirectory: string | null
+    }
+    | {
+        readonly trigger: NavigationMutationTrigger
+        readonly onCall: number
+        readonly kind: 'lifecycle_open'
+        readonly uri: string
+        readonly source: string
+        readonly version: number
+        readonly pkg?: string
+        readonly classDefFolder?: string
+        readonly isExternalClassMethod?: boolean
+    }
+    | {
+        readonly trigger: NavigationMutationTrigger
+        readonly onCall: number
+        readonly kind: 'lifecycle_close'
+        readonly uri: string
+        readonly source: string
+        readonly pkg?: string
+        readonly classDefFolder?: string
+        readonly isExternalClassMethod?: boolean
+    }
+    | {
+        readonly trigger: NavigationMutationTrigger
+        readonly onCall: number
         readonly kind: 'path_error'
         readonly message: string
     }
@@ -126,6 +159,8 @@ export interface NavigationStdioFixture {
     readonly workspaceFolderUris?: readonly string[]
     readonly indexWorkspace: boolean
     readonly matlabAvailable?: boolean
+    readonly workingDirectory?: string | null
+    readonly builtins?: readonly string[]
     readonly files: readonly NavigationStdioFileSpec[]
     readonly pathMap?: Readonly<Record<string, string>>
     readonly externalMetadata?: Readonly<Record<string, ExternalClassMetadataResult>>
@@ -147,6 +182,7 @@ export interface NavigationStdioStats {
     resolvePathCalls: number
     externalMetadataCalls: number
     implementationAttempts: number
+    outgoingAttempts: number
     didOpenUris: string[]
     lazyIndexedUris: string[]
     mutationsApplied: string[]
@@ -185,6 +221,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         resolvePathCalls: 0,
         externalMetadataCalls: 0,
         implementationAttempts: 0,
+        outgoingAttempts: 0,
         didOpenUris: [],
         lazyIndexedUris: [],
         mutationsApplied: [],
@@ -235,9 +272,12 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
                 eligibleFileKeys.add(key)
             }
         } else if (!fileSpec.lazyOnly) {
+            const initialRawSource: string | Buffer = fileSpec.rawBytesBase64 != null
+                ? Buffer.from(fileSpec.rawBytesBase64, 'base64')
+                : fileSpec.source
             commitNavigationFixtureSource(fileInfoIndex, {
                 uri: canonicalUri,
-                rawSource: fileSpec.source,
+                rawSource: initialRawSource,
                 codeInfo: buildCodeInfoForSpec(fileSpec),
                 lifecycleState: fileSpec.lifecycleState,
                 openVersion: fileSpec.openVersion
@@ -257,6 +297,10 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
     let resolverCacheEpoch = 1
     let sessionRevSeq = 1
     let workspaceMutationEpoch = 1
+    let currentWorkingDirectory: string | null = fixture.workingDirectory !== undefined
+        ? fixture.workingDirectory
+        : (tryGetNormalizedFsPath(toCanonicalFileUri(fixture.workspaceRootUri)) ?? null)
+    const builtinSet = new Set<string>(fixture.builtins ?? [])
 
     const wsState: WorkspaceIndexState = {
         state: fixture.indexWorkspace ? 'complete' : 'idle',
@@ -299,6 +343,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
                     }),
                     lifecycleState: 'closed'
                 })
+                eligibleFileKeys.add(canonicalFileKey(uri))
                 workspaceMutationEpoch += 1
             } else if (mut.kind === 'open_document') {
                 const uri = toCanonicalFileUri(mut.uri)
@@ -330,6 +375,51 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
                 sessionRevSeq += 1
             } else if (mut.kind === 'path_epoch') {
                 pathEpoch += 1
+            } else if (mut.kind === 'resolver_cache_epoch') {
+                resolverCacheEpoch += 1
+            } else if (mut.kind === 'working_directory') {
+                currentWorkingDirectory = mut.workingDirectory
+            } else if (mut.kind === 'lifecycle_open') {
+                const uri = toCanonicalFileUri(mut.uri)
+                const key = canonicalFileKey(uri)
+                const prevSpec = fileSpecsByKey.get(key)
+                liveDocs.set(key, TextDocument.create(uri, 'matlab', mut.version, mut.source))
+                commitNavigationFixtureSource(fileInfoIndex, {
+                    uri,
+                    rawSource: mut.source,
+                    codeInfo: buildCodeInfoForSpec({
+                        source: mut.source,
+                        pkg: mut.pkg ?? prevSpec?.pkg,
+                        classDefFolder: mut.classDefFolder ?? prevSpec?.classDefFolder,
+                        isExternalClassMethod: mut.isExternalClassMethod ?? prevSpec?.isExternalClassMethod,
+                        codeInfo: prevSpec?.source === mut.source ? prevSpec?.codeInfo : undefined
+                    }),
+                    lifecycleState: 'open',
+                    openVersion: mut.version
+                })
+                workspaceMutationEpoch += 1
+            } else if (mut.kind === 'lifecycle_close') {
+                const uri = toCanonicalFileUri(mut.uri)
+                const key = canonicalFileKey(uri)
+                const prevSpec = fileSpecsByKey.get(key)
+                liveDocs.delete(key)
+                fileInfoIndex.markDocumentClosed(uri)
+                const fsPath = tryGetNormalizedFsPath(uri)
+                if (fsPath != null) {
+                    fs.writeFileSync(fsPath, mut.source, 'utf8')
+                }
+                commitNavigationFixtureSource(fileInfoIndex, {
+                    uri,
+                    rawSource: mut.source,
+                    codeInfo: buildCodeInfoForSpec({
+                        source: mut.source,
+                        pkg: mut.pkg ?? prevSpec?.pkg,
+                        classDefFolder: mut.classDefFolder ?? prevSpec?.classDefFolder,
+                        isExternalClassMethod: mut.isExternalClassMethod ?? prevSpec?.isExternalClassMethod
+                    }),
+                    lifecycleState: 'closed'
+                })
+                workspaceMutationEpoch += 1
             } else if (mut.kind === 'path_error') {
                 writeStats()
                 return { status: 'error', message: mut.message }
@@ -356,6 +446,11 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         }
         const rawBytes = fs.readFileSync(fsPath)
         const rawText = rawBytes.toString('utf8')
+        const reuseExplicitCodeInfo = prevSpec?.codeInfo != null && (
+            prevSpec.rawBytesBase64 != null
+                ? Buffer.from(prevSpec.rawBytesBase64, 'base64').equals(rawBytes)
+                : prevSpec.source === rawText
+        )
         commitNavigationFixtureSource(fileInfoIndex, {
             uri: canonicalUri,
             rawSource: rawBytes,
@@ -363,7 +458,8 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
                 source: rawText,
                 pkg: prevSpec?.pkg,
                 classDefFolder: prevSpec?.classDefFolder,
-                isExternalClassMethod: prevSpec?.isExternalClassMethod
+                isExternalClassMethod: prevSpec?.isExternalClassMethod,
+                codeInfo: reuseExplicitCodeInfo ? prevSpec?.codeInfo : undefined
             }),
             lifecycleState: 'closed'
         })
@@ -472,7 +568,14 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
             mutationEpoch: workspaceMutationEpoch
         }),
         awaitPendingMutations: async () => {},
-        indexClassFolderSiblings: async () => {},
+        indexClassFolderSiblings: async (classFolderUri: string) => {
+            const canonicalFolder = toCanonicalFileUri(classFolderUri)
+            for (const [key, spec] of fileSpecsByKey.entries()) {
+                if (spec.classDefFolder === canonicalFolder && fileInfoIndex.getEntryByCanonicalKey(key) == null && !liveDocs.has(key)) {
+                    await indexClosedFromDisk(spec.uri)
+                }
+            }
+        },
         getState: () => ({
             ...wsState,
             mutationEpoch: workspaceMutationEpoch
@@ -492,7 +595,8 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
 
     const pathSynchronizer = {
         ensurePathReady: async () => pathEpoch,
-        getPathEpoch: () => pathEpoch
+        getPathEpoch: () => pathEpoch,
+        getSynchronizedWorkingDirectory: async () => currentWorkingDirectory
     } as unknown as PathSynchronizer
 
     const pathMap = fixture.pathMap ?? {}
@@ -500,6 +604,15 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         getCacheEpoch: () => resolverCacheEpoch,
         invalidateCache: () => {
             resolverCacheEpoch += 1
+        },
+        checkBuiltins: async (names: readonly string[]): Promise<ReadonlySet<string>> => {
+            const confirmed = new Set<string>()
+            for (const name of names) {
+                if (builtinSet.has(name)) {
+                    confirmed.add(name)
+                }
+            }
+            return confirmed
         },
         resolvePathDetailed: async (expr: string): Promise<PathResolutionResult> => {
             stats.resolvePathCalls += 1
@@ -634,7 +747,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
     })
 
     connection.onInitialized(() => {
-        connection.console.log('MVM attach success (synthetic navigation v7 stdio harness peer)')
+        connection.console.log('MVM attach success (synthetic navigation v8 stdio harness peer)')
     })
 
     connection.onHover(params => {
@@ -713,6 +826,38 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
                 {
                     onAttempt: () => {
                         stats.implementationAttempts += 1
+                        writeStats()
+                    }
+                }
+            )
+            stats.outcomes.push({ method, kind: 'result', status: result.status })
+            writeStats()
+            return result
+        } catch (err: unknown) {
+            stats.outcomes.push({
+                method,
+                kind: 'error',
+                errorCode: err instanceof ResponseError ? err.code : undefined,
+                message: err instanceof Error ? err.message : String(err)
+            })
+            writeStats()
+            throw err
+        }
+    })
+
+    connection.onRequest('matlab/resolveOutgoingCalls', async (rawParams: unknown) => {
+        const method = 'matlab/resolveOutgoingCalls'
+        analysisProtocol.requireAccepted(method)
+        stats.rpcCounts[method] = (stats.rpcCounts[method] ?? 0) + 1
+        stats.totalCustomRpcCount += 1
+        writeStats()
+        try {
+            const result = await provider.handleResolveOutgoingCallsRequest(
+                rawParams,
+                liveDocumentManager,
+                {
+                    onAttempt: () => {
+                        stats.outgoingAttempts += 1
                         writeStats()
                     }
                 }
