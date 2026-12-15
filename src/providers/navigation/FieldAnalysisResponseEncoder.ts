@@ -58,7 +58,7 @@ interface EncodedShape extends FieldResponse<ShapeDimension> {
 export type FieldPathUsagesWithStatusResult = EncodedUsages | UnsupportedFieldAnalysis
 export type StructShapeWithStatusResult = EncodedShape | UnsupportedFieldAnalysis
 
-/** Assign source and context IDs in first-use order for one successful attempt. */
+/** Intern the sources and site contexts of one successful attempt. */
 export class FieldAnalysisResponseEncoder<D> {
     private readonly sources: SymbolSourceRecord[] = []
     private readonly sourceIds = new Map<string, number>()
@@ -81,20 +81,6 @@ export class FieldAnalysisResponseEncoder<D> {
 
     static shape (analysis: StructShapeAnalysis): EncodedShape {
         const encoder = new FieldAnalysisResponseEncoder(analysis)
-        // Reserve IDs for sampled contexts and candidates before any count-only source.
-        const uris = new Set<string>()
-        const collect = (fields: StructShapeAnalysis['fields']): void => {
-            for (const field of Object.values(fields)) {
-                for (const sites of [field.producers, field.readers, field.existenceChecks]) {
-                    for (const site of sites) uris.add(site.uri)
-                }
-                collect(field.children)
-            }
-        }
-        collect(analysis.fields)
-        for (const candidate of analysis.unresolvedCandidates) uris.add(candidate.uri)
-        for (const uri of uris) encoder.sourceId(uri)
-
         return encoder.finish({
             maxDepth: analysis.maxDepth,
             truncatedByDepth: analysis.truncatedByDepth,
@@ -150,14 +136,17 @@ export class FieldAnalysisResponseEncoder<D> {
     }
 
     private fields (fields: StructShapeAnalysis['fields']): EncodedShape['fields'] {
-        return Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, {
-            ...field,
-            countsBySource: field.countsBySource.map(row => this.locate(row)),
-            producers: field.producers.map(item => this.site(item)),
-            readers: field.readers.map(item => this.site(item)),
-            existenceChecks: field.existenceChecks.map(item => this.site(item)),
-            children: this.fields(field.children)
-        }]))
+        return Object.fromEntries(Object.entries(fields).map(([key, field]) => {
+            const { omittedBySource, producers, readers, existenceChecks, children, ...metadata } = field
+            return [key, {
+                ...metadata,
+                producers: producers.map(item => this.site(item)),
+                readers: readers.map(item => this.site(item)),
+                existenceChecks: existenceChecks.map(item => this.site(item)),
+                ...(omittedBySource != null ? { omittedBySource: omittedBySource.map(row => this.locate(row)) } : {}),
+                children: this.fields(children)
+            }]
+        }))
     }
 
     private finish<T> (payload: T): FieldResponse<D> & T {

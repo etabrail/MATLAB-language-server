@@ -34,7 +34,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.ok(result.coverageCauses.some(cause => cause.kind === 'failed_files'))
         assert.deepStrictEqual(result.failedFiles, [helper])
         assert.deepStrictEqual(result.sources, [target.source])
-        assert.strictEqual(result.fields.value?.countsBySource.reduce((n, row) => n + row.producers, 0) ?? 0, 0)
+        assert.strictEqual(result.fields.value?.producers.length ?? 0, 0)
     })
 
     it('reports only committed sources of the query and visible nested shape sites', async () => {
@@ -183,8 +183,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             target.source,
             { uri: helper, lifecycleState: 'closed', rawByteSha256: computeSourceDigest(body) }
         ])
-        assert.deepStrictEqual(result.fields.value.countsBySource, [
-            { sourceId: 0, producers: 1, readers: 3, existenceChecks: 2 },
+        assert.deepStrictEqual(result.fields.value.omittedBySource, [
             { sourceId: 1, producers: 0, readers: 1, existenceChecks: 1 }
         ])
         assert.strictEqual(result.fields.value.readers.length, 3)
@@ -192,7 +191,35 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.ok(result.siteContexts.every(context => context.sourceId === 0))
     })
 
-    it('binds later sampled sites and unresolved examples before files used only in counts', async () => {
+    it('partitions reads and existence checks from the same file across both limits', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const src = [
+            'function out = consumer()',
+            "cfg = struct('value', 10);",
+            'x = cfg.value;',
+            'y = cfg.value;',
+            'z = cfg.value;',
+            'w = cfg.value;',
+            "a = isfield(cfg, 'value');",
+            "b = isfield(cfg, 'value');",
+            "c = isfield(cfg, 'value');",
+            'out = cfg.value;',
+            'end'
+        ].join('\n')
+        const uri = h.addFile('/repo/consumer.m', src)
+        const target = h.target(uri, 1, 0)
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed')
+        const { value } = result.fields
+        assert.deepStrictEqual(value.producers.map(site => site.range.start.line), [1])
+        assert.deepStrictEqual(value.readers.map(site => site.range.start.line), [2, 3, 4])
+        assert.deepStrictEqual(value.existenceChecks.map(site => site.range.start.line), [6, 7])
+        assert.deepStrictEqual(value.omittedBySource, [
+            { sourceId: 0, producers: 0, readers: 2, existenceChecks: 1 }
+        ])
+    })
+
+    it('binds sampled, unresolved and omitted reads to their respective source revisions', async () => {
         const h = createFieldAnalysisProviderHarness()
         const src = [
             'function out = consumer(key)',
@@ -219,12 +246,15 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         const target = h.target(uri, 1, 0)
         const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
         assert.ok(result.outcome === 'analyzed')
-        assert.deepStrictEqual(result.sources.map(source => source.uri), [uri, sampled, candidate, counted])
+        assert.deepStrictEqual(result.sources[0], target.source)
+        assert.strictEqual(result.sources.length, 4)
+        const sourceUri = (sourceId: number): string => result.sources[sourceId].uri
+        const siteUri = (site: { contextId: number }): string => sourceUri(result.siteContexts[site.contextId].sourceId)
         const { a, z } = result.fields
-        assert.deepStrictEqual(a.readers.map(site => result.siteContexts[site.contextId].sourceId), [0, 0, 0])
-        assert.deepStrictEqual(z.readers.map(site => result.siteContexts[site.contextId].sourceId), [1])
-        assert.deepStrictEqual(result.unresolvedCandidates.map(item => item.sourceId), [2])
-        assert.deepStrictEqual(a.countsBySource.map(row => [row.sourceId, row.readers]), [[0, 3], [3, 1]])
+        assert.deepStrictEqual(a.readers.map(siteUri), [uri, uri, uri])
+        assert.deepStrictEqual(z.readers.map(siteUri), [sampled])
+        assert.deepStrictEqual(result.unresolvedCandidates.map(item => sourceUri(item.sourceId)), [candidate])
+        assert.deepStrictEqual(a.omittedBySource?.map(row => [sourceUri(row.sourceId), row.readers]), [[counted, 1]])
     })
 
     it('shares identical reads but distinguishes a conditional read of the same expression', async () => {
@@ -281,7 +311,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.deepStrictEqual(Object.keys(channel.children), ['gain'])
         for (const node of [channel, channel.children.gain]) {
             assert.deepStrictEqual(new Set(Object.keys(node)), new Set([
-                'produced', 'consumed', 'hasExistenceCheck', 'status', 'countsBySource', 'producers', 'readers', 'existenceChecks', 'children'
+                'produced', 'consumed', 'hasExistenceCheck', 'status', 'producers', 'readers', 'existenceChecks', 'children'
             ]))
         }
 

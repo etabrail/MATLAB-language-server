@@ -119,7 +119,7 @@ export interface StructShapeFieldNode<TSite, TCounts> {
     readonly hasExistenceCheck: boolean
     readonly status: 'complete' | 'partial'
     readonly truncatedByDepth?: boolean
-    readonly countsBySource: readonly TCounts[]
+    readonly omittedBySource?: readonly TCounts[]
     readonly producers: readonly TSite[]
     readonly readers: readonly TSite[]
     readonly existenceChecks: readonly TSite[]
@@ -7522,30 +7522,47 @@ function joinProducedTrees (
     return { fields, truncatedByDepth, analysisLimited: analysisLimited || budget.exhausted, unresolved, origins }
 }
 
-function sortAndCapSites (
-    items: readonly FieldPathOccurrence[],
-    cap: number
-): FieldOccurrence[] {
-    const sorted = [...items].sort((a, b) => {
-        const condCmp = (a.conditional ? 1 : 0) - (b.conditional ? 1 : 0)
-        if (condCmp !== 0) {
-            return condCmp
+function compareShapeSites (a: FieldOccurrence, b: FieldOccurrence): number {
+    if (a.conditional !== b.conditional) return a.conditional ? 1 : -1
+    const byUri = a.uri.localeCompare(b.uri)
+    if (byUri !== 0) return byUri
+    const byLine = a.range.start.line - b.range.start.line
+    if (byLine !== 0) return byLine
+    const byCharacter = a.range.start.character - b.range.start.character
+    if (byCharacter !== 0) return byCharacter
+    return a.syntaxKind.localeCompare(b.syntaxKind)
+}
+
+/** Each occurrence contributes either a site or one count for its source. */
+function partitionShapeSites (
+    producers: readonly FieldOccurrence[],
+    readers: readonly FieldOccurrence[],
+    existenceChecks: readonly FieldOccurrence[]
+): Pick<StructShapeFieldNode<FieldOccurrence, FieldSourceCounts>, 'producers' | 'readers' | 'existenceChecks' | 'omittedBySource'> {
+    const omitted = new Map<string, ShapeCounts>()
+    const groups = { producers, readers, existenceChecks }
+    const sample = (role: keyof typeof groups, cap: number): FieldOccurrence[] => {
+        const ranked = [...groups[role]].sort(compareShapeSites)
+        for (let i = cap; i < ranked.length; i++) {
+            const { uri } = ranked[i]
+            const key = canonicalFileKey(uri)
+            let row = omitted.get(key)
+            if (row == null) {
+                row = { uri: toCanonicalFileUri(uri), producers: 0, readers: 0, existenceChecks: 0 }
+                omitted.set(key, row)
+            }
+            row[role]++
         }
-        const uriCmp = a.uri.localeCompare(b.uri)
-        if (uriCmp !== 0) {
-            return uriCmp
-        }
-        const lineCmp = a.range.start.line - b.range.start.line
-        if (lineCmp !== 0) {
-            return lineCmp
-        }
-        const charCmp = a.range.start.character - b.range.start.character
-        if (charCmp !== 0) {
-            return charCmp
-        }
-        return a.syntaxKind.localeCompare(b.syntaxKind)
-    })
-    return sorted.slice(0, cap)
+        return ranked.slice(0, cap)
+    }
+    const sites = {
+        producers: sample('producers', 3),
+        readers: sample('readers', 3),
+        existenceChecks: sample('existenceChecks', 2)
+    }
+    if (omitted.size === 0) return sites
+    const omittedBySource = Array.from(omitted.values()).sort((a, b) => a.uri < b.uri ? -1 : a.uri > b.uri ? 1 : 0)
+    return { ...sites, omittedBySource }
 }
 
 export async function describeStructShape (
@@ -9142,28 +9159,6 @@ export async function describeStructShape (
     let totalFieldCount = 0
     let hitFieldCap = false
 
-    // Count every occurrence before selecting representative sites for display.
-    const countBySource = (
-        producers: readonly FieldOccurrence[],
-        readers: readonly FieldOccurrence[],
-        existenceChecks: readonly FieldOccurrence[]
-    ): FieldSourceCounts[] => {
-        const rows = new Map<string, ShapeCounts>()
-        const groups = { producers, readers, existenceChecks }
-        for (const role of ['producers', 'readers', 'existenceChecks'] as const) {
-            for (const site of groups[role]) {
-                const key = canonicalFileKey(site.uri)
-                let row = rows.get(key)
-                if (row == null) {
-                    row = { uri: toCanonicalFileUri(site.uri), producers: 0, readers: 0, existenceChecks: 0 }
-                    rows.set(key, row)
-                }
-                row[role]++
-            }
-        }
-        return Array.from(rows.values()).sort((a, b) => a.uri < b.uri ? -1 : a.uri > b.uri ? 1 : 0)
-    }
-
     const mergeShapeNodes = (
         pMap: ReadonlyMap<string, ProducedFieldAcc> | undefined,
         cMap: ReadonlyMap<string, ConsumedFieldAcc> | undefined
@@ -9222,10 +9217,7 @@ export async function describeStructShape (
                     hasExistenceCheck,
                     status: nodeStatus,
                     ...(nodeTruncated ? { truncatedByDepth: true } : {}),
-                    countsBySource: countBySource(rawProducers, rawReaders, rawChecks),
-                    producers: sortAndCapSites(rawProducers, 3),
-                    readers: sortAndCapSites(rawReaders, 3),
-                    existenceChecks: sortAndCapSites(rawChecks, 2),
+                    ...partitionShapeSites(rawProducers, rawReaders, rawChecks),
                     children: childRes.record
                 },
                 enumerable: true,
