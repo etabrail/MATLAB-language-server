@@ -277,6 +277,88 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         ])
     })
 
+    it('resolves literal and dynamic reads after a long sequence of unrelated writes', async () => {
+        const ws = makeWorkspace()
+        const source = 'function out = main()\ns = struct(\'value\', 1);\nout = s.value;\nend'
+        const uri = ws.addFile('/repo/main.m', source)
+        const writes = Array.from({ length: 5000 }, (_, i) => `cfg.option${i} = ${i};`)
+        ws.addFile('/repo/other.m', [
+            'function out = other(x, key)',
+            'cfg = struct(\'value\', 2, \'other\', x);',
+            ...writes,
+            'a = cfg.value;',
+            'b = cfg.(key);',
+            'out = [a b];',
+            'end'
+        ].join('\n'))
+
+        const result = await ws.query(uri, findPos(source, 'value', 1))
+        assert.deepStrictEqual(result.readers.map(r => r.expression), ['s.value'])
+        assert.deepStrictEqual(result.unresolvedCandidates.map(c => c.expression), ['cfg.(key)'])
+        assert.deepStrictEqual(result.coverageCauses, [{ kind: 'unresolved_candidates', affects: ['reader'] }])
+    })
+
+    it('keeps overlapping unlinked field reads when querying a nested path', async () => {
+        const ws = makeWorkspace()
+        const source = [
+            'function out = main()',
+            'cfg = struct();',
+            'cfg.radio.value = 1;',
+            'out = cfg.radio.value;',
+            'end'
+        ].join('\n')
+        const uri = ws.addFile('/repo/main.m', source)
+        ws.addFile('/repo/other.m', [
+            'function out = other(x, key)',
+            'a = x.misc;',
+            'b = x.(key);',
+            'c = x.value;',
+            'out = x.radio;',
+            'end'
+        ].join('\n'))
+
+        const result = await ws.query(uri, findPos(source, 'value', 1))
+        assert.deepStrictEqual(result.readers.map(r => r.expression), ['cfg.radio.value'])
+        assert.deepStrictEqual(result.unresolvedCandidates.map(c => c.expression), ['x.(key)', 'x.value', 'x.radio'])
+        assert.deepStrictEqual(result.coverageCauses, [{ kind: 'unresolved_candidates', affects: ['reader'] }])
+    })
+
+    it('distinguishes possible consumers and producers on either side of an unresolved call', async () => {
+        const ws = makeWorkspace()
+        const source = [
+            'function out = main()',
+            'cfg = struct(\'value\', 1);',
+            'cfg = externalIdentity(cfg);',
+            'out = cfg;',
+            'end'
+        ].join('\n')
+        const uri = ws.addFile('/repo/main.m', source)
+        const other = ws.addFile('/repo/other.m', [
+            'function y = other(x)',
+            'fixed = struct(\'value\', 3);',
+            'a = fixed.value;',
+            't = struct(\'sub\', x);',
+            'b = t.sub.value;',
+            'c = isfield(x, \'value\');',
+            'x.value = 2;',
+            'y = x;',
+            'end'
+        ].join('\n'))
+
+        const input = await ws.queryShape(uri, findPos(source, 'cfg', 0))
+        assert.deepStrictEqual(input.coverageCauses, [{ kind: 'unresolved_candidates', affects: ['consumed'] }])
+        assert.deepStrictEqual(input.unresolvedCandidates.filter(c => c.uri === other).map(c => [c.category, c.expression]), [
+            ['reader', 't.sub.value'],
+            ['existence_check', 'isfield(x, \'value\')']
+        ])
+
+        const output = await ws.queryShape(uri, findPos(source, 'cfg', 3))
+        assert.deepStrictEqual(output.coverageCauses, [{ kind: 'unresolved_candidates', affects: ['produced'] }])
+        assert.deepStrictEqual(output.unresolvedCandidates.filter(c => c.uri === other).map(c => [c.category, c.expression]), [
+            ['producer', 'x.value = 2']
+        ])
+    })
+
     it('attributes a misdirected lookup to the requested file in both field queries', async () => {
         const ws = makeWorkspace()
         const text = 'function cfg = config()\ncfg = struct();\ncfg.value = 1;\nend'

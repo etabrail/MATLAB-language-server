@@ -493,6 +493,48 @@ function rangeSpanSize (r: Range): number {
 // Version Graph Container
 // ============================================================================
 
+type VersionPathStep =
+    | { id: VersionId, path: readonly string[], dynamic: boolean }
+    | { id: VersionId, completedKey: string, previousDepth: number }
+
+/**
+ * Walk value versions in depth-first order without using one call frame per assignment.
+ * Leave a marker below each node's children so cycle limits apply only to the active path.
+ */
+class VersionPathStack {
+    private readonly pending: VersionPathStep[] = []
+    private readonly activeCounts = new Map<VersionId, number>()
+
+    push (versions: VersionSet, path: readonly string[], dynamic = false): void {
+        if (versions.size === 0) return
+        // Reverse each group to visit the versions in insertion order.
+        const ids = Array.from(versions)
+        for (let i = ids.length - 1; i >= 0; i--) {
+            this.pending.push({ id: ids[i], path, dynamic })
+        }
+    }
+
+    enter (id: VersionId, key: string): boolean {
+        const previousDepth = this.activeCounts.get(id) ?? 0
+        if (previousDepth >= MAX_SAME_NODE_ACTIVE_STACK) return false
+        this.activeCounts.set(id, previousDepth + 1)
+        this.pending.push({ id, completedKey: key, previousDepth })
+        return true
+    }
+
+    pop (): VersionPathStep | undefined {
+        const step = this.pending.pop()
+        if (step != null && 'completedKey' in step) {
+            if (step.previousDepth === 0) {
+                this.activeCounts.delete(step.id)
+            } else {
+                this.activeCounts.set(step.id, step.previousDepth)
+            }
+        }
+        return step
+    }
+}
+
 class VersionGraph {
     private nextId = 1
     readonly nodes = new Map<VersionId, ValueVersionNode>()
@@ -1250,120 +1292,76 @@ class VersionGraph {
         }
     }
 
-    private canProjectAsNonScalar (
-        baseSet: VersionSet,
-        prefix: readonly string[],
-        inProgress: Set<string> = new Set(),
-        activeNodeCounts: Map<VersionId, number> = new Map()
-    ): boolean {
-        if (baseSet.size === 0) {
-            return false
-        }
-        if (prefix.length === 0 || prefix.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
-            return true
-        }
-        const pathKey = pathToKey(prefix)
-        for (const id of baseSet) {
-            const memoKey = `${id}|${pathKey}`
-            if (this.projectNonScalarFalseMemo.has(memoKey)) {
+    private canProjectAsNonScalar (baseSet: VersionSet, prefix: readonly string[]): boolean {
+        const stack = new VersionPathStack()
+        const inProgress = new Set<string>()
+        stack.push(baseSet, prefix)
+        for (let step = stack.pop(); step != null; step = stack.pop()) {
+            if ('completedKey' in step) {
+                // Only a fully checked subtree can establish a scalar result.
+                inProgress.delete(step.completedKey)
+                this.projectNonScalarFalseMemo.add(step.completedKey)
                 continue
             }
-            const curStackCount = activeNodeCounts.get(id) ?? 0
-            if (inProgress.has(memoKey) || curStackCount >= MAX_SAME_NODE_ACTIVE_STACK) {
-                return true
-            }
+
+            const { id, path } = step
+            if (path.length === 0 || path.length > MAX_TRAVERSAL_PREFIX_DEPTH) return true
+            const key = `${id}|${pathToKey(path)}`
+            if (this.projectNonScalarFalseMemo.has(key)) continue
             const node = this.nodes.get(id)
-            if (node == null) {
-                continue
-            }
-            inProgress.add(memoKey)
-            activeNodeCounts.set(id, curStackCount + 1)
-            let canProj = false
-            try {
-                switch (node.kind) {
-                    case 'struct_literal': {
-                        if (node.shape !== 'scalar') {
-                            canProj = true
-                            break
-                        }
-                        const child = node.fields.get(prefix[0])
-                        if (child != null && child.size > 0 && this.canProjectAsNonScalar(child, prefix.slice(1), inProgress, activeNodeCounts)) {
-                            canProj = true
-                        }
-                        break
-                    }
-                    case 'write': {
-                        if (pathsEqual(node.path, prefix)) {
-                            if (node.rhs.size > 0) {
-                                canProj = true
-                            }
-                        } else if (isPathPrefix(node.path, prefix)) {
-                            if (this.canProjectAsNonScalar(node.rhs, prefix.slice(node.path.length), inProgress, activeNodeCounts)) {
-                                canProj = true
-                            }
-                        } else if (isPathPrefix(prefix, node.path)) {
-                            canProj = true
-                        } else if (this.canProjectAsNonScalar(node.prev, prefix, inProgress, activeNodeCounts)) {
-                            canProj = true
-                        }
-                        break
-                    }
-                    case 'kill': {
-                        if (isPathPrefix(node.path, prefix)) {
-                            break
-                        }
-                        if (isPathPrefix(prefix, node.path)) {
-                            canProj = true
-                            break
-                        }
-                        if (this.canProjectAsNonScalar(node.prev, prefix, inProgress, activeNodeCounts)) {
-                            canProj = true
-                        }
-                        break
-                    }
-                    case 'copy':
-                        canProj = this.canProjectAsNonScalar(node.from, prefix, inProgress, activeNodeCounts)
-                        break
-                    case 'project':
-                        canProj = this.canProjectAsNonScalar(node.base, [...node.prefix, ...prefix], inProgress, activeNodeCounts)
-                        break
-                    case 'call_return':
-                        canProj = this.canProjectAsNonScalar(node.body, prefix, inProgress, activeNodeCounts)
-                        break
-                    case 'branch_join':
-                        canProj = node.branches.some(br => this.canProjectAsNonScalar(br, prefix, inProgress, activeNodeCounts))
-                        break
-                    case 'merge': {
-                        // Order-independent check: do NOT consult paramIncomingArgs via getTopLevelKeyPresence
-                        // while symbolic summaries are still being built across callers.
-                        canProj =
-                            this.canProjectAsNonScalar(node.dst, prefix, inProgress, activeNodeCounts) ||
-                            this.canProjectAsNonScalar(node.src, prefix, inProgress, activeNodeCounts)
-                        break
-                    }
-                    case 'persistent':
-                        canProj = node.mode === 'mutated' || this.canProjectAsNonScalar(node.init, prefix, inProgress, activeNodeCounts)
-                        break
-                    case 'param':
-                    case 'dynamic_write':
-                    case 'dynamic_kill':
-                    case 'dynamic_project':
-                    case 'unknown':
-                        canProj = true
-                        break
+            if (node == null) continue
+            if (inProgress.has(key) || !stack.enter(id, key)) return true
+            inProgress.add(key)
+
+            switch (node.kind) {
+                case 'struct_literal': {
+                    if (node.shape !== 'scalar') return true
+                    const child = node.fields.get(path[0])
+                    if (child != null) stack.push(child, path.slice(1))
+                    break
                 }
-            } finally {
-                inProgress.delete(memoKey)
-                if (curStackCount === 0) {
-                    activeNodeCounts.delete(id)
-                } else {
-                    activeNodeCounts.set(id, curStackCount)
-                }
+                case 'write':
+                    if (isPathPrefix(node.path, path)) {
+                        stack.push(node.rhs, path.slice(node.path.length))
+                    } else if (isPathPrefix(path, node.path)) {
+                        return true
+                    } else {
+                        stack.push(node.prev, path)
+                    }
+                    break
+                case 'kill':
+                    if (isPathPrefix(node.path, path)) break
+                    if (isPathPrefix(path, node.path)) return true
+                    stack.push(node.prev, path)
+                    break
+                case 'copy':
+                    stack.push(node.from, path)
+                    break
+                case 'project':
+                    stack.push(node.base, [...node.prefix, ...path])
+                    break
+                case 'call_return':
+                    stack.push(node.body, path)
+                    break
+                case 'branch_join':
+                    for (let i = node.branches.length - 1; i >= 0; i--) stack.push(node.branches[i], path)
+                    break
+                case 'merge':
+                    // Symbolic summaries are still being built. Check both inputs independently of caller order.
+                    stack.push(node.src, path)
+                    stack.push(node.dst, path)
+                    break
+                case 'persistent':
+                    if (node.mode === 'mutated') return true
+                    stack.push(node.init, path)
+                    break
+                case 'param':
+                case 'dynamic_write':
+                case 'dynamic_kill':
+                case 'dynamic_project':
+                case 'unknown':
+                    return true
             }
-            if (canProj) {
-                return true
-            }
-            this.projectNonScalarFalseMemo.add(memoKey)
         }
         return false
     }
@@ -5798,6 +5796,103 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
     }
 }
 
+/** Exclude an access only when each origin is independent or already covered by the query. */
+function canExcludeUnlinkedAccess (
+    graph: VersionGraph,
+    access: UnlinkedAccessRecord,
+    isCovered: (id: VersionId) => boolean
+): boolean {
+    if (access.baseVersions.size === 0) return false
+    const seen = new Set<string>()
+    const stack = new VersionPathStack()
+    stack.push(access.baseVersions, access.path, access.isDynamic)
+    for (let step = stack.pop(); step != null; step = stack.pop()) {
+        if ('completedKey' in step) continue
+        const { id, path, dynamic } = step
+        if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH) return false
+        const key = `${id}|${dynamic ? '*' : pathToKey(path)}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        const node = graph.nodes.get(id)
+        if (node == null) return false
+        if (isCovered(id)) continue
+        if (!stack.enter(id, key)) return false
+
+        switch (node.kind) {
+            case 'struct_literal': {
+                if (dynamic || path.length === 0) {
+                    const fields = Array.from(node.fields.values())
+                    for (let i = fields.length - 1; i >= 0; i--) stack.push(fields[i], [], true)
+                } else {
+                    const child = node.fields.get(path[0])
+                    if (child != null) stack.push(child, path.slice(1))
+                }
+                break
+            }
+            case 'unknown':
+                if (node.originClass !== 'independent_external_api') return false
+                break
+            case 'copy':
+                if (node.from.size === 0) return false
+                stack.push(node.from, path, dynamic)
+                break
+            case 'project':
+                if (node.base.size === 0) return false
+                stack.push(node.base, [...node.prefix, ...path], dynamic)
+                break
+            case 'dynamic_project':
+                if (node.base.size === 0) return false
+                stack.push(node.base, [], true)
+                break
+            case 'write':
+                if (dynamic || path.length === 0) {
+                    stack.push(node.rhs, [], true)
+                    stack.push(node.prev, [], true)
+                } else if (isPathPrefix(node.path, path)) {
+                    stack.push(node.rhs, path.slice(node.path.length))
+                } else {
+                    if (isPathPrefix(path, node.path)) stack.push(node.rhs, [], true)
+                    stack.push(node.prev, path)
+                }
+                break
+            case 'kill':
+            case 'dynamic_kill':
+            case 'dynamic_write':
+                if (node.prev.size === 0) return false
+                if (node.kind === 'dynamic_write') stack.push(node.sourceVersions, [], true)
+                stack.push(node.prev, path, dynamic)
+                break
+            case 'call_return':
+                if (node.body.size === 0) return false
+                stack.push(node.body, path, dynamic)
+                break
+            case 'branch_join':
+                if (node.branches.length === 0) return false
+                for (let i = node.branches.length - 1; i >= 0; i--) {
+                    if (node.branches[i].size === 0) return false
+                    stack.push(node.branches[i], path, dynamic)
+                }
+                break
+            case 'merge':
+                if (node.dst.size === 0 && node.src.size === 0) return false
+                stack.push(node.src, path, dynamic)
+                stack.push(node.dst, path, dynamic)
+                break
+            case 'persistent':
+                if (node.mode !== 'init_once' || node.init.size === 0) return false
+                stack.push(node.init, path, dynamic)
+                break
+            case 'param': {
+                const incoming = graph.paramIncomingArgs.get(id)
+                if (incoming == null || incoming.size === 0) return false
+                stack.push(incoming, path, dynamic)
+                break
+            }
+        }
+    }
+    return true
+}
+
 export async function findFieldPathUsages (
     options: FindFieldPathUsagesOptions
 ): Promise<FieldPathUsagesWithStatusResult> {
@@ -5926,7 +6021,6 @@ export async function findFieldPathUsages (
     // (a) Backward def-use cone for producers
     const backwardVisited = new Set<string>()
     const backwardVisitedNodes = new Set<VersionId>()
-    const backwardOriginNodes = new Set<VersionId>()
     const backProdActive = new Map<VersionId, number>()
     let backwardHasUncertainFieldPresence = false
 
@@ -5984,7 +6078,6 @@ export async function findFieldPathUsages (
             switch (node.kind) {
                 case 'struct_literal': {
                     originLabels.add(node.label)
-                    backwardOriginNodes.add(nodeId)
                     if (path.length === 0) {
                         for (const fw of node.fieldWrites.values()) {
                             addOccurrence(producerItems, { ...fw, matchRole: 'descendant_write' })
@@ -6199,7 +6292,6 @@ export async function findFieldPathUsages (
                         }
                     } else {
                         originLabels.add(node.label)
-                        backwardOriginNodes.add(nodeId)
                     }
                     break
                 }
@@ -6222,7 +6314,6 @@ export async function findFieldPathUsages (
                     break
                 }
                 case 'unknown': {
-                    backwardOriginNodes.add(nodeId)
                     if (node.originClass !== 'independent_external_api') {
                         backwardHasUncertainFieldPresence = true
                         candidates.add({
@@ -6911,116 +7002,11 @@ export async function findFieldPathUsages (
         }
     }
 
-    // 7. Anti-Silent-Exclusion Scan for Unlinked Unknown-Origin Receivers (path-aware!)
-    //    Exclude proven-disjoint StructLiteralVersions (verifying nested field values too!) and
-    //    independent_external_api (e.g. `jsondecode(fileread(...))`), while scanning unbound_param,
-    //    aggregate_element, dependent_external_api, and opaque_expr!
-    const isProvenDisjointBase = (
-        baseSet: VersionSet,
-        accessPath: readonly string[],
-        isDynamic: boolean,
-        seen: Set<string> = new Set(),
-        activeNodeCounts: Map<VersionId, number> = new Map()
-    ): boolean => {
-        if (baseSet.size === 0 || accessPath.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
-            return false
-        }
-        const pathKey = isDynamic ? '*' : accessPath.join('.')
-        for (const id of baseSet) {
-            const visitKey = `${id}|${pathKey}`
-            if (seen.has(visitKey)) {
-                continue
-            }
-            const curStack = activeNodeCounts.get(id) ?? 0
-            if (curStack >= MAX_SAME_NODE_ACTIVE_STACK) {
-                return false
-            }
-            seen.add(visitKey)
-            const node = graph.nodes.get(id)
-            if (node == null) {
-                return false
-            }
-            if (slicePairs.has(id) || backwardOriginNodes.has(id) || backwardVisitedNodes.has(id)) {
-                continue // Already accounted for in primary slice / backward cone
-            }
-            activeNodeCounts.set(id, curStack + 1)
-            let disjoint = false
-            try {
-                if (node.kind === 'struct_literal') {
-                    if (isDynamic || accessPath.length === 0) {
-                        disjoint = true
-                        for (const fv of node.fields.values()) {
-                            if (fv.size > 0 && !isProvenDisjointBase(fv, [], true, seen, activeNodeCounts)) {
-                                disjoint = false
-                                break
-                            }
-                        }
-                    } else {
-                        const firstSeg = accessPath[0]
-                        const fieldVal = node.fields.get(firstSeg)
-                        disjoint = fieldVal == null || fieldVal.size === 0 || isProvenDisjointBase(fieldVal, accessPath.slice(1), false, seen, activeNodeCounts)
-                    }
-                } else if (node.kind === 'unknown' && node.originClass === 'independent_external_api') {
-                    disjoint = true
-                } else if (node.kind === 'copy') {
-                    disjoint = isProvenDisjointBase(node.from, accessPath, isDynamic, seen, activeNodeCounts)
-                } else if (node.kind === 'project') {
-                    disjoint = isProvenDisjointBase(node.base, [...node.prefix, ...accessPath], isDynamic, seen, activeNodeCounts)
-                } else if (node.kind === 'dynamic_project') {
-                    disjoint = isProvenDisjointBase(node.base, [], true, seen, activeNodeCounts)
-                } else if (node.kind === 'write') {
-                    if (isDynamic || accessPath.length === 0) {
-                        const prevOk = node.prev.size === 0 || isProvenDisjointBase(node.prev, [], true, seen, activeNodeCounts)
-                        const rhsOk = node.rhs.size === 0 || isProvenDisjointBase(node.rhs, [], true, seen, activeNodeCounts)
-                        disjoint = prevOk && rhsOk
-                    } else if (isPathPrefix(node.path, accessPath)) {
-                        const suffix = accessPath.slice(node.path.length)
-                        disjoint = node.rhs.size === 0 || isProvenDisjointBase(node.rhs, suffix, false, seen, activeNodeCounts)
-                    } else if (isPathPrefix(accessPath, node.path)) {
-                        const prevOk = node.prev.size === 0 || isProvenDisjointBase(node.prev, accessPath, false, seen, activeNodeCounts)
-                        const rhsOk = node.rhs.size === 0 || isProvenDisjointBase(node.rhs, [], true, seen, activeNodeCounts)
-                        disjoint = prevOk && rhsOk
-                    } else {
-                        disjoint = node.prev.size === 0 || isProvenDisjointBase(node.prev, accessPath, false, seen, activeNodeCounts)
-                    }
-                } else if (node.kind === 'kill' || node.kind === 'dynamic_write' || node.kind === 'dynamic_kill') {
-                    if (node.prev.size > 0 && isProvenDisjointBase(node.prev, accessPath, isDynamic, seen, activeNodeCounts)) {
-                        disjoint = !(node.kind === 'dynamic_write' && node.sourceVersions.size > 0 && !isProvenDisjointBase(node.sourceVersions, [], true, seen, activeNodeCounts))
-                    }
-                } else if (node.kind === 'call_return') {
-                    disjoint = isProvenDisjointBase(node.body, accessPath, isDynamic, seen, activeNodeCounts)
-                } else if (node.kind === 'branch_join') {
-                    disjoint = node.branches.length > 0 && node.branches.every(br => isProvenDisjointBase(br, accessPath, isDynamic, seen, activeNodeCounts))
-                } else if (node.kind === 'merge') {
-                    const dstOk = node.dst.size === 0 || isProvenDisjointBase(node.dst, accessPath, isDynamic, seen, activeNodeCounts)
-                    const srcOk = node.src.size === 0 || isProvenDisjointBase(node.src, accessPath, isDynamic, seen, activeNodeCounts)
-                    disjoint = (node.dst.size > 0 || node.src.size > 0) && dstOk && srcOk
-                } else if (node.kind === 'persistent' && node.mode === 'init_once') {
-                    disjoint = isProvenDisjointBase(node.init, accessPath, isDynamic, seen, activeNodeCounts)
-                } else if (node.kind === 'param') {
-                    const incoming = graph.paramIncomingArgs.get(id)
-                    disjoint = incoming != null && incoming.size > 0 && isProvenDisjointBase(incoming, accessPath, isDynamic, seen, activeNodeCounts)
-                }
-            } finally {
-                if (curStack === 0) {
-                    activeNodeCounts.delete(id)
-                } else {
-                    activeNodeCounts.set(id, curStack)
-                }
-            }
-            if (!disjoint) {
-                return false
-            }
-        }
-        return true
-    }
+    // Check path overlap before tracing the origins of an unlinked access.
+    const isCovered = (id: VersionId): boolean => slicePairs.has(id) || backwardVisitedNodes.has(id)
 
     const targetLeaf = selectedPath[selectedPath.length - 1]
     for (const ul of unlinkedAccesses) {
-        if (isProvenDisjointBase(ul.baseVersions, ul.path, ul.isDynamic)) {
-            continue
-        }
-        // Check if this unlinked unknown-origin access could overlap target path (exact leaf/suffix, ancestor, descendant, or dynamic)
         let overlaps = false
         if (ul.isDynamic) {
             overlaps = ul.path.length === 0 ||
@@ -7032,7 +7018,7 @@ export async function findFieldPathUsages (
                 selectedPath.includes(ulLeaf) ||
                 ul.path.includes(targetLeaf)
         }
-        if (overlaps) {
+        if (overlaps && !canExcludeUnlinkedAccess(graph, ul, isCovered)) {
             candidates.add({
                 uri: ul.uri,
                 range: ul.range,
@@ -9165,109 +9151,11 @@ export async function describeStructShape (
     const subtreeLimit = collectSurvivingProducedDiagnostics(producedTree.fields, candidates)
     candidates.addAll(workspaceCandidates)
 
-    const isProvenDisjointForShape = (
-        baseSet: VersionSet,
-        accessPath: readonly string[],
-        isDynamic: boolean,
-        seen: Set<string> = new Set(),
-        activeNodeCounts: Map<VersionId, number> = new Map()
-    ): boolean => {
-        if (baseSet.size === 0 || accessPath.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
-            return false
-        }
-        const pathKey = isDynamic ? '*' : accessPath.join('.')
-        for (const id of baseSet) {
-            const visitKey = `${id}|${pathKey}`
-            if (seen.has(visitKey)) {
-                continue
-            }
-            const curStack = activeNodeCounts.get(id) ?? 0
-            if (curStack >= MAX_SAME_NODE_ACTIVE_STACK) {
-                return false
-            }
-            seen.add(visitKey)
-            const node = graph.nodes.get(id)
-            if (node == null) {
-                return false
-            }
-            if (consumedVisitedNodes.has(id) || backwardVisitedNodes.has(id)) {
-                continue
-            }
-            activeNodeCounts.set(id, curStack + 1)
-            let disjoint = false
-            try {
-                if (node.kind === 'struct_literal') {
-                    if (isDynamic || accessPath.length === 0) {
-                        disjoint = true
-                        for (const fv of node.fields.values()) {
-                            if (fv.size > 0 && !isProvenDisjointForShape(fv, [], true, seen, activeNodeCounts)) {
-                                disjoint = false
-                                break
-                            }
-                        }
-                    } else {
-                        const fieldVal = node.fields.get(accessPath[0])
-                        disjoint = fieldVal == null || fieldVal.size === 0 || isProvenDisjointForShape(fieldVal, accessPath.slice(1), false, seen, activeNodeCounts)
-                    }
-                } else if (node.kind === 'unknown' && node.originClass === 'independent_external_api') {
-                    disjoint = true
-                } else if (node.kind === 'copy') {
-                    disjoint = isProvenDisjointForShape(node.from, accessPath, isDynamic, seen, activeNodeCounts)
-                } else if (node.kind === 'project') {
-                    disjoint = isProvenDisjointForShape(node.base, [...node.prefix, ...accessPath], isDynamic, seen, activeNodeCounts)
-                } else if (node.kind === 'dynamic_project') {
-                    disjoint = isProvenDisjointForShape(node.base, [], true, seen, activeNodeCounts)
-                } else if (node.kind === 'write') {
-                    if (isDynamic || accessPath.length === 0) {
-                        const prevOk = node.prev.size === 0 || isProvenDisjointForShape(node.prev, [], true, seen, activeNodeCounts)
-                        const rhsOk = node.rhs.size === 0 || isProvenDisjointForShape(node.rhs, [], true, seen, activeNodeCounts)
-                        disjoint = prevOk && rhsOk
-                    } else if (isPathPrefix(node.path, accessPath)) {
-                        const suffix = accessPath.slice(node.path.length)
-                        disjoint = node.rhs.size === 0 || isProvenDisjointForShape(node.rhs, suffix, false, seen, activeNodeCounts)
-                    } else if (isPathPrefix(accessPath, node.path)) {
-                        const prevOk = node.prev.size === 0 || isProvenDisjointForShape(node.prev, accessPath, false, seen, activeNodeCounts)
-                        const rhsOk = node.rhs.size === 0 || isProvenDisjointForShape(node.rhs, [], true, seen, activeNodeCounts)
-                        disjoint = prevOk && rhsOk
-                    } else {
-                        disjoint = node.prev.size === 0 || isProvenDisjointForShape(node.prev, accessPath, false, seen, activeNodeCounts)
-                    }
-                } else if (node.kind === 'kill' || node.kind === 'dynamic_write' || node.kind === 'dynamic_kill') {
-                    if (node.prev.size > 0 && isProvenDisjointForShape(node.prev, accessPath, isDynamic, seen, activeNodeCounts)) {
-                        disjoint = !(node.kind === 'dynamic_write' && node.sourceVersions.size > 0 && !isProvenDisjointForShape(node.sourceVersions, [], true, seen, activeNodeCounts))
-                    }
-                } else if (node.kind === 'call_return') {
-                    disjoint = isProvenDisjointForShape(node.body, accessPath, isDynamic, seen, activeNodeCounts)
-                } else if (node.kind === 'branch_join') {
-                    disjoint = node.branches.length > 0 && node.branches.every(br => isProvenDisjointForShape(br, accessPath, isDynamic, seen, activeNodeCounts))
-                } else if (node.kind === 'merge') {
-                    const dstOk = node.dst.size === 0 || isProvenDisjointForShape(node.dst, accessPath, isDynamic, seen, activeNodeCounts)
-                    const srcOk = node.src.size === 0 || isProvenDisjointForShape(node.src, accessPath, isDynamic, seen, activeNodeCounts)
-                    disjoint = (node.dst.size > 0 || node.src.size > 0) && dstOk && srcOk
-                } else if (node.kind === 'persistent' && node.mode === 'init_once') {
-                    disjoint = isProvenDisjointForShape(node.init, accessPath, isDynamic, seen, activeNodeCounts)
-                } else if (node.kind === 'param') {
-                    const incoming = graph.paramIncomingArgs.get(id)
-                    disjoint = incoming != null && incoming.size > 0 && isProvenDisjointForShape(incoming, accessPath, isDynamic, seen, activeNodeCounts)
-                }
-            } finally {
-                if (curStack === 0) {
-                    activeNodeCounts.delete(id)
-                } else {
-                    activeNodeCounts.set(id, curStack)
-                }
-            }
-            if (!disjoint) {
-                return false
-            }
-        }
-        return true
-    }
-
+    const isCovered = (id: VersionId): boolean => consumedVisitedNodes.has(id) || backwardVisitedNodes.has(id)
     for (const ul of unlinkedAccesses) {
         let directlyReachable = false
         for (const bv of ul.baseVersions) {
-            if (backwardVisitedNodes.has(bv) || consumedVisitedNodes.has(bv)) {
+            if (isCovered(bv)) {
                 directlyReachable = true
                 break
             }
@@ -9281,10 +9169,7 @@ export async function describeStructShape (
             (ul.role === 'producer' && backwardHasEscapeTaint) ||
             ((ul.role === 'reader' || ul.role === 'existence_check') && consumedHasEscapeTaint) ||
             (ul.role === 'all' && (backwardHasEscapeTaint || consumedHasEscapeTaint))
-        if (!escapeRelevant) {
-            continue
-        }
-        if (isProvenDisjointForShape(ul.baseVersions, ul.path, ul.isDynamic)) {
+        if (!escapeRelevant || canExcludeUnlinkedAccess(graph, ul, isCovered)) {
             continue
         }
         candidates.add({
