@@ -9771,7 +9771,17 @@ export async function describeStructShape (
         const single = r.replace(/\s+/g, ' ').trim()
         return single.length > 160 ? `${single.slice(0, 157)}...` : single
     }
-    const allReasons = Array.from(new Set([...producedReasons, ...consumedReasons].map(normalizeReason)))
+    // Keep workspace and limit diagnostics, but quote candidates only from the returned sample.
+    const summaryReasons = new Set([...producedReasons, ...consumedReasons])
+    if (returnedCandidates.length < mergedUnresolved.length) {
+        const sampledReasons = new Set(returnedCandidates.map(c => c.reason))
+        for (const { reason } of mergedUnresolved) {
+            if (!sampledReasons.has(reason)) {
+                summaryReasons.delete(reason)
+            }
+        }
+    }
+    const allReasons = Array.from(new Set(Array.from(summaryReasons, normalizeReason)))
     const summaryReason = allReasons.length === 0
         ? (overallStatus === 'partial' ? 'Struct shape analysis completed with partial coverage.' : undefined)
         : allReasons.length <= 3

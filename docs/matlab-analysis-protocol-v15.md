@@ -162,7 +162,7 @@ Every `matlab/structShapeWithStatus` response includes both fields below. They a
 
 A `complete` or `unsupported` result has a count of zero and a false field limit flag. A partial result can also have these values if another condition limits the analysis.
 
-Serena checks the array length before filtering paths. It subtracts this length from the total to calculate how many candidates the server omitted. It reports local exclusions separately. The summary shows the unresolved total and identifies field limit truncation. The `reason` explains incomplete coverage. It does not encode an omission count. A file that occurs only in omitted candidates has no source record.
+Serena checks the array length before filtering paths. It subtracts this length from the total to calculate how many candidates the server omitted. It reports local exclusions separately. The summary shows the unresolved total and identifies field limit truncation. The `reason` explains incomplete coverage. It may quote only candidates in the returned sample. It does not encode an omission count. A file that occurs only in omitted candidates has no source record.
 
 #### Source revisions for field results
 

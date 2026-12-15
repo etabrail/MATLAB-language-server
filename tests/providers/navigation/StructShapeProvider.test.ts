@@ -114,7 +114,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
                 'end'
             ].join('\n')
             const uri = h.addFile('/repo/build.m', src)
-            const helper = h.addFile('/repo/last.m', 'function x = last(cfg, key)\nx = cfg.(key);\nend', { openInEditor: false })
+            const helper = h.addFile('/repo/last.m', 'function x = last(cfg, helperKey)\nx = cfg.(helperKey);\nend', { openInEditor: false })
             h.setOnResolvePathDetailed(name => name === 'last' ? makeResolvedPathResult(helper) : { status: 'not_found' })
 
             const target = h.target(uri, 1, 0)
@@ -126,6 +126,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             assert.deepStrictEqual(result.sources.map(s => s.uri), count > 40 ? [uri] : [uri, helper])
             assert.strictEqual(result.unresolvedCandidates.some(c => c.uri === helper), count <= 40)
             assert.match(result.reason ?? '', /Dynamic field read/)
+            assert.strictEqual(result.reason?.includes('cfg.(helperKey)'), count <= 40)
             assert.doesNotMatch(result.reason ?? '', /candidates omitted/)
         })
     }
