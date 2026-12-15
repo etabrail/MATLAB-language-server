@@ -1,6 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import { ErrorCodes, Location, Position, Range, ResponseError, SymbolKind } from 'vscode-languageserver'
+import { buildCommittedSource, sameSourceRevision } from './CommittedSource'
 import {
     FileIndexEntry,
     MatlabClassInfo,
@@ -40,10 +41,6 @@ import {
 } from '../utils/CanonicalUriUtils'
 import { areRangesEqual } from '../utils/RangeUtils'
 
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/
-const LSP_INT32_MIN = -2147483648
-const LSP_INT32_MAX = 2147483647
-
 export interface PrepareDefinitionSessionOptions {
     readonly trackedView?: TrackedFileInfoView
     readonly skipInitialTargetPreparation?: boolean
@@ -68,6 +65,7 @@ export type NavigationEntityWithoutId =
     | Omit<SectionNavigationEntity, 'id'>
 
 export interface MaterializedNavigationEntitySpec {
+    readonly source: NavigationSourceRecord
     readonly entity: NavigationEntityWithoutId
     readonly branchRank: number
     readonly linkedMethodKey?: string
@@ -97,45 +95,6 @@ export function compareRanges (a: Range, b: Range): number {
         return startCmp
     }
     return comparePositions(a.end, b.end)
-}
-
-export function buildNavigationSourceRecord (entry: Readonly<FileIndexEntry> | undefined): NavigationSourceRecord | null {
-    if (entry == null || entry.status !== 'ok' || entry.codeInfo == null) {
-        return null
-    }
-    const sha = entry.rawByteSha256
-    if (typeof sha !== 'string' || !SHA256_HEX_RE.test(sha)) {
-        return null
-    }
-    const uri = toCanonicalFileUri(entry.codeInfo.uri)
-    if (entry.lifecycleState === 'open') {
-        const openVersion = entry.openVersion
-        const indexedVersion = entry.indexedOpenVersion
-        if (
-            typeof openVersion !== 'number' ||
-            !Number.isInteger(openVersion) ||
-            openVersion < LSP_INT32_MIN ||
-            openVersion > LSP_INT32_MAX ||
-            typeof indexedVersion !== 'number' ||
-            !Number.isInteger(indexedVersion) ||
-            indexedVersion < LSP_INT32_MIN ||
-            indexedVersion > LSP_INT32_MAX ||
-            openVersion !== indexedVersion
-        ) {
-            return null
-        }
-        return {
-            uri,
-            lifecycleState: 'open',
-            openVersion: indexedVersion,
-            textUtf8Sha256: sha
-        }
-    }
-    return {
-        uri,
-        lifecycleState: 'closed',
-        rawByteSha256: sha
-    }
 }
 
 /**
@@ -457,10 +416,11 @@ export function materializeEntityForResolvedLocation (
     entry: Readonly<FileIndexEntry>,
     branchRank: number
 ): MaterializedNavigationEntitySpec | null {
-    if (entry.status !== 'ok' || entry.codeInfo == null || entry.normalizedSourceText == null) {
+    const source = buildCommittedSource(entry, canonicalFileKey(location.uri))
+    if (source == null || entry.codeInfo == null || entry.normalizedSourceText == null) {
         return null
     }
-    const canonicalUri = toCanonicalFileUri(entry.codeInfo.uri)
+    const canonicalUri = source.uri
     const sourceIndex = new SourceIndex(entry.normalizedSourceText)
 
     // Script sentinel (0,0)-(0,0) -> explicit file entity with full verified analysis range
@@ -470,6 +430,7 @@ export function materializeEntityForResolvedLocation (
         const primaryFn = entry.codeInfo.globalScopeInfo.functionScopes.get(pathCtx.fileStem)
         if (classScope == null && primaryFn == null) {
             return {
+                source,
                 entity: buildFileNavigationEntity(canonicalUri, entry.normalizedSourceText),
                 branchRank
             }
@@ -484,6 +445,7 @@ export function materializeEntityForResolvedLocation (
     )
     if (exactMatch != null) {
         return {
+            source,
             entity: buildEntityFromFlattenedNode(canonicalUri, exactMatch),
             branchRank,
             linkedMethodKey: exactMatch.linkedMethodKey,
@@ -497,6 +459,7 @@ export function materializeEntityForResolvedLocation (
     )
     if (fullRangeMatch != null) {
         return {
+            source,
             entity: buildEntityFromFlattenedNode(canonicalUri, fullRangeMatch),
             branchRank,
             linkedMethodKey: fullRangeMatch.linkedMethodKey,
@@ -506,6 +469,7 @@ export function materializeEntityForResolvedLocation (
 
     // 3. Otherwise this is a local-variable or struct-field write binding with exact identifier/component range
     return {
+        source,
         entity: buildBindingNavigationEntity(canonicalUri, location.range, entry.codeInfo, sourceIndex, flattened),
         branchRank
     }
@@ -628,20 +592,49 @@ export function orderDeclarationEntitySpecs (
 export class NavigationEntityTableBuilder {
     private readonly entities: NavigationEntity[] = []
     private readonly idByKey = new Map<string, string>()
-    private readonly sourcesByUri = new Map<string, NavigationSourceRecord>()
+    private readonly sourcesByKey = new Map<string, NavigationSourceRecord>()
+    private readonly retainedSources = new Set<NavigationSourceRecord>()
     private readonly missingSourceUris = new Set<string>()
     private nextId = 0
+
+    /** Validate all locations before ordering or merging declarations. Emit only the selected sources. */
+    addDeclarations (
+        locations: readonly Location[],
+        trackedView: TrackedFileInfoView,
+        options: { branchRanks?: readonly number[], primaryOnly?: boolean } = {}
+    ): string[] | null {
+        const specs: MaterializedNavigationEntitySpec[] = []
+        for (const [index, location] of locations.entries()) {
+            const uri = toCanonicalFileUri(location.uri)
+            const entry = trackedView.getEntry(uri)
+            const spec = entry != null
+                ? materializeEntityForResolvedLocation(location, entry, options.branchRanks?.[index] ?? 0)
+                : null
+            const source = this.pinSource(uri, spec?.source ?? null)
+            if (spec != null && source != null) {
+                specs.push({ ...spec, source })
+            }
+        }
+        if (this.missingSourceUris.size > 0) {
+            return null
+        }
+
+        const ordered = orderDeclarationEntitySpecs(specs)
+        const selected = options.primaryOnly === true ? ordered.slice(0, 1) : ordered
+        return selected.map(spec => this.storeEntity(spec.entity, spec.source))
+    }
 
     addEntity (
         entityWithoutId: NavigationEntityWithoutId,
         entry: Readonly<FileIndexEntry> | undefined
     ): string | null {
-        const sourceRecord = buildNavigationSourceRecord(entry)
-        if (sourceRecord == null) {
-            this.missingSourceUris.add(entityWithoutId.uri)
-            return null
-        }
+        const uri = entityWithoutId.uri
+        const source = this.pinSource(uri, buildCommittedSource(entry, canonicalFileKey(uri)))
+        return source == null ? null : this.storeEntity(entityWithoutId, source)
+    }
 
+    private storeEntity (entityWithoutId: NavigationEntityWithoutId, source: NavigationSourceRecord): string {
+        this.retainedSources.add(source)
         const key = `${entityWithoutId.entityKind}|${canonicalFileKey(entityWithoutId.uri)}|${entityWithoutId.range.start.line}:${entityWithoutId.range.start.character}-${entityWithoutId.range.end.line}:${entityWithoutId.range.end.character}|${entityWithoutId.selectionRange.start.line}:${entityWithoutId.selectionRange.start.character}-${entityWithoutId.selectionRange.end.line}:${entityWithoutId.selectionRange.end.character}|${entityWithoutId.namePath}|${entityWithoutId.symbolKind}`
         const existingId = this.idByKey.get(key)
         if (existingId != null) {
@@ -651,26 +644,35 @@ export class NavigationEntityTableBuilder {
         const id = `e${this.nextId++}`
         const fullEntity = {
             id,
-            ...entityWithoutId
+            ...entityWithoutId,
+            uri: source.uri
         } as NavigationEntity
         this.entities.push(fullEntity)
         this.idByKey.set(key, id)
-        if (!this.sourcesByUri.has(sourceRecord.uri)) {
-            this.sourcesByUri.set(sourceRecord.uri, sourceRecord)
-        }
         return id
     }
 
-    addSourceForUri (entry: Readonly<FileIndexEntry> | undefined, uri: string): boolean {
-        const sourceRecord = buildNavigationSourceRecord(entry)
-        if (sourceRecord == null) {
+    addSourceForUri (entry: Readonly<FileIndexEntry> | undefined, uri: string): NavigationSourceRecord | null {
+        const source = this.pinSource(uri, buildCommittedSource(entry, canonicalFileKey(uri)))
+        if (source != null) {
+            this.retainedSources.add(source)
+        }
+        return source
+    }
+
+    /** Keep one URI and one committed revision for every file in the response. */
+    private pinSource (uri: string, record: NavigationSourceRecord | null): NavigationSourceRecord | null {
+        const key = canonicalFileKey(uri)
+        const previous = this.sourcesByKey.get(key)
+        if (record == null || (previous != null && !sameSourceRevision(previous, record))) {
             this.missingSourceUris.add(toCanonicalFileUri(uri))
-            return false
+            return null
         }
-        if (!this.sourcesByUri.has(sourceRecord.uri)) {
-            this.sourcesByUri.set(sourceRecord.uri, sourceRecord)
+        if (previous != null) {
+            return previous
         }
-        return true
+        this.sourcesByKey.set(key, record)
+        return record
     }
 
     getMissingSourceUris (): readonly string[] {
@@ -682,7 +684,7 @@ export class NavigationEntityTableBuilder {
     }
 
     buildSources (): NavigationSourceRecord[] {
-        return Array.from(this.sourcesByUri.values()).sort((a, b) => compareStrings(a.uri, b.uri))
+        return Array.from(this.retainedSources).sort((a, b) => compareStrings(a.uri, b.uri))
     }
 }
 
@@ -759,17 +761,11 @@ export function buildDefinitionV6FromLegacyOutcome (
                         `Local ambiguity candidate "${label}" points outside the workspace (${cand.uri}).`
                     )
                 }
-                const entry = trackedView.getEntry(cand.uri)
-                const spec = entry != null
-                    ? materializeEntityForResolvedLocation(Location.create(toCanonicalFileUri(cand.uri), cand.range), entry, 0)
-                    : null
-                if (spec == null) {
-                    return { missingSourceUris: [toCanonicalFileUri(cand.uri)] }
-                }
-                const entityId = table.addEntity(spec.entity, entry)
-                if (entityId == null) {
+                const ids = table.addDeclarations([Location.create(cand.uri, cand.range)], trackedView)
+                if (ids == null) {
                     return { missingSourceUris: table.getMissingSourceUris() }
                 }
+                const entityId = ids[0]
                 candidates.push({
                     kind: 'local',
                     label,
@@ -813,42 +809,10 @@ export function buildDefinitionV6FromLegacyOutcome (
     }
 
     // status === 'resolved'
-    const specs: MaterializedNavigationEntitySpec[] = []
-    const entryByUri = new Map<string, Readonly<FileIndexEntry>>()
-    const missingUris = new Set<string>()
-
-    for (let i = 0; i < outcome.locations.length; i++) {
-        const loc = outcome.locations[i]
-        const canonicalUri = toCanonicalFileUri(loc.uri)
-        const entry = trackedView.getEntry(canonicalUri)
-        if (entry == null || entry.status !== 'ok' || entry.codeInfo == null || entry.normalizedSourceText == null) {
-            missingUris.add(canonicalUri)
-            continue
-        }
-        const branchRank = outcome.locationBranchRanks?.[i] ?? 0
-        const spec = materializeEntityForResolvedLocation(loc, entry, branchRank)
-        if (spec == null) {
-            missingUris.add(canonicalUri)
-            continue
-        }
-        specs.push(spec)
-        entryByUri.set(spec.entity.uri, entry)
-    }
-
-    if (missingUris.size > 0) {
-        return { missingSourceUris: Array.from(missingUris).sort(compareStrings) }
-    }
-
-    const ordered = orderDeclarationEntitySpecs(specs)
     const table = new NavigationEntityTableBuilder()
-    const declarationIds: string[] = []
-    for (const spec of ordered) {
-        const entry = entryByUri.get(spec.entity.uri)
-        const entityId = table.addEntity(spec.entity, entry)
-        if (entityId == null) {
-            return { missingSourceUris: table.getMissingSourceUris() }
-        }
-        declarationIds.push(entityId)
+    const declarationIds = table.addDeclarations(outcome.locations, trackedView, { branchRanks: outcome.locationBranchRanks })
+    if (declarationIds == null) {
+        return { missingSourceUris: table.getMissingSourceUris() }
     }
 
     if (declarationIds.length === 0) {

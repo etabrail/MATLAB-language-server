@@ -14,6 +14,7 @@ import {
     TextDocuments
 } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
+import { buildCommittedSource, sameSourceRevision } from './CommittedSource'
 import FileInfoIndex, {
     FileIndexEntry,
     FileLifecycleState,
@@ -49,16 +50,13 @@ import {
     buildDefinitionV6FromLegacyOutcome,
     buildEntityFromFlattenedNode,
     buildFileNavigationEntity,
-    buildNavigationSourceRecord,
     comparePositions,
     compareRanges,
     computeFullAnalysisRange,
     flattenPhysicalSymbolTree,
-    materializeEntityForResolvedLocation,
     materializeExactSymbolEntityForLocation,
     NavigationEntityTableBuilder,
-    NavigationEntityWithoutId,
-    orderDeclarationEntitySpecs
+    NavigationEntityWithoutId
 } from './MatlabDefinitionResolver'
 import ConfigurationManager from '../lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
@@ -173,8 +171,11 @@ export class NavigationReadTracker implements TrackedFileInfoView {
         private readonly boundInputKey?: string
     ) {}
 
-    private captureEntryState (canonicalKey: string, uri: string): PinnedFileEntryState {
-        const entry = this.fileInfoIndex.getEntryByCanonicalKey(canonicalKey)
+    private captureEntryState (
+        canonicalKey: string,
+        uri: string,
+        entry: Readonly<FileIndexEntry> | undefined
+    ): PinnedFileEntryState {
         if (entry == null) {
             return {
                 canonicalKey,
@@ -208,7 +209,7 @@ export class NavigationReadTracker implements TrackedFileInfoView {
     }
 
     private statesMatch (pinned: PinnedFileEntryState, current: PinnedFileEntryState): boolean {
-        if (pinned.present !== current.present) {
+        if (pinned.canonicalKey !== current.canonicalKey || pinned.present !== current.present) {
             return false
         }
         if (!pinned.present) {
@@ -241,7 +242,7 @@ export class NavigationReadTracker implements TrackedFileInfoView {
 
     private pinOrVerifyKey (canonicalKey: string, uri: string): Readonly<FileIndexEntry> | undefined {
         const currentEntry = this.fileInfoIndex.getEntryByCanonicalKey(canonicalKey)
-        const currentState = this.captureEntryState(canonicalKey, uri)
+        const currentState = this.captureEntryState(canonicalKey, uri, currentEntry)
         const existing = this.pinnedByKey.get(canonicalKey)
         if (existing == null) {
             this.pinnedByKey.set(canonicalKey, currentState)
@@ -262,8 +263,7 @@ export class NavigationReadTracker implements TrackedFileInfoView {
     }
 
     getEntryByCanonicalKey (canonicalKey: string): Readonly<FileIndexEntry> | undefined {
-        const entry = this.fileInfoIndex.getEntryByCanonicalKey(canonicalKey)
-        return this.pinOrVerifyKey(canonicalKey, entry?.uri ?? canonicalKey)
+        return this.pinOrVerifyKey(canonicalKey, canonicalKey)
     }
 
     getCodeInfo (uri: string): MatlabCodeInfo | undefined {
@@ -289,7 +289,7 @@ export class NavigationReadTracker implements TrackedFileInfoView {
             for (const memberKey of memberKeys) {
                 const entry = this.fileInfoIndex.getEntryByCanonicalKey(memberKey)
                 if (entry != null && !this.pinnedByKey.has(memberKey)) {
-                    this.pinnedByKey.set(memberKey, this.captureEntryState(memberKey, entry.uri))
+                    this.pinnedByKey.set(memberKey, this.captureEntryState(memberKey, entry.uri, entry))
                 }
             }
         } else if (!areSortedArraysEqual(existing.memberKeys, memberKeys)) {
@@ -340,7 +340,8 @@ export class NavigationReadTracker implements TrackedFileInfoView {
         if (this.boundInputKey != null) {
             const pinnedInput = this.pinnedByKey.get(this.boundInputKey)
             if (pinnedInput != null) {
-                const currentInput = this.captureEntryState(this.boundInputKey, pinnedInput.uri)
+                const entry = this.fileInfoIndex.getEntryByCanonicalKey(this.boundInputKey)
+                const currentInput = this.captureEntryState(this.boundInputKey, pinnedInput.uri, entry)
                 if (this.boundInputOwnStateChanged(pinnedInput, currentInput)) {
                     return {
                         consistent: false,
@@ -383,7 +384,7 @@ export class NavigationReadTracker implements TrackedFileInfoView {
         }
 
         for (const [key, pinned] of this.pinnedByKey.entries()) {
-            const current = this.captureEntryState(key, pinned.uri)
+            const current = this.captureEntryState(key, pinned.uri, this.fileInfoIndex.getEntryByCanonicalKey(key))
             if (!this.statesMatch(pinned, current)) {
                 return {
                     consistent: false,
@@ -674,7 +675,7 @@ class BoundSourceGuard {
             throw new SourcePreparationError(LSPErrorCodes.RequestFailed, detail)
         }
 
-        const record = buildNavigationSourceRecord(entry)
+        const record = buildCommittedSource(entry, canonicalFileKey(canonicalUri))
         if (record == null) {
             throw new SourcePreparationError(
                 LSPErrorCodes.RequestFailed,
@@ -682,25 +683,9 @@ class BoundSourceGuard {
             )
         }
 
-        if (source.lifecycleState === 'open') {
-            if (
-                record.lifecycleState !== 'open' ||
-                record.openVersion !== source.openVersion ||
-                record.textUtf8Sha256 !== source.textUtf8Sha256
-            ) {
-                throw new BoundInputStaleError(
-                    `Committed parse entry for "${canonicalUri}" does not match bound open source revision.`
-                )
-            }
-            return
-        }
-
-        if (
-            record.lifecycleState !== 'closed' ||
-            record.rawByteSha256 !== source.rawByteSha256
-        ) {
+        if (!sameSourceRevision(record, source)) {
             throw new BoundInputStaleError(
-                `Committed parse entry for "${canonicalUri}" does not match bound closed disk bytes.`
+                `Committed parse entry for "${canonicalUri}" does not match bound ${source.lifecycleState} source revision.`
             )
         }
     }
@@ -740,10 +725,8 @@ class BoundSourceGuard {
         } else {
             // Closed input remains closed; refresh from disk only if committed entry doesn't already match
             const existing = this.deps.fileInfoIndex.getEntry(canonicalUri)
-            const existingRecord = buildNavigationSourceRecord(existing)
-            const alreadyMatched = existingRecord != null &&
-                existingRecord.lifecycleState === 'closed' &&
-                existingRecord.rawByteSha256 === source.rawByteSha256
+            const existingRecord = buildCommittedSource(existing, canonicalFileKey(canonicalUri))
+            const alreadyMatched = existingRecord != null && sameSourceRevision(existingRecord, source)
 
             if (!alreadyMatched) {
                 if (typeof this.deps.indexer.ensureClosedFileIndexedFromDisk === 'function') {
@@ -917,7 +900,8 @@ export default class MatlabNavigationSession {
             )
         }
 
-        const sourceRecord = buildNavigationSourceRecord(entry)
+        const fileKey = canonicalFileKey(canonicalUri)
+        const sourceRecord = buildCommittedSource(entry, fileKey)
         if (sourceRecord == null) {
             throw createTargetSelectionError(
                 'target_incomplete',
@@ -926,7 +910,6 @@ export default class MatlabNavigationSession {
             )
         }
 
-        const fileKey = canonicalFileKey(canonicalUri)
         const catalog = MatlabSymbolCatalog.build({
             eligibleKeys: new Set([fileKey]),
             failedFiles: [],
@@ -1213,25 +1196,11 @@ export default class MatlabNavigationSession {
             }
             targetEntityId = id
         } else if (targetDeclarations.length > 0) {
-            const declSpecs = []
-            const entryByUri = new Map<string, Readonly<FileIndexEntry>>()
-            for (const declLoc of targetDeclarations) {
-                const declUri = toCanonicalFileUri(declLoc.uri)
-                const declEntry = tracker.getEntry(declUri)
-                const spec = declEntry != null ? materializeEntityForResolvedLocation(declLoc, declEntry, 0) : null
-                if (spec != null && declEntry != null) {
-                    declSpecs.push(spec)
-                    entryByUri.set(spec.entity.uri, declEntry)
-                }
+            const ids = table.addDeclarations(targetDeclarations, tracker, { primaryOnly: true })
+            if (ids == null) {
+                throw new UnverifiedResultError(`Reference target lacks committed source evidence for: ${table.getMissingSourceUris().join(', ')}.`)
             }
-            if (declSpecs.length > 0) {
-                const primary = orderDeclarationEntitySpecs(declSpecs)[0]
-                const id = table.addEntity(primary.entity, entryByUri.get(primary.entity.uri))
-                if (id == null) {
-                    throw new UnverifiedResultError(`Selected target at "${primary.entity.uri}" lacks committed source evidence.`)
-                }
-                targetEntityId = id
-            }
+            targetEntityId = ids[0]
         }
 
         const failedFilesSet = new Set<string>((legacyResult.failedFiles ?? []).map(u => toCanonicalFileUri(u)))
@@ -1309,14 +1278,15 @@ export default class MatlabNavigationSession {
             }
 
             const occEntry = tracker.getEntry(occUri)
-            if (!table.addSourceForUri(occEntry, occUri) || occEntry == null) {
+            const source = table.addSourceForUri(occEntry, occUri)
+            if (source == null || occEntry == null) {
                 // Missing source evidence for an occurrence -> omit occurrence, record failedFile, mark partial
                 failedFilesSet.add(occUri)
                 extraPartialReasons.push(`Omitted reference occurrence in "${occUri}" because committed source evidence is unavailable.`)
                 continue
             }
 
-            const ownerResolution = this.resolvePhysicalOwnerForOccurrence(occUri, site.location.range, occEntry)
+            const ownerResolution = this.resolvePhysicalOwnerForOccurrence(source.uri, site.location.range, occEntry)
             let owner: ReferenceOccurrenceOwnerV6
             if (ownerResolution.kind === 'entity') {
                 const ownerId = table.addEntity(ownerResolution.entity, occEntry)
@@ -1333,7 +1303,7 @@ export default class MatlabNavigationSession {
             }
 
             occurrences.push({
-                uri: occUri,
+                uri: source.uri,
                 range: site.location.range,
                 source: site.source,
                 isDeclaration,
@@ -1640,7 +1610,7 @@ export default class MatlabNavigationSession {
         for (const site of evalOutcome.sites) {
             const siteUri = toCanonicalFileUri(site.location.uri)
             const siteEntry = tracker.getEntry(siteUri)
-            if (siteEntry == null || siteEntry.status !== 'ok' || buildNavigationSourceRecord(siteEntry) == null) {
+            if (siteEntry == null || buildCommittedSource(siteEntry, canonicalFileKey(siteUri)) == null) {
                 failedFilesSet.add(siteUri)
                 extraPartialReasons.push(`Omitted implementation in "${siteUri}" because committed source evidence is unavailable.`)
                 continue
@@ -1855,7 +1825,7 @@ export default class MatlabNavigationSession {
                                 }
                             } else {
                                 const rawExisting = this.deps.fileInfoIndex.getEntry(concreteUri)
-                                if (rawExisting == null || rawExisting.status !== 'ok' || buildNavigationSourceRecord(rawExisting) == null) {
+                                if (buildCommittedSource(rawExisting, canonicalFileKey(concreteUri)) == null) {
                                     if (typeof this.deps.indexer.ensureClosedFileIndexedFromDisk === 'function') {
                                         const idxRes = await this.deps.indexer.ensureClosedFileIndexedFromDisk(concreteUri)
                                         if (idxRes.status === 'stale') {

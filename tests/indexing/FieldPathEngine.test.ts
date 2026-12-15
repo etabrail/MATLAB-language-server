@@ -201,15 +201,13 @@ function makeWorkspace (options: {
                         name: meta.name,
                         isAbstract: false,
                         isSealed: meta.isSealed ?? false,
-                        allowedSubclasses: null,
+                        restrictsSubclassing: false,
                         directSuperclasses: [],
                         transitiveSuperclasses: meta.transitiveSuperclasses ?? [],
                         abstractMethods: [],
-                        concreteMethods: [],
                         abstractProperties: [],
-                        concreteProperties: [],
-                        events: [],
-                        enumerations: []
+                        methods: [],
+                        properties: []
                     }
                 }
             }
@@ -251,6 +249,24 @@ function makeWorkspace (options: {
 }
 
 describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
+    it('attributes a misdirected lookup to the requested file in both field queries', async () => {
+        const ws = makeWorkspace()
+        const text = 'function cfg = config()\ncfg = struct();\ncfg.value = 1;\nend'
+        const uri = ws.addFile('/repo/config.m', text)
+        const otherKey = canonicalFileKey(ws.addFile('/repo/other.m', 'function other()\nend'))
+        const entry = ws.deps.fileInfoIndex.getEntryByCanonicalKey(canonicalFileKey(uri))!
+        for (const status of ['ok', 'skippedSizeLimit'] as const) {
+            ws.deps.fileInfoIndex.getEntryByCanonicalKey = key => key === otherKey ? { ...entry, status } : entry
+            const usages = await ws.query(uri, findPos(text, 'value'))
+            const shape = await ws.queryShape(uri, findPos(text, 'cfg'))
+            for (const result of [usages, shape]) {
+                assert.deepStrictEqual(result.failedFiles.map(path => canonicalFileKey(path)), [otherKey])
+                assert.deepStrictEqual(result.skippedFiles, [])
+                assert.strictEqual(result.status, 'partial')
+            }
+        }
+    })
+
     it('resolves clean cross-file CFO producer/reader/existenceChecks as complete while isolating disjoint meta.channel', async () => {
         const cfgSrc = [
             'function cfg = iqScenarioConfig()',

@@ -5,7 +5,7 @@ import path from 'path'
 import { ErrorCodes, ResponseError } from 'vscode-languageserver'
 import { FileDynamicDispatchAnalysis } from './DynamicDispatchAnalyzer'
 import { FileIndexEntry } from './FileInfoIndex'
-import { buildNavigationSourceRecord } from './MatlabDefinitionResolver'
+import { buildCommittedSource } from './CommittedSource'
 import { createFileExternalTarget, FileExternalTarget } from '../providers/navigation/ExternalTarget'
 import { PathResolutionResult } from '../providers/navigation/PathResolver'
 import * as FileNameUtils from '../utils/FileNameUtils'
@@ -167,14 +167,14 @@ export default class MatlabRunResolver {
         this.requireCommittedSourceEvidence = deps.requireCommittedSourceEvidence ?? true
     }
 
-    private isVerifiedScriptEntry (entry: Readonly<FileIndexEntry>): boolean {
+    private isVerifiedScriptEntry (entry: Readonly<FileIndexEntry>, expectedKey: string): boolean {
         if (!isScriptEntry(entry)) {
             return false
         }
         if (!this.requireCommittedSourceEvidence) {
             return true
         }
-        return buildNavigationSourceRecord(entry) != null && typeof entry.normalizedSourceText === 'string'
+        return buildCommittedSource(entry, expectedKey) != null && typeof entry.normalizedSourceText === 'string'
     }
 
     private isInWorkspace (uri: string): boolean {
@@ -209,7 +209,7 @@ export default class MatlabRunResolver {
             if (this.isInWorkspace(candUri)) {
                 const entry = await this.deps.lookupEntry(candUri, candKey)
                 if (entry != null) {
-                    if (this.isVerifiedScriptEntry(entry)) {
+                    if (this.isVerifiedScriptEntry(entry, candKey)) {
                         return {
                             status: 'local',
                             uri: toCanonicalFileUri(entry.uri),
@@ -290,7 +290,7 @@ export default class MatlabRunResolver {
                             const candKey = canonicalFileKey(candUri)
                             const entry = await this.deps.lookupEntry(candUri, candKey)
                             if (entry != null) {
-                                if (this.isVerifiedScriptEntry(entry)) {
+                                if (this.isVerifiedScriptEntry(entry, candKey)) {
                                     return {
                                         status: 'local',
                                         uri: toCanonicalFileUri(entry.uri),
@@ -341,7 +341,7 @@ export default class MatlabRunResolver {
                 const canonicalKey = canonicalFileKey(canonicalUri)
                 if (this.isInWorkspace(canonicalUri)) {
                     const entry = await this.deps.lookupEntry(canonicalUri, canonicalKey)
-                    if (entry != null && this.isVerifiedScriptEntry(entry)) {
+                    if (entry != null && this.isVerifiedScriptEntry(entry, canonicalKey)) {
                         return {
                             status: 'local',
                             uri: toCanonicalFileUri(entry.uri),

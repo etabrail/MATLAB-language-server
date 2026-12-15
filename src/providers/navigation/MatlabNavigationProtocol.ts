@@ -12,7 +12,8 @@ import {
     ClosedSymbolSourceRecord,
     OpenSymbolSourceRecord,
     SymbolSourceRecord
-} from '../../indexing/MatlabSymbolCatalog'
+} from '../../indexing/CommittedSource'
+import type { SymbolMatchMode, SymbolQueryParams, SymbolQueryScope, SymbolSelector } from '../../indexing/MatlabSymbolCatalog'
 import { SymbolPathSegment } from '../../indexing/MatlabSymbolTree'
 import {
     ReferenceMatchSource,
@@ -32,19 +33,9 @@ export type ClosedNavigationSourceRecord = ClosedSymbolSourceRecord
 
 export type NamedNavigationMatchMode = 'exact' | 'suffix'
 
-export type NamedNavigationSelector =
-    | {
-        readonly kind: 'namePath'
-        readonly segments: readonly SymbolPathSegment[]
-        readonly matchMode: NamedNavigationMatchMode
-    }
-    | {
-        readonly kind: 'qualifiedName'
-        readonly qualifiedPath: string
-        readonly matchMode: NamedNavigationMatchMode
-        readonly overloadIndex?: number
-        readonly localSegments?: readonly SymbolPathSegment[]
-    }
+export type NamedNavigationSelector = Exclude<SymbolSelector, { kind: 'all' }> & {
+    readonly matchMode: NamedNavigationMatchMode
+}
 
 export interface BoundPositionTarget {
     readonly kind: 'position'
@@ -494,24 +485,27 @@ function assertAllowedKeys (
 }
 
 function parseNonEmptyCanonicalFileUri (value: unknown, method: string, context: string): string {
-    if (typeof value !== 'string' || !/^file:\/\/[^/?#]*\/[^?#]+$/i.test(value)) {
+    if (typeof value !== 'string' || !/^file:\/\/[^/?#]*\/(?!\/)[^?#]+$/i.test(value)) {
         invalidParams(method, `${context} must be an absolute file URI without a query or fragment.`)
     }
-    // Reject raw controls before a URI parser can silently remove them.
-    if (Array.from(value).some(c => c < ' ' || c === '\x7f')) {
-        invalidParams(method, 'Invalid control character in file URI.')
+    // A decoded separator can change the authority or split a path component.
+    if (/%2f/i.test(value)) {
+        invalidParams(method, `${context} must not contain encoded path separators.`)
     }
-    // Validate the path before canonicalization removes traversal components.
     let decoded: string
     try {
         decoded = decodeURIComponent(value)
     } catch {
         invalidParams(method, 'Malformed URI encoding.')
     }
-    if (decoded.includes('\\') || decoded.includes('\0') || decoded.split('/').includes('..')) {
+    if (decoded.includes('\\') || Array.from(decoded).some(c => c < ' ' || c === '\x7f') || decoded.split('/').includes('..')) {
         invalidParams(method, 'Invalid file URI path.')
     }
-    return toCanonicalFileUri(value)
+    try {
+        return toCanonicalFileUri(value)
+    } catch {
+        invalidParams(method, `${context} is not a valid file URI.`)
+    }
 }
 
 function parseNonNegativeInt (value: unknown, method: string, context: string): number {
@@ -604,16 +598,24 @@ function parseSymbolPathSegment (raw: unknown, method: string, context: string):
     return { name: raw.name }
 }
 
-function parseNamedMatchMode (raw: unknown, method: string, context: string): NamedNavigationMatchMode {
-    if (raw !== 'exact' && raw !== 'suffix') {
-        invalidParams(method, `${context} must be "exact" or "suffix".`)
+function parseMatchMode (raw: unknown, method: string, context: string): SymbolMatchMode {
+    if (raw !== 'exact' && raw !== 'suffix' && raw !== 'substring' && raw !== 'anchoredSubstring') {
+        invalidParams(method, `${context}.matchMode must be "exact", "suffix", "substring" or "anchoredSubstring".`)
     }
     return raw
 }
 
-function parseNamedNavigationSelector (raw: unknown, method: string, context: string): NamedNavigationSelector {
+function parseSymbolSelector (raw: unknown, method: string, context: string): SymbolSelector {
     if (!isPlainObject(raw)) {
         invalidParams(method, `${context} must be an object.`)
+    }
+    if (raw.kind === 'all') {
+        assertAllowedKeys(raw, ['kind'], ['topLevelOnly'], method, context)
+        if (raw.topLevelOnly === undefined) return { kind: 'all' }
+        if (typeof raw.topLevelOnly !== 'boolean') {
+            invalidParams(method, `${context}.topLevelOnly must be a boolean.`)
+        }
+        return { kind: 'all', topLevelOnly: raw.topLevelOnly }
     }
     if (raw.kind === 'namePath') {
         assertExactKeys(raw, ['kind', 'segments', 'matchMode'], method, context)
@@ -621,7 +623,7 @@ function parseNamedNavigationSelector (raw: unknown, method: string, context: st
             invalidParams(method, `${context}.segments must be a non-empty array.`)
         }
         const segments = raw.segments.map((seg, i) => parseSymbolPathSegment(seg, method, `${context}.segments[${i}]`))
-        const matchMode = parseNamedMatchMode(raw.matchMode, method, `${context}.matchMode`)
+        const matchMode = parseMatchMode(raw.matchMode, method, context)
         return {
             kind: 'namePath',
             segments,
@@ -633,7 +635,7 @@ function parseNamedNavigationSelector (raw: unknown, method: string, context: st
         if (typeof raw.qualifiedPath !== 'string' || raw.qualifiedPath.length === 0) {
             invalidParams(method, `${context}.qualifiedPath must be a non-empty string.`)
         }
-        const matchMode = parseNamedMatchMode(raw.matchMode, method, `${context}.matchMode`)
+        const matchMode = parseMatchMode(raw.matchMode, method, context)
         let overloadIndex: number | undefined
         if (Object.prototype.hasOwnProperty.call(raw, 'overloadIndex')) {
             overloadIndex = parseNonNegativeInt(raw.overloadIndex, method, `${context}.overloadIndex`)
@@ -653,16 +655,58 @@ function parseNamedNavigationSelector (raw: unknown, method: string, context: st
             ...(localSegments != null ? { localSegments } : {})
         }
     }
-    invalidParams(method, `${context}.kind must be "namePath" or "qualifiedName".`)
+    invalidParams(method, `${context}.kind must be "all", "namePath" or "qualifiedName".`)
+}
+
+function parseQueryScope (raw: unknown, method: string): SymbolQueryScope {
+    if (!isPlainObject(raw)) invalidParams(method, 'scope must be an object.')
+    if (raw.kind === 'workspace') {
+        assertExactKeys(raw, ['kind'], method, 'scope')
+        return { kind: 'workspace' }
+    }
+    if (raw.kind === 'file' || raw.kind === 'directory') {
+        assertExactKeys(raw, ['kind', 'uri'], method, 'scope')
+        return { kind: raw.kind, uri: parseNonEmptyCanonicalFileUri(raw.uri, method, 'scope.uri') }
+    }
+    invalidParams(method, 'scope.kind must be "workspace", "directory" or "file".')
+}
+
+const VALID_SYMBOL_KINDS = new Set<number>(
+    (Object.values(SymbolKind) as unknown[]).filter((v): v is number => typeof v === 'number')
+)
+
+function parseKindArray (raw: unknown, method: string, field: string): SymbolKind[] {
+    if (!Array.isArray(raw) || raw.some(item => !VALID_SYMBOL_KINDS.has(item))) {
+        invalidParams(method, `${field} must be an array of SymbolKind integers.`)
+    }
+    return [...raw]
+}
+
+export function parseSymbolQueryParams (raw: unknown): SymbolQueryParams {
+    const method = 'matlab/querySymbols'
+    if (!isPlainObject(raw)) invalidParams(method, 'params must be an object.')
+    assertAllowedKeys(raw, ['scope', 'selector', 'view', 'depth'], ['includeKinds', 'excludeKinds'], method, 'params')
+    if (raw.view !== 'physical' && raw.view !== 'logical') {
+        invalidParams(method, 'view must be "physical" or "logical".')
+    }
+    return {
+        scope: parseQueryScope(raw.scope, method),
+        selector: parseSymbolSelector(raw.selector, method, 'selector'),
+        view: raw.view,
+        depth: parseNonNegativeInt(raw.depth, method, 'depth'),
+        ...(raw.includeKinds !== undefined ? { includeKinds: parseKindArray(raw.includeKinds, method, 'includeKinds') } : {}),
+        ...(raw.excludeKinds !== undefined ? { excludeKinds: parseKindArray(raw.excludeKinds, method, 'excludeKinds') } : {})
+    }
 }
 
 function parseBoundNameTarget (raw: Record<string, unknown>, method: string): BoundNameTarget {
     assertExactKeys(raw, ['kind', 'source', 'selector'], method, 'params.target')
-    return {
-        kind: 'name',
-        source: parseNavigationSourceRecord(raw.source, method, 'params.target.source'),
-        selector: parseNamedNavigationSelector(raw.selector, method, 'params.target.selector')
+    const source = parseNavigationSourceRecord(raw.source, method, 'params.target.source')
+    const selector = parseSymbolSelector(raw.selector, method, 'params.target.selector')
+    if (selector.kind === 'all' || (selector.matchMode !== 'exact' && selector.matchMode !== 'suffix')) {
+        invalidParams(method, 'A named target requires a namePath or qualifiedName selector with exact or suffix matching.')
     }
+    return { kind: 'name', source, selector: { ...selector, matchMode: selector.matchMode } }
 }
 
 function parseSymbolTarget (raw: unknown, method: string): BoundSymbolTarget {

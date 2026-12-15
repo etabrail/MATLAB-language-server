@@ -928,6 +928,52 @@ describe('MatlabSymbolCatalog', () => {
         }
     })
 
+    it('reports the requested file when a lookup returns a different file', () => {
+        const compileKey = canonicalFileKey(COMPILE_URI)
+        const otherKey = canonicalFileKey(CODEC_URI)
+        const compile = fileInfoIndex.getEntryByCanonicalKey(compileKey)!
+        for (const status of ['ok', 'skippedSizeLimit'] as const) {
+            fileInfoIndex.getEntryByCanonicalKey = key => key === otherKey ? { ...compile, status } : compile
+            const result = MatlabSymbolCatalog.build({
+                eligibleKeys: new Set([compileKey, otherKey]),
+                failedFiles: [],
+                skippedFiles: [],
+                fileInfoIndex
+            }).query({ scopeKind: 'workspace', view: 'physical', selector: { kind: 'all' }, depth: 0 })
+
+            assert.strictEqual(result.status, 'partial')
+            assert.deepStrictEqual(result.failedFiles.map(uri => canonicalFileKey(uri)), [otherKey])
+            assert.deepStrictEqual(result.skippedFiles, [])
+            assert.deepStrictEqual(result.sources.map(source => source.uri), [compile.uri])
+            assertProjectedViewInvariants(result, 0)
+        }
+    })
+
+    it('omits a parse from another file while preserving the verified catalog entry', () => {
+        const compileKey = canonicalFileKey(COMPILE_URI)
+        const otherKey = canonicalFileKey(CODEC_URI)
+        const compile = fileInfoIndex.getEntryByCanonicalKey(compileKey)!
+        const other = fileInfoIndex.getEntryByCanonicalKey(otherKey)!
+        const mismatched = { ...other, codeInfo: compile.codeInfo }
+        fileInfoIndex.getEntryByCanonicalKey = key => key === otherKey ? mismatched : compile
+
+        const result = MatlabSymbolCatalog.build({
+            eligibleKeys: new Set([compileKey, otherKey]),
+            failedFiles: [],
+            skippedFiles: [],
+            fileInfoIndex
+        }).query({ scopeKind: 'workspace', view: 'physical', selector: { kind: 'all' }, depth: 0 })
+
+        assert.strictEqual(result.status, 'partial')
+        assert.deepStrictEqual(result.failedFiles, [other.uri])
+        assert.deepStrictEqual(result.sources, [{
+            uri: compile.uri,
+            lifecycleState: 'closed',
+            rawByteSha256: compile.rawByteSha256
+        }])
+        assertProjectedViewInvariants(result, 0)
+    })
+
     it('excludes malformed digests, missing indexedOpenVersion, and outdated open versions with partial coverage', () => {
         const localIndex = new FileInfoIndex()
         const shaOf = (text: string): string => crypto.createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex')
@@ -1087,7 +1133,7 @@ describe('MatlabSymbolCatalog', () => {
     })
 
     it('emits exact v7 open and closed source record shapes with independent fixed digests and signed int32 version bounds', () => {
-        const fixturePath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v12.json')
+        const fixturePath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v13.json')
         const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as {
             vectors: {
                 bom_crlf: { rawBytesBase64: string, rawByteSha256: string }

@@ -30,7 +30,6 @@ import ImplementationProvider from './providers/navigation/ImplementationProvide
 import MatlabNavigationSession, { BoundAnalysisOptions } from './indexing/MatlabNavigationSession'
 import FieldPathProvider from './providers/navigation/FieldPathProvider'
 import WorkspaceSymbolProvider from './providers/navigation/WorkspaceSymbolProvider'
-import { SymbolQueryParams } from './indexing/MatlabSymbolCatalog'
 import MutationPlanningSession from './refactoring/MutationPlanningSession'
 import SafeDeleteProvider from './providers/refactoring/SafeDeleteProvider'
 import MutationPlanManager, {
@@ -646,7 +645,7 @@ export async function startServer (): Promise<void> {
         return await workspaceSymbolProvider.handleWorkspaceSymbolRequest(params, documentManager)
     })
 
-    registerAnalysisRequest('matlab/querySymbols', async (params: SymbolQueryParams) => {
+    registerAnalysisRequest('matlab/querySymbols', async (params: unknown) => {
         return await workspaceSymbolProvider.handleQuerySymbolsRequest(params, documentManager)
     })
 

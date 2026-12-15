@@ -8,6 +8,7 @@ import {
     ErrorCodes,
     LSPErrorCodes,
     Position,
+    Range,
     ResponseError,
     SymbolKind,
     TextDocuments
@@ -18,7 +19,8 @@ import { ExternalClassMetadataProvider, ExternalClassMetadataResult } from '../.
 import DocumentIndexer from '../../src/indexing/DocumentIndexer'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import Indexer, { IndexSingleResult } from '../../src/indexing/Indexer'
-import MatlabNavigationSession from '../../src/indexing/MatlabNavigationSession'
+import { buildDefinitionV6FromLegacyOutcome, buildFileNavigationEntity, NavigationEntityTableBuilder } from '../../src/indexing/MatlabDefinitionResolver'
+import MatlabNavigationSession, { NavigationReadTracker } from '../../src/indexing/MatlabNavigationSession'
 import MatlabSymbolCatalog from '../../src/indexing/MatlabSymbolCatalog'
 import WorkspaceIndexer, { WorkspaceIndexState } from '../../src/indexing/WorkspaceIndexer'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../../src/lifecycle/ConfigurationManager'
@@ -431,6 +433,131 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         sinon.restore()
     })
 
+    for (const status of ['resolved', 'ambiguous'] as const) {
+        it('rejects ' + status + ' location backed by another file', () => {
+            const h = createHarness()
+            const uri = toCanonicalFileUri('file:///ws/a.m')
+            const other = toCanonicalFileUri('file:///ws/b.m')
+            h.seedClosed(other, 'x=1;')
+            const entry = h.fileInfoIndex.getEntry(other)
+            assert.ok(entry != null)
+            const tracker = sinon.createStubInstance(NavigationReadTracker)
+            tracker.getEntry.returns(entry)
+            const range = Range.create(0, 0, 0, 0)
+            const built = buildDefinitionV6FromLegacyOutcome({
+                status,
+                locations: status === 'resolved' ? [{ uri, range }] : [],
+                candidates: status === 'ambiguous' ? [{ kind: 'local', label: 'a', uri, range }] : undefined
+            }, tracker, () => true)
+            assert.deepStrictEqual(built, { missingSourceUris: [uri] })
+        })
+    }
+
+    for (const replacement of ['x=10000;', 'x=2;']) {
+        it('rejects mixed declaration revisions before sorting or merging ' + replacement, () => {
+            const h = createHarness()
+            const uri = toCanonicalFileUri('file:///ws/script.m')
+            h.seedClosed(uri, 'x=1;')
+            const original = h.fileInfoIndex.getEntry(uri)
+            assert.ok(original != null)
+            const first = { ...original }
+            h.seedClosed(uri, replacement)
+            const current = h.fileInfoIndex.getEntry(uri)
+            const tracker = sinon.createStubInstance(NavigationReadTracker)
+            tracker.getEntry.returns(current).onFirstCall().returns(first)
+            const loc = { uri, range: Range.create(0, 0, 0, 0) }
+            const built = buildDefinitionV6FromLegacyOutcome({
+                status: 'resolved',
+                locations: [loc, loc]
+            }, tracker, () => true)
+            assert.deepStrictEqual(built, { missingSourceUris: [uri] })
+        })
+    }
+
+    it('detects a replacement immediately after returning a tracked dependency', () => {
+        const h = createHarness()
+        const uri = toCanonicalFileUri('file:///ws/script.m')
+        h.seedClosed(uri, 'x=1;')
+        const original = h.fileInfoIndex.getEntry(uri)
+        assert.ok(original != null)
+        const first = { ...original }
+        h.seedClosed(uri, 'x=10000;')
+        const current = h.fileInfoIndex.getEntry(uri)
+        sinon.stub(h.fileInfoIndex, 'getEntryByCanonicalKey').returns(current).onFirstCall().returns(first)
+        const resolver = sinon.createStubInstance(PathResolver)
+        resolver.getCacheEpoch.returns(0)
+        const lifecycle = sinon.createStubInstance(MatlabLifecycleManager)
+        lifecycle.getEstablishedSessionRevision.returns(null)
+        const tracker = new NavigationReadTracker(h.fileInfoIndex, undefined, resolver, lifecycle, 0, 0, null)
+        assert.strictEqual(tracker.getEntry(uri)?.normalizedSourceText, 'x=1;')
+        assert.strictEqual(tracker.checkConsistency().consistent, false)
+    })
+
+    it('rejects navigation entities and occurrences backed by another file', () => {
+        const h = createHarness()
+        const sourceUri = toCanonicalFileUri('file:///ws/main.m')
+        const wrongUri = toCanonicalFileUri('file:///ws/other.m')
+        const text = 'a = 1;\n'
+        h.seedClosed(sourceUri, text)
+        const entry = h.fileInfoIndex.getEntry(sourceUri)
+        const table = new NavigationEntityTableBuilder()
+
+        assert.strictEqual(table.addSourceForUri(entry, wrongUri), null)
+        assert.strictEqual(table.addEntity(buildFileNavigationEntity(wrongUri, text), entry), null)
+        assert.deepStrictEqual(table.getMissingSourceUris(), [wrongUri])
+        assert.deepStrictEqual(table.buildSources(), [])
+        assert.deepStrictEqual(table.buildEntities(), [])
+    })
+
+    it('uses the indexed URI for named references through a case alias on Windows', async () => {
+        const h = createHarness()
+        const uri = toCanonicalFileUri('file:///ws/target.m')
+        const alias = toCanonicalFileUri('file:///WS/target.m')
+        const text = 'function y = target(x)\n    y = x + 1;\nend\n'
+        h.seedClosed(uri, text)
+
+        if (process.platform !== 'win32') {
+            const table = new NavigationEntityTableBuilder()
+            assert.strictEqual(table.addEntity(buildFileNavigationEntity(alias, text), h.fileInfoIndex.getEntry(uri)), null)
+            return
+        }
+
+        const result = await h.session.resolveReferencesV6({
+            target: {
+                kind: 'name',
+                source: sourceFor(h, alias),
+                selector: { kind: 'namePath', segments: [{ name: 'target' }], matchMode: 'exact' }
+            },
+            includeDeclaration: true,
+            includeImports: false
+        }, h.documentManager)
+        assert.strictEqual(result.status, 'complete')
+        assert.deepStrictEqual(result.sources, [sourceFor(h, uri)])
+        assert.deepStrictEqual(result.entities.map(entity => entity.uri), [uri])
+        assert.deepStrictEqual(result.occurrences.map(occurrence => occurrence.uri), [uri])
+    })
+
+    it('pins one revision per file across aliases and repeated navigation locations', () => {
+        const h = createHarness()
+        const uri = toCanonicalFileUri('file:///ws/main.m')
+        const alias = 'file:///ws/%6Dain.m'
+        const text = 'a = 1;\n'
+        h.seedOpen(uri, text, 0)
+        const first = sourceFor(h, uri)
+        const table = new NavigationEntityTableBuilder()
+
+        const id = table.addEntity(buildFileNavigationEntity(uri, text), h.fileInfoIndex.getEntry(uri))
+        assert.ok(id != null)
+        assert.deepStrictEqual(table.addSourceForUri(h.fileInfoIndex.getEntry(alias), alias), first)
+        assert.deepStrictEqual(table.buildSources(), [first])
+
+        h.seedOpen(uri, text, 1)
+        assert.strictEqual(table.addEntity(buildFileNavigationEntity(uri, text), h.fileInfoIndex.getEntry(uri)), null)
+        assert.strictEqual(table.addSourceForUri(h.fileInfoIndex.getEntry(alias), alias), null)
+        assert.deepStrictEqual(table.getMissingSourceUris(), [uri])
+        assert.deepStrictEqual(table.buildSources(), [first])
+    })
+
     it('N05: rejects bound open version mismatch, same-version text digest mismatch, lifecycle mismatch, and in-flight transition as terminal ContentModified with 0 retries', async () => {
         const h = createHarness(true)
         const callerUri = toCanonicalFileUri('file:///ws/caller.m')
@@ -823,12 +950,12 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
     })
 
     it('N22: preserves exact hashes and UTF-16 coordinates for BOM, CRLF, bare CR, and astral/non-BMP vectors', async () => {
-        const vecPath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v12.json')
+        const vecPath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v13.json')
         const vecData = JSON.parse(fs.readFileSync(vecPath, 'utf8')) as {
             protocolVersion: number
             vectors: Record<string, { rawBytesBase64?: string, rawByteSha256?: string, text?: string, textUtf8Sha256?: string }>
         }
-        assert.strictEqual(vecData.protocolVersion, 12)
+        assert.strictEqual(vecData.protocolVersion, 13)
 
         const h = createHarness(true)
         const callerUri = toCanonicalFileUri('file:///ws/caller.m')
@@ -2782,7 +2909,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     }
                 }
             }
-            assert.strictEqual(fixture.protocolVersion, 12)
+            assert.strictEqual(fixture.protocolVersion, 13)
             const { outgoing_scripts: scripts, outgoing_sites: sites, outgoing_races: races } = fixture.fixtures
 
             // 1. Shared outgoing_scripts (first_column + bare_name)

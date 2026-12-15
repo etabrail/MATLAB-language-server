@@ -582,6 +582,63 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         assert.strictEqual((workspaceIndexer.ensureWorkspaceIndexed as sinon.SinonStub).callCount, 2)
     })
 
+    it('rejects a misspelled overloadIndx instead of silently broadening the query', async () => {
+        const params = {
+            scope: { kind: 'workspace' },
+            selector: { kind: 'qualifiedName', qualifiedPath: 'aa.scenario.compile', matchMode: 'exact', overloadIndx: 1 },
+            view: 'logical',
+            depth: 0
+        } as const
+        await assert.rejects(provider.handleQuerySymbolsRequest(params, documentManager), { code: ErrorCodes.InvalidParams })
+    })
+
+    it('rejects unexpected keys at every query level and empty optional localSegments', async () => {
+        const query = { scope: { kind: 'workspace' }, selector: { kind: 'all' }, view: 'logical', depth: 0 }
+        const path = { kind: 'namePath', segments: [{ name: 'compile' }], matchMode: 'exact' }
+        const qualified = { kind: 'qualifiedName', qualifiedPath: 'aa.scenario.compile', matchMode: 'suffix' }
+        const badSegment = { name: 'compile', overloadIndx: 0 }
+        for (const params of [
+            { ...query, includeKind: [] },
+            { ...query, scope: { kind: 'workspace', uri: COMPILE_URI } },
+            { ...query, scope: { kind: 'file', uri: COMPILE_URI, extra: false } },
+            { ...query, scope: { kind: 'directory', uri: 'file:///repo', extra: false } },
+            { ...query, selector: { kind: 'all', matchMode: 'exact' } },
+            { ...query, selector: { ...path, overloadIndex: 0 } },
+            { ...query, selector: { ...path, segments: [badSegment] } },
+            { ...query, selector: { ...qualified, localSegments: [] } },
+            { ...query, selector: { ...qualified, localSegments: [badSegment] } }
+        ]) {
+            await assert.rejects(provider.handleQuerySymbolsRequest(params, documentManager),
+                { code: ErrorCodes.InvalidParams }, JSON.stringify(params))
+        }
+    })
+
+    it('rejects ambiguous file and directory URIs before query normalization', async () => {
+        for (const kind of ['file', 'directory']) {
+            for (const uri of [
+                COMPILE_URI + '?v=1', COMPILE_URI + '#fragment', 'file:relative.m', 'file:///repo/../main.m',
+                'file:///repo/%2e%2e/main.m', 'file:///repo/ma%in.m', 'file:///repo%5Cmain.m',
+                'file:///repo/ma\tin.m', 'file:///repo/ma%00in.m', 'file:///repo/ma%0Ain.m'
+            ]) {
+                const params = { scope: { kind, uri }, selector: { kind: 'all' }, view: 'physical', depth: 0 }
+                await assert.rejects(provider.handleQuerySymbolsRequest(params, documentManager),
+                    { code: ErrorCodes.InvalidParams }, JSON.stringify(params.scope))
+            }
+        }
+    })
+
+    it('keeps broad modes available for symbol searches', async () => {
+        for (const matchMode of ['substring', 'anchoredSubstring'] as const) {
+            const result = await provider.handleQuerySymbolsRequest({
+                scope: { kind: 'workspace' },
+                selector: { kind: 'namePath', segments: [{ name: 'compile' }], matchMode },
+                view: 'logical',
+                depth: 0
+            }, documentManager)
+            assert.ok(result.symbols.some(symbol => symbol.name === 'compile'))
+        }
+    })
+
     it('returns unsupported for directory outside workspace folders and throws InvalidParams for malformed queries', async () => {
         const outsideDir = await provider.handleQuerySymbolsRequest({
             scope: { kind: 'directory', uri: 'file:///other_repo/src' },
@@ -844,9 +901,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         assert.strictEqual(ensureClosedStub.callCount, 2)
         assert.strictEqual(res.status, 'complete')
         assert.deepStrictEqual(res.symbols.map(s => s.name), ['freshFn'])
-        assert.strictEqual(res.sources.length, 1)
-        assert.strictEqual(res.sources[0].lifecycleState, 'closed')
-        assert.strictEqual(res.sources[0].rawByteSha256, currentDigest)
+        assert.deepStrictEqual(res.sources, [{ uri: targetUri, lifecycleState: 'closed', rawByteSha256: currentDigest }])
     })
 
     it('throws ContentModified after two indexing attempts under persistent stale closed-file preparation', async () => {
@@ -965,11 +1020,9 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         assert.strictEqual(callsByUri.get(uriB), 2)
         assert.strictEqual(resA.status, 'complete')
         assert.deepStrictEqual(resA.symbols.map(s => s.name), ['alphaCurrent'])
-        assert.strictEqual(resA.sources[0].lifecycleState, 'closed')
-        assert.strictEqual(resA.sources[0].rawByteSha256, digestA)
+        assert.deepStrictEqual(resA.sources, [{ uri: uriA, lifecycleState: 'closed', rawByteSha256: digestA }])
         assert.strictEqual(resB.status, 'complete')
         assert.deepStrictEqual(resB.symbols.map(s => s.name), ['betaCurrent'])
-        assert.strictEqual(resB.sources[0].lifecycleState, 'closed')
-        assert.strictEqual(resB.sources[0].rawByteSha256, digestB)
+        assert.deepStrictEqual(resB.sources, [{ uri: uriB, lifecycleState: 'closed', rawByteSha256: digestB }])
     })
 })

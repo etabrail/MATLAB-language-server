@@ -2,7 +2,7 @@
 
 import { Position, Range } from 'vscode-languageserver'
 import type { NavigationSourceRecord } from '../providers/navigation/MatlabNavigationProtocol'
-import { buildNavigationSourceRecord } from './MatlabDefinitionResolver'
+import { buildCommittedSource, matchesIndexedFile } from './CommittedSource'
 import FileInfoIndex from './FileInfoIndex'
 import { ExternalClassMetadataProvider } from './ClassHierarchyIndex'
 import PathResolver from '../providers/navigation/PathResolver'
@@ -1927,7 +1927,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
 
     for (const key of eligibleKeys) {
         const entry = deps.fileInfoIndex.getEntryByCanonicalKey(key)
-        if (entry == null) {
+        if (entry == null || !matchesIndexedFile(entry, key)) {
             if (!skipped.has(key) && !failed.has(key)) {
                 failed.set(key, key.startsWith('file:') ? toCanonicalFileUri(key.slice(5)) : key)
             }
@@ -1944,9 +1944,9 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
             continue
         }
         // Capture proof with the graph input, before asynchronous call resolution can change the index.
-        const source = buildNavigationSourceRecord(entry)
+        const source = buildCommittedSource(entry, key)
         const sourceText = entry.normalizedSourceText
-        if (source == null || canonicalFileKey(source.uri) !== key || sourceText == null || entry.codeInfo == null) {
+        if (source == null || sourceText == null || entry.codeInfo == null) {
             if (!skipped.has(key)) failed.set(key, entry.uri)
             continue
         }

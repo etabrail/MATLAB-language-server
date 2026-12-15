@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v12
+# MATLAB Analysis Protocol v13
 
 ## Overview
 
@@ -8,15 +8,24 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 12
+      "version": 13
     }
   }
 }
 ```
 
-Serena and the server accept only the exact version 12 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
+Serena and the server accept only the exact version 13 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
 Install both repositories as a matched pair. The server provides no translation, aliases or downgrade path. Standard LSP rename is independent of custom mutation planning.
+
+## Symbol selectors
+
+Search and named actions use the same selector grammar. Reject unknown fields on the request, scope, selector and each path segment with `InvalidParams` before analysis. A malformed overload index must never widen a search.
+
+- `namePath` requires a nonempty `segments` array and a `matchMode`. Each segment has a nonempty `name` and an optional nonnegative integer `overloadIndex`.
+- `qualifiedName` requires a nonempty `qualifiedPath` and a `matchMode`. It permits an optional `overloadIndex`. If `localSegments` is present, it must contain at least one segment.
+- Named actions require `exact` or `suffix` matching and a bound source. Only searches allow `substring`, `anchoredSubstring` and the `all` selector with its optional boolean `topLevelOnly`.
+- A workspace scope has only `kind`. File and directory scopes also require an absolute file URI. Apply the same URI checks as for bound sources before normalization. Reject query strings, fragments, malformed escapes, control characters, backslashes and parent traversal. Apply these checks to decoded path components as well. Reject encoded path separators and paths that start with more than one slash after the authority. A UNC path uses a named authority, for example `file://server/share/example.m`.
 
 ## Verified External Targets & Ambiguity Candidates
 
@@ -39,7 +48,15 @@ Strict invariants enforced by both endpoints:
   - `{ "kind": "label", "label": string }` (display label only; creates no entity or source record and is never emitted as a resolved call edge)
 - External identity grouping on both sides uses `(origin, qualifiedName, kind, canonicalFileKey(uri) | null)`. Serena's outgoing-calls renderer reports `external_callees_count` when `include_external=False`, includes `origin`, `qualified_name`, `kind`, optional `uri` (for `origin: "file"` only), and per-site `expression`, `range`, `edge_kind`, and `is_virtual_dispatch` when `include_external=True`, and formats pathless metadata declaration messages without inventing file locations.
 
-## Exact Source Revision Records (`matlab/querySymbols`)
+## Source identity and revisions
+
+Each response has at most one source record per canonical file. Check this rule even when two digests match or the caller requests only metadata. Multiple locations can share one record. Their URI strings must match that record exactly. The same file URI rules apply to request scopes and source records.
+
+The server derives the record from the same committed index entry as the parse. The requested file key, entry key, entry URI and parse URI must identify the same file. If the server cannot prove this, it must not publish a revision for that parse.
+
+Serena checks each source table before it filters paths. It rejects duplicate file identities and checks coverage against the returned locations. After applying workspace rules it checks for duplicate admitted paths and checks the submitted revision of any bound source again. A symbol query has no bound source. Each symbol uses its exact admitted snapshot. Verified text can be reused only for that snapshot during the request. A malformed table is a protocol error. Later changes to a valid source cause a stale-source error when Serena verifies its contents.
+
+### Symbol query records
 
 Every emitted `sources` entry in a `matlab/querySymbols` response matches one of two closed-key variants discriminated by `lifecycleState`. The set of `sources` URIs matches the set of emitted `symbols` URIs 1-to-1.
 
@@ -51,7 +68,7 @@ Exact allowed keys: `uri`, `lifecycleState`, `openVersion`, `textUtf8Sha256`.
 | --- | --- |
 | `uri` | Required non-empty canonical `file://` URI string |
 | `lifecycleState` | Required literal `"open"` |
-| `openVersion` | Required signed 32-bit LSP integer (`-2147483648` to `2147483647`; `0` is valid; booleans, fractions, strings, `null`, and out-of-range values are rejected) |
+| `openVersion` | Required signed 32-bit LSP integer from `-2147483648` to `2147483647`. Zero is valid. Serena rejects floating-point values including `2.0`, booleans, strings, `null` and out-of-range values. |
 | `textUtf8Sha256` | Required 64-character lowercase hexadecimal SHA-256 digest of the exact indexed LSP document text encoded as UTF-8 **before** BOM or newline normalization |
 | `rawByteSha256` | **Forbidden** |
 
@@ -210,9 +227,9 @@ Before writing, Serena reserves the affected paths and rejects conflicts with op
 
 ## Paired Release Verification
 
-Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 12 in `tests/fixtures/matlab-source-revision-v12.json` and `tests/fixtures/matlab-navigation-v12.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
+Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 13 in `tests/fixtures/matlab-source-revision-v13.json` and `tests/fixtures/matlab-navigation-v13.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 34 cases to pass with zero skips.
+The gate requires all 36 cases to pass with zero skips.
 
 1. Built-bundle stdio protocol handshake, routing, and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
 2. Real TypeScript catalog producer to Python adapter consumer contract (`test_runtime_matlab_real_catalog_producer_through_python_adapter`).
@@ -236,5 +253,7 @@ The gate requires all 34 cases to pass with zero skips.
 32. A field usage result identifies the analyzed revision of each file (`test_runtime_matlab_field_result_revision[field_path]`).
 33. A struct shape result identifies the analyzed revision of each file (`test_runtime_matlab_field_result_revision[struct_shape]`).
 34. Snippets use the verified field result even if the file changes before rendering (`test_runtime_matlab_verified_field_snippets`).
+35. The client rejects duplicate file identities for either symbol order, even for metadata-only queries (`test_symbol_query_rejects_duplicate_file_identities`).
+36. A symbol body requires the exact admitted URI and revision (`test_symbol_body_requires_exact_admitted_revision`).
 
 Release or roll back the two builds together. There is no compatibility mode.

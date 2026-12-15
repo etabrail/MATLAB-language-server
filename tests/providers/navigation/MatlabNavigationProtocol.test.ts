@@ -18,13 +18,14 @@ import {
     parseOutgoingParams,
     parseReferencesV6Params,
     parseFieldPathUsagesParams,
-    parseStructShapeParams
+    parseStructShapeParams,
+    parseSymbolQueryParams
 } from '../../../src/providers/navigation/MatlabNavigationProtocol'
 import NavigationSupportProvider from '../../../src/providers/navigation/NavigationSupportProvider'
 import PathResolver from '../../../src/providers/navigation/PathResolver'
 import { toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
 
-describe('MatlabNavigationProtocol (v12)', () => {
+describe('MatlabNavigationProtocol', () => {
     afterEach(() => {
         sinon.restore()
     })
@@ -44,6 +45,56 @@ describe('MatlabNavigationProtocol (v12)', () => {
         }
     })
 
+    it('restricts named actions to precise selectors with explicit overloads', () => {
+        const source = { uri: toCanonicalFileUri('/repo/main.m'), lifecycleState: 'closed', rawByteSha256: 'a'.repeat(64) }
+        const selector = {
+            kind: 'qualifiedName', qualifiedPath: 'pkg.F', matchMode: 'suffix',
+            overloadIndex: 0, localSegments: [{ name: 'nested', overloadIndex: 1 }]
+        }
+        const target = { kind: 'name', source, selector }
+        const references = (params: object) => parseReferencesV6Params({
+            ...params, includeDeclaration: true, includeImports: false
+        })
+        for (const parse of [references, parseImplementationsV7Params, parseOutgoingParams]) {
+            assert.deepStrictEqual(parse({ target }).target, target)
+            for (const invalid of [
+                { kind: 'all' }, { ...selector, matchMode: 'substring' }, { ...selector, matchMode: 'anchoredSubstring' },
+                { ...selector, overloadIndx: 1 }, { ...selector, localSegments: [] },
+                { ...selector, localSegments: [{ name: 'nested', overloadIndx: 1 }] }
+            ]) {
+                assert.throws(() => parse({ target: { ...target, selector: invalid } }), { code: ErrorCodes.InvalidParams })
+            }
+        }
+    })
+
+    for (const uri of [
+        'file:////repo/main.m', 'file://server//share/main.m', 'file:///%2Frepo/main.m',
+        'file://%2fserver/share/main.m', 'file:///repo%2Fmain.m', 'file:///repo/\uD800.m'
+    ]) {
+        it(`rejects invalid file URI ${JSON.stringify(uri)} in searches and named actions`, () => {
+            const selector = { kind: 'namePath', segments: [{ name: 'main' }], matchMode: 'exact' }
+            for (const kind of ['file', 'directory']) {
+                const query = { scope: { kind, uri }, selector, view: 'physical', depth: 0 }
+                assert.throws(() => parseSymbolQueryParams(query), { code: ErrorCodes.InvalidParams })
+            }
+            const source = { uri, lifecycleState: 'closed', rawByteSha256: 'a'.repeat(64) }
+            const target = { kind: 'name', source, selector }
+            assert.throws(() => parseImplementationsV7Params({ target }), { code: ErrorCodes.InvalidParams })
+        })
+    }
+
+    it('preserves escaped file names and network shares in searches and named actions', () => {
+        const selector = { kind: 'namePath', segments: [{ name: 'main' }], matchMode: 'exact' }
+        for (const uri of ['file:///c%3A/pkg%20%23%252F/%6Dain.m', 'file://server/share/%E2%82%AC/main.m']) {
+            const scope = { kind: 'file', uri }
+            const query = parseSymbolQueryParams({ scope, selector, view: 'physical', depth: 0 })
+            assert.deepStrictEqual(query.scope, { kind: 'file', uri: toCanonicalFileUri(uri) })
+            const source = { uri, lifecycleState: 'closed', rawByteSha256: 'a'.repeat(64) }
+            const target = { kind: 'name', source, selector }
+            assert.strictEqual(parseImplementationsV7Params({ target }).target.source.uri, toCanonicalFileUri(uri))
+        }
+    })
+
     it('validates field targets and depth before analysis', () => {
         const uri = toCanonicalFileUri('/repo/main.m')
         const source = { uri, lifecycleState: 'closed', rawByteSha256: 'b'.repeat(64) }
@@ -51,7 +102,7 @@ describe('MatlabNavigationProtocol (v12)', () => {
         const target = { kind: 'position', source, position }
         assert.deepStrictEqual(parseFieldPathUsagesParams({ target }), { target })
         assert.deepStrictEqual(parseStructShapeParams({ target, maxDepth: 8 }), { target, maxDepth: 8 })
-        for (const badUri of ['file:///repo/ma\tin.m', 'file:///repo/ma\nin.m', 'file:///repo%5Cmain.m']) {
+        for (const badUri of ['file:///repo/ma\tin.m', 'file:///repo/ma\nin.m', 'file:///repo%5Cmain.m', 'file:///repo/ma%0Ain.m']) {
             const input = { target: { ...target, source: { ...source, uri: badUri } } }
             assert.throws(() => parseFieldPathUsagesParams(input), { code: ErrorCodes.InvalidParams })
             assert.throws(() => parseStructShapeParams({ ...input, maxDepth: 4 }), { code: ErrorCodes.InvalidParams })

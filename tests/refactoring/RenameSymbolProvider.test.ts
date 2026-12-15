@@ -16,7 +16,7 @@ import {
 } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import MutationPlanningSession from '../../src/refactoring/MutationPlanningSession'
-import { buildNavigationSourceRecord } from '../../src/indexing/MatlabDefinitionResolver'
+import { buildCommittedSource } from '../../src/indexing/CommittedSource'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import Indexer, { computeRawByteSha256 } from '../../src/indexing/Indexer'
 import DocumentIndexer from '../../src/indexing/DocumentIndexer'
@@ -425,7 +425,7 @@ async function createRenameHarness (): Promise<RenameTestHarness> {
         selection: string | [number, number],
         newName: string
     ): Promise<RenameWithStatusResult> => {
-        const source = buildNavigationSourceRecord(fileInfoIndex.getEntry(uri))
+        const source = buildCommittedSource(fileInfoIndex.getEntry(uri), canonicalFileKey(uri))
         assert.ok(source != null)
         const target = typeof selection === 'string'
             ? {

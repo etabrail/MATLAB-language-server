@@ -1,7 +1,8 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import { Range, SymbolInformation, SymbolKind } from 'vscode-languageserver'
-import FileInfoIndex, { FileIndexEntry, TrackedFileInfoView } from './FileInfoIndex'
+import { buildCommittedSource, matchesIndexedFile, SymbolSourceRecord } from './CommittedSource'
+import FileInfoIndex, { TrackedFileInfoView } from './FileInfoIndex'
 import { SourceIndex } from './MatlabSourceRecovery'
 import {
     buildPhysicalFileSymbolTree,
@@ -52,21 +53,6 @@ export interface SymbolQueryParams {
     readonly excludeKinds?: readonly SymbolKind[]
     readonly depth: number
 }
-
-export interface OpenSymbolSourceRecord {
-    readonly uri: string
-    readonly lifecycleState: 'open'
-    readonly openVersion: number
-    readonly textUtf8Sha256: string
-}
-
-export interface ClosedSymbolSourceRecord {
-    readonly uri: string
-    readonly lifecycleState: 'closed'
-    readonly rawByteSha256: string
-}
-
-export type SymbolSourceRecord = OpenSymbolSourceRecord | ClosedSymbolSourceRecord
 
 export interface CatalogSymbolRecord {
     readonly id: string
@@ -178,44 +164,6 @@ export function makePartialEmptySymbolQueryResult (
         sources: [],
         failedFiles: [...failedFiles].sort(compareStrings),
         skippedFiles: [...skippedFiles].sort(compareStrings)
-    }
-}
-
-const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/
-const LSP_INT32_MIN = -2147483648
-const LSP_INT32_MAX = 2147483647
-
-function isValidSha256Hex (value: unknown): value is string {
-    return typeof value === 'string' && SHA256_HEX_REGEX.test(value)
-}
-
-function isValidLspInt32 (value: unknown): value is number {
-    return typeof value === 'number' && Number.isInteger(value) && value >= LSP_INT32_MIN && value <= LSP_INT32_MAX
-}
-
-function buildSourceRecord (entry: FileIndexEntry, uri: string): SymbolSourceRecord | null {
-    if (!isValidSha256Hex(entry.rawByteSha256)) {
-        return null
-    }
-    if (entry.lifecycleState === 'open') {
-        if (
-            !isValidLspInt32(entry.indexedOpenVersion) ||
-            !isValidLspInt32(entry.openVersion) ||
-            entry.indexedOpenVersion !== entry.openVersion
-        ) {
-            return null
-        }
-        return {
-            uri,
-            lifecycleState: 'open',
-            openVersion: entry.indexedOpenVersion,
-            textUtf8Sha256: entry.rawByteSha256
-        }
-    }
-    return {
-        uri,
-        lifecycleState: 'closed',
-        rawByteSha256: entry.rawByteSha256
     }
 }
 
@@ -425,7 +373,7 @@ export default class MatlabSymbolCatalog {
             const entry = input.trackedView != null
                 ? input.trackedView.getEntryByCanonicalKey(key)
                 : input.fileInfoIndex.getEntryByCanonicalKey(key)
-            if (entry == null) {
+            if (entry == null || !matchesIndexedFile(entry, key)) {
                 failedSet.add(key.startsWith('file:') ? toCanonicalFileUri(key.slice(5)) : key)
                 continue
             }
@@ -433,14 +381,9 @@ export default class MatlabSymbolCatalog {
                 skippedSet.add(entry.uri)
                 continue
             }
-            if (entry.status !== 'ok' || entry.codeInfo == null) {
-                failedSet.add(entry.uri)
-                continue
-            }
-
             const codeInfo = entry.codeInfo
-            const sourceRecord = buildSourceRecord(entry, codeInfo.uri)
-            if (sourceRecord == null) {
+            const sourceRecord = buildCommittedSource(entry, key)
+            if (sourceRecord == null || codeInfo == null) {
                 failedSet.add(entry.uri)
                 continue
             }
@@ -459,11 +402,11 @@ export default class MatlabSymbolCatalog {
                 : null
 
             const tree = buildPhysicalFileSymbolTree(codeInfo, sourceIndex)
-            const ctx = parseMatlabPathContext(codeInfo.uri)
-            const fsPath = tryGetNormalizedFsPath(codeInfo.uri)
+            const ctx = parseMatlabPathContext(sourceRecord.uri)
+            const fsPath = tryGetNormalizedFsPath(sourceRecord.uri)
             const dirKey = fsPath != null ? normalizeDirKey(dirnameNormalizedPath(fsPath)) : null
 
-            sourcesByUri.set(codeInfo.uri, sourceRecord)
+            sourcesByUri.set(sourceRecord.uri, sourceRecord)
 
             const visit = (
                 node: PhysicalSymbolNode,
@@ -486,7 +429,7 @@ export default class MatlabSymbolCatalog {
                 const record: InternalCatalogRecord = {
                     id: '',
                     canonicalKey: entry.canonicalKey,
-                    uri: codeInfo.uri,
+                    uri: sourceRecord.uri,
                     dirKey,
                     pathContext: ctx,
                     name: node.symbol.name,
