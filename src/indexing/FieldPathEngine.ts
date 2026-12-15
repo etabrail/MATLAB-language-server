@@ -3,12 +3,12 @@
 import { Position, Range } from 'vscode-languageserver'
 import type { NavigationSourceRecord } from '../providers/navigation/MatlabNavigationProtocol'
 import { buildCommittedSource, matchesIndexedFile } from './CommittedSource'
+import { FieldCandidates, FieldPathUnresolvedCandidate, FieldPathUnresolvedKind, UsageDimension } from './FieldCandidates'
 import {
     FieldCoverage,
     FieldCoverageResult,
     FieldPathCompletenessStatus,
     ShapeDimension,
-    UsageDimension,
     WorkspaceCoverage
 } from './FieldCoverage'
 import FileInfoIndex from './FileInfoIndex'
@@ -72,33 +72,6 @@ export interface FieldPathOccurrence {
     readonly conditional: boolean
     readonly originLabel?: string
     readonly viaHelper?: string
-}
-
-export type FieldPathUnresolvedKind =
-    | 'dynamic_field_access'
-    | 'fieldnames_introspection'
-    | 'dynamic_rmfield'
-    | 'dynamic_setfield_getfield'
-    | 'non_scalar_indexing'
-    | 'unresolved_call_edge'
-    | 'unknown_origin_access'
-    | 'eval_or_assignin_taint'
-    | 'nested_shared_mutation'
-    | 'recursive_cycle'
-    | 'fixed_point_not_converged'
-    | 'mutated_persistent_storage'
-    | 'loop_carried_taint'
-    | 'try_catch_ambiguous'
-    | 'unsupported_syntax'
-    | 'unbound_param'
-
-export interface FieldPathUnresolvedCandidate {
-    readonly uri: string
-    readonly range: Range
-    readonly expression: string
-    readonly category: UsageDimension | 'all'
-    readonly kind: FieldPathUnresolvedKind
-    readonly reason: string
 }
 
 export interface FieldPathCategoryResult {
@@ -1786,7 +1759,7 @@ interface WorkspaceFieldGraphBuildResult {
     readonly recordedCursors: readonly RecordedCursorSite[]
     readonly recordedStructCursors: readonly RecordedStructCursorSite[]
     readonly unlinkedAccesses: readonly UnlinkedAccessRecord[]
-    readonly workspaceCandidates: readonly FieldPathUnresolvedCandidate[]
+    readonly workspaceCandidates: FieldCandidates
     readonly unspecializedLocalHelperScopes: ReadonlySet<string>
 }
 
@@ -1908,7 +1881,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
     const fileIRs = new Map<string, FileFieldPathIR>()
     const allScopesByKey = new Map<string, ScopeFieldIR>()
     const scopesByFileKey = new Map<string, ScopeFieldIR[]>()
-    const workspaceCandidates: FieldPathUnresolvedCandidate[] = []
+    const workspaceCandidates = new FieldCandidates()
     const workspaceResolvableNamesLower = new Set<string>()
 
     if (!eligibleKeys.has(targetKey)) {
@@ -1960,14 +1933,14 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
             }
         }
         for (const issue of ir.syntaxIssues) {
-            workspaceCandidates.push({
+            workspaceCandidates.add({
                 uri: issue.uri,
                 range: issue.range,
                 expression: issue.expression,
                 category: 'all',
                 kind: 'unsupported_syntax',
                 reason: issue.reason
-            })
+            }, 'unlinked')
         }
     }
 
@@ -5803,14 +5776,14 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
         for (const dk of lastDirty) {
             const sc = allScopesByKey.get(dk)
             if (sc == null) continue
-            workspaceCandidates.push({
+            workspaceCandidates.add({
                 uri: sc.uri,
                 range: sc.range,
                 expression: sc.qualifiedName,
                 category: 'all',
                 kind: 'fixed_point_not_converged',
                 reason: `Fixed-point propagation did not converge within ${MAX_FIXED_POINT_ITERS} iterations for "${sc.qualifiedName}".`
-            })
+            }, 'unlinked')
         }
     }
     // Final recording pass over converged summaries
@@ -5944,12 +5917,8 @@ export async function findFieldPathUsages (
     const producerItems: FieldPathOccurrence[] = []
     const readerItems: FieldPathOccurrence[] = []
     const existenceItems: FieldPathOccurrence[] = []
-    const unresolvedCandidates: FieldPathUnresolvedCandidate[] = []
+    const candidates = new FieldCandidates()
     const originLabels = new Set<string>()
-
-    const addUnresolved = (cand: FieldPathUnresolvedCandidate): void => {
-        dedupPushCandidate(unresolvedCandidates, cand)
-    }
 
     const addOccurrence = (list: FieldPathOccurrence[], occ: FieldPathOccurrence): void => {
         const dup = list.some(o =>
@@ -5974,7 +5943,7 @@ export async function findFieldPathUsages (
     const walkBackwardProducers = (nodeId: VersionId, path: readonly string[]): void => {
         if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || (backProdActive.get(nodeId) ?? 0) >= MAX_SAME_NODE_ACTIVE_STACK) {
             backwardHasUncertainFieldPresence = true
-            addUnresolved({
+            candidates.add({
                 uri: canonicalTargetUri,
                 range: selected.range,
                 expression: selected.rootVarName,
@@ -6005,7 +5974,7 @@ export async function findFieldPathUsages (
                 continue
             }
             if (t.role === 'producer' || t.role === 'all') {
-                addUnresolved({
+                candidates.add({
                     uri: t.uri,
                     range: t.range,
                     expression: t.expression,
@@ -6094,7 +6063,7 @@ export async function findFieldPathUsages (
                 case 'dynamic_write': {
                     if (pathScopeOverlaps(node.pathScope, path)) {
                         backwardHasUncertainFieldPresence = true
-                        addUnresolved({
+                        candidates.add({
                             uri: node.uri,
                             range: node.range,
                             expression: node.keyExpr,
@@ -6111,7 +6080,7 @@ export async function findFieldPathUsages (
                 case 'dynamic_kill': {
                     if (pathScopeOverlaps(node.pathScope, path)) {
                         backwardHasUncertainFieldPresence = true
-                        addUnresolved({
+                        candidates.add({
                             uri: node.uri,
                             range: node.range,
                             expression: node.keyExpr,
@@ -6127,7 +6096,7 @@ export async function findFieldPathUsages (
                 }
                 case 'dynamic_project': {
                     backwardHasUncertainFieldPresence = true
-                    addUnresolved({
+                    candidates.add({
                         uri: node.uri,
                         range: node.range,
                         expression: node.keyExpr,
@@ -6184,7 +6153,7 @@ export async function findFieldPathUsages (
                             }
                             if (dP === 'unknown') {
                                 backwardHasUncertainFieldPresence = true
-                                addUnresolved({
+                                candidates.add({
                                     uri: node.uri,
                                     range: node.range,
                                     expression: node.expression,
@@ -6213,7 +6182,7 @@ export async function findFieldPathUsages (
                             }
                             if (sP === 'unknown') {
                                 backwardHasUncertainFieldPresence = true
-                                addUnresolved({
+                                candidates.add({
                                     uri: node.uri,
                                     range: node.range,
                                     expression: node.expression,
@@ -6248,7 +6217,7 @@ export async function findFieldPathUsages (
                     originLabels.add(node.label)
                     if (node.mode === 'mutated') {
                         backwardHasUncertainFieldPresence = true
-                        addUnresolved({
+                        candidates.add({
                             uri: canonicalTargetUri,
                             range: selected.range,
                             expression: node.label,
@@ -6266,7 +6235,7 @@ export async function findFieldPathUsages (
                     backwardOriginNodes.add(nodeId)
                     if (node.originClass !== 'independent_external_api') {
                         backwardHasUncertainFieldPresence = true
-                        addUnresolved({
+                        candidates.add({
                             uri: node.uri,
                             range: node.range,
                             expression: node.originClass,
@@ -6327,7 +6296,7 @@ export async function findFieldPathUsages (
             }
             // Forward slice taints NEVER retroactively downgrade producers!
             if (t.role === 'reader' || t.role === 'existence_check') {
-                addUnresolved({
+                candidates.add({
                     uri: t.uri,
                     range: t.range,
                     expression: t.expression,
@@ -6336,7 +6305,7 @@ export async function findFieldPathUsages (
                     reason: t.reason
                 })
             } else if (t.role === 'all') {
-                addUnresolved({
+                candidates.add({
                     uri: t.uri,
                     range: t.range,
                     expression: t.expression,
@@ -6344,7 +6313,7 @@ export async function findFieldPathUsages (
                     kind: t.kind,
                     reason: t.reason
                 })
-                addUnresolved({
+                candidates.add({
                     uri: t.uri,
                     range: t.range,
                     expression: t.expression,
@@ -6365,7 +6334,7 @@ export async function findFieldPathUsages (
     const walkBackwardVersionPreserving = (nodeId: VersionId, path: readonly string[]): void => {
         if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || (backVpActive.get(nodeId) ?? 0) >= MAX_SAME_NODE_ACTIVE_STACK) {
             const reason = 'Recursive or growing-prefix struct cycle encountered during version-preserving walk.'
-            addUnresolved({
+            candidates.add({
                 uri: canonicalTargetUri,
                 range: selected.range,
                 expression: selected.rootVarName,
@@ -6373,7 +6342,7 @@ export async function findFieldPathUsages (
                 kind: 'recursive_cycle',
                 reason
             })
-            addUnresolved({
+            candidates.add({
                 uri: canonicalTargetUri,
                 range: selected.range,
                 expression: selected.rootVarName,
@@ -6429,7 +6398,7 @@ export async function findFieldPathUsages (
                 case 'dynamic_write':
                 case 'dynamic_kill':
                     if (pathScopeOverlaps(node.pathScope, path)) {
-                        addUnresolved({
+                        candidates.add({
                             uri: node.uri,
                             range: node.range,
                             expression: node.keyExpr,
@@ -6437,7 +6406,7 @@ export async function findFieldPathUsages (
                             kind: node.kind === 'dynamic_write' ? node.kindTag : 'dynamic_rmfield',
                             reason: node.reason
                         })
-                        addUnresolved({
+                        candidates.add({
                             uri: node.uri,
                             range: node.range,
                             expression: node.keyExpr,
@@ -6531,7 +6500,7 @@ export async function findFieldPathUsages (
                                 walkBackwardVersionPreserving(s, path)
                             }
                         } else {
-                            addUnresolved({
+                            candidates.add({
                                 uri: node.uri,
                                 range: node.range,
                                 expression: node.expression,
@@ -6539,7 +6508,7 @@ export async function findFieldPathUsages (
                                 kind: 'fieldnames_introspection',
                                 reason: `Destination presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
                             })
-                            addUnresolved({
+                            candidates.add({
                                 uri: node.uri,
                                 range: node.range,
                                 expression: node.expression,
@@ -6566,7 +6535,7 @@ export async function findFieldPathUsages (
                                 walkBackwardVersionPreserving(d, path)
                             }
                         } else {
-                            addUnresolved({
+                            candidates.add({
                                 uri: node.uri,
                                 range: node.range,
                                 expression: node.expression,
@@ -6574,7 +6543,7 @@ export async function findFieldPathUsages (
                                 kind: 'fieldnames_introspection',
                                 reason: `Source presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
                             })
-                            addUnresolved({
+                            candidates.add({
                                 uri: node.uri,
                                 range: node.range,
                                 expression: node.expression,
@@ -6608,7 +6577,7 @@ export async function findFieldPathUsages (
     ): void => {
         if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || (fwdVpActive.get(nodeId) ?? 0) >= MAX_SAME_NODE_ACTIVE_STACK) {
             const reason = 'Recursive or growing-prefix struct cycle encountered during forward version-preserving walk.'
-            addUnresolved({
+            candidates.add({
                 uri: canonicalTargetUri,
                 range: selected.range,
                 expression: selected.rootVarName,
@@ -6616,7 +6585,7 @@ export async function findFieldPathUsages (
                 kind: 'recursive_cycle',
                 reason
             })
-            addUnresolved({
+            candidates.add({
                 uri: canonicalTargetUri,
                 range: selected.range,
                 expression: selected.rootVarName,
@@ -6745,7 +6714,7 @@ export async function findFieldPathUsages (
                                 if (sP === 'never' || sP === 'conditional') {
                                     walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
                                 } else if (sP === 'unknown') {
-                                    addUnresolved({
+                                    candidates.add({
                                         uri: child.uri,
                                         range: child.range,
                                         expression: child.expression,
@@ -6753,7 +6722,7 @@ export async function findFieldPathUsages (
                                         kind: 'fieldnames_introspection',
                                         reason: `Source presence of top-level key "${topKey}" in ${child.expression} is statically unknown.`
                                     })
-                                    addUnresolved({
+                                    candidates.add({
                                         uri: child.uri,
                                         range: child.range,
                                         expression: child.expression,
@@ -6777,7 +6746,7 @@ export async function findFieldPathUsages (
                                         walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
                                     }
                                 } else if (dP === 'unknown') {
-                                    addUnresolved({
+                                    candidates.add({
                                         uri: child.uri,
                                         range: child.range,
                                         expression: child.expression,
@@ -6785,7 +6754,7 @@ export async function findFieldPathUsages (
                                         kind: 'fieldnames_introspection',
                                         reason: `Destination presence of top-level key "${topKey}" in ${child.expression} is statically unknown.`
                                     })
-                                    addUnresolved({
+                                    candidates.add({
                                         uri: child.uri,
                                         range: child.range,
                                         expression: child.expression,
@@ -6803,7 +6772,7 @@ export async function findFieldPathUsages (
                     case 'dynamic_kill': {
                         const kindTag: FieldPathUnresolvedKind = child.kind === 'dynamic_write' ? child.kindTag : 'dynamic_rmfield'
                         if (child.kind === 'dynamic_write' && child.sourceVersions.has(nodeId)) {
-                            addUnresolved({
+                            candidates.add({
                                 uri: child.uri,
                                 range: child.range,
                                 expression: child.keyExpr,
@@ -6811,7 +6780,7 @@ export async function findFieldPathUsages (
                                 kind: kindTag,
                                 reason: child.reason
                             })
-                            addUnresolved({
+                            candidates.add({
                                 uri: child.uri,
                                 range: child.range,
                                 expression: child.keyExpr,
@@ -6823,7 +6792,7 @@ export async function findFieldPathUsages (
                         if (child.prev.has(nodeId)) {
                             // Treat overlapping dynamic mutation as a non-traversable taint boundary; propagate over strictly disjoint mutations!
                             if (pathScopeOverlaps(child.pathScope, path)) {
-                                addUnresolved({
+                                candidates.add({
                                     uri: child.uri,
                                     range: child.range,
                                     expression: child.keyExpr,
@@ -6831,7 +6800,7 @@ export async function findFieldPathUsages (
                                     kind: kindTag,
                                     reason: child.reason
                                 })
-                                addUnresolved({
+                                candidates.add({
                                     uri: child.uri,
                                     range: child.range,
                                     expression: child.keyExpr,
@@ -6847,7 +6816,7 @@ export async function findFieldPathUsages (
                     }
                     case 'dynamic_project': {
                         if (pathScopeOverlaps(child.pathScope, path)) {
-                            addUnresolved({
+                            candidates.add({
                                 uri: child.uri,
                                 range: child.range,
                                 expression: child.keyExpr,
@@ -6863,7 +6832,7 @@ export async function findFieldPathUsages (
                             const kindTag: FieldPathUnresolvedKind = child.originClass === 'aggregate_element'
                                 ? 'non_scalar_indexing'
                                 : 'unresolved_call_edge'
-                            addUnresolved({
+                            candidates.add({
                                 uri: child.uri,
                                 range: child.range,
                                 expression: child.originClass,
@@ -6871,7 +6840,7 @@ export async function findFieldPathUsages (
                                 kind: kindTag,
                                 reason: child.reason
                             })
-                            addUnresolved({
+                            candidates.add({
                                 uri: child.uri,
                                 range: child.range,
                                 expression: child.originClass,
@@ -6910,8 +6879,9 @@ export async function findFieldPathUsages (
     }
 
     // Only uncertainty already present in the backward cone propagates to readers and checks.
+    const directCategories = candidates.categories
     const uncertainPresence = backwardHasUncertainFieldPresence &&
-        unresolvedCandidates.some(c => c.category === 'producer' || c.category === 'all')
+        (directCategories.has('producer') || directCategories.has('all'))
 
     // Match all recorded reader & existence-check occurrences against the version-preserving slice
     for (const acc of recordedAccesses) {
@@ -7073,20 +7043,18 @@ export async function findFieldPathUsages (
                 ul.path.includes(targetLeaf)
         }
         if (overlaps) {
-            addUnresolved({
+            candidates.add({
                 uri: ul.uri,
                 range: ul.range,
                 expression: ul.expression,
                 category: ul.role,
                 kind: ul.kind ?? (ul.isDynamic ? 'dynamic_field_access' : 'unknown_origin_access'),
                 reason: ul.reason
-            })
+            }, 'unlinked')
         }
     }
 
-    for (const candidate of workspaceCandidates) {
-        addUnresolved(candidate)
-    }
+    candidates.addAll(workspaceCandidates)
 
     const sortOccurrences = (items: FieldPathOccurrence[]): FieldPathOccurrence[] => {
         return [...items].sort((a, b) => {
@@ -7104,9 +7072,10 @@ export async function findFieldPathUsages (
 
     const coverage = FieldCoverage.usages(
         { failedFiles, skippedFiles, workspaceDiscoveryIncomplete, missingReleaseEnv },
-        unresolvedCandidates,
+        candidates,
         uncertainPresence
     )
+    const unresolvedCandidates = candidates.examples()
     const category = (dimension: UsageDimension, items: FieldPathOccurrence[]): FieldPathCategoryResult => ({
         status: coverage.statusFor(dimension),
         items: sortOccurrences(items)
@@ -7420,14 +7389,14 @@ interface ProducedFieldAcc {
     readonly children: Map<string, ProducedFieldAcc>
     truncatedByDepth: boolean
     analysisLimited: boolean
-    readonly unresolved: FieldPathUnresolvedCandidate[]
+    readonly unresolved: FieldCandidates
 }
 
 interface ProducedTreeAcc {
     readonly fields: Map<string, ProducedFieldAcc>
     truncatedByDepth: boolean
     analysisLimited: boolean
-    readonly unresolved: FieldPathUnresolvedCandidate[]
+    readonly unresolved: FieldCandidates
     readonly origins: Set<string>
 }
 
@@ -7469,20 +7438,6 @@ function dedupPushOccurrence (list: FieldPathOccurrence[], occ: FieldPathOccurre
     }
 }
 
-function dedupPushCandidate (list: FieldPathUnresolvedCandidate[], cand: FieldPathUnresolvedCandidate): void {
-    const dup = list.some(u =>
-        u.uri === cand.uri &&
-        u.kind === cand.kind &&
-        u.category === cand.category &&
-        u.range.start.line === cand.range.start.line &&
-        u.range.start.character === cand.range.start.character &&
-        u.reason === cand.reason
-    )
-    if (!dup) {
-        list.push(cand)
-    }
-}
-
 function shallowCopyProducedFieldAcc (src: ProducedFieldAcc, budget: MaterializationBudget): ProducedFieldAcc {
     chargeMaterialization(budget, 1)
     return {
@@ -7491,7 +7446,7 @@ function shallowCopyProducedFieldAcc (src: ProducedFieldAcc, budget: Materializa
         children: new Map(src.children),
         truncatedByDepth: src.truncatedByDepth,
         analysisLimited: src.analysisLimited,
-        unresolved: [...src.unresolved]
+        unresolved: src.unresolved.clone()
     }
 }
 
@@ -7500,7 +7455,7 @@ function shallowCloneProducedTreeAcc (src: ProducedTreeAcc): ProducedTreeAcc {
         fields: new Map(src.fields),
         truncatedByDepth: src.truncatedByDepth,
         analysisLimited: src.analysisLimited,
-        unresolved: [...src.unresolved],
+        unresolved: src.unresolved.clone(),
         origins: new Set(src.origins)
     }
 }
@@ -7508,7 +7463,7 @@ function shallowCloneProducedTreeAcc (src: ProducedTreeAcc): ProducedTreeAcc {
 function downgradeProducedFieldMap (
     fields: ReadonlyMap<string, ProducedFieldAcc>,
     analysisLimited: boolean,
-    unresolvedToAdd: readonly FieldPathUnresolvedCandidate[],
+    unresolvedToAdd: FieldCandidates | readonly FieldPathUnresolvedCandidate[],
     budget: MaterializationBudget
 ): Map<string, ProducedFieldAcc> {
     const out = new Map<string, ProducedFieldAcc>()
@@ -7516,10 +7471,8 @@ function downgradeProducedFieldMap (
         if (!chargeMaterialization(budget, 1)) {
             break
         }
-        const unresolved = [...f.unresolved]
-        for (const u of unresolvedToAdd) {
-            dedupPushCandidate(unresolved, u)
-        }
+        const unresolved = f.unresolved.clone()
+        unresolved.addAll(unresolvedToAdd)
         const children = f.children.size > 0
             ? downgradeProducedFieldMap(f.children, analysisLimited, unresolvedToAdd, budget)
             : new Map<string, ProducedFieldAcc>()
@@ -7553,7 +7506,7 @@ function anyFieldTruncatedByDepth (
 
 function collectSurvivingProducedDiagnostics (
     fields: ReadonlyMap<string, ProducedFieldAcc>,
-    outUnresolved: FieldPathUnresolvedCandidate[],
+    outUnresolved: FieldCandidates,
     seen: Set<ReadonlyMap<string, ProducedFieldAcc>> = new Set()
 ): boolean {
     if (seen.has(fields)) {
@@ -7563,9 +7516,7 @@ function collectSurvivingProducedDiagnostics (
     let limited = false
     for (const f of fields.values()) {
         if (f.analysisLimited) limited = true
-        for (const u of f.unresolved) {
-            dedupPushCandidate(outUnresolved, u)
-        }
+        outUnresolved.addAll(f.unresolved)
         if (f.children.size > 0 && collectSurvivingProducedDiagnostics(f.children, outUnresolved, seen)) {
             limited = true
         }
@@ -7578,7 +7529,7 @@ function makeEmptyProducedTree (): ProducedTreeAcc {
         fields: new Map(),
         truncatedByDepth: false,
         analysisLimited: false,
-        unresolved: [],
+        unresolved: new FieldCandidates(),
         origins: new Set()
     }
 }
@@ -7613,7 +7564,7 @@ function joinProducedFieldMaps (
             maps.every(m => m.get(k)?.presence === 'always')
         const sites: FieldPathOccurrence[] = []
         let analysisLimited = false
-        const unresolved: FieldPathUnresolvedCandidate[] = []
+        const unresolved = new FieldCandidates()
         let truncatedByDepth = false
         const childMaps: Array<ReadonlyMap<string, ProducedFieldAcc>> = []
         let childHasAbsent = hasAbsentBranch
@@ -7628,9 +7579,7 @@ function joinProducedFieldMaps (
                 dedupPushOccurrence(sites, s)
             }
             if (f.analysisLimited) analysisLimited = true
-            for (const u of f.unresolved) {
-                dedupPushCandidate(unresolved, u)
-            }
+            unresolved.addAll(f.unresolved)
             if (f.truncatedByDepth) {
                 truncatedByDepth = true
             }
@@ -7665,7 +7614,7 @@ function joinProducedTrees (
         return shallowCloneProducedTreeAcc(trees[0])
     }
     let analysisLimited = false
-    const unresolved: FieldPathUnresolvedCandidate[] = []
+    const unresolved = new FieldCandidates()
     const origins = new Set<string>()
     let truncatedByDepth = false
     for (const t of trees) {
@@ -7673,9 +7622,7 @@ function joinProducedTrees (
             truncatedByDepth = true
         }
         if (t.analysisLimited) analysisLimited = true
-        for (const u of t.unresolved) {
-            dedupPushCandidate(unresolved, u)
-        }
+        unresolved.addAll(t.unresolved)
         for (const o of t.origins) {
             origins.add(o)
         }
@@ -7868,7 +7815,7 @@ export async function describeStructShape (
     const queue: string[] = []
     const queuedSet = new Set<string>()
     const consumedVisitedNodes = new Set<VersionId>()
-    const consumedUnresolved: FieldPathUnresolvedCandidate[] = []
+    const candidates = new FieldCandidates()
     const consumedTree = new Map<string, ConsumedFieldAcc>()
     const consumedSubtreeTaints = new Set<string>()
     let consumedTruncatedByDepth = false
@@ -7877,7 +7824,7 @@ export async function describeStructShape (
     let consumedVisitCount = 0
 
     const addConsumedUnresolved = (cand: FieldPathUnresolvedCandidate, relScopePath?: readonly string[]): void => {
-        dedupPushCandidate(consumedUnresolved, cand)
+        candidates.add(cand)
         if (relScopePath != null && relScopePath.length > 0) {
             consumedSubtreeTaints.add(pathToKey(relScopePath.slice(0, maxDepth)))
         }
@@ -8637,7 +8584,7 @@ export async function describeStructShape (
                     children: new Map(),
                     truncatedByDepth: false,
                     analysisLimited: false,
-                    unresolved: []
+                    unresolved: new FieldCandidates()
                 }
                 curMap.set(seg, f)
             } else {
@@ -8666,7 +8613,7 @@ export async function describeStructShape (
         curField.children.clear()
         curField.truncatedByDepth = false
         curField.analysisLimited = false
-        curField.unresolved.length = 0
+        curField.unresolved.clear()
         let hitCycle = false
         const fullRel = [...parentRelPrefix, ...rel]
         if (shouldTreatValueAsStruct(rhsVs, fullRel)) {
@@ -8679,9 +8626,7 @@ export async function describeStructShape (
                 curField.truncatedByDepth = true
             }
             curField.analysisLimited = rhsRes.tree.analysisLimited
-            for (const u of rhsRes.tree.unresolved) {
-                dedupPushCandidate(curField.unresolved, u)
-            }
+            curField.unresolved.addAll(rhsRes.tree.unresolved)
             for (const o of rhsRes.tree.origins) {
                 out.origins.add(o)
             }
@@ -8727,7 +8672,7 @@ export async function describeStructShape (
         if (prefixPath.length > MAX_TRAVERSAL_PREFIX_DEPTH || curStackCount >= MAX_SAME_NODE_ACTIVE_STACK) {
             const cyc = makeEmptyProducedTree()
             const reason = 'Recursive or growing-prefix struct value cycle encountered while reconstructing produced shape.'
-            dedupPushCandidate(cyc.unresolved, {
+            cyc.unresolved.add({
                 uri: canonicalTargetUri,
                 range: selected.range,
                 expression: selected.rootVarName,
@@ -8746,7 +8691,7 @@ export async function describeStructShape (
         if (producedInProgress.has(memoKey)) {
             const cyc = makeEmptyProducedTree()
             const reason = 'Recursive struct value cycle encountered while reconstructing produced shape.'
-            dedupPushCandidate(cyc.unresolved, {
+            cyc.unresolved.add({
                 uri: canonicalTargetUri,
                 range: selected.range,
                 expression: selected.rootVarName,
@@ -8812,7 +8757,7 @@ export async function describeStructShape (
                                     children: new Map(),
                                     truncatedByDepth: false,
                                     analysisLimited: false,
-                                    unresolved: []
+                                    unresolved: new FieldCandidates()
                                 }
                                 const childRel = [...relPrefix, k]
                                 if (shouldTreatValueAsStruct(valVs, childRel)) {
@@ -8828,9 +8773,7 @@ export async function describeStructShape (
                                         resTree.truncatedByDepth = true
                                     }
                                     fieldAcc.analysisLimited = sub.tree.analysisLimited
-                                    for (const u of sub.tree.unresolved) {
-                                        dedupPushCandidate(fieldAcc.unresolved, u)
-                                    }
+                                    fieldAcc.unresolved.addAll(sub.tree.unresolved)
                                     for (const o of sub.tree.origins) {
                                         resTree.origins.add(o)
                                     }
@@ -8891,7 +8834,7 @@ export async function describeStructShape (
                         resTree = prevSub.tree
                         hitCycle = prevSub.hitCycle
                         if (pathScopeOverlaps(node.pathScope, prefixPath)) {
-                            dedupPushCandidate(resTree.unresolved, {
+                            resTree.unresolved.add({
                                 uri: node.uri,
                                 range: node.range,
                                 expression: node.keyExpr,
@@ -8915,7 +8858,7 @@ export async function describeStructShape (
                                 kind: 'dynamic_rmfield',
                                 reason: node.reason
                             }
-                            dedupPushCandidate(resTree.unresolved, killCand)
+                            resTree.unresolved.add(killCand)
                             if (node.pathScope.kind === 'all' || isPathPrefix(node.pathScope.path, prefixPath)) {
                                 const downgraded = downgradeProducedFieldMap(resTree.fields, false, [killCand], materializationBudget)
                                 resTree.fields.clear()
@@ -8940,7 +8883,7 @@ export async function describeStructShape (
                                 if (leafField != null) {
                                     const copy = shallowCopyProducedFieldAcc(leafField, materializationBudget)
                                     copy.presence = 'conditional'
-                                    dedupPushCandidate(copy.unresolved, killCand)
+                                    copy.unresolved.add(killCand)
                                     const downgradedChildren = downgradeProducedFieldMap(copy.children, false, [killCand], materializationBudget)
                                     copy.children.clear()
                                     for (const [ck, cf] of downgradedChildren.entries()) {
@@ -8953,7 +8896,7 @@ export async function describeStructShape (
                         break
                     }
                     case 'dynamic_project': {
-                        dedupPushCandidate(resTree.unresolved, {
+                        resTree.unresolved.add({
                             uri: node.uri,
                             range: node.range,
                             expression: node.keyExpr,
@@ -9014,7 +8957,7 @@ export async function describeStructShape (
                                     hitCycle = dSub.hitCycle || sSub.hitCycle
                                     if (dP === 'unknown') {
                                         const reason = `Destination presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
-                                        dedupPushCandidate(resTree.unresolved, {
+                                        resTree.unresolved.add({
                                             uri: node.uri,
                                             range: node.range,
                                             expression: node.expression,
@@ -9041,7 +8984,7 @@ export async function describeStructShape (
                                     hitCycle = sSub.hitCycle || dSub.hitCycle
                                     if (sP === 'unknown') {
                                         const reason = `Source presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
-                                        dedupPushCandidate(resTree.unresolved, {
+                                        resTree.unresolved.add({
                                             uri: node.uri,
                                             range: node.range,
                                             expression: node.expression,
@@ -9062,14 +9005,13 @@ export async function describeStructShape (
                         const merged = makeEmptyProducedTree()
                         merged.truncatedByDepth = dSub.tree.truncatedByDepth || sSub.tree.truncatedByDepth
                         merged.analysisLimited = dSub.tree.analysisLimited || sSub.tree.analysisLimited
-                        for (const u of [...dSub.tree.unresolved, ...sSub.tree.unresolved]) {
-                            dedupPushCandidate(merged.unresolved, u)
-                        }
+                        merged.unresolved.addAll(dSub.tree.unresolved)
+                        merged.unresolved.addAll(sSub.tree.unresolved)
                         for (const o of [...dSub.tree.origins, ...sSub.tree.origins]) {
                             merged.origins.add(o)
                         }
                         const primaryTree = node.mode === 'fill_missing' ? dSub.tree : sSub.tree
-                        const primaryTainted = primaryTree.analysisLimited || primaryTree.unresolved.length > 0
+                        const primaryTainted = primaryTree.analysisLimited || primaryTree.unresolved.size > 0
                         const allTopKeys = new Set<string>([...dSub.tree.fields.keys(), ...sSub.tree.fields.keys()])
                         for (const k of allTopKeys) {
                             if (!isValidMatlabFieldName(k)) {
@@ -9091,9 +9033,7 @@ export async function describeStructShape (
                                     // preserve fallback's top-level presence while marking value/children partial!
                                     const preserved = shallowCopyProducedFieldAcc(fallback, materializationBudget)
                                     preserved.analysisLimited = preserved.analysisLimited || primaryTree.analysisLimited
-                                    for (const pu of primaryTree.unresolved) {
-                                        dedupPushCandidate(preserved.unresolved, pu)
-                                    }
+                                    preserved.unresolved.addAll(primaryTree.unresolved)
                                     if (preserved.children.size > 0) {
                                         const downgradedChildren = downgradeProducedFieldMap(
                                             preserved.children,
@@ -9120,14 +9060,10 @@ export async function describeStructShape (
                                 for (const s of [...primary.sites, ...fallback.sites]) {
                                     dedupPushOccurrence(sites, s)
                                 }
-                                const unresolved: FieldPathUnresolvedCandidate[] = []
-                                for (const u of [...primary.unresolved, ...fallback.unresolved]) {
-                                    dedupPushCandidate(unresolved, u)
-                                }
+                                const unresolved = primary.unresolved.clone()
+                                unresolved.addAll(fallback.unresolved)
                                 if (primaryTainted) {
-                                    for (const pu of primaryTree.unresolved) {
-                                        dedupPushCandidate(unresolved, pu)
-                                    }
+                                    unresolved.addAll(primaryTree.unresolved)
                                 }
                                 const children = joinProducedFieldMaps([primary.children, fallback.children], primaryTainted, materializationBudget)
                                 merged.fields.set(k, {
@@ -9161,7 +9097,7 @@ export async function describeStructShape (
                         } else {
                             resTree.origins.add(node.label)
                             const reason = `Input parameter "${node.label}" has no statically linked callers in the indexed workspace.`
-                            dedupPushCandidate(resTree.unresolved, {
+                            resTree.unresolved.add({
                                 uri: canonicalTargetUri,
                                 range: selected.range,
                                 expression: node.label,
@@ -9177,7 +9113,7 @@ export async function describeStructShape (
                         if (node.mode === 'mutated') {
                             backwardHasEscapeTaint = true
                             const reason = `Persistent variable "${node.varName}" is mutated across invocations.`
-                            dedupPushCandidate(resTree.unresolved, {
+                            resTree.unresolved.add({
                                 uri: canonicalTargetUri,
                                 range: selected.range,
                                 expression: node.label,
@@ -9202,7 +9138,7 @@ export async function describeStructShape (
                             resTree = sub.tree
                             hitCycle = sub.hitCycle
                         }
-                        dedupPushCandidate(resTree.unresolved, {
+                        resTree.unresolved.add({
                             uri: node.uri,
                             range: node.range,
                             expression: node.originClass,
@@ -9237,7 +9173,7 @@ export async function describeStructShape (
                 ) {
                     backwardHasEscapeTaint = true
                 }
-                dedupPushCandidate(resTree.unresolved, {
+                resTree.unresolved.add({
                     uri: t.uri,
                     range: t.range,
                     expression: t.expression,
@@ -9288,15 +9224,9 @@ export async function describeStructShape (
     // ========================================================================
     // Step 4: Scoped Anti-Silent-Exclusion + Workspace Completeness Downgrades
     // ========================================================================
-    const directUnresolved: FieldPathUnresolvedCandidate[] = []
-    const workspaceUnlinkedUnresolved: FieldPathUnresolvedCandidate[] = []
-    for (const u of producedTree.unresolved) {
-        dedupPushCandidate(directUnresolved, u)
-    }
-    const subtreeLimit = collectSurvivingProducedDiagnostics(producedTree.fields, directUnresolved)
-    for (const u of consumedUnresolved) {
-        dedupPushCandidate(directUnresolved, u)
-    }
+    candidates.addAll(producedTree.unresolved)
+    const subtreeLimit = collectSurvivingProducedDiagnostics(producedTree.fields, candidates)
+    candidates.addAll(workspaceCandidates)
 
     const isProvenDisjointForShape = (
         baseSet: VersionSet,
@@ -9420,18 +9350,14 @@ export async function describeStructShape (
         if (isProvenDisjointForShape(ul.baseVersions, ul.path, ul.isDynamic)) {
             continue
         }
-        dedupPushCandidate(workspaceUnlinkedUnresolved, {
+        candidates.add({
             uri: ul.uri,
             range: ul.range,
             expression: ul.expression,
             category: ul.role,
             kind: ul.kind ?? (ul.isDynamic ? 'dynamic_field_access' : 'unknown_origin_access'),
             reason: ul.reason
-        })
-    }
-
-    for (const candidate of workspaceCandidates) {
-        dedupPushCandidate(directUnresolved, candidate)
+        }, 'unlinked')
     }
 
     // ========================================================================
@@ -9482,7 +9408,7 @@ export async function describeStructShape (
             const rawReaders = consumed === 'never' ? [] : (cf?.readers ?? [])
             const rawChecks = !hasExistenceCheck ? [] : (cf?.existenceChecks ?? [])
 
-            const nodeHasProducedPartial = pf != null && (pf.analysisLimited || pf.unresolved.length > 0)
+            const nodeHasProducedPartial = pf != null && (pf.analysisLimited || pf.unresolved.size > 0)
             const nodeHasConsumedPartial = cf?.hasUnresolved === true
 
             const nodeStatus: FieldPathCompletenessStatus =
@@ -9520,45 +9446,9 @@ export async function describeStructShape (
 
     const assembled = mergeShapeNodes(producedTree.fields, consumedTree, [])
 
-    const compareCandidates = (a: FieldPathUnresolvedCandidate, b: FieldPathUnresolvedCandidate): number => {
-        const uriCmp = a.uri.localeCompare(b.uri)
-        if (uriCmp !== 0) {
-            return uriCmp
-        }
-        const lineCmp = a.range.start.line - b.range.start.line
-        if (lineCmp !== 0) {
-            return lineCmp
-        }
-        const charCmp = a.range.start.character - b.range.start.character
-        if (charCmp !== 0) {
-            return charCmp
-        }
-        const catCmp = a.category.localeCompare(b.category)
-        if (catCmp !== 0) {
-            return catCmp
-        }
-        const kindCmp = a.kind.localeCompare(b.kind)
-        if (kindCmp !== 0) {
-            return kindCmp
-        }
-        return a.expression.localeCompare(b.expression)
-    }
-    directUnresolved.sort(compareCandidates)
-    workspaceUnlinkedUnresolved.sort(compareCandidates)
-
-    const mergedUnresolved: FieldPathUnresolvedCandidate[] = []
-    for (const u of directUnresolved) {
-        dedupPushCandidate(mergedUnresolved, u)
-    }
-    for (const u of workspaceUnlinkedUnresolved) {
-        dedupPushCandidate(mergedUnresolved, u)
-    }
-    const MAX_SHAPE_UNRESOLVED_CANDIDATES = 40
-    const returnedCandidates = mergedUnresolved.slice(0, MAX_SHAPE_UNRESOLVED_CANDIDATES)
-
     const coverage = FieldCoverage.shape(
         { failedFiles, skippedFiles, workspaceDiscoveryIncomplete, missingReleaseEnv },
-        mergedUnresolved,
+        candidates,
         {
             producedLimit: materializationBudget.exhausted || producedTree.analysisLimited || subtreeLimit,
             consumedLimit: consumedVisitCount > MAX_SHAPE_VISITS,
@@ -9566,6 +9456,7 @@ export async function describeStructShape (
             unspecializedHelper: unspecializedLocalHelperScopes.has(selected.scopeKey)
         }
     )
+    const unresolvedCandidates = candidates.examples()
     return {
         ...coverage.result(),
         workspaceScope: 'closed_world_indexed_workspace',
@@ -9584,9 +9475,9 @@ export async function describeStructShape (
         truncatedByDepth: producedTree.truncatedByDepth || consumedTruncatedByDepth,
         truncatedByFieldLimit: hitFieldCap,
         fieldCount: totalFieldCount,
-        sources: fieldSources(built.data, shapeSites(assembled.record), returnedCandidates),
+        sources: fieldSources(built.data, shapeSites(assembled.record), unresolvedCandidates),
         fields: assembled.record,
-        unresolvedCandidates: returnedCandidates,
+        unresolvedCandidates,
         failedFiles,
         skippedFiles
     }

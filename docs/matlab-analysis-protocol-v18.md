@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v17
+# MATLAB Analysis Protocol v18
 
 ## Overview
 
@@ -8,13 +8,13 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 17
+      "version": 18
     }
   }
 }
 ```
 
-Serena and the server accept only the exact version 17 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
+Serena and the server accept only the exact version 18 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
 Install both repositories as a matched pair. The server provides no translation, aliases or downgrade path. Standard LSP rename is independent of custom mutation planning.
 
@@ -186,7 +186,9 @@ Compute these effects from the analysis before limiting examples. Do not place e
 }
 ```
 
-The server counts distinct unresolved candidates after merging and deduplication. Field usage returns all of them. Struct shape returns the first `min(40, unresolvedCandidateCount)` examples, with direct candidates before unlinked workspace candidates. A file that occurs only in omitted candidates has no source record.
+Both methods count distinct unresolved candidates across the full analysis. The identity of a candidate consists of its URI, kind, category, start line, start character and reason. A direct finding takes precedence over an unlinked workspace finding with the same identity. Compute coverage before sampling. An omitted candidate can be the only finding that affects a category.
+
+Return the first `min(40, unresolvedCandidateCount)` examples. Put findings from the selected value first. Unlinked accesses and workspace-wide diagnostics follow. These diagnostics include unsupported syntax and scopes where fixed-point analysis did not converge. Within each group, sort by URI, start line, start character, category, kind, expression and reason. Compare strings by UTF-16 code unit. A file that occurs only in omitted examples has no source record. This limit applies only to unresolved examples. Return all confirmed field usages and apply the separate struct shape limits below.
 
 Serena checks the example count before filtering. It keeps all server causes and reports the unresolved total as the sum of omitted, filtered and retained candidates. Excluding a known occurrence increments `filtered_occurrence_count` separately and makes the affected category and the overall result partial. A filtered query returns an unsupported result. Only admitted examples may appear in the answer.
 
@@ -309,9 +311,9 @@ Before writing, Serena reserves the affected paths and rejects conflicts with op
 
 ## Paired Release Verification
 
-Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 17 in `tests/fixtures/matlab-source-revision-v17.json` and `tests/fixtures/matlab-navigation-v17.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
+Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 18 in `tests/fixtures/matlab-source-revision-v18.json` and `tests/fixtures/matlab-navigation-v18.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 56 cases to pass with zero skips.
+The gate requires all 60 cases to pass with zero skips.
 
 1. Built-bundle stdio protocol handshake, routing, and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
 2. Real TypeScript catalog producer to Python adapter consumer contract (`test_runtime_matlab_real_catalog_producer_through_python_adapter`).
@@ -341,5 +343,6 @@ The gate requires all 56 cases to pass with zero skips.
 38-43. Struct shape coverage checks the unresolved candidate count at 39, 40, 41 and 80 candidates and the field limit at 500 and 501 nodes (`test_runtime_matlab_struct_shape_coverage`).
 44-48. Struct shape sites retain exact UTF-16 ranges at the 500-field limit and when one field is omitted. Detailed answers retain 420 distinct assignments at the default character limit and 500 at a larger limit. A filtered helper leaves only admitted contexts (`test_runtime_matlab_struct_shape_sites`).
 49-56. Field usage and struct shape distinguish an excluded dynamic candidate from an excluded known reader. Each method preserves partial workspace discovery and unavailable release information at the tested answer limits (`test_runtime_matlab_field_coverage`).
+57-60. Field usage coverage at 39, 40, 41 and 80 candidates preserves confirmed sites and accounts for a dynamic existence check outside the sample (`test_runtime_matlab_field_path_coverage`).
 
 Release or roll back the two builds together. There is no compatibility mode.

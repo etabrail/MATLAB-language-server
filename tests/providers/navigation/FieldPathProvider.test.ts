@@ -82,7 +82,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         assert.strictEqual(shape.consumedStatus, 'partial')
     })
 
-    it('includes sources referenced only by unresolved candidates after applying the shape cap', async () => {
+    it('includes sources referenced only by sampled candidates in both analyses', async () => {
         const h = createFieldAnalysisProviderHarness()
         const uri = h.addFile('/repo/main.m', 'function out = main()\ns = struct();\ns.value = 3;\nout = s.value;\nend')
         const digests = new Map<string, string>()
@@ -96,11 +96,10 @@ describe('FieldPathProvider (Wave 9a)', () => {
         const shape = await h.provider.handleStructShapeWithStatusRequest({
             target: h.target(uri, 3, 6), maxDepth: 4
         }, h.documentManager)
-        assert.strictEqual(usage.unresolvedCandidates.length, 41)
-        assert.strictEqual(shape.unresolvedCandidates.length, 40)
         for (const result of [usage, shape]) {
             assert.strictEqual(result.status, 'partial')
             assert.strictEqual(result.unresolvedCandidateCount, 41)
+            assert.strictEqual(result.unresolvedCandidates.length, 40)
             assert.deepStrictEqual(result.sources, [
                 target.source,
                 ...result.unresolvedCandidates.map(c => ({
@@ -108,6 +107,97 @@ describe('FieldPathProvider (Wave 9a)', () => {
                 }))
             ])
         }
+    })
+
+    it('retains coverage for the only existence check when it falls outside the usage sample', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const uri = h.addFile('/repo/build.m', [
+            'function cfg = build(key)',
+            'cfg = struct(\'value\', 1);',
+            ...Array<string>(41).fill('y = cfg.value;'),
+            'x = last(cfg, key);',
+            'x = first(cfg, key);',
+            'x = first(cfg, key);',
+            ...Array<string>(39).fill('x = cfg.(key);'),
+            'end'
+        ].join('\n'))
+        const first = h.addFile('/repo/first.m', 'function x = first(cfg, key)\nx = cfg.(key);\nend')
+        const last = h.addFile('/repo/last.m', 'function x = last(cfg, key)\nx = isfield(cfg, key);\nend')
+        h.setOnResolvePathDetailed(name => {
+            if (name === 'first') return makeResolvedPathResult(first)
+            if (name === 'last') return makeResolvedPathResult(last)
+            return { status: 'not_found' }
+        })
+
+        const target = h.target(uri, 2, 8)
+        const result = await h.provider.handleFieldPathUsagesWithStatusRequest({ target }, h.documentManager)
+        assert.strictEqual(result.unresolvedCandidateCount, 41)
+        assert.deepStrictEqual(result.unresolvedCandidates.map(c => c.uri), [...Array<string>(39).fill(uri), first])
+        assert.deepStrictEqual(result.sources.map(s => s.uri), [uri, first])
+        assert.strictEqual(result.readers.items.length, 41)
+        assert.strictEqual(result.producers.status, 'complete')
+        assert.strictEqual(result.readers.status, 'partial')
+        assert.strictEqual(result.existenceChecks.status, 'partial')
+        assert.deepStrictEqual(result.coverageCauses, [
+            { kind: 'unresolved_candidates', affects: ['reader', 'existence_check'] }
+        ])
+    })
+
+    it('samples direct reads before unlinked workspace reads even when their URIs sort last', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const uri = h.addFile('/repo/main.m', [
+            'function cfg = main(key)',
+            'cfg = struct(\'value\', 1);',
+            'y = cfg.value;',
+            ...Array<string>(40).fill('x = cfg.(key);'),
+            'end'
+        ].join('\n'))
+        h.addFile('/repo/another.m', 'function y = another(cfg, key)\ny = cfg.(key);\nend')
+
+        const target = h.target(uri, 2, 8)
+        const result = await h.provider.handleFieldPathUsagesWithStatusRequest({ target }, h.documentManager)
+        assert.strictEqual(result.unresolvedCandidateCount, 41)
+        assert.deepStrictEqual(result.unresolvedCandidates.map(c => c.uri), Array<string>(40).fill(uri))
+        assert.deepStrictEqual(result.sources, [target.source])
+    })
+
+    for (const operation of ['usages', 'shape']) {
+        it('prioritizes direct reads over workspace diagnostics for ' + operation, async () => {
+            const h = createFieldAnalysisProviderHarness()
+            const uri = h.addFile('/repo/main.m', [
+                'function cfg = main(key)',
+                'cfg = struct(\'value\', 1);',
+                'y = cfg.value;',
+                ...Array<string>(40).fill('x = cfg.(key);'),
+                'end'
+            ].join('\n'))
+            h.addFile('/repo/another.m', 'function y = another()\nspmd\ny = 1;\nend\nend')
+
+            const target = operation === 'usages' ? h.target(uri, 2, 8) : h.target(uri, 1, 0)
+            const result = operation === 'usages'
+                ? await h.provider.handleFieldPathUsagesWithStatusRequest({ target }, h.documentManager)
+                : await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
+
+            assert.strictEqual(result.unresolvedCandidateCount, 41)
+            assert.deepStrictEqual(result.unresolvedCandidates.map(c => c.uri), Array<string>(40).fill(uri))
+            assert.deepStrictEqual(result.sources, [target.source])
+            assert.deepStrictEqual(result.coverageCauses, [{
+                kind: 'unresolved_candidates',
+                affects: operation === 'usages' ? ['producer', 'reader', 'existence_check'] : ['produced', 'consumed']
+            }])
+        })
+    }
+
+    it('counts distinct usage categories at the same dynamic write', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const uri = h.addFile('/repo/build.m', 'function cfg = build(key)\ncfg = struct(\'value\', 1);\ny = cfg.value;\ncfg.(key) = 3;\nend')
+        const target = h.target(uri, 2, 8)
+        const result = await h.provider.handleFieldPathUsagesWithStatusRequest({ target }, h.documentManager)
+
+        assert.strictEqual(result.unresolvedCandidateCount, 2)
+        const [first, second] = result.unresolvedCandidates
+        assert.deepStrictEqual(first.range, second.range)
+        assert.deepStrictEqual(new Set([first.category, second.category]), new Set(['reader', 'existence_check']))
     })
 
     it('excludes a helper without committed evidence and preserves verified locations', async () => {

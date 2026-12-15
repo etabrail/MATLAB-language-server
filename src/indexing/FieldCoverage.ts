@@ -1,7 +1,8 @@
 // Copyright 2026 The MathWorks, Inc.
 
+import type { FieldCandidates, UsageDimension } from './FieldCandidates'
+
 export type FieldPathCompletenessStatus = 'complete' | 'partial' | 'unsupported'
-export type UsageDimension = 'producer' | 'reader' | 'existence_check'
 export type ShapeDimension = 'produced' | 'consumed'
 
 type CauseKind =
@@ -33,10 +34,6 @@ export interface WorkspaceCoverage {
     readonly missingReleaseEnv: boolean
 }
 
-interface Candidate {
-    readonly category: UsageDimension | 'all'
-}
-
 interface ShapeLimits {
     readonly producedLimit: boolean
     readonly consumedLimit: boolean
@@ -61,11 +58,11 @@ export class FieldCoverage<D extends UsageDimension | ShapeDimension> {
 
     static usages (
         workspace: WorkspaceCoverage,
-        candidates: readonly Candidate[],
+        candidates: FieldCandidates,
         uncertainPresence: boolean
     ): FieldCoverage<UsageDimension> {
-        const coverage = new FieldCoverage<UsageDimension>(['producer', 'reader', 'existence_check'], candidates.length, workspace)
-        for (const { category } of candidates) {
+        const coverage = new FieldCoverage<UsageDimension>(['producer', 'reader', 'existence_check'], candidates.size, workspace)
+        for (const category of candidates.categories) {
             coverage.record('unresolved_candidates', category)
         }
         if (uncertainPresence) coverage.record('unresolved_candidates')
@@ -74,11 +71,11 @@ export class FieldCoverage<D extends UsageDimension | ShapeDimension> {
 
     static shape (
         workspace: WorkspaceCoverage,
-        candidates: readonly Candidate[],
+        candidates: FieldCandidates,
         limits: ShapeLimits
     ): FieldCoverage<ShapeDimension> {
-        const coverage = new FieldCoverage<ShapeDimension>(['produced', 'consumed'], candidates.length, workspace)
-        for (const { category } of candidates) {
+        const coverage = new FieldCoverage<ShapeDimension>(['produced', 'consumed'], candidates.size, workspace)
+        for (const category of candidates.categories) {
             coverage.record('unresolved_candidates', category === 'producer' ? 'produced' : category === 'all' ? 'all' : 'consumed')
         }
         if (limits.producedLimit) coverage.record('analysis_limit', 'produced')
