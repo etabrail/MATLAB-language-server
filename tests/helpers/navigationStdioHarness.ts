@@ -72,6 +72,7 @@ export interface NavigationStdioFileSpec {
     readonly lazyOnly?: boolean
     /** When set, marks this file failed in FileInfoIndex with this error message. */
     readonly markFailed?: string
+    readonly markSkipped?: string
     readonly includeInEligible?: boolean
 }
 
@@ -247,6 +248,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
 
     const fileInfoIndex = new FileInfoIndex()
     const eligibleFileKeys = new Set<string>()
+    const skippedFiles: string[] = []
     const fileSpecsByKey = new Map<string, NavigationStdioFileSpec>()
     const liveDocs = new Map<string, TextDocument>()
 
@@ -278,10 +280,12 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         }
         if (fileSpec.markFailed != null) {
             fileInfoIndex.markFileFailed(canonicalUri, fileSpec.markFailed)
-            if (fileSpec.includeInEligible !== false) {
-                eligibleFileKeys.add(key)
-            }
-        } else if (!fileSpec.lazyOnly) {
+        } else if (fileSpec.markSkipped != null) {
+            fileInfoIndex.markFileSkipped(canonicalUri, fileSpec.markSkipped)
+            if (fileSpec.includeInEligible !== false) skippedFiles.push(canonicalUri)
+        } else if (fileSpec.lazyOnly) {
+            continue
+        } else {
             const initialRawSource: string | Buffer = fileSpec.rawBytesBase64 != null
                 ? Buffer.from(fileSpec.rawBytesBase64, 'base64')
                 : fileSpec.source
@@ -292,9 +296,9 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
                 lifecycleState: fileSpec.lifecycleState,
                 openVersion: fileSpec.openVersion
             })
-            if (fileSpec.includeInEligible !== false) {
-                eligibleFileKeys.add(key)
-            }
+        }
+        if (fileSpec.includeInEligible !== false) {
+            eligibleFileKeys.add(key)
         }
     }
 
@@ -313,12 +317,12 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
     const builtinSet = new Set<string>(fixture.builtins ?? [])
 
     const wsState: WorkspaceIndexState = {
-        state: fixture.indexWorkspace ? 'complete' : 'idle',
+        state: !fixture.indexWorkspace ? 'idle' : skippedFiles.length > 0 ? 'partial' : 'complete',
         epoch: 1,
         mutationEpoch: workspaceMutationEpoch,
         eligibleFileKeys,
         failedFiles: [],
-        skippedFiles: []
+        skippedFiles
     }
 
     const matlabLifecycleManager = {
@@ -454,6 +458,10 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         if (prevSpec?.markFailed != null) {
             fileInfoIndex.markFileFailed(canonicalUri, prevSpec.markFailed)
             return { status: 'error' }
+        }
+        if (prevSpec?.markSkipped != null) {
+            fileInfoIndex.markFileSkipped(canonicalUri, prevSpec.markSkipped)
+            return { status: 'skippedSizeLimit', errorInfo: prevSpec.markSkipped }
         }
         const rawBytes = fs.readFileSync(fsPath)
         const rawText = rawBytes.toString('utf8')

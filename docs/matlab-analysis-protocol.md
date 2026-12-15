@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v25
+# MATLAB Analysis Protocol v26
 
 ## Overview
 
@@ -8,7 +8,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 25
+      "version": 26
     }
   }
 }
@@ -291,6 +291,26 @@ Serena checks the source table against all returned locations before it filters 
 
 The `entities` table contains exactly the local declarations or local ambiguity candidates. Each entity is a symbol, binding, file or section. The `sources` table identifies the revision of each distinct entity file. For a resolved definition, `declarationIds` lists all valid declarations in order. The primary entity comes first. A concrete `@Class/method.m` implementation takes precedence over its linked prototype.
 
+### Coverage for references and implementations
+
+For `matlab/referencesWithStatus` and `matlab/resolveImplementations`, a partial response requires `coverageCauses`. This array contains distinct string codes and must have at least one entry. The server emits the codes in lexical order. The client treats them as a set. A partial response has no top-level `reason`. Only an unsupported response carries a top-level `reason`, which must be nonempty. Complete and unsupported responses omit `coverageCauses`.
+
+| Code | Applies to | Evidence |
+| --- | --- | --- |
+| `failed_files` | Both | At least one entry in `failedFiles` |
+| `skipped_files` | Both | At least one entry in `skippedFiles` |
+| `unresolved_candidates` | References | At least one entry in `unresolvedCandidates` |
+| `unresolved_owners` | References | At least one site with an unresolved owner |
+| `unresolved_superclasses` | Implementations | At least one entry in `unresolvedSuperclasses` |
+| `inheritance_cycles` | Implementations | At least one entry in `cycles` |
+| `workspace_discovery` | Both | Workspace or class folder discovery was incomplete |
+| `release_unavailable` | Both | MATLAB release information was unavailable for import precedence checks |
+| `unverified_implementation` | Implementations | The server could not verify an implementation, including its declaration or override eligibility |
+
+For partial responses, each of the first six codes must be present exactly when its evidence is present. Serena checks this agreement and the allowed codes for the method before applying project rules. The other three causes are independent of the diagnostic arrays. Preserve them even when Serena filters all matches or diagnostics. Individual owner and diagnostic records retain their own reasons.
+
+Serena counts rejected matches in `dropped_locations` and rejected diagnostics in `dropped_diagnostics`. Each rejected diagnostic carries only its category and the reason for rejection. If a cycle includes a rejected file, withhold the entire cycle because the names can identify the rejected class. Dropping a match makes a complete result partial. Filtering never upgrades a partial result or changes an unsupported result. The REPL and tools use one warning with the retained counts, rejection counts and independent causes.
+
 ### `matlab/referencesWithStatus`
 
 The response has `status`, `entities`, `files`, `failedFiles`, `skippedFiles` and `unresolvedCandidates`. Each status determines the remaining fields.
@@ -298,7 +318,7 @@ The response has `status`, `entities`, `files`, `failedFiles`, `skippedFiles` an
 | Status | Target and scope | Coverage |
 | --- | --- | --- |
 | `complete` | Require `targetEntityId` and `symbolScope`. | All owners are resolved. The three diagnostic arrays are empty. Omit `reason`. |
-| `partial` | Require `targetEntityId` and `symbolScope`. | Retain verified sites and give a nonempty `reason`. |
+| `partial` | Require `targetEntityId` and `symbolScope`. | Retain verified sites and supply `coverageCauses`. |
 | `unsupported` with a verified target | Require `targetEntityId`. Include `symbolScope` only if known. | Give a nonempty `reason`. Return only the target entity and its file with empty `sites`. |
 | `unsupported` without a verified target | Omit `targetEntityId` and `symbolScope`. | Give a nonempty `reason`. Return empty `files` and `entities`. |
 
@@ -321,8 +341,8 @@ Implementation lookup requires workspace indexing. Standard `textDocument/implem
   - `ImplementationTargetV7`: `{ "kind": "entity", "entityId": string }` **or** `{ "kind": "external", "externalTarget": ExternalTarget }`.
   - `status: "complete"` — exact keys: `status`, `target`, `implementationIds`, `entities`, `sources`, `failedFiles: []`, `skippedFiles: []`, `unresolvedSuperclasses: []`, `cycles: []` (`reason` forbidden).
   - `status: "partial"` — two closed variants:
-    - Target-verified: exact keys `status`, `target`, `reason` (non-empty), `implementationIds`, `entities`, `sources`, `failedFiles`, `skippedFiles`, `unresolvedSuperclasses`, `cycles`.
-    - Targetless (failed selected superclass metadata lookup): exact keys `status`, `reason` (non-empty), `implementationIds: []`, `entities: []`, `sources: []`, `failedFiles`, `skippedFiles`, `unresolvedSuperclasses` (non-empty), `cycles`. Explicit `"target": null` is forbidden.
+    - Target-verified: exact keys `status`, `target`, `coverageCauses`, `implementationIds`, `entities`, `sources`, `failedFiles`, `skippedFiles`, `unresolvedSuperclasses`, `cycles`.
+    - Targetless (failed selected superclass metadata lookup): exact keys `status`, `coverageCauses`, `implementationIds: []`, `entities: []`, `sources: []`, `failedFiles`, `skippedFiles`, `unresolvedSuperclasses` (non-empty), `cycles`. Explicit `"target": null` is forbidden.
   - `status: "unsupported"` — exact keys:
     - Targetless: `status`, `reason`, `implementationIds: []`, `entities: []`, `sources: []`, `failedFiles`, `skippedFiles`, `unresolvedSuperclasses`, `cycles`.
     - Target-verified: same plus `target`, where `entities`/`sources` contain only the target entity (if `target.kind === "entity"`) or are empty (if `target.kind === "external"`).
@@ -368,7 +388,7 @@ Before writing, Serena reserves the affected paths and rejects conflicts with op
 
 Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in both `tests/fixtures/matlab-source-revision.json` and `tests/fixtures/matlab-navigation.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 118 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
+The gate requires all 122 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
 
 | Cases | Checks |
 | ---: | --- |
@@ -383,5 +403,6 @@ The gate requires all 118 cases to pass with zero skips. Each struct shape scena
 | 97-102 | Producers, ancestor coverage and changed sources referenced only by counts |
 | 103-114 | Known and unresolved helper reads with incomplete workspace discovery or unavailable release information |
 | 115-118 | One read from `..data/makeConfig.m` in an untrusted workspace, admitted or explicitly ignored in each site mode |
+| 119-122 | References and implementations with unavailable release information and a rejected match or skipped-file diagnostic |
 
 Release or roll back the two builds together. There is no compatibility mode.

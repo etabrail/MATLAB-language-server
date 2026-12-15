@@ -113,7 +113,15 @@ export type EvaluatedImplementationTarget =
         readonly kind: 'none'
     }
 
-export interface SingleImplementationEvaluationResult {
+interface ImplementationIssues {
+    readonly discoveryError?: string
+    readonly unverifiedReasons?: readonly string[]
+    readonly metadataError?: string
+}
+
+interface ImplementationAnalysis extends ImplementationsWithStatusResult, ImplementationIssues {}
+
+export interface SingleImplementationEvaluationResult extends ImplementationIssues {
     readonly status: ImplementationCompletenessStatus
     readonly target: EvaluatedImplementationTarget
     readonly sites: readonly ImplementationDeclarationSite[]
@@ -767,13 +775,8 @@ async function resolveImplementationTarget (
     }
 }
 
-function buildPartialImplementationReason (
-    failedFiles: readonly string[],
-    skippedFiles: readonly string[],
-    unresolvedSuperclasses: readonly UnresolvedSuperclassInfo[],
-    cycles: readonly HierarchyCycleInfo[],
-    extraReasons: readonly string[]
-): string {
+function buildPartialImplementationReason (single: SingleImplementationEvaluationResult): string {
+    const { failedFiles, skippedFiles, unresolvedSuperclasses, cycles, discoveryError, unverifiedReasons, metadataError } = single
     const parts: string[] = []
     if (failedFiles.length > 0) {
         parts.push(`${failedFiles.length} workspace file(s) failed to index`)
@@ -788,7 +791,9 @@ function buildPartialImplementationReason (
     if (cycles.length > 0) {
         parts.push(`${cycles.length} inheritance cycle(s) detected`)
     }
-    for (const reason of extraReasons) {
+    if (discoveryError != null) parts.push(discoveryError)
+    if (metadataError != null) parts.push(metadataError)
+    for (const reason of unverifiedReasons ?? []) {
         if (!parts.includes(reason)) {
             parts.push(reason)
         }
@@ -804,22 +809,21 @@ function finalizeImplementationResult (
     skippedFiles: readonly string[],
     unresolvedSuperclasses: readonly UnresolvedSuperclassInfo[],
     cycles: readonly HierarchyCycleInfo[],
-    extraReasons: readonly string[]
-): ImplementationsWithStatusResult {
+    issues: ImplementationIssues = {}
+): ImplementationAnalysis {
     const sorted = deduplicateAndSortLocations(locations)
     const isPartial =
         failedFiles.length > 0 ||
         skippedFiles.length > 0 ||
         unresolvedSuperclasses.length > 0 ||
         cycles.length > 0 ||
-        extraReasons.length > 0
+        issues.discoveryError != null ||
+        (issues.unverifiedReasons?.length ?? 0) > 0
 
     return {
         locations: sorted,
         status: isPartial ? 'partial' : 'complete',
-        reason: isPartial
-            ? buildPartialImplementationReason(failedFiles, skippedFiles, unresolvedSuperclasses, cycles, extraReasons)
-            : undefined,
+        ...issues,
         failedFiles: failedFiles.length > 0 ? [...failedFiles] : undefined,
         skippedFiles: skippedFiles.length > 0 ? [...skippedFiles] : undefined,
         unresolvedSuperclasses: unresolvedSuperclasses.length > 0 ? [...unresolvedSuperclasses] : undefined,
@@ -1049,11 +1053,11 @@ function evaluateMethodImplementations (
     deps: Pick<ImplementationDependencies, 'fileInfoIndex' | 'trackedView'>,
     failedFiles: readonly string[],
     skippedFiles: readonly string[],
-    wsDiscoveryErrors: readonly string[]
-): ImplementationsWithStatusResult {
+    discoveryError?: string
+): ImplementationAnalysis {
     const baseAttrs = getWorkspaceMethodAttributes(ownerNode, methodInfo)
     const locations: Location[] = []
-    const extraReasons: string[] = [...wsDiscoveryErrors]
+    const extraReasons: string[] = []
     let missingOwnPrototypeImplReason: string | undefined
 
     // 1. `@Class` non-abstract prototype -> include matching external `@Class/method.m` declaration
@@ -1078,7 +1082,7 @@ function evaluateMethodImplementations (
                 skippedFiles,
                 deps
             )
-            const protoReasons: string[] = [...wsDiscoveryErrors]
+            const protoReasons: string[] = []
             if (missingOwnPrototypeImplReason != null) {
                 protoReasons.push(missingOwnPrototypeImplReason)
             }
@@ -1091,7 +1095,7 @@ function evaluateMethodImplementations (
                 folderSkipped,
                 [],
                 rawCycles,
-                protoReasons
+                { discoveryError, unverifiedReasons: protoReasons }
             )
         }
         return finalizeImplementationResult(
@@ -1099,8 +1103,7 @@ function evaluateMethodImplementations (
             [],
             [],
             [],
-            rawCycles,
-            []
+            rawCycles
         )
     }
 
@@ -1114,7 +1117,7 @@ function evaluateMethodImplementations (
                 skippedFiles,
                 deps
             )
-            const protoReasons: string[] = [...wsDiscoveryErrors]
+            const protoReasons: string[] = []
             if (missingOwnPrototypeImplReason != null) {
                 protoReasons.push(missingOwnPrototypeImplReason)
             }
@@ -1127,7 +1130,7 @@ function evaluateMethodImplementations (
                 folderSkipped,
                 [],
                 sealedSubResult.cycles,
-                protoReasons
+                { discoveryError, unverifiedReasons: protoReasons }
             )
         }
         return finalizeImplementationResult(
@@ -1135,8 +1138,7 @@ function evaluateMethodImplementations (
             [],
             [],
             [],
-            sealedSubResult.cycles,
-            []
+            sealedSubResult.cycles
         )
     }
 
@@ -1170,7 +1172,7 @@ function evaluateMethodImplementations (
         skippedFiles,
         hierarchy.getDependentUnresolvedSuperclasses(ownerNode.canonicalKey, overrideScan.reachableKeys),
         overrideScan.cycles,
-        extraReasons
+        { discoveryError, unverifiedReasons: extraReasons }
     )
 }
 
@@ -1184,8 +1186,8 @@ function evaluateExternalMethodImplementations (
     deps: Pick<ImplementationDependencies, 'fileInfoIndex' | 'trackedView'>,
     failedFiles: readonly string[],
     skippedFiles: readonly string[],
-    wsDiscoveryErrors: readonly string[]
-): ImplementationsWithStatusResult {
+    discoveryError?: string
+): ImplementationAnalysis {
     const extKey = externalClassNodeKey(extMeta.name)
     const metaMethod = extMeta.methods.find(m => m.name === methodName)
     const isAbstractByMeta = metaMethod?.isAbstract === true || extMeta.abstractMethods.includes(methodName)
@@ -1204,7 +1206,7 @@ function evaluateExternalMethodImplementations (
             }
 
     const locations: Location[] = []
-    const extraReasons: string[] = [...wsDiscoveryErrors]
+    const extraReasons: string[] = []
     let missingOwnPrototypeImplReason: string | undefined
 
     if (isPrototype && !isAbstractByMeta) {
@@ -1227,7 +1229,7 @@ function evaluateExternalMethodImplementations (
                 skippedFiles,
                 deps
             )
-            const protoReasons: string[] = [...wsDiscoveryErrors]
+            const protoReasons: string[] = []
             if (missingOwnPrototypeImplReason != null) {
                 protoReasons.push(missingOwnPrototypeImplReason)
             }
@@ -1237,10 +1239,10 @@ function evaluateExternalMethodImplementations (
                 folderSkipped,
                 [],
                 rawCycles,
-                protoReasons
+                { discoveryError, unverifiedReasons: protoReasons }
             )
         }
-        return finalizeImplementationResult(locations, [], [], [], rawCycles, [])
+        return finalizeImplementationResult(locations, [], [], [], rawCycles)
     }
 
     if (baseAttrs.isSealed === 'unknown') {
@@ -1262,7 +1264,7 @@ function evaluateExternalMethodImplementations (
                 skippedFiles,
                 deps
             )
-            const protoReasons: string[] = [...wsDiscoveryErrors]
+            const protoReasons: string[] = []
             if (missingOwnPrototypeImplReason != null) {
                 protoReasons.push(missingOwnPrototypeImplReason)
             }
@@ -1272,10 +1274,10 @@ function evaluateExternalMethodImplementations (
                 folderSkipped,
                 [],
                 sealedSub.cycles,
-                protoReasons
+                { discoveryError, unverifiedReasons: protoReasons }
             )
         }
-        return finalizeImplementationResult(locations, [], [], [], sealedSub.cycles, [])
+        return finalizeImplementationResult(locations, [], [], [], sealedSub.cycles)
     }
 
     const overrideScan = collectSubclassMethodOverrides(extKey, extMeta.name, baseAttrs, methodName, hierarchy, extraReasons)
@@ -1286,7 +1288,7 @@ function evaluateExternalMethodImplementations (
         skippedFiles,
         hierarchy.getDependentUnresolvedSuperclasses(extKey, overrideScan.reachableKeys),
         overrideScan.cycles,
-        extraReasons
+        { discoveryError, unverifiedReasons: extraReasons }
     )
 }
 
@@ -1297,8 +1299,8 @@ function evaluatePropertyImplementations (
     hierarchy: ClassHierarchyIndex,
     failedFiles: readonly string[],
     skippedFiles: readonly string[],
-    wsDiscoveryErrors: readonly string[]
-): ImplementationsWithStatusResult {
+    discoveryError?: string
+): ImplementationAnalysis {
     const basePropAttrs = classifyPropertyAttributes(ownerNode.sourceIndex, ownerNode.classdefInfo, prop)
     if (basePropAttrs.isAbstract === false) {
         return {
@@ -1308,7 +1310,7 @@ function evaluatePropertyImplementations (
         }
     }
 
-    const extraReasons: string[] = [...wsDiscoveryErrors]
+    const extraReasons: string[] = []
     if (basePropAttrs.isAbstract === 'unknown') {
         extraReasons.push(`Property "${ownerNode.qualifiedName}.${propName}" has undetermined Abstract attribute.`)
     }
@@ -1318,7 +1320,7 @@ function evaluatePropertyImplementations (
         const sealedReasons = basePropAttrs.isAbstract === 'unknown'
             ? [`Property "${ownerNode.qualifiedName}.${propName}" has undetermined Abstract attribute.`]
             : []
-        return finalizeImplementationResult([], [], [], [], subResult.cycles, sealedReasons)
+        return finalizeImplementationResult([], [], [], [], subResult.cycles, { unverifiedReasons: sealedReasons })
     }
 
     extraReasons.push(...subResult.unknownReasons)
@@ -1346,7 +1348,7 @@ function evaluatePropertyImplementations (
         skippedFiles,
         hierarchy.getDependentUnresolvedSuperclasses(ownerNode.canonicalKey, reachableKeys),
         subResult.cycles,
-        extraReasons
+        { discoveryError, unverifiedReasons: extraReasons }
     )
 }
 
@@ -1356,8 +1358,8 @@ function evaluateExternalPropertyImplementations (
     hierarchy: ClassHierarchyIndex,
     failedFiles: readonly string[],
     skippedFiles: readonly string[],
-    wsDiscoveryErrors: readonly string[]
-): ImplementationsWithStatusResult {
+    discoveryError?: string
+): ImplementationAnalysis {
     const extKey = externalClassNodeKey(extMeta.name)
     const metaProp = extMeta.properties.find(p => p.name === propName)
     const isAbstract = metaProp != null
@@ -1374,10 +1376,10 @@ function evaluateExternalPropertyImplementations (
 
     const subResult = hierarchy.getTransitiveSubclasses(extKey)
     if (extMeta.isSealed) {
-        return finalizeImplementationResult([], [], [], [], subResult.cycles, [])
+        return finalizeImplementationResult([], [], [], [], subResult.cycles)
     }
 
-    const extraReasons: string[] = [...wsDiscoveryErrors, ...subResult.unknownReasons]
+    const extraReasons = [...subResult.unknownReasons]
     const reachableKeys = new Set<string>(subResult.subclasses.map(s => s.canonicalKey))
     const locations: Location[] = []
     for (const sub of subResult.subclasses) {
@@ -1401,7 +1403,7 @@ function evaluateExternalPropertyImplementations (
         skippedFiles,
         hierarchy.getDependentUnresolvedSuperclasses(extKey, reachableKeys),
         subResult.cycles,
-        extraReasons
+        { discoveryError, unverifiedReasons: extraReasons }
     )
 }
 
@@ -1483,31 +1485,29 @@ function buildEvaluatedDeclarationTarget (
     return { kind: 'none' }
 }
 
-function wrapLegacyResultForAttempt (
-    legacy: ImplementationsWithStatusResult,
+function withDeclarationSites (
+    analysis: ImplementationAnalysis,
     target: EvaluatedImplementationTarget,
-    siteExpectedKinds: ReadonlySet<SymbolKind>
+    expectedKinds: ReadonlySet<SymbolKind>
 ): SingleImplementationEvaluationResult {
+    const { locations, failedFiles = [], skippedFiles = [], unresolvedSuperclasses = [], cycles = [], ...evaluation } = analysis
     return {
-        status: legacy.status,
+        ...evaluation,
         target,
-        sites: legacy.locations.map(location => ({
-            location,
-            expectedKinds: siteExpectedKinds
-        })),
-        ...(legacy.reason != null ? { reason: legacy.reason } : {}),
-        failedFiles: legacy.failedFiles ?? [],
-        skippedFiles: legacy.skippedFiles ?? [],
-        unresolvedSuperclasses: legacy.unresolvedSuperclasses ?? [],
-        cycles: legacy.cycles ?? []
+        sites: locations.map(location => ({ location, expectedKinds })),
+        failedFiles,
+        skippedFiles,
+        unresolvedSuperclasses,
+        cycles
     }
 }
 
-function toLegacyImplementationsResult (single: SingleImplementationEvaluationResult): ImplementationsWithStatusResult {
+function standardImplementationResult (single: SingleImplementationEvaluationResult): ImplementationsWithStatusResult {
+    const reason = single.status === 'partial' ? buildPartialImplementationReason(single) : single.reason
     return {
         locations: deduplicateAndSortLocations(single.sites.map(site => site.location)),
         status: single.status,
-        ...(single.reason != null ? { reason: single.reason } : {}),
+        ...(reason != null ? { reason } : {}),
         ...(single.failedFiles.length > 0 ? { failedFiles: [...single.failedFiles] } : {}),
         ...(single.skippedFiles.length > 0 ? { skippedFiles: [...single.skippedFiles] } : {}),
         ...(single.unresolvedSuperclasses.length > 0 ? { unresolvedSuperclasses: [...single.unresolvedSuperclasses] } : {}),
@@ -1679,10 +1679,7 @@ export async function evaluateImplementationsSingleAttempt (
     }
 
     // Build ClassHierarchyIndex over all eligible workspace files
-    const { keysToIndex, failedFiles, skippedFiles } = collectEligibleWorkspaceKeys(wsState, config, deps)
-    const wsDiscoveryErrors = wsState.state === 'partial' && failedFiles.length === 0 && skippedFiles.length === 0
-        ? [wsState.error ?? 'Workspace indexing completed with partial results.']
-        : (wsState.state === 'partial' && wsState.error != null ? [wsState.error] : [])
+    const { keysToIndex, failedFiles, skippedFiles, discoveryError } = collectEligibleWorkspaceKeys(wsState, config, deps)
     const hierarchy = await buildClassHierarchyIndex(
         {
             fileInfoIndex: deps.fileInfoIndex,
@@ -1696,7 +1693,7 @@ export async function evaluateImplementationsSingleAttempt (
     )
 
     if (target.kind === 'external_class_error') {
-        const legacy = finalizeImplementationResult(
+        const analysis = finalizeImplementationResult(
             [],
             failedFiles,
             skippedFiles,
@@ -1707,10 +1704,10 @@ export async function evaluateImplementationsSingleAttempt (
                 reason: target.reason
             }],
             [],
-            [...wsDiscoveryErrors, target.reason]
+            { discoveryError, metadataError: target.reason }
         )
-        return wrapLegacyResultForAttempt(
-            legacy,
+        return withDeclarationSites(
+            analysis,
             { kind: 'unresolved_external_class' },
             CLASS_EXPECTED_KINDS
         )
@@ -1745,8 +1742,8 @@ export async function evaluateImplementationsSingleAttempt (
             if (extOwner.kind === 'ok') {
                 const extKey = externalClassNodeKey(extOwner.metadata.name)
                 const subResult = hierarchy.getTransitiveSubclasses(extKey)
-                const legacy = extOwner.metadata.isSealed
-                    ? finalizeImplementationResult([], [], [], [], subResult.cycles, [])
+                const analysis = extOwner.metadata.isSealed
+                    ? finalizeImplementationResult([], [], [], [], subResult.cycles)
                     : finalizeImplementationResult(
                         subResult.subclasses.map(sub =>
                             Location.create(sub.defUri, sub.classdefInfo.declarationNameId.range)
@@ -1758,12 +1755,12 @@ export async function evaluateImplementationsSingleAttempt (
                             new Set<string>(subResult.subclasses.map(s => s.canonicalKey))
                         ),
                         subResult.cycles,
-                        [...wsDiscoveryErrors, ...subResult.unknownReasons]
+                        { discoveryError, unverifiedReasons: subResult.unknownReasons }
                     )
-                return wrapLegacyResultForAttempt(legacy, evaluatedTarget, CLASS_EXPECTED_KINDS)
+                return withDeclarationSites(analysis, evaluatedTarget, CLASS_EXPECTED_KINDS)
             }
             if (extOwner.kind === 'error') {
-                const legacy = finalizeImplementationResult(
+                const analysis = finalizeImplementationResult(
                     [],
                     failedFiles,
                     skippedFiles,
@@ -1774,9 +1771,9 @@ export async function evaluateImplementationsSingleAttempt (
                         reason: extOwner.message
                     }],
                     [],
-                    [...wsDiscoveryErrors, extOwner.message]
+                    { discoveryError, metadataError: extOwner.message }
                 )
-                return wrapLegacyResultForAttempt(legacy, evaluatedTarget, CLASS_EXPECTED_KINDS)
+                return withDeclarationSites(analysis, evaluatedTarget, CLASS_EXPECTED_KINDS)
             }
             return {
                 status: 'unsupported',
@@ -1801,8 +1798,8 @@ export async function evaluateImplementationsSingleAttempt (
                     externalTarget: createFileExternalTarget(classNode.qualifiedName, 'class', target.classUri)
                 }
         const subResult = hierarchy.getTransitiveSubclasses(classNode.canonicalKey)
-        const legacy = classNode.attributes.isEffectivelySealed === true
-            ? finalizeImplementationResult([], [], [], [], subResult.cycles, [])
+        const analysis = classNode.attributes.isEffectivelySealed === true
+            ? finalizeImplementationResult([], [], [], [], subResult.cycles)
             : finalizeImplementationResult(
                 subResult.subclasses.map(sub =>
                     Location.create(sub.defUri, sub.classdefInfo.declarationNameId.range)
@@ -1814,17 +1811,17 @@ export async function evaluateImplementationsSingleAttempt (
                     new Set<string>(subResult.subclasses.map(s => s.canonicalKey))
                 ),
                 subResult.cycles,
-                [...wsDiscoveryErrors, ...subResult.unknownReasons]
+                { discoveryError, unverifiedReasons: subResult.unknownReasons }
             )
-        return wrapLegacyResultForAttempt(legacy, evaluatedTarget, CLASS_EXPECTED_KINDS)
+        return withDeclarationSites(analysis, evaluatedTarget, CLASS_EXPECTED_KINDS)
     }
 
     if (target.kind === 'external_class') {
         const extNode = hierarchy.getExternalClass(target.qualifiedName)
         const extKey = externalClassNodeKey(target.qualifiedName)
         const subResult = hierarchy.getTransitiveSubclasses(extKey)
-        const legacy = (target.isSealed || extNode?.metadata?.isSealed === true)
-            ? finalizeImplementationResult([], [], [], [], subResult.cycles, [])
+        const analysis = (target.isSealed || extNode?.metadata?.isSealed === true)
+            ? finalizeImplementationResult([], [], [], [], subResult.cycles)
             : finalizeImplementationResult(
                 subResult.subclasses.map(sub =>
                     Location.create(sub.defUri, sub.classdefInfo.declarationNameId.range)
@@ -1836,10 +1833,10 @@ export async function evaluateImplementationsSingleAttempt (
                     new Set<string>(subResult.subclasses.map(s => s.canonicalKey))
                 ),
                 subResult.cycles,
-                [...wsDiscoveryErrors, ...subResult.unknownReasons]
+                { discoveryError, unverifiedReasons: subResult.unknownReasons }
             )
-        return wrapLegacyResultForAttempt(
-            legacy,
+        return withDeclarationSites(
+            analysis,
             {
                 kind: 'external',
                 externalTarget: target.uri != null
@@ -1878,7 +1875,7 @@ export async function evaluateImplementationsSingleAttempt (
                     }
 
             if (extOwner.kind === 'ok') {
-                const legacy = evaluateExternalMethodImplementations(
+                const analysis = evaluateExternalMethodImplementations(
                     extOwner.metadata,
                     target.methodName,
                     target.methodInfo,
@@ -1888,12 +1885,12 @@ export async function evaluateImplementationsSingleAttempt (
                     deps,
                     failedFiles,
                     skippedFiles,
-                    wsDiscoveryErrors
+                    discoveryError
                 )
-                return wrapLegacyResultForAttempt(legacy, evaluatedTarget, METHOD_EXPECTED_KINDS)
+                return withDeclarationSites(analysis, evaluatedTarget, METHOD_EXPECTED_KINDS)
             }
             if (extOwner.kind === 'error') {
-                const legacy = finalizeImplementationResult(
+                const analysis = finalizeImplementationResult(
                     [],
                     failedFiles,
                     skippedFiles,
@@ -1904,9 +1901,9 @@ export async function evaluateImplementationsSingleAttempt (
                         reason: extOwner.message
                     }],
                     [],
-                    [...wsDiscoveryErrors, extOwner.message]
+                    { discoveryError, metadataError: extOwner.message }
                 )
-                return wrapLegacyResultForAttempt(legacy, evaluatedTarget, METHOD_EXPECTED_KINDS)
+                return withDeclarationSites(analysis, evaluatedTarget, METHOD_EXPECTED_KINDS)
             }
             return {
                 status: 'unsupported',
@@ -1930,7 +1927,7 @@ export async function evaluateImplementationsSingleAttempt (
                     kind: 'external',
                     externalTarget: createFileExternalTarget(`${ownerNode.qualifiedName}.${target.methodName}`, 'method', targetDeclUri)
                 }
-        const legacy = evaluateMethodImplementations(
+        const analysis = evaluateMethodImplementations(
             ownerNode,
             target.methodName,
             target.methodInfo,
@@ -1939,9 +1936,9 @@ export async function evaluateImplementationsSingleAttempt (
             deps,
             failedFiles,
             skippedFiles,
-            wsDiscoveryErrors
+            discoveryError
         )
-        return wrapLegacyResultForAttempt(legacy, evaluatedTarget, METHOD_EXPECTED_KINDS)
+        return withDeclarationSites(analysis, evaluatedTarget, METHOD_EXPECTED_KINDS)
     }
 
     // target.kind === 'property'
@@ -1971,18 +1968,18 @@ export async function evaluateImplementationsSingleAttempt (
                 }
 
         if (extOwner.kind === 'ok') {
-            const legacy = evaluateExternalPropertyImplementations(
+            const analysis = evaluateExternalPropertyImplementations(
                 extOwner.metadata,
                 target.propName,
                 hierarchy,
                 failedFiles,
                 skippedFiles,
-                wsDiscoveryErrors
+                discoveryError
             )
-            return wrapLegacyResultForAttempt(legacy, evaluatedTarget, PROPERTY_EXPECTED_KINDS)
+            return withDeclarationSites(analysis, evaluatedTarget, PROPERTY_EXPECTED_KINDS)
         }
         if (extOwner.kind === 'error') {
-            const legacy = finalizeImplementationResult(
+            const analysis = finalizeImplementationResult(
                 [],
                 failedFiles,
                 skippedFiles,
@@ -1993,9 +1990,9 @@ export async function evaluateImplementationsSingleAttempt (
                     reason: extOwner.message
                 }],
                 [],
-                [...wsDiscoveryErrors, extOwner.message]
+                { discoveryError, metadataError: extOwner.message }
             )
-            return wrapLegacyResultForAttempt(legacy, evaluatedTarget, PROPERTY_EXPECTED_KINDS)
+            return withDeclarationSites(analysis, evaluatedTarget, PROPERTY_EXPECTED_KINDS)
         }
         return {
             status: 'unsupported',
@@ -2019,16 +2016,16 @@ export async function evaluateImplementationsSingleAttempt (
                 kind: 'external',
                 externalTarget: createFileExternalTarget(`${ownerNode.qualifiedName}.${target.propName}`, 'property', target.declarationLocation.uri)
             }
-    const legacy = evaluatePropertyImplementations(
+    const analysis = evaluatePropertyImplementations(
         ownerNode,
         target.propName,
         target.prop,
         hierarchy,
         failedFiles,
         skippedFiles,
-        wsDiscoveryErrors
+        discoveryError
     )
-    return wrapLegacyResultForAttempt(legacy, evaluatedTarget, PROPERTY_EXPECTED_KINDS)
+    return withDeclarationSites(analysis, evaluatedTarget, PROPERTY_EXPECTED_KINDS)
 }
 
 /**
@@ -2132,7 +2129,7 @@ export async function findImplementations (
             continue
         }
 
-        return toLegacyImplementationsResult(singleResult)
+        return standardImplementationResult(singleResult)
     }
 
     throw new ResponseError(

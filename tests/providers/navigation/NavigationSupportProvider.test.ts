@@ -619,7 +619,7 @@ describe('NavigationSupportProvider', () => {
                 documentManager
             )
             assert.ok(missingEnvRefs.status === 'partial')
-            assert.match(missingEnvRefs.reason ?? '', /release/i)
+            assert.deepStrictEqual(missingEnvRefs.coverageCauses, ['release_unavailable'])
         })
 
         it('parses matlab/resolveOutgoingCalls before acquiring MATLAB and forwards onAttempt', async () => {

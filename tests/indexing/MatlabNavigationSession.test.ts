@@ -82,7 +82,11 @@ interface SessionHarness {
     seedOpen: (uri: string, source: string, version: number, opts?: { pkg?: string, classDefFolder?: string, isExternalClassMethod?: boolean, codeInfo?: CodeInfo, includeInEligible?: boolean }) => string
 }
 
-function createHarness (indexWorkspace = true, workspaceRoot = 'file:///ws'): SessionHarness {
+function createHarness (
+    indexWorkspace = true,
+    workspaceRoot = 'file:///ws',
+    options: { skippedFiles?: string[], discoveryError?: string, releaseUnavailable?: boolean } = {}
+): SessionHarness {
     sinon.stub(ConfigurationManager, 'getConfiguration').resolves(makeSettings(indexWorkspace))
     sinon.stub(NotificationService, 'sendNotification')
 
@@ -241,23 +245,24 @@ function createHarness (indexWorkspace = true, workspaceRoot = 'file:///ws'): Se
         ensureAllOpenDocumentsIndexed: async () => true
     } as unknown as DocumentIndexer
 
+    const skippedFiles = options.skippedFiles ?? []
+    for (const uri of skippedFiles) {
+        fileInfoIndex.markFileSkipped(uri, 'File exceeds maxFileSizeForAnalysis')
+        eligibleKeys.add(canonicalFileKey(uri))
+    }
+    const partial = skippedFiles.length > 0 || options.discoveryError != null
+    const workspaceState = (): WorkspaceIndexState => ({
+        state: !indexWorkspace ? 'idle' : (partial ? 'partial' : 'complete'),
+        epoch: 1,
+        mutationEpoch: workspaceMutationEpoch,
+        eligibleFileKeys: eligibleKeys,
+        failedFiles: [],
+        skippedFiles,
+        error: options.discoveryError
+    })
     const workspaceIndexer = {
-        ensureWorkspaceIndexed: async (): Promise<WorkspaceIndexState> => ({
-            state: indexWorkspace ? 'complete' : 'idle',
-            epoch: 1,
-            mutationEpoch: workspaceMutationEpoch,
-            eligibleFileKeys: eligibleKeys,
-            failedFiles: [],
-            skippedFiles: []
-        }),
-        getState: (): WorkspaceIndexState => ({
-            state: indexWorkspace ? 'complete' : 'idle',
-            epoch: 1,
-            mutationEpoch: workspaceMutationEpoch,
-            eligibleFileKeys: eligibleKeys,
-            failedFiles: [],
-            skippedFiles: []
-        }),
+        ensureWorkspaceIndexed: async () => workspaceState(),
+        getState: workspaceState,
         awaitPendingMutations: async () => {},
         indexClassFolderSiblings: async () => {},
         getMutationEpoch: () => workspaceMutationEpoch,
@@ -322,6 +327,7 @@ function createHarness (indexWorkspace = true, workspaceRoot = 'file:///ws'): Se
         getEnvironmentInfo: async () => {
             envCalls += 1
             envHook?.(envCalls)
+            if (options.releaseUnavailable === true) return null
             return {
                 namelengthmax: 63,
                 keywords: new Set(['if', 'end', 'function']),
@@ -1053,6 +1059,42 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InternalError && /MATLAB worker crashed/.test(err.message)
         )
         assert.strictEqual(errCalls, 1, 'Non-retryable PathResolver error must not consume a consistency retry')
+    })
+
+    it('reports each independent coverage cause once and retains verified references and implementations', async () => {
+        const skippedFiles = ['LargeA', 'LargeB'].map(name => toCanonicalFileUri('file:///ws/' + name + '.m'))
+        const h = createHarness(true, 'file:///ws', {
+            skippedFiles,
+            discoveryError: 'Could not enumerate file:///ws/unavailable',
+            releaseUnavailable: true
+        })
+        const target = toCanonicalFileUri('file:///ws/target.m')
+        const caller = toCanonicalFileUri('file:///ws/caller.m')
+        const base = toCanonicalFileUri('file:///ws/Base.m')
+        const child = toCanonicalFileUri('file:///ws/Child.m')
+        h.seedClosed(target, 'function y = target(x)\n    y = x + 1;\nend\n')
+        h.seedClosed(caller, 'function y = caller(x)\n    y = target(x);\nend\n')
+        h.seedClosed(base, 'classdef Base\nend\n')
+        h.seedClosed(child, 'classdef Child < Base\nend\n')
+        h.pathMap.set('target', target)
+        h.pathMap.set('Base', base)
+
+        const refs = await h.session.resolveReferences({
+            target: { kind: 'position', source: sourceFor(h, target), position: Position.create(0, 13) },
+            includeDeclaration: false,
+            includeImports: false
+        }, h.documentManager)
+        const impl = await h.session.resolveImplementationsV7({
+            target: { kind: 'position', source: sourceFor(h, base), position: Position.create(0, 9) }
+        }, h.documentManager)
+
+        for (const result of [refs, impl]) {
+            assert.ok(result.status === 'partial')
+            assert.deepStrictEqual([...result.coverageCauses].sort(), ['release_unavailable', 'skipped_files', 'workspace_discovery'])
+            assert.deepStrictEqual(result.skippedFiles, skippedFiles)
+        }
+        assert.deepStrictEqual(refs.files.filter(file => file.sites.length > 0).map(file => file.revision.uri), [caller])
+        assert.deepStrictEqual(impl.implementationIds.map(id => impl.entities.find(e => e.id === id)?.uri), [child])
     })
 
     it('groups reference sites by indexed revision and preserves each physical owner', async () => {
@@ -1817,7 +1859,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 }
             }, h.documentManager)
             assert.ok(flakyRes.status === 'partial')
-            assert.ok(flakyRes.reason.trim().length > 0)
+            assert.deepStrictEqual(flakyRes.coverageCauses, ['unresolved_superclasses'])
             assert.ok(!('target' in flakyRes))
             assert.deepStrictEqual(flakyRes.implementationIds, [])
             assert.deepStrictEqual(flakyRes.entities, [])
@@ -1842,6 +1884,24 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             const ignoredId = ignoredRes.target.entityId
             const ignoredEnt = ignoredRes.entities.find(e => e.id === ignoredId)!
             assert.strictEqual(ignoredEnt.uri, ignoredBaseUri)
+        })
+
+        it('retains release uncertainty when the selected external superclass cannot be verified', async () => {
+            const h = createHarness(true, 'file:///ws', { releaseUnavailable: true })
+            const uri = toCanonicalFileUri('file:///ws/Child.m')
+            h.seedClosed(uri, 'classdef Child < ExternalBase\nend\n')
+            h.externalMetadataMap.set('ExternalBase', {
+                status: 'error',
+                className: 'ExternalBase',
+                message: 'MATLAB metaclass information is unavailable'
+            })
+            const result = await h.session.resolveImplementationsV7({
+                target: { kind: 'position', source: sourceFor(h, uri), position: Position.create(0, 17) }
+            }, h.documentManager)
+
+            assert.ok(result.status === 'partial')
+            assert.deepStrictEqual([...result.coverageCauses].sort(), ['release_unavailable', 'unresolved_superclasses'])
+            assert.deepStrictEqual(result.unresolvedSuperclasses.map(item => item.superclassName), ['ExternalBase'])
         })
 
         it('never falls through to externalMetadataProvider for unindexed or skipped in-workspace superclasses while preserving outside-workspace external superclasses', async () => {
@@ -1938,7 +1998,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     position: Position.create(2, 21)
                 }
             }, h.documentManager)
-            assert.strictEqual(partialRes.status, 'partial')
+            assert.ok(partialRes.status === 'partial')
+            assert.deepStrictEqual(partialRes.coverageCauses, ['unverified_implementation'])
             assert.deepStrictEqual(partialRes.implementationIds, [])
             assert.ok(partialRes.entities.every(e => e.entityKind === 'symbol'))
 

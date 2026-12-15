@@ -46,6 +46,7 @@ import { ConsistencyInvalidatedError } from '../../indexing/MatlabNavigationSess
 import type { MutationAttemptContext } from '../../refactoring/MutationPlanningSession'
 import {
     CrossFileReferencesDependencies,
+    referenceFailureReason,
     runSingleCrossFileReferencesAttempt,
     findOpenDocumentByUri,
     resolveTargetDescriptor,
@@ -766,7 +767,7 @@ class RenameSymbolProvider {
             return {
                 outcome: refuse(
                     refResult.status,
-                    refResult.reason ?? `Reference analysis returned status "${refResult.status}".`,
+                    referenceFailureReason(refResult) ?? `Reference analysis returned status "${refResult.status}".`,
                     {
                         failedFiles: refResult.failedFiles,
                         skippedFiles: refResult.skippedFiles,

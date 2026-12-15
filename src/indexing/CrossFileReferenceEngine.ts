@@ -112,6 +112,10 @@ export interface ReferencesWithStatusResult {
     readonly symbolScope: ReferenceSymbolScope
 }
 
+interface ReferenceAnalysisResult extends ReferencesWithStatusResult {
+    readonly discoveryError?: string
+}
+
 export interface CrossFileReferencesDependencies {
     readonly fileInfoIndex: FileInfoIndex
     readonly documentManager: TextDocuments<TextDocument>
@@ -153,7 +157,7 @@ export interface MatchedReferenceSiteMetadata {
 }
 
 export interface CrossFileReferencesDetailedResult {
-    readonly result: ReferencesWithStatusResult
+    readonly result: ReferenceAnalysisResult
     readonly target: TargetDescriptor
     readonly snapshot: WorkspaceAnalysisSnapshot
     readonly effectiveEligibleKeys?: ReadonlySet<string>
@@ -5771,12 +5775,30 @@ async function verifyAndScanEntries (
 // Snapshot Consistency & Main Cross-File Orchestrator
 // ============================================================================
 
-function buildPartialReason (
-    failedFiles: readonly string[],
-    skippedFiles: readonly string[],
-    unresolvedCandidates: readonly UnresolvedCandidateInfo[],
-    wsError?: string
-): string {
+function analyzedReferences (
+    locations: Location[],
+    symbolScope: ReferenceSymbolScope,
+    failedFiles: string[],
+    skippedFiles: string[],
+    unresolvedCandidates: UnresolvedCandidateInfo[],
+    discoveryError?: string
+): ReferenceAnalysisResult {
+    const partial = discoveryError != null || failedFiles.length > 0 || skippedFiles.length > 0 || unresolvedCandidates.length > 0
+    return {
+        locations,
+        symbolScope,
+        status: partial ? 'partial' : 'complete',
+        ...(discoveryError != null ? { discoveryError } : {}),
+        ...(failedFiles.length > 0 ? { failedFiles } : {}),
+        ...(skippedFiles.length > 0 ? { skippedFiles } : {}),
+        ...(unresolvedCandidates.length > 0 ? { unresolvedCandidates } : {})
+    }
+}
+
+/** Format the reason for standard editor diagnostics and mutation refusals. */
+export function referenceFailureReason (result: ReferenceAnalysisResult): string | undefined {
+    if (result.status !== 'partial') return result.reason
+    const { failedFiles = [], skippedFiles = [], unresolvedCandidates = [], discoveryError } = result
     const parts: string[] = []
     if (failedFiles.length > 0) {
         parts.push(`${failedFiles.length} file(s) failed to index`)
@@ -5787,8 +5809,8 @@ function buildPartialReason (
     if (unresolvedCandidates.length > 0) {
         parts.push(`${unresolvedCandidates.length} candidate reference(s) unresolved or ambiguous`)
     }
-    if (wsError != null && wsError.length > 0) {
-        parts.push(wsError)
+    if (discoveryError != null && discoveryError.length > 0) {
+        parts.push(discoveryError)
     }
     return parts.length > 0
         ? `Reference search is partial: ${parts.join('; ')}.`
@@ -6051,8 +6073,7 @@ function collectLocalClassDynamicDispatch (
 interface LocalCallerWorkspaceCoverage {
     readonly failedFiles: readonly string[]
     readonly skippedFiles: readonly string[]
-    readonly isIncomplete: boolean
-    readonly reason?: string
+    readonly discoveryError?: string
 }
 
 function finalizeTargetOnlyResultDetailed (
@@ -6063,7 +6084,7 @@ function finalizeTargetOnlyResultDetailed (
     deps?: CrossFileReferencesDependencies,
     workspaceKeysToCheckCaller?: ReadonlySet<string>,
     callerWorkspaceCoverage?: LocalCallerWorkspaceCoverage
-): { result: ReferencesWithStatusResult, nonIdentifierMatches?: NonIdentifierReferenceMatch[] } {
+): { result: ReferenceAnalysisResult, nonIdentifierMatches?: NonIdentifierReferenceMatch[] } {
     if (target.kind === 'none') {
         return {
             result: {
@@ -6090,35 +6111,10 @@ function finalizeTargetOnlyResultDetailed (
         )
         const failedFiles = callerWorkspaceCoverage != null ? [...callerWorkspaceCoverage.failedFiles] : []
         const skippedFiles = callerWorkspaceCoverage != null ? [...callerWorkspaceCoverage.skippedFiles] : []
-        const coverageIncomplete = callerWorkspaceCoverage?.isIncomplete === true ||
-            failedFiles.length > 0 ||
-            skippedFiles.length > 0
-
-        if (combinedUnresolved.length > 0 || coverageIncomplete) {
-            return {
-                result: {
-                    locations,
-                    status: 'partial',
-                    reason: buildPartialReason(
-                        failedFiles,
-                        skippedFiles,
-                        combinedUnresolved,
-                        callerWorkspaceCoverage?.reason
-                    ),
-                    ...(failedFiles.length > 0 ? { failedFiles } : {}),
-                    ...(skippedFiles.length > 0 ? { skippedFiles } : {}),
-                    ...(combinedUnresolved.length > 0 ? { unresolvedCandidates: combinedUnresolved } : {}),
-                    symbolScope: target.symbolScope
-                },
-                nonIdentifierMatches: nonIdentifierMatches.length > 0 ? nonIdentifierMatches : undefined
-            }
-        }
         return {
-            result: {
-                locations,
-                status: 'complete',
-                symbolScope: target.symbolScope
-            },
+            result: analyzedReferences(
+                locations, target.symbolScope, failedFiles, skippedFiles, combinedUnresolved, callerWorkspaceCoverage?.discoveryError
+            ),
             nonIdentifierMatches: nonIdentifierMatches.length > 0 ? nonIdentifierMatches : undefined
         }
     }
@@ -6141,24 +6137,8 @@ function finalizeTargetOnlyResultDetailed (
             target.localDeclarations,
             includeDeclaration
         )
-        if (combinedUnresolved.length > 0) {
-            return {
-                result: {
-                    locations,
-                    status: 'partial',
-                    reason: buildPartialReason([], [], combinedUnresolved),
-                    unresolvedCandidates: combinedUnresolved,
-                    symbolScope: target.symbolScope
-                },
-                nonIdentifierMatches: nonIdentifierMatches.length > 0 ? nonIdentifierMatches : undefined
-            }
-        }
         return {
-            result: {
-                locations,
-                status: 'complete',
-                symbolScope: target.symbolScope
-            },
+            result: analyzedReferences(locations, target.symbolScope, [], [], combinedUnresolved),
             nonIdentifierMatches: nonIdentifierMatches.length > 0 ? nonIdentifierMatches : undefined
         }
     }
@@ -6403,7 +6383,7 @@ function buildLocalClassResultDetailed (
     includeDeclaration: boolean,
     deps: CrossFileReferencesDependencies,
     wsState: WorkspaceIndexState
-): { result: ReferencesWithStatusResult, nonIdentifierMatches?: NonIdentifierReferenceMatch[] } {
+): { result: ReferenceAnalysisResult, nonIdentifierMatches?: NonIdentifierReferenceMatch[] } {
     const folderErrorState = resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, wsState)
     if (folderErrorState.status === 'indexing') {
         throw new ResponseError(
@@ -6449,24 +6429,8 @@ function buildLocalClassResultDetailed (
         ),
         ...dyn.extraUnresolved
     ]
-    const isPartial =
-        diag.failedFiles.length > 0 ||
-        diag.skippedFiles.length > 0 ||
-        unresolvedCandidates.length > 0 ||
-        discoveryError != null
-
     return {
-        result: {
-            locations,
-            status: isPartial ? 'partial' : 'complete',
-            reason: isPartial
-                ? buildPartialReason(diag.failedFiles, diag.skippedFiles, unresolvedCandidates, discoveryError)
-                : undefined,
-            failedFiles: diag.failedFiles.length > 0 ? diag.failedFiles : undefined,
-            skippedFiles: diag.skippedFiles.length > 0 ? diag.skippedFiles : undefined,
-            unresolvedCandidates: unresolvedCandidates.length > 0 ? unresolvedCandidates : undefined,
-            symbolScope: 'class'
-        },
+        result: analyzedReferences(locations, 'class', diag.failedFiles, diag.skippedFiles, unresolvedCandidates, discoveryError),
         nonIdentifierMatches: dyn.nonIdentifierMatches.length > 0 ? dyn.nonIdentifierMatches : undefined
     }
 }
@@ -6477,7 +6441,7 @@ async function executePrivateStaticMethodSearchDetailed (
     deps: CrossFileReferencesDependencies,
     wsState: WorkspaceIndexState
 ): Promise<{
-        result: ReferencesWithStatusResult
+        result: ReferenceAnalysisResult
         nonIdentifierMatches?: NonIdentifierReferenceMatch[]
         matchedSites?: MatchedReferenceSiteMetadata[]
     }> {
@@ -6526,24 +6490,8 @@ async function executePrivateStaticMethodSearchDetailed (
 
     const failedFiles = Array.from(new Set([...diag.failedFiles, ...scan.extraFailedFiles])).sort()
     const skippedFiles = [...diag.skippedFiles].sort()
-    const isPartial =
-        failedFiles.length > 0 ||
-        skippedFiles.length > 0 ||
-        scan.unresolvedCandidates.length > 0 ||
-        discoveryError != null
-
     return {
-        result: {
-            locations,
-            status: isPartial ? 'partial' : 'complete',
-            reason: isPartial
-                ? buildPartialReason(failedFiles, skippedFiles, scan.unresolvedCandidates, discoveryError)
-                : undefined,
-            failedFiles: failedFiles.length > 0 ? failedFiles : undefined,
-            skippedFiles: skippedFiles.length > 0 ? skippedFiles : undefined,
-            unresolvedCandidates: scan.unresolvedCandidates.length > 0 ? scan.unresolvedCandidates : undefined,
-            symbolScope: 'class'
-        },
+        result: analyzedReferences(locations, 'class', failedFiles, skippedFiles, scan.unresolvedCandidates, discoveryError),
         nonIdentifierMatches: scan.nonIdentifierMatches.length > 0 ? scan.nonIdentifierMatches : undefined,
         matchedSites: scan.matchedSites.length > 0 ? scan.matchedSites : undefined
     }
@@ -6772,8 +6720,7 @@ export async function runSingleCrossFileReferencesAttempt (
                 callerWorkspaceCoverage = {
                     failedFiles: [],
                     skippedFiles: [],
-                    isIncomplete: true,
-                    reason: 'Workspace indexing is disabled or unavailable for cross-workspace caller analysis.'
+                    discoveryError: 'Workspace indexing is disabled or unavailable for cross-workspace caller analysis.'
                 }
             } else {
                 let wsEnsureError: string | undefined
@@ -6788,20 +6735,12 @@ export async function runSingleCrossFileReferencesAttempt (
                     callerWorkspaceCoverage = {
                         failedFiles: wsState?.failedFiles ?? [],
                         skippedFiles: wsState?.skippedFiles ?? [],
-                        isIncomplete: true,
-                        reason: wsEnsureError ?? wsState?.error ?? `Workspace indexing is unavailable (${wsState?.state ?? 'error'}) for cross-workspace caller analysis.`
+                        discoveryError: wsEnsureError ?? wsState?.error ?? `Workspace indexing is unavailable (${wsState?.state ?? 'error'}) for cross-workspace caller analysis.`
                     }
                 } else {
-                    const { keysToIndex, failedFiles, skippedFiles } = collectEligibleWorkspaceKeys(wsState, cfg, deps)
-                    workspaceKeysForCallerCheck = keysToIndex
-                    if (wsState.state === 'partial' || failedFiles.length > 0 || skippedFiles.length > 0) {
-                        callerWorkspaceCoverage = {
-                            failedFiles,
-                            skippedFiles,
-                            isIncomplete: true,
-                            reason: wsState.error
-                        }
-                    }
+                    const eligible = collectEligibleWorkspaceKeys(wsState, cfg, deps)
+                    workspaceKeysForCallerCheck = eligible.keysToIndex
+                    callerWorkspaceCoverage = eligible
                 }
             }
             const current = deps.fileInfoIndex.getEntry(canonicalUri)
@@ -7137,26 +7076,13 @@ export async function runSingleCrossFileReferencesAttempt (
 
     const failedFiles = Array.from(mergedFailedByKey.values()).sort()
     const unresolvedCandidates = scan.unresolvedCandidates
-    const isPartial =
-        wsState.state === 'partial' ||
-        failedFiles.length > 0 ||
-        skippedFiles.length > 0 ||
-        unresolvedCandidates.length > 0
-
     const detailed: CrossFileReferencesDetailedResult = {
-        result: {
-            locations: filterDeclarationsIfExcluded(
+        result: analyzedReferences(
+            filterDeclarationsIfExcluded(
                 [...target.declarations, ...scan.matchedLocations], target.declarations, includeDeclaration
             ),
-            status: isPartial ? 'partial' : 'complete',
-            reason: isPartial
-                ? buildPartialReason(failedFiles, skippedFiles, unresolvedCandidates, wsState.error)
-                : undefined,
-            failedFiles: failedFiles.length > 0 ? failedFiles : undefined,
-            skippedFiles: skippedFiles.length > 0 ? skippedFiles : undefined,
-            unresolvedCandidates: unresolvedCandidates.length > 0 ? unresolvedCandidates : undefined,
-            symbolScope: 'workspace'
-        },
+            'workspace', failedFiles, skippedFiles, unresolvedCandidates, eligible.discoveryError
+        ),
         target,
         snapshot,
         effectiveEligibleKeys,
@@ -7207,6 +7133,10 @@ export async function findCrossFileReferences (
                 canonicalUri, position, deps.fileInfoIndex, deps.documentManager, deps.requestType
             )
             return { ...result, locations: filterDeclarationsIfExcluded(local.references, target.declarations, includeDeclaration) }
+        }
+        if (result.status === 'partial') {
+            const { discoveryError, ...standard } = result
+            return { ...standard, reason: referenceFailureReason(result) }
         }
         return result
     }

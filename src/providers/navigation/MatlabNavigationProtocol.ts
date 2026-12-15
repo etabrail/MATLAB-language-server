@@ -300,6 +300,12 @@ export interface ReferenceFile {
     readonly sites: readonly ReferenceSite[]
 }
 
+export type WorkspaceCoverageCause = 'failed_files' | 'skipped_files' | 'release_unavailable' | 'workspace_discovery'
+
+export type ReferenceCoverageCause = WorkspaceCoverageCause | 'unresolved_candidates' | 'unresolved_owners'
+
+export type ImplementationCoverageCause = WorkspaceCoverageCause | 'unresolved_superclasses' | 'inheritance_cycles' | 'unverified_implementation'
+
 export type ReferencesResult =
     | {
         readonly status: 'complete'
@@ -315,7 +321,7 @@ export type ReferencesResult =
         readonly status: 'partial'
         readonly targetEntityId: string
         readonly symbolScope: ReferenceSymbolScope
-        readonly reason: string
+        readonly coverageCauses: readonly ReferenceCoverageCause[]
         readonly entities: readonly NavigationEntity[]
         readonly files: readonly ReferenceFile[]
         readonly failedFiles: readonly string[]
@@ -368,7 +374,7 @@ export type ImplementationsV7Result =
     | {
         readonly status: 'partial'
         readonly target: ImplementationTargetV7
-        readonly reason: string
+        readonly coverageCauses: readonly ImplementationCoverageCause[]
         readonly implementationIds: readonly string[]
         readonly entities: readonly NavigationEntity[]
         readonly sources: readonly NavigationSourceRecord[]
@@ -379,7 +385,7 @@ export type ImplementationsV7Result =
     }
     | {
         readonly status: 'partial'
-        readonly reason: string
+        readonly coverageCauses: readonly ImplementationCoverageCause[]
         readonly implementationIds: readonly []
         readonly entities: readonly []
         readonly sources: readonly []

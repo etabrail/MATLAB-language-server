@@ -317,6 +317,7 @@ export function isWorkspaceAnalysisSnapshotUnchanged (
 
 export interface EligibleWorkspaceFilesResult {
     readonly keysToIndex: ReadonlySet<string>
+    readonly discoveryError?: string
     readonly failedFiles: readonly string[]
     readonly skippedFiles: readonly string[]
 }
@@ -393,6 +394,11 @@ export function collectEligibleWorkspaceKeys (
 
     return {
         keysToIndex,
+        discoveryError: wsState.state === 'partial'
+            ? wsState.error ?? (mergedFailedByKey.size === 0 && mergedSkippedByKey.size === 0
+                ? 'Workspace indexing completed with partial results.'
+                : undefined)
+            : undefined,
         failedFiles: Array.from(mergedFailedByKey.values()).sort(),
         skippedFiles: Array.from(mergedSkippedByKey.values()).sort()
     }

@@ -74,6 +74,7 @@ import {
     createTargetSelectionError,
     DefinitionV6Params,
     DefinitionV6Result,
+    ImplementationCoverageCause,
     ImplementationsV7Params,
     ImplementationsV7Result,
     ImplementationTargetV7,
@@ -81,12 +82,14 @@ import {
     NavigationSourceRecord,
     OutgoingParams,
     OutgoingResult,
+    ReferenceCoverageCause,
     ReferenceFile,
     ReferenceOwner,
     ReferenceSite,
     ReferencesParams,
     ReferencesResult,
-    SymbolNavigationEntity
+    SymbolNavigationEntity,
+    WorkspaceCoverageCause
 } from '../providers/navigation/MatlabNavigationProtocol'
 import { RequestType, reportTelemetry } from './SymbolSearchService'
 import { ActionErrorConditions } from '../logging/TelemetryUtils'
@@ -124,6 +127,20 @@ interface PinnedFileEntryState {
     readonly associatedClassKey?: string
     readonly associatedClassInfo?: MatlabClassInfo
     readonly classContributionKeys?: readonly string[]
+}
+
+function workspaceCoverageCauses (
+    failedFiles: ReadonlySet<string>,
+    skippedFiles: ReadonlySet<string>,
+    discoveryError: string | undefined,
+    missingReleaseEnv: boolean
+): WorkspaceCoverageCause[] {
+    const causes: WorkspaceCoverageCause[] = []
+    if (failedFiles.size > 0) causes.push('failed_files')
+    if (skippedFiles.size > 0) causes.push('skipped_files')
+    if (discoveryError != null) causes.push('workspace_discovery')
+    if (missingReleaseEnv) causes.push('release_unavailable')
+    return causes
 }
 
 function sha256Buffer (buf: Buffer): string {
@@ -1196,7 +1213,7 @@ export default class MatlabNavigationSession {
                 throw new ConsistencyInvalidatedError('Workspace changed during reference analysis.')
             }
         })
-        const legacyResult = detailed.result
+        const analysis = detailed.result
 
         // Build target entity (from preselected named symbol, or materialized from targetDeclarations)
         const table = new NavigationEntityTableBuilder()
@@ -1217,14 +1234,14 @@ export default class MatlabNavigationSession {
             targetEntityId = ids[0]
         }
 
-        const failedFilesSet = new Set<string>((legacyResult.failedFiles ?? []).map(u => toCanonicalFileUri(u)))
-        const skippedFilesSet = new Set<string>((legacyResult.skippedFiles ?? []).map(u => toCanonicalFileUri(u)))
-        const unresolvedCandidates: UnresolvedCandidateInfo[] = [...(legacyResult.unresolvedCandidates ?? [])]
+        const failedFilesSet = new Set<string>((analysis.failedFiles ?? []).map(u => toCanonicalFileUri(u)))
+        const skippedFilesSet = new Set<string>((analysis.skippedFiles ?? []).map(u => toCanonicalFileUri(u)))
+        const unresolvedCandidates: UnresolvedCandidateInfo[] = [...(analysis.unresolvedCandidates ?? [])]
 
         // Handle unsupported target outcomes explicitly (closed targetless vs target-verified variants)
-        if (legacyResult.status === 'unsupported') {
-            const unsupReason = (legacyResult.reason != null && legacyResult.reason.trim().length > 0)
-                ? legacyResult.reason
+        if (analysis.status === 'unsupported') {
+            const unsupReason = (analysis.reason != null && analysis.reason.trim().length > 0)
+                ? analysis.reason
                 : 'Reference search is not supported for this target.'
 
             if (targetEntityId == null) {
@@ -1240,7 +1257,7 @@ export default class MatlabNavigationSession {
             }
 
             // Prove symbolScope only when the reference engine actually classified a reference-search scope
-            const provedScope = detailed.target.kind !== 'none' ? legacyResult.symbolScope : undefined
+            const provedScope = detailed.target.kind !== 'none' ? analysis.symbolScope : undefined
             return {
                 status: 'unsupported',
                 targetEntityId,
@@ -1263,7 +1280,7 @@ export default class MatlabNavigationSession {
             entry: Readonly<FileIndexEntry>
             matches: Array<Omit<ReferenceSite, 'owner'>>
         }>()
-        const extraPartialReasons = new Set<string>()
+        let hasUnresolvedOwners = false
         for (const site of allMatchedSites) {
             if (!params.includeImports && site.source === 'import') continue
             const { uri, range } = site.location
@@ -1279,7 +1296,6 @@ export default class MatlabNavigationSession {
                 if (table.addSourceForUri(entry, uri) == null || entry == null) {
                     const missing = toCanonicalFileUri(uri)
                     failedFilesSet.add(missing)
-                    extraPartialReasons.add(`Omitted reference occurrence in "${missing}" because committed source evidence is unavailable.`)
                     continue
                 }
                 group = { entry, matches: [] }
@@ -1306,29 +1322,26 @@ export default class MatlabNavigationSession {
                 const owner = resolveOwner(match.range)
                 if (owner == null) {
                     failedFilesSet.add(revision.uri)
-                    extraPartialReasons.add(`Omitted reference occurrence in "${revision.uri}" because owner source evidence is unavailable.`)
                     continue
                 }
-                if (owner.kind === 'unresolved') extraPartialReasons.add(owner.reason)
+                if (owner.kind === 'unresolved') hasUnresolvedOwners = true
                 sites.push({ ...match, owner })
             }
         }
 
         const failedFiles = Array.from(failedFilesSet).sort()
         const skippedFiles = Array.from(skippedFilesSet).sort()
-        const isPartial =
-            legacyResult.status === 'partial' ||
-            missingReleaseEnv ||
-            failedFiles.length > 0 ||
-            skippedFiles.length > 0 ||
-            unresolvedCandidates.length > 0 ||
-            extraPartialReasons.size > 0
+        const coverageCauses: ReferenceCoverageCause[] = workspaceCoverageCauses(
+            failedFilesSet, skippedFilesSet, analysis.discoveryError, missingReleaseEnv
+        )
+        if (unresolvedCandidates.length > 0) coverageCauses.push('unresolved_candidates')
+        if (hasUnresolvedOwners) coverageCauses.push('unresolved_owners')
 
-        if (!isPartial) {
+        if (coverageCauses.length === 0) {
             return {
                 status: 'complete',
                 targetEntityId,
-                symbolScope: legacyResult.symbolScope,
+                symbolScope: analysis.symbolScope,
                 entities: table.buildEntities(),
                 files,
                 failedFiles: [],
@@ -1337,27 +1350,11 @@ export default class MatlabNavigationSession {
             }
         }
 
-        const reasonParts: string[] = []
-        if (legacyResult.reason != null && legacyResult.reason.trim().length > 0) {
-            reasonParts.push(legacyResult.reason)
-        }
-        if (missingReleaseEnv) {
-            reasonParts.push('Could not determine MATLAB release information from MVM; release-aware import precedence could not be verified as complete.')
-        }
-        for (const r of extraPartialReasons) {
-            if (!reasonParts.includes(r)) {
-                reasonParts.push(r)
-            }
-        }
-        const finalReason = reasonParts.length > 0
-            ? reasonParts.join(' ')
-            : 'Reference coverage is partial due to incomplete workspace or owner evidence.'
-
         return {
             status: 'partial',
             targetEntityId,
-            symbolScope: legacyResult.symbolScope,
-            reason: finalReason,
+            symbolScope: analysis.symbolScope,
+            coverageCauses: coverageCauses.sort(),
             entities: table.buildEntities(),
             files,
             failedFiles,
@@ -1500,22 +1497,33 @@ export default class MatlabNavigationSession {
             implDeps
         )
 
+        const failedFilesSet = new Set<string>(evalOutcome.failedFiles.map(u => toCanonicalFileUri(u)))
+        const skippedFilesSet = new Set<string>(evalOutcome.skippedFiles.map(u => toCanonicalFileUri(u)))
+        const unresolvedSuperclasses = [...evalOutcome.unresolvedSuperclasses]
+        const cycles = [...evalOutcome.cycles]
+
+        let unverifiedImplementation = (evalOutcome.unverifiedReasons?.length ?? 0) > 0
+        const collectCoverageCauses = (): ImplementationCoverageCause[] => {
+            const causes: ImplementationCoverageCause[] = workspaceCoverageCauses(
+                failedFilesSet, skippedFilesSet, evalOutcome.discoveryError, missingReleaseEnv
+            )
+            if (unresolvedSuperclasses.length > 0) causes.push('unresolved_superclasses')
+            if (cycles.length > 0) causes.push('inheritance_cycles')
+            if (unverifiedImplementation) causes.push('unverified_implementation')
+            return causes.sort()
+        }
+
         if (evalOutcome.target.kind === 'unresolved_external_class') {
-            const partialReason = (evalOutcome.reason != null && evalOutcome.reason.trim().length > 0)
-                ? evalOutcome.reason
-                : 'Implementation search is partial because external superclass metadata could not be resolved.'
-            const failedFiles = Array.from(new Set<string>(evalOutcome.failedFiles.map(u => toCanonicalFileUri(u)))).sort()
-            const skippedFiles = Array.from(new Set<string>(evalOutcome.skippedFiles.map(u => toCanonicalFileUri(u)))).sort()
             return {
                 status: 'partial',
-                reason: partialReason,
+                coverageCauses: collectCoverageCauses(),
                 implementationIds: [],
                 entities: [],
                 sources: [],
-                failedFiles,
-                skippedFiles,
-                unresolvedSuperclasses: [...evalOutcome.unresolvedSuperclasses],
-                cycles: [...evalOutcome.cycles]
+                failedFiles: Array.from(failedFilesSet).sort(),
+                skippedFiles: Array.from(skippedFilesSet).sort(),
+                unresolvedSuperclasses,
+                cycles
             }
         }
 
@@ -1555,11 +1563,6 @@ export default class MatlabNavigationSession {
                 throw new UnverifiedResultError(`Selected target at "${declUri}" could not be aligned with a unique physical symbol.`)
             }
         }
-
-        const failedFilesSet = new Set<string>(evalOutcome.failedFiles.map(u => toCanonicalFileUri(u)))
-        const skippedFilesSet = new Set<string>(evalOutcome.skippedFiles.map(u => toCanonicalFileUri(u)))
-        const unresolvedSuperclasses = [...evalOutcome.unresolvedSuperclasses]
-        const cycles = [...evalOutcome.cycles]
 
         // Unsupported exit path (targetless or target-verified)
         if (evalOutcome.status === 'unsupported') {
@@ -1603,7 +1606,6 @@ export default class MatlabNavigationSession {
         }
 
         // Materialize unique physical implementation symbols (never creating variable bindings)
-        const extraPartialReasons: string[] = []
         const matchedEntities: Array<{ readonly entity: Omit<SymbolNavigationEntity, 'id'>, readonly entry: Readonly<FileIndexEntry> }> = []
 
         for (const site of evalOutcome.sites) {
@@ -1611,7 +1613,7 @@ export default class MatlabNavigationSession {
             const siteEntry = tracker.getEntry(siteUri)
             if (siteEntry == null || buildCommittedSource(siteEntry, canonicalFileKey(siteUri)) == null) {
                 failedFilesSet.add(siteUri)
-                extraPartialReasons.push(`Omitted implementation in "${siteUri}" because committed source evidence is unavailable.`)
+                unverifiedImplementation = true
                 continue
             }
             const entity = materializeExactSymbolEntityForLocation(site.location, siteEntry, {
@@ -1619,7 +1621,7 @@ export default class MatlabNavigationSession {
                 allowSection: false
             })
             if (entity == null || entity.entityKind !== 'symbol') {
-                extraPartialReasons.push(`Omitted implementation in "${siteUri}" because no unique physical symbol matched the declared range.`)
+                unverifiedImplementation = true
                 continue
             }
             matchedEntities.push({ entity, entry: siteEntry })
@@ -1646,7 +1648,7 @@ export default class MatlabNavigationSession {
             const id = table.addEntity(item.entity, item.entry)
             if (id == null) {
                 failedFilesSet.add(item.entity.uri)
-                extraPartialReasons.push(`Omitted implementation in "${item.entity.uri}" because committed source evidence is unavailable.`)
+                unverifiedImplementation = true
                 continue
             }
             if (!seenImplIds.has(id)) {
@@ -1657,16 +1659,8 @@ export default class MatlabNavigationSession {
 
         const failedFiles = Array.from(failedFilesSet).sort()
         const skippedFiles = Array.from(skippedFilesSet).sort()
-        const isPartial =
-            evalOutcome.status === 'partial' ||
-            missingReleaseEnv ||
-            failedFiles.length > 0 ||
-            skippedFiles.length > 0 ||
-            unresolvedSuperclasses.length > 0 ||
-            cycles.length > 0 ||
-            extraPartialReasons.length > 0
-
-        if (!isPartial) {
+        const coverageCauses = collectCoverageCauses()
+        if (coverageCauses.length === 0) {
             return {
                 status: 'complete',
                 target: wireTarget,
@@ -1680,26 +1674,10 @@ export default class MatlabNavigationSession {
             }
         }
 
-        const reasonParts: string[] = []
-        if (evalOutcome.reason != null && evalOutcome.reason.trim().length > 0) {
-            reasonParts.push(evalOutcome.reason)
-        }
-        if (missingReleaseEnv) {
-            reasonParts.push('Could not determine MATLAB release information from MVM; release-aware import precedence could not be verified as complete.')
-        }
-        for (const r of extraPartialReasons) {
-            if (!reasonParts.includes(r)) {
-                reasonParts.push(r)
-            }
-        }
-        const finalReason = reasonParts.length > 0
-            ? reasonParts.join(' ')
-            : 'Implementation search is partial due to incomplete workspace or symbol evidence.'
-
         return {
             status: 'partial',
             target: wireTarget,
-            reason: finalReason,
+            coverageCauses,
             implementationIds,
             entities: table.buildEntities(),
             sources: table.buildSources(),
