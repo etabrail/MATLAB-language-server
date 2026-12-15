@@ -279,7 +279,7 @@ Before writing, Serena reserves the affected paths and rejects conflicts with op
 
 Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 16 in `tests/fixtures/matlab-source-revision-v16.json` and `tests/fixtures/matlab-navigation-v16.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 47 cases to pass with zero skips.
+The gate requires all 48 cases to pass with zero skips.
 
 1. Built-bundle stdio protocol handshake, routing, and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
 2. Real TypeScript catalog producer to Python adapter consumer contract (`test_runtime_matlab_real_catalog_producer_through_python_adapter`).
@@ -307,6 +307,6 @@ The gate requires all 47 cases to pass with zero skips.
 36. A symbol body requires the exact admitted URI and revision (`test_symbol_body_requires_exact_admitted_revision`).
 37. Grouped reference sites retain physical owners, snippet order and kind filters (`test_runtime_matlab_reference_files`).
 38-43. Struct shape coverage checks the unresolved candidate count at 39, 40, 41 and 80 candidates and the field limit at 500 and 501 nodes (`test_runtime_matlab_struct_shape_coverage`).
-44-47. Struct shape site contexts preserve all field ranges for 500 and 501 constructor fields, separate assignments and a helper excluded by project policy (`test_runtime_matlab_struct_shape_sites`).
+44-48. Struct shape sites retain exact UTF-16 ranges at the 500-field limit and when one field is omitted. Detailed answers retain 420 distinct assignments at the default character limit and 500 at a larger limit. A filtered helper leaves only admitted contexts (`test_runtime_matlab_struct_shape_sites`).
 
 Release or roll back the two builds together. There is no compatibility mode.

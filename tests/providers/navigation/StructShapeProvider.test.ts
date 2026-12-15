@@ -164,15 +164,18 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         })
     }
 
-    it('numbers contexts in field order and shares repeated reads across distinct lines', async () => {
+    it('shares identical reads but distinguishes a conditional read of the same expression', async () => {
         const h = createFieldAnalysisProviderHarness()
         const src = [
-            'function cfg = build()',
+            'function cfg = build(flag)',
             'cfg = struct();',
             'cfg.z = 1;',
             'cfg.a = 2;',
             'x = cfg.a;',
             'y = cfg.a;',
+            'if flag',
+            '    w = cfg.a;',
+            'end',
             'end'
         ].join('\n')
         const uri = h.addFile('/repo/build.m', src)
@@ -180,9 +183,11 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
         assert.strictEqual(result.status, 'complete')
         assert.deepStrictEqual(result.fields.a.producers.map(site => site.contextId), [0])
-        assert.deepStrictEqual(result.fields.a.readers.map(site => [site.contextId, site.range.start.line]), [[1, 4], [1, 5]])
-        assert.deepStrictEqual(result.fields.z.producers.map(site => site.contextId), [2])
-        assert.deepStrictEqual(result.siteContexts.map(context => context.syntaxKind), ['dotted_write', 'dotted_read', 'dotted_write'])
+        assert.deepStrictEqual(result.fields.a.readers.map(site => [site.contextId, site.range.start.line]), [[1, 4], [1, 5], [2, 7]])
+        assert.deepStrictEqual(result.fields.z.producers.map(site => site.contextId), [3])
+        assert.deepStrictEqual(result.siteContexts.map(context => context.syntaxKind), ['dotted_write', 'dotted_read', 'dotted_read', 'dotted_write'])
+        assert.strictEqual(result.siteContexts[1].conditional, false)
+        assert.deepStrictEqual(result.siteContexts[2], { ...result.siteContexts[1], conditional: true })
     })
 
     it('respects the requested shape depth and indicates truncation', async () => {
