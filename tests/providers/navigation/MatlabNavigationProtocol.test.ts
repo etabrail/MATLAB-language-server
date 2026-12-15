@@ -16,7 +16,7 @@ import ImplementationProvider from '../../../src/providers/navigation/Implementa
 import {
     parseImplementationsV7Params,
     parseOutgoingParams,
-    parseReferencesV6Params,
+    parseReferencesParams,
     parseFieldPathUsagesParams,
     parseStructShapeParams,
     parseSymbolQueryParams
@@ -34,7 +34,7 @@ describe('MatlabNavigationProtocol', () => {
         const uri = toCanonicalFileUri('/repo/main.m')
         const selector = { kind: 'namePath', segments: [{ name: 'main' }], matchMode: 'exact' }
         const source = { uri, lifecycleState: 'open', openVersion: 0, textUtf8Sha256: 'a'.repeat(64) }
-        const references = (params: object) => parseReferencesV6Params({
+        const references = (params: object) => parseReferencesParams({
             ...params, includeDeclaration: true, includeImports: false
         })
         for (const parse of [references, parseImplementationsV7Params, parseOutgoingParams]) {
@@ -52,7 +52,7 @@ describe('MatlabNavigationProtocol', () => {
             overloadIndex: 0, localSegments: [{ name: 'nested', overloadIndex: 1 }]
         }
         const target = { kind: 'name', source, selector }
-        const references = (params: object) => parseReferencesV6Params({
+        const references = (params: object) => parseReferencesParams({
             ...params, includeDeclaration: true, includeImports: false
         })
         for (const parse of [references, parseImplementationsV7Params, parseOutgoingParams]) {

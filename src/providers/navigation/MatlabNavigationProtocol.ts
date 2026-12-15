@@ -176,7 +176,7 @@ export interface DefinitionV6Params {
     readonly target: BoundPositionTarget
 }
 
-export interface ReferencesV6Params {
+export interface ReferencesParams {
     readonly target: BoundSymbolTarget
     readonly includeDeclaration: boolean
     readonly includeImports: boolean
@@ -276,7 +276,7 @@ export type DefinitionV6Result =
         readonly sources: readonly []
     }
 
-export type ReferenceOccurrenceOwnerV6 =
+export type ReferenceOwner =
     | {
         readonly kind: 'entity'
         readonly entityId: string
@@ -286,22 +286,25 @@ export type ReferenceOccurrenceOwnerV6 =
         readonly reason: string
     }
 
-export interface ReferenceOccurrenceV6 {
-    readonly uri: string
+export interface ReferenceSite {
     readonly range: Range
     readonly source: ReferenceMatchSource
     readonly isDeclaration: boolean
-    readonly owner: ReferenceOccurrenceOwnerV6
+    readonly owner: ReferenceOwner
 }
 
-export type ReferencesV6Result =
+export interface ReferenceFile {
+    readonly revision: NavigationSourceRecord
+    readonly sites: readonly ReferenceSite[]
+}
+
+export type ReferencesResult =
     | {
         readonly status: 'complete'
         readonly targetEntityId: string
         readonly symbolScope: ReferenceSymbolScope
         readonly entities: readonly NavigationEntity[]
-        readonly sources: readonly NavigationSourceRecord[]
-        readonly occurrences: readonly ReferenceOccurrenceV6[]
+        readonly files: readonly ReferenceFile[]
         readonly failedFiles: readonly []
         readonly skippedFiles: readonly []
         readonly unresolvedCandidates: readonly []
@@ -312,8 +315,7 @@ export type ReferencesV6Result =
         readonly symbolScope: ReferenceSymbolScope
         readonly reason: string
         readonly entities: readonly NavigationEntity[]
-        readonly sources: readonly NavigationSourceRecord[]
-        readonly occurrences: readonly ReferenceOccurrenceV6[]
+        readonly files: readonly ReferenceFile[]
         readonly failedFiles: readonly string[]
         readonly skippedFiles: readonly string[]
         readonly unresolvedCandidates: readonly UnresolvedCandidateInfo[]
@@ -322,8 +324,7 @@ export type ReferencesV6Result =
         readonly status: 'unsupported'
         readonly reason: string
         readonly entities: readonly []
-        readonly sources: readonly []
-        readonly occurrences: readonly []
+        readonly files: readonly []
         readonly failedFiles: readonly string[]
         readonly skippedFiles: readonly string[]
         readonly unresolvedCandidates: readonly UnresolvedCandidateInfo[]
@@ -334,8 +335,7 @@ export type ReferencesV6Result =
         readonly symbolScope?: ReferenceSymbolScope
         readonly reason: string
         readonly entities: readonly NavigationEntity[]
-        readonly sources: readonly NavigationSourceRecord[]
-        readonly occurrences: readonly []
+        readonly files: readonly [{ readonly revision: NavigationSourceRecord, readonly sites: readonly [] }]
         readonly failedFiles: readonly string[]
         readonly skippedFiles: readonly string[]
         readonly unresolvedCandidates: readonly UnresolvedCandidateInfo[]
@@ -744,7 +744,7 @@ export function parseStructShapeParams (raw: unknown): StructShapeParams {
     return { target, maxDepth: raw.maxDepth }
 }
 
-export function parseReferencesV6Params (raw: unknown): ReferencesV6Params {
+export function parseReferencesParams (raw: unknown): ReferencesParams {
     const method = 'matlab/referencesWithStatus'
     if (!isPlainObject(raw)) {
         invalidParams(method, 'expected parameter object with required keys "target", "includeDeclaration", and "includeImports".')

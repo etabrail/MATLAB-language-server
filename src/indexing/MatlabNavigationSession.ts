@@ -52,7 +52,6 @@ import {
     buildFileNavigationEntity,
     comparePositions,
     compareRanges,
-    computeFullAnalysisRange,
     flattenPhysicalSymbolTree,
     materializeExactSymbolEntityForLocation,
     NavigationEntityTableBuilder,
@@ -82,10 +81,11 @@ import {
     NavigationSourceRecord,
     OutgoingParams,
     OutgoingResult,
-    ReferenceOccurrenceOwnerV6,
-    ReferenceOccurrenceV6,
-    ReferencesV6Params,
-    ReferencesV6Result,
+    ReferenceFile,
+    ReferenceOwner,
+    ReferenceSite,
+    ReferencesParams,
+    ReferencesResult,
     SymbolNavigationEntity
 } from '../providers/navigation/MatlabNavigationProtocol'
 import { RequestType, reportTelemetry } from './SymbolSearchService'
@@ -872,11 +872,11 @@ export default class MatlabNavigationSession {
         return built.result
     }
 
-    async resolveReferencesV6 (
-        params: ReferencesV6Params,
+    async resolveReferences (
+        params: ReferencesParams,
         documentManager: TextDocuments<TextDocument>,
         options?: BoundAnalysisOptions
-    ): Promise<ReferencesV6Result> {
+    ): Promise<ReferencesResult> {
         return await this.runBoundAnalysis(params.target, documentManager, options, async guard => {
             await this.connect(guard, RequestType.References)
             return await this.runSingleReferencesAttempt(params, documentManager, guard)
@@ -1003,29 +1003,40 @@ export default class MatlabNavigationSession {
         }
     }
 
-    private resolvePhysicalOwnerForOccurrence (
-        occUri: string,
-        occRange: Range,
-        entry: Readonly<FileIndexEntry>
-    ): { kind: 'entity', entity: NavigationEntityWithoutId } | { kind: 'unresolved', reason: string } {
+    /** Prepare the committed file once. Each site can still have a different owner. */
+    private preparePhysicalOwners (
+        canonicalUri: string,
+        entry: Readonly<FileIndexEntry>,
+        table: NavigationEntityTableBuilder
+    ): (range: Range) => ReferenceOwner | null {
         if (entry.status !== 'ok' || entry.codeInfo == null || entry.normalizedSourceText == null) {
-            return { kind: 'unresolved', reason: 'Committed source or AST unavailable for owner attribution.' }
+            return () => ({ kind: 'unresolved', reason: 'Committed source or AST unavailable for owner attribution.' })
         }
-        if (entry.errorInfo != null && entry.errorInfo.trim().length > 0) {
-            return { kind: 'unresolved', reason: `File has parse errors: ${entry.errorInfo}` }
+        const errorInfo = entry.errorInfo
+        if (errorInfo != null && errorInfo.trim().length > 0) {
+            return () => ({ kind: 'unresolved', reason: `File has parse errors: ${errorInfo}` })
         }
 
-        const canonicalUri = toCanonicalFileUri(occUri)
-        const fullRange = computeFullAnalysisRange(entry.normalizedSourceText)
+        const file = buildFileNavigationEntity(canonicalUri, entry.normalizedSourceText)
+        const flattened = flattenPhysicalSymbolTree(entry.codeInfo, new SourceIndex(entry.normalizedSourceText))
+
+        // Resolve containment per site, but register each physical owner only once for this file.
+        type OwnerNode = typeof flattened[number] | null
+        const owners = new Map<OwnerNode, ReferenceOwner>()
+        const ownerFor = (node: OwnerNode): ReferenceOwner | null => {
+            const existing = owners.get(node)
+            if (existing != null) return existing
+
+            const entity = node == null ? file : buildEntityFromFlattenedNode(canonicalUri, node)
+            const entityId = table.addEntity(entity, entry)
+            if (entityId == null) return null
+            const owner: ReferenceOwner = { kind: 'entity', entityId }
+            owners.set(node, owner)
+            return owner
+        }
+
         const containsFullRange = (outer: Range, inner: Range): boolean =>
             comparePositions(outer.start, inner.start) <= 0 && comparePositions(inner.end, outer.end) <= 0
-
-        if (!containsFullRange(fullRange, occRange)) {
-            return { kind: 'unresolved', reason: 'Occurrence range is outside committed file bounds.' }
-        }
-
-        const sourceIndex = new SourceIndex(entry.normalizedSourceText)
-        const flattened = flattenPhysicalSymbolTree(entry.codeInfo, sourceIndex)
 
         const pickDeepest = <T extends { readonly leaf: { readonly symbol: { readonly range: Range } } }>(
             candidates: readonly T[]
@@ -1054,81 +1065,84 @@ export default class MatlabNavigationSession {
             return { status: 'unique', item: chosen }
         }
 
-        // Priority 1: Deepest enclosing callable (function, method, constructor)
-        const callables = flattened.filter(f =>
-            (
-                f.leaf.symbol.kind === SymbolKind.Function ||
-                f.leaf.symbol.kind === SymbolKind.Method ||
-                f.leaf.symbol.kind === SymbolKind.Constructor
-            ) && containsFullRange(f.leaf.symbol.range, occRange)
-        )
-        const bestCallable = pickDeepest(callables)
-        if (bestCallable.status === 'ambiguous') {
-            return { kind: 'unresolved', reason: 'Conflicting enclosing callable ranges for occurrence.' }
-        }
-        if (bestCallable.status === 'unique') {
-            return { kind: 'entity', entity: buildEntityFromFlattenedNode(canonicalUri, bestCallable.item) }
-        }
+        return occRange => {
+            if (!containsFullRange(file.range, occRange)) {
+                return { kind: 'unresolved', reason: 'Occurrence range is outside committed file bounds.' }
+            }
 
-        const enclosingClasses = flattened.filter(f =>
-            f.leaf.symbol.kind === SymbolKind.Class && containsFullRange(f.leaf.symbol.range, occRange)
-        )
-
-        // Priority 2: Explicit section for script-level code (never inside a callable or class)
-        if (enclosingClasses.length === 0) {
-            const sections = flattened.filter(f =>
-                f.leaf.symbol.kind === SymbolKind.Module && containsFullRange(f.leaf.symbol.range, occRange)
+            // Priority 1: Deepest enclosing callable (function, method, constructor)
+            const callables = flattened.filter(f =>
+                (
+                    f.leaf.symbol.kind === SymbolKind.Function ||
+                    f.leaf.symbol.kind === SymbolKind.Method ||
+                    f.leaf.symbol.kind === SymbolKind.Constructor
+                ) && containsFullRange(f.leaf.symbol.range, occRange)
             )
-            const bestSection = pickDeepest(sections)
-            if (bestSection.status === 'ambiguous') {
-                return { kind: 'unresolved', reason: 'Conflicting enclosing script section ranges for occurrence.' }
+            const bestCallable = pickDeepest(callables)
+            if (bestCallable.status === 'ambiguous') {
+                return { kind: 'unresolved', reason: 'Conflicting enclosing callable ranges for occurrence.' }
             }
-            if (bestSection.status === 'unique') {
-                return { kind: 'entity', entity: buildEntityFromFlattenedNode(canonicalUri, bestSection.item) }
+            if (bestCallable.status === 'unique') {
+                return ownerFor(bestCallable.item)
             }
-        }
 
-        // Priority 3: Enclosing class for class-level code outside a callable
-        const bestClass = pickDeepest(enclosingClasses)
-        if (bestClass.status === 'ambiguous') {
-            return { kind: 'unresolved', reason: 'Conflicting enclosing class ranges for occurrence.' }
-        }
-        if (bestClass.status === 'unique') {
-            return { kind: 'entity', entity: buildEntityFromFlattenedNode(canonicalUri, bestClass.item) }
-        }
+            const enclosingClasses = flattened.filter(f =>
+                f.leaf.symbol.kind === SymbolKind.Class && containsFullRange(f.leaf.symbol.range, occRange)
+            )
 
-        // Priority 4: Actual file ONLY for proven top-level code (reject partial boundary straddles)
-        const straddlesBoundary = flattened.some(f => {
-            const k = f.leaf.symbol.kind
-            if (
-                k !== SymbolKind.Function &&
-                k !== SymbolKind.Method &&
-                k !== SymbolKind.Constructor &&
-                k !== SymbolKind.Class &&
-                k !== SymbolKind.Module
-            ) {
-                return false
+            // Priority 2: Explicit section for script-level code (never inside a callable or class)
+            if (enclosingClasses.length === 0) {
+                const sections = flattened.filter(f =>
+                    f.leaf.symbol.kind === SymbolKind.Module && containsFullRange(f.leaf.symbol.range, occRange)
+                )
+                const bestSection = pickDeepest(sections)
+                if (bestSection.status === 'ambiguous') {
+                    return { kind: 'unresolved', reason: 'Conflicting enclosing script section ranges for occurrence.' }
+                }
+                if (bestSection.status === 'unique') {
+                    return ownerFor(bestSection.item)
+                }
             }
-            const r = f.leaf.symbol.range
-            const startIn = isPositionWithinRange(occRange.start, r)
-            const endIn = isPositionWithinRange(occRange.end, r)
-            return startIn !== endIn
-        })
-        if (straddlesBoundary) {
-            return { kind: 'unresolved', reason: 'Occurrence straddles enclosing symbol boundary.' }
-        }
 
-        return {
-            kind: 'entity',
-            entity: buildFileNavigationEntity(canonicalUri, entry.normalizedSourceText)
+            // Priority 3: Enclosing class for class-level code outside a callable
+            const bestClass = pickDeepest(enclosingClasses)
+            if (bestClass.status === 'ambiguous') {
+                return { kind: 'unresolved', reason: 'Conflicting enclosing class ranges for occurrence.' }
+            }
+            if (bestClass.status === 'unique') {
+                return ownerFor(bestClass.item)
+            }
+
+            // Priority 4: Actual file ONLY for proven top-level code (reject partial boundary straddles)
+            const straddlesBoundary = flattened.some(f => {
+                const k = f.leaf.symbol.kind
+                if (
+                    k !== SymbolKind.Function &&
+                    k !== SymbolKind.Method &&
+                    k !== SymbolKind.Constructor &&
+                    k !== SymbolKind.Class &&
+                    k !== SymbolKind.Module
+                ) {
+                    return false
+                }
+                const r = f.leaf.symbol.range
+                const startIn = isPositionWithinRange(occRange.start, r)
+                const endIn = isPositionWithinRange(occRange.end, r)
+                return startIn !== endIn
+            })
+            if (straddlesBoundary) {
+                return { kind: 'unresolved', reason: 'Occurrence straddles enclosing symbol boundary.' }
+            }
+
+            return ownerFor(null)
         }
     }
 
     private async runSingleReferencesAttempt (
-        params: ReferencesV6Params,
+        params: ReferencesParams,
         documentManager: TextDocuments<TextDocument>,
         guard: BoundAnalysisAttempt
-    ): Promise<ReferencesV6Result> {
+    ): Promise<ReferencesResult> {
         const workspaceIndexer = this.deps.workspaceIndexer
         const pathSynchronizer = this.deps.pathSynchronizer
         if (workspaceIndexer == null || pathSynchronizer == null) {
@@ -1218,8 +1232,7 @@ export default class MatlabNavigationSession {
                     status: 'unsupported',
                     reason: unsupReason,
                     entities: [],
-                    sources: [],
-                    occurrences: [],
+                    files: [],
                     failedFiles: Array.from(failedFilesSet).sort(),
                     skippedFiles: Array.from(skippedFilesSet).sort(),
                     unresolvedCandidates
@@ -1234,8 +1247,7 @@ export default class MatlabNavigationSession {
                 ...(provedScope != null ? { symbolScope: provedScope } : {}),
                 reason: unsupReason,
                 entities: table.buildEntities(),
-                sources: table.buildSources(),
-                occurrences: [],
+                files: [{ revision: table.buildSources()[0], sites: [] }],
                 failedFiles: Array.from(failedFilesSet).sort(),
                 skippedFiles: Array.from(skippedFilesSet).sort(),
                 unresolvedCandidates
@@ -1246,82 +1258,71 @@ export default class MatlabNavigationSession {
             throw new UnverifiedResultError('Selected reference target lacks verified declaration or committed source evidence.')
         }
 
-        // Materialize occurrences, filter includeDeclaration/includeImports, and assign physical owners
-        const occurrences: ReferenceOccurrenceV6[] = []
-        const extraPartialReasons: string[] = []
-
-        const sortedSites = [...allMatchedSites].sort((a, b) => {
-            const ua = toCanonicalFileUri(a.location.uri)
-            const ub = toCanonicalFileUri(b.location.uri)
-            if (ua !== ub) {
-                return ua < ub ? -1 : 1
-            }
-            const rc = compareRanges(a.location.range, b.location.range)
-            if (rc !== 0) {
-                return rc
-            }
-            return a.source < b.source ? -1 : (a.source > b.source ? 1 : 0)
-        })
-
-        for (const site of sortedSites) {
-            const occUri = toCanonicalFileUri(site.location.uri)
+        // Pin each retained file once, including sites supplied through URI aliases.
+        const groups = new Map<string, {
+            entry: Readonly<FileIndexEntry>
+            matches: Array<Omit<ReferenceSite, 'owner'>>
+        }>()
+        const extraPartialReasons = new Set<string>()
+        for (const site of allMatchedSites) {
+            if (!params.includeImports && site.source === 'import') continue
+            const { uri, range } = site.location
+            const key = canonicalFileKey(uri)
             const isDeclaration = targetDeclarations.some(decl =>
-                canonicalFileKey(decl.uri) === canonicalFileKey(occUri) &&
-                areRangesEqual(decl.range, site.location.range)
+                canonicalFileKey(decl.uri) === key && areRangesEqual(decl.range, range)
             )
+            if (!params.includeDeclaration && isDeclaration) continue
 
-            if (!params.includeDeclaration && isDeclaration) {
-                continue
-            }
-            if (!params.includeImports && site.source === 'import') {
-                continue
-            }
-
-            const occEntry = tracker.getEntry(occUri)
-            const source = table.addSourceForUri(occEntry, occUri)
-            if (source == null || occEntry == null) {
-                // Missing source evidence for an occurrence -> omit occurrence, record failedFile, mark partial
-                failedFilesSet.add(occUri)
-                extraPartialReasons.push(`Omitted reference occurrence in "${occUri}" because committed source evidence is unavailable.`)
-                continue
-            }
-
-            const ownerResolution = this.resolvePhysicalOwnerForOccurrence(source.uri, site.location.range, occEntry)
-            let owner: ReferenceOccurrenceOwnerV6
-            if (ownerResolution.kind === 'entity') {
-                const ownerId = table.addEntity(ownerResolution.entity, occEntry)
-                if (ownerId == null) {
-                    failedFilesSet.add(occUri)
-                    extraPartialReasons.push(`Omitted reference occurrence in "${occUri}" because owner source evidence is unavailable.`)
+            let group = groups.get(key)
+            if (group == null) {
+                const entry = tracker.getEntry(uri)
+                if (table.addSourceForUri(entry, uri) == null || entry == null) {
+                    const missing = toCanonicalFileUri(uri)
+                    failedFilesSet.add(missing)
+                    extraPartialReasons.add(`Omitted reference occurrence in "${missing}" because committed source evidence is unavailable.`)
                     continue
                 }
-                owner = { kind: 'entity', entityId: ownerId }
-            } else {
-                // Keep verified occurrence with explicit unresolved owner and mark coverage partial
-                owner = { kind: 'unresolved', reason: ownerResolution.reason }
-                extraPartialReasons.push(ownerResolution.reason)
+                group = { entry, matches: [] }
+                groups.set(key, group)
             }
+            group.matches.push({ range, source: site.source, isDeclaration })
+        }
 
-            occurrences.push({
-                uri: source.uri,
-                range: site.location.range,
-                source: site.source,
-                isDeclaration,
-                owner
+        // The table orders groups by indexed URI and includes the target even without sites.
+        const files: ReferenceFile[] = []
+        for (const revision of table.buildSources()) {
+            const sites: ReferenceSite[] = []
+            files.push({ revision, sites })
+            const group = groups.get(canonicalFileKey(revision.uri))
+            if (group == null) continue
+
+            const resolveOwner = this.preparePhysicalOwners(revision.uri, group.entry, table)
+            group.matches.sort((a, b) => {
+                const order = compareRanges(a.range, b.range)
+                if (order !== 0) return order
+                return a.source < b.source ? -1 : (a.source > b.source ? 1 : 0)
             })
+            for (const match of group.matches) {
+                const owner = resolveOwner(match.range)
+                if (owner == null) {
+                    failedFilesSet.add(revision.uri)
+                    extraPartialReasons.add(`Omitted reference occurrence in "${revision.uri}" because owner source evidence is unavailable.`)
+                    continue
+                }
+                if (owner.kind === 'unresolved') extraPartialReasons.add(owner.reason)
+                sites.push({ ...match, owner })
+            }
         }
 
         const failedFiles = Array.from(failedFilesSet).sort()
         const skippedFiles = Array.from(skippedFilesSet).sort()
-        const hasUnresolvedOwner = occurrences.some(o => o.owner.kind === 'unresolved')
         const isPartial =
             legacyResult.status === 'partial' ||
             missingReleaseEnv ||
             failedFiles.length > 0 ||
             skippedFiles.length > 0 ||
             unresolvedCandidates.length > 0 ||
-            hasUnresolvedOwner ||
-            extraPartialReasons.length > 0
+            extraPartialReasons.size > 0
 
         if (!isPartial) {
             return {
@@ -1329,8 +1330,7 @@ export default class MatlabNavigationSession {
                 targetEntityId,
                 symbolScope: legacyResult.symbolScope,
                 entities: table.buildEntities(),
-                sources: table.buildSources(),
-                occurrences,
+                files,
                 failedFiles: [],
                 skippedFiles: [],
                 unresolvedCandidates: []
@@ -1359,8 +1359,7 @@ export default class MatlabNavigationSession {
             symbolScope: legacyResult.symbolScope,
             reason: finalReason,
             entities: table.buildEntities(),
-            sources: table.buildSources(),
-            occurrences,
+            files,
             failedFiles,
             skippedFiles,
             unresolvedCandidates

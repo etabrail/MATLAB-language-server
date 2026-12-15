@@ -46,8 +46,8 @@ import {
     DefinitionV6Result,
     OutgoingResult,
     parseOutgoingParams,
-    parseReferencesV6Params,
-    ReferencesV6Result
+    parseReferencesParams,
+    ReferencesResult
 } from './MatlabNavigationProtocol'
 import MatlabNavigationSession, { BoundAnalysisOptions } from '../../indexing/MatlabNavigationSession'
 
@@ -130,15 +130,15 @@ class NavigationSupportProvider {
 
     /**
      * Handles custom `matlab/referencesWithStatus` requests returning
-     * occurrences, physical owners, target entity, and committed source evidence.
+     * reference sites grouped by committed revision and their physical owners.
      */
     async handleReferencesWithStatusRequest (
         rawParams: unknown,
         documentManager: TextDocuments<TextDocument>,
         options?: BoundAnalysisOptions
-    ): Promise<ReferencesV6Result> {
-        const params = parseReferencesV6Params(rawParams)
-        return await this.navigationSession.resolveReferencesV6(params, documentManager, options)
+    ): Promise<ReferencesResult> {
+        const params = parseReferencesParams(rawParams)
+        return await this.navigationSession.resolveReferences(params, documentManager, options)
     }
 
     /**

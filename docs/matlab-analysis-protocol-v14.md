@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v13
+# MATLAB Analysis Protocol v14
 
 ## Overview
 
@@ -8,13 +8,13 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 13
+      "version": 14
     }
   }
 }
 ```
 
-Serena and the server accept only the exact version 13 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
+Serena and the server accept only the exact version 14 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
 Install both repositories as a matched pair. The server provides no translation, aliases or downgrade path. Standard LSP rename is independent of custom mutation planning.
 
@@ -168,11 +168,31 @@ The server takes the revision, normalized text and parse data from the same comm
 
 Serena checks the source table against all returned locations before it filters paths. It reads only admitted sources. For each admitted source, it verifies the revision and checks the UTF-16 ranges against that text. Endpoints beyond a line or within a surrogate pair are invalid. Local source drift during verification raises `StaleSymbolSourceError`. Serena extracts requested snippets from the verified text. A later file change cannot substitute a different line in the result.
 
-### `matlab/definitionWithStatus` and `matlab/referencesWithStatus`
+### `matlab/definitionWithStatus`
 
-- **Authoritative entity and source tables:** Responses return closed-key `entities` (`symbol`, `binding`, `file`, `section`) and `sources` tables with 1-to-1 closure against every returned `declarationIds` / `targetEntityId` / `occurrences` / local ambiguity candidate.
-  - `matlab/definitionWithStatus` returns an ordered, non-empty `declarationIds` array (retaining multiple valid writes/definitions while putting the server-selected primary entity first, preferring concrete `@Class/method.m` implementations over linked prototypes).
-  - `matlab/referencesWithStatus` returns `targetEntityId`, `symbolScope`, and `occurrences` carrying `{ uri, range, source, isDeclaration, owner }`, where `owner` is chosen in priority order (deepest enclosing callable -> explicit script section -> enclosing class -> actual file for proven top-level code) or emitted explicitly as `{ kind: "unresolved", reason }` (making coverage `partial`, never inventing a synthetic file owner).
+The `entities` table contains exactly the local declarations or local ambiguity candidates. Each entity is a symbol, binding, file or section. The `sources` table identifies the revision of each distinct entity file. For a resolved definition, `declarationIds` lists all valid declarations in order. The primary entity comes first. A concrete `@Class/method.m` implementation takes precedence over its linked prototype.
+
+### `matlab/referencesWithStatus`
+
+The response has `status`, `entities`, `files`, `failedFiles`, `skippedFiles` and `unresolvedCandidates`. Each status determines the remaining fields.
+
+| Status | Target and scope | Coverage |
+| --- | --- | --- |
+| `complete` | Require `targetEntityId` and `symbolScope`. | All owners are resolved. The three diagnostic arrays are empty. Omit `reason`. |
+| `partial` | Require `targetEntityId` and `symbolScope`. | Retain verified sites and give a nonempty `reason`. |
+| `unsupported` with a verified target | Require `targetEntityId`. Include `symbolScope` only if known. | Give a nonempty `reason`. Return only the target entity and its file with empty `sites`. |
+| `unsupported` without a verified target | Omit `targetEntityId` and `symbolScope`. | Give a nonempty `reason`. Return empty `files` and `entities`. |
+
+Each element of `files` has exactly two fields. `revision` is the open or closed source record described above. `sites` is an array of references in that revision. Include one group per canonical file, ordered by indexed URI. Include the target entity's file even when declaration filtering leaves it empty. Each other group must contain at least one site. Files mentioned only in diagnostics do not get a group.
+
+A site has exactly `range`, `source`, `isDeclaration` and `owner`. It inherits its URI from `revision`. The range uses UTF-16 coordinates. The `source` field identifies the match type, such as `identifier` or `import`. The `isDeclaration` field is a boolean. Order sites by start position, end position and match type.
+
+- A resolved owner has the form `{ kind: "entity", entityId }`. The entity must have the exact URI of the group's revision. The entity table contains exactly the target and resolved owners, with one record per ID.
+- An unresolved owner has the form `{ kind: "unresolved", reason }`. Keep the site and report partial coverage. The reason must be nonempty.
+
+For owner attribution, prepare one physical symbol tree per file with retained sites in each attempt. Resolve each range independently. Sites with the same physical owner share one entity ID. Prefer the deepest enclosing callable. For script code, use the enclosing explicit section when present. For class-level code, use the enclosing class. Use the file only for proven top-level code. Discard prepared trees before retrying.
+
+Serena checks all revisions and owner links before workspace filtering. A rejected target stops the request. Dropped sites retain individual diagnostic entries. Kind filters affect confirmed references only. When preparing snippets, Serena verifies each retained snapshot once per request. It extracts all windows for that snapshot from the same verified text and returns them in reference order. A change before verification raises `StaleSymbolSourceError`. A later change cannot replace text in the result. Each new request verifies its snapshots again.
 
 ### `matlab/resolveImplementations`
 
@@ -227,9 +247,9 @@ Before writing, Serena reserves the affected paths and rejects conflicts with op
 
 ## Paired Release Verification
 
-Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 13 in `tests/fixtures/matlab-source-revision-v13.json` and `tests/fixtures/matlab-navigation-v13.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
+Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 14 in `tests/fixtures/matlab-source-revision-v14.json` and `tests/fixtures/matlab-navigation-v14.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 36 cases to pass with zero skips.
+The gate requires all 37 cases to pass with zero skips.
 
 1. Built-bundle stdio protocol handshake, routing, and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
 2. Real TypeScript catalog producer to Python adapter consumer contract (`test_runtime_matlab_real_catalog_producer_through_python_adapter`).
@@ -255,5 +275,6 @@ The gate requires all 36 cases to pass with zero skips.
 34. Snippets use the verified field result even if the file changes before rendering (`test_runtime_matlab_verified_field_snippets`).
 35. The client rejects duplicate file identities for either symbol order, even for metadata-only queries (`test_symbol_query_rejects_duplicate_file_identities`).
 36. A symbol body requires the exact admitted URI and revision (`test_symbol_body_requires_exact_admitted_revision`).
+37. Grouped reference sites retain physical owners, snippet order and kind filters (`test_runtime_matlab_reference_files`).
 
 Release or roll back the two builds together. There is no compatibility mode.

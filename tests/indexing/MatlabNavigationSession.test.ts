@@ -29,7 +29,7 @@ import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../src/lifecycle/PathSynchronizer'
 import NotificationService from '../../src/notifications/NotificationService'
 import DefinitionProvider from '../../src/providers/navigation/DefinitionProvider'
-import { DefinitionV6Params, ImplementationsV7Params, NavigationSourceRecord, OutgoingParams, ReferencesV6Params } from '../../src/providers/navigation/MatlabNavigationProtocol'
+import { DefinitionV6Params, ImplementationsV7Params, NavigationSourceRecord, OutgoingParams, ReferencesParams } from '../../src/providers/navigation/MatlabNavigationProtocol'
 import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
 import { RenameEnvironmentProvider } from '../../src/refactoring/MatlabRenameEnvironmentService'
 import { canonicalFileKey, isPathWithinFolder, toCanonicalFileUri, tryGetNormalizedFsPath } from '../../src/utils/CanonicalUriUtils'
@@ -522,7 +522,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             return
         }
 
-        const result = await h.session.resolveReferencesV6({
+        const result = await h.session.resolveReferences({
             target: {
                 kind: 'name',
                 source: sourceFor(h, alias),
@@ -531,10 +531,10 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             includeDeclaration: true,
             includeImports: false
         }, h.documentManager)
-        assert.strictEqual(result.status, 'complete')
-        assert.deepStrictEqual(result.sources, [sourceFor(h, uri)])
+        assert.ok(result.status === 'complete')
+        assert.deepStrictEqual(result.files.map(file => file.revision), [sourceFor(h, uri)])
         assert.deepStrictEqual(result.entities.map(entity => entity.uri), [uri])
-        assert.deepStrictEqual(result.occurrences.map(occurrence => occurrence.uri), [uri])
+        assert.deepStrictEqual(result.files[0].sites.map(site => site.isDeclaration), [true])
     })
 
     it('pins one revision per file across aliases and repeated navigation locations', () => {
@@ -652,7 +652,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     case 'definition': return await h.session.resolveDefinitionV6({ target }, h.documentManager)
                     case 'implementations': return await h.session.resolveImplementationsV7({ target }, h.documentManager)
                     case 'outgoing calls': return await h.session.resolveOutgoingCalls({ target: { kind: 'script', source } }, h.documentManager)
-                    default: return await h.session.resolveReferencesV6({
+                    default: return await h.session.resolveReferences({
                         target: operation === 'references'
                             ? target
                             : { kind: 'name', source, selector: { kind: 'namePath', segments: [{ name: 'caller' }], matchMode: 'exact' } },
@@ -675,7 +675,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             h.seedClosed(uri, text.replace('+ 1', '+ 2'))
             h.seedClosed(uri, text)
         })
-        await assert.rejects(h.session.resolveReferencesV6({
+        await assert.rejects(h.session.resolveReferences({
             target: { kind: 'name', source: sourceFor(h, uri), selector: { kind: 'namePath', segments: [{ name: 'target' }], matchMode: 'exact' } },
             includeDeclaration: true,
             includeImports: false
@@ -738,7 +738,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 h.seedOpen(uri, text, 2)
             }
         })
-        await assert.rejects(h.session.resolveReferencesV6({
+        await assert.rejects(h.session.resolveReferences({
             target: { kind: 'position', source, position: Position.create(1, 10) },
             includeDeclaration: false,
             includeImports: false
@@ -839,7 +839,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             return await origFlush(docs)
         }
 
-        const refParams: ReferencesV6Params = {
+        const refParams: ReferencesParams = {
             target: {
                 kind: 'name',
                 source: sourceFor(h, clsUri),
@@ -850,7 +850,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         }
 
         await assert.rejects(
-            async () => await h.session.resolveReferencesV6(refParams, h.documentManager),
+            async () => await h.session.resolveReferences(refParams, h.documentManager),
             (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
         )
         assert.strictEqual(flushCalls, 1)
@@ -950,12 +950,12 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
     })
 
     it('N22: preserves exact hashes and UTF-16 coordinates for BOM, CRLF, bare CR, and astral/non-BMP vectors', async () => {
-        const vecPath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v13.json')
+        const vecPath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v14.json')
         const vecData = JSON.parse(fs.readFileSync(vecPath, 'utf8')) as {
             protocolVersion: number
             vectors: Record<string, { rawBytesBase64?: string, rawByteSha256?: string, text?: string, textUtf8Sha256?: string }>
         }
-        assert.strictEqual(vecData.protocolVersion, 13)
+        assert.strictEqual(vecData.protocolVersion, 14)
 
         const h = createHarness(true)
         const callerUri = toCanonicalFileUri('file:///ws/caller.m')
@@ -999,7 +999,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         h.setIndexHook(() => ({ status: 'error' }))
         h.fileInfoIndex.markFileFailed(brokenUri, 'Syntax error during parse')
 
-        const params: ReferencesV6Params = {
+        const params: ReferencesParams = {
             target: {
                 kind: 'name',
                 source: sourceFor(h, brokenUri),
@@ -1010,7 +1010,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         }
 
         await assert.rejects(
-            async () => await h.session.resolveReferencesV6(params, h.documentManager),
+            async () => await h.session.resolveReferences(params, h.documentManager),
             (err: unknown) => {
                 if (!(err instanceof ResponseError) || err.code !== LSPErrorCodes.RequestFailed) {
                     return false
@@ -1062,6 +1062,46 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         assert.strictEqual(errCalls, 1, 'Non-retryable PathResolver error must not consume a consistency retry')
     })
 
+    it('groups reference sites by indexed revision and preserves each physical owner', async () => {
+        const h = createHarness()
+        const target = toCanonicalFileUri('file:///ws/target.m')
+        const caller = toCanonicalFileUri('file:///ws/caller.m')
+        const script = toCanonicalFileUri('file:///ws/run_demo.m')
+        h.seedClosed(target, 'function y = target(x)\n    y = x + 1;\nend\n')
+        h.seedClosed(script, 'first = target(1);\n%% Analysis\nsecond = target(2);\n')
+        h.seedOpen(caller, 'function z = caller(a)\n    a = target(a);\n    z = target(a);\nend\n', 0)
+        h.pathMap.set('target', target)
+
+        const result = await h.session.resolveReferences({
+            target: {
+                kind: 'name',
+                source: sourceFor(h, target),
+                selector: { kind: 'namePath', segments: [{ name: 'target' }], matchMode: 'exact' }
+            },
+            includeDeclaration: false,
+            includeImports: false
+        }, h.documentManager)
+
+        assert.ok(result.status === 'complete')
+        assert.deepStrictEqual(result.files.map(file => file.revision), [caller, script, target].map(uri => sourceFor(h, uri)))
+        const owners = new Map(result.entities.map(entity => [entity.id, entity]))
+        const [callerFile, scriptFile, targetFile] = result.files
+        assert.deepStrictEqual(targetFile.sites, [])
+        const callerId = result.entities.find(entity => entity.uri === caller)?.id
+        assert.ok(callerId != null)
+        assert.deepStrictEqual(callerFile.sites, [1, 2].map(line => ({
+            range: Range.create(line, 8, line, 14),
+            source: 'identifier',
+            isDeclaration: false,
+            owner: { kind: 'entity', entityId: callerId }
+        })))
+        assert.deepStrictEqual(scriptFile.sites.map(({ range, owner }) => {
+            assert.ok(owner.kind === 'entity')
+            const entity = owners.get(owner.entityId)
+            return [range.start.line, entity?.uri, entity?.entityKind]
+        }), [[0, script, 'file'], [2, script, 'section']])
+    })
+
     it('cold-start pathEpoch 0 -> 1 inside ensurePathReady succeeds on attempt 1 for matlab/referencesWithStatus', async () => {
         const h = createHarness(true)
         const targetUri = toCanonicalFileUri('file:///ws/target.m')
@@ -1079,7 +1119,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             return undefined
         })
 
-        const params: ReferencesV6Params = {
+        const params: ReferencesParams = {
             target: {
                 kind: 'name',
                 source: sourceFor(h, targetUri),
@@ -1089,9 +1129,9 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             includeImports: false
         }
 
-        const res = await h.session.resolveReferencesV6(params, h.documentManager)
+        const res = await h.session.resolveReferences(params, h.documentManager)
         assert.strictEqual(res.status, 'complete')
-        assert.strictEqual(res.occurrences.length, 1)
+        assert.deepStrictEqual(res.files.map(file => file.sites.length), [1, 0])
         assert.strictEqual(h.getResolveCalls(), 1, 'Cold-start ensurePathReady 0 -> 1 must not self-invalidate attempt 1')
     })
 
@@ -1111,7 +1151,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             }
         })
 
-        const params: ReferencesV6Params = {
+        const params: ReferencesParams = {
             target: {
                 kind: 'name',
                 source: sourceFor(h, targetUri),
@@ -1121,7 +1161,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             includeImports: false
         }
 
-        await assert.rejects(h.session.resolveReferencesV6(params, h.documentManager),
+        await assert.rejects(h.session.resolveReferences(params, h.documentManager),
             (error: unknown) => error instanceof ResponseError && error.code === LSPErrorCodes.ContentModified)
     })
 
@@ -1236,7 +1276,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         h.pathMap.set('Holder', clsUri)
 
         // Opaque dotted segment `get.Prop` selects the getter method cleanly (classified unsupported for cross-file refs, but target-verified!)
-        const params: ReferencesV6Params = {
+        const params: ReferencesParams = {
             target: {
                 kind: 'name',
                 source: sourceFor(h, clsUri),
@@ -1249,17 +1289,18 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             includeDeclaration: false,
             includeImports: false
         }
-        const res = await h.session.resolveReferencesV6(params, h.documentManager)
+        const res = await h.session.resolveReferences(params, h.documentManager)
         assert.strictEqual(res.status, 'unsupported')
         assert.ok('targetEntityId' in res && res.targetEntityId != null, 'Opaque dotted method must be selected and returned as targetEntityId')
         const targetEnt = res.entities.find(e => e.id === res.targetEntityId)!
         assert.strictEqual(targetEnt.name, 'get.Prop')
+        assert.deepStrictEqual(res.files, [{ revision: sourceFor(h, clsUri), sites: [] }])
 
         // Duplicate top-level sections disambiguated strictly by overloadIndex
         const secUri = toCanonicalFileUri('file:///ws/sections.m')
         const secSrc = '%% Setup\nx = 1;\n%% Setup\ny = 2;\n'
         h.seedClosed(secUri, secSrc)
-        const dupParamsNoIdx: ReferencesV6Params = {
+        const dupParamsNoIdx: ReferencesParams = {
             target: {
                 kind: 'name',
                 source: sourceFor(h, secUri),
@@ -1269,10 +1310,10 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             includeImports: false
         }
         await assert.rejects(
-            async () => await h.session.resolveReferencesV6(dupParamsNoIdx, h.documentManager),
+            async () => await h.session.resolveReferences(dupParamsNoIdx, h.documentManager),
             (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.RequestFailed && (err.data as { reason?: string })?.reason === 'target_ambiguous'
         )
-        const dupParamsWithIdx: ReferencesV6Params = {
+        const dupParamsWithIdx: ReferencesParams = {
             target: {
                 kind: 'name',
                 source: sourceFor(h, secUri),
@@ -1281,7 +1322,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             includeDeclaration: false,
             includeImports: false
         }
-        const secRes = await h.session.resolveReferencesV6(dupParamsWithIdx, h.documentManager)
+        const secRes = await h.session.resolveReferences(dupParamsWithIdx, h.documentManager)
         assert.ok(secRes.status === 'complete')
         assert.ok(secRes.targetEntityId != null)
         const secEnt = secRes.entities.find(e => e.id === secRes.targetEntityId)!
@@ -2909,7 +2950,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     }
                 }
             }
-            assert.strictEqual(fixture.protocolVersion, 13)
+            assert.strictEqual(fixture.protocolVersion, 14)
             const { outgoing_scripts: scripts, outgoing_sites: sites, outgoing_races: races } = fixture.fixtures
 
             // 1. Shared outgoing_scripts (first_column + bare_name)

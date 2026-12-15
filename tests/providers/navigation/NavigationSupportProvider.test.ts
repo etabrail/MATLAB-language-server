@@ -107,7 +107,7 @@ function createReferenceParams (includeDeclaration?: boolean): ReferenceParams {
     }
 }
 
-function createV6ReferenceParams (
+function createBoundReferenceParams (
     uri: string,
     text: string,
     version: number,
@@ -408,12 +408,12 @@ describe('NavigationSupportProvider', () => {
 
         it('returns structured tri-state status from handleReferencesWithStatusRequest and preserves empty [] for definition when MATLAB is unavailable', async () => {
             const withStatus = await provider.handleReferencesWithStatusRequest(
-                createV6ReferenceParams(URI, OPEN_DOC_TEXT, 1, Position.create(0, 10), true),
+                createBoundReferenceParams(URI, OPEN_DOC_TEXT, 1, Position.create(0, 10), true),
                 documentManager
             )
-            assert.strictEqual(withStatus.status, 'complete')
+            assert.ok(withStatus.status === 'complete')
             assert.strictEqual(withStatus.symbolScope, 'workspace')
-            assert.strictEqual(withStatus.occurrences.length, 2)
+            assert.deepStrictEqual(withStatus.files.map(file => file.sites.length), [2])
 
             // When MATLAB is unavailable: definitions return [], references throw ResponseError
             ;(matlabLifecycleManager.getMatlabConnection as sinon.SinonStub).resolves(null)
@@ -426,7 +426,7 @@ describe('NavigationSupportProvider', () => {
             await assert.rejects(
                 async () => {
                     await provider.handleReferencesWithStatusRequest(
-                        createV6ReferenceParams(URI, OPEN_DOC_TEXT, 1, Position.create(0, 10), true),
+                        createBoundReferenceParams(URI, OPEN_DOC_TEXT, 1, Position.create(0, 10), true),
                         documentManager
                     )
                 },
@@ -466,7 +466,7 @@ describe('NavigationSupportProvider', () => {
             await assert.rejects(
                 async () => {
                     await provider.handleReferencesWithStatusRequest(
-                        createV6ReferenceParams(URI, OPEN_DOC_TEXT, 1, Position.create(0, 10), true),
+                        createBoundReferenceParams(URI, OPEN_DOC_TEXT, 1, Position.create(0, 10), true),
                         documentManager
                     )
                 },
@@ -481,7 +481,7 @@ describe('NavigationSupportProvider', () => {
             await assert.rejects(
                 async () => {
                     await provider.handleReferencesWithStatusRequest(
-                        createV6ReferenceParams(URI, OPEN_DOC_TEXT, 1, Position.create(0, 10), true),
+                        createBoundReferenceParams(URI, OPEN_DOC_TEXT, 1, Position.create(0, 10), true),
                         documentManager
                     )
                 },
@@ -604,21 +604,21 @@ describe('NavigationSupportProvider', () => {
 
             // On R2019a, `import pkg.*` beats file-local `f`, so `caller.m:2` IS returned
             const r19aRefs = await releaseAwareProvider.handleReferencesWithStatusRequest(
-                createV6ReferenceParams(pkgFUri, pkgFSrc, 1, Position.create(0, 13), false, false),
+                createBoundReferenceParams(pkgFUri, pkgFSrc, 1, Position.create(0, 13), false, false),
                 documentManager
             )
             assert.strictEqual(r19aRefs.status, 'complete')
-            assert.strictEqual(r19aRefs.occurrences.length, 1)
-            assert.strictEqual(canonicalFileKey(r19aRefs.occurrences[0].uri), canonicalFileKey(callerUri))
-            assert.strictEqual(r19aRefs.occurrences[0].range.start.line, 2)
+            assert.deepStrictEqual(r19aRefs.files.filter(file => file.sites.length > 0).map(file => [
+                canonicalFileKey(file.revision.uri), file.sites.map(site => site.range.start.line)
+            ]), [[canonicalFileKey(callerUri), [2]]])
 
             // When release metadata is unavailable, status MUST downgrade from `complete` to `partial`
             currentEnv = null
             const missingEnvRefs = await releaseAwareProvider.handleReferencesWithStatusRequest(
-                createV6ReferenceParams(pkgFUri, pkgFSrc, 1, Position.create(0, 13), true, true),
+                createBoundReferenceParams(pkgFUri, pkgFSrc, 1, Position.create(0, 13), true, true),
                 documentManager
             )
-            assert.strictEqual(missingEnvRefs.status, 'partial')
+            assert.ok(missingEnvRefs.status === 'partial')
             assert.match(missingEnvRefs.reason ?? '', /release/i)
         })
 
