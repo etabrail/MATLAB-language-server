@@ -23,7 +23,6 @@ import {
 import { TextDocument } from 'vscode-languageserver-textdocument'
 
 import FileInfoIndex from '../../src/indexing/FileInfoIndex'
-import { FieldPathUsagesWithStatusResult } from '../../src/indexing/FieldPathEngine'
 import { WorkspaceIndexState } from '../../src/indexing/WorkspaceIndexer'
 import ConfigurationManager, { Settings } from '../../src/lifecycle/ConfigurationManager'
 import { MATLAB_ANALYSIS_PROTOCOL_KEY, MatlabAnalysisProtocolSession } from '../../src/lifecycle/MatlabAnalysisProtocol'
@@ -34,7 +33,7 @@ import {
     FieldPathWorkspaceIndexer
 } from '../../src/providers/navigation/FieldPathProvider'
 import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
-import { StructShapeWithStatusResult } from '../../src/providers/navigation/StructShapeResponse'
+import type { FieldPathUsagesWithStatusResult, StructShapeWithStatusResult } from '../../src/providers/navigation/FieldAnalysisResponseEncoder'
 import {
     canonicalFileKey,
     toCanonicalFileUri,

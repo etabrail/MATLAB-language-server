@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v20
+# MATLAB Analysis Protocol v21
 
 ## Overview
 
@@ -8,13 +8,13 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 20
+      "version": 21
     }
   }
 }
 ```
 
-Serena and the server accept only the exact version 20 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
+Serena and the server accept only the exact version 21 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
 Install both repositories as a matched pair. The server provides no translation, aliases or downgrade path. Standard LSP rename is independent of custom mutation planning.
 
@@ -50,7 +50,7 @@ Strict invariants enforced by both endpoints:
 
 ## Source identity and revisions
 
-Each response has at most one source record per canonical file. Check this rule even when two digests match or the caller requests only metadata. Multiple locations can share one record. Their URI strings must match that record exactly. The same file URI rules apply to request scopes and source records.
+Each response has at most one source record per canonical file. Check this rule even when two digests match or the caller requests only metadata. Multiple locations can share one record. When a location carries a URI, the string must match that record exactly. Field results reference the record by index. The same file URI rules apply to request scopes and source records.
 
 The server derives the record from the same committed index entry as the parse. The requested file key, entry key, entry URI and parse URI must identify the same file. If the server cannot prove this, it must not publish a revision for that parse.
 
@@ -158,12 +158,12 @@ Both methods require workspace indexing. They use the same source checks and a w
 Each response has one of two closed forms, selected by `outcome`.
 
 - `unsupported` has exactly `outcome`, a nonempty `reason`, `failedFiles` and `skippedFiles`. Serena uses the requested depth for an unsupported shape.
-- `analyzed` has `outcome`, `workspaceScope` set to `closed_world_indexed_workspace`, `query`, `sources`, `coverageCauses`, `unresolvedCandidateCount`, `unresolvedCandidates`, `failedFiles` and `skippedFiles`, plus the fields for the selected method below.
+- `analyzed` has `outcome`, `workspaceScope` set to `closed_world_indexed_workspace`, `query`, `sources`, `siteContexts`, `coverageCauses`, `unresolvedCandidateCount`, `unresolvedCandidates`, `failedFiles` and `skippedFiles`, plus the fields for the selected method below.
 
 | Method | Additional fields |
 | --- | --- |
 | `matlab/fieldPathUsagesWithStatus` | `producers`, `readers` and `existenceChecks` are arrays of confirmed occurrences. |
-| `matlab/structShapeWithStatus` | `maxDepth`, `truncatedByDepth`, `fields` and `siteContexts`. Each node retains its own `status`. |
+| `matlab/structShapeWithStatus` | `maxDepth`, `truncatedByDepth` and `fields`. Each node retains its own `status`. |
 
 Each cause has a distinct `kind` and a nonempty `affects` array of distinct categories. The union of those arrays determines all partial categories before project filtering. An empty union means complete coverage. Each unresolved example keeps its own `reason` and location.
 
@@ -202,9 +202,25 @@ Serena combines the affected categories with the categories of excluded confirme
 
 The detailed JSON reports `coverage_causes`, `unresolved_candidate_count`, `unresolved_candidates_omitted`, `unresolved_candidates_filtered`, `unresolved_candidates_retained` and `filtered_occurrence_count`. Each cause includes its affected categories. The complete rendered answer, including any warning, must fit `max_answer_chars`. A warning requires at least eight characters. Short answers give priority to status and counts.
 
-#### Struct shape tree
+#### Field selection and locations
 
-The shape query has exactly `uri`, `range`, `rootVariable`, `prefixPath`, `enclosingScope` and `origins`. Join the segments of `prefixPath` with dots to form the canonical prefix. An empty array selects the root and yields an empty prefix.
+Both methods return the same `query` structure. The only keys are `sourceId`, `range`, `rootVariable`, `segments`, `enclosingScope` and `origins`. The root variable is a nonempty string. The scope is a string and the origins are an array of strings. Each segment is a nonempty field name. A usage query needs at least one segment. A shape query can select the root with an empty array.
+
+For example, a selection of `radio` in `cfg.radio.channel.gain` has root variable `cfg` and segments `["radio"]`. Selecting `gain` in `isfield(cfg.radio, 'gain')` gives root variable `cfg` and segments `["radio", "gain"]`. The range covers only `gain`. Serena joins the segments with dots for display. Detailed answers use `query.segments` for both methods.
+
+Both methods use two tables for one successful response. Assign consecutive integer IDs starting at zero on first use. Build the tables after applying the sampling and field limits. Reject unused or duplicate entries, out-of-order first references and out-of-range IDs.
+
+- `sources` holds the committed revision of each reported file. The query refers to source 0. Process the site contexts next, then the returned unresolved candidates. Each `sourceId` indexes this array.
+- `siteContexts` holds the distinct contexts of confirmed occurrences. Use an empty array if there are no sites. Each `contextId` indexes this array. Visit producers, readers and existence checks in order. For a shape, visit each field in returned order and process its sites before descending into its children.
+- An unresolved example has exactly `sourceId`, `range`, `expression`, `category`, `kind` and `reason`. Its location is independent of the site contexts.
+
+Each context has `sourceId`, `expression`, `enclosingScope`, `syntaxKind`, `conditional` and optional `viaHelper`. The conditional flag is a boolean. The expression, scope, syntax kind and helper are strings. Compare all six values, including the presence of the helper, when sharing contexts.
+
+A shape site has exactly `contextId` and `range`. A usage site also requires `matchRole` and permits an optional string `originLabel`. The match role is one of `exact`, `ancestor_write`, `descendant_write`, `ancestor_access` and `descendant_access`. Return all confirmed usage sites. Each occurrence keeps its exact UTF-16 range. For example, the keys in `cfg = struct('x', 1, 'y', 2);` share one context but have distinct column ranges [14, 15) and [22, 23).
+
+Serena resolves the references before rendering. Its Python sites retain their full ranges and shared immutable contexts. It counts each excluded occurrence separately, even when several sites share an excluded context.
+
+#### Struct shape tree
 
 The keys of `fields` and `children` are field names. Join successive keys with dots to form a path relative to the selection. For example, when the selection is `cfg.radio`, a field `channel` with child `gain` gives the path `channel.gain`. The query prefix is `radio`.
 
@@ -214,24 +230,11 @@ Each node has exactly `produced`, `consumed`, `hasExistenceCheck`, `status`, `pr
 
 Count all returned nodes recursively, including parent nodes. Reject a tree with more than 500 nodes or a depth greater than `maxDepth`. The server records `field_limit` only when it omits a field after returning 500 nodes across the tree. This cause requires exactly 500 returned nodes. Serena derives `truncated_by_field_limit` from the cause. A tree with exactly 500 nodes and no omitted fields has complete field count coverage. The requested depth has its own flag, `truncatedByDepth`.
 
-#### Struct shape site contexts
+#### Struct shape sites
 
-Each analyzed `matlab/structShapeWithStatus` result requires a `siteContexts` array. Use an empty array if there are no sites. The array belongs to one result. Build it after applying field and site limits. Discard it on retry.
+Keep up to three producers, three readers and two existence checks on each field. Counts describe all occurrences before sampling and filtering. Excluded producers affect production coverage. Excluded readers and checks affect consumption coverage. Mark affected nodes, ancestors and overall coverage partial.
 
-Each context contains exactly `uri`, `expression`, `enclosingScope`, `syntaxKind`, `conditional` and optional `viaHelper`. All values except the boolean `conditional` are strings. The URI identifies a record in `sources`. Equal contexts share a single entry. Compare all six values, including whether `viaHelper` is present.
-
-Each element of a field's `producers`, `readers` or `existenceChecks` array has exactly two keys.
-
-- `contextId` is a zero-based integer index into `siteContexts`.
-- `range` is the exact UTF-16 range of this occurrence in the context's source.
-
-Assign consecutive IDs on first use. Visit fields in returned order. For each field visit producers, readers and existence checks in that order, then descend into its children before visiting the next field. Every context must be referenced. An occurrence with a repeated context still has its own range. For example, the keys in `cfg = struct('x', 1, 'y', 2);` share one context but have distinct column ranges [14, 15) and [22, 23).
-
-Keep up to three producers, three readers and two existence checks on each field. Counts describe all occurrences before sampling and filtering. The query and unresolved candidates carry their own locations.
-
-Serena checks every reference and accounts for every occurrence before returning the result. It checks source coverage including excluded contexts, verifies each admitted source once and validates every admitted range. Excluding a context drops each of its occurrences individually. Excluded producers affect production coverage. Excluded readers and checks affect consumption coverage. Mark affected nodes, ancestors and overall coverage partial.
-
-Detailed answers number admitted contexts again in first-use order. `site_contexts` contains project-relative paths and the shared expression, scope, syntax kind, conditional flag and optional helper. Each displayed site has `context_id` and the zero-based start `line`. The Python result retains each site's full range and shared immutable context. Answers without sites omit the display table.
+Detailed shape answers number admitted contexts again in first-use order. `site_contexts` contains project-relative paths and the shared expression, scope, syntax kind, conditional flag and optional helper. Each displayed site has `context_id` and the zero-based start `line`. When `include_sites=True`, the detailed answer includes an empty `site_contexts` array if no sites remain. Answers with `include_sites=False` and reduced representations omit the table.
 
 #### Source revisions for field results
 
@@ -242,7 +245,7 @@ Every analyzed response to `matlab/fieldPathUsagesWithStatus` and `matlab/struct
 - Each reported site at every level of the struct field tree
 - Each unresolved candidate
 
-A file that appears only in diagnostics, counts or omitted examples has no record. A result without locations has `sources: []`. The query source must match the revision in the request. Missing, extra or duplicate records and malformed evidence are protocol errors.
+A file that appears only in diagnostics, counts or omitted examples has no record. The query source must match the revision in the request. Missing, extra or duplicate records and malformed evidence are protocol errors.
 
 The server takes the revision, normalized text and parse data from the same committed index entry. It cannot fill gaps with live document text or a new disk read. It discards the evidence when an attempt fails. Only the successful attempt supplies the response. Incomplete workspace coverage must be explicit.
 
@@ -327,7 +330,7 @@ Before writing, Serena reserves the affected paths and rejects conflicts with op
 
 ## Paired Release Verification
 
-Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 20 in `tests/fixtures/matlab-source-revision-v20.json` and `tests/fixtures/matlab-navigation-v20.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
+Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 21 in `tests/fixtures/matlab-source-revision-v21.json` and `tests/fixtures/matlab-navigation-v21.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
 The gate requires all 61 cases to pass with zero skips.
 

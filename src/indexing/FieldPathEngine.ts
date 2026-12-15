@@ -1,8 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import { Position, Range } from 'vscode-languageserver'
-import type { NavigationSourceRecord } from '../providers/navigation/MatlabNavigationProtocol'
-import { buildCommittedSource, matchesIndexedFile } from './CommittedSource'
+import { buildCommittedSource, matchesIndexedFile, SymbolSourceRecord } from './CommittedSource'
 import { FieldCandidates, FieldPathUnresolvedCandidate, FieldPathUnresolvedKind, UsageDimension } from './FieldCandidates'
 import { FieldCoverage, FieldCoverageResult, ShapeDimension, WorkspaceCoverage } from './FieldCoverage'
 import FileInfoIndex from './FileInfoIndex'
@@ -56,16 +55,19 @@ export type FieldMatchRole =
     | 'ancestor_access'
     | 'descendant_access'
 
-export interface FieldPathOccurrence {
+export interface FieldOccurrence {
     readonly uri: string
     readonly range: Range
     readonly expression: string
     readonly enclosingScope: string
     readonly syntaxKind: FieldOccurrenceSyntaxKind
-    readonly matchRole: FieldMatchRole
     readonly conditional: boolean
-    readonly originLabel?: string
     readonly viaHelper?: string
+}
+
+export interface FieldPathOccurrence extends FieldOccurrence {
+    readonly matchRole: FieldMatchRole
+    readonly originLabel?: string
 }
 
 export interface UnsupportedFieldAnalysis {
@@ -75,49 +77,32 @@ export interface UnsupportedFieldAnalysis {
     readonly skippedFiles: readonly string[]
 }
 
-interface FieldAnalysis<D> extends FieldCoverageResult<D> {
+export interface SelectedField {
+    readonly uri: string
+    readonly range: Range
+    readonly rootVariable: string
+    readonly segments: readonly string[]
+    readonly enclosingScope: string
+    readonly origins: readonly string[]
+}
+
+export interface FieldAnalysis<D> extends FieldCoverageResult<D> {
     readonly outcome: 'analyzed'
-    readonly workspaceScope: 'closed_world_indexed_workspace'
-    readonly sources: readonly NavigationSourceRecord[]
+    readonly query: SelectedField
+    readonly sourcesByKey: ReadonlyMap<string, SymbolSourceRecord>
     readonly unresolvedCandidates: readonly FieldPathUnresolvedCandidate[]
     readonly failedFiles: readonly string[]
     readonly skippedFiles: readonly string[]
 }
 
-export interface FieldPathQueryInfo {
-    readonly uri: string
-    readonly range: Range
-    readonly rootVariable: string
-    readonly fieldPath: readonly string[]
-    readonly canonicalPath: string
-    readonly enclosingScope: string
-    readonly origins: readonly string[]
-}
-
-interface FieldPathUsages extends FieldAnalysis<UsageDimension> {
-    readonly query: FieldPathQueryInfo
+export interface FieldPathUsageAnalysis extends FieldAnalysis<UsageDimension> {
     readonly producers: readonly FieldPathOccurrence[]
     readonly readers: readonly FieldPathOccurrence[]
     readonly existenceChecks: readonly FieldPathOccurrence[]
 }
 
-export type FieldPathUsagesWithStatusResult = FieldPathUsages | UnsupportedFieldAnalysis
-
 export type StructFieldPresence = 'always' | 'conditional' | 'never'
 export type StructFieldConsumption = 'required' | 'optional' | 'never'
-
-export interface StructShapeSiteContext {
-    readonly uri: string
-    readonly expression: string
-    readonly enclosingScope: string
-    readonly syntaxKind: FieldOccurrenceSyntaxKind
-    readonly conditional: boolean
-    readonly viaHelper?: string
-}
-
-export interface StructShapeSite extends StructShapeSiteContext {
-    readonly range: Range
-}
 
 export interface StructShapeFieldNode<TSite> {
     readonly produced: StructFieldPresence
@@ -134,20 +119,10 @@ export interface StructShapeFieldNode<TSite> {
     readonly children: Readonly<Record<string, StructShapeFieldNode<TSite>>>
 }
 
-export interface StructShapeQueryInfo {
-    readonly uri: string
-    readonly range: Range
-    readonly rootVariable: string
-    readonly prefixPath: readonly string[]
-    readonly enclosingScope: string
-    readonly origins: readonly string[]
-}
-
-export interface StructShapeAnalysis<TSite = StructShapeSite> extends FieldAnalysis<ShapeDimension> {
-    readonly query: StructShapeQueryInfo
+export interface StructShapeAnalysis extends FieldAnalysis<ShapeDimension> {
     readonly maxDepth: number
     readonly truncatedByDepth: boolean
-    readonly fields: Readonly<Record<string, StructShapeFieldNode<TSite>>>
+    readonly fields: Readonly<Record<string, StructShapeFieldNode<FieldOccurrence>>>
 }
 
 export interface FieldPathEngineDependencies {
@@ -326,10 +301,23 @@ interface RecordedAccess {
     readonly onlyForFormalQueryScope?: string
 }
 
-interface RecordedCursorSite {
+interface FieldReceiver {
+    readonly rootVarName: string
+    /** Dotted prefix already projected into the receiver versions. */
+    readonly basePath?: readonly string[]
+}
+
+function fieldReceiver (base: FieldExpr | undefined): FieldReceiver {
+    if (base?.kind === 'dotted_access') {
+        return { rootVarName: base.rootName, basePath: base.path }
+    }
+    return { rootVarName: base?.kind === 'var' ? base.name : '<expr>' }
+}
+
+interface RecordedCursorSite extends FieldReceiver {
     readonly uri: string
     readonly range: Range
-    readonly rootVarName: string
+    /** Path relative to the recorded versions. */
     readonly path: readonly string[]
     readonly enclosingScope: string
     readonly scopeKey: string
@@ -1738,9 +1726,8 @@ export interface DescribeStructShapeOptions extends FindFieldPathUsagesOptions {
 }
 
 interface WorkspaceFieldGraphBuildResult {
-    readonly sourcesByKey: ReadonlyMap<string, NavigationSourceRecord>
+    readonly sourcesByKey: ReadonlyMap<string, SymbolSourceRecord>
     readonly canonicalTargetUri: string
-    readonly targetKey: string
     readonly targetIR: FileFieldPathIR
     readonly graph: VersionGraph
     readonly recordedAccesses: readonly RecordedAccess[]
@@ -1756,28 +1743,30 @@ type FieldGraphOutcome = Pick<FindFieldPathUsagesOptions, 'failedFiles' | 'skipp
     | { readonly ok: false, readonly reason: string }
 )
 
-/** Project the graph's committed revisions onto only the locations that survived filtering and caps. */
-function fieldSources (
-    graph: WorkspaceFieldGraphBuildResult,
-    ...groups: Array<Iterable<{ readonly uri: string }>>
-): NavigationSourceRecord[] {
-    const keys = new Set([graph.targetKey])
-    for (const group of groups) {
-        for (const site of group) keys.add(canonicalFileKey(site.uri))
-    }
-    return Array.from(keys, key => {
-        const source = graph.sourcesByKey.get(key)
-        if (source == null) throw new Error(`Field location has no committed source: ${key}`)
-        return source
-    })
-}
-
-function * shapeSites (fields: StructShapeAnalysis['fields']): Iterable<StructShapeSite> {
-    for (const field of Object.values(fields)) {
-        yield * field.producers
-        yield * field.readers
-        yield * field.existenceChecks
-        yield * shapeSites(field.children)
+/** Preserve the committed revisions of this attempt until its selected sites can be encoded. */
+function fieldAnalysis<D> (
+    workspace: Extract<FieldGraphOutcome, { ok: true }>,
+    selected: RecordedCursorSite | RecordedStructCursorSite,
+    origins: ReadonlySet<string>,
+    candidates: FieldCandidates,
+    coverage: FieldCoverageResult<D>
+): FieldAnalysis<D> {
+    const { data, failedFiles, skippedFiles } = workspace
+    return {
+        outcome: 'analyzed',
+        ...coverage,
+        query: {
+            uri: data.canonicalTargetUri,
+            range: selected.range,
+            rootVariable: selected.rootVarName,
+            segments: 'path' in selected ? [...(selected.basePath ?? []), ...selected.path] : selected.prefixPath,
+            enclosingScope: selected.enclosingScope,
+            origins: Array.from(origins).sort()
+        },
+        sourcesByKey: data.sourcesByKey,
+        unresolvedCandidates: candidates.examples(),
+        failedFiles,
+        skippedFiles
     }
 }
 
@@ -1881,7 +1870,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
         }
     }
 
-    const sourcesByKey = new Map<string, NavigationSourceRecord>()
+    const sourcesByKey = new Map<string, SymbolSourceRecord>()
     const failed = new Map(options.failedFiles.map(uri => [canonicalFileKey(uri), uri]))
     const skipped = new Map(options.skippedFiles.map(uri => [canonicalFileKey(uri), uri]))
 
@@ -2922,14 +2911,12 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             if (!isValidMatlabFieldName(subst.key)) {
                                 return new Set()
                             }
-                            const rootName = expr.base.kind === 'var'
-                                ? expr.base.name
-                                : (expr.base.kind === 'dotted_access' ? expr.base.rootName : '<expr>')
+                            const receiver = fieldReceiver(expr.base)
                             if (helperContext == null) {
                                 recordSiteIfTargetFile({
                                     uri: sc.uri,
                                     range: subst.range,
-                                    rootVarName: rootName,
+                                    ...receiver,
                                     path: [subst.key],
                                     enclosingScope: sc.qualifiedName,
                                     scopeKey: sc.scopeKey,
@@ -2937,7 +2924,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                     versions: baseVs
                                 })
                             }
-                            emitRead(baseVs, [subst.key], rootName, subst.range, expr.rawText, 'helper_read', conditional)
+                            emitRead(baseVs, [subst.key], receiver.rootVarName, subst.range, expr.rawText, 'helper_read', conditional)
                             return iterGraph.projectVersions(baseVs, [subst.key], sc.uri, expr.range)
                         }
                         if (expr.keyVarName != null && specializedKeyParamNames.has(expr.keyVarName) && hasParamDependency(baseVs)) {
@@ -3149,9 +3136,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                     }
                     case 'isfield': {
                         const baseVs = evalExpr(expr.base, conditional, curEnv, true)
-                        const rootName = expr.base.kind === 'var'
-                            ? expr.base.name
-                            : (expr.base.kind === 'dotted_access' ? expr.base.rootName : '<expr>')
+                        const receiver = fieldReceiver(expr.base)
                         const isEnforcedNode = activeEnforcingIsfields?.has(expr) === true
                         if (expr.literalKeys != null) {
                             for (const lk of expr.literalKeys) {
@@ -3162,7 +3147,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                 recordSiteIfTargetFile({
                                     uri: sc.uri,
                                     range: lk.range,
-                                    rootVarName: rootName,
+                                    ...receiver,
                                     path: [lk.key],
                                     enclosingScope: sc.qualifiedName,
                                     scopeKey: sc.scopeKey,
@@ -3170,7 +3155,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                     versions: baseVs
                                 })
                                 const accessIdx = iterAccesses.length
-                                emitExistenceCheck(baseVs, [lk.key], rootName, lk.range, expr.rawText, conditional)
+                                emitExistenceCheck(baseVs, [lk.key], receiver.rootVarName, lk.range, expr.rawText, conditional)
                                 if (isEnforcedNode && isRecordable && activeEnforcedIndices != null && iterAccesses.length > accessIdx) {
                                     activeEnforcedIndices.push(accessIdx)
                                 }
@@ -3183,7 +3168,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                         recordSiteIfTargetFile({
                                             uri: sc.uri,
                                             range: subst.range,
-                                            rootVarName: rootName,
+                                            ...receiver,
                                             path: [subst.key],
                                             enclosingScope: sc.qualifiedName,
                                             scopeKey: sc.scopeKey,
@@ -3192,7 +3177,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                         })
                                     }
                                     const accessIdx = iterAccesses.length
-                                    emitExistenceCheck(baseVs, [subst.key], rootName, subst.range, expr.rawText, conditional)
+                                    emitExistenceCheck(baseVs, [subst.key], receiver.rootVarName, subst.range, expr.rawText, conditional)
                                     if (isEnforcedNode && isRecordable && activeEnforcedIndices != null && iterAccesses.length > accessIdx) {
                                         activeEnforcedIndices.push(accessIdx)
                                     }
@@ -3266,9 +3251,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                     }
                     case 'rmfield': {
                         const baseVs = evalExpr(expr.base, conditional, curEnv, true)
-                        const rootName = expr.base.kind === 'var'
-                            ? expr.base.name
-                            : (expr.base.kind === 'dotted_access' ? expr.base.rootName : '<expr>')
+                        const receiver = fieldReceiver(expr.base)
                         if (expr.literalKeys != null) {
                             let curVs = baseVs
                             for (const lk of expr.literalKeys) {
@@ -3279,7 +3262,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                 recordSiteIfTargetFile({
                                     uri: sc.uri,
                                     range: lk.range,
-                                    rootVarName: rootName,
+                                    ...receiver,
                                     path: [lk.key],
                                     enclosingScope: sc.qualifiedName,
                                     scopeKey: sc.scopeKey,
@@ -3322,7 +3305,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                 recordSiteIfTargetFile({
                                     uri: sc.uri,
                                     range: subst.range,
-                                    rootVarName: rootName,
+                                    ...receiver,
                                     path: [subst.key],
                                     enclosingScope: sc.qualifiedName,
                                     scopeKey: sc.scopeKey,
@@ -3454,7 +3437,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                     recordSiteIfTargetFile({
                                         uri: sc.uri,
                                         range: resolvedLiteralPath[i].range,
-                                        rootVarName: expr.base.kind === 'var' ? expr.base.name : '<expr>',
+                                        ...fieldReceiver(expr.base),
                                         path: path.slice(0, i + 1),
                                         enclosingScope: sc.qualifiedName,
                                         scopeKey: sc.scopeKey,
@@ -3524,7 +3507,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                         for (const kArg of keyArgExprs) {
                             evalExpr(kArg, conditional, curEnv)
                         }
-                        const rootName = expr.base.kind === 'var' ? expr.base.name : '<expr>'
+                        const receiver = fieldReceiver(expr.base)
 
                         let resolvedLiteralPath: KeyLiteralItem[] | undefined =
                             !expr.isDynamicOrIndexed && expr.literalPath != null && expr.literalPath.length > 0
@@ -3564,7 +3547,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                     recordSiteIfTargetFile({
                                         uri: sc.uri,
                                         range: resolvedLiteralPath[i].range,
-                                        rootVarName: rootName,
+                                        ...receiver,
                                         path: path.slice(0, i + 1),
                                         enclosingScope: sc.qualifiedName,
                                         scopeKey: sc.scopeKey,
@@ -3573,7 +3556,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                     })
                                 }
                             }
-                            emitRead(baseVs, path, rootName, lastKey.range, expr.rawText, viaSubst ? 'helper_read' : 'getfield_literal', conditional)
+                            emitRead(baseVs, path, receiver.rootVarName, lastKey.range, expr.rawText, viaSubst ? 'helper_read' : 'getfield_literal', conditional)
                             return iterGraph.projectVersions(baseVs, path, sc.uri, expr.range)
                         }
                         if (
@@ -4014,7 +3997,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                         // Record cursor sites on the literal key argument(s) at the call site!
                         for (const kIdx of callee.keyParamIndices) {
                             const kArgExpr = callExpr.args[kIdx]
-                            if (kArgExpr?.kind === 'literal' && kArgExpr.stringValue != null) {
+                            if (kArgExpr?.kind === 'literal' && kArgExpr.stringValue != null && isValidMatlabFieldName(kArgExpr.stringValue)) {
                                 // Bind cursor strictly to the uniquely proven struct parameter + prefix; never guess arg 0!
                                 const targetSpec = callee.keyTargetSpecByKeyParam.get(kIdx)
                                 if (targetSpec == null || targetSpec === 'ambiguous') {
@@ -4033,14 +4016,10 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                 }
                                 const structArgIdx = targetSpec.paramIndex
                                 const targetStructVs = argVersions[structArgIdx] ?? new Set<VersionId>()
-                                const structArgExpr = callExpr.args[structArgIdx]
-                                const rootVarName = structArgExpr?.kind === 'var'
-                                    ? structArgExpr.name
-                                    : (structArgExpr?.kind === 'dotted_access' ? structArgExpr.rootName : '<expr>')
                                 recordSiteIfTargetFile({
                                     uri: sc.uri,
                                     range: kArgExpr.innerRange ?? kArgExpr.range,
-                                    rootVarName,
+                                    ...fieldReceiver(callExpr.args[structArgIdx]),
                                     path: [...targetSpec.prefix, kArgExpr.stringValue],
                                     enclosingScope: sc.qualifiedName,
                                     scopeKey: sc.scopeKey,
@@ -4073,14 +4052,10 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                 }
                                 const structArgIdx = targetSpec.paramIndex
                                 const targetStructVs = argVersions[structArgIdx] ?? new Set<VersionId>()
-                                const structArgExpr = callExpr.args[structArgIdx]
-                                const rootVarName = structArgExpr?.kind === 'var'
-                                    ? structArgExpr.name
-                                    : (structArgExpr?.kind === 'dotted_access' ? structArgExpr.rootName : '<expr>')
                                 recordSiteIfTargetFile({
                                     uri: sc.uri,
                                     range: item.range,
-                                    rootVarName,
+                                    ...fieldReceiver(callExpr.args[structArgIdx]),
                                     path: [...targetSpec.prefix, item.key],
                                     enclosingScope: sc.qualifiedName,
                                     scopeKey: sc.scopeKey,
@@ -5783,7 +5758,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
         data: {
             sourcesByKey,
             canonicalTargetUri: targetIR.uri,
-            targetKey,
             targetIR,
             graph,
             recordedAccesses,
@@ -5895,7 +5869,7 @@ function canExcludeUnlinkedAccess (
 
 export async function findFieldPathUsages (
     options: FindFieldPathUsagesOptions
-): Promise<FieldPathUsagesWithStatusResult> {
+): Promise<FieldPathUsageAnalysis | UnsupportedFieldAnalysis> {
     const {
         position,
         workspaceDiscoveryIncomplete,
@@ -5948,12 +5922,13 @@ export async function findFieldPathUsages (
         c.range.end.line === bestCursor.range.end.line &&
         c.range.end.character === bestCursor.range.end.character
     )
+    const sameTarget = (c: RecordedCursorSite): boolean =>
+        c.rootVarName === bestCursor.rootVarName &&
+        pathsEqual(c.basePath ?? [], bestCursor.basePath ?? []) &&
+        pathsEqual(c.path, bestCursor.path)
     if (
         bestCursor.cursorKind === 'helper_key' &&
-        sameRangeCursors.some(c =>
-            c.cursorKind === 'helper_key' &&
-            (c.rootVarName !== bestCursor.rootVarName || !pathsEqual(c.path, bestCursor.path))
-        )
+        sameRangeCursors.some(c => c.cursorKind === 'helper_key' && !sameTarget(c))
     ) {
         return makeUnsupportedResult(
             'Literal key in unrolled loop or helper targets multiple distinct struct targets and cannot be uniquely bound.',
@@ -5963,7 +5938,7 @@ export async function findFieldPathUsages (
     }
     const mergedCursorVersions = new Set<VersionId>()
     for (const c of sameRangeCursors) {
-        if (c.cursorKind === bestCursor.cursorKind && c.rootVarName === bestCursor.rootVarName && pathsEqual(c.path, bestCursor.path)) {
+        if (c.cursorKind === bestCursor.cursorKind && sameTarget(c)) {
             for (const v of c.versions) {
                 mergedCursorVersions.add(v)
             }
@@ -7051,31 +7026,11 @@ export async function findFieldPathUsages (
         candidates,
         uncertainPresence
     )
-    const unresolvedCandidates = candidates.examples()
-    const producers = sortOccurrences(producerItems)
-    const readers = sortOccurrences(readerItems)
-    const existenceChecks = sortOccurrences(existenceItems)
-
     return {
-        outcome: 'analyzed',
-        ...coverage,
-        workspaceScope: 'closed_world_indexed_workspace',
-        query: {
-            uri: canonicalTargetUri,
-            range: selected.range,
-            rootVariable: selected.rootVarName,
-            fieldPath: selectedPath,
-            canonicalPath: pathToKey(selectedPath),
-            enclosingScope: selected.enclosingScope,
-            origins: Array.from(originLabels).sort()
-        },
-        sources: fieldSources(built.data, producers, readers, existenceChecks, unresolvedCandidates),
-        producers,
-        readers,
-        existenceChecks,
-        unresolvedCandidates,
-        failedFiles,
-        skippedFiles
+        ...fieldAnalysis(built, selected, originLabels, candidates, coverage),
+        producers: sortOccurrences(producerItems),
+        readers: sortOccurrences(readerItems),
+        existenceChecks: sortOccurrences(existenceItems)
     }
 }
 
@@ -7563,7 +7518,7 @@ function joinProducedTrees (
 function sortAndCapSites (
     items: readonly FieldPathOccurrence[],
     cap: number
-): StructShapeSite[] {
+): FieldOccurrence[] {
     const sorted = [...items].sort((a, b) => {
         const condCmp = (a.conditional ? 1 : 0) - (b.conditional ? 1 : 0)
         if (condCmp !== 0) {
@@ -7583,15 +7538,7 @@ function sortAndCapSites (
         }
         return a.syntaxKind.localeCompare(b.syntaxKind)
     })
-    return sorted.slice(0, cap).map(o => ({
-        uri: o.uri,
-        range: o.range,
-        expression: o.expression,
-        enclosingScope: o.enclosingScope,
-        syntaxKind: o.syntaxKind,
-        conditional: o.conditional,
-        viaHelper: o.viaHelper
-    }))
+    return sorted.slice(0, cap)
 }
 
 export async function describeStructShape (
@@ -9191,7 +9138,7 @@ export async function describeStructShape (
     const mergeShapeNodes = (
         pMap: ReadonlyMap<string, ProducedFieldAcc> | undefined,
         cMap: ReadonlyMap<string, ConsumedFieldAcc> | undefined
-    ): { readonly record: Record<string, StructShapeFieldNode<StructShapeSite>>, readonly anyPartial: boolean } => {
+    ): { readonly record: Record<string, StructShapeFieldNode<FieldOccurrence>>, readonly anyPartial: boolean } => {
         const keySet = new Set<string>()
         if (pMap != null) {
             for (const k of pMap.keys()) {
@@ -9204,7 +9151,7 @@ export async function describeStructShape (
             }
         }
         const sortedKeys = Array.from(keySet).filter(isValidMatlabFieldName).sort()
-        const record: Record<string, StructShapeFieldNode<StructShapeSite>> = {}
+        const record: Record<string, StructShapeFieldNode<FieldOccurrence>> = {}
         let anyPartial = false
 
         for (const k of sortedKeys) {
@@ -9274,25 +9221,10 @@ export async function describeStructShape (
             unspecializedHelper: unspecializedLocalHelperScopes.has(selected.scopeKey)
         }
     )
-    const unresolvedCandidates = candidates.examples()
     return {
-        outcome: 'analyzed',
-        ...coverage,
-        workspaceScope: 'closed_world_indexed_workspace',
-        query: {
-            uri: canonicalTargetUri,
-            range: selected.range,
-            rootVariable: selected.rootVarName,
-            prefixPath: selected.prefixPath,
-            enclosingScope: selected.enclosingScope,
-            origins: Array.from(producedTree.origins).sort()
-        },
+        ...fieldAnalysis(built, selected, producedTree.origins, candidates, coverage),
         maxDepth,
         truncatedByDepth: producedTree.truncatedByDepth || consumedTruncatedByDepth,
-        sources: fieldSources(built.data, shapeSites(assembled.record), unresolvedCandidates),
-        fields: assembled.record,
-        unresolvedCandidates,
-        failedFiles,
-        skippedFiles
+        fields: assembled.record
     }
 }

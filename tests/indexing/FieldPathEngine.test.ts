@@ -2471,7 +2471,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wsM5 = makeWorkspace()
         const uM5 = wsM5.addFile('/repo/m5.m', m5Src)
         const directLitRes = await wsM5.query(uM5, findPos(m5Src, 'waveform', 0))
-        assert.strictEqual(directLitRes.query?.canonicalPath, 'waveform')
+        assert.deepStrictEqual(directLitRes.query.segments, ['waveform'])
         assert.ok(directLitRes.existenceChecks.length >= 1)
         const itemShape = await wsM5.queryShape(uM5, findPos(m5Src, 'item', 0))
         assert.deepStrictEqual(itemShape.coverageCauses, [])

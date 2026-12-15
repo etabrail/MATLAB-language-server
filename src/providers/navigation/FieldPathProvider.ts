@@ -19,7 +19,6 @@ import {
 import {
     describeStructShape,
     FindFieldPathUsagesOptions,
-    FieldPathUsagesWithStatusResult,
     findFieldPathUsages,
     makeUnsupportedResult,
     UnsupportedFieldAnalysis
@@ -29,7 +28,11 @@ import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHe
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import PathResolver from './PathResolver'
-import { encodeStructShape, StructShapeWithStatusResult } from './StructShapeResponse'
+import {
+    FieldAnalysisResponseEncoder,
+    FieldPathUsagesWithStatusResult,
+    StructShapeWithStatusResult
+} from './FieldAnalysisResponseEncoder'
 import { BoundPositionTarget, parseFieldPathUsagesParams, parseStructShapeParams } from './MatlabNavigationProtocol'
 import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
 import {
@@ -68,7 +71,8 @@ class FieldPathProvider {
         options?: BoundAnalysisOptions
     ): Promise<FieldPathUsagesWithStatusResult> {
         const { target } = parseFieldPathUsagesParams(raw)
-        return await this.runWithWorkspaceSnapshot(target, documentManager, options, findFieldPathUsages)
+        const analysis = await this.runWithWorkspaceSnapshot(target, documentManager, options, findFieldPathUsages)
+        return analysis.outcome === 'unsupported' ? analysis : FieldAnalysisResponseEncoder.usages(analysis)
     }
 
     async handleStructShapeWithStatusRequest (
@@ -83,7 +87,7 @@ class FieldPathProvider {
             options,
             async context => await describeStructShape({ ...context, maxDepth })
         )
-        return analysis.outcome === 'unsupported' ? analysis : encodeStructShape(analysis)
+        return analysis.outcome === 'unsupported' ? analysis : FieldAnalysisResponseEncoder.shape(analysis)
     }
 
     private async runWithWorkspaceSnapshot<T> (

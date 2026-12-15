@@ -48,8 +48,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
         assert.ok(result.outcome === 'analyzed')
         const value = result.fields.inner.children.value
-        assert.deepStrictEqual(value.producers.map(site => result.siteContexts[site.contextId].uri), [helper])
-        assert.deepStrictEqual(value.readers.map(site => result.siteContexts[site.contextId].uri), [uri])
+        assert.deepStrictEqual(value.producers.map(site => result.siteContexts[site.contextId].sourceId), [1])
+        assert.deepStrictEqual(value.readers.map(site => result.siteContexts[site.contextId].sourceId), [0])
         assert.deepStrictEqual(result.sources, [
             target.source,
             { uri: helper, lifecycleState: 'closed', rawByteSha256: computeSourceDigest(src) }
@@ -120,7 +120,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             assert.strictEqual(result.unresolvedCandidateCount, count)
             assert.strictEqual(result.unresolvedCandidates.length, Math.min(count, 40))
             assert.deepStrictEqual(result.sources.map(s => s.uri), count > 40 ? [uri] : [uri, helper])
-            assert.strictEqual(result.unresolvedCandidates.some(c => c.uri === helper), count <= 40)
+            assert.strictEqual(result.unresolvedCandidates.some(c => result.sources[c.sourceId].uri === helper), count <= 40)
             assert.deepStrictEqual(result.coverageCauses, [
                 { kind: 'unresolved_candidates', affects: ['consumed'] }
             ])
@@ -146,7 +146,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
 
             const expression = `struct(${args})`
             assert.deepStrictEqual(result.siteContexts, [
-                { uri, expression, enclosingScope: 'build', syntaxKind: 'struct_literal', conditional: false }
+                { sourceId: 0, expression, enclosingScope: 'build', syntaxKind: 'struct_literal', conditional: false }
             ])
             const line = `cfg = ${expression};`
             for (const [name, field] of Object.entries(result.fields)) {
@@ -186,7 +186,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.deepStrictEqual(result.siteContexts[2], { ...result.siteContexts[1], conditional: true })
     })
 
-    it('encodes the selected prefix and relative nested field keys in the v20 shape response', async () => {
+    it('preserves selected segments across both methods and keeps nested field keys relative to them', async () => {
         const h = createFieldAnalysisProviderHarness()
         const src = [
             'function cfg = build()',
@@ -196,20 +196,18 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             'end'
         ].join('\n')
         const uri = h.addFile('/repo/build.m', src)
-        const result = await h.provider.handleStructShapeWithStatusRequest({
-            target: h.target(uri, 3, 8),
-            maxDepth: 4
-        }, h.documentManager)
+        const target = h.target(uri, 3, 8)
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
         assert.ok(result.outcome === 'analyzed')
         assert.deepStrictEqual(new Set(Object.keys(result)), new Set([
             'outcome', 'workspaceScope', 'query', 'sources', 'coverageCauses', 'unresolvedCandidateCount',
             'unresolvedCandidates', 'failedFiles', 'skippedFiles', 'maxDepth', 'truncatedByDepth', 'fields', 'siteContexts'
         ]))
         assert.deepStrictEqual(new Set(Object.keys(result.query)), new Set([
-            'uri', 'range', 'rootVariable', 'prefixPath', 'enclosingScope', 'origins'
+            'sourceId', 'range', 'rootVariable', 'segments', 'enclosingScope', 'origins'
         ]))
         assert.strictEqual(result.query.rootVariable, 'cfg')
-        assert.deepStrictEqual(result.query.prefixPath, ['radio'])
+        assert.deepStrictEqual(result.query.segments, ['radio'])
         assert.deepStrictEqual(Object.keys(result.fields), ['channel'])
         const channel = result.fields.channel
         assert.deepStrictEqual(Object.keys(channel.children), ['gain'])
@@ -219,6 +217,14 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
                 'existenceCheckCount', 'producers', 'readers', 'existenceChecks', 'children'
             ]))
         }
+
+        const usages = await h.provider.handleFieldPathUsagesWithStatusRequest({ target }, h.documentManager)
+        assert.ok(usages.outcome === 'analyzed')
+        assert.deepStrictEqual(usages.query.segments, result.query.segments)
+        assert.deepStrictEqual(usages.query.range, result.query.range)
+        assert.deepStrictEqual(usages.producers.map(site => site.matchRole), ['exact'])
+        assert.deepStrictEqual(usages.readers.map(site => site.matchRole), ['descendant_access'])
+        assert.deepStrictEqual(usages.readers.map(site => usages.siteContexts[site.contextId].expression), ['cfg.radio.channel.gain'])
     })
 
     it('respects the requested shape depth and indicates truncation', async () => {
