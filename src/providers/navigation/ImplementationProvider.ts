@@ -381,6 +381,7 @@ async function resolveBaseClassRefTarget (
     baseName: string,
     contextUri: string,
     deps: ImplementationDependencies,
+    config: Settings,
     pathEpoch: number
 ): Promise<ResolvedImplementationTarget> {
     const originSubclass = getSubclassContextInfo(contextUri, deps)
@@ -404,6 +405,15 @@ async function resolveBaseClassRefTarget (
                 declarationLocation: Location.create(classUri, classdef.declarationNameId.range),
                 isInPrivateFolder: isInPrivateFolder(classUri),
                 originSubclass
+            }
+        }
+        if (isUriInConfiguredWorkspace(pathRes.uri, deps.workspaceIndexer, config)) {
+            const detail = entry?.status === 'skippedSizeLimit'
+                ? 'exceeds MATLAB.maxFileSizeForAnalysis'
+                : (entry?.status === 'error' ? 'failed to index' : 'is not indexed as a MATLAB class')
+            return {
+                kind: 'unsupported',
+                reason: `Workspace superclass "${baseName}" ${detail}.`
             }
         }
     }
@@ -439,6 +449,7 @@ async function resolveImplementationTarget (
     canonicalUri: string,
     position: Position,
     deps: ImplementationDependencies,
+    config: Settings,
     pathEpoch: number
 ): Promise<ResolvedImplementationTarget> {
     const entry = readEntry(canonicalUri, deps)
@@ -472,7 +483,7 @@ async function resolveImplementationTarget (
         // Cursor on a superclass name in `classdef Sub < Base`
         for (const baseClass of classdefInfo.baseClasses) {
             if (isPositionWithinRange(position, baseClass.range)) {
-                return await resolveBaseClassRefTarget(baseClass.name, canonicalUri, deps, pathEpoch)
+                return await resolveBaseClassRefTarget(baseClass.name, canonicalUri, deps, config, pathEpoch)
             }
         }
 
@@ -485,6 +496,16 @@ async function resolveImplementationTarget (
                 isPositionWithinRange(position, proto.declarationNameId.range)
             ) {
                 const protoLoc = Location.create(toCanonicalFileUri(proto.uri), proto.declarationNameId.range)
+                if (methodName.includes('.')) {
+                    return {
+                        kind: 'unsupported',
+                        reason: 'find_implementations is not supported for property accessors or converter methods.',
+                        declarationLocation: protoLoc,
+                        expectedKinds: METHOD_EXPECTED_KINDS,
+                        qualifiedName: `${formatQualifiedClassName(codeInfo, classdefInfo)}.${methodName}`,
+                        externalKind: 'method'
+                    }
+                }
                 if (methodInfo.isConstructor) {
                     return {
                         kind: 'constructor',
@@ -1551,7 +1572,7 @@ export async function evaluateImplementationsSingleAttempt (
     snapshot: WorkspaceAnalysisSnapshot,
     deps: ImplementationDependencies
 ): Promise<SingleImplementationEvaluationResult> {
-    const target = await resolveImplementationTarget(canonicalUri, position, deps, pathEpoch)
+    const target = await resolveImplementationTarget(canonicalUri, position, deps, config, pathEpoch)
 
     if (target.kind === 'constructor') {
         const evaluatedTarget = buildEvaluatedDeclarationTarget(

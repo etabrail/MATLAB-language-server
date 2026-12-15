@@ -1533,6 +1533,78 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             assert.strictEqual(ignoredEnt.uri, ignoredBaseUri)
         })
 
+        it('never falls through to externalMetadataProvider for unindexed or skipped in-workspace superclasses while preserving outside-workspace external superclasses', async () => {
+            const h = createHarness(true)
+            const skippedBaseUri = toCanonicalFileUri('file:///ws/ignored/SkippedBase.m')
+            const skippedSubUri = toCanonicalFileUri('file:///ws/SkippedSub.m')
+            const skippedSubSrc = 'classdef SkippedSub < SkippedBase\nend\n'
+            const skippedSubSha = h.seedClosed(skippedSubUri, skippedSubSrc)
+            h.fileInfoIndex.markFileSkipped(skippedBaseUri, 'File exceeds maxFileSizeForAnalysis')
+            h.pathMap.set('SkippedBase', skippedBaseUri)
+            h.externalMetadataMap.set('SkippedBase', {
+                status: 'ok',
+                metadata: {
+                    name: 'SkippedBase',
+                    isAbstract: true,
+                    isSealed: false,
+                    restrictsSubclassing: false,
+                    directSuperclasses: [],
+                    transitiveSuperclasses: [],
+                    abstractMethods: [],
+                    abstractProperties: [],
+                    methods: [],
+                    properties: []
+                }
+            })
+
+            const skippedRes = await h.session.resolveImplementationsV7({
+                target: {
+                    kind: 'position',
+                    source: { uri: skippedSubUri, lifecycleState: 'closed', rawByteSha256: skippedSubSha },
+                    position: Position.create(0, 24)
+                }
+            }, h.documentManager)
+            assert.strictEqual(skippedRes.status, 'unsupported')
+            assert.strictEqual('target' in skippedRes, false, 'Unindexed in-workspace superclass must never be misclassified as external')
+            assert.ok(skippedRes.reason.includes('SkippedBase'))
+
+            // Unindexed file genuinely outside all configured workspace folders still resolves as external
+            sinon.restore()
+            const h2 = createHarness(true)
+            const outsideUnindexedUri = toCanonicalFileUri('file:///external_lib/OutsideUnindexedBase.m')
+            const outsideSubUri = toCanonicalFileUri('file:///ws/OutsideSub.m')
+            const outsideSubSrc = 'classdef OutsideSub < OutsideUnindexedBase\nend\n'
+            const outsideSubSha = h2.seedClosed(outsideSubUri, outsideSubSrc)
+            h2.pathMap.set('OutsideUnindexedBase', outsideUnindexedUri)
+            h2.externalMetadataMap.set('OutsideUnindexedBase', {
+                status: 'ok',
+                metadata: {
+                    name: 'OutsideUnindexedBase',
+                    isAbstract: true,
+                    isSealed: false,
+                    restrictsSubclassing: false,
+                    directSuperclasses: [],
+                    transitiveSuperclasses: [],
+                    abstractMethods: [],
+                    abstractProperties: [],
+                    methods: [],
+                    properties: []
+                }
+            })
+            const outsideRes = await h2.session.resolveImplementationsV7({
+                target: {
+                    kind: 'position',
+                    source: { uri: outsideSubUri, lifecycleState: 'closed', rawByteSha256: outsideSubSha },
+                    position: Position.create(0, 24)
+                }
+            }, h2.documentManager)
+            assert.strictEqual(outsideRes.status, 'complete')
+            assert.strictEqual(outsideRes.target.kind, 'external')
+            assert.strictEqual(outsideRes.target.externalTarget.qualifiedName, 'OutsideUnindexedBase')
+            assert.strictEqual(outsideRes.target.externalTarget.uri, outsideUnindexedUri)
+            assert.strictEqual(outsideRes.implementationIds.length, 1)
+        })
+
         it('omits unmatched implementation sites as partial without creating variable bindings, and returns targetless unsupported when indexWorkspace is false', async () => {
             const h = createHarness(true)
             const baseUri = toCanonicalFileUri('file:///ws/Base.m')
