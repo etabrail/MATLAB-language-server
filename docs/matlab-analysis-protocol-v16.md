@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v15
+# MATLAB Analysis Protocol v16
 
 ## Overview
 
@@ -8,13 +8,13 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 15
+      "version": 16
     }
   }
 }
 ```
 
-Serena and the server accept only the exact version 15 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
+Serena and the server accept only the exact version 16 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
 Install both repositories as a matched pair. The server provides no translation, aliases or downgrade path. Standard LSP rename is independent of custom mutation planning.
 
@@ -164,6 +164,25 @@ A `complete` or `unsupported` result has a count of zero and a false field limit
 
 Serena checks the array length before filtering paths. It subtracts this length from the total to calculate how many candidates the server omitted. It reports local exclusions separately. The summary shows the unresolved total and identifies field limit truncation. The `reason` explains incomplete coverage. It may quote only candidates in the returned sample. It does not encode an omission count. A file that occurs only in omitted candidates has no source record.
 
+#### Struct shape site contexts
+
+Every `matlab/structShapeWithStatus` result has a required `siteContexts` array. Use an empty array if there are no sites, including unsupported results. The array belongs to one result. Build it after applying field and site limits. Discard it on retry.
+
+Each context contains exactly `uri`, `expression`, `enclosingScope`, `syntaxKind`, `conditional` and optional `viaHelper`. All values except the boolean `conditional` are strings. The URI identifies a record in `sources`. Equal contexts share a single entry. Compare all six values, including whether `viaHelper` is present.
+
+Each element of a field's `producers`, `readers` or `existenceChecks` array has exactly two keys.
+
+- `contextId` is a zero-based integer index into `siteContexts`.
+- `range` is the exact UTF-16 range of this occurrence in the context's source.
+
+Assign consecutive IDs on first use. Visit fields in returned order. For each field visit producers, readers and existence checks in that order, then descend into its children before visiting the next field. Every context must be referenced. An occurrence with a repeated context still has its own range. For example, the keys in `cfg = struct('x', 1, 'y', 2);` share one context but have distinct column ranges [14, 15) and [22, 23).
+
+Keep up to three producers, three readers and two existence checks on each field. Counts describe all occurrences before sampling and filtering. The query and unresolved candidates carry their own locations.
+
+Serena checks every reference and accounts for every occurrence before returning the result. It checks source coverage including excluded contexts, verifies each admitted source once and validates every admitted range. Excluding a context drops each of its occurrences individually. Excluded producers affect production coverage. Excluded readers and checks affect consumption coverage. Mark affected nodes, ancestors and overall coverage partial.
+
+Detailed answers number admitted contexts again in first-use order. `site_contexts` contains project-relative paths and the shared expression, scope, syntax kind, conditional flag and optional helper. Each displayed site has `context_id` and the zero-based start `line`. The Python result retains each site's full range and shared immutable context. Answers without sites omit the display table.
+
 #### Source revisions for field results
 
 Every response to `matlab/fieldPathUsagesWithStatus` and `matlab/structShapeWithStatus` must include a `sources` array. Use the open and closed record formats defined above. Each distinct canonical URI in the following locations must have exactly one source record.
@@ -258,9 +277,9 @@ Before writing, Serena reserves the affected paths and rejects conflicts with op
 
 ## Paired Release Verification
 
-Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 15 in `tests/fixtures/matlab-source-revision-v15.json` and `tests/fixtures/matlab-navigation-v15.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
+Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 16 in `tests/fixtures/matlab-source-revision-v16.json` and `tests/fixtures/matlab-navigation-v16.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 43 cases to pass with zero skips.
+The gate requires all 47 cases to pass with zero skips.
 
 1. Built-bundle stdio protocol handshake, routing, and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
 2. Real TypeScript catalog producer to Python adapter consumer contract (`test_runtime_matlab_real_catalog_producer_through_python_adapter`).
@@ -288,5 +307,6 @@ The gate requires all 43 cases to pass with zero skips.
 36. A symbol body requires the exact admitted URI and revision (`test_symbol_body_requires_exact_admitted_revision`).
 37. Grouped reference sites retain physical owners, snippet order and kind filters (`test_runtime_matlab_reference_files`).
 38-43. Struct shape coverage checks the unresolved candidate count at 39, 40, 41 and 80 candidates and the field limit at 500 and 501 nodes (`test_runtime_matlab_struct_shape_coverage`).
+44-47. Struct shape site contexts preserve all field ranges for 500 and 501 constructor fields, separate assignments and a helper excluded by project policy (`test_runtime_matlab_struct_shape_sites`).
 
 Release or roll back the two builds together. There is no compatibility mode.

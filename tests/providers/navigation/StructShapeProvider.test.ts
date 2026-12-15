@@ -45,7 +45,9 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
         const target = h.target(uri, 1, 0)
         const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
-        assert.ok(result.fields.inner.children.value.producers.some(item => item.uri === helper))
+        const value = result.fields.inner.children.value
+        assert.deepStrictEqual(value.producers.map(site => result.siteContexts[site.contextId].uri), [helper])
+        assert.deepStrictEqual(value.readers.map(site => result.siteContexts[site.contextId].uri), [uri])
         assert.deepStrictEqual(result.sources, [
             target.source,
             { uri: helper, lifecycleState: 'closed', rawByteSha256: computeSourceDigest(src) }
@@ -90,6 +92,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.strictEqual(r1.truncatedByFieldLimit, false)
         assert.strictEqual(r1.unresolvedCandidateCount, 0)
         assert.deepStrictEqual(r1.fields, {})
+        assert.deepStrictEqual(r1.siteContexts, [])
         assert.deepStrictEqual(r1.sources, [])
 
         sinon.restore()
@@ -101,6 +104,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         }, hIdle.documentManager)
         assert.strictEqual(r2.status, 'unsupported')
         assert.strictEqual(r2.maxDepth, 8)
+        assert.deepStrictEqual(r2.siteContexts, [])
     })
 
     for (const count of [39, 40, 41, 80]) {
@@ -144,8 +148,42 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             assert.strictEqual(result.fieldCount, 500)
             assert.strictEqual(Object.keys(result.fields).length, 500)
             assert.strictEqual(result.unresolvedCandidateCount, 0)
+
+            const expression = `struct(${args})`
+            assert.deepStrictEqual(result.siteContexts, [
+                { uri, expression, enclosingScope: 'build', syntaxKind: 'struct_literal', conditional: false }
+            ])
+            const line = `cfg = ${expression};`
+            for (const [name, field] of Object.entries(result.fields)) {
+                const start = line.indexOf(`'${name}'`) + 1
+                assert.deepStrictEqual(field.producers, [{
+                    contextId: 0,
+                    range: { start: { line: 1, character: start }, end: { line: 1, character: start + name.length } }
+                }])
+            }
         })
     }
+
+    it('numbers contexts in field order and shares repeated reads across distinct lines', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const src = [
+            'function cfg = build()',
+            'cfg = struct();',
+            'cfg.z = 1;',
+            'cfg.a = 2;',
+            'x = cfg.a;',
+            'y = cfg.a;',
+            'end'
+        ].join('\n')
+        const uri = h.addFile('/repo/build.m', src)
+        const target = h.target(uri, 0, 9)
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
+        assert.strictEqual(result.status, 'complete')
+        assert.deepStrictEqual(result.fields.a.producers.map(site => site.contextId), [0])
+        assert.deepStrictEqual(result.fields.a.readers.map(site => [site.contextId, site.range.start.line]), [[1, 4], [1, 5]])
+        assert.deepStrictEqual(result.fields.z.producers.map(site => site.contextId), [2])
+        assert.deepStrictEqual(result.siteContexts.map(context => context.syntaxKind), ['dotted_write', 'dotted_read', 'dotted_write'])
+    })
 
     it('respects the requested shape depth and indicates truncation', async () => {
         const h = createFieldAnalysisProviderHarness()

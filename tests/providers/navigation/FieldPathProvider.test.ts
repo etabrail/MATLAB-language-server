@@ -35,7 +35,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
             assert.strictEqual(result.query?.uri, uri)
             assert.deepStrictEqual(result.unresolvedCandidates.map(candidate => candidate.uri), [uri])
             const sites = 'fields' in result
-                ? [...result.fields.value.producers, ...result.fields.value.readers]
+                ? [...result.fields.value.producers, ...result.fields.value.readers].map(site => result.siteContexts[site.contextId])
                 : [...result.producers.items, ...result.readers.items]
             assert.deepStrictEqual(sites.map(site => site.uri), [uri, uri])
         })

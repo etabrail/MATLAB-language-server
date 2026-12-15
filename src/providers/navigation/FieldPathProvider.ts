@@ -22,14 +22,14 @@ import {
     FieldPathUsagesWithStatusResult,
     findFieldPathUsages,
     makeUnsupportedResult,
-    makeUnsupportedStructShapeResult,
-    StructShapeWithStatusResult
+    makeUnsupportedStructShapeResult
 } from '../../indexing/FieldPathEngine'
 import ConfigurationManager from '../../lifecycle/ConfigurationManager'
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import PathResolver from './PathResolver'
+import { encodeStructShape, StructShapeWithStatusResult } from './StructShapeResponse'
 import { BoundPositionTarget, parseFieldPathUsagesParams, parseStructShapeParams } from './MatlabNavigationProtocol'
 import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
 import {
@@ -82,13 +82,14 @@ class FieldPathProvider {
         options?: BoundAnalysisOptions
     ): Promise<StructShapeWithStatusResult> {
         const { target, maxDepth } = parseStructShapeParams(raw)
-        return await this.runWithWorkspaceSnapshot(
+        const analysis = await this.runWithWorkspaceSnapshot(
             target,
             documentManager,
             options,
             reason => makeUnsupportedStructShapeResult(reason, maxDepth),
             async context => await describeStructShape({ ...context, maxDepth })
         )
+        return encodeStructShape(analysis)
     }
 
     private async runWithWorkspaceSnapshot<T> (

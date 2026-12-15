@@ -128,9 +128,8 @@ export interface FieldPathUsagesWithStatusResult {
 export type StructFieldPresence = 'always' | 'conditional' | 'never'
 export type StructFieldConsumption = 'required' | 'optional' | 'never'
 
-export interface StructShapeSite {
+export interface StructShapeSiteContext {
     readonly uri: string
-    readonly range: Range
     readonly expression: string
     readonly enclosingScope: string
     readonly syntaxKind: FieldOccurrenceSyntaxKind
@@ -138,7 +137,11 @@ export interface StructShapeSite {
     readonly viaHelper?: string
 }
 
-export interface StructShapeFieldNode {
+export interface StructShapeSite extends StructShapeSiteContext {
+    readonly range: Range
+}
+
+export interface StructShapeFieldNode<TSite> {
     readonly name: string
     readonly path: string
     readonly produced: StructFieldPresence
@@ -149,10 +152,10 @@ export interface StructShapeFieldNode {
     readonly producerCount: number
     readonly readerCount: number
     readonly existenceCheckCount: number
-    readonly producers: readonly StructShapeSite[]
-    readonly readers: readonly StructShapeSite[]
-    readonly existenceChecks: readonly StructShapeSite[]
-    readonly children: Readonly<Record<string, StructShapeFieldNode>>
+    readonly producers: readonly TSite[]
+    readonly readers: readonly TSite[]
+    readonly existenceChecks: readonly TSite[]
+    readonly children: Readonly<Record<string, StructShapeFieldNode<TSite>>>
 }
 
 export interface StructShapeQueryInfo {
@@ -165,7 +168,7 @@ export interface StructShapeQueryInfo {
     readonly origins: readonly string[]
 }
 
-export interface StructShapeWithStatusResult {
+export interface StructShapeAnalysis {
     readonly status: FieldPathCompletenessStatus
     readonly reason?: string
     readonly workspaceScope: 'closed_world_indexed_workspace'
@@ -177,7 +180,7 @@ export interface StructShapeWithStatusResult {
     readonly truncatedByFieldLimit: boolean
     readonly fieldCount: number
     readonly unresolvedCandidateCount: number
-    readonly fields: Readonly<Record<string, StructShapeFieldNode>>
+    readonly fields: Readonly<Record<string, StructShapeFieldNode<StructShapeSite>>>
     readonly sources: readonly NavigationSourceRecord[]
     readonly unresolvedCandidates: readonly FieldPathUnresolvedCandidate[]
     readonly failedFiles: readonly string[]
@@ -1814,7 +1817,7 @@ function fieldSources (
     })
 }
 
-function * shapeSites (fields: Readonly<Record<string, StructShapeFieldNode>>): Iterable<StructShapeSite> {
+function * shapeSites (fields: StructShapeAnalysis['fields']): Iterable<StructShapeSite> {
     for (const field of Object.values(fields)) {
         yield * field.producers
         yield * field.readers
@@ -7249,7 +7252,7 @@ export function makeUnsupportedStructShapeResult (
     maxDepth = 4,
     failedFiles: readonly string[] = [],
     skippedFiles: readonly string[] = []
-): StructShapeWithStatusResult {
+): StructShapeAnalysis {
     const clampedDepth = Number.isInteger(maxDepth) ? Math.min(8, Math.max(1, maxDepth)) : 4
     return {
         status: 'unsupported',
@@ -7813,7 +7816,7 @@ function sortAndCapSites (
 
 export async function describeStructShape (
     options: DescribeStructShapeOptions
-): Promise<StructShapeWithStatusResult> {
+): Promise<StructShapeAnalysis> {
     const {
         position,
         discoveryError,
@@ -9630,7 +9633,7 @@ export async function describeStructShape (
         pMap: ReadonlyMap<string, ProducedFieldAcc> | undefined,
         cMap: ReadonlyMap<string, ConsumedFieldAcc> | undefined,
         pathPrefix: readonly string[]
-    ): { readonly record: Record<string, StructShapeFieldNode>, readonly anyPartial: boolean } => {
+    ): { readonly record: Record<string, StructShapeFieldNode<StructShapeSite>>, readonly anyPartial: boolean } => {
         const keySet = new Set<string>()
         if (pMap != null) {
             for (const k of pMap.keys()) {
@@ -9643,7 +9646,7 @@ export async function describeStructShape (
             }
         }
         const sortedKeys = Array.from(keySet).filter(isValidMatlabFieldName).sort()
-        const record: Record<string, StructShapeFieldNode> = {}
+        const record: Record<string, StructShapeFieldNode<StructShapeSite>> = {}
         let anyPartial = false
 
         for (const k of sortedKeys) {
