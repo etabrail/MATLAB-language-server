@@ -39,41 +39,25 @@ import {
 import * as FileNameUtils from '../utils/FileNameUtils'
 import { isPositionWithinRange } from '../utils/PositionUtils'
 
+import type {
+    OutgoingCallEdgeKind,
+    OutgoingCallerKind,
+    OutgoingCallsCompletenessStatus,
+    OutgoingCallTargetKind,
+    OutgoingCallUnresolvedKind
+} from '../providers/navigation/MatlabNavigationProtocol'
+
+export type {
+    OutgoingCallEdgeKind,
+    OutgoingCallerKind,
+    OutgoingCallsCompletenessStatus,
+    OutgoingCallTargetKind,
+    OutgoingCallUnresolvedKind
+}
+
 // ============================================================================
 // Public Protocol & Engine Types
 // ============================================================================
-
-export type OutgoingCallsCompletenessStatus = 'complete' | 'partial' | 'unsupported'
-
-export type OutgoingCallEdgeKind =
-    | 'direct_call'
-    | 'constructor'
-    | 'superclass_call'
-    | 'function_handle'
-    | 'arguments_validator'
-    | 'dynamic_literal_call'
-
-export type OutgoingCallTargetKind =
-    | 'function'
-    | 'local_function'
-    | 'nested_function'
-    | 'private_function'
-    | 'method'
-    | 'static_method'
-    | 'constructor'
-    | 'class'
-    | 'script'
-    | 'builtin'
-    | 'unknown'
-
-export type OutgoingCallerKind =
-    | 'function'
-    | 'local_function'
-    | 'nested_function'
-    | 'method'
-    | 'static_method'
-    | 'constructor'
-    | 'script'
 
 export interface OutgoingCallerInfo {
     readonly uri: string
@@ -107,16 +91,6 @@ export interface OutgoingExternalCallee {
     readonly fromRanges: readonly Range[]
     readonly expressions: readonly string[]
 }
-
-export type OutgoingCallUnresolvedKind =
-    | 'untyped_receiver'
-    | 'indirect_handle_call'
-    | 'dynamic_dispatch'
-    | 'eval_taint'
-    | 'ambiguous'
-    | 'release_ambiguous'
-    | 'unsupported'
-    | 'not_found'
 
 export interface OutgoingUnresolvedCall {
     readonly range: Range

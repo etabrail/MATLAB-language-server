@@ -13,7 +13,10 @@ import MatlabLifecycleManager from '../../../src/lifecycle/MatlabLifecycleManage
 import PathSynchronizer from '../../../src/lifecycle/PathSynchronizer'
 import NotificationService from '../../../src/notifications/NotificationService'
 import ImplementationProvider from '../../../src/providers/navigation/ImplementationProvider'
-import { parseImplementationsV7Params } from '../../../src/providers/navigation/MatlabNavigationProtocol'
+import {
+    parseImplementationsV7Params,
+    parseOutgoingParams
+} from '../../../src/providers/navigation/MatlabNavigationProtocol'
 import NavigationSupportProvider from '../../../src/providers/navigation/NavigationSupportProvider'
 import PathResolver from '../../../src/providers/navigation/PathResolver'
 import { toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
@@ -186,5 +189,115 @@ describe('MatlabNavigationProtocol (v7)', () => {
             }
         })
         assert.strictEqual(validNamed.target.kind, 'name')
+    })
+
+    it('parses valid v8 matlab/resolveOutgoingCalls targets and rejects malformed or legacy payloads', () => {
+        const uri = toCanonicalFileUri('/repo/caller.m')
+        const sha = 'a'.repeat(64)
+
+        const validNamed = parseOutgoingParams({
+            target: {
+                kind: 'name',
+                uri,
+                selector: { kind: 'namePath', segments: [{ name: 'mainFn' }], matchMode: 'exact' }
+            }
+        })
+        assert.strictEqual(validNamed.target.kind, 'name')
+        assert.strictEqual(validNamed.target.uri, uri)
+
+        const validScriptClosed = parseOutgoingParams({
+            target: {
+                kind: 'script',
+                source: { uri, lifecycleState: 'closed', rawByteSha256: sha }
+            }
+        })
+        assert.strictEqual(validScriptClosed.target.kind, 'script')
+        assert.strictEqual(validScriptClosed.target.source.lifecycleState, 'closed')
+
+        const validScriptOpenZero = parseOutgoingParams({
+            target: {
+                kind: 'script',
+                source: { uri, lifecycleState: 'open', openVersion: 0, textUtf8Sha256: sha }
+            }
+        })
+        assert.strictEqual(validScriptOpenZero.target.kind, 'script')
+        assert.strictEqual(validScriptOpenZero.target.source.lifecycleState, 'open')
+        if (validScriptOpenZero.target.source.lifecycleState === 'open') {
+            assert.strictEqual(validScriptOpenZero.target.source.openVersion, 0)
+        }
+
+        const invalidPayloads: unknown[] = [
+            null,
+            [],
+            {},
+            { target: null },
+            // Closed record with an extra open field
+            {
+                target: {
+                    kind: 'script',
+                    source: { uri, lifecycleState: 'closed', rawByteSha256: sha, openVersion: 1 }
+                }
+            },
+            // Fractional openVersion
+            {
+                target: {
+                    kind: 'script',
+                    source: { uri, lifecycleState: 'open', openVersion: 1.5, textUtf8Sha256: sha }
+                }
+            },
+            // Malformed SHA-256
+            {
+                target: {
+                    kind: 'script',
+                    source: { uri, lifecycleState: 'closed', rawByteSha256: 'A'.repeat(64) }
+                }
+            },
+            {
+                target: {
+                    kind: 'script',
+                    source: { uri, lifecycleState: 'open', openVersion: 0, textUtf8Sha256: 'not-a-sha' }
+                }
+            },
+            // Position target (forbidden for outgoing calls)
+            {
+                target: {
+                    kind: 'position',
+                    source: { uri, lifecycleState: 'closed', rawByteSha256: sha },
+                    position: { line: 0, character: 0 }
+                }
+            },
+            // Legacy v7 request shape
+            {
+                textDocument: { uri },
+                position: { line: 0, character: 0 }
+            },
+            // Extra key on params
+            {
+                target: {
+                    kind: 'script',
+                    source: { uri, lifecycleState: 'closed', rawByteSha256: sha }
+                },
+                extra: true
+            },
+            // Extra key on script target
+            {
+                target: {
+                    kind: 'script',
+                    source: { uri, lifecycleState: 'closed', rawByteSha256: sha },
+                    position: { line: 0, character: 0 }
+                }
+            }
+        ]
+
+        for (const payload of invalidPayloads) {
+            assert.throws(
+                () => parseOutgoingParams(payload),
+                (err: unknown) => {
+                    assert.ok(err instanceof ResponseError, `Expected ResponseError for ${JSON.stringify(payload)}`)
+                    assert.strictEqual(err.code, ErrorCodes.InvalidParams)
+                    return true
+                }
+            )
+        }
     })
 })

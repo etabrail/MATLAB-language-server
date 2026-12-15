@@ -58,6 +58,115 @@ export interface NamedReferenceTarget {
     readonly selector: NamedNavigationSelector
 }
 
+export interface BoundScriptTarget {
+    readonly kind: 'script'
+    readonly source: NavigationSourceRecord
+}
+
+export type OutgoingTarget = NamedReferenceTarget | BoundScriptTarget
+
+export interface OutgoingParams {
+    readonly target: OutgoingTarget
+}
+
+export type OutgoingCallsCompletenessStatus = 'complete' | 'partial' | 'unsupported'
+
+export type OutgoingCallEdgeKind =
+    | 'direct_call'
+    | 'constructor'
+    | 'superclass_call'
+    | 'function_handle'
+    | 'arguments_validator'
+    | 'dynamic_literal_call'
+
+export type OutgoingCallTargetKind =
+    | 'function'
+    | 'local_function'
+    | 'nested_function'
+    | 'private_function'
+    | 'method'
+    | 'static_method'
+    | 'constructor'
+    | 'class'
+    | 'script'
+    | 'builtin'
+    | 'unknown'
+
+export type OutgoingCallerKind =
+    | 'function'
+    | 'local_function'
+    | 'nested_function'
+    | 'method'
+    | 'static_method'
+    | 'constructor'
+    | 'script'
+
+export type OutgoingCallUnresolvedKind =
+    | 'untyped_receiver'
+    | 'indirect_handle_call'
+    | 'dynamic_dispatch'
+    | 'eval_taint'
+    | 'ambiguous'
+    | 'release_ambiguous'
+    | 'unsupported'
+    | 'not_found'
+    | 'unverified_target'
+
+export type CallTarget =
+    | {
+        readonly kind: 'entity'
+        readonly entityId: string
+    }
+    | {
+        readonly kind: 'external'
+        readonly externalTarget: ExternalDefinitionTargetInfo
+    }
+
+export interface CallEdge {
+    readonly target: CallTarget
+    readonly targetKind: OutgoingCallTargetKind
+    readonly edgeKind: OutgoingCallEdgeKind
+    readonly isVirtualDispatch: boolean
+}
+
+export interface ResolvedCallSite {
+    readonly range: Range
+    readonly expression: string
+    readonly kind: 'resolved'
+    readonly edges: readonly CallEdge[]
+}
+
+export interface UnresolvedCallSite {
+    readonly range: Range
+    readonly expression: string
+    readonly kind: 'unresolved'
+    readonly issue: OutgoingCallUnresolvedKind
+    readonly reason: string
+    readonly candidates: readonly DefinitionCandidateV6[]
+}
+
+export type CallSite = ResolvedCallSite | UnresolvedCallSite
+
+export interface AnalyzedCalls {
+    readonly callerId: string
+    readonly callerKind: OutgoingCallerKind
+    readonly prototypeId?: string
+    readonly sites: readonly CallSite[]
+    readonly entities: readonly NavigationEntity[]
+    readonly sources: readonly NavigationSourceRecord[]
+}
+
+export type OutgoingResult =
+    | (AnalyzedCalls & { readonly status: 'complete' })
+    | (AnalyzedCalls & { readonly status: 'partial', readonly reason: string })
+    | {
+        readonly status: 'unsupported'
+        readonly reason: string
+        readonly sites: readonly []
+        readonly entities: readonly []
+        readonly sources: readonly []
+    }
+
 export type NavigationReferenceTarget = BoundPositionTarget | NamedReferenceTarget
 export type NavigationTarget = NavigationReferenceTarget
 
@@ -586,6 +695,39 @@ export function parseImplementationsV7Params (raw: unknown): ImplementationsV7Pa
         target = parseNamedReferenceTarget(raw.target, method, 'params.target')
     } else {
         invalidParams(method, 'params.target.kind must be "position" or "name".')
+    }
+    return { target }
+}
+
+function parseBoundScriptTarget (raw: Record<string, unknown>, method: string, context: string): BoundScriptTarget {
+    assertExactKeys(raw, ['kind', 'source'], method, context)
+    if (raw.kind !== 'script') {
+        invalidParams(method, `${context}.kind must be "script".`)
+    }
+    const source = parseNavigationSourceRecord(raw.source, method, `${context}.source`)
+    return {
+        kind: 'script',
+        source
+    }
+}
+
+export function parseOutgoingParams (raw: unknown): OutgoingParams {
+    const method = 'matlab/resolveOutgoingCalls'
+    if (!isPlainObject(raw)) {
+        invalidParams(method, 'expected parameter object with required key "target".')
+    }
+    assertExactKeys(raw, ['target'], method, 'params')
+    if (!isPlainObject(raw.target)) {
+        invalidParams(method, 'params.target must be an object.')
+    }
+    const kind = raw.target.kind
+    let target: OutgoingTarget
+    if (kind === 'name') {
+        target = parseNamedReferenceTarget(raw.target, method, 'params.target')
+    } else if (kind === 'script') {
+        target = parseBoundScriptTarget(raw.target, method, 'params.target')
+    } else {
+        invalidParams(method, 'params.target.kind must be "name" or "script".')
     }
     return { target }
 }
