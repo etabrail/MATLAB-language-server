@@ -9,7 +9,8 @@ import PathResolver, { PathResolutionResult } from '../../src/providers/navigati
 import {
     describeStructShape,
     FieldPathEngineDependencies,
-    findFieldPathUsages
+    findFieldPathUsages,
+    StructShapeAnalysis
 } from '../../src/indexing/FieldPathEngine'
 import { canonicalFileKey, toCanonicalFileUri } from '../../src/utils/CanonicalUriUtils'
 
@@ -1677,14 +1678,14 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         assert.strictEqual(d1.fields.a.truncatedByDepth, true)
         assert.strictEqual(d1.fields.a.consumed, 'required')
         assert.strictEqual(d1.fields.a.hasExistenceCheck, true)
-        assert.strictEqual(d1.fieldCount, 1)
+        assert.deepStrictEqual(Object.keys(d1.fields), ['a'])
+        assert.deepStrictEqual(d1.fields.a.children, {})
         // Unrelated `other.unrelatedField` does NOT contaminate isolated `cfg`!
         assert.strictEqual(d1.unresolvedCandidates.length, 0)
 
-        // Empty struct() -> complete with fields: {} and fieldCount: 0
+        // Empty struct() -> complete with fields: {}
         const emptyRes = await ws.queryShape(uri, findPos(src, 'emptyS', 0))
         assert.deepStrictEqual(emptyRes.coverageCauses, [])
-        assert.strictEqual(emptyRes.fieldCount, 0)
         assert.deepStrictEqual(emptyRes.fields, {})
 
         // Projected scalar leaf `cfg.a.b.c` -> unsupported!
@@ -1877,7 +1878,10 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const t0 = Date.now()
         const dagRes = await wsDag.queryShape(dagUri, findPos(dagSrc, 'out', 0), 8)
         assert.ok(Date.now() - t0 < 5000, 'Bounded DAG materialization took unexpectedly long')
-        assert.ok(dagRes.fieldCount <= 500)
+        function countFields (fields: StructShapeAnalysis['fields']): number {
+            return Object.values(fields).reduce((count, field) => count + 1 + countFields(field.children), 0)
+        }
+        assert.strictEqual(countFields(dagRes.fields), 500)
         assert.strictEqual(dagRes.unresolvedCandidateCount, 0)
         assert.deepStrictEqual(new Set(dagRes.coverageCauses), new Set([
             { kind: 'analysis_limit', affects: ['produced'] },
@@ -2299,7 +2303,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
     })
 
     it('M1, M2, M4, M5, M6, M7, M8, M12: validates invalid field probes, aliased memo contexts, builtin shadowing, direct/repeated cursors, dynamic rmfield/overwrite cleanup, single &/| and throwing loops, unknown merge anti-exclusion, and excluded targets', async () => {
-        // M1: legal empty and __proto__ isfield probes + Object.prototype field names serialize cleanly with exact fieldCount
+        // M1: keep constructor and toString when the source also probes empty and __proto__ names
         const m1Src = [
             'function s = probes()',
             's = struct(\'a\', 1, \'constructor\', 2, \'toString\', 3);',
@@ -2312,9 +2316,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const rM1 = await wsM1.queryShape(uM1, findPos(m1Src, 's', 0))
         assert.deepStrictEqual(rM1.coverageCauses, [])
         const serializedM1 = JSON.parse(JSON.stringify(rM1))
-        assert.strictEqual(serializedM1.fieldCount, Object.keys(serializedM1.fields).length)
-        assert.strictEqual(serializedM1.fields[''], undefined)
-        assert.strictEqual(Object.prototype.hasOwnProperty.call(serializedM1.fields, '__proto__'), false)
+        assert.deepStrictEqual(Object.keys(serializedM1.fields), ['a', 'constructor', 'toString'])
         assert.strictEqual(serializedM1.fields.constructor.produced, 'always')
         assert.strictEqual(serializedM1.fields.toString.produced, 'always')
 

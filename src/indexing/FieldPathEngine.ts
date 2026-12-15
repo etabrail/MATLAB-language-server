@@ -120,8 +120,6 @@ export interface StructShapeSite extends StructShapeSiteContext {
 }
 
 export interface StructShapeFieldNode<TSite> {
-    readonly name: string
-    readonly path: string
     readonly produced: StructFieldPresence
     readonly consumed: StructFieldConsumption
     readonly hasExistenceCheck: boolean
@@ -141,7 +139,6 @@ export interface StructShapeQueryInfo {
     readonly range: Range
     readonly rootVariable: string
     readonly prefixPath: readonly string[]
-    readonly canonicalPrefix: string
     readonly enclosingScope: string
     readonly origins: readonly string[]
 }
@@ -150,7 +147,6 @@ export interface StructShapeAnalysis<TSite = StructShapeSite> extends FieldAnaly
     readonly query: StructShapeQueryInfo
     readonly maxDepth: number
     readonly truncatedByDepth: boolean
-    readonly fieldCount: number
     readonly fields: Readonly<Record<string, StructShapeFieldNode<TSite>>>
 }
 
@@ -9309,8 +9305,7 @@ export async function describeStructShape (
 
     const mergeShapeNodes = (
         pMap: ReadonlyMap<string, ProducedFieldAcc> | undefined,
-        cMap: ReadonlyMap<string, ConsumedFieldAcc> | undefined,
-        pathPrefix: readonly string[]
+        cMap: ReadonlyMap<string, ConsumedFieldAcc> | undefined
     ): { readonly record: Record<string, StructShapeFieldNode<StructShapeSite>>, readonly anyPartial: boolean } => {
         const keySet = new Set<string>()
         if (pMap != null) {
@@ -9337,8 +9332,7 @@ export async function describeStructShape (
 
             const pf = pMap?.get(k)
             const cf = cMap?.get(k)
-            const curPath = [...pathPrefix, k]
-            const childRes = mergeShapeNodes(pf?.children, cf?.children, curPath)
+            const childRes = mergeShapeNodes(pf?.children, cf?.children)
 
             const produced: StructFieldPresence = pf?.presence ?? 'never'
             const consumed: StructFieldConsumption = cf?.consumed ?? 'never'
@@ -9362,8 +9356,6 @@ export async function describeStructShape (
 
             Object.defineProperty(record, k, {
                 value: {
-                    name: k,
-                    path: pathToKey(curPath),
                     produced,
                     consumed,
                     hasExistenceCheck,
@@ -9385,7 +9377,7 @@ export async function describeStructShape (
         return { record, anyPartial }
     }
 
-    const assembled = mergeShapeNodes(producedTree.fields, consumedTree, [])
+    const assembled = mergeShapeNodes(producedTree.fields, consumedTree)
 
     const coverage = FieldCoverage.shape(
         { failedFiles, skippedFiles, workspaceDiscoveryIncomplete, missingReleaseEnv },
@@ -9407,13 +9399,11 @@ export async function describeStructShape (
             range: selected.range,
             rootVariable: selected.rootVarName,
             prefixPath: selected.prefixPath,
-            canonicalPrefix: pathToKey(selected.prefixPath),
             enclosingScope: selected.enclosingScope,
             origins: Array.from(producedTree.origins).sort()
         },
         maxDepth,
         truncatedByDepth: producedTree.truncatedByDepth || consumedTruncatedByDepth,
-        fieldCount: totalFieldCount,
         sources: fieldSources(built.data, shapeSites(assembled.record), unresolvedCandidates),
         fields: assembled.record,
         unresolvedCandidates,

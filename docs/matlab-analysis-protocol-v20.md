@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v19
+# MATLAB Analysis Protocol v20
 
 ## Overview
 
@@ -8,13 +8,13 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 19
+      "version": 20
     }
   }
 }
 ```
 
-Serena and the server accept only the exact version 19 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
+Serena and the server accept only the exact version 20 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
 Install both repositories as a matched pair. The server provides no translation, aliases or downgrade path. Standard LSP rename is independent of custom mutation planning.
 
@@ -163,7 +163,7 @@ Each response has one of two closed forms, selected by `outcome`.
 | Method | Additional fields |
 | --- | --- |
 | `matlab/fieldPathUsagesWithStatus` | `producers`, `readers` and `existenceChecks` are arrays of confirmed occurrences. |
-| `matlab/structShapeWithStatus` | `maxDepth`, `truncatedByDepth`, `fieldCount`, `fields` and `siteContexts`. Each node retains its own `status`. |
+| `matlab/structShapeWithStatus` | `maxDepth`, `truncatedByDepth`, `fields` and `siteContexts`. Each node retains its own `status`. |
 
 Each cause has a distinct `kind` and a nonempty `affects` array of distinct categories. The union of those arrays determines all partial categories before project filtering. An empty union means complete coverage. Each unresolved example keeps its own `reason` and location.
 
@@ -202,9 +202,17 @@ Serena combines the affected categories with the categories of excluded confirme
 
 The detailed JSON reports `coverage_causes`, `unresolved_candidate_count`, `unresolved_candidates_omitted`, `unresolved_candidates_filtered`, `unresolved_candidates_retained` and `filtered_occurrence_count`. Each cause includes its affected categories. The complete rendered answer, including any warning, must fit `max_answer_chars`. A warning requires at least eight characters. Short answers give priority to status and counts.
 
+#### Struct shape tree
+
+The shape query has exactly `uri`, `range`, `rootVariable`, `prefixPath`, `enclosingScope` and `origins`. Join the segments of `prefixPath` with dots to form the canonical prefix. An empty array selects the root and yields an empty prefix.
+
+The keys of `fields` and `children` are field names. Join successive keys with dots to form a path relative to the selection. For example, when the selection is `cfg.radio`, a field `channel` with child `gain` gives the path `channel.gain`. The query prefix is `radio`.
+
+Each node has exactly `produced`, `consumed`, `hasExistenceCheck`, `status`, `producerCount`, `readerCount`, `existenceCheckCount`, `producers`, `readers`, `existenceChecks` and `children`, with an optional boolean `truncatedByDepth`. A leaf has an empty `children` object. Reject any extra keys in a shape response, query or node.
+
 #### Struct shape limits
 
-The server records `field_limit` only when it omits a field after returning 500 nodes across the tree. This cause requires a `fieldCount` of 500. Serena derives `truncated_by_field_limit` from the cause. A tree with exactly 500 nodes and no omitted fields has complete field count coverage. The requested depth has its own flag, `truncatedByDepth`.
+Count all returned nodes recursively, including parent nodes. Reject a tree with more than 500 nodes or a depth greater than `maxDepth`. The server records `field_limit` only when it omits a field after returning 500 nodes across the tree. This cause requires exactly 500 returned nodes. Serena derives `truncated_by_field_limit` from the cause. A tree with exactly 500 nodes and no omitted fields has complete field count coverage. The requested depth has its own flag, `truncatedByDepth`.
 
 #### Struct shape site contexts
 
@@ -319,9 +327,9 @@ Before writing, Serena reserves the affected paths and rejects conflicts with op
 
 ## Paired Release Verification
 
-Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 19 in `tests/fixtures/matlab-source-revision-v19.json` and `tests/fixtures/matlab-navigation-v19.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
+Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 20 in `tests/fixtures/matlab-source-revision-v20.json` and `tests/fixtures/matlab-navigation-v20.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 60 cases to pass with zero skips.
+The gate requires all 61 cases to pass with zero skips.
 
 1. Built-bundle stdio protocol handshake, routing, and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
 2. Real TypeScript catalog producer to Python adapter consumer contract (`test_runtime_matlab_real_catalog_producer_through_python_adapter`).
@@ -349,8 +357,8 @@ The gate requires all 60 cases to pass with zero skips.
 36. A symbol body requires the exact admitted URI and revision (`test_symbol_body_requires_exact_admitted_revision`).
 37. Grouped reference sites retain physical owners, snippet order and kind filters (`test_runtime_matlab_reference_files`).
 38-43. Struct shape coverage checks the unresolved candidate count at 39, 40, 41 and 80 candidates and the field limit at 500 and 501 nodes (`test_runtime_matlab_struct_shape_coverage`).
-44-48. Struct shape sites retain exact UTF-16 ranges at the 500-field limit and when one field is omitted. Detailed answers retain 420 distinct assignments at the default character limit and 500 at a larger limit. A filtered helper leaves only admitted contexts (`test_runtime_matlab_struct_shape_sites`).
-49-56. Field usage and struct shape distinguish an excluded dynamic candidate from an excluded known reader. Each method preserves partial workspace discovery and unavailable release information at the tested answer limits (`test_runtime_matlab_field_coverage`).
-57-60. Field usage coverage at 39, 40, 41 and 80 candidates preserves confirmed sites and accounts for a dynamic existence check outside the sample (`test_runtime_matlab_field_path_coverage`).
+44-49. Struct shape sites retain exact UTF-16 ranges at the 500-field limit and when one field is omitted. Detailed answers retain 420 distinct assignments at the default character limit and 500 at a larger limit. A filtered helper leaves only admitted contexts. A nested selection preserves its prefix, relative field paths and recursive count (`test_runtime_matlab_struct_shape_sites`).
+50-57. Field usage and struct shape distinguish an excluded dynamic candidate from an excluded known reader. Each method preserves partial workspace discovery and unavailable release information at the tested answer limits (`test_runtime_matlab_field_coverage`).
+58-61. Field usage coverage at 39, 40, 41 and 80 candidates preserves confirmed sites and accounts for a dynamic existence check outside the sample (`test_runtime_matlab_field_path_coverage`).
 
 Release or roll back the two builds together. There is no compatibility mode.

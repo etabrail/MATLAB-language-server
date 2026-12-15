@@ -138,7 +138,6 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
             assert.ok(result.outcome === 'analyzed')
             assert.strictEqual(result.truncatedByDepth, false)
-            assert.strictEqual(result.fieldCount, 500)
             assert.strictEqual(Object.keys(result.fields).length, 500)
             assert.strictEqual(result.unresolvedCandidateCount, 0)
             assert.deepStrictEqual(result.coverageCauses, count > 500
@@ -187,6 +186,41 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.deepStrictEqual(result.siteContexts[2], { ...result.siteContexts[1], conditional: true })
     })
 
+    it('encodes the selected prefix and relative nested field keys in the v20 shape response', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const src = [
+            'function cfg = build()',
+            'cfg = struct();',
+            'cfg.radio = struct(\'channel\', struct(\'gain\', 1));',
+            'v = cfg.radio.channel.gain;',
+            'end'
+        ].join('\n')
+        const uri = h.addFile('/repo/build.m', src)
+        const result = await h.provider.handleStructShapeWithStatusRequest({
+            target: h.target(uri, 3, 8),
+            maxDepth: 4
+        }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed')
+        assert.deepStrictEqual(new Set(Object.keys(result)), new Set([
+            'outcome', 'workspaceScope', 'query', 'sources', 'coverageCauses', 'unresolvedCandidateCount',
+            'unresolvedCandidates', 'failedFiles', 'skippedFiles', 'maxDepth', 'truncatedByDepth', 'fields', 'siteContexts'
+        ]))
+        assert.deepStrictEqual(new Set(Object.keys(result.query)), new Set([
+            'uri', 'range', 'rootVariable', 'prefixPath', 'enclosingScope', 'origins'
+        ]))
+        assert.strictEqual(result.query.rootVariable, 'cfg')
+        assert.deepStrictEqual(result.query.prefixPath, ['radio'])
+        assert.deepStrictEqual(Object.keys(result.fields), ['channel'])
+        const channel = result.fields.channel
+        assert.deepStrictEqual(Object.keys(channel.children), ['gain'])
+        for (const node of [channel, channel.children.gain]) {
+            assert.deepStrictEqual(new Set(Object.keys(node)), new Set([
+                'produced', 'consumed', 'hasExistenceCheck', 'status', 'producerCount', 'readerCount',
+                'existenceCheckCount', 'producers', 'readers', 'existenceChecks', 'children'
+            ]))
+        }
+    })
+
     it('respects the requested shape depth and indicates truncation', async () => {
         const h = createFieldAnalysisProviderHarness()
         const src = [
@@ -206,7 +240,10 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.deepStrictEqual(resFull.coverageCauses, [])
         assert.strictEqual(resFull.maxDepth, 4)
         assert.strictEqual(resFull.truncatedByDepth, false)
-        assert.strictEqual(resFull.fieldCount, 3)
+        assert.deepStrictEqual(Object.keys(resFull.fields), ['a'])
+        assert.deepStrictEqual(Object.keys(resFull.fields.a.children), ['b'])
+        assert.deepStrictEqual(Object.keys(resFull.fields.a.children.b.children), ['c'])
+        assert.deepStrictEqual(resFull.fields.a.children.b.children.c.children, {})
 
         const resShallow = await h.provider.handleStructShapeWithStatusRequest({
             target: h.target(uri, 0, 9),
@@ -215,7 +252,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.ok(resShallow.outcome === 'analyzed')
         assert.strictEqual(resShallow.maxDepth, 1)
         assert.strictEqual(resShallow.truncatedByDepth, true)
-        assert.strictEqual(resShallow.fieldCount, 1)
+        assert.deepStrictEqual(Object.keys(resShallow.fields), ['a'])
+        assert.deepStrictEqual(resShallow.fields.a.children, {})
         assert.deepStrictEqual(resShallow.coverageCauses, [])
         assert.strictEqual(resShallow.unresolvedCandidateCount, 0)
     })
