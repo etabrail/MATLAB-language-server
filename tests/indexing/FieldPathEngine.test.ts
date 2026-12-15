@@ -1715,7 +1715,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const srcRes = await ws.queryShape(uri, findPos(src, 'src', 0))
         assert.deepStrictEqual(srcRes.coverageCauses, [])
         assert.strictEqual(srcRes.fields.onlySrc.consumed, 'optional')
-        assert.strictEqual(srcRes.fields.onlySrc.readerCount, 1)
+        assert.strictEqual(srcRes.fields.onlySrc.countsBySource.reduce((n, row) => n + row.readers, 0), 1)
         assert.strictEqual(srcRes.fields.shared.consumed, 'never')
 
         // Wildcard import disables struct_merge -> fails closed to partial!
@@ -2256,7 +2256,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const formalSrcRes = await ws8C.queryShape(f8CUri, formalSrcPos)
         assert.deepStrictEqual(formalSrcRes.coverageCauses, [])
         assert.strictEqual(formalSrcRes.fields.onlySrc.consumed, 'optional')
-        assert.strictEqual(formalSrcRes.fields.onlySrc.readerCount, 1)
+        assert.strictEqual(formalSrcRes.fields.onlySrc.countsBySource.reduce((n, row) => n + row.readers, 0), 1)
 
         // H9: cloned struct literal preserves producer dynamic-key taint at caller
         const dynLitSrc = [

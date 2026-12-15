@@ -104,25 +104,32 @@ export interface FieldPathUsageAnalysis extends FieldAnalysis<UsageDimension> {
 export type StructFieldPresence = 'always' | 'conditional' | 'never'
 export type StructFieldConsumption = 'required' | 'optional' | 'never'
 
-export interface StructShapeFieldNode<TSite> {
+interface ShapeCounts {
+    uri: string
+    producers: number
+    readers: number
+    existenceChecks: number
+}
+
+export type FieldSourceCounts = Readonly<ShapeCounts>
+
+export interface StructShapeFieldNode<TSite, TCounts> {
     readonly produced: StructFieldPresence
     readonly consumed: StructFieldConsumption
     readonly hasExistenceCheck: boolean
     readonly status: 'complete' | 'partial'
     readonly truncatedByDepth?: boolean
-    readonly producerCount: number
-    readonly readerCount: number
-    readonly existenceCheckCount: number
+    readonly countsBySource: readonly TCounts[]
     readonly producers: readonly TSite[]
     readonly readers: readonly TSite[]
     readonly existenceChecks: readonly TSite[]
-    readonly children: Readonly<Record<string, StructShapeFieldNode<TSite>>>
+    readonly children: Readonly<Record<string, StructShapeFieldNode<TSite, TCounts>>>
 }
 
 export interface StructShapeAnalysis extends FieldAnalysis<ShapeDimension> {
     readonly maxDepth: number
     readonly truncatedByDepth: boolean
-    readonly fields: Readonly<Record<string, StructShapeFieldNode<FieldOccurrence>>>
+    readonly fields: Readonly<Record<string, StructShapeFieldNode<FieldOccurrence, FieldSourceCounts>>>
 }
 
 export interface FieldPathEngineDependencies {
@@ -9135,10 +9142,32 @@ export async function describeStructShape (
     let totalFieldCount = 0
     let hitFieldCap = false
 
+    // Count every occurrence before selecting representative sites for display.
+    const countBySource = (
+        producers: readonly FieldOccurrence[],
+        readers: readonly FieldOccurrence[],
+        existenceChecks: readonly FieldOccurrence[]
+    ): FieldSourceCounts[] => {
+        const rows = new Map<string, ShapeCounts>()
+        const groups = { producers, readers, existenceChecks }
+        for (const role of ['producers', 'readers', 'existenceChecks'] as const) {
+            for (const site of groups[role]) {
+                const key = canonicalFileKey(site.uri)
+                let row = rows.get(key)
+                if (row == null) {
+                    row = { uri: toCanonicalFileUri(site.uri), producers: 0, readers: 0, existenceChecks: 0 }
+                    rows.set(key, row)
+                }
+                row[role]++
+            }
+        }
+        return Array.from(rows.values()).sort((a, b) => a.uri < b.uri ? -1 : a.uri > b.uri ? 1 : 0)
+    }
+
     const mergeShapeNodes = (
         pMap: ReadonlyMap<string, ProducedFieldAcc> | undefined,
         cMap: ReadonlyMap<string, ConsumedFieldAcc> | undefined
-    ): { readonly record: Record<string, StructShapeFieldNode<FieldOccurrence>>, readonly anyPartial: boolean } => {
+    ): { readonly record: Record<string, StructShapeFieldNode<FieldOccurrence, FieldSourceCounts>>, readonly anyPartial: boolean } => {
         const keySet = new Set<string>()
         if (pMap != null) {
             for (const k of pMap.keys()) {
@@ -9151,7 +9180,7 @@ export async function describeStructShape (
             }
         }
         const sortedKeys = Array.from(keySet).filter(isValidMatlabFieldName).sort()
-        const record: Record<string, StructShapeFieldNode<FieldOccurrence>> = {}
+        const record: Record<string, StructShapeFieldNode<FieldOccurrence, FieldSourceCounts>> = {}
         let anyPartial = false
 
         for (const k of sortedKeys) {
@@ -9193,9 +9222,7 @@ export async function describeStructShape (
                     hasExistenceCheck,
                     status: nodeStatus,
                     ...(nodeTruncated ? { truncatedByDepth: true } : {}),
-                    producerCount: rawProducers.length,
-                    readerCount: rawReaders.length,
-                    existenceCheckCount: rawChecks.length,
+                    countsBySource: countBySource(rawProducers, rawReaders, rawChecks),
                     producers: sortAndCapSites(rawProducers, 3),
                     readers: sortAndCapSites(rawReaders, 3),
                     existenceChecks: sortAndCapSites(rawChecks, 2),

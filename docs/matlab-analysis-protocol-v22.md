@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v21
+# MATLAB Analysis Protocol v22
 
 ## Overview
 
@@ -8,13 +8,13 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 21
+      "version": 22
     }
   }
 }
 ```
 
-Serena and the server accept only the exact version 21 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
+Serena and the server accept only the exact version 22 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
 Install both repositories as a matched pair. The server provides no translation, aliases or downgrade path. Standard LSP rename is independent of custom mutation planning.
 
@@ -210,7 +210,7 @@ For example, a selection of `radio` in `cfg.radio.channel.gain` has root variabl
 
 Both methods use two tables for one successful response. Assign consecutive integer IDs starting at zero on first use. Build the tables after applying the sampling and field limits. Reject unused or duplicate entries, out-of-order first references and out-of-range IDs.
 
-- `sources` holds the committed revision of each reported file. The query refers to source 0. Process the site contexts next, then the returned unresolved candidates. Each `sourceId` indexes this array.
+- `sources` holds the committed revision of each reported file. The query refers to source 0. Process the site contexts next, then the returned unresolved candidates. For struct shapes, assign any remaining source IDs from `countsBySource` in field order. Process each parent before its children. Each `sourceId` indexes this array.
 - `siteContexts` holds the distinct contexts of confirmed occurrences. Use an empty array if there are no sites. Each `contextId` indexes this array. Visit producers, readers and existence checks in order. For a shape, visit each field in returned order and process its sites before descending into its children.
 - An unresolved example has exactly `sourceId`, `range`, `expression`, `category`, `kind` and `reason`. Its location is independent of the site contexts.
 
@@ -224,7 +224,7 @@ Serena resolves the references before rendering. Its Python sites retain their f
 
 The keys of `fields` and `children` are field names. Join successive keys with dots to form a path relative to the selection. For example, when the selection is `cfg.radio`, a field `channel` with child `gain` gives the path `channel.gain`. The query prefix is `radio`.
 
-Each node has exactly `produced`, `consumed`, `hasExistenceCheck`, `status`, `producerCount`, `readerCount`, `existenceCheckCount`, `producers`, `readers`, `existenceChecks` and `children`, with an optional boolean `truncatedByDepth`. A leaf has an empty `children` object. Reject any extra keys in a shape response, query or node.
+Each node has exactly `produced`, `consumed`, `hasExistenceCheck`, `status`, `countsBySource`, `producers`, `readers`, `existenceChecks` and `children`, with an optional boolean `truncatedByDepth`. A leaf has an empty `children` object. Reject any extra keys in a shape response, query or node.
 
 #### Struct shape limits
 
@@ -232,7 +232,20 @@ Count all returned nodes recursively, including parent nodes. Reject a tree with
 
 #### Struct shape sites
 
-Keep up to three producers, three readers and two existence checks on each field. Counts describe all occurrences before sampling and filtering. Excluded producers affect production coverage. Excluded readers and checks affect consumption coverage. Mark affected nodes, ancestors and overall coverage partial.
+For each returned field, group all confirmed occurrences by canonical file before selecting examples. Emit one `countsBySource` row per contributing file in canonical URI order. Each row has exactly `sourceId`, `producers`, `readers` and `existenceChecks`. The three counts are nonnegative integers. At least one must be positive. Use an empty array for a field without direct occurrences. Sum the rows to get each total before project filtering.
+
+For example, the selected file can contain three reads and a helper can contain a fourth read outside the sample.
+
+```json
+{
+  "countsBySource": [
+    {"sourceId": 0, "producers": 1, "readers": 3, "existenceChecks": 0},
+    {"sourceId": 1, "producers": 0, "readers": 1, "existenceChecks": 0}
+  ]
+}
+```
+
+Keep up to three producers, three readers and two existence checks on each field. The samples for a source and category cannot exceed its count. Verify each admitted revision even when it contributes only counts. Count all excluded occurrences from their rows exactly once. Excluded producers affect production coverage. Excluded readers and checks affect consumption coverage. Mark affected nodes, ancestors and overall coverage partial. Report dropped locations only for actual excluded examples. In this example, excluding the helper makes consumption partial even if all three displayed reads are admitted.
 
 Detailed shape answers number admitted contexts again in first-use order. `site_contexts` contains project-relative paths and the shared expression, scope, syntax kind, conditional flag and optional helper. Each displayed site has `context_id` and the zero-based start `line`. When `include_sites=True`, the detailed answer includes an empty `site_contexts` array if no sites remain. Answers with `include_sites=False` and reduced representations omit the table.
 
@@ -242,10 +255,10 @@ Every analyzed response to `matlab/fieldPathUsagesWithStatus` and `matlab/struct
 
 - The query
 - Each producer, reader and existence check
-- Each reported site at every level of the struct field tree
+- Each reported site and each `countsBySource` row at every level of the struct field tree
 - Each unresolved candidate
 
-A file that appears only in diagnostics, counts or omitted examples has no record. The query source must match the revision in the request. Missing, extra or duplicate records and malformed evidence are protocol errors.
+A file that appears only in diagnostics or omitted unresolved examples has no record. The query source must match the revision in the request. Missing, extra or duplicate records and malformed evidence are protocol errors.
 
 The server takes the revision, normalized text and parse data from the same committed index entry. It cannot fill gaps with live document text or a new disk read. It discards the evidence when an attempt fails. Only the successful attempt supplies the response. Incomplete workspace coverage must be explicit.
 
@@ -330,9 +343,9 @@ Before writing, Serena reserves the affected paths and rejects conflicts with op
 
 ## Paired Release Verification
 
-Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 21 in `tests/fixtures/matlab-source-revision-v21.json` and `tests/fixtures/matlab-navigation-v21.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
+Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 21 in `tests/fixtures/matlab-source-revision-v22.json` and `tests/fixtures/matlab-navigation-v22.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 61 cases to pass with zero skips.
+The gate requires all 76 cases to pass with zero skips.
 
 1. Built-bundle stdio protocol handshake, routing, and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
 2. Real TypeScript catalog producer to Python adapter consumer contract (`test_runtime_matlab_real_catalog_producer_through_python_adapter`).
@@ -363,5 +376,8 @@ The gate requires all 61 cases to pass with zero skips.
 44-49. Struct shape sites retain exact UTF-16 ranges at the 500-field limit and when one field is omitted. Detailed answers retain 420 distinct assignments at the default character limit and 500 at a larger limit. A filtered helper leaves only admitted contexts. A nested selection preserves its prefix, relative field paths and recursive count (`test_runtime_matlab_struct_shape_sites`).
 50-57. Field usage and struct shape distinguish an excluded dynamic candidate from an excluded known reader. Each method preserves partial workspace discovery and unavailable release information at the tested answer limits (`test_runtime_matlab_field_coverage`).
 58-61. Field usage coverage at 39, 40, 41 and 80 candidates preserves confirmed sites and accounts for a dynamic existence check outside the sample (`test_runtime_matlab_field_path_coverage`).
+
+62-73. Struct reads and existence checks cover excluded helpers before and beyond the sample limit, admitted helpers, and multiple excluded occurrences (`test_runtime_matlab_struct_shape_counts`).
+74-76. A fourth producer, a nested field and a changed source referenced only by counts verify production coverage, ancestor status and source freshness (`test_runtime_matlab_struct_shape_counts`).
 
 Release or roll back the two builds together. There is no compatibility mode.

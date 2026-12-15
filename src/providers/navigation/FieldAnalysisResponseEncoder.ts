@@ -10,6 +10,7 @@ import type {
     FieldOccurrence,
     FieldPathOccurrence,
     FieldPathUsageAnalysis,
+    FieldSourceCounts,
     SelectedField,
     StructShapeAnalysis,
     StructShapeFieldNode,
@@ -51,7 +52,7 @@ interface EncodedUsages extends FieldResponse<UsageDimension> {
 interface EncodedShape extends FieldResponse<ShapeDimension> {
     readonly maxDepth: number
     readonly truncatedByDepth: boolean
-    readonly fields: Readonly<Record<string, StructShapeFieldNode<FieldSite>>>
+    readonly fields: Readonly<Record<string, StructShapeFieldNode<FieldSite, SourceReference<FieldSourceCounts>>>>
 }
 
 export type FieldPathUsagesWithStatusResult = EncodedUsages | UnsupportedFieldAnalysis
@@ -80,6 +81,20 @@ export class FieldAnalysisResponseEncoder<D> {
 
     static shape (analysis: StructShapeAnalysis): EncodedShape {
         const encoder = new FieldAnalysisResponseEncoder(analysis)
+        // Reserve IDs for sampled contexts and candidates before any count-only source.
+        const uris = new Set<string>()
+        const collect = (fields: StructShapeAnalysis['fields']): void => {
+            for (const field of Object.values(fields)) {
+                for (const sites of [field.producers, field.readers, field.existenceChecks]) {
+                    for (const site of sites) uris.add(site.uri)
+                }
+                collect(field.children)
+            }
+        }
+        collect(analysis.fields)
+        for (const candidate of analysis.unresolvedCandidates) uris.add(candidate.uri)
+        for (const uri of uris) encoder.sourceId(uri)
+
         return encoder.finish({
             maxDepth: analysis.maxDepth,
             truncatedByDepth: analysis.truncatedByDepth,
@@ -137,6 +152,7 @@ export class FieldAnalysisResponseEncoder<D> {
     private fields (fields: StructShapeAnalysis['fields']): EncodedShape['fields'] {
         return Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, {
             ...field,
+            countsBySource: field.countsBySource.map(row => this.locate(row)),
             producers: field.producers.map(item => this.site(item)),
             readers: field.readers.map(item => this.site(item)),
             existenceChecks: field.existenceChecks.map(item => this.site(item)),
@@ -144,7 +160,6 @@ export class FieldAnalysisResponseEncoder<D> {
         }]))
     }
 
-    /** Only sampled candidates can introduce a source after the last confirmed site. */
     private finish<T> (payload: T): FieldResponse<D> & T {
         const { coverageCauses, unresolvedCandidateCount, unresolvedCandidates, failedFiles, skippedFiles } = this.analysis
         const response: FieldResponse<D> = {
