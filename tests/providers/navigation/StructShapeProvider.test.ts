@@ -408,18 +408,32 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.deepStrictEqual(Object.keys(resFull.fields.a.children.b.children), ['c'])
         assert.deepStrictEqual(resFull.fields.a.children.b.children.c.children, {})
 
-        const resShallow = await h.provider.handleStructShapeWithStatusRequest({
-            target: h.target(uri, 0, 9),
-            maxDepth: 1,
-            siteMode: 'sampled'
-        }, h.documentManager)
-        assert.ok(resShallow.outcome === 'analyzed')
-        assert.strictEqual(resShallow.maxDepth, 1)
-        assert.strictEqual(resShallow.truncatedByDepth, true)
-        assert.deepStrictEqual(Object.keys(resShallow.fields), ['a'])
-        assert.deepStrictEqual(resShallow.fields.a.children, {})
-        assert.deepStrictEqual(resShallow.coverageCauses, [])
-        assert.strictEqual(resShallow.unresolvedCandidateCount, 0)
+        // The nested read establishes demand at the depth limit without a direct read of a.
+        for (const siteMode of ['sampled', 'counts'] as const) {
+            const shallow = await h.provider.handleStructShapeWithStatusRequest({
+                target: h.target(uri, 0, 9),
+                maxDepth: 1,
+                siteMode
+            }, h.documentManager)
+            assert.ok(shallow.outcome === 'analyzed')
+            assert.strictEqual(shallow.maxDepth, 1)
+            assert.strictEqual(shallow.truncatedByDepth, true)
+            assert.deepStrictEqual(Object.keys(shallow.fields), ['a'])
+            assert.strictEqual(shallow.fields.a.truncatedByDepth, true)
+            assert.strictEqual(shallow.fields.a.consumed, 'required')
+            assert.deepStrictEqual(shallow.fields.a.children, {})
+            assert.deepStrictEqual(shallow.coverageCauses, [])
+            assert.strictEqual(shallow.unresolvedCandidateCount, 0)
+            if (siteMode === 'counts') {
+                assert.deepStrictEqual(shallow.fields.a.omittedBySource, [
+                    { sourceId: 0, producers: 1, readers: 0, existenceChecks: 0 }
+                ])
+            } else {
+                assert.ok('siteContexts' in shallow)
+                assert.strictEqual(shallow.fields.a.producers.length, 1)
+                assert.deepStrictEqual(shallow.fields.a.readers, [])
+            }
+        }
     })
 
     it('throws ContentModified when workspace snapshot keeps mutating across attempts', async () => {
