@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v14
+# MATLAB Analysis Protocol v15
 
 ## Overview
 
@@ -8,13 +8,13 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 14
+      "version": 15
     }
   }
 }
 ```
 
-Serena and the server accept only the exact version 14 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
+Serena and the server accept only the exact version 15 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
 Install both repositories as a matched pair. The server provides no translation, aliases or downgrade path. Standard LSP rename is independent of custom mutation planning.
 
@@ -153,6 +153,17 @@ The server retains the original source and document lifecycle across both attemp
 
 Both methods require workspace indexing. They use the same source checks and a workspace snapshot for each attempt. A valid partial result reports incomplete coverage. A changed source produces an error, never an empty partial result.
 
+#### Struct shape coverage
+
+Every `matlab/structShapeWithStatus` response includes both fields below. They apply only to this method.
+
+- `unresolvedCandidateCount` is the nonnegative integer count of distinct unresolved candidates after the server merges and deduplicates them. The server returns the first `min(40, unresolvedCandidateCount)` entries in `unresolvedCandidates`. Direct candidates precede unlinked workspace candidates. Any positive count requires `partial` status.
+- `truncatedByFieldLimit` is a boolean. It is true only when the server omits a field because it already returned 500 nodes across the tree. This requires `partial` status and `fieldCount` of 500. A tree with exactly 500 nodes and no omitted fields has a false flag. The requested depth has its own flag, `truncatedByDepth`.
+
+A `complete` or `unsupported` result has a count of zero and a false field limit flag. A partial result can also have these values if another condition limits the analysis.
+
+Serena checks the array length before filtering paths. It subtracts this length from the total to calculate how many candidates the server omitted. It reports local exclusions separately. The summary shows the unresolved total and identifies field limit truncation. The `reason` explains incomplete coverage. It does not encode an omission count. A file that occurs only in omitted candidates has no source record.
+
 #### Source revisions for field results
 
 Every response to `matlab/fieldPathUsagesWithStatus` and `matlab/structShapeWithStatus` must include a `sources` array. Use the open and closed record formats defined above. Each distinct canonical URI in the following locations must have exactly one source record.
@@ -247,9 +258,9 @@ Before writing, Serena reserves the affected paths and rejects conflicts with op
 
 ## Paired Release Verification
 
-Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 14 in `tests/fixtures/matlab-source-revision-v14.json` and `tests/fixtures/matlab-navigation-v14.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
+Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 15 in `tests/fixtures/matlab-source-revision-v15.json` and `tests/fixtures/matlab-navigation-v15.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 37 cases to pass with zero skips.
+The gate requires all 43 cases to pass with zero skips.
 
 1. Built-bundle stdio protocol handshake, routing, and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
 2. Real TypeScript catalog producer to Python adapter consumer contract (`test_runtime_matlab_real_catalog_producer_through_python_adapter`).
@@ -276,5 +287,6 @@ The gate requires all 37 cases to pass with zero skips.
 35. The client rejects duplicate file identities for either symbol order, even for metadata-only queries (`test_symbol_query_rejects_duplicate_file_identities`).
 36. A symbol body requires the exact admitted URI and revision (`test_symbol_body_requires_exact_admitted_revision`).
 37. Grouped reference sites retain physical owners, snippet order and kind filters (`test_runtime_matlab_reference_files`).
+38-43. Struct shape coverage checks the unresolved candidate count at 39, 40, 41 and 80 candidates and the field limit at 500 and 501 nodes (`test_runtime_matlab_struct_shape_coverage`).
 
 Release or roll back the two builds together. There is no compatibility mode.

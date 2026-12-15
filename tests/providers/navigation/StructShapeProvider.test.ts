@@ -87,6 +87,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.strictEqual(r1.consumedStatus, 'unsupported')
         assert.strictEqual(r1.maxDepth, 2)
         assert.strictEqual(r1.fieldCount, 0)
+        assert.strictEqual(r1.truncatedByFieldLimit, false)
+        assert.strictEqual(r1.unresolvedCandidateCount, 0)
         assert.deepStrictEqual(r1.fields, {})
         assert.deepStrictEqual(r1.sources, [])
 
@@ -100,6 +102,49 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.strictEqual(r2.status, 'unsupported')
         assert.strictEqual(r2.maxDepth, 8)
     })
+
+    for (const count of [39, 40, 41, 80]) {
+        it(`counts all ${count} unresolved candidates and includes sources only for reported sites`, async () => {
+            const h = createFieldAnalysisProviderHarness()
+            const src = [
+                'function cfg = build(key)',
+                'cfg = struct(\'value\', 1);',
+                ...Array<string>(count - 1).fill('x = cfg.(key);'),
+                'x = last(cfg, key);',
+                'end'
+            ].join('\n')
+            const uri = h.addFile('/repo/build.m', src)
+            const helper = h.addFile('/repo/last.m', 'function x = last(cfg, key)\nx = cfg.(key);\nend', { openInEditor: false })
+            h.setOnResolvePathDetailed(name => name === 'last' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+
+            const target = h.target(uri, 1, 0)
+            const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
+            assert.strictEqual(result.status, 'partial')
+            assert.strictEqual(result.unresolvedCandidateCount, count)
+            assert.strictEqual(result.truncatedByFieldLimit, false)
+            assert.strictEqual(result.unresolvedCandidates.length, Math.min(count, 40))
+            assert.deepStrictEqual(result.sources.map(s => s.uri), count > 40 ? [uri] : [uri, helper])
+            assert.strictEqual(result.unresolvedCandidates.some(c => c.uri === helper), count <= 40)
+            assert.match(result.reason ?? '', /Dynamic field read/)
+            assert.doesNotMatch(result.reason ?? '', /candidates omitted/)
+        })
+    }
+
+    for (const count of [500, 501]) {
+        it(`reports the field limit only if the server omits a field from ${count} fields`, async () => {
+            const h = createFieldAnalysisProviderHarness()
+            const args = Array.from({ length: count }, (_, i) => `'field${i}', ${i}`).join(', ')
+            const uri = h.addFile('/repo/build.m', `function cfg = build()\ncfg = struct(${args});\nend`)
+            const target = h.target(uri, 0, 9)
+            const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
+            assert.strictEqual(result.status, count > 500 ? 'partial' : 'complete')
+            assert.strictEqual(result.truncatedByFieldLimit, count > 500)
+            assert.strictEqual(result.truncatedByDepth, false)
+            assert.strictEqual(result.fieldCount, 500)
+            assert.strictEqual(Object.keys(result.fields).length, 500)
+            assert.strictEqual(result.unresolvedCandidateCount, 0)
+        })
+    }
 
     it('respects the requested shape depth and indicates truncation', async () => {
         const h = createFieldAnalysisProviderHarness()
@@ -128,6 +173,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.strictEqual(resShallow.status, 'complete')
         assert.strictEqual(resShallow.maxDepth, 1)
         assert.strictEqual(resShallow.truncatedByDepth, true)
+        assert.strictEqual(resShallow.truncatedByFieldLimit, false)
         assert.strictEqual(resShallow.fieldCount, 1)
     })
 

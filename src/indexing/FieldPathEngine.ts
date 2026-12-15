@@ -174,7 +174,9 @@ export interface StructShapeWithStatusResult {
     readonly consumedStatus: FieldPathCompletenessStatus
     readonly maxDepth: number
     readonly truncatedByDepth: boolean
+    readonly truncatedByFieldLimit: boolean
     readonly fieldCount: number
+    readonly unresolvedCandidateCount: number
     readonly fields: Readonly<Record<string, StructShapeFieldNode>>
     readonly sources: readonly NavigationSourceRecord[]
     readonly unresolvedCandidates: readonly FieldPathUnresolvedCandidate[]
@@ -7257,7 +7259,9 @@ export function makeUnsupportedStructShapeResult (
         consumedStatus: 'unsupported',
         maxDepth: clampedDepth,
         truncatedByDepth: false,
+        truncatedByFieldLimit: false,
         fieldCount: 0,
+        unresolvedCandidateCount: 0,
         fields: {},
         sources: [],
         unresolvedCandidates: [],
@@ -9751,8 +9755,7 @@ export async function describeStructShape (
         dedupPushCandidate(mergedUnresolved, u)
     }
     const MAX_SHAPE_UNRESOLVED_CANDIDATES = 40
-    const omittedUnresolvedCount = Math.max(0, mergedUnresolved.length - MAX_SHAPE_UNRESOLVED_CANDIDATES)
-    const allUnresolved = mergedUnresolved.slice(0, MAX_SHAPE_UNRESOLVED_CANDIDATES)
+    const returnedCandidates = mergedUnresolved.slice(0, MAX_SHAPE_UNRESOLVED_CANDIDATES)
 
     const producedStatus: FieldPathCompletenessStatus = producedReasons.size === 0 ? 'complete' : 'partial'
     const consumedStatus: FieldPathCompletenessStatus = consumedReasons.size === 0 ? 'complete' : 'partial'
@@ -9769,14 +9772,11 @@ export async function describeStructShape (
         return single.length > 160 ? `${single.slice(0, 157)}...` : single
     }
     const allReasons = Array.from(new Set([...producedReasons, ...consumedReasons].map(normalizeReason)))
-    const baseSummary = allReasons.length === 0
+    const summaryReason = allReasons.length === 0
         ? (overallStatus === 'partial' ? 'Struct shape analysis completed with partial coverage.' : undefined)
         : allReasons.length <= 3
             ? allReasons.join(' ')
             : `${allReasons.slice(0, 3).join(' ')} (+${allReasons.length - 3} more)`
-    const summaryReason = baseSummary != null && omittedUnresolvedCount > 0
-        ? `${baseSummary} (${omittedUnresolvedCount} additional unresolved candidates omitted)`
-        : baseSummary
 
     return {
         status: overallStatus,
@@ -9795,10 +9795,12 @@ export async function describeStructShape (
         consumedStatus,
         maxDepth,
         truncatedByDepth: producedTree.truncatedByDepth || consumedTruncatedByDepth,
+        truncatedByFieldLimit: hitFieldCap,
         fieldCount: totalFieldCount,
-        sources: fieldSources(built.data, shapeSites(assembled.record), allUnresolved),
+        unresolvedCandidateCount: mergedUnresolved.length,
+        sources: fieldSources(built.data, shapeSites(assembled.record), returnedCandidates),
         fields: assembled.record,
-        unresolvedCandidates: allUnresolved,
+        unresolvedCandidates: returnedCandidates,
         failedFiles,
         skippedFiles
     }

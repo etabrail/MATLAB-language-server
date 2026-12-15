@@ -1,7 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 /**
- * Test-only framed JSON-RPC stdio peer for paired cross-repository MATLAB navigation and mutation planning v14
+ * Test-only framed JSON-RPC stdio peer for paired cross-repository MATLAB navigation and mutation planning v15
  * (`matlab/definitionWithStatus`, `matlab/referencesWithStatus`, `matlab/resolveImplementations`,
  * `matlab/resolveOutgoingCalls`, `matlab/planMutation` and `matlab/validatePlanFreshness`) verification.
  *
@@ -773,7 +773,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
     })
 
     connection.onInitialized(() => {
-        connection.console.log('MVM attach success (synthetic navigation v14 stdio harness peer)')
+        connection.console.log('MVM attach success (synthetic navigation v15 stdio harness peer)')
     })
 
     connection.onHover(params => {
