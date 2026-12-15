@@ -38,7 +38,8 @@ import PathResolver, { PathResolutionResult } from '../providers/navigation/Path
 import {
     createFileExternalTarget,
     createMetadataExternalTarget,
-    ExternalTarget
+    ExternalTarget,
+    externalTargetKey
 } from '../providers/navigation/ExternalTarget'
 import {
     canonicalFileKey,
@@ -548,6 +549,7 @@ export async function resolveClassByName (
                         sourceIndex: getSourceIndexForEntry(entry, deps.documentManager, deps.trackedView)
                     }
                 }
+                return { kind: 'not_found' }
             }
         }
 
@@ -621,7 +623,13 @@ export async function resolveClassByName (
                 const cand = `${prefix}.${rawClassName}`
                 const hit = await tryResolveSingleClassExpr(cand)
                 if (hit.kind === 'workspace_class' || hit.kind === 'external_class') {
-                    const hitKey = hit.kind === 'workspace_class' ? hit.canonicalKey : `ext:${hit.qualifiedName}`
+                    const hitKey = hit.kind === 'workspace_class'
+                        ? hit.canonicalKey
+                        : `ext:${externalTargetKey(
+                            hit.uri != null
+                                ? createFileExternalTarget(hit.qualifiedName, 'class', hit.uri)
+                                : createMetadataExternalTarget(hit.qualifiedName, 'class')
+                        )}`
                     if (!seenHitKeys.has(hitKey)) {
                         seenHitKeys.add(hitKey)
                         wildcardHits.push(hit)

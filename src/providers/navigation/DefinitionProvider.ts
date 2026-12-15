@@ -173,6 +173,11 @@ type ResolvedMemberOutcome =
         readonly candidates: DefinitionCandidateInfo[]
     }
     | {
+        readonly kind: 'unsupported'
+        readonly reason: string
+        readonly unsupportedCause?: DefinitionUnsupportedCause
+    }
+    | {
         readonly kind: 'not_found'
     }
 
@@ -584,6 +589,9 @@ function definitionResultsMatch (a: DefinitionWithStatusResult, b: DefinitionWit
         const aKeys = (a.candidates ?? []).map(definitionCandidateComparisonKey).sort().join('\0')
         const bKeys = (b.candidates ?? []).map(definitionCandidateComparisonKey).sort().join('\0')
         return aKeys === bKeys && (aKeys.length > 0 || a.reason === b.reason)
+    }
+    if (a.status === 'unsupported') {
+        return a.unsupportedCause === b.unsupportedCause
     }
     return true
 }
@@ -1636,13 +1644,32 @@ class DefinitionProvider {
                 const buildExternalMemberOutcome = async (
                     defining: string,
                     memberKind: ExternalMetadataTargetKind
-                ): Promise<Extract<ResolvedMemberOutcome, { kind: 'external' }>> => {
+                ): Promise<ResolvedMemberOutcome> => {
                     const qualifiedName = `${defining}.${memberName}`
                     const resolvedExt = await resolveExpressionFile(defining, canonicalUri)
+                    if (resolvedExt.status === 'resolved' && isUriInWorkspace(resolvedExt.uri)) {
+                        if (!FileNameUtils.isMFile(resolvedExt.fsPath)) {
+                            return {
+                                kind: 'unsupported',
+                                unsupportedCause: 'unverified_target',
+                                reason: `Workspace defining class "${defining}" resolves to non-.m file "${resolvedExt.fsPath}" which has no representable MATLAB source declaration.`
+                            }
+                        }
+                        const wsDefiningClass = await resolveClassByName(defining, canonicalUri, undefined)
+                        if (wsDefiningClass.kind === 'workspace_class') {
+                            return await resolveMemberInClassHierarchy(
+                                wsDefiningClass,
+                                memberName,
+                                new Set(visited),
+                                instanceDispatchOnly
+                            )
+                        }
+                        return { kind: 'not_found' }
+                    }
                     const isSameClass = defining === meta.name
                     let extUri: string | undefined
                     let extFsPath: string | undefined
-                    if (resolvedExt.status === 'resolved' && !isUriInWorkspace(resolvedExt.uri)) {
+                    if (resolvedExt.status === 'resolved') {
                         extUri = resolvedExt.uri
                         extFsPath = resolvedExt.fsPath
                     } else if (isSameClass && startClass.uri != null && !isUriInWorkspace(startClass.uri)) {
@@ -1702,6 +1729,7 @@ class DefinitionProvider {
             const externalHits = new Map<string, Extract<ResolvedMemberOutcome, { kind: 'external' }>>()
             const ambiguousReasons: string[] = []
             const ambiguousCandidates: DefinitionCandidateInfo[] = []
+            let firstUnsupported: Extract<ResolvedMemberOutcome, { kind: 'unsupported' }> | undefined
 
             for (const baseRef of startClass.classdefInfo.baseClasses) {
                 const resolvedBase = await resolveClassByName(baseRef.name, startClass.uri, undefined)
@@ -1731,6 +1759,8 @@ class DefinitionProvider {
                 } else if (subRes.kind === 'ambiguous') {
                     ambiguousReasons.push(subRes.reason)
                     ambiguousCandidates.push(...subRes.candidates)
+                } else if (subRes.kind === 'unsupported' && firstUnsupported == null) {
+                    firstUnsupported = subRes
                 }
             }
 
@@ -1767,6 +1797,9 @@ class DefinitionProvider {
             }
             if (extValues.length === 1) {
                 return extValues[0]
+            }
+            if (firstUnsupported != null) {
+                return firstUnsupported
             }
 
             return { kind: 'not_found' }
@@ -2059,6 +2092,14 @@ class DefinitionProvider {
                     candidates: memberOutcome.candidates
                 }
             }
+            if (memberOutcome.kind === 'unsupported') {
+                return {
+                    locations: [],
+                    status: 'unsupported',
+                    ...(memberOutcome.unsupportedCause != null ? { unsupportedCause: memberOutcome.unsupportedCause } : {}),
+                    reason: memberOutcome.reason
+                }
+            }
 
             return {
                 locations: [],
@@ -2157,6 +2198,14 @@ class DefinitionProvider {
                                 candidates: memberRes.candidates
                             }
                         }
+                        if (memberRes.kind === 'unsupported') {
+                            return {
+                                locations: [],
+                                status: 'unsupported',
+                                ...(memberRes.unsupportedCause != null ? { unsupportedCause: memberRes.unsupportedCause } : {}),
+                                reason: memberRes.reason
+                            }
+                        }
                     }
 
                     // 4. Plain MATLAB script (no classdef and no matching primary function, e.g., `startup.m`)
@@ -2211,7 +2260,10 @@ class DefinitionProvider {
                                     targetFsPath = fileFsPath
                                 } else {
                                     const resolvedDef = await resolveExpressionFile(defining, canonicalUri)
-                                    if (resolvedDef.status === 'resolved' && !isUriInWorkspace(resolvedDef.uri)) {
+                                    if (resolvedDef.status === 'resolved') {
+                                        if (isUriInWorkspace(resolvedDef.uri)) {
+                                            return await inspectResolvedFile(resolvedDef.uri, resolvedDef.fsPath)
+                                        }
                                         targetUri = resolvedDef.uri
                                         targetFsPath = resolvedDef.fsPath
                                     }
@@ -2320,6 +2372,14 @@ class DefinitionProvider {
                             candidates: memberRes.candidates
                         }
                     }
+                    if (memberRes.kind === 'unsupported') {
+                        return {
+                            locations: [],
+                            status: 'unsupported',
+                            ...(memberRes.unsupportedCause != null ? { unsupportedCause: memberRes.unsupportedCause } : {}),
+                            reason: memberRes.reason
+                        }
+                    }
                 }
             }
 
@@ -2393,7 +2453,7 @@ class DefinitionProvider {
 
                 // 2. Wildcard imports (check all matching prefixes to detect ambiguity!)
                 if (activeImports.wildcardPrefixes.length > 0) {
-                    const wcHits: DefinitionWithStatusResult[] = []
+                    const wcHits: Array<{ readonly result: DefinitionWithStatusResult, readonly candidateLabel: string }> = []
                     const seenKeys = new Set<string>()
                     for (const prefix of activeImports.wildcardPrefixes) {
                         const cand = `${prefix}.${rawJoined}`
@@ -2415,14 +2475,14 @@ class DefinitionProvider {
                                     : `label:${cand}`)
                         if (!seenKeys.has(hitKey)) {
                             seenKeys.add(hitKey)
-                            wcHits.push(hit)
+                            wcHits.push({ result: hit, candidateLabel: cand })
                         }
                     }
                     if (wcHits.length === 1) {
-                        return wcHits[0]
+                        return wcHits[0].result
                     }
                     if (wcHits.length > 1) {
-                        const candidates: DefinitionCandidateInfo[] = wcHits.map((h): DefinitionCandidateInfo => {
+                        const candidates: DefinitionCandidateInfo[] = wcHits.map(({ result: h, candidateLabel }): DefinitionCandidateInfo => {
                             if (h.status === 'resolved' && h.locations.length > 0) {
                                 return {
                                     kind: 'local',
@@ -2440,7 +2500,7 @@ class DefinitionProvider {
                             }
                             return {
                                 kind: 'label',
-                                label: rawJoined
+                                label: candidateLabel
                             }
                         })
                         return {
@@ -2686,6 +2746,14 @@ class DefinitionProvider {
                                 status: 'ambiguous',
                                 reason: methodOutcome.reason,
                                 candidates: methodOutcome.candidates
+                            }
+                        }
+                        if (methodOutcome.kind === 'unsupported') {
+                            return {
+                                locations: [],
+                                status: 'unsupported',
+                                ...(methodOutcome.unsupportedCause != null ? { unsupportedCause: methodOutcome.unsupportedCause } : {}),
+                                reason: methodOutcome.reason
                             }
                         }
                     }
@@ -3043,6 +3111,14 @@ class DefinitionProvider {
                             status: 'ambiguous',
                             reason: memberRes.reason,
                             candidates: memberRes.candidates
+                        }
+                    }
+                    if (memberRes.kind === 'unsupported') {
+                        return {
+                            locations: [],
+                            status: 'unsupported',
+                            ...(memberRes.unsupportedCause != null ? { unsupportedCause: memberRes.unsupportedCause } : {}),
+                            reason: memberRes.reason
                         }
                     }
                     return {

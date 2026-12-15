@@ -1514,7 +1514,16 @@ export async function analyzeOutgoingCalls (
             }
             return
         }
-        if (res.status === 'external' && res.externalTarget != null) {
+        if (res.status === 'external') {
+            if (res.externalTarget == null) {
+                recordUnresolvedSite(
+                    fromRange,
+                    expression,
+                    'unverified_target',
+                    res.reason ?? `External call target "${expression}" lacked verified target identity.`
+                )
+                return
+            }
             const edge = buildExternalEdge(res.externalTarget, edgeKind, viaInstanceDispatch)
             if (edge != null) {
                 sitesCollector.record({

@@ -56,14 +56,32 @@ function requireNonBlankQualifiedName (qualifiedName: string): string {
     return qualifiedName
 }
 
+const FILE_URI_EMPTY_PATH_AUTHORITY_REGEX = /^file:\/\/[^/]+$/i
+
 export function createFileExternalTarget (
     qualifiedName: string,
     kind: ExternalFileTargetKind,
     uri: string
 ): FileExternalTarget {
     const validName = requireNonBlankQualifiedName(qualifiedName)
+    if (
+        typeof uri !== 'string' ||
+        uri.trim().length === 0 ||
+        uri.includes('?') ||
+        uri.includes('#') ||
+        (isFileUri(uri) && !uri.toLowerCase().startsWith('file://')) ||
+        FILE_URI_EMPTY_PATH_AUTHORITY_REGEX.test(uri)
+    ) {
+        throw new Error(`FileExternalTarget requires a canonical file:// URI; got "${uri}".`)
+    }
     const canonicalUri = toCanonicalFileUri(uri)
-    if (!isFileUri(canonicalUri)) {
+    if (
+        !isFileUri(canonicalUri) ||
+        !canonicalUri.startsWith('file://') ||
+        canonicalUri.includes('?') ||
+        canonicalUri.includes('#') ||
+        tryGetNormalizedFsPath(canonicalUri) == null
+    ) {
         throw new Error(`FileExternalTarget requires a canonical file:// URI; got "${uri}".`)
     }
     return {

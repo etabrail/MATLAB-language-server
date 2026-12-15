@@ -28,6 +28,7 @@ import MatlabLifecycleManager from '../../../src/lifecycle/MatlabLifecycleManage
 import PathSynchronizer from '../../../src/lifecycle/PathSynchronizer'
 import NotificationService from '../../../src/notifications/NotificationService'
 import DefinitionProvider from '../../../src/providers/navigation/DefinitionProvider'
+import { createFileExternalTarget } from '../../../src/providers/navigation/ExternalTarget'
 import { buildDefinitionV6FromLegacyOutcome } from '../../../src/indexing/MatlabDefinitionResolver'
 import PathResolver, { PathResolutionResult } from '../../../src/providers/navigation/PathResolver'
 import { RenameEnvironmentInfo, RenameEnvironmentProvider } from '../../../src/refactoring/MatlabRenameEnvironmentService'
@@ -3665,6 +3666,77 @@ describe('DefinitionProvider (Wave 7)', () => {
             assert.strictEqual(res.status, 'not_found')
             assert.strictEqual(res.externalTarget, undefined)
         })
+
+        it('keeps workspace definingClass local instead of fabricating metadata for inherited external member', async () => {
+            const wsDir = path.join(tempDir, 'v9_inherited_ws_def')
+            const extDir = path.join(tempDir, 'v9_inherited_ext_sub')
+            await fs.mkdir(wsDir, { recursive: true })
+            await fs.mkdir(extDir, { recursive: true })
+            const wsBaseMex = path.join(wsDir, 'WsBase.mexw64')
+            const extSubPath = path.join(extDir, 'ExtSubOfWs.m')
+            await fs.writeFile(wsBaseMex, '')
+            await fs.writeFile(extSubPath, 'classdef ExtSubOfWs < WsBase\nend\n')
+
+            const h = makeTestHarness({
+                workspaceRoots: [toCanonicalFileUri(wsDir)],
+                pathMap: {
+                    ExtSubOfWs: extSubPath,
+                    WsBase: wsBaseMex
+                },
+                externalMetadata: {
+                    ExtSubOfWs: {
+                        name: 'ExtSubOfWs',
+                        isAbstract: false,
+                        isSealed: false,
+                        restrictsSubclassing: false,
+                        directSuperclasses: ['WsBase'],
+                        transitiveSuperclasses: ['WsBase'],
+                        abstractMethods: [],
+                        abstractProperties: [],
+                        methods: [{
+                            name: 'inheritedOp',
+                            definingClass: 'WsBase',
+                            isAbstract: false,
+                            isSealed: false,
+                            isStatic: false,
+                            access: 'public'
+                        }],
+                        properties: []
+                    }
+                }
+            })
+
+            const callerPath = path.join(wsDir, 'caller.m')
+            const callerSrc = 'function caller()\n    ExtSubOfWs.inheritedOp();\nend\n'
+            const callerUri = h.registerFile(callerPath, callerSrc, createCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        createRawFunction('caller', [0, 9, 0, 15], [0, 0, 2, 3], {
+                            functionOrUnboundReferences: [{
+                                name: 'ExtSubOfWs.inheritedOp',
+                                range: [1, 4, 1, 26],
+                                components: [
+                                    { name: 'ExtSubOfWs', range: [1, 4, 1, 14] },
+                                    { name: 'inheritedOp', range: [1, 15, 1, 26] }
+                                ]
+                            }]
+                        })
+                    ]
+                }
+            }))
+
+            const res = await h.provider.resolveDefinitionStatusForDocument(
+                { textDocument: { uri: callerUri }, position: Position.create(1, 18) },
+                h.documentManager
+            )
+            assert.strictEqual(res.status, 'unsupported')
+            assert.strictEqual(res.unsupportedCause, 'unverified_target')
+            assert.strictEqual(res.externalTarget, undefined)
+        })
     })
 
     describe('V9 identity', () => {
@@ -3756,6 +3828,79 @@ describe('DefinitionProvider (Wave 7)', () => {
             )
             assert.ok('missingSourceUris' in missingLocal)
             assert.deepStrictEqual(missingLocal.missingSourceUris, [missingLocalUri])
+        })
+
+        it('preserves qualified wildcard candidate labels when a workspace binary conflicts with a local function', async () => {
+            const wsDir = path.join(tempDir, 'v9_wc_label_ws')
+            const pkgADir = path.join(wsDir, '+pkgA')
+            const pkgBDir = path.join(wsDir, '+pkgB')
+            await fs.mkdir(pkgADir, { recursive: true })
+            await fs.mkdir(pkgBDir, { recursive: true })
+            const pkgAFnPath = path.join(pkgADir, 'compute.m')
+            const pkgBMexPath = path.join(pkgBDir, 'compute.mexw64')
+            await fs.writeFile(pkgBMexPath, '')
+
+            const h = makeTestHarness({
+                workspaceRoots: [toCanonicalFileUri(wsDir)],
+                pathMap: {
+                    'pkgA.compute': pkgAFnPath,
+                    'pkgB.compute': pkgBMexPath
+                }
+            })
+            h.registerFile(pkgAFnPath, 'function y = compute(x)\n    y = x;\nend\n', createCodeInfo({
+                package: 'pkgA',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [createRawFunction('compute', [0, 13, 0, 20], [0, 0, 2, 3])]
+                }
+            }))
+
+            const callerPath = path.join(wsDir, 'caller.m')
+            const callerSrc = 'function caller()\n    import pkgA.*\n    import pkgB.*\n    compute(1);\nend\n'
+            const callerUri = h.registerFile(callerPath, callerSrc, createCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        createRawFunction('caller', [0, 9, 0, 15], [0, 0, 4, 3], {
+                            functionOrUnboundReferences: [
+                                { name: 'import', range: [1, 4, 1, 10], components: [{ name: 'import', range: [1, 4, 1, 10] }] },
+                                { name: 'import', range: [2, 4, 2, 10], components: [{ name: 'import', range: [2, 4, 2, 10] }] },
+                                { name: 'compute', range: [3, 4, 3, 11], components: [{ name: 'compute', range: [3, 4, 3, 11] }] }
+                            ]
+                        })
+                    ]
+                }
+            }))
+
+            const res = await h.provider.resolveDefinitionStatusForDocument(
+                { textDocument: { uri: callerUri }, position: Position.create(3, 6) },
+                h.documentManager
+            )
+            assert.strictEqual(res.status, 'ambiguous')
+            assert.ok(res.candidates != null && res.candidates.length === 2)
+            assert.strictEqual(res.candidates[0].kind, 'local')
+            assert.deepStrictEqual(res.candidates[1], { kind: 'label', label: 'pkgB.compute' })
+        })
+
+        it('rejects malformed, empty-path authority, and query/fragment URIs in createFileExternalTarget', () => {
+            for (const badUri of [
+                'file://remote-host',
+                'file:relative.m',
+                'file:///C:/toolbox/foo.m?x=1',
+                'file:///C:/toolbox/foo.m#L1',
+                'untitled:Untitled-1'
+            ]) {
+                assert.throws(
+                    () => createFileExternalTarget('RemoteSym', 'function', badUri),
+                    /canonical file:\/\/ URI/
+                )
+            }
         })
     })
 })
