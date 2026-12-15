@@ -34,6 +34,7 @@ import {
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../utils/CanonicalUriUtils'
+import type { MutationTarget } from '../providers/navigation/MatlabNavigationProtocol'
 
 export type MutationOperationKind = 'safe_delete' | 'rename'
 
@@ -41,13 +42,11 @@ export interface MutationPlanToken {
     readonly planId: string
     readonly editDigest: string
     readonly touchedFileHashes: Readonly<Record<string, string>>
-    readonly openedForPlanningUris: readonly string[]
 }
 
 export interface ValidatePlanFreshnessParams {
     readonly planId: string
     readonly editDigest: string
-    readonly closedPlanningUris?: readonly string[]
 }
 
 export interface ValidatePlanFreshnessResult {
@@ -119,8 +118,8 @@ interface PlanOpenFileRecord {
 interface StoredMutationPlan {
     readonly planId: string
     readonly operation: MutationOperationKind
-    readonly targetKey: string
-    readonly operationParams: string
+    readonly target: MutationTarget
+    readonly newName?: string
     readonly editDigest: string
     readonly allowedWorkspaceRoots: readonly string[]
     readonly allowedWorkspaceRootRealpaths: ReadonlyMap<string, string>
@@ -128,10 +127,7 @@ interface StoredMutationPlan {
     readonly scannedFileSetDigest: string
     readonly eligibleDiskKeys: ReadonlySet<string>
     readonly closedFileHashes: ReadonlyMap<string, string>
-    readonly closedFileGenerations: ReadonlyMap<string, number>
     readonly openFileRecords: ReadonlyMap<string, PlanOpenFileRecord>
-    readonly declaredPlanningKeys: ReadonlySet<string>
-    readonly declaredPlanningUris: readonly string[]
     readonly expectedClassFolderTrees: readonly ExpectedClassFolderTree[]
     readonly expectedRenamedDirTrees: readonly ExpectedRenamedDirTree[]
     readonly expectedAbsentDestinations: readonly ExpectedAbsentDestination[]
@@ -145,12 +141,11 @@ interface StoredMutationPlan {
 
 export interface CreateMutationPlanInput {
     readonly operation: MutationOperationKind
-    readonly targetKey: string
-    readonly operationParams: string
+    readonly target: MutationTarget
+    readonly newName?: string
     readonly workspaceEdit: WorkspaceEdit
     readonly snapshot: WorkspaceAnalysisSnapshot
     readonly eligibleWorkspaceKeys: ReadonlySet<string>
-    readonly openedForPlanningUris?: readonly string[]
     readonly expectedClassFolderTrees?: readonly ExpectedClassFolderTree[]
 }
 
@@ -578,9 +573,7 @@ async function verifyExpectedRenamedDirTree (
 }
 
 /**
- * Manages server-side immutable mutation plans, close-and-settle freshness sealing
- * (`matlab/validatePlanFreshness`), and post-mutation synchronization barriers
- * (`matlab/syncAfterWorkspaceMutation`) shared across Wave 5 safe delete and Wave 6 rename.
+ * Stores verified plans and checks workspace freshness before and after edits.
  */
 export default class MutationPlanManager {
     private readonly plans = new Map<string, StoredMutationPlan>()
@@ -870,9 +863,6 @@ export default class MutationPlanManager {
             touchedFileHashesByKey.set(canonicalFileKey(uri), hash)
         }
 
-        const openedForPlanningUris = (input.openedForPlanningUris ?? []).map(u => toCanonicalFileUri(u))
-        const declaredPlanningKeys = new Set<string>(openedForPlanningUris.map(u => canonicalFileKey(u)))
-
         const editDigest = computeWorkspaceEditDigest(workspaceEdit)
         const planId = crypto.randomBytes(16).toString('hex')
         const nowMs = Date.now()
@@ -881,8 +871,8 @@ export default class MutationPlanManager {
         const stored: StoredMutationPlan = {
             planId,
             operation: input.operation,
-            targetKey: input.targetKey,
-            operationParams: input.operationParams,
+            target: input.target,
+            ...(input.operation === 'rename' ? { newName: input.newName } : {}),
             editDigest,
             allowedWorkspaceRoots: workspaceRoots,
             allowedWorkspaceRootRealpaths,
@@ -890,10 +880,7 @@ export default class MutationPlanManager {
             scannedFileSetDigest: snapshot.scannedFileSetDigest,
             eligibleDiskKeys,
             closedFileHashes,
-            closedFileGenerations: new Map(snapshot.closedFileGenerations),
             openFileRecords,
-            declaredPlanningKeys,
-            declaredPlanningUris: openedForPlanningUris,
             expectedClassFolderTrees: input.expectedClassFolderTrees ?? [],
             expectedRenamedDirTrees,
             expectedAbsentDestinations,
@@ -910,59 +897,59 @@ export default class MutationPlanManager {
         return {
             planId,
             editDigest,
-            touchedFileHashes,
-            openedForPlanningUris
+            touchedFileHashes
         }
     }
 
-    /**
-     * Close-and-settle freshness sealing (`matlab/validatePlanFreshness`).
-     *
-     * Verifies `planId` + `editDigest`, awaits any close-to-disk re-index for
-     * `closedPlanningUris`, proves hash-equivalent `open -> closed` transitions,
-     * validates unchanged open buffers and workspace roots, enumerates ALL eligible
-     * `.m` files across configured workspace roots and verifies exact raw-byte SHA-256
-     * equality for every closed file, and re-checks epochs after the async disk scan.
-     */
+    discardPlan (planId: string): void {
+        this.plans.delete(planId)
+    }
+
+    private getActivePlan (planId: string): StoredMutationPlan | undefined {
+        const plan = this.plans.get(planId)
+        if (plan != null && Date.now() - plan.createdAtMs > PLAN_TTL_MS) {
+            this.plans.delete(planId)
+            return undefined
+        }
+        return plan
+    }
+
+    isPlanCurrent (planId: string): boolean {
+        const plan = this.getActivePlan(planId)
+        if (plan == null) return false
+        const { workspaceIndexer, fileInfoIndex, pathSynchronizer, pathResolver, documentManager } = this.deps
+        const docs = documentManager.all()
+        return workspaceIndexer.getState().epoch === plan.workspaceEpoch &&
+            workspaceIndexer.getMutationEpoch() === plan.mutationEpoch &&
+            fileInfoIndex.getContentRevision() === plan.indexContentRevision &&
+            pathSynchronizer.getPathEpoch() === plan.pathEpoch &&
+            pathResolver.getCacheEpoch() === plan.resolverCacheEpoch &&
+            docs.length === plan.openFileRecords.size &&
+            docs.every(doc => plan.openFileRecords.get(canonicalFileKey(doc.uri))?.version === doc.version)
+    }
+
+    /** Verify unchanged buffers, workspace membership, root identities and exact disk bytes. */
     async validatePlanFreshness (params: ValidatePlanFreshnessParams): Promise<ValidatePlanFreshnessResult> {
         if (
             params == null ||
             typeof params !== 'object' ||
+            Array.isArray(params) ||
+            Object.keys(params).length !== 2 ||
             typeof params.planId !== 'string' ||
             params.planId.trim().length === 0 ||
             typeof params.editDigest !== 'string' ||
-            params.editDigest.trim().length === 0
+            !/^[a-f0-9]{64}$/.test(params.editDigest)
         ) {
             throw new ResponseError(
                 ErrorCodes.InvalidParams,
-                'Invalid matlab/validatePlanFreshness parameters: non-empty string planId and editDigest are required.'
+                'Expected exactly planId and a SHA-256 editDigest for matlab/validatePlanFreshness.'
             )
         }
-        if (params.closedPlanningUris !== undefined) {
-            if (
-                !Array.isArray(params.closedPlanningUris) ||
-                params.closedPlanningUris.some(u => typeof u !== 'string' || u.trim().length === 0)
-            ) {
-                throw new ResponseError(
-                    ErrorCodes.InvalidParams,
-                    'Invalid matlab/validatePlanFreshness parameters: closedPlanningUris must be an array of non-empty URI strings.'
-                )
-            }
-        }
-
-        const plan = this.plans.get(params.planId)
+        const plan = this.getActivePlan(params.planId)
         if (plan == null) {
             return {
                 fresh: false,
-                reason: 'Mutation plan not found or has already been invalidated.'
-            }
-        }
-
-        if (Date.now() - plan.createdAtMs > PLAN_TTL_MS) {
-            this.plans.delete(params.planId)
-            return {
-                fresh: false,
-                reason: 'Mutation plan has expired; re-plan before applying.'
+                reason: 'Mutation plan not found, expired or invalidated. Re-plan before applying.'
             }
         }
 
@@ -973,40 +960,7 @@ export default class MutationPlanManager {
             }
         }
 
-        // Normalize and validate closedPlanningUris — require EVERY declared planning URI to be closed
-        const closedPlanningUris = (params.closedPlanningUris ?? []).map(u => toCanonicalFileUri(u))
-        const closedPlanningKeys = new Set<string>()
-        for (const uri of closedPlanningUris) {
-            const key = canonicalFileKey(uri)
-            if (!plan.openFileRecords.has(key)) {
-                return {
-                    fresh: false,
-                    reason: `URI "${uri}" in closedPlanningUris was not open when the plan was created.`,
-                    staleUris: [uri]
-                }
-            }
-            closedPlanningKeys.add(key)
-        }
-
-        const missingDeclaredPlanningUris: string[] = []
-        for (const declaredUri of plan.declaredPlanningUris) {
-            const declaredKey = canonicalFileKey(declaredUri)
-            if (plan.openFileRecords.has(declaredKey) && !closedPlanningKeys.has(declaredKey)) {
-                missingDeclaredPlanningUris.push(declaredUri)
-            }
-        }
-        if (missingDeclaredPlanningUris.length > 0) {
-            return {
-                fresh: false,
-                reason: 'All declared planning buffers must be closed and listed in closedPlanningUris before sealing.',
-                staleUris: missingDeclaredPlanningUris
-            }
-        }
-
-        // 1. Await any in-flight close-to-disk reindex for closedPlanningUris and pending mutations.
-        if (closedPlanningUris.length > 0) {
-            await this.deps.documentIndexer.awaitCloseReindexForUris(closedPlanningUris)
-        }
+        // Drain pending workspace changes before comparing the snapshot.
         await this.deps.workspaceIndexer.awaitPendingMutations()
 
         // 2. Verify workspace roots and pathEpoch have not changed.
@@ -1081,26 +1035,7 @@ export default class MutationPlanManager {
                 openByKey.set(canonicalFileKey(doc.uri), doc)
             }
 
-            const stillOpenPlanning: string[] = []
-            for (const key of closedPlanningKeys) {
-                if (openByKey.has(key)) {
-                    const rec = plan.openFileRecords.get(key)
-                    stillOpenPlanning.push(rec?.uri ?? key)
-                }
-            }
-            if (stillOpenPlanning.length > 0) {
-                return {
-                    ok: false,
-                    failure: {
-                        fresh: false,
-                        reason: 'One or more planning buffers are still open; close them before sealing the plan.',
-                        staleUris: stillOpenPlanning
-                    }
-                }
-            }
-
-            const expectedRemainingOpenCount = plan.openFileRecords.size - closedPlanningKeys.size
-            if (openByKey.size !== expectedRemainingOpenCount) {
+            if (openByKey.size !== plan.openFileRecords.size) {
                 const changedOpenUris: string[] = []
                 for (const [k, doc] of openByKey.entries()) {
                     if (!plan.openFileRecords.has(k)) {
@@ -1108,7 +1043,7 @@ export default class MutationPlanManager {
                     }
                 }
                 for (const [k, rec] of plan.openFileRecords.entries()) {
-                    if (!closedPlanningKeys.has(k) && !openByKey.has(k)) {
+                    if (!openByKey.has(k)) {
                         changedOpenUris.push(rec.uri)
                     }
                 }
@@ -1209,108 +1144,27 @@ export default class MutationPlanManager {
         }
         const currentOpenByKey = preScanOpenCheck.currentOpenByKey
 
-        // 4. Verify epoch invariants before async disk enumeration:
-        //    - If zero planning docs were closed, ALL epochs MUST match the original plan epochs.
-        //    - If planning docs were closed, non-closed-planning closed files MUST still have their
-        //      original generations, and we capture postCloseEpochs to verify zero mid-scan drift.
+        // Require the exact planning epochs before enumeration.
         const preScanWorkspaceEpoch = this.deps.workspaceIndexer.getState().epoch
         const preScanMutationEpoch = this.deps.workspaceIndexer.getMutationEpoch()
         const preScanContentRevision = this.deps.fileInfoIndex.getContentRevision()
         const preScanPathEpoch = this.deps.pathSynchronizer.getPathEpoch()
         const preScanResolverEpoch = this.deps.pathResolver.getCacheEpoch()
 
-        if (closedPlanningKeys.size === 0) {
-            if (
-                preScanWorkspaceEpoch !== plan.workspaceEpoch ||
-                preScanMutationEpoch !== plan.mutationEpoch ||
-                preScanContentRevision !== plan.indexContentRevision ||
-                preScanResolverEpoch !== plan.resolverCacheEpoch
-            ) {
-                return {
-                    fresh: false,
-                    reason: 'Workspace or index epochs changed since the mutation plan was created.'
-                }
-            }
-        } else {
-            // Verify every non-closed-planning closed entry still matches its exact planned generation
-            for (const [key, expectedGen] of plan.closedFileGenerations.entries()) {
-                if (closedPlanningKeys.has(key) || currentOpenByKey.has(key)) {
-                    continue
-                }
-                const entry = this.deps.fileInfoIndex.getEntryByCanonicalKey(key)
-                if (entry == null || entry.lifecycleState !== 'closed' || entry.generation !== expectedGen) {
-                    return {
-                        fresh: false,
-                        reason: 'An unrelated closed file changed in the index since the mutation plan was created.',
-                        staleUris: entry != null ? [entry.uri] : undefined
-                    }
-                }
+        if (
+            preScanWorkspaceEpoch !== plan.workspaceEpoch ||
+            preScanMutationEpoch !== plan.mutationEpoch ||
+            preScanContentRevision !== plan.indexContentRevision ||
+            preScanPathEpoch !== plan.pathEpoch ||
+            preScanResolverEpoch !== plan.resolverCacheEpoch
+        ) {
+            return {
+                fresh: false,
+                reason: 'Workspace or index epochs changed since the mutation plan was created.'
             }
         }
 
-        // 5. Verify hash-equivalent `open -> closed` transition for every closedPlanningUri!
-        const verifiedClosedPlanningHashes = new Map<string, string>()
-        for (const key of closedPlanningKeys) {
-            const rec = plan.openFileRecords.get(key) as PlanOpenFileRecord
-            const fsPath = tryGetNormalizedFsPath(rec.uri)
-            if (fsPath == null) {
-                return {
-                    fresh: false,
-                    reason: `Cannot verify disk file for closed planning document "${rec.uri}".`,
-                    staleUris: [rec.uri]
-                }
-            }
-            const diskInfo = await readFileRawSha256Strict(fsPath)
-            if (diskInfo.status !== 'ok') {
-                return {
-                    fresh: false,
-                    reason: `Closed planning document "${rec.uri}" is missing or no longer a regular file on disk.`,
-                    staleUris: [rec.uri]
-                }
-            }
-            // Accept planning-disk bytes ONLY when `planningDiskMatchesBuffer` was true at planning
-            // time (preventing a dirty buffer closed WITHOUT saving from silently sealing against
-            // pre-edit disk content!). Otherwise require closed disk content to match the planned
-            // buffer by raw or normalized hash. For files touched by the WorkspaceEdit, additionally
-            // enforce exact raw-byte preservation matching immutable `planToken.touchedFileHashes`.
-            const matchesPlanningContent =
-                (rec.planningDiskMatchesBuffer && rec.planningDiskRawSha256 != null && diskInfo.rawSha256 === rec.planningDiskRawSha256) ||
-                diskInfo.rawSha256 === rec.openRawSha256 ||
-                diskInfo.normalizedSha256 === rec.openNormalizedSha256
-            if (!matchesPlanningContent) {
-                return {
-                    fresh: false,
-                    reason: `Closed planning document "${rec.uri}" drifted from the planned buffer content (unsaved edits or external disk change).`,
-                    staleUris: [rec.uri]
-                }
-            }
-            const expectedTouchedHash = plan.touchedFileHashesByKey.get(key)
-            if (expectedTouchedHash != null && diskInfo.rawSha256 !== expectedTouchedHash) {
-                return {
-                    fresh: false,
-                    reason: `Touched file "${rec.uri}" changed raw byte encoding/line-endings on disk since planning; exact raw bytes matching planToken.touchedFileHashes are required before mutation.`,
-                    staleUris: [rec.uri]
-                }
-            }
-            // Verify close-to-disk reindex succeeded cleanly on this exact disk hash
-            const closedEntry = this.deps.fileInfoIndex.getEntryByCanonicalKey(key)
-            if (
-                closedEntry == null ||
-                closedEntry.lifecycleState !== 'closed' ||
-                closedEntry.status !== 'ok' ||
-                closedEntry.rawByteSha256 !== diskInfo.rawSha256
-            ) {
-                return {
-                    fresh: false,
-                    reason: `Close-to-disk re-index for "${rec.uri}" did not settle cleanly with matching raw-byte hash.`,
-                    staleUris: [rec.uri]
-                }
-            }
-            verifiedClosedPlanningHashes.set(key, diskInfo.rawSha256)
-        }
-
-        // 6. Enumerate ALL eligible `.m` files on disk across configured workspace roots and verify
-        //    exact set equality AND raw-byte SHA-256 of EVERY closed file against the planned set!
+        // Verify membership and raw bytes of every eligible closed file on disk.
         const config = await ConfigurationManager.getConfiguration()
         const ignoreMatcher = new WorkspaceIgnoreMatcher({
             ignoredPaths: config.ignoredPaths,
@@ -1368,7 +1222,7 @@ export default class MutationPlanManager {
             if (currentOpenByKey.has(key)) {
                 continue
             }
-            const expectedHash = verifiedClosedPlanningHashes.get(key) ?? plan.closedFileHashes.get(key)
+            const expectedHash = plan.closedFileHashes.get(key)
             if (expectedHash == null) {
                 staleUris.push(info.uri)
                 continue
@@ -1479,8 +1333,7 @@ export default class MutationPlanManager {
             }
         }
 
-        // 7. POST-SCAN RE-VERIFICATION: re-verify remaining-open docs' buffers & disk state
-        //    (closing the mid-scan TOCTOU), workspace root realpaths, and all LSP/path/index epochs!
+        // Recheck live buffers, workspace roots and epochs after the disk scan.
         const postScanOpenCheck = await verifyOpenBuffersAndDisk()
         if (!postScanOpenCheck.ok) {
             return postScanOpenCheck.failure
@@ -1500,6 +1353,14 @@ export default class MutationPlanManager {
             return {
                 fresh: false,
                 reason: 'Concurrent workspace or editor mutation occurred during plan freshness verification.'
+            }
+        }
+
+        // The disk scan can outlive the plan or overlap a disconnect, sync or eviction.
+        if (this.getActivePlan(plan.planId) !== plan) {
+            return {
+                fresh: false,
+                reason: 'Mutation plan expired or was invalidated during verification.'
             }
         }
 

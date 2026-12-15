@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v9
+# MATLAB Analysis Protocol v10
 
 ## Overview
 
@@ -8,17 +8,17 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 9
+      "version": 10
     }
   }
 }
 ```
 
-Both the client (Serena) and the server (`MATLAB-language-server`) accept and advertise only version `9`. Earlier versions (`1`–`8`), future/unknown versions (`10`, etc.), extra keys, and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard LSP clients that omit `experimental.matlabAnalysisProtocol` initialize normally for standard LSP features and receive `InvalidRequest` for custom `matlab/*` methods.
+Serena and the server accept only the exact version 10 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
-No backwards-compatible v8 wire translator, alias, or fallback is supported. Both repositories must be released and installed as a matched v9 pair.
+Install both repositories as a matched pair. The server provides no translation, aliases or downgrade path. Standard LSP rename is independent of custom mutation planning.
 
-## Verified External Targets & Ambiguity Candidates (Protocol v9)
+## Verified External Targets & Ambiguity Candidates
 
 Every verified `externalTarget` emitted across `matlab/definitionWithStatus`, `matlab/resolveImplementations`, `matlab/resolveOutgoingCalls`, and ambiguity candidate lists uses one closed discriminated union keyed by `origin`:
 
@@ -174,13 +174,32 @@ In protocol v8, `matlab/resolveOutgoingCalls` replaces the deleted `matlab/outgo
   - Serena sends zero RPCs for locally rejected inputs and at most one `matlab/resolveOutgoingCalls` RPC for an admitted lookup (never sending a preliminary `matlab/querySymbols` and omitting `matlab/resolveOutgoingCalls` from `retryOnContentModified`).
   - `MatlabNavigationSession` owns the 2-attempt budget and final consistency check: working-directory recheck (when used for relative subfolder `run`), live bound-source check (for bound scripts; terminal `ContentModified` on attempt 1 taking priority over dependency invalidations), and synchronous `NavigationReadTracker.checkConsistency()` after the last `await`.
 
-### Other Custom Methods
+### `matlab/planMutation`
 
-Mutation endpoints retain their current declared `retryOnContentModified` behavior.
+Serena sends one planning request for an admitted operation. Named operations send a structured selector with the exact source revision. They do not need a preliminary `matlab/querySymbols` request. A caller that already selected a position supplies the source from which it derived that position.
+
+| Operation | Exact request keys | Target rules |
+| --- | --- | --- |
+| `rename` | `operation`, `target`, `newName` | A non-blank string specifies the new name. Reference analysis includes declarations. |
+| `safeDelete` | `operation`, `target` | Reference analysis excludes declarations from the set of blocking references. |
+
+A name target has exactly `kind: "name"`, `source` and `selector`. Use the structured navigation selector with `exact` or `suffix` matching. Selection runs in the specified physical file. The resolved declarations must identify the selected symbol. A missing, ambiguous or incomplete selection returns `RequestFailed` with `data.reason` set to `target_not_found`, `target_ambiguous` or `target_incomplete`. The client never substitutes a position for a failed name lookup.
+
+A position target has exactly `kind: "position"`, `source` and `position`. Positions use the UTF-16 coordinates defined above. Both target forms use the exact open or closed source records. A bare document and position, unknown keys, an invalid operation, or a missing or misplaced `newName` returns `InvalidParams`.
+
+The server verifies the live source and indexed parse before selection. It leaves closed files closed. If an editor opens and closes a target during preparation, the request fails even when the bytes are unchanged. It verifies the source again after planning and before returning a token. A change to the bound input ends the request with `ContentModified` (`-32801`), even if a dependency also changed. A dependency change alone permits one new server attempt. A second invalidation returns `ContentModified`. Serena excludes this method from `retryOnContentModified`.
+
+Only `status: "complete"` authorizes a plan. It requires a nonempty `workspaceEdit.documentChanges` and a `planToken` containing exactly `planId`, `editDigest` and `touchedFileHashes`. A safe-delete result also reports `canDelete`, which is true only for a complete plan. A refusal gives a `reason` and omits the edit and token. The result can give rename collisions or blocking references for a deletion.
+
+### Plan validation and synchronization
+
+Serena copies the plan before it parses the edit. It computes `editDigest` from the same copy it will apply. The digest is the lowercase SHA-256 of the UTF-8 JSON representation of `workspaceEdit`. Sort object keys recursively, preserve array order, and omit whitespace between tokens. Encode Unicode characters directly except where JSON requires escaping. A digest mismatch stops the transaction before the validation request.
+
+Before writing, Serena reserves the affected paths and rejects conflicts with open buffers. It sends `matlab/validatePlanFreshness` with exactly `planId` and `editDigest`. The server checks that the plan remains active after the disk scan. It rejects expired or revoked plans. A fresh result identifies the same plan in `sealedPlanId`. A stale result stops the transaction. Serena checks touched file hashes before writing and reports the resulting changes through `matlab/syncAfterWorkspaceMutation`.
 
 ## Paired Release Verification
 
-Shared test vectors live in `tests/fixtures/matlab-source-revision-v9.json` and `tests/fixtures/matlab-navigation-v9.json`. Before releasing either repository, execute the paired release gate from Serena (`scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server> [--receipt <path>]`), which requires clean committed trees, validates both v9 fixture files and their `protocolVersion === 9`, builds the selected server bundle (`npm run package`), hashes the exact built `out/index.js` artifact, validates both checkout SHAs and lockfile hashes before and after test execution, and runs all 23 required paired tests with zero skips permitted:
+Shared test vectors live in `tests/fixtures/matlab-source-revision-v10.json` and `tests/fixtures/matlab-navigation-v10.json`. Before releasing either repository, execute the paired release gate from Serena (`scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server> [--receipt <path>]`), which requires clean committed trees, validates both v10 fixture files and their `protocolVersion === 10`, builds the selected server bundle (`npm run package`), hashes the exact built `out/index.js` artifact, validates both checkout SHAs and lockfile hashes before and after test execution, and runs all 25 required paired tests with zero skips permitted:
 
 1. Built-bundle stdio protocol handshake, routing, and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
 2. Real TypeScript catalog producer to Python adapter consumer contract (`test_runtime_matlab_real_catalog_producer_through_python_adapter`).
@@ -196,5 +215,7 @@ Shared test vectors live in `tests/fixtures/matlab-source-revision-v9.json` and 
 12. Real stdio authoritative outgoing-calls contract (`test_runtime_matlab_outgoing_calls_contract`).
 13. Real stdio outgoing-calls consistency and attempt-budget contract (`test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget`).
 14–23. Real stdio external-target provenance and workspace-precedence matrix (`test_runtime_matlab_external_target[{metadata,workspace_mex,builtin,external_mex,missing}-{on,off}]`).
+24. Named rename and source revision checks (`test_runtime_matlab_mutation_planning[rename]`).
+25. Safe delete and source revision checks (`test_runtime_matlab_mutation_planning[safeDelete]`).
 
-Release both repositories together only after the paired gate passes with 23/23 executed tests, zero skips, matching HEAD commits, stable lockfiles, and an unchanged bundle SHA-256. Roll back both builds together if operational rollback is needed.
+Release both repositories together only after the paired gate passes with 25/25 executed tests, zero skips, matching HEAD commits, stable lockfiles, and an unchanged bundle SHA-256. Roll back both builds together if operational rollback is needed.

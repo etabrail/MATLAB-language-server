@@ -1,9 +1,9 @@
 // Copyright 2026 The MathWorks, Inc.
 
 /**
- * Test-only framed JSON-RPC stdio peer for paired cross-repository MATLAB navigation v9
+ * Test-only framed JSON-RPC stdio peer for paired cross-repository MATLAB navigation and mutation planning v10
  * (`matlab/definitionWithStatus`, `matlab/referencesWithStatus`, `matlab/resolveImplementations`,
- * and `matlab/resolveOutgoingCalls`) verification.
+ * `matlab/resolveOutgoingCalls`, `matlab/planMutation` and `matlab/validatePlanFreshness`) verification.
  *
  * Uses standard LSP stdio framing, real `MatlabAnalysisProtocolSession`, real
  * `FileInfoIndex`, real `NavigationSupportProvider`, real `DefinitionProvider`,
@@ -28,6 +28,12 @@ import {
     ExternalClassMetadataProvider,
     ExternalClassMetadataResult
 } from '../../src/indexing/ClassHierarchyIndex'
+import ClientConnection from '../../src/ClientConnection'
+import ClientCapabilitiesManager from '../../src/lifecycle/ClientCapabilitiesManager'
+import SafeDeleteProvider from '../../src/providers/refactoring/SafeDeleteProvider'
+import RenameSymbolProvider from '../../src/providers/rename/RenameSymbolProvider'
+import MutationPlanManager, { ValidatePlanFreshnessParams } from '../../src/refactoring/MutationPlanManager'
+import MutationPlanningSession from '../../src/refactoring/MutationPlanningSession'
 import DocumentIndexer from '../../src/indexing/DocumentIndexer'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import Indexer, { IndexSingleResult } from '../../src/indexing/Indexer'
@@ -69,9 +75,11 @@ export interface NavigationStdioFileSpec {
     readonly includeInEligible?: boolean
 }
 
-export type NavigationMutationTrigger = 'resolvePath' | 'indexFile' | 'getMetadata'
+export type NavigationMutationTrigger = 'resolvePath' | 'indexFile' | 'getMetadata' | 'planMutation'
 
-export type NavigationScriptedMutation =
+export type NavigationScriptedMutation = { readonly onRequest?: number } & NavigationMutation
+
+type NavigationMutation =
     | {
         readonly trigger: NavigationMutationTrigger
         readonly onCall: number
@@ -183,6 +191,7 @@ export interface NavigationStdioStats {
     externalMetadataCalls: number
     implementationAttempts: number
     outgoingAttempts: number
+    planningAttempts: number[]
     didOpenUris: string[]
     lazyIndexedUris: string[]
     mutationsApplied: string[]
@@ -222,6 +231,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         externalMetadataCalls: 0,
         implementationAttempts: 0,
         outgoingAttempts: 0,
+        planningAttempts: [],
         didOpenUris: [],
         lazyIndexedUris: [],
         mutationsApplied: [],
@@ -318,13 +328,14 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         getMatlabConnection: async () => fixture.matlabAvailable !== false ? ({} as MatlabConnection) : null
     } as unknown as MatlabLifecycleManager
 
-    const applyMatchingMutations = (trigger: NavigationMutationTrigger, callNum: number): PathResolutionResult | null => {
+    const applyMatchingMutations = (trigger: NavigationMutationTrigger, callNum: number, request?: number): PathResolutionResult | null => {
         const mutations = fixture.mutations ?? []
         for (const mut of mutations) {
-            if (mut.trigger !== trigger || mut.onCall !== callNum) {
+            if (mut.trigger !== trigger || mut.onCall !== callNum || mut.onRequest !== request) {
                 continue
             }
-            stats.mutationsApplied.push(`${trigger}#${callNum}:${mut.kind}`)
+            const name = request == null ? trigger : `${trigger}[${request}]`
+            stats.mutationsApplied.push(`${name}#${callNum}:${mut.kind}`)
             if (mut.kind === 'disk_file') {
                 const uri = toCanonicalFileUri(mut.uri)
                 const fsPath = tryGetNormalizedFsPath(uri)
@@ -469,6 +480,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
     }
 
     const indexer = {
+        discoverMFiles: Indexer.prototype.discoverMFiles,
         ensureClosedFileIndexedFromDisk: indexClosedFromDisk,
         indexFileFromDisk: indexClosedFromDisk,
         indexFile: async (uri: string) => {
@@ -648,7 +660,14 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
     }
     const renameEnvProvider: RenameEnvironmentProvider = {
         getEnvironmentInfo: async () => fixture.envInfo !== undefined ? fixture.envInfo : defaultEnvInfo,
-        probeSymbolCollisions: async () => []
+        probeSymbolCollisions: async requests => requests.map(({ candidate, contextDir }) => ({
+            candidate,
+            contextDir: contextDir ?? '',
+            entries: [],
+            isBuiltin: false,
+            hasLoadedSimulinkModel: false,
+            existCode: 0
+        }))
     }
 
     const externalMetadataMap = fixture.externalMetadata ?? {}
@@ -694,6 +713,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
     )
 
     const connection = createConnection(ProposedFeatures.all)
+    ClientConnection._setConnection(connection)
     const documents = new TextDocuments(TextDocument)
     const liveDocumentManager = {
         get: (uri: string) => liveDocs.get(canonicalFileKey(toCanonicalFileUri(uri))),
@@ -723,6 +743,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
 
     connection.onInitialize((params: InitializeParams): InitializeResult => {
         const acceptedProtocol = analysisProtocol.negotiateFromInitialize(params?.capabilities)
+        ClientCapabilitiesManager.initialize(params.capabilities)
         const initResult: InitializeResult = {
             capabilities: {
                 textDocumentSync: TextDocumentSyncKind.Incremental,
@@ -747,7 +768,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
     })
 
     connection.onInitialized(() => {
-        connection.console.log('MVM attach success (synthetic navigation v9 stdio harness peer)')
+        connection.console.log('MVM attach success (synthetic navigation v10 stdio harness peer)')
     })
 
     connection.onHover(params => {
@@ -765,6 +786,61 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
                 value: lineText.length > 0 ? `\`\`\`matlab\n${lineText}\n\`\`\`` : 'MATLAB symbol'
             }
         }
+    })
+
+    const deps = {
+        matlabLifecycleManager,
+        fileInfoIndex,
+        indexer,
+        documentIndexer,
+        workspaceIndexer,
+        pathSynchronizer,
+        pathResolver,
+        externalMetadataProvider,
+        renameEnvProvider
+    }
+    const mutationPlanManager = new MutationPlanManager({ ...deps, documentManager: liveDocumentManager })
+    const plannerDeps = { ...deps, mutationPlanManager }
+    const rename = new RenameSymbolProvider(matlabLifecycleManager, documentIndexer, fileInfoIndex, plannerDeps)
+    const safeDelete = new SafeDeleteProvider(plannerDeps)
+    const recordRequest = (method: string): void => {
+        analysisProtocol.requireAccepted(method)
+        stats.rpcCounts[method] = (stats.rpcCounts[method] ?? 0) + 1
+        stats.totalCustomRpcCount += 1
+        writeStats()
+    }
+
+    connection.onRequest('matlab/planMutation', async (params: unknown) => {
+        recordRequest('matlab/planMutation')
+        const request = stats.planningAttempts.push(0)
+        const recordAttempt = (): void => {
+            stats.planningAttempts[request - 1] += 1
+            applyMatchingMutations('planMutation', stats.planningAttempts[request - 1], request)
+            writeStats()
+        }
+        // Count only provider invocations after target preparation and selection.
+        const mutations = new MutationPlanningSession(
+            deps,
+            {
+                planRename: (...args) => {
+                    recordAttempt()
+                    return rename.planRename(...args)
+                }
+            },
+            {
+                planSafeDelete: (...args) => {
+                    recordAttempt()
+                    return safeDelete.planSafeDelete(...args)
+                }
+            },
+            mutationPlanManager
+        )
+        return await mutations.plan(params, liveDocumentManager)
+    })
+
+    connection.onRequest('matlab/validatePlanFreshness', async (params: ValidatePlanFreshnessParams) => {
+        recordRequest('matlab/validatePlanFreshness')
+        return await mutationPlanManager.validatePlanFreshness(params)
     })
 
     connection.onRequest('matlab/definitionWithStatus', async (rawParams: unknown) => {

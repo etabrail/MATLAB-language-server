@@ -548,25 +548,58 @@ export default class MatlabNavigationSession {
      * Prepares a bound source record using its actual open or closed lifecycle (never opening closed files),
      * and guarantees both current source and committed parse match the bound source record.
      */
-    private async prepareBoundSource (
+    async prepareBoundSource (
         source: NavigationSourceRecord,
         documentManager: TextDocuments<TextDocument>
     ): Promise<{ canonicalUri: string, openDoc: TextDocument | null, entry: Readonly<FileIndexEntry>, syncedClassFolders: string[] }> {
         const canonicalUri = toCanonicalFileUri(source.uri)
 
-        // 1. Check current live source BEFORE indexing/preparing
+        // Snapshot scalars before the first await. The index updates its entries in place.
+        const initialEntry = this.deps.fileInfoIndex.getEntry(canonicalUri)
+        const initialOpenGeneration = initialEntry?.lifecycleState === 'open' ? initialEntry.generation : undefined
+        const lastClosedGeneration = initialEntry?.lastClosedGeneration
         const openDoc = await this.verifyBoundSourceMatchesCurrent(source, documentManager)
-        const initialOpenEntry = source.lifecycleState === 'open'
-            ? this.deps.fileInfoIndex.getEntry(canonicalUri)
-            : undefined
-        const initialOpenGeneration = initialOpenEntry?.lifecycleState === 'open' ? initialOpenEntry.generation : undefined
 
-        // 2. Drain pending watched-file mutations
+        const recheckSource = async (): Promise<Readonly<FileIndexEntry> | undefined> => {
+            await this.verifyBoundSourceMatchesCurrent(source, documentManager)
+            const current = this.deps.fileInfoIndex.getEntry(canonicalUri)
+            if (
+                current?.lastClosedGeneration !== lastClosedGeneration ||
+                (initialOpenGeneration != null && current?.generation !== initialOpenGeneration)
+            ) {
+                throw new BoundInputStaleError(
+                    `Bound document "${canonicalUri}" underwent a lifecycle transition during preparation.`
+                )
+            }
+            return current
+        }
+
+        let syncedClassFolders: string[]
+        try {
+            syncedClassFolders = await this.prepareBoundIndex(canonicalUri, source, openDoc, documentManager)
+        } catch (error) {
+            // A close or deletion can make parsing fail. Report stale input before an indexing error.
+            await recheckSource()
+            throw error
+        }
+
+        const entry = await recheckSource()
+        this.verifyCommittedEntryMatchesBoundSource(entry, source)
+        return { canonicalUri, openDoc, entry, syncedClassFolders }
+    }
+
+    private async prepareBoundIndex (
+        canonicalUri: string,
+        source: NavigationSourceRecord,
+        openDoc: TextDocument | null,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<string[]> {
+        // Drain pending watched-file mutations
         if (this.deps.workspaceIndexer != null && typeof this.deps.workspaceIndexer.awaitPendingMutations === 'function') {
             await this.deps.workspaceIndexer.awaitPendingMutations()
         }
 
-        // 3. Prepare using the target's actual lifecycle
+        // Prepare using the target's actual lifecycle
         if (source.lifecycleState === 'open') {
             if (openDoc == null) {
                 throw new BoundInputStaleError(`Bound open document "${canonicalUri}" closed before preparation.`)
@@ -623,14 +656,14 @@ export default class MatlabNavigationSession {
             }
         }
 
-        // 4. Flush other open documents so cross-file references to open editors are up to date
+        // Flush other open documents so cross-file references to open editors are up to date
         if (typeof this.deps.documentIndexer.ensureAllOpenDocumentsParsed === 'function') {
             await this.deps.documentIndexer.ensureAllOpenDocumentsParsed(documentManager.all())
         } else if (typeof this.deps.documentIndexer.ensureAllOpenDocumentsIndexed === 'function') {
             await this.deps.documentIndexer.ensureAllOpenDocumentsIndexed(documentManager.all())
         }
 
-        // 5. Ensure @Class siblings for the target itself if inside an @Class folder
+        // Ensure @Class siblings for the target itself if inside an @Class folder
         const entryBeforeSiblings = this.deps.fileInfoIndex.getEntry(canonicalUri)
         const classDefFolder = entryBeforeSiblings?.codeInfo?.classDefFolder ?? (() => {
             const assoc = getAssociatedClassdefUriFromClassFolder(canonicalUri)
@@ -650,22 +683,7 @@ export default class MatlabNavigationSession {
             syncedClassFolders.push(classDefFolder)
         }
 
-        // 6. Re-check current live source AND committed entry before interpreting target
-        await this.verifyBoundSourceMatchesCurrent(source, documentManager)
-        const committedEntry = this.deps.fileInfoIndex.getEntry(canonicalUri)
-        if (initialOpenGeneration != null && committedEntry?.generation !== initialOpenGeneration) {
-            throw new BoundInputStaleError(
-                `Bound open document "${canonicalUri}" underwent a lifecycle transition during preparation.`
-            )
-        }
-        this.verifyCommittedEntryMatchesBoundSource(committedEntry, source)
-
-        return {
-            canonicalUri,
-            openDoc,
-            entry: committedEntry,
-            syncedClassFolders
-        }
+        return syncedClassFolders
     }
 
     /**
@@ -922,7 +940,7 @@ export default class MatlabNavigationSession {
         }
     }
 
-    private selectNamedNavigationTarget (
+    selectNamedNavigationTarget (
         canonicalUri: string,
         selector: NamedNavigationSelector,
         entry: Readonly<FileIndexEntry> | undefined,

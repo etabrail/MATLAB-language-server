@@ -52,6 +52,16 @@ export interface BoundPositionTarget {
     readonly position: Position
 }
 
+export type MutationTarget = BoundPositionTarget | {
+    readonly kind: 'name'
+    readonly source: NavigationSourceRecord
+    readonly selector: NamedNavigationSelector
+}
+
+export type PlanMutationParams =
+    | { readonly operation: 'rename', readonly target: MutationTarget, readonly newName: string }
+    | { readonly operation: 'safeDelete', readonly target: MutationTarget }
+
 export interface NamedReferenceTarget {
     readonly kind: 'name'
     readonly uri: string
@@ -745,6 +755,53 @@ export function parseOutgoingParams (raw: unknown): OutgoingParams {
         invalidParams(method, 'params.target.kind must be "name" or "script".')
     }
     return { target }
+}
+
+export function parsePlanMutationParams (raw: unknown): PlanMutationParams {
+    const method = 'matlab/planMutation'
+    if (!isPlainObject(raw) || (raw.operation !== 'rename' && raw.operation !== 'safeDelete')) {
+        invalidParams(method, 'Expected operation "rename" or "safeDelete".')
+    }
+    const keys = raw.operation === 'rename' ? ['operation', 'target', 'newName'] : ['operation', 'target']
+    assertExactKeys(raw, keys, method, 'params')
+    if (!isPlainObject(raw.target)) {
+        invalidParams(method, 'target must be an object.')
+    }
+
+    const uri = isPlainObject(raw.target.source) ? raw.target.source.uri : undefined
+    if (typeof uri !== 'string' || !/^file:\/\/[^/]*\/[^?#]+$/i.test(uri)) {
+        invalidParams(method, 'Expected an absolute file URI without a query or fragment.')
+    }
+    // Validate the path before canonicalization removes traversal components.
+    let decoded: string
+    try {
+        decoded = decodeURIComponent(uri)
+    } catch {
+        invalidParams(method, 'Malformed URI encoding.')
+    }
+    if (decoded.includes('\\') || decoded.includes('\0') || decoded.split('/').includes('..')) {
+        invalidParams(method, 'Invalid file URI path.')
+    }
+
+    let target: MutationTarget
+    if (raw.target.kind === 'name') {
+        assertExactKeys(raw.target, ['kind', 'source', 'selector'], method, 'target')
+        target = {
+            kind: 'name',
+            source: parseNavigationSourceRecord(raw.target.source, method, 'target.source'),
+            selector: parseNamedNavigationSelector(raw.target.selector, method, 'target.selector')
+        }
+    } else {
+        target = parseBoundPositionTarget(raw.target, method, 'target')
+    }
+
+    if (raw.operation === 'safeDelete') {
+        return { operation: raw.operation, target }
+    }
+    if (typeof raw.newName !== 'string' || raw.newName.trim().length === 0) {
+        invalidParams(method, 'newName must be a non-empty string.')
+    }
+    return { operation: raw.operation, target, newName: raw.newName }
 }
 
 export function createTargetSelectionError (

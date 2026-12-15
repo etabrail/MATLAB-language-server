@@ -7,6 +7,7 @@ import * as path from 'path'
 import sinon from 'sinon'
 import {
     ErrorCodes,
+    LSPErrorCodes,
     Position,
     RenameFile,
     ResponseError,
@@ -14,6 +15,8 @@ import {
     TextDocuments
 } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
+import MutationPlanningSession from '../../src/refactoring/MutationPlanningSession'
+import { buildNavigationSourceRecord } from '../../src/indexing/MatlabDefinitionResolver'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import Indexer, { computeRawByteSha256 } from '../../src/indexing/Indexer'
 import DocumentIndexer from '../../src/indexing/DocumentIndexer'
@@ -133,12 +136,13 @@ interface RenameTestHarness {
     readonly envInfo: { value: RenameEnvironmentInfo }
     readonly probeHandler: { fn: (req: SymbolCollisionProbeRequest) => SymbolCollisionProbeResult }
     readonly mutationPlanManager: MutationPlanManager
+    readonly workspaceIndexer: WorkspaceIndexer
     readonly renameProvider: RenameSymbolProvider
     readonly addDiskFile: (relPath: string, rawContent: string, codeInfo: CodeInfo) => Promise<string>
     readonly addRawDiskFile: (relPath: string, rawContent: string) => Promise<string>
     readonly openDoc: (uri: string, overrideText?: string, version?: number) => Promise<TextDocument>
     readonly closeDoc: (uri: string) => Promise<void>
-    readonly renameWithStatus: (uri: string, line: number, character: number, newName: string) => Promise<RenameWithStatusResult>
+    readonly planRename: (uri: string, selection: string | [number, number], newName: string) => Promise<RenameWithStatusResult>
     readonly cleanup: () => Promise<void>
 }
 
@@ -165,7 +169,7 @@ async function createRenameHarness (): Promise<RenameTestHarness> {
     const probeHandler = {
         fn: (req: SymbolCollisionProbeRequest): SymbolCollisionProbeResult => ({
             candidate: req.candidate,
-            contextDir: req.contextDir,
+            contextDir: req.contextDir ?? '',
             entries: [],
             isBuiltin: false,
             existCode: 0,
@@ -406,20 +410,37 @@ async function createRenameHarness (): Promise<RenameTestHarness> {
         }
     }
 
-    const renameWithStatus = async (
+    const session = new MutationPlanningSession(
+        {
+            matlabLifecycleManager, fileInfoIndex, indexer, documentIndexer, pathResolver,
+            workspaceIndexer, pathSynchronizer, externalMetadataProvider, renameEnvProvider
+        },
+        renameProvider,
+        { planSafeDelete: async () => assert.fail('Expected rename') },
+        mutationPlanManager
+    )
+
+    const planRename = async (
         uri: string,
-        line: number,
-        character: number,
+        selection: string | [number, number],
         newName: string
     ): Promise<RenameWithStatusResult> => {
-        return await renameProvider.handleRenameWithStatusRequest(
-            {
-                textDocument: { uri },
-                position: Position.create(line, character),
-                newName
-            },
-            documentManager
-        )
+        const source = buildNavigationSourceRecord(fileInfoIndex.getEntry(uri))
+        assert.ok(source != null)
+        const target = typeof selection === 'string'
+            ? {
+                kind: 'name',
+                source,
+                selector: {
+                    kind: 'namePath',
+                    matchMode: 'suffix',
+                    segments: selection.split('/').map(name => ({ name }))
+                }
+            }
+            : { kind: 'position', source, position: Position.create(...selection) }
+        const result = await session.plan({ operation: 'rename', target, newName }, documentManager)
+        assert.ok(!('canDelete' in result))
+        return result
     }
 
     return {
@@ -434,12 +455,13 @@ async function createRenameHarness (): Promise<RenameTestHarness> {
         envInfo,
         probeHandler,
         mutationPlanManager,
+        workspaceIndexer,
         renameProvider,
         addDiskFile,
         addRawDiskFile,
         openDoc,
         closeDoc,
-        renameWithStatus,
+        planRename,
         cleanup: async () => {
             await fs.rm(rootDir, { recursive: true, force: true })
         }
@@ -455,6 +477,22 @@ function setFullRenameCapabilities (): void {
             }
         }
     })
+}
+
+async function addLocalFunction (h: RenameTestHarness): Promise<string> {
+    const source = 'function main()\r\nend\r\n\r\nfunction helper()\r\nend\r\n'
+    return await h.addDiskFile('main.m', source, makeCodeInfo({
+        globalScope: {
+            variableDefinitions: [],
+            variableReferences: [],
+            functionOrUnboundReferences: [],
+            globals: [],
+            functionScopes: [
+                makeFn('main', [0, 9, 0, 13], [0, 0, 1, 3]),
+                makeFn('helper', [3, 9, 3, 15], [3, 0, 4, 3], { isPublic: false })
+            ]
+        }
+    }))
 }
 
 describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
@@ -478,6 +516,82 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
     afterEach(() => {
         configStub.restore()
         sinon.restore()
+    })
+
+    for (const event of ['close', 'reopen', 'edit']) {
+        it(`rejects a standard editor rename after a document ${event}`, async () => {
+            const h = await createRenameHarness()
+            try {
+                const uri = await addLocalFunction(h)
+                const doc = await h.openDoc(uri)
+                if (event !== 'edit') {
+                    const discover = sinon.stub(h.workspaceIndexer, 'ensureWorkspaceIndexed')
+                    discover.callsFake(async () => h.workspaceIndexer.getState())
+                    discover.onFirstCall().callsFake(async () => {
+                        const initial = h.workspaceIndexer.getState()
+                        await h.closeDoc(uri)
+                        if (event === 'reopen') {
+                            await h.openDoc(uri, doc.getText(), doc.version)
+                            // Force a retry with the original cursor and a new document of the same version.
+                            return initial
+                        }
+                        return h.workspaceIndexer.getState()
+                    })
+                }
+                const pending = h.renameProvider.handleRenameRequest(
+                    { textDocument: { uri }, position: Position.create(3, 9), newName: 'newHelper' },
+                    h.documentManager
+                )
+                if (event === 'edit') {
+                    // TextDocument.update changes the same instance while the connection is pending.
+                    TextDocument.update(doc, [{ text: doc.getText() }], doc.version + 1)
+                }
+                await assert.rejects(pending,
+                    (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified)
+            } finally {
+                await h.cleanup()
+            }
+        })
+    }
+
+    it('rejects repeated workspace changes between discovery and reference analysis', async () => {
+        const h = await createRenameHarness()
+        try {
+            const uri = await addLocalFunction(h)
+            sinon.stub(h.workspaceIndexer, 'ensureWorkspaceIndexed').callsFake(async () => {
+                const discovered = h.workspaceIndexer.getState()
+                await h.workspaceIndexer.syncChangedUrisFromDisk([])
+                return discovered
+            })
+            await assert.rejects(
+                async () => await h.planRename(uri, 'helper', 'newHelper'),
+                (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+            )
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('plans a closed local function rename against its exact on-disk bytes', async () => {
+        const h = await createRenameHarness()
+        try {
+            const uri = await addLocalFunction(h)
+            const result = await h.planRename(uri, 'helper', 'newHelper')
+            assert.strictEqual(result.status, 'complete', result.reason)
+            assert.ok(result.workspaceEdit != null && result.planToken != null)
+            const [edit] = result.workspaceEdit.documentChanges as TextDocumentEdit[]
+            assert.deepStrictEqual(edit.textDocument, { uri, version: null })
+            assert.strictEqual(edit.edits[0].range.start.line, 3)
+            assert.strictEqual(edit.edits[0].newText, 'newHelper')
+            assert.strictEqual(result.planToken.touchedFileHashes[uri], computeRawByteSha256(await fs.readFile(path.join(h.rootDir, 'main.m'))))
+            const seal = await h.mutationPlanManager.validatePlanFreshness({
+                planId: result.planToken.planId,
+                editDigest: result.planToken.editDigest
+            })
+            assert.strictEqual(seal.fresh, true, seal.reason)
+        } finally {
+            await h.cleanup()
+        }
     })
 
     it('rejects invalid identifiers, dynamic namelengthmax overflow, iskeyword, context-sensitive keywords, and no-op', async () => {
@@ -508,30 +622,44 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             await h.openDoc(uri)
 
             // No-op
-            const sameRes = await h.renameWithStatus(uri, 0, 14, 'foo')
+            const sameRes = await h.planRename(uri, [0, 14], 'foo')
             assert.strictEqual(sameRes.status, 'rejected')
             assert.strictEqual(sameRes.workspaceEdit, undefined)
             assert.strictEqual(sameRes.planToken, undefined)
 
             // Invalid syntax
-            const badSyntax = await h.renameWithStatus(uri, 0, 14, '123invalid')
+            const badSyntax = await h.planRename(uri, [0, 14], '123invalid')
             assert.strictEqual(badSyntax.status, 'rejected')
 
             // Dynamic namelengthmax overflow
             const tooLong = 'a'.repeat(64)
-            const lenRes = await h.renameWithStatus(uri, 0, 14, tooLong)
+            const lenRes = await h.planRename(uri, [0, 14], tooLong)
             assert.strictEqual(lenRes.status, 'rejected')
             assert.match(lenRes.reason ?? '', /namelengthmax/i)
 
             // Dynamic MVM iskeyword
-            const kwRes = await h.renameWithStatus(uri, 0, 14, 'parfor')
+            const kwRes = await h.planRename(uri, [0, 14], 'parfor')
             assert.strictEqual(kwRes.status, 'rejected')
             assert.match(kwRes.reason ?? '', /keyword/i)
 
             // Context-sensitive keyword
-            const ctxKwRes = await h.renameWithStatus(uri, 0, 14, 'arguments')
+            const ctxKwRes = await h.planRename(uri, [0, 14], 'arguments')
             assert.strictEqual(ctxKwRes.status, 'rejected')
             assert.match(ctxKwRes.reason ?? '', /context-sensitive/i)
+
+            // Apply the identifier limit from the same release that supplied import semantics.
+            const release = h.envInfo.value
+            let limits = { ...release, namelengthmax: 5 }
+            Object.defineProperty(h.envInfo, 'value', {
+                get: () => {
+                    const captured = limits
+                    limits = release
+                    return captured
+                }
+            })
+            const tooLongForRelease = await h.planRename(uri, 'foo', 'validName')
+            assert.strictEqual(tooLongForRelease.status, 'rejected')
+            assert.match(tooLongForRelease.reason ?? '', /namelengthmax/i)
         } finally {
             await h.cleanup()
         }
@@ -569,7 +697,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             await h.openDoc(uri)
 
             // Clean rename of persistent `store` -> `cachedVal` edits persistent decl + all usages, zero RenameFile ops
-            const ok = await h.renameWithStatus(uri, 1, 16, 'cachedVal')
+            const ok = await h.planRename(uri, [1, 16], 'cachedVal')
             assert.strictEqual(ok.status, 'complete', ok.reason)
             assert.ok(ok.planToken != null)
             assert.strictEqual(ok.workspaceEdit?.documentChanges?.length, 1)
@@ -581,7 +709,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             )
 
             // Reject renaming `store` to `helperCall` (would shadow bare function call!)
-            const shadow = await h.renameWithStatus(uri, 1, 16, 'helperCall')
+            const shadow = await h.planRename(uri, [1, 16], 'helperCall')
             assert.strictEqual(shadow.status, 'rejected')
             assert.ok(shadow.collisions?.some(c => c.kind === 'shadows_bare_reference'))
         } finally {
@@ -654,11 +782,11 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 h.documentManager
             )
             assert.strictEqual(prepAcc, null)
-            const directAcc = await h.renameWithStatus(uri, 5, 24, 'hidden')
+            const directAcc = await h.planRename(uri, [5, 24], 'hidden')
             assert.strictEqual(directAcc.status, 'unsupported')
 
             // 2. Renaming property `secret` -> `hidden` updates decl, both obj.secret refs, AND ONLY suffix of get.secret / set.secret
-            const res = await h.renameWithStatus(uri, 2, 10, 'hidden')
+            const res = await h.planRename(uri, 'Box/secret', 'hidden')
             assert.strictEqual(res.status, 'complete', res.reason)
             const docEdit = res.workspaceEdit?.documentChanges?.[0] as TextDocumentEdit
             const editedLinesCols = docEdit.edits
@@ -779,9 +907,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
 
             h.resolveMap.set('MyClass', { status: 'resolved', uri: clsUri, canonicalKey: canonicalFileKey(clsUri), fsPath: tryGetNormalizedFsPath(clsUri)! })
             h.resolveMap.set('useCls', { status: 'resolved', uri: callerUri, canonicalKey: canonicalFileKey(callerUri), fsPath: tryGetNormalizedFsPath(callerUri)! })
-            await h.openDoc(clsUri)
-
-            const res = await h.renameWithStatus(clsUri, 0, 11, 'RenamedClass')
+            const res = await h.planRename(clsUri, 'MyClass', 'RenamedClass')
             assert.strictEqual(res.status, 'complete', res.reason)
             assert.ok(res.planToken != null)
 
@@ -810,12 +936,10 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             assert.strictEqual(callerEdit.edits.length, 3)
 
             // Verify freshness validation detects if an external file is dropped at @RenamedClass before commit!
-            await h.closeDoc(clsUri)
             await fs.mkdir(path.join(h.rootDir, '@RenamedClass'), { recursive: true })
             const stale = await h.mutationPlanManager.validatePlanFreshness({
                 planId: res.planToken.planId,
-                editDigest: res.planToken.editDigest,
-                closedPlanningUris: [clsUri]
+                editDigest: res.planToken.editDigest
             })
             assert.strictEqual(stale.fresh, false)
             assert.match(stale.reason ?? '', /destination/i)
@@ -850,27 +974,27 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             await h.addRawDiskFile('@OtherCls/OtherCls.m', 'classdef OtherCls\nend\n')
             await h.openDoc(fnUri)
 
-            const atShadow = await h.renameWithStatus(fnUri, 0, 14, 'OtherCls')
+            const atShadow = await h.planRename(fnUri, [0, 14], 'OtherCls')
             assert.strictEqual(atShadow.status, 'rejected')
             assert.ok(atShadow.collisions?.some(c => c.kind === 'filesystem_shadowing'))
 
             // R2025a+ built-in `disp` (PathResolver returns not_found, MVM `which`/`exist('disp','builtin')` catches it!)
             h.probeHandler.fn = (req) => ({
                 candidate: req.candidate,
-                contextDir: req.contextDir,
+                contextDir: req.contextDir ?? '',
                 entries: req.candidate === 'disp' ? ['built-in (C:\\MATLAB\\disp)'] : [],
                 isBuiltin: req.candidate === 'disp',
                 existCode: req.candidate === 'disp' ? 5 : 0,
                 hasLoadedSimulinkModel: false
             })
-            const dispRes = await h.renameWithStatus(fnUri, 0, 14, 'disp')
+            const dispRes = await h.planRename(fnUri, [0, 14], 'disp')
             assert.strictEqual(dispRes.status, 'rejected')
             assert.ok(dispRes.collisions?.some(c => c.kind === 'builtin_shadowing'))
 
             // Literal string-dispatch (`feval('myFunc')`) -> rejected with string_dispatch_reference
             h.probeHandler.fn = (req) => ({
                 candidate: req.candidate,
-                contextDir: req.contextDir,
+                contextDir: req.contextDir ?? '',
                 entries: [],
                 isBuiltin: false,
                 existCode: 0,
@@ -890,7 +1014,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     ]
                 }
             }))
-            const dynReject = await h.renameWithStatus(fnUri, 0, 14, 'cleanRenamedFn')
+            const dynReject = await h.planRename(fnUri, [0, 14], 'cleanRenamedFn')
             assert.strictEqual(dynReject.status, 'rejected')
             assert.ok(dynReject.collisions?.some(c => c.kind === 'string_dispatch_reference'))
 
@@ -937,10 +1061,10 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             await h.openDoc(clsUri)
 
             // Renaming static `loadobj` -> blocked by MatlabContractGuards
-            const loadobjOld = await h.renameWithStatus(clsUri, 5, 25, 'customLoad')
+            const loadobjOld = await h.planRename(clsUri, [5, 25], 'customLoad')
             assert.strictEqual(loadobjOld.status, 'unsupported')
             // Renaming `okStatic` -> `loadobj` -> blocked bidirectionally by MatlabContractGuards
-            const loadobjNew = await h.renameWithStatus(clsUri, 2, 23, 'loadobj')
+            const loadobjNew = await h.planRename(clsUri, [2, 23], 'loadobj')
             assert.strictEqual(loadobjNew.status, 'unsupported')
 
             // `+FooCls/nsClash.m` namespace precedence over `FooCls.nsClash`
@@ -955,7 +1079,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             h.resolveMap.set('FooCls.nsClash', { status: 'resolved', uri: nsUri, canonicalKey: canonicalFileKey(nsUri), fsPath: tryGetNormalizedFsPath(nsUri)! })
-            const nsRes = await h.renameWithStatus(clsUri, 2, 23, 'nsClash')
+            const nsRes = await h.planRename(clsUri, [2, 23], 'nsClash')
             assert.strictEqual(nsRes.status, 'rejected')
             assert.ok(nsRes.collisions?.some(c => c.kind === 'namespace_precedence_shadowing'))
         } finally {
@@ -1052,7 +1176,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             h.resolveMap.set('wcCaller', { status: 'resolved', uri: wcCallerUri, canonicalKey: canonicalFileKey(wcCallerUri), fsPath: tryGetNormalizedFsPath(wcCallerUri)! })
 
             // Both Step 2 exact & Step 5 wildcard outrank Step 6 `private/newFn.m` -> ACCEPTED!
-            const legalAccept = await h.renameWithStatus(fnUri, 0, 14, 'newFn')
+            const legalAccept = await h.planRename(fnUri, [0, 14], 'newFn')
             assert.strictEqual(legalAccept.status, 'complete', legalAccept.reason)
 
             // Now add a Step 5 reverse wildcard hijack: unrelated file with `import pkg.*` already calling bare `newFn()`!
@@ -1077,7 +1201,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     ]
                 }
             }))
-            const revReject = await h.renameWithStatus(fnUri, 0, 14, 'newFn')
+            const revReject = await h.planRename(fnUri, [0, 14], 'newFn')
             assert.strictEqual(revReject.status, 'rejected')
             assert.ok(revReject.collisions?.some(c => c.kind === 'step5_wildcard_reverse_capture'))
 
@@ -1121,33 +1245,33 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
 
             // Step 6 private/ capture
             await h.addRawDiskFile('app/private/privTarget.m', 'function y = privTarget(a)\n    y = a;\nend\n')
-            const step6 = await h.renameWithStatus(rootFnUri, 0, 14, 'privTarget')
+            const step6 = await h.planRename(rootFnUri, [0, 14], 'privTarget')
             assert.strictEqual(step6.status, 'rejected')
             assert.ok(step6.collisions?.some(c => c.kind === 'step6_private_function_capture'))
 
             // Step 7 object-method capture (`bareCaller` passes `obj` to `rootFn(obj)`)
             h.probeHandler.fn = (req) => ({
                 candidate: req.candidate,
-                contextDir: req.contextDir,
+                contextDir: req.contextDir ?? '',
                 entries: req.candidate === 'objMethod' ? ['C:\\tbx\\@Widget\\objMethod.m  % Widget method'] : [],
                 isBuiltin: false,
                 existCode: 0,
                 hasLoadedSimulinkModel: false
             })
-            const step7 = await h.renameWithStatus(rootFnUri, 0, 14, 'objMethod')
+            const step7 = await h.planRename(rootFnUri, [0, 14], 'objMethod')
             assert.strictEqual(step7.status, 'rejected')
             assert.ok(step7.collisions?.some(c => c.kind === 'step7_object_function_capture'))
 
             // Step 8 loaded Simulink model capture
             h.probeHandler.fn = (req) => ({
                 candidate: req.candidate,
-                contextDir: req.contextDir,
+                contextDir: req.contextDir ?? '',
                 entries: [],
                 isBuiltin: false,
                 existCode: 0,
                 hasLoadedSimulinkModel: req.candidate === 'slModel'
             })
-            const step8 = await h.renameWithStatus(rootFnUri, 0, 14, 'slModel')
+            const step8 = await h.planRename(rootFnUri, [0, 14], 'slModel')
             assert.strictEqual(step8.status, 'rejected')
             assert.ok(step8.collisions?.some(c => c.kind === 'simulink_model_shadowing' || c.kind === 'step8_simulink_model_capture'))
 
@@ -1161,13 +1285,13 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }
             h.probeHandler.fn = (req) => ({
                 candidate: req.candidate,
-                contextDir: req.contextDir,
+                contextDir: req.contextDir ?? '',
                 entries: req.candidate === 'OldStyleCls' ? ['C:\\other\\@OldStyleCls\\OldStyleCls.m  % OldStyleCls constructor'] : [],
                 isBuiltin: false,
                 existCode: 2,
                 hasLoadedSimulinkModel: false
             })
-            const pre26a = await h.renameWithStatus(rootFnUri, 0, 14, 'OldStyleCls')
+            const pre26a = await h.planRename(rootFnUri, [0, 14], 'OldStyleCls')
             assert.strictEqual(pre26a.status, 'rejected')
             assert.ok(pre26a.collisions?.some(c => c.kind === 'pre_r2026a_class_precedence'))
         } finally {
@@ -1290,7 +1414,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             h.resolveMap.set('makeCase', { status: 'resolved', uri: caseCallerUri, canonicalKey: canonicalFileKey(caseCallerUri), fsPath: tryGetNormalizedFsPath(caseCallerUri)! })
             h.probeHandler.fn = (req) => ({
                 candidate: req.candidate,
-                contextDir: req.contextDir,
+                contextDir: req.contextDir ?? '',
                 // Simulate Windows case-insensitive `which('caseCls', '-all')` returning `@CaseCls/CaseCls.m`!
                 entries: req.candidate.toLowerCase() === 'casecls' ? [`${tryGetNormalizedFsPath(caseClsUri)!}  % CaseCls constructor`] : [],
                 isBuiltin: false,
@@ -1299,7 +1423,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             })
             await h.openDoc(caseClsUri)
 
-            const caseRes = await h.renameWithStatus(caseClsUri, 0, 11, 'caseCls')
+            const caseRes = await h.planRename(caseClsUri, [0, 11], 'caseCls')
             assert.strictEqual(caseRes.status, 'complete', caseRes.reason)
             assert.ok(caseRes.planToken != null)
 
@@ -1307,7 +1431,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             //    while untyped receiver `obj.baseStatic()` downgrades to `partial`!
             h.probeHandler.fn = (req) => ({
                 candidate: req.candidate,
-                contextDir: req.contextDir,
+                contextDir: req.contextDir ?? '',
                 entries: [],
                 isBuiltin: false,
                 existCode: 0,
@@ -1392,7 +1516,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             h.resolveMap.set('SubCls', { status: 'resolved', uri: subUri, canonicalKey: canonicalFileKey(subUri), fsPath: tryGetNormalizedFsPath(subUri)! })
             await h.openDoc(baseUri)
 
-            const staticOk = await h.renameWithStatus(baseUri, 2, 23, 'baseStaticV2')
+            const staticOk = await h.planRename(baseUri, [2, 23], 'baseStaticV2')
             assert.strictEqual(staticOk.status, 'complete', staticOk.reason)
             const editedUris = (staticOk.workspaceEdit?.documentChanges ?? [])
                 .filter((c): c is TextDocumentEdit => 'textDocument' in c)
@@ -1418,7 +1542,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     ]
                 }
             }))
-            const staticPartial = await h.renameWithStatus(baseUri, 2, 23, 'baseStaticV2')
+            const staticPartial = await h.planRename(baseUri, [2, 23], 'baseStaticV2')
             assert.strictEqual(staticPartial.status, 'partial')
             assert.ok((staticPartial.unresolvedCandidates?.length ?? 0) > 0)
 
@@ -1440,7 +1564,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }))
             h.resolveMap.set('myFuncTest', { status: 'resolved', uri: fnTestUri, canonicalKey: canonicalFileKey(fnTestUri), fsPath: tryGetNormalizedFsPath(fnTestUri)! })
             await h.openDoc(fnTestUri)
-            const fnTestRes = await h.renameWithStatus(fnTestUri, 0, 19, 'myFuncTestV2')
+            const fnTestRes = await h.planRename(fnTestUri, [0, 19], 'myFuncTestV2')
             assert.strictEqual(fnTestRes.status, 'unsupported')
 
             h.externalMetaMap.set('matlab.unittest.TestCase', {
@@ -1479,7 +1603,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }))
             h.resolveMap.set('MyUnitTest', { status: 'resolved', uri: tcUri, canonicalKey: canonicalFileKey(tcUri), fsPath: tryGetNormalizedFsPath(tcUri)! })
             await h.openDoc(tcUri)
-            const tcRes = await h.renameWithStatus(tcUri, 0, 11, 'MyUnitTestV2')
+            const tcRes = await h.planRename(tcUri, [0, 11], 'MyUnitTestV2')
             assert.strictEqual(tcRes.status, 'unsupported')
         } finally {
             await h.cleanup()
@@ -1563,11 +1687,11 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             await h.openDoc(valUri)
 
             // 1. Zero-output `checkScalar`: all struct LHS & value-context accesses are provably disjoint -> COMPLETE!
-            const okZeroOut = await h.renameWithStatus(valUri, 2, 19, 'checkScalarV2')
+            const okZeroOut = await h.planRename(valUri, [2, 19], 'checkScalarV2')
             assert.strictEqual(okZeroOut.status, 'complete', okZeroOut.reason)
 
             // 2. Value-returning `getScalar`: `v = s.(k)` COULD invoke a 1-output static method -> PARTIAL (fail closed)!
-            const partialValOut = await h.renameWithStatus(valUri, 5, 23, 'getScalarV2')
+            const partialValOut = await h.planRename(valUri, [5, 23], 'getScalarV2')
             assert.strictEqual(partialValOut.status, 'partial')
 
             // 3. Adding `onCleanup(@() obj.(m)(1))` MUST fail closed (`partial`) even for zero-output `checkScalar`!
@@ -1593,7 +1717,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     ]
                 }
             }))
-            const lambdaPartial = await h.renameWithStatus(valUri, 2, 19, 'checkScalarV2')
+            const lambdaPartial = await h.planRename(valUri, [2, 19], 'checkScalarV2')
             assert.strictEqual(lambdaPartial.status, 'partial')
         } finally {
             await h.cleanup()
@@ -1782,12 +1906,12 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             await h.openDoc(privUri)
 
             // Renaming privFn -> x conflicts with local variable x + exact import inside run!
-            const privConflict = await h.renameWithStatus(privUri, 2, 23, 'x')
+            const privConflict = await h.planRename(privUri, [2, 23], 'x')
             assert.strictEqual(privConflict.status, 'rejected')
             assert.ok((privConflict.collisions?.length ?? 0) > 0)
 
             // Renaming privFn -> privFnV2 succeeds cleanly!
-            const privOk = await h.renameWithStatus(privUri, 2, 23, 'privFnV2')
+            const privOk = await h.planRename(privUri, 'PrivCls/privFn', 'privFnV2')
             assert.strictEqual(privOk.status, 'complete', privOk.reason)
 
             // 2. Dynamic-field hardening: indexed write `s.(k)(1) = 1` & `if s.(k)` allowed;
@@ -1934,9 +2058,9 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }))
             await h.openDoc(plainValUri)
             await h.openDoc(subValUri)
-            const plainOk = await h.renameWithStatus(plainValUri, 2, 19, 'pingV2')
+            const plainOk = await h.planRename(plainValUri, [2, 19], 'pingV2')
             assert.strictEqual(plainOk.status, 'complete', plainOk.reason)
-            const subValPartial = await h.renameWithStatus(subValUri, 2, 19, 'pingV2')
+            const subValPartial = await h.planRename(subValUri, [2, 19], 'pingV2')
             assert.strictEqual(subValPartial.status, 'partial')
 
             // Chained dynamic access `s.(m).ping(1)` -> MUST fail closed (`partial`) on PlainVal!
@@ -1960,7 +2084,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     ]
                 }
             }))
-            const chainedPartial = await h.renameWithStatus(plainValUri, 2, 19, 'pingV2')
+            const chainedPartial = await h.planRename(plainValUri, [2, 19], 'pingV2')
             assert.strictEqual(chainedPartial.status, 'partial')
             // Remove chained file and test grouped lambda `@() (obj.(m)(1))`
             h.fileInfoIndex.deleteFile(chainedUri)
@@ -1989,7 +2113,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     ]
                 }
             }))
-            const groupedPartial = await h.renameWithStatus(plainValUri, 2, 19, 'pingV2')
+            const groupedPartial = await h.planRename(plainValUri, [2, 19], 'pingV2')
             assert.strictEqual(groupedPartial.status, 'partial')
         } finally {
             await h.cleanup()
@@ -2045,7 +2169,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             await h.openDoc(pkgFnUri)
-            const nestedImpConflict = await h.renameWithStatus(pkgFnUri, 0, 15, 'helper')
+            const nestedImpConflict = await h.planRename(pkgFnUri, [0, 15], 'helper')
             assert.strictEqual(nestedImpConflict.status, 'rejected')
             assert.ok(nestedImpConflict.collisions?.some(c => c.kind === 'step2_exact_import_nested_fn_conflict'))
 
@@ -2143,12 +2267,12 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             await h.openDoc(bareFnUri)
 
             // Static & private methods on HelperCls are NOT dispatched as bare object methods -> complete!
-            const okStatic = await h.renameWithStatus(bareFnUri, 0, 15, 'staticOnly')
+            const okStatic = await h.planRename(bareFnUri, [0, 15], 'staticOnly')
             assert.strictEqual(okStatic.status, 'complete', okStatic.reason)
-            const okPriv = await h.renameWithStatus(bareFnUri, 0, 15, 'privOnly')
+            const okPriv = await h.planRename(bareFnUri, [0, 15], 'privOnly')
             assert.strictEqual(okPriv.status, 'complete', okPriv.reason)
             // Instance method `instMethod` MUST be caught even across line continuation `bareFn ...\n (w)`!
-            const step7Hit = await h.renameWithStatus(bareFnUri, 0, 15, 'instMethod')
+            const step7Hit = await h.planRename(bareFnUri, [0, 15], 'instMethod')
             assert.strictEqual(step7Hit.status, 'rejected')
             assert.ok(step7Hit.collisions?.some(c => c.kind === 'step7_object_function_capture'))
 
@@ -2184,11 +2308,11 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     existCode: 0
                 }
             }
-            const nfCol = await h.renameWithStatus(bareFnUri, 0, 15, 'notFoundDirTarget')
+            const nfCol = await h.planRename(bareFnUri, [0, 15], 'notFoundDirTarget')
             assert.strictEqual(nfCol.status, 'rejected')
             assert.ok(nfCol.collisions?.some(c => c.kind === 'path_shadowing' || c.kind === 'step10_path_capture'))
 
-            const simFolderCol = await h.renameWithStatus(bareFnUri, 0, 15, 'simFolderTarget')
+            const simFolderCol = await h.planRename(bareFnUri, [0, 15], 'simFolderTarget')
             assert.strictEqual(simFolderCol.status, 'rejected')
             assert.ok(simFolderCol.collisions?.every(c => c.kind !== 'simulink_model_shadowing' && c.kind !== 'step8_simulink_model_capture'))
             assert.ok(simFolderCol.collisions?.some(c => c.kind === 'path_shadowing' || c.kind === 'step10_path_capture'))
@@ -2243,7 +2367,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                         methodsBlocks: [{ name: 'methods', range: [4, 4, 8, 7] }],
                         eventsBlocks: [],
                         enumerationsBlocks: [],
-                        properties: [{ name: 'myProp', range: [2, 8, 2, 14] }],
+                        properties: [{ name: 'myProp', isPublic: false, range: [2, 8, 2, 14] }],
                         enumerations: [],
                         nestedScopes: [
                             makeFn('myMethod', [5, 17, 5, 25], [5, 8, 7, 11], {
@@ -2259,10 +2383,10 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             h.resolveMap.set('SubExt', { status: 'resolved', uri: subExtUri, canonicalKey: canonicalFileKey(subExtUri), fsPath: tryGetNormalizedFsPath(subExtUri)! })
             await h.openDoc(subExtUri)
 
-            const propHitsExtMethod = await h.renameWithStatus(subExtUri, 2, 10, 'extMethod')
+            const propHitsExtMethod = await h.planRename(subExtUri, [2, 10], 'extMethod')
             assert.strictEqual(propHitsExtMethod.status, 'unsupported')
             assert.match(propHitsExtMethod.reason ?? '', /external base-class method/i)
-            const methodHitsExtProp = await h.renameWithStatus(subExtUri, 5, 20, 'ExtProp')
+            const methodHitsExtProp = await h.planRename(subExtUri, [5, 20], 'ExtProp')
             assert.strictEqual(methodHitsExtProp.status, 'unsupported')
             assert.match(methodHitsExtProp.reason ?? '', /external base-class property/i)
 
@@ -2386,12 +2510,12 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             h.resolveMap.set('ChildMI', { status: 'resolved', uri: childMIUri, canonicalKey: canonicalFileKey(childMIUri), fsPath: tryGetNormalizedFsPath(childMIUri)! })
             await h.openDoc(parentAUri)
 
-            const miCollision = await h.renameWithStatus(parentAUri, 2, 18, 'bar')
+            const miCollision = await h.planRename(parentAUri, [2, 18], 'bar')
             assert.strictEqual(miCollision.status, 'unsupported')
             assert.match(miCollision.reason ?? '', /multiple-inheritance/i)
 
             // 3. Strictly-private base method `ParentA.privA` renamed to `childOwn` (independent subclass method) is LEGAL!
-            const privRenameOk = await h.renameWithStatus(parentAUri, 7, 19, 'childOwn')
+            const privRenameOk = await h.planRename(parentAUri, [7, 19], 'childOwn')
             assert.strictEqual(privRenameOk.status, 'complete', privRenameOk.reason)
         } finally {
             await h.cleanup()
@@ -2452,15 +2576,14 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }
 
             // 2. Case-only file rename `foo.m` -> `Foo.m`: freshness passes initially, then fails if on-disk casing changes!
-            const planRes = await h.renameWithStatus(fooUri, 0, 14, 'Foo')
+            await h.closeDoc(fooUri)
+            const planRes = await h.planRename(fooUri, [0, 14], 'Foo')
             assert.strictEqual(planRes.status, 'complete', planRes.reason)
             assert.ok(planRes.planToken != null && planRes.workspaceEdit != null)
 
-            await h.closeDoc(fooUri)
             const freshBefore = await h.mutationPlanManager.validatePlanFreshness({
                 planId: planRes.planToken!.planId,
-                editDigest: planRes.planToken!.editDigest,
-                closedPlanningUris: [fooUri]
+                editDigest: planRes.planToken!.editDigest
             })
             assert.strictEqual(freshBefore.fresh, true, freshBefore.reason)
 
@@ -2473,8 +2596,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
 
             const freshAfter = await h.mutationPlanManager.validatePlanFreshness({
                 planId: planRes.planToken!.planId,
-                editDigest: planRes.planToken!.editDigest,
-                closedPlanningUris: [fooUri]
+                editDigest: planRes.planToken!.editDigest
             })
             assert.strictEqual(freshAfter.fresh, false)
         } finally {
@@ -2563,7 +2685,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             await h.openDoc(bareFnUri)
-            const step7Block = await h.renameWithStatus(bareFnUri, 0, 15, 'targetM')
+            const step7Block = await h.planRename(bareFnUri, [0, 15], 'targetM')
             assert.strictEqual(step7Block.status, 'rejected')
             assert.ok(step7Block.collisions?.some(c => c.kind === 'step7_object_function_capture'))
 
@@ -2629,7 +2751,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             await h.openDoc(staticClsUri)
-            const dynBlockPartial = await h.renameWithStatus(staticClsUri, 2, 19, 'runZeroV2')
+            const dynBlockPartial = await h.planRename(staticClsUri, [2, 19], 'runZeroV2')
             assert.strictEqual(dynBlockPartial.status, 'partial')
         } finally {
             await h.cleanup()
@@ -2702,7 +2824,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }))
             await h.openDoc(clsUri)
 
-            const res = await h.renameWithStatus(clsUri, 2, 19, 'newPriv')
+            const res = await h.planRename(clsUri, [2, 19], 'newPriv')
             assert.strictEqual(res.status, 'rejected')
             assert.ok(res.collisions?.some(c => c.kind === 'step5_wildcard_reverse_capture'))
         } finally {
@@ -2807,7 +2929,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             h.resolveMap.set('SubViaExt', { status: 'resolved', uri: subExtUri, canonicalKey: canonicalFileKey(subExtUri), fsPath: tryGetNormalizedFsPath(subExtUri)! })
             await h.openDoc(baseUri)
 
-            const viaExtRes = await h.renameWithStatus(baseUri, 2, 19, 'pingV2')
+            const viaExtRes = await h.planRename(baseUri, [2, 19], 'pingV2')
             assert.strictEqual(viaExtRes.status, 'partial')
 
             // Remove SubViaExt and test Case 2: Multiple-inheritance `SubMI < BaseIdx & SubsrMixin`
@@ -2880,7 +3002,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }))
             h.resolveMap.set('SubMI', { status: 'resolved', uri: subMiUri, canonicalKey: canonicalFileKey(subMiUri), fsPath: tryGetNormalizedFsPath(subMiUri)! })
 
-            const miRes = await h.renameWithStatus(baseUri, 2, 19, 'pingV2')
+            const miRes = await h.planRename(baseUri, [2, 19], 'pingV2')
             assert.strictEqual(miRes.status, 'partial')
         } finally {
             await h.cleanup()
@@ -2950,9 +3072,9 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             await h.openDoc(pkgFnUri)
 
             // Under R2026b (isR2019bOrLater=true), nested exact import legally shadows unshared outer `x` and sibling `sibling`!
-            const shadowOuterVarOk = await h.renameWithStatus(pkgFnUri, 0, 15, 'x')
+            const shadowOuterVarOk = await h.planRename(pkgFnUri, [0, 15], 'x')
             assert.strictEqual(shadowOuterVarOk.status, 'complete', shadowOuterVarOk.reason)
-            const shadowSiblingOk = await h.renameWithStatus(pkgFnUri, 0, 15, 'sibling')
+            const shadowSiblingOk = await h.planRename(pkgFnUri, [0, 15], 'sibling')
             assert.strictEqual(shadowSiblingOk.status, 'complete', shadowSiblingOk.reason)
 
             // Remove outerFn.m and test R2019a vs R2019b+ wildcard vs local function precedence
@@ -2989,7 +3111,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }))
 
             // Under R2019b+: local function outranks wildcard import -> REJECTED (`step4_local_function_capture`)!
-            const r19bRes = await h.renameWithStatus(pkgFnUri, 0, 15, 'targetLocal')
+            const r19bRes = await h.planRename(pkgFnUri, [0, 15], 'targetLocal')
             assert.strictEqual(r19bRes.status, 'rejected')
             assert.ok(r19bRes.collisions?.some(c => c.kind === 'step4_local_function_capture'))
 
@@ -3001,7 +3123,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 isR2019bOrLater: false,
                 isR2026aOrLater: false
             }
-            const r19aRes = await h.renameWithStatus(pkgFnUri, 0, 15, 'targetLocal')
+            const r19aRes = await h.planRename(pkgFnUri, [0, 15], 'targetLocal')
             assert.strictEqual(r19aRes.status, 'complete', r19aRes.reason)
         } finally {
             await h.cleanup()
@@ -3123,12 +3245,12 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     existCode: 0
                 }
             }
-            const okStaticMvm = await h.renameWithStatus(bareFnUri, 0, 15, 'staticFromMvm')
+            const okStaticMvm = await h.planRename(bareFnUri, [0, 15], 'staticFromMvm')
             assert.strictEqual(okStaticMvm.status, 'complete', okStaticMvm.reason)
-            const okPrivMvm = await h.renameWithStatus(bareFnUri, 0, 15, 'privOnly')
+            const okPrivMvm = await h.planRename(bareFnUri, [0, 15], 'privOnly')
             assert.strictEqual(okPrivMvm.status, 'complete', okPrivMvm.reason)
             // Simulink class method is NOT a loaded Simulink model (`simulink_model_shadowing`); only Step 7 object method applies!
-            const slMethodRes = await h.renameWithStatus(bareFnUri, 0, 15, 'slMethodName')
+            const slMethodRes = await h.planRename(bareFnUri, [0, 15], 'slMethodName')
             assert.strictEqual(slMethodRes.status, 'rejected')
             assert.ok(slMethodRes.collisions?.every(c => c.kind !== 'simulink_model_shadowing'))
             assert.ok(slMethodRes.collisions?.some(c => c.kind === 'step7_object_function_capture'))
@@ -3175,7 +3297,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                         methodsBlocks: [{ name: 'methods', range: [4, 4, 8, 7] }],
                         eventsBlocks: [],
                         enumerationsBlocks: [],
-                        properties: [{ name: 'myP', range: [2, 8, 2, 11] }],
+                        properties: [{ name: 'myP', isPublic: false, range: [2, 8, 2, 11] }],
                         enumerations: [],
                         nestedScopes: [
                             makeFn('myM', [5, 17, 5, 20], [5, 8, 7, 11], {
@@ -3191,9 +3313,9 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             h.resolveMap.set('DerivedPriv', { status: 'resolved', uri: derivedUri, canonicalKey: canonicalFileKey(derivedUri), fsPath: tryGetNormalizedFsPath(derivedUri)! })
             await h.openDoc(derivedUri)
 
-            const okPrivExtProp = await h.renameWithStatus(derivedUri, 5, 18, 'extPrivP')
+            const okPrivExtProp = await h.planRename(derivedUri, [5, 18], 'extPrivP')
             assert.strictEqual(okPrivExtProp.status, 'complete', okPrivExtProp.reason)
-            const okPrivExtMethod = await h.renameWithStatus(derivedUri, 2, 9, 'extPrivM')
+            const okPrivExtMethod = await h.planRename(derivedUri, [2, 9], 'extPrivM')
             assert.strictEqual(okPrivExtMethod.status, 'complete', okPrivExtMethod.reason)
 
             // 3. Rule 1 indexed LHS write (`s.(k)(1) = val`) works even for value-returning static methods;
@@ -3258,7 +3380,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             await h.openDoc(staticR12Uri)
 
             // Value-returning `valMethod` suppresses `s.(k)(1) = 42` via Rule 1 -> COMPLETE!
-            const okValIdxWrite = await h.renameWithStatus(staticR12Uri, 2, 23, 'valMethodV2')
+            const okValIdxWrite = await h.planRename(staticR12Uri, [2, 23], 'valMethodV2')
             assert.strictEqual(okValIdxWrite.status, 'complete', okValIdxWrite.reason)
 
             // Add brace indexing `s.(m){1};`, colon `s.(m):1;`, and grouped lambda op `@() (1 + obj.(m)())`
@@ -3293,10 +3415,10 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }))
 
             // Zero-output `zeroMethod` suppresses all three provably value-producing sites -> COMPLETE!
-            const okZeroValCtx = await h.renameWithStatus(staticR12Uri, 5, 20, 'zeroMethodV2')
+            const okZeroValCtx = await h.planRename(staticR12Uri, [5, 20], 'zeroMethodV2')
             assert.strictEqual(okZeroValCtx.status, 'complete', okZeroValCtx.reason)
             // Value-returning `valMethod` still fails closed (`partial`) on `valContexts.m`!
-            const partialValCtx = await h.renameWithStatus(staticR12Uri, 2, 23, 'valMethodV2')
+            const partialValCtx = await h.planRename(staticR12Uri, [2, 23], 'valMethodV2')
             assert.strictEqual(partialValCtx.status, 'partial')
         } finally {
             await h.cleanup()
@@ -3368,7 +3490,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     ]
                 }
             }))
-            const resA = await h.renameWithStatus(clsUri, 2, 19, 'pingV2')
+            const resA = await h.planRename(clsUri, [2, 19], 'pingV2')
             assert.strictEqual(resA.status, 'partial')
             h.fileInfoIndex.deleteFile(reproAUri)
             h.eligibleFileKeys.delete(canonicalFileKey(reproAUri))
@@ -3399,7 +3521,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     ]
                 }
             }))
-            const resB = await h.renameWithStatus(clsUri, 2, 19, 'pingV2')
+            const resB = await h.planRename(clsUri, [2, 19], 'pingV2')
             assert.strictEqual(resB.status, 'partial')
             h.fileInfoIndex.deleteFile(reproBUri)
             h.eligibleFileKeys.delete(canonicalFileKey(reproBUri))
@@ -3458,7 +3580,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     ]
                 }
             }))
-            const resExt = await h.renameWithStatus(clsUri, 2, 19, 'pingV2')
+            const resExt = await h.planRename(clsUri, [2, 19], 'pingV2')
             assert.strictEqual(resExt.status, 'partial')
             assert.ok(resExt.unresolvedCandidates?.some(u => u.expression.includes('ExtSub')))
         } finally {
@@ -3521,7 +3643,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     ]
                 }
             }))
-            const revWcHit = await h.renameWithStatus(pkgFnUri, 0, 15, 'newFn')
+            const revWcHit = await h.planRename(pkgFnUri, [0, 15], 'newFn')
             assert.strictEqual(revWcHit.status, 'rejected')
             assert.ok(revWcHit.collisions?.some(c => c.kind === 'step5_wildcard_reverse_capture'))
 
@@ -3573,7 +3695,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     ]
                 }
             }))
-            const r19aVarConflict = await h.renameWithStatus(pkgFnUri, 0, 15, 'x')
+            const r19aVarConflict = await h.planRename(pkgFnUri, [0, 15], 'x')
             assert.strictEqual(r19aVarConflict.status, 'rejected')
             assert.ok(r19aVarConflict.collisions?.some(c => c.kind === 'step1_variable_capture'))
 
@@ -3618,7 +3740,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     ]
                 }
             }))
-            const r19aEditRes = await h.renameWithStatus(pkgFnUri, 0, 15, 'pkgFnV2')
+            const r19aEditRes = await h.planRename(pkgFnUri, [0, 15], 'pkgFnV2')
             assert.strictEqual(r19aEditRes.status, 'complete', r19aEditRes.reason)
             const outerDocEdits = (r19aEditRes.workspaceEdit?.documentChanges ?? []).filter(
                 (dc): dc is TextDocumentEdit => 'textDocument' in dc && canonicalFileKey(dc.textDocument.uri) === canonicalFileKey(r19aNoInheritUri)
@@ -3722,12 +3844,12 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             await h.openDoc(clsWcUri)
 
             // Competing `import Other.*` before `import ClsWc.*` captures `targetWc()` -> REJECTED!
-            const privStaticWcHit = await h.renameWithStatus(clsWcUri, 2, 19, 'targetWc')
+            const privStaticWcHit = await h.planRename(clsWcUri, [2, 19], 'targetWc')
             assert.strictEqual(privStaticWcHit.status, 'rejected')
             assert.ok(privStaticWcHit.collisions?.some(c => c.kind === 'step5_wildcard_import_capture'))
 
             // High #4b: private instance method `oldPrivInst(obj)` in method with `import Other.*` -> REJECTED!
-            const privInstWcHit = await h.renameWithStatus(clsWcUri, 7, 19, 'targetWc')
+            const privInstWcHit = await h.planRename(clsWcUri, [7, 19], 'targetWc')
             assert.strictEqual(privInstWcHit.status, 'rejected')
             assert.ok(privInstWcHit.collisions?.some(c => c.kind === 'step5_wildcard_import_capture'))
 
@@ -3810,7 +3932,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             h.resolveMap.set('AggC', { status: 'resolved', uri: aggClsUri, canonicalKey: canonicalFileKey(aggClsUri), fsPath: tryGetNormalizedFsPath(aggClsUri)! })
             await h.openDoc(aggClsUri)
             // Aggregated `other` scope belongs to `@AggC/other.m`, NOT `@AggC/AggC.m` -> NO phantom Step 1 collision -> COMPLETE!
-            const aggOk = await h.renameWithStatus(aggClsUri, 2, 19, 'targetAgg')
+            const aggOk = await h.planRename(aggClsUri, [2, 19], 'targetAgg')
             assert.strictEqual(aggOk.status, 'complete', aggOk.reason)
 
             // 3. Valid singleton plain arrays succeed in MdaParser AND genuinely parsed malformed MDA nested cells fail closed (`null`)!
@@ -3970,7 +4092,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }))
             await h.openDoc(r19aFevalUri)
             // Nested `caller()` does NOT inherit `import pkg.feval` on R2019a -> `feval('localFn')` is builtin feval -> REJECTED!
-            const r19aFevalRes = await h.renameWithStatus(r19aFevalUri, 6, 19, 'localFnV2')
+            const r19aFevalRes = await h.planRename(r19aFevalUri, [6, 19], 'localFnV2')
             assert.strictEqual(r19aFevalRes.status, 'rejected')
             assert.ok(r19aFevalRes.collisions?.some(c => c.kind === 'string_dispatch_reference'))
 
@@ -4025,7 +4147,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }, h.documentManager)
             assert.ok(prepSib != null && prepSib.placeholder === 'sibFn')
             // Renaming sibling nested `sibFn` edits ONLY lines 4 and 6 (NOT outer line 2 bound to `import pkg.sibFn`)!
-            const r19aSibRes = await h.renameWithStatus(r19aSiblingUri, 6, 19, 'sibFnV2')
+            const r19aSibRes = await h.planRename(r19aSiblingUri, [6, 19], 'sibFnV2')
             assert.strictEqual(r19aSibRes.status, 'complete', r19aSibRes.reason)
             const sibEdits = (r19aSibRes.workspaceEdit?.documentChanges ?? []).filter(
                 (dc): dc is TextDocumentEdit => 'textDocument' in dc && canonicalFileKey(dc.textDocument.uri) === canonicalFileKey(r19aSiblingUri)
@@ -4104,7 +4226,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             await h.openDoc(pkgOldUri)
-            const clsRefRev = await h.renameWithStatus(pkgOldUri, 0, 11, 'NewCls')
+            const clsRefRev = await h.planRename(pkgOldUri, [0, 11], 'NewCls')
             assert.strictEqual(clsRefRev.status, 'rejected')
             assert.ok(clsRefRev.collisions?.some(c => c.kind === 'step5_wildcard_reverse_capture'))
 
@@ -4179,17 +4301,17 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             await h.openDoc(privS6Uri)
 
             // High #3: sibling `private/privShadowM.m` captures `privShadowM(obj)` at Step 6 -> REJECTED!
-            const step6PrivHit = await h.renameWithStatus(privS6Uri, 2, 19, 'privShadowM')
+            const step6PrivHit = await h.planRename(privS6Uri, [2, 19], 'privShadowM')
             assert.strictEqual(step6PrivHit.status, 'rejected')
             assert.ok(step6PrivHit.collisions?.some(c => c.kind === 'step6_private_function_capture'))
 
             // High #4: computed object arg `newComp(PrivStep6())` (no firstArgIdName) -> REJECTED!
-            const compArgHit = await h.renameWithStatus(privS6Uri, 2, 19, 'newComp')
+            const compArgHit = await h.planRename(privS6Uri, [2, 19], 'newComp')
             assert.strictEqual(compArgHit.status, 'rejected')
             assert.ok(compArgHit.collisions?.some(c => c.kind === 'step7_object_function_capture'))
 
             // Medium #1: `import Other.newImp; newImp(obj)` stays bound to Step 2 import -> COMPLETE!
-            const impShadowOk = await h.renameWithStatus(privS6Uri, 2, 19, 'newImp')
+            const impShadowOk = await h.planRename(privS6Uri, [2, 19], 'newImp')
             assert.strictEqual(impShadowOk.status, 'complete', impShadowOk.reason)
 
             // 4. High #5 + Medium #2: Package-qualified external subclass `ext.ExtSub < PkgBase`
@@ -4280,7 +4402,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             await h.openDoc(pkgBaseUri)
-            const otherPkgOk = await h.renameWithStatus(pkgBaseUri, 2, 19, 'pingV2')
+            const otherPkgOk = await h.planRename(pkgBaseUri, [2, 19], 'pingV2')
             assert.strictEqual(otherPkgOk.status, 'complete', otherPkgOk.reason)
 
             // High #5a: `feval('ext.ExtSub.ping', 1)` MUST fail closed (`partial`)!
@@ -4297,7 +4419,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     ]
                 }
             }))
-            const extFevalPartial = await h.renameWithStatus(pkgBaseUri, 2, 19, 'pingV2')
+            const extFevalPartial = await h.planRename(pkgBaseUri, [2, 19], 'pingV2')
             assert.strictEqual(extFevalPartial.status, 'partial')
             h.fileInfoIndex.deleteFile(extFevalUri)
             h.eligibleFileKeys.delete(canonicalFileKey(extFevalUri))
@@ -4317,7 +4439,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     ]
                 }
             }))
-            const extRtPartial = await h.renameWithStatus(pkgBaseUri, 2, 19, 'pingV2')
+            const extRtPartial = await h.planRename(pkgBaseUri, [2, 19], 'pingV2')
             assert.strictEqual(extRtPartial.status, 'partial')
         } finally {
             await h.cleanup()
@@ -4368,11 +4490,11 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }))
             await h.openDoc(wcLocalUri)
             // Declaration-site rename MUST fail closed (`partial`), not blindly edit `targetLocal()` under `import mypkg.*`!
-            const r19aDeclRes = await h.renameWithStatus(wcLocalUri, 4, 15, 'targetLocalV2')
+            const r19aDeclRes = await h.planRename(wcLocalUri, [4, 15], 'targetLocalV2')
             assert.strictEqual(r19aDeclRes.status, 'partial')
             assert.ok((r19aDeclRes.unresolvedCandidates?.length ?? 0) > 0)
             // Usage-site rename on `targetLocal()` MUST NOT misbind to local `targetLocal`!
-            const r19aUsageRes = await h.renameWithStatus(wcLocalUri, 2, 10, 'targetLocalV2')
+            const r19aUsageRes = await h.planRename(wcLocalUri, [2, 10], 'targetLocalV2')
             assert.notStrictEqual(r19aUsageRes.status, 'complete')
 
             await h.closeDoc(wcLocalUri)
@@ -4432,7 +4554,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             await h.openDoc(pkgFUri)
-            const r19aFRes = await h.renameWithStatus(pkgFUri, 0, 13, 'g')
+            const r19aFRes = await h.planRename(pkgFUri, [0, 13], 'g')
             assert.strictEqual(r19aFRes.status, 'complete', r19aFRes.reason)
             const outerFEdits = (r19aFRes.workspaceEdit?.documentChanges ?? []).filter(
                 (dc): dc is TextDocumentEdit => 'textDocument' in dc && canonicalFileKey(dc.textDocument.uri) === canonicalFileKey(outerVarFUri)
@@ -4445,7 +4567,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             // the enclosing variable / parameter / persistent / global binding instead of `pkg.f`!
             // 2a. Outer local variable usage site (`outerVarFUri`, line 5, col 12)
             await h.openDoc(outerVarFUri)
-            const r19aVarUsageRes = await h.renameWithStatus(outerVarFUri, 5, 12, 'g')
+            const r19aVarUsageRes = await h.planRename(outerVarFUri, [5, 12], 'g')
             assert.strictEqual(r19aVarUsageRes.status, 'complete', r19aVarUsageRes.reason)
             assert.strictEqual(
                 (r19aVarUsageRes.workspaceEdit?.documentChanges ?? []).some(dc => 'kind' in dc && dc.kind === 'rename'),
@@ -4500,7 +4622,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             await h.openDoc(outerParamFUri)
-            const r19aParamUsageRes = await h.renameWithStatus(outerParamFUri, 4, 12, 'g')
+            const r19aParamUsageRes = await h.planRename(outerParamFUri, [4, 12], 'g')
             assert.strictEqual(r19aParamUsageRes.status, 'complete', r19aParamUsageRes.reason)
             assert.strictEqual(
                 (r19aParamUsageRes.workspaceEdit?.documentChanges ?? []).some(dc => 'kind' in dc && dc.kind === 'rename'),
@@ -4559,7 +4681,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             await h.openDoc(outerPersistFUri)
-            const r19aPersistUsageRes = await h.renameWithStatus(outerPersistFUri, 6, 12, 'g')
+            const r19aPersistUsageRes = await h.planRename(outerPersistFUri, [6, 12], 'g')
             assert.strictEqual(r19aPersistUsageRes.status, 'complete', r19aPersistUsageRes.reason)
             assert.strictEqual(
                 (r19aPersistUsageRes.workspaceEdit?.documentChanges ?? []).some(dc => 'kind' in dc && dc.kind === 'rename'),
@@ -4618,7 +4740,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             await h.openDoc(outerGlobalFUri)
-            const r19aGlobalUsageRes = await h.renameWithStatus(outerGlobalFUri, 5, 12, 'g')
+            const r19aGlobalUsageRes = await h.planRename(outerGlobalFUri, [5, 12], 'g')
             assert.strictEqual(r19aGlobalUsageRes.status, 'unsupported')
             assert.match(r19aGlobalUsageRes.reason ?? '', /global variable/i)
             await h.closeDoc(outerGlobalFUri)
@@ -4675,7 +4797,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             // Renaming `pkg.f -> pkg.newTarget` leaves `newTarget()` bound to earlier `import other.*` -> COMPLETE!
-            const wcOrderOk = await h.renameWithStatus(pkgFUri, 0, 13, 'newTarget')
+            const wcOrderOk = await h.planRename(pkgFUri, [0, 13], 'newTarget')
             assert.strictEqual(wcOrderOk.status, 'complete', wcOrderOk.reason)
 
             // 4. Medium #2: External method prototype in `@ProtoC/ProtoC.m` skipped before Step 6 `private/newM.m` check!
@@ -4731,7 +4853,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             await h.openDoc(protoImplUri)
 
             // No executable calls to `oldM` exist — prototype in `@ProtoC/ProtoC.m` MUST NOT trigger Step 6 capture -> COMPLETE!
-            const protoOk = await h.renameWithStatus(protoImplUri, 0, 10, 'newM')
+            const protoOk = await h.planRename(protoImplUri, [0, 10], 'newM')
             assert.strictEqual(protoOk.status, 'complete', protoOk.reason)
 
             // 5. Round 7 Medium #1: Nested descendant shielding for variable renames (empirically verified in MATLAB R2026b)
@@ -4772,7 +4894,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             await h.openDoc(shieldAUri)
-            const shieldARes = await h.renameWithStatus(shieldAUri, 1, 4, 'pkgFn')
+            const shieldARes = await h.planRename(shieldAUri, [1, 4], 'pkgFn')
             assert.strictEqual(shieldARes.status, 'complete', shieldARes.reason)
 
             // 5b. Case A on R2019a (`!isR2019bOrLater`): outer variable beats nested exact import -> REJECTED!
@@ -4783,7 +4905,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 isR2019bOrLater: false,
                 isR2026aOrLater: false
             }
-            const shieldAR19a = await h.renameWithStatus(shieldAUri, 1, 4, 'pkgFn')
+            const shieldAR19a = await h.planRename(shieldAUri, [1, 4], 'pkgFn')
             assert.strictEqual(shieldAR19a.status, 'rejected')
             h.envInfo.value = {
                 namelengthmax: 63,
@@ -4831,7 +4953,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             await h.openDoc(shieldA2Uri)
-            const shieldA2Res = await h.renameWithStatus(shieldA2Uri, 1, 4, 'pkgFn')
+            const shieldA2Res = await h.planRename(shieldA2Uri, [1, 4], 'pkgFn')
             assert.strictEqual(shieldA2Res.status, 'rejected')
             await h.closeDoc(shieldA2Uri)
 
@@ -4871,7 +4993,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             await h.openDoc(shieldB2Uri)
-            const shieldB2Res = await h.renameWithStatus(shieldB2Uri, 1, 4, 'newName')
+            const shieldB2Res = await h.planRename(shieldB2Uri, [1, 4], 'newName')
             assert.strictEqual(shieldB2Res.status, 'complete', shieldB2Res.reason)
             await h.closeDoc(shieldB2Uri)
 
@@ -4913,7 +5035,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             await h.openDoc(shieldBUri)
-            const shieldBRes = await h.renameWithStatus(shieldBUri, 1, 4, 'newName')
+            const shieldBRes = await h.planRename(shieldBUri, [1, 4], 'newName')
             assert.strictEqual(shieldBRes.status, 'rejected')
             await h.closeDoc(shieldBUri)
 
@@ -4954,7 +5076,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             await h.openDoc(shieldB4Uri)
-            const shieldB4Res = await h.renameWithStatus(shieldB4Uri, 1, 4, 'newName')
+            const shieldB4Res = await h.planRename(shieldB4Uri, [1, 4], 'newName')
             assert.strictEqual(shieldB4Res.status, 'rejected')
             await h.closeDoc(shieldB4Uri)
         } finally {

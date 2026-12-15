@@ -19,7 +19,7 @@ export interface CommittedSourceSeedOptions {
 
 export interface CommittedSourceSeedResult {
     readonly canonicalUri: string
-    readonly entry: FileIndexEntry
+    readonly entry: Readonly<FileIndexEntry>
     readonly normalizedSourceText: string
     readonly sha256: string
 }
@@ -29,8 +29,8 @@ export function sha256Hex (input: string | Buffer): string {
     return crypto.createHash('sha256').update(buf).digest('hex')
 }
 
-export function loadNavigationV9Fixture (): Record<string, unknown> {
-    const fixturePath = path.resolve(__dirname, '../fixtures/matlab-navigation-v9.json')
+export function loadNavigationFixture (): Record<string, unknown> {
+    const fixturePath = path.resolve(__dirname, '../fixtures/matlab-navigation-v10.json')
     return JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as Record<string, unknown>
 }
 
@@ -50,35 +50,18 @@ export function commitNavigationFixtureSource (
     const sha256 = sha256Hex(options.rawSource)
     const normalizedSourceText = normalizeMatlabSourceText(rawText)
 
-    let entry: FileIndexEntry | null
-    if (options.lifecycleState === 'open') {
-        const version = options.openVersion ?? 1
-        const existing = fileInfoIndex.getEntry(canonicalUri)
-        const token = existing?.lifecycleState === 'open'
+    const version = options.openVersion ?? 1
+    const token = options.lifecycleState === 'closed'
+        ? fileInfoIndex.invalidateForDiskMutation(canonicalUri)
+        : fileInfoIndex.getEntry(canonicalUri)?.lifecycleState === 'open'
             ? fileInfoIndex.markDocumentChanged(canonicalUri, version)
             : fileInfoIndex.markDocumentOpen(canonicalUri, version)
-        entry = fileInfoIndex.commitCodeInfo(
-            canonicalUri,
-            options.codeInfo,
-            token,
-            normalizedSourceText,
-            sha256
-        )
-    } else {
-        const token = fileInfoIndex.invalidateForDiskMutation(canonicalUri)
-        if (token == null) {
-            throw new Error(`Cannot seed closed file while entry is open: ${canonicalUri}`)
-        }
-        entry = fileInfoIndex.commitCodeInfo(
-            canonicalUri,
-            options.codeInfo,
-            token,
-            normalizedSourceText,
-            sha256
-        )
+    if (token == null) {
+        throw new Error(`Cannot seed closed file while entry is open: ${canonicalUri}`)
     }
-
-    if (entry == null) {
+    const committed = fileInfoIndex.commitCodeInfo(canonicalUri, options.codeInfo, token, normalizedSourceText, sha256)
+    const entry = fileInfoIndex.getEntry(canonicalUri)
+    if (entry == null || committed == null || entry.codeInfo !== committed) {
         throw new Error(`Failed to commit navigation fixture source for ${canonicalUri}`)
     }
 

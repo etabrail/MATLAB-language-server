@@ -16,7 +16,7 @@ import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import DocumentIndexer from '../../src/indexing/DocumentIndexer'
 import WorkspaceIndexer, { WorkspaceIndexState } from '../../src/indexing/WorkspaceIndexer'
-import Indexer from '../../src/indexing/Indexer'
+import Indexer, { computeRawByteSha256 } from '../../src/indexing/Indexer'
 import PathSynchronizer from '../../src/lifecycle/PathSynchronizer'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../../src/lifecycle/ConfigurationManager'
 import ClientCapabilitiesManager from '../../src/lifecycle/ClientCapabilitiesManager'
@@ -31,7 +31,7 @@ import {
     ReferencesWithStatusResult,
     RequestType
 } from '../../src/indexing/SymbolSearchService'
-import { inspectTargetLocally } from '../../src/indexing/CrossFileReferenceEngine'
+import { inspectTargetLocally, runSingleCrossFileReferencesAttempt } from '../../src/indexing/CrossFileReferenceEngine'
 import { canonicalFileKey, toCanonicalFileUri } from '../../src/utils/CanonicalUriUtils'
 import ClientConnection from '../../src/ClientConnection'
 import getMockConnection from '../mocks/Connection.mock'
@@ -182,7 +182,7 @@ function createHarness (): Harness {
             } else {
                 const tok = fileInfoIndex.beginDiskIndex(canonicalUri)
                 assert.ok(tok != null)
-                fileInfoIndex.commitCodeInfo(canonicalUri, raw, tok, source)
+                fileInfoIndex.commitCodeInfo(canonicalUri, raw, tok, source, computeRawByteSha256(Buffer.from(source)))
             }
             if (options.eligible !== false) {
                 eligibleFileKeys.add(key)
@@ -293,6 +293,59 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
     afterEach(() => {
         sinon.restore()
         ClientConnection._clearConnection()
+    })
+
+    for (const isPublic of [true, false]) {
+        const scope = isPublic ? 'workspace' : 'local'
+        for (const includeDeclaration of [false, true]) {
+            const operation = includeDeclaration ? 'rename' : 'safe delete'
+            it('plans ' + operation + ' on a prepared closed ' + scope + ' function with its original digest', async () => {
+                const h = createHarness()
+                const src = 'function main()\nend\n\nfunction helper()\nend\n'
+                const raw = makeCodeInfo()
+                raw.globalScope.functionScopes.push(
+                    makeFn('main', [0, 9, 0, 13], [0, 0, 1, 3]),
+                    makeFn('helper', [3, 9, 3, 15], [3, 0, 4, 3], { isPublic: false })
+                )
+                const uri = h.addFile('file:///repo/main.m', raw, src, { open: false })
+                h.resolveMap.set('main', resolved(uri))
+                const declaration = Location.create(uri, r(isPublic ? [0, 9, 0, 13] : [3, 9, 3, 15]))
+                const attempt = await runSingleCrossFileReferencesAttempt(uri, declaration.range.start, h.deps, {
+                    includeDeclaration,
+                    includeContentHashes: true
+                })
+                assert.ok(attempt.kind === 'completed')
+                assert.strictEqual(attempt.detailed.result.status, 'complete')
+                assert.deepStrictEqual(attempt.targetDeclarations, [declaration])
+                assert.deepStrictEqual(attempt.detailed.result.locations, includeDeclaration ? [declaration] : [])
+                assert.deepStrictEqual(attempt.allMatchedSites.map(site => site.location), includeDeclaration ? [declaration] : [])
+                assert.strictEqual(attempt.detailed.snapshot.closedFileHashes?.get(canonicalFileKey(uri)), computeRawByteSha256(Buffer.from(src)))
+                assert.match(attempt.detailed.snapshot.scannedFileSetDigest ?? '', /^[a-f0-9]{64}$/)
+            })
+        }
+    }
+
+    it('invalidates a prepared closed variable when its file changes during caller discovery', async () => {
+        const h = createHarness()
+        const indexVariable = (name: string): string => {
+            const src = 'function main()\n    ' + name + ' = 1;\nend\n'
+            const raw = makeCodeInfo()
+            raw.globalScope.functionScopes.push(makeFn('main', [0, 9, 0, 13], [0, 0, 2, 3], {
+                variableDefinitions: [makeVar(1, 4, name)],
+                variableReferences: [makeVar(1, 4, name)]
+            }))
+            return h.addFile('file:///repo/main.m', raw, src, { open: false })
+        }
+        const uri = indexVariable('x')
+        h.workspaceIndexer.ensureWorkspaceIndexed = async () => {
+            indexVariable('y')
+            return h.wsState
+        }
+        const attempt = await runSingleCrossFileReferencesAttempt(uri, Position.create(1, 4), h.deps, {
+            includeDeclaration: true,
+            includeContentHashes: true
+        })
+        assert.strictEqual(attempt.kind, 'invalidated')
     })
 
     it('finds exact cross-file references for primary functions, +package functions, named handles, and @() callbacks from both declaration and usage sites', async () => {
@@ -3709,23 +3762,23 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             )
 
             const clsTarget = inspectTargetLocally(classdefUri, Position.create(0, 10), h.fileInfoIndex, h.documentManager, RequestType.References)
-            assert.strictEqual(clsTarget.kind, 'class')
+            assert.ok(clsTarget.kind === 'class')
             assert.strictEqual(clsTarget.selectedDeclarationKind, 'classdef')
 
             const ctorTarget = inspectTargetLocally(classdefUri, Position.create(2, 24), h.fileInfoIndex, h.documentManager, RequestType.References)
-            assert.strictEqual(ctorTarget.kind, 'class')
+            assert.ok(ctorTarget.kind === 'class')
             assert.strictEqual(ctorTarget.selectedDeclarationKind, 'constructor')
 
             const inlineTarget = inspectTargetLocally(classdefUri, Position.create(4, 20), h.fileInfoIndex, h.documentManager, RequestType.References)
-            assert.strictEqual(inlineTarget.kind, 'unsupported')
+            assert.ok(inlineTarget.kind === 'unsupported')
             assert.strictEqual(inlineTarget.selectedDeclarationKind, 'inline_method')
 
             const protoTarget = inspectTargetLocally(classdefUri, Position.create(8, 10), h.fileInfoIndex, h.documentManager, RequestType.References)
-            assert.strictEqual(protoTarget.kind, 'static_method')
+            assert.ok(protoTarget.kind === 'static_method')
             assert.strictEqual(protoTarget.selectedDeclarationKind, 'prototype')
 
             const extTarget = inspectTargetLocally(extMethodUri, Position.create(0, 11), h.fileInfoIndex, h.documentManager, RequestType.References)
-            assert.strictEqual(extTarget.kind, 'static_method')
+            assert.ok(extTarget.kind === 'static_method')
             assert.strictEqual(extTarget.selectedDeclarationKind, 'external_method')
 
             // 2. Variable taxonomy: function_local_var, nested_shared_var, persistent_var, global_var (unsupported), script_var (unsupported)
@@ -3815,21 +3868,21 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
 
             // Function-local variable -> complete + function_local_var
             const localOnlyTarget = inspectTargetLocally(varsFnUri, Position.create(3, 6), h.fileInfoIndex, h.documentManager, RequestType.References)
-            assert.strictEqual(localOnlyTarget.kind, 'local_file')
+            assert.ok(localOnlyTarget.kind === 'local_file')
             assert.strictEqual(localOnlyTarget.localSubtype, 'function_local_var')
             assert.strictEqual(localOnlyTarget.selectedDeclarationKind, 'function_local_var')
 
             // Nested-shared variable -> complete + nested_shared_var
             const sharedTarget = inspectTargetLocally(varsFnUri, Position.create(4, 6), h.fileInfoIndex, h.documentManager, RequestType.References)
-            assert.strictEqual(sharedTarget.kind, 'local_file')
+            assert.ok(sharedTarget.kind === 'local_file')
             assert.strictEqual(sharedTarget.localSubtype, 'nested_shared_var')
 
             // Persistent variable (both outer and nested ref) -> complete + persistent_var
             const pTargetOuter = inspectTargetLocally(varsFnUri, Position.create(2, 16), h.fileInfoIndex, h.documentManager, RequestType.References)
-            assert.strictEqual(pTargetOuter.kind, 'local_file')
+            assert.ok(pTargetOuter.kind === 'local_file')
             assert.strictEqual(pTargetOuter.localSubtype, 'persistent_var')
             const pTargetInner = inspectTargetLocally(varsFnUri, Position.create(7, 33), h.fileInfoIndex, h.documentManager, RequestType.References)
-            assert.strictEqual(pTargetInner.kind, 'local_file')
+            assert.ok(pTargetInner.kind === 'local_file')
             assert.strictEqual(pTargetInner.localSubtype, 'persistent_var')
             const pQueryRes = await h.query(varsFnUri, 2, 16, true)
             assert.strictEqual(pQueryRes.status, 'complete')
@@ -3838,12 +3891,12 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
 
             // Local & nested function declarations
             const helperTarget = inspectTargetLocally(varsFnUri, Position.create(10, 11), h.fileInfoIndex, h.documentManager, RequestType.References)
-            assert.strictEqual(helperTarget.kind, 'local_file')
+            assert.ok(helperTarget.kind === 'local_file')
             assert.strictEqual(helperTarget.localSubtype, 'local_function')
             assert.strictEqual(helperTarget.selectedDeclarationKind, 'local_function')
 
             const nestedFnTarget = inspectTargetLocally(varsFnUri, Position.create(6, 15), h.fileInfoIndex, h.documentManager, RequestType.References)
-            assert.strictEqual(nestedFnTarget.kind, 'local_file')
+            assert.ok(nestedFnTarget.kind === 'local_file')
             assert.strictEqual(nestedFnTarget.localSubtype, 'nested_function')
             assert.strictEqual(nestedFnTarget.selectedDeclarationKind, 'nested_function')
 

@@ -4,12 +4,9 @@ import * as fs from 'fs/promises'
 import * as path from 'path'
 import {
     DeleteFile,
-    ErrorCodes,
     Location,
-    LSPErrorCodes,
     Position,
     Range,
-    ResponseError,
     TextDocumentEdit,
     TextDocumentIdentifier,
     TextDocuments,
@@ -40,9 +37,11 @@ import {
     ExternalClassMetadataProvider,
     getWorkspaceMethodAttributes
 } from '../../indexing/ClassHierarchyIndex'
+import { ConsistencyInvalidatedError } from '../../indexing/MatlabNavigationSession'
+import type { MutationAttemptContext } from '../../refactoring/MutationPlanningSession'
 import {
     CrossFileReferencesDependencies,
-    findCrossFileReferencesDetailed,
+    runSingleCrossFileReferencesAttempt,
     findOpenDocumentByUri,
     TargetDescriptor,
     UnresolvedCandidateInfo
@@ -104,7 +103,6 @@ export interface SafeDeleteResult {
 }
 
 const DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS = 60_000
-const MAX_SNAPSHOT_ATTEMPTS = 2
 const MAX_CLASS_FOLDER_ENTRIES = 1000
 
 function refuse (
@@ -692,20 +690,21 @@ export interface SafeDeleteProviderDependencies {
 }
 
 /**
- * Plans provably sound MATLAB symbol deletions (`matlab/safeDelete`), enforcing:
+ * Plans provably sound MATLAB symbol deletions, enforcing:
  * - Reference completeness (Passes 1-5 + inherited/receiver static method checks),
  * - Shared `MatlabContractGuards` (unit tests, accessors, constructors, special methods, OOP contracts),
  * - Layout & orphan-integrity rules (sole primary fn, single-file classdef, `@Class` folder
  *   with empty-subdir child-before-parent deletion, external `@Class/method.m` prototype cleanup,
  *   strictly-private property + atomic `get.`/`set.` accessor removal), and
- * - Server-side immutable `MutationPlanToken` registration for close-and-settle freshness sealing.
+ * - Server-side immutable `MutationPlanToken` registration for freshness checks.
  */
 export default class SafeDeleteProvider {
     constructor (private readonly deps: SafeDeleteProviderDependencies) {}
 
-    async handleSafeDeleteRequest (
+    async planSafeDelete (
         params: SafeDeleteParams,
-        documentManager: TextDocuments<TextDocument>
+        documentManager: TextDocuments<TextDocument>,
+        context: MutationAttemptContext
     ): Promise<SafeDeleteResult> {
         if (!this.deps.matlabLifecycleManager.isMatlabConnected()) {
             return refuse('unsupported', 'MATLAB connection is required for safe delete.')
@@ -726,11 +725,7 @@ export default class SafeDeleteProvider {
             )
         }
 
-        const openDoc = findOpenDocumentByUri(documentManager, params.textDocument.uri)
-        if (openDoc == null) {
-            throw new ResponseError(ErrorCodes.InvalidParams, `Document is not open: ${params.textDocument.uri}`)
-        }
-        const canonicalUri = toCanonicalFileUri(openDoc.uri)
+        const canonicalUri = toCanonicalFileUri(params.textDocument.uri)
 
         const renameEnvInfo = await this.deps.renameEnvProvider?.getEnvironmentInfo()
         if (renameEnvInfo == null) {
@@ -749,227 +744,226 @@ export default class SafeDeleteProvider {
             documentManager
         }
 
-        for (let attempt = 0; attempt < MAX_SNAPSHOT_ATTEMPTS; attempt++) {
-            // 1. Flush open docs & ensure workspace indexing settled completely
-            await this.deps.documentIndexer.ensureAllOpenDocumentsIndexed(documentManager.all())
+        // 1. Flush open docs & ensure workspace indexing settled completely
+        await this.deps.documentIndexer.ensureAllOpenDocumentsIndexed(documentManager.all())
 
-            let wsState: WorkspaceIndexState
-            try {
-                wsState = await this.deps.workspaceIndexer.ensureWorkspaceIndexed(timeoutMs)
-            } catch (err: unknown) {
-                const msg = err instanceof Error ? err.message : String(err)
-                return refuse('partial', `Workspace indexing failed: ${msg}`)
-            }
+        let wsState: WorkspaceIndexState
+        try {
+            wsState = await this.deps.workspaceIndexer.ensureWorkspaceIndexed(timeoutMs)
+        } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : String(err)
+            return refuse('partial', `Workspace indexing failed: ${msg}`)
+        }
 
-            if (wsState.state === 'idle') {
-                return refuse('unsupported', 'Workspace indexing is idle; safe delete requires an indexed workspace.')
-            }
-            if (wsState.state === 'failed') {
-                return refuse('partial', wsState.error ?? 'Workspace indexing failed.')
-            }
-            if (wsState.state !== 'complete') {
-                return refuse(
-                    'partial',
-                    wsState.error ?? 'Workspace indexing is partial (some files failed or were skipped).',
-                    {
-                        failedFiles: wsState.failedFiles,
-                        skippedFiles: wsState.skippedFiles
-                    }
-                )
-            }
-
-            // 2. Run full cross-file reference soundness engine (includeDeclaration = false, includeContentHashes = true)
-            const refDeps: CrossFileReferencesDependencies = {
-                fileInfoIndex: this.deps.fileInfoIndex,
-                documentManager,
-                documentIndexer: this.deps.documentIndexer,
-                workspaceIndexer: this.deps.workspaceIndexer,
-                pathSynchronizer: this.deps.pathSynchronizer,
-                pathResolver: this.deps.pathResolver,
-                indexer: this.deps.indexer,
-                requestType: RequestType.References,
-                externalMetadataProvider: this.deps.externalMetadataProvider,
-                workspaceIndexTimeoutMs: timeoutMs,
-                inheritNestedImports: renameEnvInfo.isR2019bOrLater
-            }
-
-            const detailed = await findCrossFileReferencesDetailed(
-                canonicalUri,
-                params.position,
-                false,
-                refDeps,
-                { includeContentHashes: true }
+        if (wsState.state === 'idle') {
+            return refuse('unsupported', 'Workspace indexing is idle; safe delete requires an indexed workspace.')
+        }
+        if (wsState.state === 'failed') {
+            return refuse('partial', wsState.error ?? 'Workspace indexing failed.')
+        }
+        if (wsState.state !== 'complete') {
+            return refuse(
+                'partial',
+                wsState.error ?? 'Workspace indexing is partial (some files failed or were skipped).',
+                {
+                    failedFiles: wsState.failedFiles,
+                    skippedFiles: wsState.skippedFiles
+                }
             )
+        }
 
-            const { target, result: refResult, snapshot } = detailed
+        // 2. Run full cross-file reference soundness engine (includeDeclaration = false, includeContentHashes = true)
+        const refDeps: CrossFileReferencesDependencies = {
+            fileInfoIndex: this.deps.fileInfoIndex,
+            documentManager,
+            documentIndexer: this.deps.documentIndexer,
+            workspaceIndexer: this.deps.workspaceIndexer,
+            pathSynchronizer: this.deps.pathSynchronizer,
+            pathResolver: this.deps.pathResolver,
+            indexer: this.deps.indexer,
+            requestType: RequestType.References,
+            externalMetadataProvider: this.deps.externalMetadataProvider,
+            workspaceIndexTimeoutMs: timeoutMs,
+            inheritNestedImports: renameEnvInfo.isR2019bOrLater,
+            trackedView: context.tracker
+        }
 
-            if (target.kind === 'none') {
-                return refuse('unsupported', 'No deletable MATLAB symbol found at the specified position.')
-            }
+        const attempt = await runSingleCrossFileReferencesAttempt(canonicalUri, params.position, refDeps, {
+            includeDeclaration: false,
+            includeContentHashes: true
+        })
+        if (attempt.kind === 'invalidated') {
+            throw new ConsistencyInvalidatedError(attempt.reason)
+        }
+        const { detailed } = attempt
+        const { target, result: refResult, snapshot } = detailed
 
-            if (target.kind === 'unsupported') {
-                return refuse('unsupported', target.reason)
-            }
+        // Eligible files and source hashes must belong to the same workspace revision.
+        if (
+            snapshot.workspaceEpoch !== wsState.epoch ||
+            (wsState.mutationEpoch != null && snapshot.mutationEpoch !== wsState.mutationEpoch)
+        ) {
+            throw new ConsistencyInvalidatedError('Workspace changed between discovery and reference analysis.')
+        }
 
-            // Refuse local/persistent variables explicitly (supported for rename in Wave 6, not safe_delete_symbol)
-            if (
-                target.kind === 'local_file' &&
-                target.localSubtype !== 'local_function' &&
-                target.localSubtype !== 'nested_function'
-            ) {
-                return refuse(
-                    'unsupported',
-                    `Deleting ${target.localSubtype} variables is not supported by safe_delete_symbol.`
-                )
-            }
+        if (target.kind === 'none') {
+            return refuse('unsupported', 'No deletable MATLAB symbol found at the specified position.')
+        }
 
-            if (refResult.status !== 'complete') {
-                return refuse(
-                    refResult.status,
-                    refResult.reason ?? `Reference analysis returned status "${refResult.status}".`,
-                    {
-                        failedFiles: refResult.failedFiles,
-                        skippedFiles: refResult.skippedFiles,
-                        unresolvedCandidates: refResult.unresolvedCandidates
-                    }
-                )
-            }
+        if (target.kind === 'unsupported') {
+            return refuse('unsupported', target.reason)
+        }
 
-            if (snapshot == null) {
-                return refuse('partial', 'Analysis snapshot was not captured for safe delete planning.')
-            }
+        context.verifySelection(attempt.targetDeclarations)
 
-            // 3. Build ClassHierarchyIndex for class-related targets if not already built on this snapshot
-            let hierarchy: ClassHierarchyIndex | undefined = detailed.hierarchy
-            const isClassRelated =
-                target.kind === 'class' ||
-                target.kind === 'static_method' ||
-                target.kind === 'private_static_method' ||
-                target.kind === 'local_class'
-
-            if (isClassRelated && hierarchy == null) {
-                const candidateKeys = new Set<string>(detailed.effectiveEligibleKeys ?? wsState.eligibleFileKeys)
-                for (const doc of documentManager.all()) {
-                    if (FileNameUtils.isMFile(doc.uri)) {
-                        candidateKeys.add(canonicalFileKey(doc.uri))
-                    }
-                }
-                hierarchy = await buildClassHierarchyIndex(
-                    {
-                        fileInfoIndex: this.deps.fileInfoIndex,
-                        documentManager,
-                        pathResolver: this.deps.pathResolver,
-                        externalMetadataProvider: this.deps.externalMetadataProvider
-                    },
-                    snapshot,
-                    candidateKeys
-                )
-                if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, snapshotDeps)) {
-                    continue
-                }
-            }
-
-            // 4. Evaluate shared MatlabContractGuards (constructors, tests, accessors, special methods, OOP contracts)
-            const guard = evaluateMatlabContractGuards({
-                operation: 'delete',
-                target,
-                targetUri: canonicalUri,
-                fileInfoIndex: this.deps.fileInfoIndex,
-                documentManager,
-                hierarchy
-            })
-            if (guard.blocked) {
-                return refuse(
-                    guard.status ?? 'unsupported',
-                    guard.reason ?? 'Symbol is protected by a MATLAB implicit contract.'
-                )
-            }
-
-            // 5. Check blocking references (handling co-deleted `get.<Prop>` / `set.<Prop>` self-references
-            //    for strictly-private inline properties!)
-            let blockingRefs: Location[] = refResult.locations
-            let coDeletedPropertyAccessors: MatlabFunctionInfo[] = []
-            if (target.kind === 'local_class' && target.memberKind === 'property') {
-                const classEntry = this.deps.fileInfoIndex.getEntryByCanonicalKey(target.canonicalClassDefKey)
-                const classInfo = classEntry?.status === 'ok' ? classEntry.codeInfo?.globalScopeInfo.classScope : undefined
-                if (classEntry != null && classInfo != null) {
-                    coDeletedPropertyAccessors = findPropertyAccessors(classInfo, target.memberName)
-                    if (coDeletedPropertyAccessors.length > 0 && blockingRefs.length > 0) {
-                        const classDefKey = canonicalFileKey(classEntry.uri)
-                        blockingRefs = blockingRefs.filter(loc => {
-                            if (canonicalFileKey(loc.uri) !== classDefKey) {
-                                return true
-                            }
-                            return !coDeletedPropertyAccessors.some(acc =>
-                                acc.functionScopeInfo != null &&
-                                canonicalFileKey(getFunctionScopeUri(acc.functionScopeInfo)) === classDefKey &&
-                                rangeContains(acc.functionScopeInfo.range, loc.range)
-                            )
-                        })
-                    }
-                }
-            }
-
-            if (blockingRefs.length > 0) {
-                return refuse(
-                    'unsupported',
-                    `Cannot safely delete symbol because ${blockingRefs.length} active reference(s) remain.`,
-                    { blockingReferences: blockingRefs }
-                )
-            }
-
-            // 6. Build layout-verified, orphan-checked WorkspaceEdit (`documentChanges`)
-            const editOutcome = await this.buildDeleteWorkspaceEdit(
-                target,
-                canonicalUri,
-                documentManager,
-                coDeletedPropertyAccessors,
-                hierarchy
+        // Refuse local/persistent variables explicitly (supported for rename in Wave 6, not safe_delete_symbol)
+        if (
+            target.kind === 'local_file' &&
+            target.localSubtype !== 'local_function' &&
+            target.localSubtype !== 'nested_function'
+        ) {
+            return refuse(
+                'unsupported',
+                `Deleting ${target.localSubtype} variables is not supported by safe_delete_symbol.`
             )
-            if (!editOutcome.ok) {
-                return refuse(editOutcome.status, editOutcome.reason)
-            }
+        }
 
-            // 7. Re-validate snapshot before registering server-side mutation plan
-            if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, snapshotDeps)) {
-                continue
-            }
+        if (refResult.status !== 'complete') {
+            return refuse(
+                refResult.status,
+                refResult.reason ?? `Reference analysis returned status "${refResult.status}".`,
+                {
+                    failedFiles: refResult.failedFiles,
+                    skippedFiles: refResult.skippedFiles,
+                    unresolvedCandidates: refResult.unresolvedCandidates
+                }
+            )
+        }
 
-            const planToken = await this.deps.mutationPlanManager.createPlan({
-                operation: 'safe_delete',
-                targetKey: `${canonicalUri}:${params.position.line}:${params.position.character}`,
-                operationParams: JSON.stringify({ targetKind: target.kind }),
-                workspaceEdit: editOutcome.workspaceEdit,
+        // 3. Build ClassHierarchyIndex for class-related targets if not already built on this snapshot
+        let hierarchy: ClassHierarchyIndex | undefined = detailed.hierarchy
+        const isClassRelated =
+            target.kind === 'class' ||
+            target.kind === 'static_method' ||
+            target.kind === 'private_static_method' ||
+            target.kind === 'local_class'
+
+        if (isClassRelated && hierarchy == null) {
+            const candidateKeys = new Set<string>(detailed.effectiveEligibleKeys ?? wsState.eligibleFileKeys)
+            for (const doc of documentManager.all()) {
+                if (FileNameUtils.isMFile(doc.uri)) {
+                    candidateKeys.add(canonicalFileKey(doc.uri))
+                }
+            }
+            hierarchy = await buildClassHierarchyIndex(
+                {
+                    fileInfoIndex: this.deps.fileInfoIndex,
+                    documentManager,
+                    pathResolver: this.deps.pathResolver,
+                    externalMetadataProvider: this.deps.externalMetadataProvider
+                },
                 snapshot,
-                eligibleWorkspaceKeys: wsState.eligibleFileKeys,
-                openedForPlanningUris: [canonicalUri],
-                expectedClassFolderTrees: editOutcome.expectedClassFolderTrees
-            })
-            if (planToken == null) {
-                return refuse(
-                    'partial',
-                    'Could not bind raw-byte content hashes for all scanned/touched files in the safe-delete plan.'
-                )
-            }
-
-            // Final check: snapshot did not drift during createPlan disk reads
+                candidateKeys
+            )
             if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, snapshotDeps)) {
-                continue
-            }
-
-            return {
-                canDelete: true,
-                status: 'complete',
-                workspaceEdit: editOutcome.workspaceEdit,
-                planToken,
-                summary: editOutcome.summary
+                throw new ConsistencyInvalidatedError('Workspace changed during class hierarchy analysis.')
             }
         }
 
-        throw new ResponseError(
-            LSPErrorCodes.ContentModified,
-            'Workspace or document state changed repeatedly during safe delete planning.'
+        // 4. Evaluate shared MatlabContractGuards (constructors, tests, accessors, special methods, OOP contracts)
+        const guard = evaluateMatlabContractGuards({
+            operation: 'delete',
+            target,
+            targetUri: canonicalUri,
+            fileInfoIndex: this.deps.fileInfoIndex,
+            documentManager,
+            hierarchy
+        })
+        if (guard.blocked) {
+            return refuse(
+                guard.status ?? 'unsupported',
+                guard.reason ?? 'Symbol is protected by a MATLAB implicit contract.'
+            )
+        }
+
+        // 5. Check blocking references (handling co-deleted `get.<Prop>` / `set.<Prop>` self-references
+        //    for strictly-private inline properties!)
+        let blockingRefs: Location[] = refResult.locations
+        let coDeletedPropertyAccessors: MatlabFunctionInfo[] = []
+        if (target.kind === 'local_class' && target.memberKind === 'property') {
+            const classEntry = this.deps.fileInfoIndex.getEntryByCanonicalKey(target.canonicalClassDefKey)
+            const classInfo = classEntry?.status === 'ok' ? classEntry.codeInfo?.globalScopeInfo.classScope : undefined
+            if (classEntry != null && classInfo != null) {
+                coDeletedPropertyAccessors = findPropertyAccessors(classInfo, target.memberName)
+                if (coDeletedPropertyAccessors.length > 0 && blockingRefs.length > 0) {
+                    const classDefKey = canonicalFileKey(classEntry.uri)
+                    blockingRefs = blockingRefs.filter(loc => {
+                        if (canonicalFileKey(loc.uri) !== classDefKey) {
+                            return true
+                        }
+                        return !coDeletedPropertyAccessors.some(acc =>
+                            acc.functionScopeInfo != null &&
+                            canonicalFileKey(getFunctionScopeUri(acc.functionScopeInfo)) === classDefKey &&
+                            rangeContains(acc.functionScopeInfo.range, loc.range)
+                        )
+                    })
+                }
+            }
+        }
+
+        if (blockingRefs.length > 0) {
+            return refuse(
+                'unsupported',
+                `Cannot safely delete symbol because ${blockingRefs.length} active reference(s) remain.`,
+                { blockingReferences: blockingRefs }
+            )
+        }
+
+        // 6. Build layout-verified, orphan-checked WorkspaceEdit (`documentChanges`)
+        const editOutcome = await this.buildDeleteWorkspaceEdit(
+            target,
+            canonicalUri,
+            documentManager,
+            coDeletedPropertyAccessors,
+            hierarchy
         )
+        if (!editOutcome.ok) {
+            return refuse(editOutcome.status, editOutcome.reason)
+        }
+
+        // 7. Re-validate snapshot before registering server-side mutation plan
+        if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, snapshotDeps)) {
+            throw new ConsistencyInvalidatedError('Workspace changed during safe delete planning.')
+        }
+
+        const planToken = await this.deps.mutationPlanManager.createPlan({
+            operation: 'safe_delete',
+            target: context.target,
+            workspaceEdit: editOutcome.workspaceEdit,
+            snapshot,
+            eligibleWorkspaceKeys: wsState.eligibleFileKeys,
+            expectedClassFolderTrees: editOutcome.expectedClassFolderTrees
+        })
+        if (planToken == null) {
+            return refuse(
+                'partial',
+                'Could not bind raw-byte content hashes for all scanned/touched files in the safe-delete plan.'
+            )
+        }
+
+        // Final check: snapshot did not drift during createPlan disk reads
+        if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, snapshotDeps)) {
+            this.deps.mutationPlanManager.discardPlan(planToken.planId)
+            throw new ConsistencyInvalidatedError('Workspace changed while registering safe delete plan.')
+        }
+
+        return {
+            canDelete: true,
+            status: 'complete',
+            workspaceEdit: editOutcome.workspaceEdit,
+            planToken,
+            summary: editOutcome.summary
+        }
     }
 
     private async buildDeleteWorkspaceEdit (

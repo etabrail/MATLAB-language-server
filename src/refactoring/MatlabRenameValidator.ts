@@ -72,11 +72,12 @@ export interface RenameValidationInput {
     readonly documentManager: TextDocuments<TextDocument>
     readonly eligibleWorkspaceKeys?: ReadonlySet<string>
     readonly hierarchy?: ClassHierarchyIndex
-    readonly renameEnvProvider: RenameEnvironmentProvider
+    readonly envInfo: RenameEnvironmentInfo
+    readonly renameEnvProvider: Pick<RenameEnvironmentProvider, 'probeSymbolCollisions'>
 }
 
 export type RenameValidationOutcome =
-    | { readonly ok: true, readonly envInfo: RenameEnvironmentInfo }
+    | { readonly ok: true }
     | {
         readonly ok: false
         readonly status: 'rejected' | 'partial' | 'unsupported'
@@ -731,6 +732,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         documentManager,
         eligibleWorkspaceKeys,
         hierarchy,
+        envInfo,
         renameEnvProvider
     } = input
 
@@ -748,15 +750,6 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             ok: false,
             status: 'rejected',
             reason: `"${newName}" is not a valid MATLAB identifier (must match ^[A-Za-z][A-Za-z0-9_]*$).`
-        }
-    }
-
-    const envInfo = await renameEnvProvider.getEnvironmentInfo()
-    if (envInfo == null) {
-        return {
-            ok: false,
-            status: 'partial',
-            reason: 'Unable to query MATLAB session identifier constraints (namelengthmax/iskeyword) from MVM.'
         }
     }
 
@@ -973,7 +966,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 collisions
             }
         }
-        return { ok: true, envInfo }
+        return { ok: true }
     }
 
     // 3. Class-member collision checks (`class`, `local_class`, `static_method`, `private_static_method`)
@@ -1694,7 +1687,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 collisions
             }
         }
-        return { ok: true, envInfo }
+        return { ok: true }
     }
 
     // ========================================================================
@@ -2533,5 +2526,5 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         }
     }
 
-    return { ok: true, envInfo }
+    return { ok: true }
 }

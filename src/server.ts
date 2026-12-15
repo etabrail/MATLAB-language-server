@@ -6,7 +6,6 @@ import {
     DidChangeWatchedFilesRegistrationOptions,
     InitializeParams,
     InitializeResult,
-    RenameParams,
     TextDocuments,
     SemanticTokensRequest,
     SemanticTokensParams,
@@ -30,7 +29,8 @@ import ImplementationProvider from './providers/navigation/ImplementationProvide
 import FieldPathProvider, { FieldPathUsagesParams, StructShapeParams } from './providers/navigation/FieldPathProvider'
 import WorkspaceSymbolProvider from './providers/navigation/WorkspaceSymbolProvider'
 import { SymbolQueryParams } from './indexing/MatlabSymbolCatalog'
-import SafeDeleteProvider, { SafeDeleteParams } from './providers/refactoring/SafeDeleteProvider'
+import MutationPlanningSession from './refactoring/MutationPlanningSession'
+import SafeDeleteProvider from './providers/refactoring/SafeDeleteProvider'
 import MutationPlanManager, {
     SyncAfterWorkspaceMutationParams,
     ValidatePlanFreshnessParams
@@ -184,7 +184,7 @@ export async function startServer (): Promise<void> {
         externalMetadataProvider: externalClassMetadataProvider,
         renameEnvProvider: renameEnvironmentService
     })
-    const safeDeleteProvider = new SafeDeleteProvider({
+    const mutationDeps = {
         matlabLifecycleManager,
         fileInfoIndex,
         indexer,
@@ -195,7 +195,8 @@ export async function startServer (): Promise<void> {
         mutationPlanManager,
         externalMetadataProvider: externalClassMetadataProvider,
         renameEnvProvider: renameEnvironmentService
-    })
+    }
+    const safeDeleteProvider = new SafeDeleteProvider(mutationDeps)
     let supportsHierarchicalDocumentSymbols = false
     let supportsPullDiagnostics = false
     const analysisProtocol = new MatlabAnalysisProtocolSession()
@@ -665,12 +666,11 @@ export async function startServer (): Promise<void> {
         return await renameSymbolProvider.handleRenameRequest(params, documentManager)
     })
 
-    registerAnalysisRequest('matlab/renameWithStatus', async (params: RenameParams) => {
-        return await renameSymbolProvider.handleRenameWithStatusRequest(params, documentManager)
-    })
-
-    registerAnalysisRequest('matlab/safeDelete', async (params: SafeDeleteParams) => {
-        return await safeDeleteProvider.handleSafeDeleteRequest(params, documentManager)
+    const mutationSession = new MutationPlanningSession(
+        mutationDeps, renameSymbolProvider, safeDeleteProvider, mutationPlanManager
+    )
+    registerAnalysisRequest('matlab/planMutation', async (params: unknown) => {
+        return await mutationSession.plan(params, documentManager)
     })
 
     registerAnalysisRequest('matlab/validatePlanFreshness', async (params: ValidatePlanFreshnessParams) => {

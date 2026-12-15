@@ -170,6 +170,8 @@ export interface FileIndexEntry {
     uri: string
     lifecycleState: FileLifecycleState
     generation: number
+    /** Preserved across disk reindexing to detect an intervening editor session. */
+    lastClosedGeneration?: number
     openVersion?: number
     indexedOpenVersion?: number
     status?: FileIndexStatus
@@ -400,6 +402,7 @@ class FileInfoIndex {
         entry.indexedOpenVersion = undefined
         entry.rawByteSha256 = undefined
         entry.generation = this.allocateGeneration()
+        entry.lastClosedGeneration = entry.generation
         this.contentRevision++
         return {
             canonicalKey: entry.canonicalKey,

@@ -34,7 +34,7 @@ import { canonicalFileKey, isPathWithinFolder, toCanonicalFileUri, tryGetNormali
 import {
     buildNavigationCodeInfo,
     commitNavigationFixtureSource,
-    loadNavigationV9Fixture,
+    loadNavigationFixture,
     makeRawIdentifier,
     sha256Hex
 } from '../helpers/navigationAnalysisTestSupport'
@@ -712,12 +712,12 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
     })
 
     it('N22: preserves exact hashes and UTF-16 coordinates for BOM, CRLF, bare CR, and astral/non-BMP vectors', async () => {
-        const vecPath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v9.json')
+        const vecPath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v10.json')
         const vecData = JSON.parse(fs.readFileSync(vecPath, 'utf8')) as {
             protocolVersion: number
             vectors: Record<string, { rawBytesBase64?: string, rawByteSha256?: string, text?: string, textUtf8Sha256?: string }>
         }
-        assert.strictEqual(vecData.protocolVersion, 9)
+        assert.strictEqual(vecData.protocolVersion, 10)
 
         const h = createHarness(true)
         const callerUri = toCanonicalFileUri('file:///ws/caller.m')
@@ -2633,7 +2633,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         })
 
         it('exercises shared v8 outgoing_scripts, outgoing_sites, outgoing_races fixtures and @Class sibling invalidation', async () => {
-            const fixture = loadNavigationV9Fixture() as {
+            const fixture = loadNavigationFixture() as {
                 protocolVersion: number
                 fixtures: {
                     outgoing_scripts: {
@@ -2658,7 +2658,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     }
                 }
             }
-            assert.strictEqual(fixture.protocolVersion, 9)
+            assert.strictEqual(fixture.protocolVersion, 10)
             const { outgoing_scripts: scripts, outgoing_sites: sites, outgoing_races: races } = fixture.fixtures
 
             // 1. Shared outgoing_scripts (first_column + bare_name)
