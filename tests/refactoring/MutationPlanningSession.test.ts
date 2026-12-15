@@ -1,7 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import assert from 'assert'
-import { ErrorCodes, LSPErrorCodes, ResponseError, TextDocuments } from 'vscode-languageserver'
+import { CancellationTokenSource, ErrorCodes, LSPErrorCodes, ResponseError, TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex from '../../src/indexing/FileInfoIndex'
 import { NavigationSessionDependencies } from '../../src/indexing/MatlabNavigationSession'
@@ -78,6 +78,115 @@ describe('Source-bound mutation planning', () => {
         }
         assert.deepStrictEqual(discarded, ['unexpected'])
     })
+
+    for (const event of ['startup', 'restart']) {
+        it('keeps the mutation retry for dependency changes during MATLAB ' + event, async () => {
+            const fileInfoIndex = new FileInfoIndex()
+            const doc = TextDocument.create(uri, 'matlab', 0, text)
+            const documents = { all: () => [doc], get: () => doc } as unknown as TextDocuments<TextDocument>
+            commitNavigationFixtureSource(fileInfoIndex, {
+                uri, lifecycleState: 'open', openVersion: 0, rawSource: text, codeInfo: buildNavigationCodeInfo(text)
+            })
+
+            // An onStart connection can finish while the target is being prepared.
+            let revision = event === 'startup' ? null : 'first'
+            const deps = {
+                fileInfoIndex,
+                matlabLifecycleManager: {
+                    getEstablishedSessionRevision: () => revision,
+                    getMatlabConnection: async () => {
+                        revision ??= 'first'
+                        return {}
+                    }
+                },
+                documentIndexer: {
+                    ensureDocumentParsed: async () => {
+                        revision = event === 'startup' ? 'first' : 'second'
+                        return true
+                    }
+                },
+                pathResolver: { getCacheEpoch: () => 0 }
+            } as unknown as NavigationSessionDependencies
+            let attempts = 0
+            const discarded: string[] = []
+            const session = new MutationPlanningSession(
+                deps,
+                {
+                    planRename: async () => ({
+                        status: 'complete',
+                        workspaceEdit: { documentChanges: [{ kind: 'rename', oldUri: uri, newUri: 'file:///workspace/updated.m' }] },
+                        planToken: { planId: String(++attempts), editDigest: 'a'.repeat(64), touchedFileHashes: {} }
+                    })
+                },
+                { planSafeDelete: async () => assert.fail('unexpected delete') },
+                { discardPlan: id => { discarded.push(id) }, isPlanCurrent: () => true }
+            )
+            const result = await session.plan(params, documents)
+            assert.strictEqual(result.planToken?.planId, event === 'startup' ? '1' : '2')
+            assert.deepStrictEqual(discarded, event === 'startup' ? [] : ['1'])
+        })
+    }
+
+    for (const event of ['dependency', 'source', 'failure', 'cancellation', 'cancellation during invalidation']) {
+        it('resolves concurrent mutation planning events in favor of ' + event, async () => {
+            const fileInfoIndex = new FileInfoIndex()
+            const doc = TextDocument.create(uri, 'matlab', 0, text)
+            const documents = { all: () => [doc], get: () => doc } as unknown as TextDocuments<TextDocument>
+            const seed = (): void => {
+                commitNavigationFixtureSource(fileInfoIndex, {
+                    uri, lifecycleState: 'open', openVersion: 0, rawSource: text, codeInfo: buildNavigationCodeInfo(text)
+                })
+            }
+            seed()
+            let epoch = 0
+            const deps = {
+                fileInfoIndex,
+                documentIndexer: { ensureDocumentParsed: async () => true },
+                pathResolver: { getCacheEpoch: () => epoch },
+                matlabLifecycleManager: {}
+            } as unknown as NavigationSessionDependencies
+            const cancellation = new CancellationTokenSource()
+            const failure = new ResponseError(LSPErrorCodes.RequestFailed, 'Planning refused by MATLAB.')
+            const discarded: string[] = []
+            let attempts = 0
+            const session = new MutationPlanningSession(
+                deps,
+                {
+                    planRename: async () => {
+                        if (++attempts === 1) {
+                            if (event !== 'cancellation') epoch++
+                            if (event.startsWith('cancellation')) cancellation.cancel()
+                            if (event === 'failure') throw failure
+                            if (event === 'source') {
+                                fileInfoIndex.markDocumentClosed(uri)
+                                seed()
+                            }
+                        }
+                        return {
+                            status: 'complete',
+                            workspaceEdit: { documentChanges: [{ kind: 'rename', oldUri: uri, newUri: 'file:///workspace/updated.m' }] },
+                            planToken: { planId: String(attempts), editDigest: 'a'.repeat(64), touchedFileHashes: {} }
+                        }
+                    }
+                },
+                { planSafeDelete: async () => assert.fail('unexpected delete') },
+                { discardPlan: id => { discarded.push(id) }, isPlanCurrent: () => true }
+            )
+            const result = session.plan(params, documents, { cancellationToken: cancellation.token })
+            if (event === 'failure') {
+                await assert.rejects(result, (error: unknown) => error === failure)
+            } else {
+                if (event === 'source' || event.startsWith('cancellation')) {
+                    const code = event === 'source' ? LSPErrorCodes.ContentModified : LSPErrorCodes.RequestCancelled
+                    await assert.rejects(result, (error: unknown) => error instanceof ResponseError && error.code === code)
+                } else {
+                    assert.strictEqual((await result).planToken?.planId, '2')
+                }
+                assert.deepStrictEqual(discarded, ['1'])
+            }
+            assert.strictEqual(attempts, event === 'dependency' ? 2 : 1)
+        })
+    }
 
     for (const scenario of ['cached', 'uncached', 'deleted during indexing', 'ordinary refresh']) {
         it('checks closed source continuity during preparation: ' + scenario, async () => {

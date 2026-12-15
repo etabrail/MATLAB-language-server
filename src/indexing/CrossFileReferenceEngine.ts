@@ -6760,6 +6760,7 @@ export async function runSingleCrossFileReferencesAttempt (
             initialInspection.localSubtype === 'nested_shared_var' ||
             initialInspection.localSubtype === 'persistent_var'
 
+        let wsState: WorkspaceIndexState | undefined
         let workspaceKeysForCallerCheck: ReadonlySet<string> | undefined
         let callerWorkspaceCoverage: LocalCallerWorkspaceCoverage | undefined
         if (isVarLocal) {
@@ -6775,7 +6776,6 @@ export async function runSingleCrossFileReferencesAttempt (
                     reason: 'Workspace indexing is disabled or unavailable for cross-workspace caller analysis.'
                 }
             } else {
-                let wsState: WorkspaceIndexState | null = null
                 let wsEnsureError: string | undefined
                 try {
                     wsState = await deps.workspaceIndexer.ensureWorkspaceIndexed(
@@ -6812,6 +6812,7 @@ export async function runSingleCrossFileReferencesAttempt (
 
         const snapshot = captureWorkspaceAnalysisSnapshot(deps, {
             includeContentHashes,
+            workspaceState: wsState,
             scannedFileKeys: workspaceKeysForCallerCheck
         })
         const fin = finalizeTargetOnlyResultDetailed(
@@ -6859,7 +6860,7 @@ export async function runSingleCrossFileReferencesAttempt (
         }
         const pathEpoch = deps.pathSynchronizer.getPathEpoch()
         const snapshot = captureWorkspaceAnalysisSnapshot(deps, {
-            workspaceEpoch: wsState.epoch,
+            workspaceState: wsState,
             pathEpoch,
             classDefFolder: initialInspection.classDefFolder,
             includeContentHashes
@@ -6917,7 +6918,7 @@ export async function runSingleCrossFileReferencesAttempt (
             throw new ResponseError(ErrorCodes.InternalError, `MATLAB path synchronization failed: ${msg}`)
         }
         const snapshot = captureWorkspaceAnalysisSnapshot(deps, {
-            workspaceEpoch: wsState.epoch,
+            workspaceState: wsState,
             pathEpoch,
             classDefFolder: initialInspection.classDefFolder,
             includeContentHashes
@@ -6995,7 +6996,7 @@ export async function runSingleCrossFileReferencesAttempt (
     const eligible = collectEligibleWorkspaceKeys(wsState, config, deps)
     const effectiveEligibleKeys = eligible.keysToIndex
     const snapshot = captureWorkspaceAnalysisSnapshot(deps, {
-        workspaceEpoch: wsState.epoch,
+        workspaceState: wsState,
         pathEpoch,
         includeContentHashes,
         scannedFileKeys: effectiveEligibleKeys
@@ -7041,7 +7042,7 @@ export async function runSingleCrossFileReferencesAttempt (
             return { kind: 'invalidated', reason: 'Class folder indexing started during private-static reference analysis.' }
         }
         const classSnapshot = captureWorkspaceAnalysisSnapshot(deps, {
-            workspaceEpoch: wsState.epoch,
+            workspaceState: wsState,
             pathEpoch,
             classDefFolder: target.classDefFolder,
             includeContentHashes,

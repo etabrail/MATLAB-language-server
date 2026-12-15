@@ -91,7 +91,8 @@ export interface WorkspaceAnalysisSnapshotDependencies {
 }
 
 export interface CaptureWorkspaceSnapshotOptions {
-    readonly workspaceEpoch?: number
+    /** Keep discovery and its watcher revision together across asynchronous preparation. */
+    readonly workspaceState?: Pick<WorkspaceIndexState, 'epoch' | 'mutationEpoch'>
     readonly pathEpoch?: number
     readonly classDefFolder?: string
     /**
@@ -175,9 +176,8 @@ export function captureWorkspaceAnalysisSnapshot (
     deps: WorkspaceAnalysisSnapshotDependencies,
     options: CaptureWorkspaceSnapshotOptions = {}
 ): WorkspaceAnalysisSnapshot {
-    const wsState = deps.workspaceIndexer.getState()
-    const workspaceEpoch = options.workspaceEpoch ?? wsState.epoch
-    const mutationEpoch = readMutationEpoch(deps)
+    const workspaceEpoch = options.workspaceState?.epoch ?? deps.workspaceIndexer.getState().epoch
+    const mutationEpoch = options.workspaceState?.mutationEpoch ?? readMutationEpoch(deps)
     const indexContentRevision = deps.fileInfoIndex.getContentRevision()
     const pathEpoch = options.pathEpoch ?? deps.pathSynchronizer.getPathEpoch()
     const resolverCacheEpoch = readResolverCacheEpoch(deps)

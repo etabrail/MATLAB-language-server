@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v10
+# MATLAB Analysis Protocol v11
 
 ## Overview
 
@@ -8,13 +8,13 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 10
+      "version": 11
     }
   }
 }
 ```
 
-Serena and the server accept only the exact version 10 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
+Serena and the server accept only the exact version 11 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
 Install both repositories as a matched pair. The server provides no translation, aliases or downgrade path. Standard LSP rename is independent of custom mutation planning.
 
@@ -98,38 +98,54 @@ For `matlab/querySymbols`, the server (`SymbolQueryAnalysisSession`) is the sole
 - Within each attempt, evidence capture, catalog execution, and final connection/freshness verification execute synchronously with no intervening `await`.
 - If the second server attempt is also invalidated, the server responds with `LSPErrorCodes.ContentModified` (`-32801`) and Serena maps that response directly to an explicit `partial` result preserving query metadata (`scope_kind`, `view`, `depth`) and a descriptive reason.
 
-### `matlab/fieldPathUsagesWithStatus` and `matlab/structShapeWithStatus`
 
-`matlab/fieldPathUsagesWithStatus` and `matlab/structShapeWithStatus` use the same single-request, server-owned attempt budget:
+### Source revisions for selected targets
 
-- Serena sends at most one wire request for any locally admitted operation and omits both methods from `general.staleRequestSupport.retryOnContentModified`. Local precondition failures send zero custom requests.
-- The server (`FieldPathProvider`) owns preparation, snapshot capture, retry, and final freshness validation, executing an initial attempt and at most one retry (two server attempts total).
-- If both attempts are invalidated, the server responds with `LSPErrorCodes.ContentModified` (`-32801`), and Serena maps only that terminal `ContentModified` error to an explicit coherent empty `partial` result with `query=None`, every category marked `partial`, and the validated `max_depth` preserved for struct-shape requests.
-- All other preparation, protocol, cancellation, timeout, and server-termination errors retain their existing error behavior and original causes.
-- Successful and server-supplied partial wire schemas remain strict and unchanged.
+Serena binds the target once, before it sends the request. For a regular expression, the source record and the UTF-16 position come from the same verified view. A scoped search requires the original snapshot of the containing symbol. A named search captures the source of the selected file without a preliminary symbol query. Closed files stay closed. A buffer that Serena holds locally remains a closed file until Serena sends `textDocument/didOpen`.
+
+Every request below requires a `target` object. The table lists the only accepted kinds and the other required request fields.
+
+| Method | Target kinds | Additional fields |
+| --- | --- | --- |
+| `matlab/definitionWithStatus` | position | None |
+| `matlab/referencesWithStatus` | position, name | `includeDeclaration` and `includeImports`, both booleans |
+| `matlab/resolveImplementations` | position, name | None |
+| `matlab/resolveOutgoingCalls` | name, script | None |
+| `matlab/fieldPathUsagesWithStatus` | position | None |
+| `matlab/structShapeWithStatus` | position | `maxDepth`, integer from 1 to 8. Serena supplies 4 by default. |
+| `matlab/planMutation` | position, name | `operation` and, for rename only, `newName` |
+
+The target has exactly one of these forms. Each `source` is an open or closed record as specified above.
+
+- `{ kind: "position", source, position }` uses a zero-based UTF-16 position.
+- `{ kind: "name", source, selector }` uses an exact or suffix name path or qualified name. The selector preserves dotted segments and overload indices.
+- `{ kind: "script", source }` selects the entire script.
+
+The server rejects unbound document positions, URI-only names, invalid kinds, malformed fields and extra keys with `InvalidParams` (`-32602`) before it acquires MATLAB. On an unchanged source, a failed selection returns `RequestFailed` (`-32803`) with `data.reason` set to `target_not_found`, `target_ambiguous` or `target_incomplete`.
+
+#### Consistency and retries
+
+The server retains the original source and document lifecycle across both attempts. It validates the live source and committed parse before analysis. It checks the source again before it returns a result, reports a selection failure or decides to retry. If a response includes a source record for the selected file, Serena checks it against the submitted revision.
+
+- A target change ends the request with `ContentModified` (`-32801`). This includes an observed close and reopen with identical text and version. The target check takes priority over a simultaneous dependency change.
+- A dependency change permits one new server attempt with fresh tracking. A second invalidation ends the request with `ContentModified`. Cancellation and unrelated failures retain their original errors.
+- The server checks for client cancellation before MATLAB startup, between analysis stages and before it returns a result. An active MATLAB operation can finish first. The server discards any unpublished plan and returns `RequestCancelled` (`-32800`) without a retry.
+- Serena sends one request for an admitted target. It excludes these methods from `retryOnContentModified` and propagates `ContentModified`. A new request requires a new selection.
+
+### Field usages and struct shape
+
+Both methods require workspace indexing. They use the same source checks and a workspace snapshot for each attempt. A valid partial result reports incomplete coverage. A changed source produces an error, never an empty partial result.
 
 ### `matlab/definitionWithStatus` and `matlab/referencesWithStatus`
 
-`matlab/definitionWithStatus` and `matlab/referencesWithStatus` adopt source-bound authoritative contracts and the single-request, server-owned attempt budget:
-
-- **Zero backward compatibility:** Legacy unbound `{ textDocument, position }` / `{ textDocument, position, context }` requests fail with `InvalidParams` (`-32602`). Legacy location-only responses are rejected fail-closed by the client decoder.
-- **Bound position inputs:** Both `matlab/definitionWithStatus` and position-mode `matlab/referencesWithStatus` require `target: { kind: "position", source, position }` carrying an exact `open` (`uri`, `lifecycleState: "open"`, `openVersion`, `textUtf8Sha256`) or `closed` (`uri`, `lifecycleState: "closed"`, `rawByteSha256`) source record. Closed inputs remain closed and never trigger synthetic `didOpen`. Stale bound inputs or observed bound-input lifecycle transitions fail terminally with `ContentModified` (`-32801`) with zero retries.
-- **Named reference selection:** Name-mode `matlab/referencesWithStatus` accepts `target: { kind: "name", uri, selector }` using exact/suffix structured selectors (`namePath` or `qualifiedName`, preserving `overloadIndex` and opaque dotted segments). Selection runs inside each server attempt with structured exact-match tiebreak. Malformed selectors fail with `InvalidParams`; missing, ambiguous, or incomplete scopes fail with `RequestFailed` (`-32803`) carrying closed `data.reason` values `target_not_found`, `target_ambiguous`, or `target_incomplete` (never returning a complete empty reference result).
 - **Authoritative entity and source tables:** Responses return closed-key `entities` (`symbol`, `binding`, `file`, `section`) and `sources` tables with 1-to-1 closure against every returned `declarationIds` / `targetEntityId` / `occurrences` / local ambiguity candidate.
   - `matlab/definitionWithStatus` returns an ordered, non-empty `declarationIds` array (retaining multiple valid writes/definitions while putting the server-selected primary entity first, preferring concrete `@Class/method.m` implementations over linked prototypes).
   - `matlab/referencesWithStatus` returns `targetEntityId`, `symbolScope`, and `occurrences` carrying `{ uri, range, source, isDeclaration, owner }`, where `owner` is chosen in priority order (deepest enclosing callable -> explicit script section -> enclosing class -> actual file for proven top-level code) or emitted explicitly as `{ kind: "unresolved", reason }` (making coverage `partial`, never inventing a synthetic file owner).
-- **Shared two-attempt consistency budget:** Serena sends one wire RPC per operation and omits both methods from `general.staleRequestSupport.retryOnContentModified`. `MatlabNavigationSession` tracks semantic dependencies (pinned `CodeInfo` identity, `@Class` aggregate & sibling membership, path/resolver epochs, and established MATLAB session revision) across all analysis branches and delegated resolvers, executing at most two attempts per request (attempt 1 + at most one fresh retry after non-input consistency invalidation). Lazy indexing of an unread dependency pins on first load without self-invalidating. Second invalidation fails terminally with `ContentModified` (`-32801`); non-retryable errors retain their original error code and cause without consuming a retry.
 
-### `matlab/resolveImplementations` (Protocol v7)
+### `matlab/resolveImplementations`
 
-In protocol v7, `matlab/resolveImplementations` replaces the deleted `matlab/implementationsWithStatus` endpoint with an authoritative, source-bound, entity-returning contract owned by `MatlabNavigationSession`:
+Implementation lookup requires workspace indexing. Standard `textDocument/implementation` is independent of this method.
 
-- **Zero backward compatibility:** `matlab/implementationsWithStatus` is removed from server routing (`MethodNotFound`, `-32601`) and omitted from `general.staleRequestSupport.retryOnContentModified`. Standard LSP `textDocument/implementation` remains separate for non-custom editors and is never used as a fallback by Serena.
-- **Request (`ImplementationsV7Params`):** Closed-key object with exact key `["target"]`:
-  - Bound position target: `{ "target": { "kind": "position", "source": OpenSourceRecord | ClosedSourceRecord, "position": { "line": int, "character": int } } }`.
-  - File-scoped named target: `{ "target": { "kind": "name", "uri": "file://...", "selector": NamedNavigationSelector } }`.
-  - Bare `{ textDocument, position }`, missing keys, null fields, or extra keys fail with `InvalidParams` (`-32602`).
-  - Named selection failures fail with `RequestFailed` (`-32803`) and closed `error.data` (`target_not_found`, `target_ambiguous`, `target_incomplete`). Concurrent mutations observed during named selection invalidate the attempt for the single consistency retry before propagating a selection error.
 - **Response (`ImplementationsV7Result`):** Closed-key union discriminated by `status`:
   - `ImplementationTargetV7`: `{ "kind": "entity", "entityId": string }` **or** `{ "kind": "external", "externalTarget": ExternalTarget }`.
   - `status: "complete"` — exact keys: `status`, `target`, `implementationIds`, `entities`, `sources`, `failedFiles: []`, `skippedFiles: []`, `unresolvedSuperclasses: []`, `cycles: []` (`reason` forbidden).
@@ -145,21 +161,11 @@ In protocol v7, `matlab/resolveImplementations` replaces the deleted `matlab/imp
   - Local `target` (`target.kind === "entity"`) has `entityKind === "symbol"` for `complete` and `partial`, and `entityKind` in `{"symbol", "section", "file"}` for target-verified `unsupported`.
   - `entities` matches referenced IDs (`implementationIds` ∪ `{target.entityId}`) 1-to-1; `sources` matches the distinct URIs of `entities` 1-to-1.
   - `unresolvedSuperclasses[i]` has exact keys `["subclassUri", "subclassName", "superclassName", "reason"]`; `cycles[i]` has exact keys `["classes", "uris"]` (`uris.length` may be `< classes.length` when a cycle includes external classes).
-- **Single-RPC, two-attempt server ownership:**
-  - Serena sends zero RPCs when `index_workspace` is disabled locally, and sends at most one `matlab/resolveImplementations` RPC for any locally admitted lookup (omitting `matlab/resolveImplementations` from `retryOnContentModified`).
-  - Closed files remain closed.
-  - `evaluateImplementationsSingleAttempt` performs zero internal snapshot checks or retries; `MatlabNavigationSession` runs one unified final consistency check on every exit path strictly ordered as (1) live bound source (`BoundInputStaleError` -> immediate terminal `ContentModified`, 0 retries), (2) `NavigationReadTracker.checkConsistency()`, and (3) `isWorkspaceAnalysisSnapshotUnchanged`. Benign dependency mutations permit at most one fresh retry (2 attempts total); repeated invalidation returns terminal `ContentModified` (`-32801`).
 
-### `matlab/resolveOutgoingCalls` (Protocol v8)
+### `matlab/resolveOutgoingCalls`
 
-In protocol v8, `matlab/resolveOutgoingCalls` replaces the deleted `matlab/outgoingCallsWithStatus` endpoint with an authoritative, site-preserving, source-verified depth-1 outgoing call contract owned by `MatlabNavigationSession`:
+Outgoing calls work with either workspace indexing setting. The server checks the working directory when it resolves a relative subfolder for `run`. A separate implementation file for a selected `@Class` prototype is a dependency. The submitted source identifies the prototype.
 
-- **Zero backward compatibility:** `matlab/outgoingCallsWithStatus` is removed from server routing (`MethodNotFound`, `-32601`) and omitted from `general.staleRequestSupport.retryOnContentModified`. Standard LSP `callHierarchy/outgoingCalls` remains independent and is never used as a fallback.
-- **Request (`OutgoingParams`):** Closed-key object with exact key `["target"]`:
-  - File-scoped named target: `{ "target": { "kind": "name", "uri": "file://...", "selector": NamedNavigationSelector } }`.
-  - Source-bound script target: `{ "target": { "kind": "script", "source": OpenSourceRecord | ClosedSourceRecord } }`.
-  - Position targets, legacy `{ textDocument, position }` payloads, missing keys, null fields, or extra keys fail with `InvalidParams` (`-32602`) before acquiring MATLAB.
-  - Named selection failures fail with `RequestFailed` (`-32803`) and closed `error.data` (`target_not_found`, `target_ambiguous`, `target_incomplete`).
 - **Response (`OutgoingResult`):** Closed-key union discriminated by `status`:
   - `status: "complete"` — `callerId`, `callerKind`, optional `prototypeId`, `sites` (resolved only), `entities`, `sources` (`reason` forbidden).
   - `status: "partial"` — same plus non-empty `reason`; retains resolved and unresolved `sites` (including explicit `unverified_target` for lost local resolutions).
@@ -169,25 +175,15 @@ In protocol v8, `matlab/resolveOutgoingCalls` replaces the deleted `matlab/outgo
   - Every local `CallTarget` edge points to a verified callable symbol (`symbol`) or proven script (`file`), never a `binding`, `section`, or unknown local target.
   - Sites are deterministically ordered by `(range.start, range.end, expression)`. Identical edges at the same occurrence are deduplicated keeping first arrival order; distinct edge kinds, targets, and virtual flags are preserved; a failed proof at an occurrence cannot be overwritten by a resolved branch.
   - `entities` matches the exact set of referenced IDs (`callerId`, optional `prototypeId`, resolved local edges, local unresolved candidates); `sources` matches the distinct local entity URIs 1-to-1.
-- **Single-RPC, two-attempt server ownership:**
-  - Supports both `MATLAB.indexWorkspace: true` and `false` without triggering a full workspace scan; closed files remain closed.
-  - Serena sends zero RPCs for locally rejected inputs and at most one `matlab/resolveOutgoingCalls` RPC for an admitted lookup (never sending a preliminary `matlab/querySymbols` and omitting `matlab/resolveOutgoingCalls` from `retryOnContentModified`).
-  - `MatlabNavigationSession` owns the 2-attempt budget and final consistency check: working-directory recheck (when used for relative subfolder `run`), live bound-source check (for bound scripts; terminal `ContentModified` on attempt 1 taking priority over dependency invalidations), and synchronous `NavigationReadTracker.checkConsistency()` after the last `await`.
 
 ### `matlab/planMutation`
-
-Serena sends one planning request for an admitted operation. Named operations send a structured selector with the exact source revision. They do not need a preliminary `matlab/querySymbols` request. A caller that already selected a position supplies the source from which it derived that position.
 
 | Operation | Exact request keys | Target rules |
 | --- | --- | --- |
 | `rename` | `operation`, `target`, `newName` | A non-blank string specifies the new name. Reference analysis includes declarations. |
 | `safeDelete` | `operation`, `target` | Reference analysis excludes declarations from the set of blocking references. |
 
-A name target has exactly `kind: "name"`, `source` and `selector`. Use the structured navigation selector with `exact` or `suffix` matching. Selection runs in the specified physical file. The resolved declarations must identify the selected symbol. A missing, ambiguous or incomplete selection returns `RequestFailed` with `data.reason` set to `target_not_found`, `target_ambiguous` or `target_incomplete`. The client never substitutes a position for a failed name lookup.
-
-A position target has exactly `kind: "position"`, `source` and `position`. Positions use the UTF-16 coordinates defined above. Both target forms use the exact open or closed source records. A bare document and position, unknown keys, an invalid operation, or a missing or misplaced `newName` returns `InvalidParams`.
-
-The server verifies the live source and indexed parse before selection. It leaves closed files closed. If an editor opens and closes a target during preparation, the request fails even when the bytes are unchanged. It verifies the source again after planning and before returning a token. A change to the bound input ends the request with `ContentModified` (`-32801`), even if a dependency also changed. A dependency change alone permits one new server attempt. A second invalidation returns `ContentModified`. Serena excludes this method from `retryOnContentModified`.
+The resolved declarations must match the selected symbol in the specified physical file. The server discards unpublished plans when an attempt fails, including when it retries after a dependency change.
 
 Only `status: "complete"` authorizes a plan. It requires a nonempty `workspaceEdit.documentChanges` and a `planToken` containing exactly `planId`, `editDigest` and `touchedFileHashes`. A safe-delete result also reports `canDelete`, which is true only for a complete plan. A refusal gives a `reason` and omits the edit and token. The result can give rename collisions or blocking references for a deletion.
 
@@ -199,7 +195,9 @@ Before writing, Serena reserves the affected paths and rejects conflicts with op
 
 ## Paired Release Verification
 
-Shared test vectors live in `tests/fixtures/matlab-source-revision-v10.json` and `tests/fixtures/matlab-navigation-v10.json`. Before releasing either repository, execute the paired release gate from Serena (`scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server> [--receipt <path>]`), which requires clean committed trees, validates both v10 fixture files and their `protocolVersion === 10`, builds the selected server bundle (`npm run package`), hashes the exact built `out/index.js` artifact, validates both checkout SHAs and lockfile hashes before and after test execution, and runs all 25 required paired tests with zero skips permitted:
+Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 11 in `tests/fixtures/matlab-source-revision-v11.json` and `tests/fixtures/matlab-navigation-v11.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
+
+The gate requires all 31 cases to pass with zero skips.
 
 1. Built-bundle stdio protocol handshake, routing, and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
 2. Real TypeScript catalog producer to Python adapter consumer contract (`test_runtime_matlab_real_catalog_producer_through_python_adapter`).
@@ -217,5 +215,8 @@ Shared test vectors live in `tests/fixtures/matlab-source-revision-v10.json` and
 14–23. Real stdio external-target provenance and workspace-precedence matrix (`test_runtime_matlab_external_target[{metadata,workspace_mex,builtin,external_mex,missing}-{on,off}]`).
 24. Named rename and source revision checks (`test_runtime_matlab_mutation_planning[rename]`).
 25. Safe delete and source revision checks (`test_runtime_matlab_mutation_planning[safeDelete]`).
+26. Field usage target replacement (`test_runtime_matlab_field_path_target_revision`).
+27. Struct shape target replacement (`test_runtime_matlab_struct_shape_target_revision`).
+28-31. Close and reopen during path synchronization (`test_runtime_matlab_target_lifecycle` for definition, references, implementations and outgoing calls).
 
-Release both repositories together only after the paired gate passes with 25/25 executed tests, zero skips, matching HEAD commits, stable lockfiles, and an unchanged bundle SHA-256. Roll back both builds together if operational rollback is needed.
+Release or roll back the two builds together. There is no compatibility mode.

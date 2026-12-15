@@ -31,13 +31,10 @@ import { WorkspaceIndexState } from '../../src/indexing/WorkspaceIndexer'
 import ConfigurationManager, { Settings } from '../../src/lifecycle/ConfigurationManager'
 import { MATLAB_ANALYSIS_PROTOCOL_KEY, MatlabAnalysisProtocolSession } from '../../src/lifecycle/MatlabAnalysisProtocol'
 import { MatlabConnection } from '../../src/lifecycle/MatlabCommunicationManager'
-import FieldPathProvider, {
-    FieldPathDocumentIndexer,
+import {
     FieldPathPathSynchronizer,
     FieldPathReleaseEnvironmentProvider,
-    FieldPathUsagesParams,
-    FieldPathWorkspaceIndexer,
-    StructShapeParams
+    FieldPathWorkspaceIndexer
 } from '../../src/providers/navigation/FieldPathProvider'
 import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
 import {
@@ -48,6 +45,7 @@ import {
 import {
     buildFunctionCodeInfo,
     computeSourceDigest,
+    createTestFieldProvider,
     makeDefaultRenameEnvironmentInfo,
     makeFieldAnalysisSettings,
     makeResolvedPathResult
@@ -64,6 +62,7 @@ export interface FieldAnalysisStdioFixture {
     readonly consumer: {
         readonly uri: string
         readonly source: string
+        readonly replacementOnResolve?: string
     }
     readonly helper: {
         readonly symbolName: string
@@ -92,6 +91,7 @@ export interface FieldAnalysisOutcomeRecord {
 export interface FieldAnalysisStdioStats {
     rpcCounts: Record<string, number>
     totalCustomRpcCount: number
+    didOpenUris: string[]
     preparationPasses: number
     pathReadyPasses: number
     committedSourceChanges: CommittedSourceChangeRecord[]
@@ -131,6 +131,7 @@ export function startFieldAnalysisStdioHarness (options: FieldAnalysisStdioHarne
             'matlab/structShapeWithStatus': 0
         },
         totalCustomRpcCount: 0,
+        didOpenUris: [],
         preparationPasses: 0,
         pathReadyPasses: 0,
         committedSourceChanges: [],
@@ -150,6 +151,8 @@ export function startFieldAnalysisStdioHarness (options: FieldAnalysisStdioHarne
 
     const consumerUri = toCanonicalFileUri(fixture.consumer.uri)
     const helperUri = toCanonicalFileUri(fixture.helper.uri)
+    const consumerFsPath = tryGetNormalizedFsPath(consumerUri)
+    if (consumerFsPath == null) throw new Error('Consumer must be a local file')
     const helperFsPath = tryGetNormalizedFsPath(helperUri)
     if (helperFsPath == null) {
         throw new Error(`Helper URI must resolve to a local filesystem path: ${helperUri}`)
@@ -161,8 +164,9 @@ export function startFieldAnalysisStdioHarness (options: FieldAnalysisStdioHarne
         if (token == null) {
             throw new Error(`Could not acquire closed write token for ${uri}`)
         }
-        const ci = buildFunctionCodeInfo(source)
-        const committed = fileInfoIndex.commitCodeInfo(uri, ci, token, source, digest)
+        const text = source.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
+        const ci = buildFunctionCodeInfo(text)
+        const committed = fileInfoIndex.commitCodeInfo(uri, ci, token, text, digest)
         if (committed == null) {
             throw new Error(`Failed to commit closed source for ${uri}`)
         }
@@ -170,8 +174,8 @@ export function startFieldAnalysisStdioHarness (options: FieldAnalysisStdioHarne
     }
 
     // Seed initial closed-file index entries for consumer and helper.
-    commitClosedSource(consumerUri, fixture.consumer.source)
-    commitClosedSource(helperUri, fixture.helper.initial.source)
+    commitClosedSource(consumerUri, fs.readFileSync(consumerFsPath, 'utf8'))
+    commitClosedSource(helperUri, fs.readFileSync(helperFsPath, 'utf8'))
     eligibleFileKeys.add(canonicalFileKey(consumerUri))
     eligibleFileKeys.add(canonicalFileKey(helperUri))
 
@@ -197,7 +201,7 @@ export function startFieldAnalysisStdioHarness (options: FieldAnalysisStdioHarne
         isUriEligibleForWorkspace: () => true
     }
 
-    const documentIndexer: FieldPathDocumentIndexer = {
+    const documentIndexer = {
         ensureAllOpenDocumentsIndexed: async (docs: readonly TextDocument[]) => {
             stats.preparationPasses += 1
             for (const doc of docs) {
@@ -243,6 +247,17 @@ export function startFieldAnalysisStdioHarness (options: FieldAnalysisStdioHarne
             const currentPass = stats.preparationPasses
             if (!consumedPasses.has(currentPass)) {
                 consumedPasses.add(currentPass)
+                const replacement = fixture.consumer.replacementOnResolve
+                if (currentPass === 1 && replacement != null) {
+                    fs.writeFileSync(consumerFsPath, replacement, 'utf8')
+                    stats.committedSourceChanges.push({
+                        pass: currentPass,
+                        revisionTag: 'target',
+                        uri: consumerUri,
+                        rawByteSha256: commitClosedSource(consumerUri, replacement)
+                    })
+                    writeStats()
+                }
                 let nextRevision: FieldAnalysisScriptedRevision | undefined
                 if (scheduledRevisionCursor < fixture.helper.revisionsOnResolve.length) {
                     nextRevision = fixture.helper.revisionsOnResolve[scheduledRevisionCursor]
@@ -273,18 +288,24 @@ export function startFieldAnalysisStdioHarness (options: FieldAnalysisStdioHarne
         getEnvironmentInfo: async () => makeDefaultRenameEnvironmentInfo()
     }
 
-    const provider = new FieldPathProvider({
+    const provider = createTestFieldProvider({
         matlabLifecycleManager,
         fileInfoIndex,
-        documentIndexer,
         pathResolver,
         workspaceIndexer,
         pathSynchronizer,
         renameEnvProvider
-    })
+    }, documentIndexer)
 
     const connection = createConnection(ProposedFeatures.all)
     const documents = new TextDocuments(TextDocument)
+    documents.onDidOpen(({ document }) => {
+        stats.didOpenUris.push(document.uri)
+        const text = document.getText()
+        const token = fileInfoIndex.markDocumentOpen(document.uri, document.version)
+        fileInfoIndex.commitCodeInfo(document.uri, buildFunctionCodeInfo(text), token, text, computeSourceDigest(text))
+        writeStats()
+    })
     documents.listen(connection)
 
     const analysisProtocol = new MatlabAnalysisProtocolSession()
@@ -317,7 +338,7 @@ export function startFieldAnalysisStdioHarness (options: FieldAnalysisStdioHarne
 
     connection.onRequest(
         'matlab/fieldPathUsagesWithStatus',
-        async (rawParams: FieldPathUsagesParams): Promise<FieldPathUsagesWithStatusResult> => {
+        async (rawParams: unknown): Promise<FieldPathUsagesWithStatusResult> => {
             const method = 'matlab/fieldPathUsagesWithStatus'
             analysisProtocol.requireAccepted(method)
             stats.rpcCounts[method] = (stats.rpcCounts[method] ?? 0) + 1
@@ -343,7 +364,7 @@ export function startFieldAnalysisStdioHarness (options: FieldAnalysisStdioHarne
 
     connection.onRequest(
         'matlab/structShapeWithStatus',
-        async (rawParams: StructShapeParams): Promise<StructShapeWithStatusResult> => {
+        async (rawParams: unknown): Promise<StructShapeWithStatusResult> => {
             const method = 'matlab/structShapeWithStatus'
             analysisProtocol.requireAccepted(method)
             stats.rpcCounts[method] = (stats.rpcCounts[method] ?? 0) + 1

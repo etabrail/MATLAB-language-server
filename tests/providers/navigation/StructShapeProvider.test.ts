@@ -3,8 +3,8 @@
 import assert from 'assert'
 import sinon from 'sinon'
 import {
+    ErrorCodes,
     LSPErrorCodes,
-    Position,
     ResponseError
 } from 'vscode-languageserver'
 import {
@@ -17,12 +17,34 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         sinon.restore()
     })
 
+    it('rejects repeated watched helper changes during path synchronization', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const uri = h.addFile('/repo/consumer.m', 'function out = consumer()\ncfg = makeConfig();\nout = cfg.value;\nend')
+        const helper = h.addFile('/repo/makeConfig.m', 'function cfg = makeConfig()\ncfg = struct();\ncfg.value = 10;\nend', { openInEditor: false })
+        h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+
+        // A watcher invalidates the old parse before its asynchronous disk read can finish.
+        h.setOnEnsurePathReady(attempt => {
+            h.fileInfoIndex.invalidateForDiskMutation(helper)
+            h.setWorkspaceState({ mutationEpoch: attempt + 1 })
+        })
+        h.setOnEnsureWorkspaceIndexed((attempt, state) => {
+            if (attempt === 2) h.commitClosedFile(helper, 'function cfg = makeConfig()\ncfg = struct();\ncfg.value = 20;\nend')
+            return state
+        })
+
+        await assert.rejects(
+            h.provider.handleStructShapeWithStatusRequest({ target: h.target(uri, 1, 0), maxDepth: 4 }, h.documentManager),
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+        )
+        assert.strictEqual(h.ensureWorkspaceIndexedStub.callCount, 2)
+    })
+
     it('returns typed StructShapeWithStatusResult unsupported when indexWorkspace is false or wsState is idle', async () => {
         const hDisabled = createFieldAnalysisProviderHarness({ indexWorkspace: false })
         const uri = hDisabled.addFile('/repo/f.m', 'function s = f()\ns = struct(\'a\', 1);\nend')
         const r1 = await hDisabled.provider.handleStructShapeWithStatusRequest({
-            textDocument: { uri },
-            position: Position.create(0, 9),
+            target: hDisabled.target(uri, 0, 9),
             maxDepth: 2
         }, hDisabled.documentManager)
         assert.strictEqual(r1.status, 'unsupported')
@@ -36,15 +58,14 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         const hIdle = createFieldAnalysisProviderHarness({ wsState: { state: 'idle' } })
         const uri2 = hIdle.addFile('/repo/f.m', 'function s = f()\ns = struct(\'a\', 1);\nend')
         const r2 = await hIdle.provider.handleStructShapeWithStatusRequest({
-            textDocument: { uri: uri2 },
-            position: Position.create(0, 9),
-            maxDepth: 99
+            target: hIdle.target(uri2, 0, 9),
+            maxDepth: 8
         }, hIdle.documentManager)
         assert.strictEqual(r2.status, 'unsupported')
         assert.strictEqual(r2.maxDepth, 8)
     })
 
-    it('sanitizes maxDepth bounds [1, 8] with default 4 and returns complete struct shape', async () => {
+    it('respects the requested shape depth and indicates truncation', async () => {
         const h = createFieldAnalysisProviderHarness()
         const src = [
             'function cfg = build()',
@@ -55,27 +76,23 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         ].join('\n')
         const uri = h.addFile('/repo/build.m', src)
 
-        // Non-integer maxDepth falls back to default 4
-        const resDefault = await h.provider.handleStructShapeWithStatusRequest({
-            textDocument: { uri },
-            position: Position.create(0, 9),
-            maxDepth: 1.5
+        const resFull = await h.provider.handleStructShapeWithStatusRequest({
+            target: h.target(uri, 0, 9),
+            maxDepth: 4
         }, h.documentManager)
-        assert.strictEqual(resDefault.status, 'complete')
-        assert.strictEqual(resDefault.maxDepth, 4)
-        assert.strictEqual(resDefault.truncatedByDepth, false)
-        assert.strictEqual(resDefault.fieldCount, 3)
+        assert.strictEqual(resFull.status, 'complete')
+        assert.strictEqual(resFull.maxDepth, 4)
+        assert.strictEqual(resFull.truncatedByDepth, false)
+        assert.strictEqual(resFull.fieldCount, 3)
 
-        // Clamped low maxDepth=0 -> 1
-        const resClamped = await h.provider.handleStructShapeWithStatusRequest({
-            textDocument: { uri },
-            position: Position.create(0, 9),
-            maxDepth: 0
+        const resShallow = await h.provider.handleStructShapeWithStatusRequest({
+            target: h.target(uri, 0, 9),
+            maxDepth: 1
         }, h.documentManager)
-        assert.strictEqual(resClamped.status, 'complete')
-        assert.strictEqual(resClamped.maxDepth, 1)
-        assert.strictEqual(resClamped.truncatedByDepth, true)
-        assert.strictEqual(resClamped.fieldCount, 1)
+        assert.strictEqual(resShallow.status, 'complete')
+        assert.strictEqual(resShallow.maxDepth, 1)
+        assert.strictEqual(resShallow.truncatedByDepth, true)
+        assert.strictEqual(resShallow.fieldCount, 1)
     })
 
     it('throws ContentModified when workspace snapshot keeps mutating across attempts', async () => {
@@ -84,57 +101,63 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         h.setOnGetPathEpoch(() => h.bumpPathEpoch())
         await assert.rejects(
             async () => await h.provider.handleStructShapeWithStatusRequest({
-                textDocument: { uri },
-                position: Position.create(0, 9)
+                target: h.target(uri, 0, 9),
+                maxDepth: 4
             }, h.documentManager),
             (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
         )
         assert.strictEqual(h.ensureAllOpenStub.callCount, 2)
     })
 
-    it('M11: retries and returns fresh v2 shape when an open doc mutates during pre-snapshot readiness, and throws ContentModified if stale on both attempts', async () => {
-        const v1Src = 'function s = f()\ns = struct(\'oldField\', 1);\nend'
-        const v2Src = 'function s = f()\ns = struct(\'newField\', 2);\nend'
+    it('rejects missing and invalid shape depths before connecting to MATLAB', async () => {
+        const h = createFieldAnalysisProviderHarness({ matlabAvailable: false })
+        const uri = h.addFile('/repo/f.m', 'function s = f()\ns = struct();\nend')
+        const target = h.target(uri, 0, 9)
+        for (const maxDepth of [undefined, null, true, '4', 1.5, 0, 9]) {
+            await assert.rejects(
+                h.provider.handleStructShapeWithStatusRequest(
+                    maxDepth === undefined ? { target } : { target, maxDepth },
+                    h.documentManager
+                ),
+                (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InvalidParams
+            )
+        }
+    })
 
+    it('rejects a change of document session even with the same version and text', async () => {
         const h = createFieldAnalysisProviderHarness()
-        const targetUri = h.addFile('/repo/f.m', v1Src, { openVersion: 1 })
-        h.setOnEnsurePathReady((attempt) => {
-            // Mutate open doc to v2 during attempt 1 readiness BEFORE snapshot capture
-            if (attempt === 1) {
-                h.updateOpenDocument(targetUri, v2Src, 2, { commitIndex: false })
-            }
-        })
-        h.setOnEnsureAllOpenDocumentsIndexed((attempt) => {
-            // Attempt 2 flushes and commits v2 index
-            if (attempt === 2) {
-                h.commitOpenDocument(targetUri, v2Src, 2)
-            }
+        const source = 'function s = f()\ns = struct();\nend'
+        const uri = h.addFile('/repo/f.m', source)
+        h.setOnEnsurePathReady(() => {
+            h.fileInfoIndex.markDocumentClosed(uri)
+            h.addFile('/repo/f.m', source)
         })
 
-        const res = await h.provider.handleStructShapeWithStatusRequest({
-            textDocument: { uri: targetUri },
-            position: Position.create(0, 9)
-        }, h.documentManager)
-        assert.strictEqual(res.status, 'complete')
-        assert.strictEqual(h.ensureAllOpenStub.callCount, 2)
-        assert.ok(res.fields.newField != null, 'Expected retry to analyze fresh v2 buffer')
-        assert.strictEqual(res.fields.oldField, undefined)
-
-        // Persistent stale open doc across both attempts throws ContentModified (never returns stale v1)
-        sinon.restore()
-        const hStale = createFieldAnalysisProviderHarness()
-        const staleUri = hStale.addFile('/repo/f.m', v1Src, { openVersion: 1 })
-        hStale.setOnEnsurePathReady(() => {
-            hStale.updateOpenDocument(staleUri, v2Src, 2, { commitIndex: false })
-        })
         await assert.rejects(
-            async () => await hStale.provider.handleStructShapeWithStatusRequest({
-                textDocument: { uri: staleUri },
-                position: Position.create(0, 9)
-            }, hStale.documentManager),
+            h.provider.handleStructShapeWithStatusRequest({ target: h.target(uri, 0, 9), maxDepth: 4 }, h.documentManager),
             (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
         )
-        assert.strictEqual(hStale.ensureAllOpenStub.callCount, 2)
+        assert.strictEqual(h.ensurePathReadyStub.callCount, 1)
+    })
+
+    it('rejects a changed target during path synchronization without retrying', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const original = 'function cfg = f()\ncfg = struct();\ncfg.oldKey = 1;\nout = cfg.oldKey;\nend'
+        const uri = h.addFile('/repo/f.m', original)
+        h.setOnEnsurePathReady(attempt => {
+            if (attempt === 1) {
+                h.updateOpenDocument(uri, original.replace(/oldKey/g, 'newKey'), 2)
+            }
+        })
+
+        await assert.rejects(
+            h.provider.handleStructShapeWithStatusRequest({
+                target: h.target(uri, 0, 9),
+                maxDepth: 4
+            }, h.documentManager),
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+        )
+        assert.strictEqual(h.ensurePathReadyStub.callCount, 1)
     })
 
     it('M12: returns unsupported when target file is excluded by workspace eligibility rules and reflects updated eligibility on retry', async () => {
@@ -147,8 +170,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             { includeInEligible: false }
         )
         const res = await h.provider.handleStructShapeWithStatusRequest({
-            textDocument: { uri },
-            position: Position.create(0, 9)
+            target: h.target(uri, 0, 9),
+            maxDepth: 4
         }, h.documentManager)
         assert.strictEqual(res.status, 'unsupported')
         assert.ok((res.reason ?? '').includes('excluded'))
@@ -178,8 +201,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             return 2
         })
         const res2 = await hElig.provider.handleStructShapeWithStatusRequest({
-            textDocument: { uri: targetUri },
-            position: Position.create(0, 9)
+            target: hElig.target(targetUri, 0, 9),
+            maxDepth: 4
         }, hElig.documentManager)
         assert.strictEqual(res2.status, 'complete')
         assert.strictEqual(hElig.ensureAllOpenStub.callCount, 2)

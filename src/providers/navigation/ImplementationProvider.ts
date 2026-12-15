@@ -53,7 +53,7 @@ import {
 import { RequestType, reportTelemetry } from '../../indexing/SymbolSearchService'
 import DocumentIndexer from '../../indexing/DocumentIndexer'
 import Indexer from '../../indexing/Indexer'
-import MatlabNavigationSession from '../../indexing/MatlabNavigationSession'
+import MatlabNavigationSession, { BoundAnalysisOptions } from '../../indexing/MatlabNavigationSession'
 import WorkspaceIndexer, { WorkspaceIndexState } from '../../indexing/WorkspaceIndexer'
 import ConfigurationManager, { Settings } from '../../lifecycle/ConfigurationManager'
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
@@ -2112,7 +2112,7 @@ export async function findImplementations (
 
         // 4. Capture immutable snapshot
         const snapshot = captureWorkspaceAnalysisSnapshot(deps, {
-            workspaceEpoch: wsState.epoch,
+            workspaceState: wsState,
             pathEpoch
         })
 
@@ -2171,7 +2171,7 @@ class ImplementationProvider {
     async handleResolveImplementationsRequest (
         rawParams: unknown,
         documentManager: TextDocuments<TextDocument>,
-        options?: { readonly onAttempt?: () => void }
+        options?: BoundAnalysisOptions
     ): Promise<ImplementationsV7Result> {
         const params = parseImplementationsV7Params(rawParams)
         return await this.navigationSession.resolveImplementationsV7(params, documentManager, options)

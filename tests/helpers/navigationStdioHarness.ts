@@ -1,7 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 /**
- * Test-only framed JSON-RPC stdio peer for paired cross-repository MATLAB navigation and mutation planning v10
+ * Test-only framed JSON-RPC stdio peer for paired cross-repository MATLAB navigation and mutation planning v11
  * (`matlab/definitionWithStatus`, `matlab/referencesWithStatus`, `matlab/resolveImplementations`,
  * `matlab/resolveOutgoingCalls`, `matlab/planMutation` and `matlab/validatePlanFreshness`) verification.
  *
@@ -75,7 +75,7 @@ export interface NavigationStdioFileSpec {
     readonly includeInEligible?: boolean
 }
 
-export type NavigationMutationTrigger = 'resolvePath' | 'indexFile' | 'getMetadata' | 'planMutation'
+export type NavigationMutationTrigger = 'ensurePathReady' | 'resolvePath' | 'indexFile' | 'getMetadata' | 'planMutation'
 
 export type NavigationScriptedMutation = { readonly onRequest?: number } & NavigationMutation
 
@@ -605,8 +605,13 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         }
     } as unknown as WorkspaceIndexer
 
+    let ensurePathReadyCalls = 0
     const pathSynchronizer = {
-        ensurePathReady: async () => pathEpoch,
+        ensurePathReady: async () => {
+            ensurePathReadyCalls += 1
+            applyMatchingMutations('ensurePathReady', ensurePathReadyCalls)
+            return pathEpoch
+        },
         getPathEpoch: () => pathEpoch,
         getSynchronizedWorkingDirectory: async () => currentWorkingDirectory
     } as unknown as PathSynchronizer
@@ -768,7 +773,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
     })
 
     connection.onInitialized(() => {
-        connection.console.log('MVM attach success (synthetic navigation v10 stdio harness peer)')
+        connection.console.log('MVM attach success (synthetic navigation v11 stdio harness peer)')
     })
 
     connection.onHover(params => {

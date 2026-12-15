@@ -388,7 +388,7 @@ export default class SymbolQueryAnalysisSession {
 
         const snapshotDeps = this.createSnapshotDeps()
         const snapshot = captureWorkspaceAnalysisSnapshot(snapshotDeps, {
-            workspaceEpoch: wsState.epoch,
+            workspaceState: wsState,
             classDefFolder
         })
 
@@ -554,7 +554,7 @@ export default class SymbolQueryAnalysisSession {
 
         const snapshotDeps = this.createSnapshotDeps()
         const snapshot = captureWorkspaceAnalysisSnapshot(snapshotDeps, {
-            workspaceEpoch: wsState.epoch
+            workspaceState: wsState
         })
 
         const eligible = collectEligibleWorkspaceKeys(wsState, config, {

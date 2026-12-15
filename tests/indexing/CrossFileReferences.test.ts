@@ -325,6 +325,41 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         }
     }
 
+    for (const isLocal of [false, true]) {
+        const context = isLocal ? 'local variable caller discovery' : 'workspace reference search'
+        it('invalidates an outdated workspace barrier during ' + context, async () => {
+            const h = createHarness()
+            const raw = makeCodeInfo()
+            raw.globalScope.functionScopes.push(makeFn('main', [0, 9, 0, 13], [0, 0, 2, 3], {
+                variableDefinitions: [makeVar(1, 4, 'x')],
+                variableReferences: [makeVar(1, 4, 'x')]
+            }))
+            const uri = h.addFile('file:///repo/main.m', raw, 'function main()\n    x = 1;\nend\n', { open: false })
+            h.resolveMap.set('main', resolved(uri))
+            h.wsState.mutationEpoch = 1
+
+            // A watched file changes after discovery but before reference analysis captures its snapshot.
+            if (isLocal) {
+                h.workspaceIndexer.ensureWorkspaceIndexed = async () => {
+                    const discovered = h.workspaceIndexer.getState()
+                    h.wsState.mutationEpoch = 2
+                    return discovered
+                }
+            } else {
+                h.pathSynchronizer.ensurePathReady = async () => {
+                    h.wsState.mutationEpoch = 2
+                    return h.pathEpoch
+                }
+            }
+
+            const position = isLocal ? Position.create(1, 4) : Position.create(0, 9)
+            const first = await runSingleCrossFileReferencesAttempt(uri, position, h.deps)
+            assert.strictEqual(first.kind, 'invalidated')
+            const second = await runSingleCrossFileReferencesAttempt(uri, position, h.deps)
+            assert.strictEqual(second.kind, 'completed')
+        })
+    }
+
     it('invalidates a prepared closed variable when its file changes during caller discovery', async () => {
         const h = createHarness()
         const indexVariable = (name: string): string => {

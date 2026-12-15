@@ -15,15 +15,49 @@ import NotificationService from '../../../src/notifications/NotificationService'
 import ImplementationProvider from '../../../src/providers/navigation/ImplementationProvider'
 import {
     parseImplementationsV7Params,
-    parseOutgoingParams
+    parseOutgoingParams,
+    parseReferencesV6Params,
+    parseFieldPathUsagesParams,
+    parseStructShapeParams
 } from '../../../src/providers/navigation/MatlabNavigationProtocol'
 import NavigationSupportProvider from '../../../src/providers/navigation/NavigationSupportProvider'
 import PathResolver from '../../../src/providers/navigation/PathResolver'
 import { toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
 
-describe('MatlabNavigationProtocol (v10)', () => {
+describe('MatlabNavigationProtocol (v11)', () => {
     afterEach(() => {
         sinon.restore()
+    })
+
+    it('requires source evidence for every named lookup', () => {
+        const uri = toCanonicalFileUri('/repo/main.m')
+        const selector = { kind: 'namePath', segments: [{ name: 'main' }], matchMode: 'exact' }
+        const source = { uri, lifecycleState: 'open', openVersion: 0, textUtf8Sha256: 'a'.repeat(64) }
+        const references = (params: object) => parseReferencesV6Params({
+            ...params, includeDeclaration: true, includeImports: false
+        })
+        for (const parse of [references, parseImplementationsV7Params, parseOutgoingParams]) {
+            const target = { kind: 'name', source, selector }
+            assert.throws(() => parse({ target: { kind: 'name', uri, selector } }), { code: ErrorCodes.InvalidParams })
+            assert.throws(() => parse({ target: { ...target, uri } }), { code: ErrorCodes.InvalidParams })
+            assert.deepStrictEqual(parse({ target }).target, target)
+        }
+    })
+
+    it('validates field targets and depth before analysis', () => {
+        const uri = toCanonicalFileUri('/repo/main.m')
+        const source = { uri, lifecycleState: 'closed', rawByteSha256: 'b'.repeat(64) }
+        const position = { line: 0, character: 5 }
+        const target = { kind: 'position', source, position }
+        assert.deepStrictEqual(parseFieldPathUsagesParams({ target }), { target })
+        assert.deepStrictEqual(parseStructShapeParams({ target, maxDepth: 8 }), { target, maxDepth: 8 })
+        for (const maxDepth of [undefined, null, 0, 9, 1.5, true, '4']) {
+            assert.throws(() => parseStructShapeParams({ target, maxDepth }), { code: ErrorCodes.InvalidParams })
+        }
+        for (const input of [{ textDocument: { uri }, position }, { target: { ...target, uri } }, { target: { kind: 'script', source } }]) {
+            assert.throws(() => parseFieldPathUsagesParams(input), { code: ErrorCodes.InvalidParams })
+            assert.throws(() => parseStructShapeParams({ ...input, maxDepth: 4 }), { code: ErrorCodes.InvalidParams })
+        }
     })
 
     it('rejects the former unbound textDocument/position request shape on matlab/definitionWithStatus', async () => {
@@ -133,7 +167,7 @@ describe('MatlabNavigationProtocol (v10)', () => {
             {
                 target: {
                     kind: 'name',
-                    uri,
+                    source: { uri, lifecycleState: 'closed', rawByteSha256: 'a'.repeat(64) },
                     selector: { kind: 'namePath', segments: [{ name: 'Base' }], matchMode: 'exact' }
                 },
                 extra: true
@@ -155,7 +189,7 @@ describe('MatlabNavigationProtocol (v10)', () => {
             {
                 target: {
                     kind: 'name',
-                    uri,
+                    source: { uri, lifecycleState: 'closed', rawByteSha256: 'a'.repeat(64) },
                     selector: { kind: 'namePath', segments: [], matchMode: 'exact' }
                 }
             }
@@ -184,26 +218,26 @@ describe('MatlabNavigationProtocol (v10)', () => {
         const validNamed = parseImplementationsV7Params({
             target: {
                 kind: 'name',
-                uri,
+                source: { uri, lifecycleState: 'closed', rawByteSha256: 'a'.repeat(64) },
                 selector: { kind: 'namePath', segments: [{ name: 'Base' }, { name: 'run' }], matchMode: 'exact' }
             }
         })
         assert.strictEqual(validNamed.target.kind, 'name')
     })
 
-    it('parses valid v8 matlab/resolveOutgoingCalls targets and rejects malformed or legacy payloads', () => {
+    it('parses valid matlab/resolveOutgoingCalls targets and rejects malformed or legacy payloads', () => {
         const uri = toCanonicalFileUri('/repo/caller.m')
         const sha = 'a'.repeat(64)
 
         const validNamed = parseOutgoingParams({
             target: {
                 kind: 'name',
-                uri,
+                source: { uri, lifecycleState: 'closed', rawByteSha256: 'a'.repeat(64) },
                 selector: { kind: 'namePath', segments: [{ name: 'mainFn' }], matchMode: 'exact' }
             }
         })
         assert.strictEqual(validNamed.target.kind, 'name')
-        assert.strictEqual(validNamed.target.uri, uri)
+        assert.strictEqual(validNamed.target.source.uri, uri)
 
         const validScriptClosed = parseOutgoingParams({
             target: {

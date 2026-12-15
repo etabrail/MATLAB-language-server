@@ -26,7 +26,7 @@ import FileInfoIndex, {
     TrackedFileInfoView
 } from '../../indexing/FileInfoIndex'
 import { PrepareDefinitionSessionOptions } from '../../indexing/MatlabDefinitionResolver'
-import MatlabNavigationSession, { NavigationSessionDependencies } from '../../indexing/MatlabNavigationSession'
+import MatlabNavigationSession, { BoundAnalysisOptions, NavigationSessionDependencies } from '../../indexing/MatlabNavigationSession'
 import {
     DefinitionV6Result,
     parseDefinitionV6Params
@@ -1020,16 +1020,17 @@ class DefinitionProvider {
     }
 
     /**
-     * Handles custom `matlab/definitionWithStatus` (protocol v6) requests with exact
+     * Handles custom `matlab/definitionWithStatus` requests with exact
      * bound source evidence, source-backed navigation entities, and a bounded 2-attempt
      * server consistency budget.
      */
     async handleDefinitionWithStatusRequest (
         rawParams: unknown,
-        documentManager: TextDocuments<TextDocument>
+        documentManager: TextDocuments<TextDocument>,
+        options?: BoundAnalysisOptions
     ): Promise<DefinitionV6Result> {
         const params = parseDefinitionV6Params(rawParams)
-        return await this.navigationSession.resolveDefinitionV6(params, documentManager)
+        return await this.navigationSession.resolveDefinitionV6(params, documentManager, options)
     }
 
     /**

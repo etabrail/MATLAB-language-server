@@ -34,7 +34,7 @@ import {
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../utils/CanonicalUriUtils'
-import type { MutationTarget } from '../providers/navigation/MatlabNavigationProtocol'
+import type { BoundSymbolTarget } from '../providers/navigation/MatlabNavigationProtocol'
 
 export type MutationOperationKind = 'safe_delete' | 'rename'
 
@@ -118,7 +118,7 @@ interface PlanOpenFileRecord {
 interface StoredMutationPlan {
     readonly planId: string
     readonly operation: MutationOperationKind
-    readonly target: MutationTarget
+    readonly target: BoundSymbolTarget
     readonly newName?: string
     readonly editDigest: string
     readonly allowedWorkspaceRoots: readonly string[]
@@ -141,7 +141,7 @@ interface StoredMutationPlan {
 
 export interface CreateMutationPlanInput {
     readonly operation: MutationOperationKind
-    readonly target: MutationTarget
+    readonly target: BoundSymbolTarget
     readonly newName?: string
     readonly workspaceEdit: WorkspaceEdit
     readonly snapshot: WorkspaceAnalysisSnapshot

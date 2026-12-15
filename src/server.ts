@@ -2,6 +2,7 @@
 
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import {
+    CancellationToken,
     DidChangeWatchedFilesNotification,
     DidChangeWatchedFilesRegistrationOptions,
     InitializeParams,
@@ -26,7 +27,8 @@ import LintingSupportProvider from './providers/linting/LintingSupportProvider'
 import ExecuteCommandProvider, { MatlabLSCommands } from './providers/lspCommands/ExecuteCommandProvider'
 import NavigationSupportProvider from './providers/navigation/NavigationSupportProvider'
 import ImplementationProvider from './providers/navigation/ImplementationProvider'
-import FieldPathProvider, { FieldPathUsagesParams, StructShapeParams } from './providers/navigation/FieldPathProvider'
+import MatlabNavigationSession, { BoundAnalysisOptions } from './indexing/MatlabNavigationSession'
+import FieldPathProvider from './providers/navigation/FieldPathProvider'
 import WorkspaceSymbolProvider from './providers/navigation/WorkspaceSymbolProvider'
 import { SymbolQueryParams } from './indexing/MatlabSymbolCatalog'
 import MutationPlanningSession from './refactoring/MutationPlanningSession'
@@ -153,16 +155,6 @@ export async function startServer (): Promise<void> {
         externalClassMetadataProvider,
         renameEnvironmentService
     )
-    const fieldPathProvider = new FieldPathProvider({
-        matlabLifecycleManager,
-        fileInfoIndex,
-        documentIndexer,
-        pathResolver,
-        workspaceIndexer,
-        pathSynchronizer,
-        externalMetadataProvider: externalClassMetadataProvider,
-        renameEnvProvider: renameEnvironmentService
-    })
     const workspaceSymbolProvider = new WorkspaceSymbolProvider({
         matlabLifecycleManager,
         fileInfoIndex,
@@ -184,7 +176,7 @@ export async function startServer (): Promise<void> {
         externalMetadataProvider: externalClassMetadataProvider,
         renameEnvProvider: renameEnvironmentService
     })
-    const mutationDeps = {
+    const analysisDeps = {
         matlabLifecycleManager,
         fileInfoIndex,
         indexer,
@@ -192,19 +184,23 @@ export async function startServer (): Promise<void> {
         pathResolver,
         workspaceIndexer,
         pathSynchronizer,
-        mutationPlanManager,
         externalMetadataProvider: externalClassMetadataProvider,
         renameEnvProvider: renameEnvironmentService
     }
+    const fieldPathProvider = new FieldPathProvider({
+        ...analysisDeps,
+        navigation: new MatlabNavigationSession(analysisDeps)
+    })
+    const mutationDeps = { ...analysisDeps, mutationPlanManager }
     const safeDeleteProvider = new SafeDeleteProvider(mutationDeps)
     let supportsHierarchicalDocumentSymbols = false
     let supportsPullDiagnostics = false
     const analysisProtocol = new MatlabAnalysisProtocolSession()
 
-    function registerAnalysisRequest<P, R> (method: string, handler: (params: P) => Promise<R> | R): void {
-        connection.onRequest(method, async (params: P): Promise<R> => {
+    function registerAnalysisRequest<P, R> (method: string, handler: (params: P, options: BoundAnalysisOptions) => Promise<R> | R): void {
+        connection.onRequest(method, async (params: P, cancellationToken: CancellationToken): Promise<R> => {
             analysisProtocol.requireAccepted(method)
-            return await handler(params)
+            return await handler(params, { cancellationToken })
         })
     }
     const renameSymbolProvider = new RenameSymbolProvider(
@@ -608,36 +604,36 @@ export async function startServer (): Promise<void> {
         return await navigationSupportProvider.handleDefinitionRequest(params, documentManager)
     })
 
-    registerAnalysisRequest('matlab/definitionWithStatus', async (params: unknown) => {
-        return await navigationSupportProvider.handleDefinitionWithStatusRequest(params, documentManager)
+    registerAnalysisRequest('matlab/definitionWithStatus', async (params: unknown, options) => {
+        return await navigationSupportProvider.handleDefinitionWithStatusRequest(params, documentManager, options)
     })
 
     connection.onImplementation(async params => {
         return await implementationProvider.handleImplementationRequest(params, documentManager)
     })
 
-    registerAnalysisRequest('matlab/resolveImplementations', async (params: unknown) => {
-        return await implementationProvider.handleResolveImplementationsRequest(params, documentManager)
+    registerAnalysisRequest('matlab/resolveImplementations', async (params: unknown, options) => {
+        return await implementationProvider.handleResolveImplementationsRequest(params, documentManager, options)
     })
 
     connection.onReferences(async params => {
         return await navigationSupportProvider.handleReferencesRequest(params, documentManager)
     })
 
-    registerAnalysisRequest('matlab/referencesWithStatus', async (params: unknown) => {
-        return await navigationSupportProvider.handleReferencesWithStatusRequest(params, documentManager)
+    registerAnalysisRequest('matlab/referencesWithStatus', async (params: unknown, options) => {
+        return await navigationSupportProvider.handleReferencesWithStatusRequest(params, documentManager, options)
     })
 
-    registerAnalysisRequest('matlab/fieldPathUsagesWithStatus', async (params: FieldPathUsagesParams) => {
-        return await fieldPathProvider.handleFieldPathUsagesWithStatusRequest(params, documentManager)
+    registerAnalysisRequest('matlab/fieldPathUsagesWithStatus', async (params: unknown, options) => {
+        return await fieldPathProvider.handleFieldPathUsagesWithStatusRequest(params, documentManager, options)
     })
 
-    registerAnalysisRequest('matlab/structShapeWithStatus', async (params: StructShapeParams) => {
-        return await fieldPathProvider.handleStructShapeWithStatusRequest(params, documentManager)
+    registerAnalysisRequest('matlab/structShapeWithStatus', async (params: unknown, options) => {
+        return await fieldPathProvider.handleStructShapeWithStatusRequest(params, documentManager, options)
     })
 
-    registerAnalysisRequest('matlab/resolveOutgoingCalls', async (params: unknown) => {
-        return await navigationSupportProvider.handleResolveOutgoingCallsRequest(params, documentManager)
+    registerAnalysisRequest('matlab/resolveOutgoingCalls', async (params: unknown, options) => {
+        return await navigationSupportProvider.handleResolveOutgoingCallsRequest(params, documentManager, options)
     })
 
     connection.onDocumentSymbol(async params => {
@@ -669,8 +665,8 @@ export async function startServer (): Promise<void> {
     const mutationSession = new MutationPlanningSession(
         mutationDeps, renameSymbolProvider, safeDeleteProvider, mutationPlanManager
     )
-    registerAnalysisRequest('matlab/planMutation', async (params: unknown) => {
-        return await mutationSession.plan(params, documentManager)
+    registerAnalysisRequest('matlab/planMutation', async (params: unknown, options) => {
+        return await mutationSession.plan(params, documentManager, options)
     })
 
     registerAnalysisRequest('matlab/validatePlanFreshness', async (params: ValidatePlanFreshnessParams) => {

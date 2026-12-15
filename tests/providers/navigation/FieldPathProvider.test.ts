@@ -3,8 +3,8 @@
 import assert from 'assert'
 import sinon from 'sinon'
 import {
+    ErrorCodes,
     LSPErrorCodes,
-    Position,
     ResponseError
 } from 'vscode-languageserver'
 import { toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
@@ -19,12 +19,37 @@ describe('FieldPathProvider (Wave 9a)', () => {
         sinon.restore()
     })
 
+    it('refreshes producers after a watched helper changes during path synchronization', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const uri = h.addFile('/repo/consumer.m', 'function out = consumer()\ncfg = makeConfig();\nout = cfg.value;\nend')
+        const helper = h.addFile('/repo/makeConfig.m', 'function cfg = makeConfig()\ncfg = struct();\ncfg.value = 10;\nend', { openInEditor: false })
+        h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+
+        // A watcher invalidates the old parse before its asynchronous disk read can finish.
+        h.setOnEnsurePathReady(attempt => {
+            if (attempt !== 1) return
+            h.fileInfoIndex.invalidateForDiskMutation(helper)
+            h.setWorkspaceState({ mutationEpoch: attempt + 1 })
+        })
+        h.setOnEnsureWorkspaceIndexed((attempt, state) => {
+            if (attempt === 2) h.commitClosedFile(helper, 'function cfg = makeConfig()\ncfg = struct();\ncfg.value = 20;\nend')
+            return state
+        })
+
+        const result = await h.provider.handleFieldPathUsagesWithStatusRequest(
+            { target: h.target(uri, 2, 10) }, h.documentManager
+        )
+        assert.strictEqual(result.status, 'complete')
+        assert.deepStrictEqual(result.producers.items.map(item => item.expression), ['cfg.value = 20'])
+        assert.strictEqual(h.ensureWorkspaceIndexedStub.callCount, 2)
+    })
+
     it('throws RequestFailed when MATLAB is unavailable and returns unsupported when indexWorkspace=false or wsState=idle', async () => {
         const h1 = createFieldAnalysisProviderHarness({ matlabAvailable: false })
         const u1 = h1.addFile('/repo/a.m', 'function a()\ns.x = 1;\nend')
         await assert.rejects(
             async () => await h1.provider.handleFieldPathUsagesWithStatusRequest(
-                { textDocument: { uri: u1 }, position: Position.create(1, 2) },
+                { target: h1.target(u1, 1, 2) },
                 h1.documentManager
             ),
             (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.RequestFailed
@@ -34,7 +59,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         const h2 = createFieldAnalysisProviderHarness({ indexWorkspace: false })
         const u2 = h2.addFile('/repo/a.m', 'function a()\ns.x = 1;\nend')
         const r2 = await h2.provider.handleFieldPathUsagesWithStatusRequest(
-            { textDocument: { uri: u2 }, position: Position.create(1, 2) },
+            { target: h2.target(u2, 1, 2) },
             h2.documentManager
         )
         assert.strictEqual(r2.status, 'unsupported')
@@ -43,10 +68,21 @@ describe('FieldPathProvider (Wave 9a)', () => {
         const h3 = createFieldAnalysisProviderHarness({ wsState: { state: 'idle' } })
         const u3 = h3.addFile('/repo/a.m', 'function a()\ns.x = 1;\nend')
         const r3 = await h3.provider.handleFieldPathUsagesWithStatusRequest(
-            { textDocument: { uri: u3 }, position: Position.create(1, 2) },
+            { target: h3.target(u3, 1, 2) },
             h3.documentManager
         )
         assert.strictEqual(r3.status, 'unsupported')
+    })
+
+    it('propagates workspace cancellation without retrying field analysis', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const uri = h.addFile('/repo/a.m', 'function a()\ns.x = 1;\nend')
+        const cancelled = new ResponseError(LSPErrorCodes.RequestCancelled, 'Indexing cancelled')
+        h.ensureWorkspaceIndexedStub.rejects(cancelled)
+        await assert.rejects(h.provider.handleFieldPathUsagesWithStatusRequest(
+            { target: h.target(uri, 1, 2) }, h.documentManager
+        ), (error: unknown) => error === cancelled)
+        assert.strictEqual(h.ensureWorkspaceIndexedStub.callCount, 1)
     })
 
     it('flushes all open docs, throws on failed workspace indexing or repeated snapshot mutation, and downgrades all categories on failedFiles/missingReleaseEnv', async () => {
@@ -54,7 +90,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         const uFail = hFail.addFile('/repo/a.m', 'function a()\ns.x = 1;\nend')
         await assert.rejects(
             async () => await hFail.provider.handleFieldPathUsagesWithStatusRequest(
-                { textDocument: { uri: uFail }, position: Position.create(1, 2) },
+                { target: hFail.target(uFail, 1, 2) },
                 hFail.documentManager
             ),
             /disk error/
@@ -68,7 +104,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         hMut.setOnGetPathEpoch(() => hMut.bumpPathEpoch())
         await assert.rejects(
             async () => await hMut.provider.handleFieldPathUsagesWithStatusRequest(
-                { textDocument: { uri: uMut }, position: Position.create(3, 6) },
+                { target: hMut.target(uMut, 3, 6) },
                 hMut.documentManager
             ),
             (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
@@ -82,7 +118,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         })
         const uPart = hPartial.addFile('/repo/a.m', 'function a()\ns = struct();\ns.x = 1;\nv = s.x;\nend')
         const rPart = await hPartial.provider.handleFieldPathUsagesWithStatusRequest(
-            { textDocument: { uri: uPart }, position: Position.create(3, 6) },
+            { target: hPartial.target(uPart, 3, 6) },
             hPartial.documentManager
         )
         assert.strictEqual(rPart.status, 'partial')
@@ -104,7 +140,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         })
         const uDisc = hDisc.addFile('/repo/a.m', 'function a()\ns = struct();\ns.x = 1;\nv = s.x;\nend')
         const rDisc = await hDisc.provider.handleFieldPathUsagesWithStatusRequest(
-            { textDocument: { uri: uDisc }, position: Position.create(3, 6) },
+            { target: hDisc.target(uDisc, 3, 6) },
             hDisc.documentManager
         )
         assert.strictEqual(rDisc.status, 'partial')
@@ -126,7 +162,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         hRetry.setOnGetPathEpoch(() => 2)
 
         const rRetry = await hRetry.provider.handleFieldPathUsagesWithStatusRequest(
-            { textDocument: { uri: uRetry }, position: Position.create(3, 6) },
+            { target: hRetry.target(uRetry, 3, 6) },
             hRetry.documentManager
         )
         assert.strictEqual(rRetry.status, 'complete')
@@ -166,7 +202,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         )
 
         const stableRes = await hStable.provider.handleFieldPathUsagesWithStatusRequest(
-            { textDocument: { uri: consumerUri }, position: Position.create(2, 10) },
+            { target: hStable.target(consumerUri, 2, 10) },
             hStable.documentManager
         )
         assert.strictEqual(stableRes.status, 'complete')
@@ -199,7 +235,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         })
 
         const retryRes = await hRetry.provider.handleFieldPathUsagesWithStatusRequest(
-            { textDocument: { uri: retryConsumerUri }, position: Position.create(2, 10) },
+            { target: hRetry.target(retryConsumerUri, 2, 10) },
             hRetry.documentManager
         )
         assert.strictEqual(retryRes.status, 'complete')
@@ -214,6 +250,36 @@ describe('FieldPathProvider (Wave 9a)', () => {
             !retryRes.producers.items.some(item => item.uri === retryHelperUri && item.range.start.line === 3),
             'Expected stale v1 producer line to be replaced'
         )
+    })
+
+    it('rejects an unbound field request before connecting to MATLAB', async () => {
+        const h = createFieldAnalysisProviderHarness({ matlabAvailable: false })
+        await assert.rejects(
+            h.provider.handleFieldPathUsagesWithStatusRequest({
+                textDocument: { uri: toCanonicalFileUri('/repo/a.m') },
+                position: { line: 1, character: 2 }
+            }, h.documentManager),
+            (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InvalidParams
+        )
+    })
+
+    it('rejects a changed target during path synchronization without retrying', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const original = 'function cfg = f()\ncfg = struct();\ncfg.oldKey = 1;\nout = cfg.oldKey;\nend'
+        const uri = h.addFile('/repo/f.m', original)
+        h.setOnEnsurePathReady(attempt => {
+            if (attempt === 1) {
+                h.updateOpenDocument(uri, original.replace(/oldKey/g, 'newKey'), 2)
+            }
+        })
+
+        await assert.rejects(
+            h.provider.handleFieldPathUsagesWithStatusRequest({
+                target: h.target(uri, 3, 11)
+            }, h.documentManager),
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+        )
+        assert.strictEqual(h.ensurePathReadyStub.callCount, 1)
     })
 
     it('keeps attempt budgets independent for interleaved requests using deferred readiness boundaries', async () => {
@@ -249,11 +315,11 @@ describe('FieldPathProvider (Wave 9a)', () => {
         })
 
         const p1 = h.provider.handleFieldPathUsagesWithStatusRequest(
-            { textDocument: { uri: uriA }, position: Position.create(3, 6) },
+            { target: h.target(uriA, 3, 6) },
             h.documentManager
         )
         const p2 = h.provider.handleFieldPathUsagesWithStatusRequest(
-            { textDocument: { uri: uriB }, position: Position.create(3, 6) },
+            { target: h.target(uriB, 3, 6) },
             h.documentManager
         )
 

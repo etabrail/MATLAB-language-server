@@ -3,6 +3,7 @@
 import * as crypto from 'crypto'
 import * as fs from 'fs/promises'
 import {
+    CancellationToken,
     ErrorCodes,
     Location,
     LSPErrorCodes,
@@ -71,6 +72,8 @@ import {
 import PathResolver from '../providers/navigation/PathResolver'
 import {
     BoundPositionTarget,
+    BoundScriptTarget,
+    BoundSymbolTarget,
     createTargetSelectionError,
     DefinitionV6Params,
     DefinitionV6Result,
@@ -78,7 +81,6 @@ import {
     ImplementationsV7Result,
     ImplementationTargetV7,
     NamedNavigationSelector,
-    NamedReferenceTarget,
     NavigationSourceRecord,
     OutgoingParams,
     OutgoingResult,
@@ -406,7 +408,7 @@ export class NavigationReadTracker implements TrackedFileInfoView {
     }
 }
 
-export class BoundInputStaleError extends Error {
+class BoundInputStaleError extends Error {
     constructor (message: string) {
         super(message)
         this.name = 'BoundInputStaleError'
@@ -420,28 +422,187 @@ export class ConsistencyInvalidatedError extends Error {
     }
 }
 
-/**
- * Owns v7 source-bound navigation sessions, targeted dependency tracking, committed-source
- * verification, entity/source closure construction, and the single 2-attempt server budget.
- */
-export default class MatlabNavigationSession {
+class UnverifiedResultError extends Error {}
+
+class SourcePreparationError extends Error {
+    constructor (readonly code: number, message: string) {
+        super(message)
+    }
+}
+
+interface PreparedSource {
+    readonly canonicalUri: string
+    readonly openDoc: TextDocument | null
+    readonly entry: Readonly<FileIndexEntry>
+    readonly syncedClassFolders: string[]
+}
+
+interface TrackedSource {
+    readonly pathEpoch: number
+    readonly tracker: NavigationReadTracker
+    readonly entry: Readonly<FileIndexEntry>
+}
+
+/** Keep the original editor lifecycle across preparation, analysis and the single dependency retry. */
+class BoundSourceGuard {
+    private readonly source: NavigationSourceRecord
+    private readonly canonicalUri: string
+    private readonly lastClosedGeneration?: number
+    private generation?: number
     private readonly readDiskBytes: (fsPath: string) => Promise<Buffer>
+    private initialSessionRevision: string | null = null
+    private readonly validators: Array<() => void> = []
+    private readonly cleanup: Array<() => void> = []
+    private tracker?: NavigationReadTracker
 
     constructor (
         private readonly deps: NavigationSessionDependencies,
-        private readonly definitionProvider?: DefinitionProvider
+        private readonly target: BoundSymbolTarget | BoundScriptTarget,
+        private readonly documents: TextDocuments<TextDocument>,
+        private readonly cancellationToken?: CancellationToken
     ) {
-        this.readDiskBytes = deps.readDiskBytes ?? (async (fsPath: string) => await fs.readFile(fsPath))
+        this.source = target.source
+        this.canonicalUri = toCanonicalFileUri(this.source.uri)
+        const initial = deps.fileInfoIndex.getEntry(this.canonicalUri)
+        this.lastClosedGeneration = initial?.lastClosedGeneration
+        // Pin a matching disk entry immediately. A missing or stale cache still needs its first refresh.
+        if (initial != null && (initial.lifecycleState === 'open' ||
+            (this.source.lifecycleState === 'closed' && initial.status === 'ok' && initial.rawByteSha256 === this.source.rawByteSha256))) {
+            this.generation = initial.generation
+        }
+        this.readDiskBytes = deps.readDiskBytes ?? (async fsPath => await fs.readFile(fsPath))
     }
 
-    /**
-     * Verifies that the current live source state (open buffer or on-disk raw bytes)
-     * matches the exact bound `source` record without opening closed files.
-     */
-    async verifyBoundSourceMatchesCurrent (
-        source: NavigationSourceRecord,
-        documentManager: TextDocuments<TextDocument>
-    ): Promise<TextDocument | null> {
+    beginSession (): void {
+        this.initialSessionRevision = this.deps.matlabLifecycleManager.getEstablishedSessionRevision?.() ?? null
+    }
+
+    private throwIfCancelled (): void {
+        if (this.cancellationToken?.isCancellationRequested === true) {
+            throw new ResponseError(LSPErrorCodes.RequestCancelled, 'MATLAB analysis cancelled.')
+        }
+    }
+
+    private assertCurrent (): void {
+        this.throwIfCancelled()
+        const entry = this.deps.fileInfoIndex.getEntry(this.canonicalUri)
+        if (entry?.lastClosedGeneration !== this.lastClosedGeneration ||
+            (this.generation != null && entry?.generation !== this.generation) ||
+            (entry != null && entry.lifecycleState !== this.source.lifecycleState)) {
+            throw new BoundInputStaleError('Bound document underwent a lifecycle transition: ' + this.canonicalUri)
+        }
+    }
+
+    onValidate (validate: () => void): void {
+        this.validators.push(validate)
+    }
+
+    onDiscard (discard: () => void): void {
+        this.cleanup.push(discard)
+    }
+
+    async run<T> (execute: (guard: BoundAnalysisAttempt) => Promise<T>): Promise<T> {
+        for (let attempt = 1; ; attempt++) {
+            this.validators.length = 0
+            this.cleanup.length = 0
+            this.tracker = undefined
+            try {
+                this.assertCurrent()
+                this.beginSession()
+                return await this.executeAttempt(execute)
+            } catch (error) {
+                for (const discard of this.cleanup) discard()
+                if (error instanceof ConsistencyInvalidatedError && attempt < MAX_CONSISTENCY_ATTEMPTS) continue
+                if (error instanceof BoundInputStaleError || error instanceof ConsistencyInvalidatedError) {
+                    throw new ResponseError(LSPErrorCodes.ContentModified, error.message)
+                }
+                if (error instanceof UnverifiedResultError) throw new ResponseError(LSPErrorCodes.RequestFailed, error.message)
+                if (error instanceof SourcePreparationError) throw new ResponseError(error.code, error.message)
+                throw error
+            }
+        }
+    }
+
+    private async executeAttempt<T> (execute: (guard: BoundAnalysisAttempt) => Promise<T>): Promise<T> {
+        let outcome: { result: T } | { error: unknown }
+        try {
+            outcome = { result: await execute(this) }
+        } catch (error) {
+            // Recheck source-dependent failures only. Cancellation and unrelated errors must pass through.
+            const reason = error instanceof ResponseError && error.code === LSPErrorCodes.RequestFailed
+                ? error.data?.reason
+                : undefined
+            if (!(error instanceof UnverifiedResultError || error instanceof SourcePreparationError ||
+                error instanceof ConsistencyInvalidatedError) &&
+                reason !== 'target_not_found' && reason !== 'target_ambiguous' && reason !== 'target_incomplete') {
+                throw error
+            }
+            outcome = { error }
+        }
+
+        // A stale source takes precedence over a dependency change, even on early exits.
+        await this.verifyLiveSource()
+        this.assertCurrent()
+        const check = this.tracker?.checkConsistency()
+        if (check != null && !check.consistent && check.kind === 'bound_input') {
+            throw new BoundInputStaleError(check.reason)
+        }
+        if (check != null && !check.consistent) throw new ConsistencyInvalidatedError(check.reason)
+        for (const validate of this.validators) validate()
+        if ('error' in outcome) throw outcome.error
+        return outcome.result
+    }
+
+    async prepare (): Promise<PreparedSource> {
+        const canonicalUri = this.canonicalUri
+        const openDoc = await this.verifyLiveSource()
+        this.assertCurrent()
+        try {
+            const syncedClassFolders = await this.prepareBoundIndex(canonicalUri, this.source, openDoc, this.documents)
+            await this.verifyLiveSource()
+            this.assertCurrent()
+            const entry = this.deps.fileInfoIndex.getEntry(canonicalUri)
+            this.verifyCommittedEntryMatchesBoundSource(entry, this.source)
+            this.generation = entry.generation
+            return { canonicalUri, openDoc, entry, syncedClassFolders }
+        } catch (error) {
+            if (this.target.kind === 'name' && error instanceof SourcePreparationError) {
+                throw createTargetSelectionError('target_incomplete', 'Cannot establish a unique target in ' + canonicalUri + '.', {
+                    failedFiles: [{ uri: canonicalUri, reason: error.message }]
+                })
+            }
+            throw error
+        }
+    }
+
+    async track (): Promise<TrackedSource> {
+        const { fileInfoIndex, pathSynchronizer, pathResolver, matlabLifecycleManager } = this.deps
+        this.throwIfCancelled()
+        let pathEpoch: number
+        try {
+            pathEpoch = await pathSynchronizer?.ensurePathReady?.() ?? pathSynchronizer?.getPathEpoch() ?? 0
+        } catch (error) {
+            if (error instanceof ResponseError) throw error
+            throw new ResponseError(ErrorCodes.InternalError, 'MATLAB path synchronization failed: ' + String(error))
+        }
+        // A disk write during path synchronization can precede its file watcher event.
+        await this.verifyLiveSource()
+        this.assertCurrent()
+        const tracker = new NavigationReadTracker(
+            fileInfoIndex, pathSynchronizer, pathResolver, matlabLifecycleManager,
+            pathEpoch, pathResolver.getCacheEpoch?.() ?? 0, this.initialSessionRevision,
+            canonicalFileKey(this.canonicalUri)
+        )
+        this.tracker = tracker
+        const entry = tracker.getEntry(this.canonicalUri)
+        this.verifyCommittedEntryMatchesBoundSource(entry, this.source)
+        return { pathEpoch, tracker, entry }
+    }
+
+    private async verifyLiveSource (): Promise<TextDocument | null> {
+        this.throwIfCancelled()
+        const source = this.source
+        const documentManager = this.documents
         const canonicalUri = toCanonicalFileUri(source.uri)
         const openDoc = findOpenDocumentByUri(documentManager, canonicalUri)
 
@@ -495,14 +656,14 @@ export default class MatlabNavigationSession {
     /**
      * Verifies that the committed `FileIndexEntry` describes the exact bound `source` record.
      */
-    verifyCommittedEntryMatchesBoundSource (
+    private verifyCommittedEntryMatchesBoundSource (
         entry: Readonly<FileIndexEntry> | undefined,
         source: NavigationSourceRecord
     ): asserts entry is Readonly<FileIndexEntry> {
         const canonicalUri = toCanonicalFileUri(source.uri)
         if (entry == null || entry.status !== 'ok' || entry.codeInfo == null || entry.normalizedSourceText == null) {
             if (entry?.status === 'error') {
-                throw new ResponseError(
+                throw new SourcePreparationError(
                     ErrorCodes.InternalError,
                     entry.errorInfo ?? `Failed to index target file "${canonicalUri}".`
                 )
@@ -510,12 +671,12 @@ export default class MatlabNavigationSession {
             const detail = entry?.status === 'skippedSizeLimit'
                 ? `Target file exceeds MATLAB.maxFileSizeForAnalysis: ${canonicalUri}`
                 : (entry?.errorInfo ?? `Target file "${canonicalUri}" lacks committed parse evidence.`)
-            throw new ResponseError(LSPErrorCodes.RequestFailed, detail)
+            throw new SourcePreparationError(LSPErrorCodes.RequestFailed, detail)
         }
 
         const record = buildNavigationSourceRecord(entry)
         if (record == null) {
-            throw new ResponseError(
+            throw new SourcePreparationError(
                 LSPErrorCodes.RequestFailed,
                 `Target file "${canonicalUri}" lacks valid committed source evidence.`
             )
@@ -544,50 +705,6 @@ export default class MatlabNavigationSession {
         }
     }
 
-    /**
-     * Prepares a bound source record using its actual open or closed lifecycle (never opening closed files),
-     * and guarantees both current source and committed parse match the bound source record.
-     */
-    async prepareBoundSource (
-        source: NavigationSourceRecord,
-        documentManager: TextDocuments<TextDocument>
-    ): Promise<{ canonicalUri: string, openDoc: TextDocument | null, entry: Readonly<FileIndexEntry>, syncedClassFolders: string[] }> {
-        const canonicalUri = toCanonicalFileUri(source.uri)
-
-        // Snapshot scalars before the first await. The index updates its entries in place.
-        const initialEntry = this.deps.fileInfoIndex.getEntry(canonicalUri)
-        const initialOpenGeneration = initialEntry?.lifecycleState === 'open' ? initialEntry.generation : undefined
-        const lastClosedGeneration = initialEntry?.lastClosedGeneration
-        const openDoc = await this.verifyBoundSourceMatchesCurrent(source, documentManager)
-
-        const recheckSource = async (): Promise<Readonly<FileIndexEntry> | undefined> => {
-            await this.verifyBoundSourceMatchesCurrent(source, documentManager)
-            const current = this.deps.fileInfoIndex.getEntry(canonicalUri)
-            if (
-                current?.lastClosedGeneration !== lastClosedGeneration ||
-                (initialOpenGeneration != null && current?.generation !== initialOpenGeneration)
-            ) {
-                throw new BoundInputStaleError(
-                    `Bound document "${canonicalUri}" underwent a lifecycle transition during preparation.`
-                )
-            }
-            return current
-        }
-
-        let syncedClassFolders: string[]
-        try {
-            syncedClassFolders = await this.prepareBoundIndex(canonicalUri, source, openDoc, documentManager)
-        } catch (error) {
-            // A close or deletion can make parsing fail. Report stale input before an indexing error.
-            await recheckSource()
-            throw error
-        }
-
-        const entry = await recheckSource()
-        this.verifyCommittedEntryMatchesBoundSource(entry, source)
-        return { canonicalUri, openDoc, entry, syncedClassFolders }
-    }
-
     private async prepareBoundIndex (
         canonicalUri: string,
         source: NavigationSourceRecord,
@@ -610,12 +727,12 @@ export default class MatlabNavigationSession {
             if (!flushed) {
                 const entryAfter = this.deps.fileInfoIndex.getEntry(canonicalUri)
                 if (entryAfter?.status === 'skippedSizeLimit') {
-                    throw new ResponseError(
+                    throw new SourcePreparationError(
                         LSPErrorCodes.RequestFailed,
                         `Target file exceeds MATLAB.maxFileSizeForAnalysis: ${canonicalUri}`
                     )
                 }
-                throw new ResponseError(
+                throw new SourcePreparationError(
                     ErrorCodes.InternalError,
                     entryAfter?.errorInfo ?? `Failed to index bound open document "${canonicalUri}".`
                 )
@@ -637,13 +754,13 @@ export default class MatlabNavigationSession {
                         )
                     }
                     if (idxRes.status === 'skippedSizeLimit') {
-                        throw new ResponseError(
+                        throw new SourcePreparationError(
                             LSPErrorCodes.RequestFailed,
                             `Target file exceeds MATLAB.maxFileSizeForAnalysis: ${canonicalUri}`
                         )
                     }
                     if (idxRes.status !== 'ok') {
-                        throw new ResponseError(
+                        throw new SourcePreparationError(
                             ErrorCodes.InternalError,
                             `Failed to index bound closed file "${canonicalUri}" (status: ${idxRes.status}).`
                         )
@@ -685,100 +802,59 @@ export default class MatlabNavigationSession {
 
         return syncedClassFolders
     }
+}
 
-    /**
-     * Prepares a bound input target using its actual open or closed lifecycle (never opening closed files),
-     * and guarantees both current source and committed parse match the bound source record.
-     */
-    async prepareBoundTarget (
-        target: BoundPositionTarget,
-        documentManager: TextDocuments<TextDocument>
-    ): Promise<{ canonicalUri: string, openDoc: TextDocument | null, entry: Readonly<FileIndexEntry>, syncedClassFolders: string[] }> {
-        return await this.prepareBoundSource(target.source, documentManager)
+export interface BoundAnalysisOptions {
+    readonly cancellationToken?: CancellationToken
+    readonly onAttempt?: () => void
+}
+
+export type BoundAnalysisAttempt = Pick<BoundSourceGuard, 'beginSession' | 'prepare' | 'track' | 'onValidate' | 'onDiscard'>
+
+export default class MatlabNavigationSession {
+    constructor (
+        private readonly deps: NavigationSessionDependencies,
+        private readonly definitionProvider?: DefinitionProvider
+    ) {}
+
+    /** Keep one target revision while retrying changes to its dependencies. */
+    async runBoundAnalysis<T> (
+        target: BoundSymbolTarget | BoundScriptTarget,
+        documents: TextDocuments<TextDocument>,
+        options: BoundAnalysisOptions | undefined,
+        execute: (attempt: BoundAnalysisAttempt) => Promise<T>
+    ): Promise<T> {
+        return await new BoundSourceGuard(this.deps, target, documents, options?.cancellationToken).run(execute)
     }
 
-    /**
-     * Executes `matlab/definitionWithStatus` (v6) with exact bound-input enforcement,
-     * targeted semantic read tracking, and at most two server attempts.
-     */
-    async resolveDefinitionV6 (
-        params: DefinitionV6Params,
-        documentManager: TextDocuments<TextDocument>
-    ): Promise<DefinitionV6Result> {
-        const matlabConnection = await this.deps.matlabLifecycleManager.getMatlabConnection(true)
-        if (matlabConnection == null) {
+    private async connect (guard: BoundAnalysisAttempt, requestType: RequestType): Promise<void> {
+        if (await this.deps.matlabLifecycleManager.getMatlabConnection(true) == null) {
             LifecycleNotificationHelper.notifyMatlabRequirement()
-            reportTelemetry(RequestType.Definition, ActionErrorConditions.MatlabUnavailable)
+            reportTelemetry(requestType, ActionErrorConditions.MatlabUnavailable)
             throw new ResponseError(LSPErrorCodes.RequestFailed, 'MATLAB is unavailable.')
         }
+        guard.beginSession()
+    }
 
-        let lastConsistencyReason = 'Semantic dependencies changed during definition resolution.'
-
-        for (let attempt = 1; attempt <= MAX_CONSISTENCY_ATTEMPTS; attempt++) {
-            try {
-                return await this.runSingleDefinitionAttempt(params.target, documentManager)
-            } catch (err) {
-                if (err instanceof BoundInputStaleError) {
-                    // Bound input mismatch or mutation is ALWAYS terminal; never retry or rebind.
-                    throw new ResponseError(LSPErrorCodes.ContentModified, err.message)
-                }
-                if (err instanceof ConsistencyInvalidatedError) {
-                    lastConsistencyReason = err.message
-                    if (attempt < MAX_CONSISTENCY_ATTEMPTS) {
-                        continue
-                    }
-                    throw new ResponseError(LSPErrorCodes.ContentModified, lastConsistencyReason)
-                }
-                // Cancellation, preparation errors, RequestFailed, InvalidParams, InternalError keep original cause.
-                throw err
-            }
-        }
-
-        throw new ResponseError(LSPErrorCodes.ContentModified, lastConsistencyReason)
+    async resolveDefinitionV6 (
+        params: DefinitionV6Params,
+        documentManager: TextDocuments<TextDocument>,
+        options?: BoundAnalysisOptions
+    ): Promise<DefinitionV6Result> {
+        return await this.runBoundAnalysis(params.target, documentManager, options, async guard => {
+            await this.connect(guard, RequestType.Definition)
+            return await this.runSingleDefinitionAttempt(params.target, documentManager, guard)
+        })
     }
 
     private async runSingleDefinitionAttempt (
         target: BoundPositionTarget,
-        documentManager: TextDocuments<TextDocument>
+        documentManager: TextDocuments<TextDocument>,
+        guard: BoundAnalysisAttempt
     ): Promise<DefinitionV6Result> {
-        const initialSessionRevision = typeof this.deps.matlabLifecycleManager.getEstablishedSessionRevision === 'function'
-            ? this.deps.matlabLifecycleManager.getEstablishedSessionRevision()
-            : null
+        const { canonicalUri, openDoc, syncedClassFolders } = await guard.prepare()
+        const { tracker } = await guard.track()
 
-        // 1. Prepare and verify bound target using its real open/closed lifecycle
-        const { canonicalUri, openDoc, syncedClassFolders } = await this.prepareBoundTarget(target, documentManager)
-
-        // 2. Ensure MATLAB path is synchronized before pinning epochs for this attempt
-        let initialPathEpoch = this.deps.pathSynchronizer?.getPathEpoch() ?? 0
-        if (this.deps.pathSynchronizer != null && typeof this.deps.pathSynchronizer.ensurePathReady === 'function') {
-            try {
-                initialPathEpoch = await this.deps.pathSynchronizer.ensurePathReady()
-            } catch (err) {
-                throw new ResponseError(
-                    ErrorCodes.InternalError,
-                    `MATLAB path synchronization failed: ${String(err)}`
-                )
-            }
-        }
-        const initialResolverCacheEpoch = typeof this.deps.pathResolver.getCacheEpoch === 'function'
-            ? this.deps.pathResolver.getCacheEpoch()
-            : 0
-
-        // 3. Create targeted read tracker and pin the prepared input entry
-        const tracker = new NavigationReadTracker(
-            this.deps.fileInfoIndex,
-            this.deps.pathSynchronizer,
-            this.deps.pathResolver,
-            this.deps.matlabLifecycleManager,
-            initialPathEpoch,
-            initialResolverCacheEpoch,
-            initialSessionRevision,
-            canonicalFileKey(canonicalUri)
-        )
-        const pinnedTargetEntry = tracker.getEntry(canonicalUri)
-        this.verifyCommittedEntryMatchesBoundSource(pinnedTargetEntry, target.source)
-
-        // 4. Prepare semantic definition session using the tracked read view (no synthetic open document!)
         if (this.definitionProvider == null) {
             throw new ResponseError(
                 ErrorCodes.InternalError,
@@ -798,146 +874,30 @@ export default class MatlabNavigationSession {
 
         reportTelemetry(RequestType.Definition)
 
-        // 5. Resolve definition at the bound position
         const legacyOutcome = await session.resolveAtPosition(target.position)
 
-        // 6. Build closed v6 entity + source result from pinned committed state
         const built = buildDefinitionV6FromLegacyOutcome(
             legacyOutcome,
             tracker,
             session.isUriInWorkspace
         )
 
-        // 7. Re-verify bound input against current live source AND verify all pinned dependencies
-        //    BEFORE deciding whether any missing-source error was caused by concurrent mutation.
-        await this.verifyBoundSourceMatchesCurrent(target.source, documentManager)
-        const consistency = tracker.checkConsistency()
-        if (!consistency.consistent) {
-            if (consistency.kind === 'bound_input') {
-                throw new BoundInputStaleError(consistency.reason)
-            }
-            throw new ConsistencyInvalidatedError(consistency.reason)
-        }
-
         if ('missingSourceUris' in built) {
-            throw new ResponseError(
-                LSPErrorCodes.RequestFailed,
-                `Resolved declaration lacks committed source evidence for: ${built.missingSourceUris.join(', ')}.`
-            )
+            throw new UnverifiedResultError(`Resolved declaration lacks committed source evidence for: ${built.missingSourceUris.join(', ')}.`)
         }
 
         return built.result
     }
 
-    /**
-     * Executes `matlab/referencesWithStatus` (protocol v6) for either a source-bound position
-     * or a file-scoped named selector, returning occurrences, physical owners, target entity,
-     * and committed source records within one shared 2-attempt server budget.
-     */
     async resolveReferencesV6 (
         params: ReferencesV6Params,
-        documentManager: TextDocuments<TextDocument>
+        documentManager: TextDocuments<TextDocument>,
+        options?: BoundAnalysisOptions
     ): Promise<ReferencesV6Result> {
-        const matlabConnection = await this.deps.matlabLifecycleManager.getMatlabConnection(true)
-        if (matlabConnection == null) {
-            LifecycleNotificationHelper.notifyMatlabRequirement()
-            reportTelemetry(RequestType.References, ActionErrorConditions.MatlabUnavailable)
-            throw new ResponseError(LSPErrorCodes.RequestFailed, 'MATLAB is unavailable.')
-        }
-
-        if (this.deps.workspaceIndexer == null || this.deps.pathSynchronizer == null) {
-            throw new ResponseError(
-                ErrorCodes.InternalError,
-                'Workspace cross-file indexing services are not initialized.'
-            )
-        }
-
-        let lastConsistencyReason = 'Workspace or semantic dependencies changed during reference analysis.'
-
-        for (let attempt = 1; attempt <= MAX_CONSISTENCY_ATTEMPTS; attempt++) {
-            try {
-                return await this.runSingleReferencesAttempt(params, documentManager)
-            } catch (err) {
-                if (err instanceof BoundInputStaleError) {
-                    // Stale bound input is always terminal; never retry or rebind.
-                    throw new ResponseError(LSPErrorCodes.ContentModified, err.message)
-                }
-                if (err instanceof ConsistencyInvalidatedError) {
-                    lastConsistencyReason = err.message
-                    if (attempt < MAX_CONSISTENCY_ATTEMPTS) {
-                        continue
-                    }
-                    throw new ResponseError(LSPErrorCodes.ContentModified, lastConsistencyReason)
-                }
-                throw err
-            }
-        }
-
-        throw new ResponseError(LSPErrorCodes.ContentModified, lastConsistencyReason)
-    }
-
-    private async prepareNamedNavigationFile (
-        target: NamedReferenceTarget,
-        documentManager: TextDocuments<TextDocument>
-    ): Promise<{ canonicalUri: string, entry: Readonly<FileIndexEntry> | undefined }> {
-        const canonicalUri = toCanonicalFileUri(target.uri)
-
-        if (this.deps.workspaceIndexer != null && typeof this.deps.workspaceIndexer.awaitPendingMutations === 'function') {
-            await this.deps.workspaceIndexer.awaitPendingMutations()
-        }
-
-        const openDoc = findOpenDocumentByUri(documentManager, canonicalUri)
-        if (openDoc != null) {
-            if (typeof this.deps.documentIndexer.ensureDocumentParsed === 'function') {
-                await this.deps.documentIndexer.ensureDocumentParsed(openDoc)
-            } else {
-                await this.deps.documentIndexer.ensureDocumentIndexIsUpdated(openDoc)
-            }
-        } else {
-            const existing = this.deps.fileInfoIndex.getEntry(canonicalUri)
-            if (existing == null || existing.status !== 'ok' || buildNavigationSourceRecord(existing) == null) {
-                if (typeof this.deps.indexer.ensureClosedFileIndexedFromDisk === 'function') {
-                    const idxRes = await this.deps.indexer.ensureClosedFileIndexedFromDisk(canonicalUri)
-                    if (idxRes.status === 'stale') {
-                        throw new ConsistencyInvalidatedError(`File "${canonicalUri}" changed while indexing for named selection.`)
-                    }
-                } else if (typeof this.deps.indexer.indexFileFromDisk === 'function') {
-                    await this.deps.indexer.indexFileFromDisk(canonicalUri)
-                } else if (typeof this.deps.indexer.indexFile === 'function') {
-                    await this.deps.indexer.indexFile(canonicalUri)
-                }
-            }
-        }
-
-        // Flush open documents and sync @Class siblings if target resides in an @Class folder
-        if (typeof this.deps.documentIndexer.ensureAllOpenDocumentsParsed === 'function') {
-            await this.deps.documentIndexer.ensureAllOpenDocumentsParsed(documentManager.all())
-        } else if (typeof this.deps.documentIndexer.ensureAllOpenDocumentsIndexed === 'function') {
-            await this.deps.documentIndexer.ensureAllOpenDocumentsIndexed(documentManager.all())
-        }
-
-        const preparedEntry = this.deps.fileInfoIndex.getEntry(canonicalUri)
-        const classDefFolder = preparedEntry?.codeInfo?.classDefFolder ??
-            (() => {
-                const assoc = getAssociatedClassdefUriFromClassFolder(canonicalUri)
-                if (assoc == null) {
-                    return undefined
-                }
-                const lastSlash = assoc.lastIndexOf('/')
-                return lastSlash > 0 ? assoc.slice(0, lastSlash) : undefined
-            })()
-        if (classDefFolder != null && this.deps.workspaceIndexer != null) {
-            if (typeof this.deps.workspaceIndexer.indexClassFolderSiblings === 'function') {
-                await this.deps.workspaceIndexer.indexClassFolderSiblings(classDefFolder, { doNotJoinActiveWorkspaceScan: true })
-            } else if (typeof this.deps.indexer.indexFolders === 'function') {
-                await this.deps.indexer.indexFolders([classDefFolder])
-            }
-        }
-
-        return {
-            canonicalUri,
-            entry: this.deps.fileInfoIndex.getEntry(canonicalUri)
-        }
+        return await this.runBoundAnalysis(params.target, documentManager, options, async guard => {
+            await this.connect(guard, RequestType.References)
+            return await this.runSingleReferencesAttempt(params, documentManager, guard)
+        })
     }
 
     selectNamedNavigationTarget (
@@ -1183,12 +1143,9 @@ export default class MatlabNavigationSession {
 
     private async runSingleReferencesAttempt (
         params: ReferencesV6Params,
-        documentManager: TextDocuments<TextDocument>
+        documentManager: TextDocuments<TextDocument>,
+        guard: BoundAnalysisAttempt
     ): Promise<ReferencesV6Result> {
-        const initialSessionRevision = typeof this.deps.matlabLifecycleManager.getEstablishedSessionRevision === 'function'
-            ? this.deps.matlabLifecycleManager.getEstablishedSessionRevision()
-            : null
-
         const workspaceIndexer = this.deps.workspaceIndexer
         const pathSynchronizer = this.deps.pathSynchronizer
         if (workspaceIndexer == null || pathSynchronizer == null) {
@@ -1211,67 +1168,11 @@ export default class MatlabNavigationSession {
             }
         }
 
-        let canonicalUri: string
-        let selectedPosition: Position
-        let preselectedTargetEntity: NavigationEntityWithoutId | null = null
-        let boundInputKey: string | undefined
-
-        if (params.target.kind === 'position') {
-            const prepared = await this.prepareBoundTarget(params.target, documentManager)
-            canonicalUri = prepared.canonicalUri
-            selectedPosition = params.target.position
-            boundInputKey = canonicalFileKey(canonicalUri)
-        } else {
-            const prepared = await this.prepareNamedNavigationFile(params.target, documentManager)
-            canonicalUri = prepared.canonicalUri
-            selectedPosition = Position.create(0, 0)
-        }
-
-        // Ensure MATLAB path is synchronized BEFORE pinning initialPathEpoch so cold-start
-        // path initialization (0 -> 1) does not self-invalidate attempt 1.
-        let initialPathEpoch = pathSynchronizer.getPathEpoch()
-        if (typeof pathSynchronizer.ensurePathReady === 'function') {
-            try {
-                initialPathEpoch = await pathSynchronizer.ensurePathReady()
-            } catch (err) {
-                throw new ResponseError(
-                    ErrorCodes.InternalError,
-                    `MATLAB path synchronization failed: ${String(err)}`
-                )
-            }
-        }
-        const initialResolverCacheEpoch = typeof this.deps.pathResolver.getCacheEpoch === 'function'
-            ? this.deps.pathResolver.getCacheEpoch()
-            : 0
-        const tracker = new NavigationReadTracker(
-            this.deps.fileInfoIndex,
-            pathSynchronizer,
-            this.deps.pathResolver,
-            this.deps.matlabLifecycleManager,
-            initialPathEpoch,
-            initialResolverCacheEpoch,
-            initialSessionRevision,
-            boundInputKey
-        )
-        const pinnedTargetEntry = tracker.getEntry(canonicalUri)
-        if (params.target.kind === 'position') {
-            this.verifyCommittedEntryMatchesBoundSource(pinnedTargetEntry, params.target.source)
-        } else {
-            try {
-                const selected = this.selectNamedNavigationTarget(canonicalUri, params.target.selector, pinnedTargetEntry, tracker)
-                selectedPosition = selected.position
-                preselectedTargetEntity = selected.entity
-            } catch (err) {
-                const consistency = tracker.checkConsistency()
-                if (!consistency.consistent) {
-                    if (consistency.kind === 'bound_input') {
-                        throw new BoundInputStaleError(consistency.reason)
-                    }
-                    throw new ConsistencyInvalidatedError(consistency.reason)
-                }
-                throw err
-            }
-        }
+        const { canonicalUri } = await guard.prepare()
+        const { tracker, entry } = await guard.track()
+        const { position: selectedPosition, entity: preselectedTargetEntity } = params.target.kind === 'name'
+            ? this.selectNamedNavigationTarget(canonicalUri, params.target.selector, entry, tracker)
+            : { position: params.target.position, entity: undefined }
 
         const refDeps: CrossFileReferencesDependencies = {
             fileInfoIndex: this.deps.fileInfoIndex,
@@ -1289,14 +1190,15 @@ export default class MatlabNavigationSession {
 
         const attemptOutcome = await runSingleCrossFileReferencesAttempt(canonicalUri, selectedPosition, refDeps)
         if (attemptOutcome.kind === 'invalidated') {
-            // Re-check bound input first: if the bound input itself changed, fail terminally without retry!
-            if (params.target.kind === 'position') {
-                await this.verifyBoundSourceMatchesCurrent(params.target.source, documentManager)
-            }
             throw new ConsistencyInvalidatedError(attemptOutcome.reason)
         }
 
         const { detailed, targetDeclarations, allMatchedSites, snapshot } = attemptOutcome
+        guard.onValidate(() => {
+            if (snapshot != null && !isWorkspaceAnalysisSnapshotUnchanged(snapshot, refDeps)) {
+                throw new ConsistencyInvalidatedError('Workspace changed during reference analysis.')
+            }
+        })
         const legacyResult = detailed.result
 
         // Build target entity (from preselected named symbol, or materialized from targetDeclarations)
@@ -1307,11 +1209,7 @@ export default class MatlabNavigationSession {
             const targetEntry = tracker.getEntry(preselectedTargetEntity.uri)
             const id = table.addEntity(preselectedTargetEntity, targetEntry)
             if (id == null) {
-                await this.validateReferenceAttemptFinalConsistency(params, documentManager, snapshot, refDeps, tracker)
-                throw new ResponseError(
-                    LSPErrorCodes.RequestFailed,
-                    `Selected target "${preselectedTargetEntity.namePath}" lacks committed source evidence.`
-                )
+                throw new UnverifiedResultError(`Selected target "${preselectedTargetEntity.namePath}" lacks committed source evidence.`)
             }
             targetEntityId = id
         } else if (targetDeclarations.length > 0) {
@@ -1330,11 +1228,7 @@ export default class MatlabNavigationSession {
                 const primary = orderDeclarationEntitySpecs(declSpecs)[0]
                 const id = table.addEntity(primary.entity, entryByUri.get(primary.entity.uri))
                 if (id == null) {
-                    await this.validateReferenceAttemptFinalConsistency(params, documentManager, snapshot, refDeps, tracker)
-                    throw new ResponseError(
-                        LSPErrorCodes.RequestFailed,
-                        `Selected target at "${primary.entity.uri}" lacks committed source evidence.`
-                    )
+                    throw new UnverifiedResultError(`Selected target at "${primary.entity.uri}" lacks committed source evidence.`)
                 }
                 targetEntityId = id
             }
@@ -1349,7 +1243,6 @@ export default class MatlabNavigationSession {
             const unsupReason = (legacyResult.reason != null && legacyResult.reason.trim().length > 0)
                 ? legacyResult.reason
                 : 'Reference search is not supported for this target.'
-            await this.validateReferenceAttemptFinalConsistency(params, documentManager, snapshot, refDeps, tracker)
 
             if (targetEntityId == null) {
                 return {
@@ -1381,11 +1274,7 @@ export default class MatlabNavigationSession {
         }
 
         if (targetEntityId == null) {
-            await this.validateReferenceAttemptFinalConsistency(params, documentManager, snapshot, refDeps, tracker)
-            throw new ResponseError(
-                LSPErrorCodes.RequestFailed,
-                'Selected reference target lacks verified declaration or committed source evidence.'
-            )
+            throw new UnverifiedResultError('Selected reference target lacks verified declaration or committed source evidence.')
         }
 
         // Materialize occurrences, filter includeDeclaration/includeImports, and assign physical owners
@@ -1452,9 +1341,6 @@ export default class MatlabNavigationSession {
             })
         }
 
-        // Validate final consistency BEFORE returning (bound input + workspace snapshot + tracker + session)
-        await this.validateReferenceAttemptFinalConsistency(params, documentManager, snapshot, refDeps, tracker)
-
         const failedFiles = Array.from(failedFilesSet).sort()
         const skippedFiles = Array.from(skippedFilesSet).sort()
         const hasUnresolvedOwner = occurrences.some(o => o.owner.kind === 'unresolved')
@@ -1511,104 +1397,23 @@ export default class MatlabNavigationSession {
         }
     }
 
-    private async validateReferenceAttemptFinalConsistency (
-        params: ReferencesV6Params,
-        documentManager: TextDocuments<TextDocument>,
-        snapshot: Parameters<typeof isWorkspaceAnalysisSnapshotUnchanged>[0] | undefined,
-        refDeps: CrossFileReferencesDependencies,
-        tracker: NavigationReadTracker
-    ): Promise<void> {
-        if (params.target.kind === 'position') {
-            await this.verifyBoundSourceMatchesCurrent(params.target.source, documentManager)
-        }
-
-        const consistency = tracker.checkConsistency()
-        if (!consistency.consistent) {
-            if (consistency.kind === 'bound_input') {
-                throw new BoundInputStaleError(consistency.reason)
-            }
-            throw new ConsistencyInvalidatedError(consistency.reason)
-        }
-
-        if (snapshot != null && !isWorkspaceAnalysisSnapshotUnchanged(snapshot, refDeps)) {
-            throw new ConsistencyInvalidatedError('Workspace snapshot changed before returning reference result.')
-        }
-    }
-
-    /**
-     * Executes `matlab/resolveImplementations` (protocol v7) for either a source-bound position
-     * or a file-scoped named selector, returning verified physical entities and committed source
-     * records within one shared 2-attempt server budget.
-     */
     async resolveImplementationsV7 (
         params: ImplementationsV7Params,
         documentManager: TextDocuments<TextDocument>,
-        options?: { readonly onAttempt?: () => void }
+        options?: BoundAnalysisOptions
     ): Promise<ImplementationsV7Result> {
-        const matlabConnection = await this.deps.matlabLifecycleManager.getMatlabConnection(true)
-        if (matlabConnection == null) {
-            LifecycleNotificationHelper.notifyMatlabRequirement()
-            reportTelemetry(RequestType.Definition, ActionErrorConditions.MatlabUnavailable)
-            throw new ResponseError(LSPErrorCodes.RequestFailed, 'MATLAB is unavailable.')
-        }
-
-        if (this.deps.workspaceIndexer == null || this.deps.pathSynchronizer == null) {
-            throw new ResponseError(
-                ErrorCodes.InternalError,
-                'Workspace cross-file indexing services are not initialized.'
-            )
-        }
-
-        const config = await ConfigurationManager.getConfiguration()
-        if (!config.indexWorkspace) {
-            return {
-                status: 'unsupported',
-                reason: 'MATLAB find_implementations requires MATLAB.indexWorkspace to be enabled.',
-                implementationIds: [],
-                entities: [],
-                sources: [],
-                failedFiles: [],
-                skippedFiles: [],
-                unresolvedSuperclasses: [],
-                cycles: []
-            }
-        }
-
-        let lastConsistencyReason = 'Workspace or semantic dependencies changed during implementation analysis.'
-
-        for (let attempt = 1; attempt <= MAX_CONSISTENCY_ATTEMPTS; attempt++) {
-            try {
-                return await this.runSingleImplementationsAttempt(params, documentManager, options)
-            } catch (err) {
-                if (err instanceof BoundInputStaleError) {
-                    // Bound input mismatch or mutation is ALWAYS terminal; never retry or rebind.
-                    throw new ResponseError(LSPErrorCodes.ContentModified, err.message)
-                }
-                if (err instanceof ConsistencyInvalidatedError) {
-                    lastConsistencyReason = err.message
-                    if (attempt < MAX_CONSISTENCY_ATTEMPTS) {
-                        continue
-                    }
-                    throw new ResponseError(LSPErrorCodes.ContentModified, lastConsistencyReason)
-                }
-                throw err
-            }
-        }
-
-        throw new ResponseError(LSPErrorCodes.ContentModified, lastConsistencyReason)
+        return await this.runBoundAnalysis(params.target, documentManager, options, async guard => {
+            await this.connect(guard, RequestType.Definition)
+            return await this.runSingleImplementationsAttempt(params, documentManager, guard, options)
+        })
     }
 
     private async runSingleImplementationsAttempt (
         params: ImplementationsV7Params,
         documentManager: TextDocuments<TextDocument>,
-        options?: { readonly onAttempt?: () => void }
+        guard: BoundAnalysisAttempt,
+        options?: BoundAnalysisOptions
     ): Promise<ImplementationsV7Result> {
-        options?.onAttempt?.()
-
-        const initialSessionRevision = typeof this.deps.matlabLifecycleManager.getEstablishedSessionRevision === 'function'
-            ? this.deps.matlabLifecycleManager.getEstablishedSessionRevision()
-            : null
-
         const workspaceIndexer = this.deps.workspaceIndexer
         const pathSynchronizer = this.deps.pathSynchronizer
         if (workspaceIndexer == null || pathSynchronizer == null) {
@@ -1620,9 +1425,6 @@ export default class MatlabNavigationSession {
 
         const config = await ConfigurationManager.getConfiguration()
         if (!config.indexWorkspace) {
-            if (params.target.kind === 'position') {
-                await this.verifyBoundSourceMatchesCurrent(params.target.source, documentManager)
-            }
             return {
                 status: 'unsupported',
                 reason: 'MATLAB find_implementations requires MATLAB.indexWorkspace to be enabled.',
@@ -1635,6 +1437,8 @@ export default class MatlabNavigationSession {
                 cycles: []
             }
         }
+
+        options?.onAttempt?.()
 
         // Resolve release environment BEFORE preparing and pinning target state
         let inheritNestedImports = true
@@ -1648,21 +1452,7 @@ export default class MatlabNavigationSession {
             }
         }
 
-        let canonicalUri: string
-        let selectedPosition: Position
-        let preselectedTargetEntity: NavigationEntityWithoutId | null = null
-        let boundInputKey: string | undefined
-
-        if (params.target.kind === 'position') {
-            const prepared = await this.prepareBoundTarget(params.target, documentManager)
-            canonicalUri = prepared.canonicalUri
-            selectedPosition = params.target.position
-            boundInputKey = canonicalFileKey(canonicalUri)
-        } else {
-            const prepared = await this.prepareNamedNavigationFile(params.target, documentManager)
-            canonicalUri = prepared.canonicalUri
-            selectedPosition = Position.create(0, 0)
-        }
+        const { canonicalUri } = await guard.prepare()
 
         // Await single-flight workspace indexing barrier
         const timeoutMs = this.deps.workspaceIndexTimeoutMs ?? DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS
@@ -1670,6 +1460,7 @@ export default class MatlabNavigationSession {
         try {
             wsState = await workspaceIndexer.ensureWorkspaceIndexed(timeoutMs)
         } catch (err: unknown) {
+            if (err instanceof ResponseError) throw err
             const msg = err instanceof Error ? err.message : String(err)
             throw new ResponseError(ErrorCodes.InternalError, msg)
         }
@@ -1681,9 +1472,6 @@ export default class MatlabNavigationSession {
             )
         }
         if (wsState.state === 'idle') {
-            if (params.target.kind === 'position') {
-                await this.verifyBoundSourceMatchesCurrent(params.target.source, documentManager)
-            }
             return {
                 status: 'unsupported',
                 reason: 'Workspace indexing is disabled or unsupported by the client.',
@@ -1704,31 +1492,7 @@ export default class MatlabNavigationSession {
             await this.deps.documentIndexer.ensureAllOpenDocumentsIndexed(documentManager.all())
         }
 
-        // Ensure MATLAB path is synchronized BEFORE pinning initialPathEpoch
-        let pathEpoch = pathSynchronizer.getPathEpoch()
-        if (typeof pathSynchronizer.ensurePathReady === 'function') {
-            try {
-                pathEpoch = await pathSynchronizer.ensurePathReady()
-            } catch (err: unknown) {
-                const msg = err instanceof Error ? err.message : String(err)
-                throw new ResponseError(ErrorCodes.InternalError, `MATLAB path synchronization failed: ${msg}`)
-            }
-        }
-
-        const initialResolverCacheEpoch = typeof this.deps.pathResolver.getCacheEpoch === 'function'
-            ? this.deps.pathResolver.getCacheEpoch()
-            : 0
-        const tracker = new NavigationReadTracker(
-            this.deps.fileInfoIndex,
-            pathSynchronizer,
-            this.deps.pathResolver,
-            this.deps.matlabLifecycleManager,
-            pathEpoch,
-            initialResolverCacheEpoch,
-            initialSessionRevision,
-            boundInputKey
-        )
-
+        const { tracker, entry, pathEpoch } = await guard.track()
         const implDeps: ImplementationDependencies = {
             fileInfoIndex: this.deps.fileInfoIndex,
             trackedView: tracker,
@@ -1744,26 +1508,18 @@ export default class MatlabNavigationSession {
         }
 
         const snapshot = captureWorkspaceAnalysisSnapshot(implDeps, {
-            workspaceEpoch: wsState.epoch,
+            workspaceState: wsState,
             pathEpoch
         })
 
-        // Re-verify bound input or perform tracked named target selection
-        if (params.target.kind === 'position') {
-            await this.verifyBoundSourceMatchesCurrent(params.target.source, documentManager)
-            const pinnedTargetEntry = tracker.getEntry(canonicalUri)
-            this.verifyCommittedEntryMatchesBoundSource(pinnedTargetEntry, params.target.source)
-        } else {
-            const pinnedTargetEntry = tracker.getEntry(canonicalUri)
-            try {
-                const selected = this.selectNamedNavigationTarget(canonicalUri, params.target.selector, pinnedTargetEntry, tracker)
-                selectedPosition = selected.position
-                preselectedTargetEntity = selected.entity
-            } catch (err) {
-                await this.validateImplementationAttemptFinalConsistency(params, documentManager, snapshot, implDeps, tracker)
-                throw err
+        guard.onValidate(() => {
+            if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, implDeps)) {
+                throw new ConsistencyInvalidatedError('Workspace changed during implementation analysis.')
             }
-        }
+        })
+        const { position: selectedPosition, entity: preselectedTargetEntity } = params.target.kind === 'name'
+            ? this.selectNamedNavigationTarget(canonicalUri, params.target.selector, entry, tracker)
+            : { position: params.target.position, entity: undefined }
 
         const evalOutcome = await evaluateImplementationsSingleAttempt(
             canonicalUri,
@@ -1779,7 +1535,6 @@ export default class MatlabNavigationSession {
             const partialReason = (evalOutcome.reason != null && evalOutcome.reason.trim().length > 0)
                 ? evalOutcome.reason
                 : 'Implementation search is partial because external superclass metadata could not be resolved.'
-            await this.validateImplementationAttemptFinalConsistency(params, documentManager, snapshot, implDeps, tracker)
             const failedFiles = Array.from(new Set<string>(evalOutcome.failedFiles.map(u => toCanonicalFileUri(u)))).sort()
             const skippedFiles = Array.from(new Set<string>(evalOutcome.skippedFiles.map(u => toCanonicalFileUri(u)))).sort()
             return {
@@ -1809,11 +1564,7 @@ export default class MatlabNavigationSession {
             const targetEntry = tracker.getEntry(preselectedTargetEntity.uri)
             const id = table.addEntity(preselectedTargetEntity, targetEntry)
             if (id == null) {
-                await this.validateImplementationAttemptFinalConsistency(params, documentManager, snapshot, implDeps, tracker)
-                throw new ResponseError(
-                    LSPErrorCodes.RequestFailed,
-                    `Selected target "${preselectedTargetEntity.namePath}" lacks committed source evidence.`
-                )
+                throw new UnverifiedResultError(`Selected target "${preselectedTargetEntity.namePath}" lacks committed source evidence.`)
             }
             wireTarget = { kind: 'entity', entityId: id }
             targetEntityKind = preselectedTargetEntity.entityKind
@@ -1827,20 +1578,12 @@ export default class MatlabNavigationSession {
             if (materializedTarget != null) {
                 const id = table.addEntity(materializedTarget, declEntry)
                 if (id == null) {
-                    await this.validateImplementationAttemptFinalConsistency(params, documentManager, snapshot, implDeps, tracker)
-                    throw new ResponseError(
-                        LSPErrorCodes.RequestFailed,
-                        `Selected target at "${declUri}" lacks committed source evidence.`
-                    )
+                    throw new UnverifiedResultError(`Selected target at "${declUri}" lacks committed source evidence.`)
                 }
                 wireTarget = { kind: 'entity', entityId: id }
                 targetEntityKind = materializedTarget.entityKind
             } else if (evalOutcome.status !== 'unsupported') {
-                await this.validateImplementationAttemptFinalConsistency(params, documentManager, snapshot, implDeps, tracker)
-                throw new ResponseError(
-                    LSPErrorCodes.RequestFailed,
-                    `Selected target at "${declUri}" could not be aligned with a unique physical symbol.`
-                )
+                throw new UnverifiedResultError(`Selected target at "${declUri}" could not be aligned with a unique physical symbol.`)
             }
         }
 
@@ -1854,7 +1597,6 @@ export default class MatlabNavigationSession {
             const unsupReason = (evalOutcome.reason != null && evalOutcome.reason.trim().length > 0)
                 ? evalOutcome.reason
                 : 'Implementation lookup is not supported for this target.'
-            await this.validateImplementationAttemptFinalConsistency(params, documentManager, snapshot, implDeps, tracker)
 
             const failedFiles = Array.from(failedFilesSet).sort()
             const skippedFiles = Array.from(skippedFilesSet).sort()
@@ -1888,11 +1630,7 @@ export default class MatlabNavigationSession {
         }
 
         if (wireTarget == null || (wireTarget.kind === 'entity' && targetEntityKind !== 'symbol')) {
-            await this.validateImplementationAttemptFinalConsistency(params, documentManager, snapshot, implDeps, tracker)
-            throw new ResponseError(
-                LSPErrorCodes.RequestFailed,
-                'Selected implementation target lacks a verified physical symbol or committed source evidence.'
-            )
+            throw new UnverifiedResultError('Selected implementation target lacks a verified physical symbol or committed source evidence.')
         }
 
         // Materialize unique physical implementation symbols (never creating variable bindings)
@@ -1947,9 +1685,6 @@ export default class MatlabNavigationSession {
                 implementationIds.push(id)
             }
         }
-
-        // Single unified final consistency check BEFORE returning
-        await this.validateImplementationAttemptFinalConsistency(params, documentManager, snapshot, implDeps, tracker)
 
         const failedFiles = Array.from(failedFilesSet).sort()
         const skippedFiles = Array.from(skippedFilesSet).sort()
@@ -2006,74 +1741,22 @@ export default class MatlabNavigationSession {
         }
     }
 
-    private async validateImplementationAttemptFinalConsistency (
-        params: ImplementationsV7Params,
-        documentManager: TextDocuments<TextDocument>,
-        snapshot: Parameters<typeof isWorkspaceAnalysisSnapshotUnchanged>[0],
-        implDeps: ImplementationDependencies,
-        tracker: NavigationReadTracker
-    ): Promise<void> {
-        if (params.target.kind === 'position') {
-            await this.verifyBoundSourceMatchesCurrent(params.target.source, documentManager)
-        }
-
-        const consistency = tracker.checkConsistency()
-        if (!consistency.consistent) {
-            if (consistency.kind === 'bound_input') {
-                throw new BoundInputStaleError(consistency.reason)
-            }
-            throw new ConsistencyInvalidatedError(consistency.reason)
-        }
-
-        if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, implDeps)) {
-            throw new ConsistencyInvalidatedError('Workspace snapshot changed before returning implementation result.')
-        }
-    }
-
-    /**
-     * Executes `matlab/resolveOutgoingCalls` (protocol v8) for either a file-scoped named
-     * callable selector or a source-bound script file, supporting both `indexWorkspace` modes
-     * within one shared 2-attempt server consistency budget.
-     */
     async resolveOutgoingCalls (
         params: OutgoingParams,
         documentManager: TextDocuments<TextDocument>,
-        options?: { readonly onAttempt?: () => void }
+        options?: BoundAnalysisOptions
     ): Promise<OutgoingResult> {
-        const matlabConnection = await this.deps.matlabLifecycleManager.getMatlabConnection(true)
-        if (matlabConnection == null) {
-            LifecycleNotificationHelper.notifyMatlabRequirement()
-            reportTelemetry(RequestType.Definition, ActionErrorConditions.MatlabUnavailable)
-            throw new ResponseError(LSPErrorCodes.RequestFailed, 'MATLAB is unavailable.')
-        }
-
-        let lastConsistencyReason = 'Semantic dependencies changed during outgoing calls analysis.'
-
-        for (let attempt = 1; attempt <= MAX_CONSISTENCY_ATTEMPTS; attempt++) {
-            try {
-                return await this.runSingleOutgoingCallsAttempt(params, documentManager, options)
-            } catch (err) {
-                if (err instanceof BoundInputStaleError) {
-                    throw new ResponseError(LSPErrorCodes.ContentModified, err.message)
-                }
-                if (err instanceof ConsistencyInvalidatedError) {
-                    lastConsistencyReason = err.message
-                    if (attempt < MAX_CONSISTENCY_ATTEMPTS) {
-                        continue
-                    }
-                    throw new ResponseError(LSPErrorCodes.ContentModified, lastConsistencyReason)
-                }
-                throw err
-            }
-        }
-
-        throw new ResponseError(LSPErrorCodes.ContentModified, lastConsistencyReason)
+        return await this.runBoundAnalysis(params.target, documentManager, options, async guard => {
+            await this.connect(guard, RequestType.Definition)
+            return await this.runSingleOutgoingCallsAttempt(params, documentManager, guard, options)
+        })
     }
 
     private async runSingleOutgoingCallsAttempt (
         params: OutgoingParams,
         documentManager: TextDocuments<TextDocument>,
-        options?: { readonly onAttempt?: () => void }
+        guard: BoundAnalysisAttempt,
+        options?: BoundAnalysisOptions
     ): Promise<OutgoingResult> {
         options?.onAttempt?.()
 
@@ -2084,64 +1767,8 @@ export default class MatlabNavigationSession {
             )
         }
 
-        const initialSessionRevision = typeof this.deps.matlabLifecycleManager.getEstablishedSessionRevision === 'function'
-            ? this.deps.matlabLifecycleManager.getEstablishedSessionRevision()
-            : null
-
-        let canonicalUri: string
-        let initialOpenDoc: TextDocument | null = null
-        let syncedClassFolders: string[] = []
-        let boundInputKey: string | undefined
-
-        if (params.target.kind === 'script') {
-            const prepared = await this.prepareBoundSource(params.target.source, documentManager)
-            canonicalUri = prepared.canonicalUri
-            initialOpenDoc = prepared.openDoc
-            syncedClassFolders = prepared.syncedClassFolders
-            boundInputKey = canonicalFileKey(canonicalUri)
-        } else {
-            const prepared = await this.prepareNamedNavigationFile(params.target, documentManager)
-            canonicalUri = prepared.canonicalUri
-            initialOpenDoc = findOpenDocumentByUri(documentManager, canonicalUri) ?? null
-            const classDefFolder = prepared.entry?.codeInfo?.classDefFolder ?? (() => {
-                const assoc = getAssociatedClassdefUriFromClassFolder(canonicalUri)
-                if (assoc == null) {
-                    return undefined
-                }
-                const assocFs = tryGetNormalizedFsPath(assoc)
-                return assocFs != null ? toCanonicalFileUri(dirnameNormalizedPath(assocFs)) : undefined
-            })()
-            if (classDefFolder != null) {
-                syncedClassFolders = [classDefFolder]
-            }
-        }
-
-        // Ensure MATLAB path is synchronized BEFORE pinning epochs for this attempt
-        let initialPathEpoch = this.deps.pathSynchronizer?.getPathEpoch() ?? 0
-        if (this.deps.pathSynchronizer != null && typeof this.deps.pathSynchronizer.ensurePathReady === 'function') {
-            try {
-                initialPathEpoch = await this.deps.pathSynchronizer.ensurePathReady()
-            } catch (err) {
-                throw new ResponseError(
-                    ErrorCodes.InternalError,
-                    `MATLAB path synchronization failed: ${String(err)}`
-                )
-            }
-        }
-        const initialResolverCacheEpoch = typeof this.deps.pathResolver.getCacheEpoch === 'function'
-            ? this.deps.pathResolver.getCacheEpoch()
-            : 0
-
-        const tracker = new NavigationReadTracker(
-            this.deps.fileInfoIndex,
-            this.deps.pathSynchronizer,
-            this.deps.pathResolver,
-            this.deps.matlabLifecycleManager,
-            initialPathEpoch,
-            initialResolverCacheEpoch,
-            initialSessionRevision,
-            boundInputKey
-        )
+        const { canonicalUri, openDoc: initialOpenDoc, syncedClassFolders } = await guard.prepare()
+        const { tracker, entry: pinnedEntry } = await guard.track()
 
         let usedWorkingDirectory = false
         let initialWorkingDirectory: string | null = null
@@ -2157,16 +1784,6 @@ export default class MatlabNavigationSession {
             return initialWorkingDirectory
         }
 
-        const validateConsistency = async (): Promise<void> => {
-            await this.validateOutgoingAttemptFinalConsistency(
-                params,
-                documentManager,
-                tracker,
-                usedWorkingDirectory,
-                initialWorkingDirectory
-            )
-        }
-
         // Select physical caller (and optional distinct linked prototype)
         let physicalUri = canonicalUri
         let physicalOpenDoc: TextDocument | null = initialOpenDoc
@@ -2178,11 +1795,7 @@ export default class MatlabNavigationSession {
         const extraSyncedFolders = [...syncedClassFolders]
 
         if (params.target.kind === 'script') {
-            const pinnedEntry = tracker.getEntry(canonicalUri)
-            this.verifyCommittedEntryMatchesBoundSource(pinnedEntry, params.target.source)
-
             if (!isScriptEntry(pinnedEntry) || pinnedEntry.normalizedSourceText == null) {
-                await validateConsistency()
                 return makeUnsupportedOutgoingResult(
                     `Target file "${canonicalUri}" is not a MATLAB script; select a named function, method, or constructor instead.`
                 )
@@ -2191,17 +1804,9 @@ export default class MatlabNavigationSession {
             physicalEntry = pinnedEntry
             physicalEntity = buildFileNavigationEntity(canonicalUri, pinnedEntry.normalizedSourceText)
         } else {
-            const pinnedEntry = tracker.getEntry(canonicalUri)
-            let selected: { position: Position, entity: NavigationEntityWithoutId }
-            try {
-                selected = this.selectNamedNavigationTarget(canonicalUri, params.target.selector, pinnedEntry, tracker)
-            } catch (err) {
-                await validateConsistency()
-                throw err
-            }
+            const selected = this.selectNamedNavigationTarget(canonicalUri, params.target.selector, pinnedEntry, tracker)
 
             if (selected.entity.entityKind !== 'symbol') {
-                await validateConsistency()
                 return makeUnsupportedOutgoingResult(
                     `Outgoing calls are not supported on "${selected.entity.namePath}"; select a function, method, constructor, or script.`
                 )
@@ -2209,13 +1814,11 @@ export default class MatlabNavigationSession {
 
             const symKind = selected.entity.symbolKind
             if (symKind === SymbolKind.Class) {
-                await validateConsistency()
                 return makeUnsupportedOutgoingResult(
                     `Outgoing calls are not supported on classdef declaration "${selected.entity.name}"; select a method or constructor instead.`
                 )
             }
             if (symKind !== SymbolKind.Function && symKind !== SymbolKind.Method && symKind !== SymbolKind.Constructor) {
-                await validateConsistency()
                 return makeUnsupportedOutgoingResult(
                     `Outgoing calls are not supported on "${selected.entity.namePath}"; select a function, method, constructor, or script.`
                 )
@@ -2235,7 +1838,6 @@ export default class MatlabNavigationSession {
                         matchedPrototype = true
                         const concreteScope = methodInfo.functionScopeInfo
                         if (concreteScope == null) {
-                            await validateConsistency()
                             return makeUnsupportedOutgoingResult(
                                 `Method prototype "${methodName}" has no concrete executable body to inspect for outgoing calls.`
                             )
@@ -2278,11 +1880,7 @@ export default class MatlabNavigationSession {
                             }
                         )
                         if (concreteEntity == null || concreteEntity.entityKind !== 'symbol' || concreteEntry == null) {
-                            await validateConsistency()
-                            throw new ResponseError(
-                                LSPErrorCodes.RequestFailed,
-                                `Concrete method body for "${methodName}" in "${concreteUri}" could not be verified.`
-                            )
+                            throw new UnverifiedResultError(`Concrete method body for "${methodName}" in "${concreteUri}" could not be verified.`)
                         }
 
                         physicalUri = concreteUri
@@ -2305,11 +1903,7 @@ export default class MatlabNavigationSession {
         }
 
         if (physicalEntry == null || physicalEntity == null) {
-            await validateConsistency()
-            throw new ResponseError(
-                LSPErrorCodes.RequestFailed,
-                `Selected caller in "${physicalUri}" lacks committed parse evidence.`
-            )
+            throw new UnverifiedResultError(`Selected caller in "${physicalUri}" lacks committed parse evidence.`)
         }
 
         const session = await this.definitionProvider.prepareTargetSession(
@@ -2330,21 +1924,13 @@ export default class MatlabNavigationSession {
                     areRangesEqual(ctx.scope.declarationNameId.range, targetFunctionDeclRange as Range)
             )
             if (matchedCtx == null) {
-                await validateConsistency()
-                throw new ResponseError(
-                    LSPErrorCodes.RequestFailed,
-                    `Selected callable "${physicalEntity.namePath}" could not be aligned with an executable scope in "${physicalUri}".`
-                )
+                throw new UnverifiedResultError(`Selected callable "${physicalEntity.namePath}" could not be aligned with an executable scope in "${physicalUri}".`)
             }
             callerCtx = matchedCtx
         } else {
             const globalCtx = session.primaryOwnedScopes.find(ctx => ctx.scope instanceof MatlabGlobalScopeInfo)
             if (globalCtx == null) {
-                await validateConsistency()
-                throw new ResponseError(
-                    LSPErrorCodes.RequestFailed,
-                    `Script "${physicalUri}" lacks an executable global scope.`
-                )
+                throw new UnverifiedResultError(`Script "${physicalUri}" lacks an executable global scope.`)
             }
             callerCtx = globalCtx
         }
@@ -2370,62 +1956,21 @@ export default class MatlabNavigationSession {
             requireCommittedSourceEvidence: true
         })
 
-        let result: OutgoingResult
         try {
-            result = await analyzeOutgoingCalls({
+            return await analyzeOutgoingCalls({
                 caller: preparedCaller,
                 session,
                 trackedView: tracker,
                 runResolver,
                 getSynchronizedWorkingDirectory
             })
-        } catch (err) {
-            if (err instanceof ResponseError && err.code === LSPErrorCodes.RequestFailed) {
-                await validateConsistency()
+        } finally {
+            if (usedWorkingDirectory) {
+                const current = await this.deps.pathSynchronizer?.getSynchronizedWorkingDirectory?.() ?? null
+                if (current !== initialWorkingDirectory) {
+                    guard.onValidate(() => { throw new ConsistencyInvalidatedError('Working directory changed during outgoing calls analysis.') })
+                }
             }
-            throw err
-        }
-
-        await validateConsistency()
-        return result
-    }
-
-    private async validateOutgoingAttemptFinalConsistency (
-        params: OutgoingParams,
-        documentManager: TextDocuments<TextDocument>,
-        tracker: NavigationReadTracker,
-        usedWorkingDirectory: boolean,
-        initialWorkingDirectory: string | null
-    ): Promise<void> {
-        // 1. Recheck synchronized working directory if used during this attempt
-        let cwdChangedReason: string | null = null
-        if (
-            usedWorkingDirectory &&
-            this.deps.pathSynchronizer != null &&
-            typeof this.deps.pathSynchronizer.getSynchronizedWorkingDirectory === 'function'
-        ) {
-            const currentCwd = await this.deps.pathSynchronizer.getSynchronizedWorkingDirectory()
-            if (currentCwd !== initialWorkingDirectory) {
-                cwdChangedReason = `MATLAB synchronized working directory changed (${String(initialWorkingDirectory)} -> ${String(currentCwd)}).`
-            }
-        }
-
-        // 2. Verify live bound source BEFORE interpreting any dependency invalidation so bound failures take priority
-        if (params.target.kind === 'script') {
-            await this.verifyBoundSourceMatchesCurrent(params.target.source, documentManager)
-        }
-
-        // 3. Synchronous tracker check AFTER the last await
-        const consistency = tracker.checkConsistency()
-        if (!consistency.consistent) {
-            if (consistency.kind === 'bound_input') {
-                throw new BoundInputStaleError(consistency.reason)
-            }
-            throw new ConsistencyInvalidatedError(consistency.reason)
-        }
-
-        if (cwdChangedReason != null) {
-            throw new ConsistencyInvalidatedError(cwdChangedReason)
         }
     }
 }

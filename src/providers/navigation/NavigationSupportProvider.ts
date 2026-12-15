@@ -49,7 +49,7 @@ import {
     parseReferencesV6Params,
     ReferencesV6Result
 } from './MatlabNavigationProtocol'
-import MatlabNavigationSession from '../../indexing/MatlabNavigationSession'
+import MatlabNavigationSession, { BoundAnalysisOptions } from '../../indexing/MatlabNavigationSession'
 
 class NavigationSupportProvider {
     private readonly definitionProvider: DefinitionProvider
@@ -93,14 +93,15 @@ class NavigationSupportProvider {
     }
 
     /**
-     * Handles custom `matlab/definitionWithStatus` (protocol v6) requests returning
+     * Handles custom `matlab/definitionWithStatus` requests returning
      * source-backed navigation entities and committed source evidence.
      */
     async handleDefinitionWithStatusRequest (
         params: unknown,
-        documentManager: TextDocuments<TextDocument>
+        documentManager: TextDocuments<TextDocument>,
+        options?: BoundAnalysisOptions
     ): Promise<DefinitionV6Result> {
-        return await this.definitionProvider.handleDefinitionWithStatusRequest(params, documentManager)
+        return await this.definitionProvider.handleDefinitionWithStatusRequest(params, documentManager, options)
     }
 
     /**
@@ -115,28 +116,29 @@ class NavigationSupportProvider {
     }
 
     /**
-     * Handles custom `matlab/resolveOutgoingCalls` (protocol v8) requests returning
+     * Handles custom `matlab/resolveOutgoingCalls` requests returning
      * source-verified per-site outgoing calls, entities, and committed source records.
      */
     async handleResolveOutgoingCallsRequest (
         rawParams: unknown,
         documentManager: TextDocuments<TextDocument>,
-        options?: { readonly onAttempt?: () => void }
+        options?: BoundAnalysisOptions
     ): Promise<OutgoingResult> {
         const params = parseOutgoingParams(rawParams)
         return await this.navigationSession.resolveOutgoingCalls(params, documentManager, options)
     }
 
     /**
-     * Handles custom `matlab/referencesWithStatus` (protocol v6) requests returning
+     * Handles custom `matlab/referencesWithStatus` requests returning
      * occurrences, physical owners, target entity, and committed source evidence.
      */
     async handleReferencesWithStatusRequest (
         rawParams: unknown,
-        documentManager: TextDocuments<TextDocument>
+        documentManager: TextDocuments<TextDocument>,
+        options?: BoundAnalysisOptions
     ): Promise<ReferencesV6Result> {
         const params = parseReferencesV6Params(rawParams)
-        return await this.navigationSession.resolveReferencesV6(params, documentManager)
+        return await this.navigationSession.resolveReferencesV6(params, documentManager, options)
     }
 
     /**

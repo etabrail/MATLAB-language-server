@@ -951,8 +951,8 @@ describe('MatlabSymbolCatalog', () => {
         const staleVerText = 'function openStaleVer()\nend\n'
         const staleTok = localIndex.markDocumentOpen(staleVerUri, 1)
         assert.ok(localIndex.commitCodeInfo(staleVerUri, createCodeInfo({}, [createRawFunction('openStaleVer', [0, 9, 0, 21], [0, 0, 2, 3])]), staleTok, staleVerText, shaOf(staleVerText)) != null)
-        const staleEntry = localIndex.getEntry(staleVerUri)!
-        staleEntry.openVersion = 2
+        localIndex.markDocumentChanged(staleVerUri, 2)
+        assert.strictEqual(localIndex.getEntry(staleVerUri)?.indexedOpenVersion, 1)
 
         const allBadKeys = new Set([
             canonicalFileKey(badUpperUri),
@@ -1087,7 +1087,7 @@ describe('MatlabSymbolCatalog', () => {
     })
 
     it('emits exact v7 open and closed source record shapes with independent fixed digests and signed int32 version bounds', () => {
-        const fixturePath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v10.json')
+        const fixturePath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v11.json')
         const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as {
             vectors: {
                 bom_crlf: { rawBytesBase64: string, rawByteSha256: string }

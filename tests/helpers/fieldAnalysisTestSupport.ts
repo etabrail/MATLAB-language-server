@@ -4,6 +4,9 @@ import * as crypto from 'crypto'
 import sinon from 'sinon'
 import { TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
+import DocumentIndexer from '../../src/indexing/DocumentIndexer'
+import MatlabNavigationSession, { NavigationSessionDependencies } from '../../src/indexing/MatlabNavigationSession'
+import { BoundPositionTarget } from '../../src/providers/navigation/MatlabNavigationProtocol'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import { WorkspaceIndexState } from '../../src/indexing/WorkspaceIndexer'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../../src/lifecycle/ConfigurationManager'
@@ -12,8 +15,8 @@ import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
 import NotificationService from '../../src/notifications/NotificationService'
 import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
 import FieldPathProvider, {
-    FieldPathDocumentIndexer,
     FieldPathPathSynchronizer,
+    FieldPathProviderDependencies,
     FieldPathReleaseEnvironmentProvider,
     FieldPathWorkspaceIndexer
 } from '../../src/providers/navigation/FieldPathProvider'
@@ -211,6 +214,7 @@ export interface FieldAnalysisProviderHarness {
     readonly ensureWorkspaceIndexedStub: sinon.SinonStub
     readonly ensurePathReadyStub: sinon.SinonStub
     readonly resolvePathDetailedStub: sinon.SinonStub
+    readonly target: (uri: string, line: number, character: number) => BoundPositionTarget
     readonly addFile: (fsPath: string, src: string, opts?: AddFixtureFileOptions) => string
     readonly updateOpenDocument: (uri: string, src: string, version: number, opts?: { commitIndex?: boolean }) => void
     readonly commitOpenDocument: (uri: string, src: string, version: number) => void
@@ -240,6 +244,18 @@ export interface FieldAnalysisProviderHarness {
     readonly setOnResolvePathDetailed: (
         handler: ((name: string, contextUri: string, callerPackage: string) => PathResolutionResult | Promise<PathResolutionResult>) | undefined
     ) => void
+}
+
+export function createTestFieldProvider (
+    deps: Omit<FieldPathProviderDependencies, 'navigation'>,
+    documentIndexer: Pick<DocumentIndexer, 'ensureAllOpenDocumentsIndexed'>
+): FieldPathProvider {
+    const navigation = new MatlabNavigationSession({
+        ...deps,
+        indexer: {},
+        documentIndexer: { ...documentIndexer, ensureDocumentParsed: async () => true }
+    } as unknown as NavigationSessionDependencies)
+    return new FieldPathProvider({ ...deps, navigation })
 }
 
 export function createFieldAnalysisProviderHarness (
@@ -318,7 +334,7 @@ export function createFieldAnalysisProviderHarness (
         }
         return true
     })
-    const documentIndexer: FieldPathDocumentIndexer = {
+    const documentIndexer = {
         ensureAllOpenDocumentsIndexed: ensureAllOpenStub
     }
 
@@ -363,15 +379,14 @@ export function createFieldAnalysisProviderHarness (
             : makeDefaultRenameEnvironmentInfo()
     }
 
-    const provider = new FieldPathProvider({
+    const provider = createTestFieldProvider({
         matlabLifecycleManager,
         fileInfoIndex,
-        documentIndexer,
         pathResolver,
         workspaceIndexer,
         pathSynchronizer,
         renameEnvProvider
-    })
+    }, documentIndexer)
 
     const addFile = (fsPath: string, src: string, opts?: AddFixtureFileOptions): string => {
         const uri = toCanonicalFileUri(fsPath)
@@ -442,6 +457,20 @@ export function createFieldAnalysisProviderHarness (
         ensureWorkspaceIndexedStub,
         ensurePathReadyStub,
         resolvePathDetailedStub,
+        target: (uri, line, character) => {
+            const doc = documentManager.get(uri)
+            if (doc == null) throw new Error('Expected an open test document')
+            return {
+                kind: 'position',
+                source: {
+                    uri,
+                    lifecycleState: 'open',
+                    openVersion: doc.version,
+                    textUtf8Sha256: computeSourceDigest(doc.getText())
+                },
+                position: { line, character }
+            }
+        },
         addFile,
         updateOpenDocument,
         commitOpenDocument,

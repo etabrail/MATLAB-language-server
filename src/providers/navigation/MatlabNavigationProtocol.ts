@@ -52,28 +52,24 @@ export interface BoundPositionTarget {
     readonly position: Position
 }
 
-export type MutationTarget = BoundPositionTarget | {
+export interface BoundNameTarget {
     readonly kind: 'name'
     readonly source: NavigationSourceRecord
     readonly selector: NamedNavigationSelector
 }
 
-export type PlanMutationParams =
-    | { readonly operation: 'rename', readonly target: MutationTarget, readonly newName: string }
-    | { readonly operation: 'safeDelete', readonly target: MutationTarget }
+export type BoundSymbolTarget = BoundPositionTarget | BoundNameTarget
 
-export interface NamedReferenceTarget {
-    readonly kind: 'name'
-    readonly uri: string
-    readonly selector: NamedNavigationSelector
-}
+export type PlanMutationParams =
+    | { readonly operation: 'rename', readonly target: BoundSymbolTarget, readonly newName: string }
+    | { readonly operation: 'safeDelete', readonly target: BoundSymbolTarget }
 
 export interface BoundScriptTarget {
     readonly kind: 'script'
     readonly source: NavigationSourceRecord
 }
 
-export type OutgoingTarget = NamedReferenceTarget | BoundScriptTarget
+export type OutgoingTarget = BoundNameTarget | BoundScriptTarget
 
 export interface OutgoingParams {
     readonly target: OutgoingTarget
@@ -177,21 +173,26 @@ export type OutgoingResult =
         readonly sources: readonly []
     }
 
-export type NavigationReferenceTarget = BoundPositionTarget | NamedReferenceTarget
-export type NavigationTarget = NavigationReferenceTarget
+export interface FieldPathUsagesParams {
+    readonly target: BoundPositionTarget
+}
+
+export interface StructShapeParams extends FieldPathUsagesParams {
+    readonly maxDepth: number
+}
 
 export interface DefinitionV6Params {
     readonly target: BoundPositionTarget
 }
 
 export interface ReferencesV6Params {
-    readonly target: NavigationReferenceTarget
+    readonly target: BoundSymbolTarget
     readonly includeDeclaration: boolean
     readonly includeImports: boolean
 }
 
 export interface ImplementationsV7Params {
-    readonly target: NavigationTarget
+    readonly target: BoundSymbolTarget
 }
 
 export type NavigationDeclarationRole = 'definition' | 'prototype' | 'implementation'
@@ -493,11 +494,18 @@ function assertAllowedKeys (
 }
 
 function parseNonEmptyCanonicalFileUri (value: unknown, method: string, context: string): string {
-    if (typeof value !== 'string' || value.trim().length === 0) {
-        invalidParams(method, `${context} must be a non-empty file URI string.`)
+    if (typeof value !== 'string' || !/^file:\/\/[^/?#]*\/[^?#]+$/i.test(value)) {
+        invalidParams(method, `${context} must be an absolute file URI without a query or fragment.`)
     }
-    if (!value.toLowerCase().startsWith('file://')) {
-        invalidParams(method, `${context} must be a local file:// URI; got "${value}".`)
+    // Validate the path before canonicalization removes traversal components.
+    let decoded: string
+    try {
+        decoded = decodeURIComponent(value)
+    } catch {
+        invalidParams(method, 'Malformed URI encoding.')
+    }
+    if (decoded.includes('\\') || decoded.includes('\0') || decoded.split('/').includes('..')) {
+        invalidParams(method, 'Invalid file URI path.')
     }
     return toCanonicalFileUri(value)
 }
@@ -644,32 +652,48 @@ function parseNamedNavigationSelector (raw: unknown, method: string, context: st
     invalidParams(method, `${context}.kind must be "namePath" or "qualifiedName".`)
 }
 
-function parseNamedReferenceTarget (raw: Record<string, unknown>, method: string, context: string): NamedReferenceTarget {
-    assertExactKeys(raw, ['kind', 'uri', 'selector'], method, context)
-    if (raw.kind !== 'name') {
-        invalidParams(method, `${context}.kind must be "name".`)
-    }
-    const uri = parseNonEmptyCanonicalFileUri(raw.uri, method, `${context}.uri`)
-    const selector = parseNamedNavigationSelector(raw.selector, method, `${context}.selector`)
+function parseBoundNameTarget (raw: Record<string, unknown>, method: string): BoundNameTarget {
+    assertExactKeys(raw, ['kind', 'source', 'selector'], method, 'params.target')
     return {
         kind: 'name',
-        uri,
-        selector
+        source: parseNavigationSourceRecord(raw.source, method, 'params.target.source'),
+        selector: parseNamedNavigationSelector(raw.selector, method, 'params.target.selector')
     }
 }
 
-export function parseDefinitionV6Params (raw: unknown): DefinitionV6Params {
-    const method = 'matlab/definitionWithStatus'
+function parseSymbolTarget (raw: unknown, method: string): BoundSymbolTarget {
     if (!isPlainObject(raw)) {
-        invalidParams(method, 'expected parameter object with required key "target".')
-    }
-    assertExactKeys(raw, ['target'], method, 'params')
-    if (!isPlainObject(raw.target)) {
         invalidParams(method, 'params.target must be an object.')
     }
-    return {
-        target: parseBoundPositionTarget(raw.target, method, 'params.target')
+    if (raw.kind === 'name') {
+        return parseBoundNameTarget(raw, method)
     }
+    return parseBoundPositionTarget(raw, method, 'params.target')
+}
+
+function parsePositionRequest (raw: unknown, method: string, keys: string[]): BoundPositionTarget {
+    if (!isPlainObject(raw) || !isPlainObject(raw.target)) {
+        invalidParams(method, 'params.target must be an object.')
+    }
+    assertExactKeys(raw, keys, method, 'params')
+    return parseBoundPositionTarget(raw.target, method, 'params.target')
+}
+
+export function parseDefinitionV6Params (raw: unknown): DefinitionV6Params {
+    return { target: parsePositionRequest(raw, 'matlab/definitionWithStatus', ['target']) }
+}
+
+export function parseFieldPathUsagesParams (raw: unknown): FieldPathUsagesParams {
+    return { target: parsePositionRequest(raw, 'matlab/fieldPathUsagesWithStatus', ['target']) }
+}
+
+export function parseStructShapeParams (raw: unknown): StructShapeParams {
+    const method = 'matlab/structShapeWithStatus'
+    const target = parsePositionRequest(raw, method, ['target', 'maxDepth'])
+    if (!isPlainObject(raw) || typeof raw.maxDepth !== 'number' || !Number.isInteger(raw.maxDepth) || raw.maxDepth < 1 || raw.maxDepth > 8) {
+        invalidParams(method, 'maxDepth must be an integer from 1 through 8.')
+    }
+    return { target, maxDepth: raw.maxDepth }
 }
 
 export function parseReferencesV6Params (raw: unknown): ReferencesV6Params {
@@ -684,20 +708,8 @@ export function parseReferencesV6Params (raw: unknown): ReferencesV6Params {
     if (typeof raw.includeImports !== 'boolean') {
         invalidParams(method, 'params.includeImports must be a boolean.')
     }
-    if (!isPlainObject(raw.target)) {
-        invalidParams(method, 'params.target must be an object.')
-    }
-    const kind = raw.target.kind
-    let target: NavigationReferenceTarget
-    if (kind === 'position') {
-        target = parseBoundPositionTarget(raw.target, method, 'params.target')
-    } else if (kind === 'name') {
-        target = parseNamedReferenceTarget(raw.target, method, 'params.target')
-    } else {
-        invalidParams(method, 'params.target.kind must be "position" or "name".')
-    }
     return {
-        target,
+        target: parseSymbolTarget(raw.target, method),
         includeDeclaration: raw.includeDeclaration,
         includeImports: raw.includeImports
     }
@@ -709,19 +721,7 @@ export function parseImplementationsV7Params (raw: unknown): ImplementationsV7Pa
         invalidParams(method, 'expected parameter object with required key "target".')
     }
     assertExactKeys(raw, ['target'], method, 'params')
-    if (!isPlainObject(raw.target)) {
-        invalidParams(method, 'params.target must be an object.')
-    }
-    const kind = raw.target.kind
-    let target: NavigationTarget
-    if (kind === 'position') {
-        target = parseBoundPositionTarget(raw.target, method, 'params.target')
-    } else if (kind === 'name') {
-        target = parseNamedReferenceTarget(raw.target, method, 'params.target')
-    } else {
-        invalidParams(method, 'params.target.kind must be "position" or "name".')
-    }
-    return { target }
+    return { target: parseSymbolTarget(raw.target, method) }
 }
 
 function parseBoundScriptTarget (raw: Record<string, unknown>, method: string, context: string): BoundScriptTarget {
@@ -748,7 +748,7 @@ export function parseOutgoingParams (raw: unknown): OutgoingParams {
     const kind = raw.target.kind
     let target: OutgoingTarget
     if (kind === 'name') {
-        target = parseNamedReferenceTarget(raw.target, method, 'params.target')
+        target = parseBoundNameTarget(raw.target, method)
     } else if (kind === 'script') {
         target = parseBoundScriptTarget(raw.target, method, 'params.target')
     } else {
@@ -764,36 +764,7 @@ export function parsePlanMutationParams (raw: unknown): PlanMutationParams {
     }
     const keys = raw.operation === 'rename' ? ['operation', 'target', 'newName'] : ['operation', 'target']
     assertExactKeys(raw, keys, method, 'params')
-    if (!isPlainObject(raw.target)) {
-        invalidParams(method, 'target must be an object.')
-    }
-
-    const uri = isPlainObject(raw.target.source) ? raw.target.source.uri : undefined
-    if (typeof uri !== 'string' || !/^file:\/\/[^/]*\/[^?#]+$/i.test(uri)) {
-        invalidParams(method, 'Expected an absolute file URI without a query or fragment.')
-    }
-    // Validate the path before canonicalization removes traversal components.
-    let decoded: string
-    try {
-        decoded = decodeURIComponent(uri)
-    } catch {
-        invalidParams(method, 'Malformed URI encoding.')
-    }
-    if (decoded.includes('\\') || decoded.includes('\0') || decoded.split('/').includes('..')) {
-        invalidParams(method, 'Invalid file URI path.')
-    }
-
-    let target: MutationTarget
-    if (raw.target.kind === 'name') {
-        assertExactKeys(raw.target, ['kind', 'source', 'selector'], method, 'target')
-        target = {
-            kind: 'name',
-            source: parseNavigationSourceRecord(raw.target.source, method, 'target.source'),
-            selector: parseNamedNavigationSelector(raw.target.selector, method, 'target.selector')
-        }
-    } else {
-        target = parseBoundPositionTarget(raw.target, method, 'target')
-    }
+    const target = parseSymbolTarget(raw.target, method)
 
     if (raw.operation === 'safeDelete') {
         return { operation: raw.operation, target }

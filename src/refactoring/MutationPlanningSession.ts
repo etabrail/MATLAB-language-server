@@ -1,16 +1,17 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { ErrorCodes, Location, LSPErrorCodes, ResponseError, TextDocuments } from 'vscode-languageserver'
+import { ErrorCodes, Location, ResponseError, TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import MatlabNavigationSession, {
-    BoundInputStaleError,
+    BoundAnalysisAttempt,
+    BoundAnalysisOptions,
     ConsistencyInvalidatedError,
     NavigationReadTracker,
     NavigationSessionDependencies
 } from '../indexing/MatlabNavigationSession'
 import {
     createTargetSelectionError,
-    MutationTarget,
+    BoundSymbolTarget,
     parsePlanMutationParams,
     PlanMutationParams
 } from '../providers/navigation/MatlabNavigationProtocol'
@@ -22,10 +23,9 @@ import { canonicalFileKey } from '../utils/CanonicalUriUtils'
 import { areRangesEqual } from '../utils/RangeUtils'
 import type MutationPlanManager from './MutationPlanManager'
 
-export type { MutationTarget }
 export interface MutationAttemptContext {
     readonly tracker: NavigationReadTracker
-    readonly target: MutationTarget
+    readonly target: BoundSymbolTarget
     verifySelection: (declarations: readonly Location[]) => void
 }
 
@@ -34,110 +34,86 @@ type PlanningResult = RenameWithStatusResult | SafeDeleteResult
 /** Select and plan against the same committed source. Only dependency changes permit a second attempt. */
 export default class MutationPlanningSession {
     private readonly navigation: MatlabNavigationSession
+    private readonly lifecycle: NavigationSessionDependencies['matlabLifecycleManager']
 
     constructor (
-        private readonly deps: NavigationSessionDependencies,
+        deps: NavigationSessionDependencies,
         private readonly rename: Pick<RenameSymbolProvider, 'planRename'>,
         private readonly safeDelete: Pick<SafeDeleteProvider, 'planSafeDelete'>,
         private readonly manager: Pick<MutationPlanManager, 'discardPlan' | 'isPlanCurrent'>
     ) {
         this.navigation = new MatlabNavigationSession(deps)
+        this.lifecycle = deps.matlabLifecycleManager
     }
 
-    async plan (raw: unknown, documents: TextDocuments<TextDocument>): Promise<PlanningResult> {
+    async plan (raw: unknown, documents: TextDocuments<TextDocument>, options?: BoundAnalysisOptions): Promise<PlanningResult> {
         const params = parsePlanMutationParams(raw)
-        for (let attempt = 0; ; attempt++) {
-            try {
-                return await this.runAttempt(params, documents)
-            } catch (error) {
-                if (error instanceof ConsistencyInvalidatedError && attempt === 0) continue
-                if (error instanceof BoundInputStaleError || error instanceof ConsistencyInvalidatedError) {
-                    throw new ResponseError(LSPErrorCodes.ContentModified, error.message)
-                }
-                throw error
-            }
-        }
+        return await this.navigation.runBoundAnalysis(params.target, documents, options, async guard => {
+            return await this.runAttempt(params, documents, guard)
+        })
     }
 
     private async runAttempt (
         params: PlanMutationParams,
-        documents: TextDocuments<TextDocument>
+        documents: TextDocuments<TextDocument>,
+        guard: BoundAnalysisAttempt
     ): Promise<PlanningResult> {
-        const { target } = params
-        const { fileInfoIndex, pathSynchronizer, pathResolver, matlabLifecycleManager } = this.deps
-        const { canonicalUri, entry: prepared } = await this.navigation.prepareBoundSource(target.source, documents)
-        const generation = prepared.generation
-        const pathEpoch = await pathSynchronizer?.ensurePathReady() ?? 0
-        const tracker = new NavigationReadTracker(
-            fileInfoIndex, pathSynchronizer, pathResolver, matlabLifecycleManager,
-            pathEpoch, pathResolver.getCacheEpoch(), matlabLifecycleManager.getEstablishedSessionRevision?.() ?? null,
-            canonicalFileKey(canonicalUri)
-        )
-        const entry = tracker.getEntry(canonicalUri)
-        if (entry?.generation !== generation) {
-            throw new BoundInputStaleError('Source lifecycle changed during MATLAB path synchronization.')
+        // Pin a first connection before parsing, without rebinding an established session after a restart.
+        if (this.lifecycle.getEstablishedSessionRevision?.() === null) {
+            if (await this.lifecycle.getMatlabConnection(true) == null) {
+                const reason = 'MATLAB connection is required for mutation planning.'
+                return params.operation === 'safeDelete'
+                    ? { status: 'unsupported', reason, canDelete: false }
+                    : { status: 'unsupported', reason }
+            }
+            guard.beginSession()
         }
-        this.navigation.verifyCommittedEntryMatchesBoundSource(entry, target.source)
-        let result: PlanningResult | undefined
-        let failure: unknown
-        try {
-            const selection = target.kind === 'name'
-                ? this.navigation.selectNamedNavigationTarget(canonicalUri, target.selector, entry, tracker)
-                : { position: target.position, entity: undefined }
-            const context: MutationAttemptContext = {
-                tracker,
-                target,
-                verifySelection: declarations => {
-                    const selected = selection.entity
-                    if (selected == null) return
-                    const matches = declarations.some(decl =>
-                        canonicalFileKey(decl.uri) === canonicalFileKey(selected.uri) &&
-                        areRangesEqual(decl.range, selected.selectionRange)
+
+        const { target } = params
+        const { canonicalUri } = await guard.prepare()
+        const { tracker, entry } = await guard.track()
+        const selection = target.kind === 'name'
+            ? this.navigation.selectNamedNavigationTarget(canonicalUri, target.selector, entry, tracker)
+            : { position: target.position, entity: undefined }
+        const context: MutationAttemptContext = {
+            tracker,
+            target,
+            verifySelection: declarations => {
+                const selected = selection.entity
+                if (selected == null) return
+                const matches = declarations.some(decl =>
+                    canonicalFileKey(decl.uri) === canonicalFileKey(selected.uri) &&
+                    areRangesEqual(decl.range, selected.selectionRange)
+                )
+                if (!matches) {
+                    throw createTargetSelectionError(
+                        'target_incomplete', 'The resolved declaration does not match the selected symbol.'
                     )
-                    if (!matches) {
-                        throw createTargetSelectionError(
-                            'target_incomplete', 'The resolved declaration does not match the selected symbol.'
-                        )
-                    }
                 }
             }
-            const input = { textDocument: { uri: canonicalUri }, position: selection.position }
-            result = params.operation === 'rename'
-                ? await this.rename.planRename({ ...input, newName: params.newName }, documents, context)
-                : await this.safeDelete.planSafeDelete(input, documents, context)
-        } catch (error) {
-            failure = error
+        }
+        const input = { textDocument: { uri: canonicalUri }, position: selection.position }
+        const result = params.operation === 'rename'
+            ? await this.rename.planRename({ ...input, newName: params.newName }, documents, context)
+            : await this.safeDelete.planSafeDelete(input, documents, context)
+        const token = result.planToken
+        if (token != null) {
+            guard.onDiscard(() => this.manager.discardPlan(token.planId))
+            guard.onValidate(() => {
+                if (!this.manager.isPlanCurrent(token.planId)) {
+                    throw new ConsistencyInvalidatedError('Workspace state changed before plan publication.')
+                }
+            })
         }
 
-        // Validate the bound source first, including refusal and error paths.
-        const token = result?.planToken
-        try {
-            await this.navigation.verifyBoundSourceMatchesCurrent(target.source, documents)
-            const check = tracker.checkConsistency()
-            if (!check.consistent && check.kind === 'bound_input') {
-                throw new BoundInputStaleError(check.reason)
-            }
-            if (result == null && !(failure instanceof ResponseError && failure.data?.reason != null)) {
-                throw failure
-            }
-            if (!check.consistent) throw new ConsistencyInvalidatedError(check.reason)
-            if (result == null) throw failure
-
-            // The standard editor rename path may return a tokenless edit. This protocol never can.
-            const complete = result.status === 'complete'
-            const validPlan = complete
-                ? token != null && (result.workspaceEdit?.documentChanges?.length ?? 0) > 0
-                : token == null && result.workspaceEdit == null
-            if (!validPlan || ('canDelete' in result && result.canDelete !== complete)) {
-                throw new ResponseError(ErrorCodes.InternalError, 'Inconsistent MATLAB mutation plan result.')
-            }
-            if (token != null && !this.manager.isPlanCurrent(token.planId)) {
-                throw new ConsistencyInvalidatedError('Workspace state changed before plan publication.')
-            }
-            return result
-        } catch (error) {
-            if (token != null) this.manager.discardPlan(token.planId)
-            throw error
+        // The standard editor rename path may return a tokenless edit. This protocol never can.
+        const complete = result.status === 'complete'
+        const validPlan = complete
+            ? token != null && (result.workspaceEdit?.documentChanges?.length ?? 0) > 0
+            : token == null && result.workspaceEdit == null
+        if (!validPlan || ('canDelete' in result && result.canDelete !== complete)) {
+            throw new ResponseError(ErrorCodes.InternalError, 'Inconsistent MATLAB mutation plan result.')
         }
+        return result
     }
 }
