@@ -30,7 +30,7 @@ import DefinitionProvider from '../../src/providers/navigation/DefinitionProvide
 import {
     AnalyzedCalls,
     DefinitionV6Params,
-    ImplementationsV7Params,
+    ImplementationsParams,
     NavigationSourceRecord,
     OutgoingParams,
     OutgoingResult,
@@ -577,7 +577,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             includeDeclaration: true,
             includeImports: false
         }, h.documentManager)
-        assert.ok(result.status === 'complete')
+        assert.ok(result.outcome === 'analyzed')
         assert.deepStrictEqual(result.files.map(file => file.revision), [sourceFor(h, uri)])
         assert.deepStrictEqual(result.entities.map(entity => entity.uri), [uri])
         assert.deepStrictEqual(result.files[0].sites.map(site => site.isDeclaration), [true])
@@ -696,7 +696,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             const run = async (): Promise<unknown> => {
                 switch (operation) {
                     case 'definition': return await h.session.resolveDefinitionV6({ target }, h.documentManager)
-                    case 'implementations': return await h.session.resolveImplementationsV7({ target }, h.documentManager)
+                    case 'implementations': return await h.session.resolveImplementations({ target }, h.documentManager)
                     case 'outgoing calls': return await h.session.resolveOutgoingCalls({ target: { kind: 'script', source } }, h.documentManager)
                     default: return await h.session.resolveReferences({
                         target: operation === 'references'
@@ -1103,7 +1103,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         assert.strictEqual(errCalls, 1, 'Non-retryable PathResolver error must not consume a consistency retry')
     })
 
-    it('reports each independent coverage cause once and retains verified references and implementations', async () => {
+    it('reports workspace limitations separately from skipped files for references and implementations', async () => {
         const skippedFiles = ['LargeA', 'LargeB'].map(name => toCanonicalFileUri('file:///ws/' + name + '.m'))
         const h = createHarness(true, 'file:///ws', {
             skippedFiles,
@@ -1126,17 +1126,42 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             includeDeclaration: false,
             includeImports: false
         }, h.documentManager)
-        const impl = await h.session.resolveImplementationsV7({
+        const impl = await h.session.resolveImplementations({
             target: { kind: 'position', source: sourceFor(h, base), position: Position.create(0, 9) }
         }, h.documentManager)
 
         for (const result of [refs, impl]) {
-            assert.ok(result.status === 'partial')
-            assert.deepStrictEqual(result.coverageCauses, ['release_unavailable', 'skipped_files', 'workspace_discovery'])
+            assert.ok(result.outcome === 'analyzed')
+            assert.deepStrictEqual(result.limitations, ['release_unavailable', 'workspace_discovery'])
+            assert.ok(!('status' in result))
+            assert.ok(!('coverageCauses' in result))
             assert.deepStrictEqual(result.skippedFiles, skippedFiles)
         }
         assert.deepStrictEqual(refs.files.filter(file => file.sites.length > 0).map(file => file.revision.uri), [caller])
         assert.deepStrictEqual(impl.implementationIds.map(id => impl.entities.find(e => e.id === id)?.uri), [child])
+    })
+
+    it('returns unsupported without a target for a reference to an unresolved function', async () => {
+        const h = createHarness()
+        const uri = toCanonicalFileUri('file:///ws/script.m')
+        h.seedClosed(uri, 'missingFunction(1);\n')
+        const result = await h.session.resolveReferences({
+            target: { kind: 'position', source: sourceFor(h, uri), position: Position.create(0, 3) },
+            includeDeclaration: false,
+            includeImports: false
+        }, h.documentManager)
+
+        assert.ok(result.outcome === 'unsupported')
+        assert.ok(result.reason.trim().length > 0)
+        assert.deepStrictEqual(result, {
+            outcome: 'unsupported',
+            reason: result.reason,
+            entities: [],
+            files: [],
+            failedFiles: [],
+            skippedFiles: [],
+            unresolvedCandidates: []
+        })
     })
 
     it('groups reference sites by indexed revision and preserves each physical owner', async () => {
@@ -1159,7 +1184,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             includeImports: false
         }, h.documentManager)
 
-        assert.ok(result.status === 'complete')
+        assert.ok(result.outcome === 'analyzed')
+        assert.deepStrictEqual(result.limitations, [])
         assert.deepStrictEqual(result.files.map(file => file.revision), [caller, script, target].map(uri => sourceFor(h, uri)))
         const owners = new Map(result.entities.map(entity => [entity.id, entity]))
         const [callerFile, scriptFile, targetFile] = result.files
@@ -1207,7 +1233,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         }
 
         const res = await h.session.resolveReferences(params, h.documentManager)
-        assert.strictEqual(res.status, 'complete')
+        assert.strictEqual(res.outcome, 'analyzed')
         assert.deepStrictEqual(res.files.map(file => file.sites.length), [1, 0])
         assert.strictEqual(h.getResolveCalls(), 1, 'Cold-start ensurePathReady 0 -> 1 must not self-invalidate attempt 1')
     })
@@ -1367,7 +1393,11 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             includeImports: false
         }
         const res = await h.session.resolveReferences(params, h.documentManager)
-        assert.strictEqual(res.status, 'unsupported')
+        assert.ok(res.outcome === 'unsupported')
+        assert.ok(res.reason.trim().length > 0)
+        assert.ok(!('limitations' in res))
+        assert.ok(!('status' in res))
+        assert.ok(!('coverageCauses' in res))
         assert.ok('targetEntityId' in res && res.targetEntityId != null, 'Opaque dotted method must be selected and returned as targetEntityId')
         const targetEnt = res.entities.find(e => e.id === res.targetEntityId)!
         assert.strictEqual(targetEnt.name, 'get.Prop')
@@ -1400,7 +1430,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             includeImports: false
         }
         const secRes = await h.session.resolveReferences(dupParamsWithIdx, h.documentManager)
-        assert.ok(secRes.status === 'complete')
+        assert.ok(secRes.outcome === 'analyzed')
         assert.ok(secRes.targetEntityId != null)
         const secEnt = secRes.entities.find(e => e.id === secRes.targetEntityId)!
         assert.ok(secEnt.entityKind === 'section')
@@ -1517,7 +1547,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 }
             })
 
-            const posParams: ImplementationsV7Params = {
+            const posParams: ImplementationsParams = {
                 target: {
                     kind: 'position',
                     source: { uri: baseUri, lifecycleState: 'open', openVersion: 1, textUtf8Sha256: baseV1Sha },
@@ -1525,7 +1555,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 }
             }
             await assert.rejects(
-                async () => await h.session.resolveImplementationsV7(posParams, h.documentManager, {
+                async () => await h.session.resolveImplementations(posParams, h.documentManager, {
                     onAttempt: () => { posAttempts += 1 }
                 }),
                 (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
@@ -1541,7 +1571,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     h.seedOpen(baseUri, baseLogSrc, 4)
                 }
             })
-            const namedParams: ImplementationsV7Params = {
+            const namedParams: ImplementationsParams = {
                 target: {
                     kind: 'name',
                     source: sourceFor(h, baseUri),
@@ -1549,7 +1579,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 }
             }
             await assert.rejects(
-                async () => await h.session.resolveImplementationsV7(namedParams, h.documentManager, {
+                async () => await h.session.resolveImplementations(namedParams, h.documentManager, {
                     onAttempt: () => { namedAttempts += 1 }
                 }),
                 (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
@@ -1584,7 +1614,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     h.diskFiles.set(canonicalFileKey(c.uri), Buffer.from(c.src + '% mutated\n', 'utf8'))
                 })
                 await assert.rejects(
-                    async () => await h.session.resolveImplementationsV7(
+                    async () => await h.session.resolveImplementations(
                         {
                             target: {
                                 kind: 'position',
@@ -1610,10 +1640,10 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 if (n === 1) h.bumpMutationEpoch()
             })
             let attempts = 0
-            const result = await h.session.resolveImplementationsV7({
+            const result = await h.session.resolveImplementations({
                 target: { kind: 'position', source: sourceFor(h, uri), position: Position.create(0, 10) }
             }, h.documentManager, { onAttempt: () => { attempts++ } })
-            assert.strictEqual(result.status, 'complete')
+            assert.strictEqual(result.outcome, 'analyzed')
             assert.strictEqual(attempts, 2)
         })
 
@@ -1636,7 +1666,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     h.bumpMutationEpoch()
                 }
             })
-            const res = await h.session.resolveImplementationsV7(
+            const res = await h.session.resolveImplementations(
                 {
                     target: {
                         kind: 'position',
@@ -1648,7 +1678,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 { onAttempt: () => { attempts += 1 } }
             )
             assert.strictEqual(attempts, 2)
-            assert.strictEqual(res.status, 'complete')
+            assert.strictEqual(res.outcome, 'analyzed')
             assert.strictEqual(res.implementationIds.length, 1)
             assert.strictEqual(h.openDocs.size, 0, 'Closed files must remain closed')
 
@@ -1658,7 +1688,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 h.bumpMutationEpoch()
             })
             await assert.rejects(
-                async () => await h.session.resolveImplementationsV7(
+                async () => await h.session.resolveImplementations(
                     {
                         target: {
                             kind: 'position',
@@ -1686,7 +1716,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 }
                 return select(uri, selector, entry, tracker)
             })
-            const namedRes = await h.session.resolveImplementationsV7(
+            const namedRes = await h.session.resolveImplementations(
                 {
                     target: {
                         kind: 'name',
@@ -1698,7 +1728,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 { onAttempt: () => { selAttempts += 1 } }
             )
             assert.strictEqual(selAttempts, 2)
-            assert.strictEqual(namedRes.status, 'complete')
+            assert.strictEqual(namedRes.outcome, 'analyzed')
             assert.strictEqual(namedRes.implementationIds.length, 1)
         })
 
@@ -1747,32 +1777,33 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             h.pathMap.set('Rich', clsUri)
             h.pathMap.set('Proto', protoUri)
 
-            // 1. Constructor -> complete with empty implementationIds and SymbolKind.Method target
-            const ctorRes = await h.session.resolveImplementationsV7({
+            // 1. Constructor -> empty implementationIds and SymbolKind.Method target
+            const ctorRes = await h.session.resolveImplementations({
                 target: {
                     kind: 'position',
                     source: { uri: clsUri, lifecycleState: 'closed', rawByteSha256: clsSha },
                     position: Position.create(11, 23)
                 }
             }, h.documentManager)
-            assert.ok(ctorRes.status === 'complete')
+            assert.ok(ctorRes.outcome === 'analyzed')
+            assert.deepStrictEqual(ctorRes.limitations, [])
             assert.deepStrictEqual(ctorRes.implementationIds, [])
-            assert.ok(ctorRes.target.kind === 'entity')
+            assert.ok('target' in ctorRes && ctorRes.target.kind === 'entity')
             const ctorId = ctorRes.target.entityId
             const ctorEnt = ctorRes.entities.find(e => e.id === ctorId)!
             assert.strictEqual(ctorEnt.entityKind, 'symbol')
             assert.strictEqual(ctorEnt.symbolKind, SymbolKind.Method)
 
             // 2. @Proto prototype -> preserves target declarationRole === 'prototype' and returns @Proto/doWork.m with 'implementation'
-            const protoRes = await h.session.resolveImplementationsV7({
+            const protoRes = await h.session.resolveImplementations({
                 target: {
                     kind: 'position',
                     source: { uri: protoUri, lifecycleState: 'closed', rawByteSha256: protoSha },
                     position: Position.create(2, 12)
                 }
             }, h.documentManager)
-            assert.ok(protoRes.status === 'complete')
-            assert.ok(protoRes.target.kind === 'entity')
+            assert.ok(protoRes.outcome === 'analyzed')
+            assert.ok('target' in protoRes && protoRes.target.kind === 'entity')
             const protoId = protoRes.target.entityId
             const protoTargetEnt = protoRes.entities.find(e => e.id === protoId)!
             assert.strictEqual(protoTargetEnt.entityKind, 'symbol')
@@ -1787,15 +1818,15 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 assert.strictEqual(protoImplEnt.declarationRole, 'implementation')
             }
 
-            // 3. Abstract property -> complete returning RichSub.AbsProp
-            const absPropRes = await h.session.resolveImplementationsV7({
+            // 3. Abstract property -> RichSub.AbsProp
+            const absPropRes = await h.session.resolveImplementations({
                 target: {
                     kind: 'position',
                     source: { uri: clsUri, lifecycleState: 'closed', rawByteSha256: clsSha },
                     position: Position.create(2, 8)
                 }
             }, h.documentManager)
-            assert.strictEqual(absPropRes.status, 'complete')
+            assert.strictEqual(absPropRes.outcome, 'analyzed')
             assert.strictEqual(absPropRes.implementationIds.length, 1)
             const implProp = absPropRes.entities.find(e => e.id === absPropRes.implementationIds[0])!
             assert.strictEqual(implProp.uri, subUri)
@@ -1808,14 +1839,18 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 [clsUri, clsSha, Position.create(13, 21), SymbolKind.Method],
                 [fnUri, fnSha, Position.create(0, 13), SymbolKind.Function]
             ] as const) {
-                const unsup = await h.session.resolveImplementationsV7({
+                const unsup = await h.session.resolveImplementations({
                     target: {
                         kind: 'position',
                         source: { uri, lifecycleState: 'closed', rawByteSha256: sha },
                         position: pos
                     }
                 }, h.documentManager)
-                assert.strictEqual(unsup.status, 'unsupported')
+                assert.ok(unsup.outcome === 'unsupported')
+                assert.ok(unsup.reason.trim().length > 0)
+                assert.ok(!('limitations' in unsup))
+                assert.ok(!('status' in unsup))
+                assert.ok(!('coverageCauses' in unsup))
                 assert.ok('target' in unsup && unsup.target.kind === 'entity')
                 const entityId = unsup.target.entityId
                 const ent = unsup.entities.find(e => e.id === entityId)!
@@ -1823,14 +1858,14 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             }
 
             // 5. Named script section -> target-verified unsupported with entityKind === 'section'
-            const secUnsup = await h.session.resolveImplementationsV7({
+            const secUnsup = await h.session.resolveImplementations({
                 target: {
                     kind: 'name',
                     source: sourceFor(h, scriptUri),
                     selector: { kind: 'namePath', segments: [{ name: 'Intro' }], matchMode: 'exact' }
                 }
             }, h.documentManager)
-            assert.strictEqual(secUnsup.status, 'unsupported')
+            assert.strictEqual(secUnsup.outcome, 'unsupported')
             assert.ok('target' in secUnsup && secUnsup.target.kind === 'entity')
             const secId = secUnsup.target.entityId
             const secEnt = secUnsup.entities.find(e => e.id === secId)!
@@ -1896,46 +1931,46 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             })
 
             // 1. External superclass CustomTestBase -> target.kind === 'external', local tCheck returned
-            const extRes = await h.session.resolveImplementationsV7({
+            const extRes = await h.session.resolveImplementations({
                 target: {
                     kind: 'position',
                     source: { uri: subExtUri, lifecycleState: 'closed', rawByteSha256: subExtSha },
                     position: Position.create(0, 20)
                 }
             }, h.documentManager)
-            assert.ok(extRes.status === 'complete')
-            assert.ok(extRes.target.kind === 'external')
+            assert.ok(extRes.outcome === 'analyzed')
+            assert.ok('target' in extRes && extRes.target.kind === 'external')
             assert.strictEqual(extRes.target.externalTarget.qualifiedName, 'CustomTestBase')
             assert.strictEqual(extRes.implementationIds.length, 1)
             assert.strictEqual(extRes.entities.length, 1)
             assert.strictEqual(extRes.entities[0].uri, subExtUri)
 
             // 2. Direct external open file outside workspace -> target.kind === 'external', local ExtChild returned
-            const directExtRes = await h.session.resolveImplementationsV7({
+            const directExtRes = await h.session.resolveImplementations({
                 target: {
                     kind: 'position',
                     source: { uri: extOpenUri, lifecycleState: 'open', openVersion: 1, textUtf8Sha256: extOpenSha },
                     position: Position.create(0, 9)
                 }
             }, h.documentManager)
-            assert.ok(directExtRes.status === 'complete')
-            assert.ok(directExtRes.target.kind === 'external')
+            assert.ok(directExtRes.outcome === 'analyzed')
+            assert.ok('target' in directExtRes && directExtRes.target.kind === 'external')
             assert.strictEqual(directExtRes.target.externalTarget.qualifiedName, 'CustomExtBase')
             assert.strictEqual(directExtRes.implementationIds.length, 1)
             assert.strictEqual(directExtRes.entities.length, 1)
             assert.strictEqual(directExtRes.entities[0].uri, extChildUri)
 
-            // 3. Unresolved external superclass FlakyExt -> targetless partial preserving FlakySub URI & name
+            // 3. Unresolved external superclass FlakyExt -> targetless analysis preserving FlakySub URI & name
             const subFlakySha = h.seedClosed(subFlakyUri, subFlakySrc)
-            const flakyRes = await h.session.resolveImplementationsV7({
+            const flakyRes = await h.session.resolveImplementations({
                 target: {
                     kind: 'position',
                     source: { uri: subFlakyUri, lifecycleState: 'closed', rawByteSha256: subFlakySha },
                     position: Position.create(0, 22)
                 }
             }, h.documentManager)
-            assert.ok(flakyRes.status === 'partial')
-            assert.deepStrictEqual(flakyRes.coverageCauses, ['unresolved_superclasses'])
+            assert.ok(flakyRes.outcome === 'analyzed')
+            assert.deepStrictEqual(flakyRes.limitations, [])
             assert.ok(!('target' in flakyRes))
             assert.deepStrictEqual(flakyRes.implementationIds, [])
             assert.deepStrictEqual(flakyRes.entities, [])
@@ -1948,14 +1983,14 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
 
             // 4. Ignored workspace base inside file:///ws -> MUST keep local target.kind === 'entity' (never reclassified external)
             const ignoredSubSha = h.seedClosed(ignoredSubUri, ignoredSubSrc)
-            const ignoredRes = await h.session.resolveImplementationsV7({
+            const ignoredRes = await h.session.resolveImplementations({
                 target: {
                     kind: 'position',
                     source: { uri: ignoredSubUri, lifecycleState: 'closed', rawByteSha256: ignoredSubSha },
                     position: Position.create(0, 24)
                 }
             }, h.documentManager)
-            assert.strictEqual(ignoredRes.status, 'unsupported')
+            assert.strictEqual(ignoredRes.outcome, 'unsupported')
             assert.ok('target' in ignoredRes && ignoredRes.target.kind === 'entity')
             const ignoredId = ignoredRes.target.entityId
             const ignoredEnt = ignoredRes.entities.find(e => e.id === ignoredId)!
@@ -1971,12 +2006,12 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 className: 'ExternalBase',
                 message: 'MATLAB metaclass information is unavailable'
             })
-            const result = await h.session.resolveImplementationsV7({
+            const result = await h.session.resolveImplementations({
                 target: { kind: 'position', source: sourceFor(h, uri), position: Position.create(0, 17) }
             }, h.documentManager)
 
-            assert.ok(result.status === 'partial')
-            assert.deepStrictEqual(result.coverageCauses, ['release_unavailable', 'unresolved_superclasses'])
+            assert.ok(result.outcome === 'analyzed')
+            assert.deepStrictEqual(result.limitations, ['release_unavailable'])
             assert.deepStrictEqual(result.unresolvedSuperclasses.map(item => item.superclassName), ['ExternalBase'])
         })
 
@@ -2004,14 +2039,14 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 }
             })
 
-            const skippedRes = await h.session.resolveImplementationsV7({
+            const skippedRes = await h.session.resolveImplementations({
                 target: {
                     kind: 'position',
                     source: { uri: skippedSubUri, lifecycleState: 'closed', rawByteSha256: skippedSubSha },
                     position: Position.create(0, 24)
                 }
             }, h.documentManager)
-            assert.ok(skippedRes.status === 'unsupported')
+            assert.ok(skippedRes.outcome === 'unsupported')
             assert.strictEqual('target' in skippedRes, false, 'Unindexed in-workspace superclass must never be misclassified as external')
             assert.ok(skippedRes.reason.includes('SkippedBase'))
 
@@ -2038,22 +2073,22 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     properties: []
                 }
             })
-            const outsideRes = await h2.session.resolveImplementationsV7({
+            const outsideRes = await h2.session.resolveImplementations({
                 target: {
                     kind: 'position',
                     source: { uri: outsideSubUri, lifecycleState: 'closed', rawByteSha256: outsideSubSha },
                     position: Position.create(0, 24)
                 }
             }, h2.documentManager)
-            assert.ok(outsideRes.status === 'complete')
-            assert.ok(outsideRes.target.kind === 'external')
+            assert.ok(outsideRes.outcome === 'analyzed')
+            assert.ok('target' in outsideRes && outsideRes.target.kind === 'external')
             assert.strictEqual(outsideRes.target.externalTarget.qualifiedName, 'OutsideUnindexedBase')
             assert.ok(outsideRes.target.externalTarget.origin === 'file')
             assert.strictEqual(outsideRes.target.externalTarget.uri, outsideUnindexedUri)
             assert.strictEqual(outsideRes.implementationIds.length, 1)
         })
 
-        it('omits unmatched implementation sites as partial without creating variable bindings, and returns targetless unsupported when indexWorkspace is false', async () => {
+        it('reports unverified implementation sites without creating variable bindings, and returns targetless unsupported when indexWorkspace is false', async () => {
             const h = createHarness(true)
             const baseUri = toCanonicalFileUri('file:///ws/Base.m')
             const badSubUri = toCanonicalFileUri('file:///ws/BadSub.m')
@@ -2061,29 +2096,29 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             const badSubSrc = 'classdef BadSub < Base\n    methods\n        function y = run(obj)\n            y = 2;\n        end\n        function y = dup(obj)\n            y = 3;\n        end\n    end\nend\n'
             const baseSha = h.seedClosed(baseUri, baseSrc)
             const badSubInfo = buildNavigationCodeInfo(badSubSrc)
-            // Force two distinct physical methods in BadSub to share the exact same declaration range (ambiguous match -> omit + partial)
+            // Force two distinct physical methods in BadSub to share the exact same declaration range (ambiguous match -> omit the site)
             const badMethods = badSubInfo.globalScope.classScope!.nestedScopes
             badMethods[1].declarationNameId.range = [...badMethods[0].declarationNameId.range]
             h.seedClosed(badSubUri, badSubSrc, { codeInfo: badSubInfo })
             h.pathMap.set('Base', baseUri)
 
-            const partialRes = await h.session.resolveImplementationsV7({
+            const unverifiedRes = await h.session.resolveImplementations({
                 target: {
                     kind: 'position',
                     source: { uri: baseUri, lifecycleState: 'closed', rawByteSha256: baseSha },
                     position: Position.create(2, 21)
                 }
             }, h.documentManager)
-            assert.ok(partialRes.status === 'partial')
-            assert.deepStrictEqual(partialRes.coverageCauses, ['unverified_implementation'])
-            assert.deepStrictEqual(partialRes.implementationIds, [])
-            assert.ok(partialRes.entities.every(e => e.entityKind === 'symbol'))
+            assert.ok(unverifiedRes.outcome === 'analyzed')
+            assert.deepStrictEqual(unverifiedRes.limitations, ['unverified_implementation'])
+            assert.deepStrictEqual(unverifiedRes.implementationIds, [])
+            assert.ok(unverifiedRes.entities.every(e => e.entityKind === 'symbol'))
 
             sinon.restore()
             const disabled = createHarness(false)
             disabled.seedClosed(baseUri, 'classdef Base\nend\n')
             let disabledAttempts = 0
-            const disabledRes = await disabled.session.resolveImplementationsV7(
+            const disabledRes = await disabled.session.resolveImplementations(
                 {
                     target: {
                         kind: 'name',
@@ -2095,7 +2130,11 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 { onAttempt: () => { disabledAttempts += 1 } }
             )
             assert.strictEqual(disabledAttempts, 0)
-            assert.strictEqual(disabledRes.status, 'unsupported')
+            assert.ok(disabledRes.outcome === 'unsupported')
+            assert.ok(disabledRes.reason.trim().length > 0)
+            assert.ok(!('limitations' in disabledRes))
+            assert.ok(!('status' in disabledRes))
+            assert.ok(!('coverageCauses' in disabledRes))
             assert.strictEqual('target' in disabledRes, false)
             assert.deepStrictEqual(disabledRes.entities, [])
             assert.deepStrictEqual(disabledRes.sources, [])

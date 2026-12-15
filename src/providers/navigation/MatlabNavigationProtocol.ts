@@ -176,7 +176,7 @@ export interface ReferencesParams {
     readonly includeImports: boolean
 }
 
-export interface ImplementationsV7Params {
+export interface ImplementationsParams {
     readonly target: BoundSymbolTarget
 }
 
@@ -292,56 +292,45 @@ export interface ReferenceFile {
     readonly sites: readonly ReferenceSite[]
 }
 
-export type WorkspaceCoverageCause = 'failed_files' | 'skipped_files' | 'release_unavailable' | 'workspace_discovery'
+// Limitations describe gaps that cannot be inferred from the returned diagnostics or sites.
+export type WorkspaceLimitation = 'release_unavailable' | 'workspace_discovery'
+export type ImplementationLimitation = WorkspaceLimitation | 'unverified_implementation'
 
-export type ReferenceCoverageCause = WorkspaceCoverageCause | 'unresolved_candidates' | 'unresolved_owners'
+interface WorkspaceDiagnostics {
+    readonly failedFiles: readonly string[]
+    readonly skippedFiles: readonly string[]
+}
 
-export type ImplementationCoverageCause = WorkspaceCoverageCause | 'unresolved_superclasses' | 'inheritance_cycles' | 'unverified_implementation'
+interface ReferenceDiagnostics extends WorkspaceDiagnostics {
+    readonly unresolvedCandidates: readonly UnresolvedCandidateInfo[]
+}
 
-export type ReferencesResult =
+export type ReferencesResult = ReferenceDiagnostics & (
     | {
-        readonly status: 'complete'
+        readonly outcome: 'analyzed'
+        readonly limitations: readonly WorkspaceLimitation[]
         readonly targetEntityId: string
         readonly symbolScope: ReferenceSymbolScope
         readonly entities: readonly NavigationEntity[]
         readonly files: readonly ReferenceFile[]
-        readonly failedFiles: readonly []
-        readonly skippedFiles: readonly []
-        readonly unresolvedCandidates: readonly []
     }
     | {
-        readonly status: 'partial'
-        readonly targetEntityId: string
-        readonly symbolScope: ReferenceSymbolScope
-        readonly coverageCauses: readonly ReferenceCoverageCause[]
-        readonly entities: readonly NavigationEntity[]
-        readonly files: readonly ReferenceFile[]
-        readonly failedFiles: readonly string[]
-        readonly skippedFiles: readonly string[]
-        readonly unresolvedCandidates: readonly UnresolvedCandidateInfo[]
-    }
-    | {
-        readonly status: 'unsupported'
+        readonly outcome: 'unsupported'
         readonly reason: string
         readonly entities: readonly []
         readonly files: readonly []
-        readonly failedFiles: readonly string[]
-        readonly skippedFiles: readonly string[]
-        readonly unresolvedCandidates: readonly UnresolvedCandidateInfo[]
     }
     | {
-        readonly status: 'unsupported'
+        readonly outcome: 'unsupported'
+        readonly reason: string
         readonly targetEntityId: string
         readonly symbolScope?: ReferenceSymbolScope
-        readonly reason: string
         readonly entities: readonly NavigationEntity[]
         readonly files: readonly [{ readonly revision: NavigationSourceRecord, readonly sites: readonly [] }]
-        readonly failedFiles: readonly string[]
-        readonly skippedFiles: readonly string[]
-        readonly unresolvedCandidates: readonly UnresolvedCandidateInfo[]
     }
+)
 
-export type ImplementationTargetV7 =
+export type ImplementationTarget =
     | {
         readonly kind: 'entity'
         readonly entityId: string
@@ -351,64 +340,43 @@ export type ImplementationTargetV7 =
         readonly externalTarget: ExternalTarget
     }
 
-export type ImplementationsV7Result =
+interface ImplementationDiagnostics extends WorkspaceDiagnostics {
+    readonly unresolvedSuperclasses: readonly UnresolvedSuperclassInfo[]
+    readonly cycles: readonly HierarchyCycleInfo[]
+}
+
+export type ImplementationsResult = ImplementationDiagnostics & (
     | {
-        readonly status: 'complete'
-        readonly target: ImplementationTargetV7
+        readonly outcome: 'analyzed'
+        readonly limitations: readonly ImplementationLimitation[]
+        readonly target: ImplementationTarget
         readonly implementationIds: readonly string[]
         readonly entities: readonly NavigationEntity[]
         readonly sources: readonly NavigationSourceRecord[]
-        readonly failedFiles: readonly []
-        readonly skippedFiles: readonly []
-        readonly unresolvedSuperclasses: readonly []
-        readonly cycles: readonly []
     }
     | {
-        readonly status: 'partial'
-        readonly target: ImplementationTargetV7
-        readonly coverageCauses: readonly ImplementationCoverageCause[]
-        readonly implementationIds: readonly string[]
-        readonly entities: readonly NavigationEntity[]
-        readonly sources: readonly NavigationSourceRecord[]
-        readonly failedFiles: readonly string[]
-        readonly skippedFiles: readonly string[]
-        readonly unresolvedSuperclasses: readonly UnresolvedSuperclassInfo[]
-        readonly cycles: readonly HierarchyCycleInfo[]
-    }
-    | {
-        readonly status: 'partial'
-        readonly coverageCauses: readonly ImplementationCoverageCause[]
+        readonly outcome: 'analyzed'
+        readonly limitations: readonly ImplementationLimitation[]
         readonly implementationIds: readonly []
         readonly entities: readonly []
         readonly sources: readonly []
-        readonly failedFiles: readonly string[]
-        readonly skippedFiles: readonly string[]
-        readonly unresolvedSuperclasses: readonly UnresolvedSuperclassInfo[]
-        readonly cycles: readonly HierarchyCycleInfo[]
     }
     | {
-        readonly status: 'unsupported'
+        readonly outcome: 'unsupported'
         readonly reason: string
         readonly implementationIds: readonly []
         readonly entities: readonly []
         readonly sources: readonly []
-        readonly failedFiles: readonly string[]
-        readonly skippedFiles: readonly string[]
-        readonly unresolvedSuperclasses: readonly UnresolvedSuperclassInfo[]
-        readonly cycles: readonly HierarchyCycleInfo[]
     }
     | {
-        readonly status: 'unsupported'
-        readonly target: ImplementationTargetV7
+        readonly outcome: 'unsupported'
         readonly reason: string
+        readonly target: ImplementationTarget
         readonly implementationIds: readonly []
         readonly entities: readonly NavigationEntity[]
         readonly sources: readonly NavigationSourceRecord[]
-        readonly failedFiles: readonly string[]
-        readonly skippedFiles: readonly string[]
-        readonly unresolvedSuperclasses: readonly UnresolvedSuperclassInfo[]
-        readonly cycles: readonly HierarchyCycleInfo[]
     }
+)
 
 export type TargetSelectionErrorReason = 'target_not_found' | 'target_ambiguous' | 'target_incomplete'
 
@@ -766,7 +734,7 @@ export function parseReferencesParams (raw: unknown): ReferencesParams {
     }
 }
 
-export function parseImplementationsV7Params (raw: unknown): ImplementationsV7Params {
+export function parseImplementationsParams (raw: unknown): ImplementationsParams {
     const method = 'matlab/resolveImplementations'
     if (!isPlainObject(raw)) {
         invalidParams(method, 'expected parameter object with required key "target".')

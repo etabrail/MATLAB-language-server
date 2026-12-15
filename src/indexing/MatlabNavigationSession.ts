@@ -72,22 +72,21 @@ import {
     createTargetSelectionError,
     DefinitionV6Params,
     DefinitionV6Result,
-    ImplementationCoverageCause,
-    ImplementationsV7Params,
-    ImplementationsV7Result,
-    ImplementationTargetV7,
+    ImplementationLimitation,
+    ImplementationsParams,
+    ImplementationsResult,
+    ImplementationTarget,
     NamedNavigationSelector,
     NavigationSourceRecord,
     OutgoingParams,
     OutgoingResult,
-    ReferenceCoverageCause,
     ReferenceFile,
     ReferenceOwner,
     ReferenceSite,
     ReferencesParams,
     ReferencesResult,
     SymbolNavigationEntity,
-    WorkspaceCoverageCause
+    WorkspaceLimitation
 } from '../providers/navigation/MatlabNavigationProtocol'
 import { RequestType, reportTelemetry } from './SymbolSearchService'
 import { ActionErrorConditions } from '../logging/TelemetryUtils'
@@ -128,18 +127,11 @@ interface PinnedFileEntryState {
     readonly classContributionKeys?: readonly string[]
 }
 
-function workspaceCoverageCauses (
-    failedFiles: ReadonlySet<string>,
-    skippedFiles: ReadonlySet<string>,
-    discoveryError: string | undefined,
-    missingReleaseEnv: boolean
-): WorkspaceCoverageCause[] {
-    const causes: WorkspaceCoverageCause[] = []
-    if (failedFiles.size > 0) causes.push('failed_files')
-    if (skippedFiles.size > 0) causes.push('skipped_files')
-    if (discoveryError != null) causes.push('workspace_discovery')
-    if (missingReleaseEnv) causes.push('release_unavailable')
-    return causes
+function workspaceLimitations (discoveryError: string | undefined, missingReleaseEnv: boolean): WorkspaceLimitation[] {
+    const limitations: WorkspaceLimitation[] = []
+    if (missingReleaseEnv) limitations.push('release_unavailable')
+    if (discoveryError != null) limitations.push('workspace_discovery')
+    return limitations
 }
 
 function sha256Buffer (buf: Buffer): string {
@@ -1199,7 +1191,7 @@ export default class MatlabNavigationSession {
 
             if (targetEntityId == null) {
                 return {
-                    status: 'unsupported',
+                    outcome: 'unsupported',
                     reason: unsupReason,
                     entities: [],
                     files: [],
@@ -1212,7 +1204,7 @@ export default class MatlabNavigationSession {
             // Prove symbolScope only when the reference engine actually classified a reference-search scope
             const provedScope = detailed.target.kind !== 'none' ? analysis.symbolScope : undefined
             return {
-                status: 'unsupported',
+                outcome: 'unsupported',
                 targetEntityId,
                 ...(provedScope != null ? { symbolScope: provedScope } : {}),
                 reason: unsupReason,
@@ -1233,7 +1225,6 @@ export default class MatlabNavigationSession {
             entry: Readonly<FileIndexEntry>
             matches: Array<Omit<ReferenceSite, 'owner'>>
         }>()
-        let hasUnresolvedOwners = false
         for (const site of allMatchedSites) {
             if (!params.includeImports && site.source === 'import') continue
             const { uri, range } = site.location
@@ -1277,37 +1268,17 @@ export default class MatlabNavigationSession {
                     failedFilesSet.add(revision.uri)
                     continue
                 }
-                if (owner.kind === 'unresolved') hasUnresolvedOwners = true
                 sites.push({ ...match, owner })
             }
         }
 
         const failedFiles = Array.from(failedFilesSet).sort()
         const skippedFiles = Array.from(skippedFilesSet).sort()
-        const coverageCauses: ReferenceCoverageCause[] = workspaceCoverageCauses(
-            failedFilesSet, skippedFilesSet, analysis.discoveryError, missingReleaseEnv
-        )
-        if (unresolvedCandidates.length > 0) coverageCauses.push('unresolved_candidates')
-        if (hasUnresolvedOwners) coverageCauses.push('unresolved_owners')
-
-        if (coverageCauses.length === 0) {
-            return {
-                status: 'complete',
-                targetEntityId,
-                symbolScope: analysis.symbolScope,
-                entities: table.buildEntities(),
-                files,
-                failedFiles: [],
-                skippedFiles: [],
-                unresolvedCandidates: []
-            }
-        }
-
         return {
-            status: 'partial',
+            outcome: 'analyzed',
+            limitations: workspaceLimitations(analysis.discoveryError, missingReleaseEnv),
             targetEntityId,
             symbolScope: analysis.symbolScope,
-            coverageCauses: coverageCauses.sort(),
             entities: table.buildEntities(),
             files,
             failedFiles,
@@ -1316,11 +1287,11 @@ export default class MatlabNavigationSession {
         }
     }
 
-    async resolveImplementationsV7 (
-        params: ImplementationsV7Params,
+    async resolveImplementations (
+        params: ImplementationsParams,
         documentManager: TextDocuments<TextDocument>,
         options?: BoundAnalysisOptions
-    ): Promise<ImplementationsV7Result> {
+    ): Promise<ImplementationsResult> {
         return await this.runBoundAnalysis(params.target, documentManager, options, async guard => {
             await this.connect(guard, RequestType.Definition)
             return await this.runSingleImplementationsAttempt(params, documentManager, guard, options)
@@ -1328,11 +1299,11 @@ export default class MatlabNavigationSession {
     }
 
     private async runSingleImplementationsAttempt (
-        params: ImplementationsV7Params,
+        params: ImplementationsParams,
         documentManager: TextDocuments<TextDocument>,
         guard: BoundAnalysisAttempt,
         options?: BoundAnalysisOptions
-    ): Promise<ImplementationsV7Result> {
+    ): Promise<ImplementationsResult> {
         const workspaceIndexer = this.deps.workspaceIndexer
         const pathSynchronizer = this.deps.pathSynchronizer
         if (workspaceIndexer == null || pathSynchronizer == null) {
@@ -1345,7 +1316,7 @@ export default class MatlabNavigationSession {
         const config = await ConfigurationManager.getConfiguration()
         if (!config.indexWorkspace) {
             return {
-                status: 'unsupported',
+                outcome: 'unsupported',
                 reason: 'MATLAB find_implementations requires MATLAB.indexWorkspace to be enabled.',
                 implementationIds: [],
                 entities: [],
@@ -1392,7 +1363,7 @@ export default class MatlabNavigationSession {
         }
         if (wsState.state === 'idle') {
             return {
-                status: 'unsupported',
+                outcome: 'unsupported',
                 reason: 'Workspace indexing is disabled or unsupported by the client.',
                 implementationIds: [],
                 entities: [],
@@ -1455,21 +1426,13 @@ export default class MatlabNavigationSession {
         const unresolvedSuperclasses = [...evalOutcome.unresolvedSuperclasses]
         const cycles = [...evalOutcome.cycles]
 
-        let unverifiedImplementation = (evalOutcome.unverifiedReasons?.length ?? 0) > 0
-        const collectCoverageCauses = (): ImplementationCoverageCause[] => {
-            const causes: ImplementationCoverageCause[] = workspaceCoverageCauses(
-                failedFilesSet, skippedFilesSet, evalOutcome.discoveryError, missingReleaseEnv
-            )
-            if (unresolvedSuperclasses.length > 0) causes.push('unresolved_superclasses')
-            if (cycles.length > 0) causes.push('inheritance_cycles')
-            if (unverifiedImplementation) causes.push('unverified_implementation')
-            return causes.sort()
-        }
+        const limitations = new Set<ImplementationLimitation>(workspaceLimitations(evalOutcome.discoveryError, missingReleaseEnv))
+        if ((evalOutcome.unverifiedReasons?.length ?? 0) > 0) limitations.add('unverified_implementation')
 
         if (evalOutcome.target.kind === 'unresolved_external_class') {
             return {
-                status: 'partial',
-                coverageCauses: collectCoverageCauses(),
+                outcome: 'analyzed',
+                limitations: Array.from(limitations).sort(),
                 implementationIds: [],
                 entities: [],
                 sources: [],
@@ -1482,7 +1445,7 @@ export default class MatlabNavigationSession {
 
         // Materialize target identity
         const table = new NavigationEntityTableBuilder()
-        let wireTarget: ImplementationTargetV7 | undefined
+        let wireTarget: ImplementationTarget | undefined
         let targetEntityKind: NavigationEntityWithoutId['entityKind'] | undefined
 
         if (evalOutcome.target.kind === 'external') {
@@ -1528,7 +1491,7 @@ export default class MatlabNavigationSession {
 
             if (wireTarget == null) {
                 return {
-                    status: 'unsupported',
+                    outcome: 'unsupported',
                     reason: unsupReason,
                     implementationIds: [],
                     entities: [],
@@ -1541,7 +1504,7 @@ export default class MatlabNavigationSession {
             }
 
             return {
-                status: 'unsupported',
+                outcome: 'unsupported',
                 target: wireTarget,
                 reason: unsupReason,
                 implementationIds: [],
@@ -1566,7 +1529,7 @@ export default class MatlabNavigationSession {
             const siteEntry = tracker.getEntry(siteUri)
             if (siteEntry == null || buildCommittedSource(siteEntry, canonicalFileKey(siteUri)) == null) {
                 failedFilesSet.add(siteUri)
-                unverifiedImplementation = true
+                limitations.add('unverified_implementation')
                 continue
             }
             const entity = materializeExactSymbolEntityForLocation(site.location, tracker.getPhysicalFile(siteUri), {
@@ -1574,7 +1537,7 @@ export default class MatlabNavigationSession {
                 allowSection: false
             })
             if (entity == null || entity.entityKind !== 'symbol') {
-                unverifiedImplementation = true
+                limitations.add('unverified_implementation')
                 continue
             }
             matchedEntities.push({ entity, entry: siteEntry })
@@ -1601,7 +1564,7 @@ export default class MatlabNavigationSession {
             const id = table.addEntity(item.entity, item.entry)
             if (id == null) {
                 failedFilesSet.add(item.entity.uri)
-                unverifiedImplementation = true
+                limitations.add('unverified_implementation')
                 continue
             }
             if (!seenImplIds.has(id)) {
@@ -1612,25 +1575,10 @@ export default class MatlabNavigationSession {
 
         const failedFiles = Array.from(failedFilesSet).sort()
         const skippedFiles = Array.from(skippedFilesSet).sort()
-        const coverageCauses = collectCoverageCauses()
-        if (coverageCauses.length === 0) {
-            return {
-                status: 'complete',
-                target: wireTarget,
-                implementationIds,
-                entities: table.buildEntities(),
-                sources: table.buildSources(),
-                failedFiles: [],
-                skippedFiles: [],
-                unresolvedSuperclasses: [],
-                cycles: []
-            }
-        }
-
         return {
-            status: 'partial',
+            outcome: 'analyzed',
+            limitations: Array.from(limitations).sort(),
             target: wireTarget,
-            coverageCauses,
             implementationIds,
             entities: table.buildEntities(),
             sources: table.buildSources(),

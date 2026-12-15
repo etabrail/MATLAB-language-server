@@ -65,7 +65,7 @@ import {
     ExternalFileTargetKind,
     ExternalTarget
 } from './ExternalTarget'
-import { ImplementationsV7Result, parseImplementationsV7Params } from './MatlabNavigationProtocol'
+import { ImplementationsResult, parseImplementationsParams } from './MatlabNavigationProtocol'
 import PathResolver from './PathResolver'
 import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
 import Logger from '../../logging/Logger'
@@ -2149,9 +2149,9 @@ class ImplementationProvider {
         rawParams: unknown,
         documentManager: TextDocuments<TextDocument>,
         options?: BoundAnalysisOptions
-    ): Promise<ImplementationsV7Result> {
-        const params = parseImplementationsV7Params(rawParams)
-        return await this.navigationSession.resolveImplementationsV7(params, documentManager, options)
+    ): Promise<ImplementationsResult> {
+        const params = parseImplementationsParams(rawParams)
+        return await this.navigationSession.resolveImplementations(params, documentManager, options)
     }
 
     private async resolveImplementationsForStandardLsp (

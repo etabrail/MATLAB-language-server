@@ -406,12 +406,13 @@ describe('NavigationSupportProvider', () => {
             assert.deepStrictEqual(references, [Location.create(URI, toRange(FUNCTION_CALL_RANGE))])
         })
 
-        it('returns structured tri-state status from handleReferencesWithStatusRequest and preserves empty [] for definition when MATLAB is unavailable', async () => {
+        it('returns analyzed references with no limitations and preserves empty [] for definition when MATLAB is unavailable', async () => {
             const withStatus = await provider.handleReferencesWithStatusRequest(
                 createBoundReferenceParams(URI, OPEN_DOC_TEXT, 1, Position.create(0, 10), true),
                 documentManager
             )
-            assert.ok(withStatus.status === 'complete')
+            assert.ok(withStatus.outcome === 'analyzed')
+            assert.deepStrictEqual(withStatus.limitations, [])
             assert.strictEqual(withStatus.symbolScope, 'workspace')
             assert.deepStrictEqual(withStatus.files.map(file => file.sites.length), [2])
 
@@ -489,7 +490,7 @@ describe('NavigationSupportProvider', () => {
             )
         })
 
-        it('threads release-aware inheritNestedImports from renameEnvProvider and downgrades to partial when release info is unavailable', async () => {
+        it('threads release-aware inheritNestedImports from renameEnvProvider and reports unavailable release information', async () => {
             const pkgFUri = 'file:///+pkg/f.m'
             const callerUri = 'file:///caller.m'
             const pkgFSrc = 'function y = f()\n    y = 1;\nend\n'
@@ -607,19 +608,19 @@ describe('NavigationSupportProvider', () => {
                 createBoundReferenceParams(pkgFUri, pkgFSrc, 1, Position.create(0, 13), false, false),
                 documentManager
             )
-            assert.strictEqual(r19aRefs.status, 'complete')
+            assert.ok(r19aRefs.outcome === 'analyzed')
+            assert.deepStrictEqual(r19aRefs.limitations, [])
             assert.deepStrictEqual(r19aRefs.files.filter(file => file.sites.length > 0).map(file => [
                 canonicalFileKey(file.revision.uri), file.sites.map(site => site.range.start.line)
             ]), [[canonicalFileKey(callerUri), [2]]])
 
-            // When release metadata is unavailable, status MUST downgrade from `complete` to `partial`
             currentEnv = null
             const missingEnvRefs = await releaseAwareProvider.handleReferencesWithStatusRequest(
                 createBoundReferenceParams(pkgFUri, pkgFSrc, 1, Position.create(0, 13), true, true),
                 documentManager
             )
-            assert.ok(missingEnvRefs.status === 'partial')
-            assert.deepStrictEqual(missingEnvRefs.coverageCauses, ['release_unavailable'])
+            assert.ok(missingEnvRefs.outcome === 'analyzed')
+            assert.deepStrictEqual(missingEnvRefs.limitations, ['release_unavailable'])
         })
 
         it('parses matlab/resolveOutgoingCalls before acquiring MATLAB and forwards onAttempt', async () => {

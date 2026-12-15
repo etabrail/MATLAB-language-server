@@ -37,7 +37,6 @@ import ClientCapabilitiesManager from '../src/lifecycle/ClientCapabilitiesManage
 import DocumentIndexer from '../src/indexing/DocumentIndexer'
 import WorkspaceIndexer from '../src/indexing/WorkspaceIndexer'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../src/lifecycle/ConfigurationManager'
-import { MATLAB_ANALYSIS_PROTOCOL_VERSION } from '../src/lifecycle/MatlabAnalysisProtocol'
 import { MatlabConnection } from '../src/lifecycle/MatlabCommunicationManager'
 import MatlabLifecycleManager from '../src/lifecycle/MatlabLifecycleManager'
 import MVM, { IMVM, MatlabMVMConnectionState } from '../src/mvm/impl/MVM'
@@ -58,6 +57,7 @@ import PathSynchronizer from '../src/lifecycle/PathSynchronizer'
 import PathResolver from '../src/providers/navigation/PathResolver'
 import { startServer } from '../src/server'
 
+const MATLAB_ANALYSIS_PROTOCOL_VERSION = 28
 const analysisCapabilities = { matlabAnalysisProtocol: { version: MATLAB_ANALYSIS_PROTOCOL_VERSION } } as const
 
 interface MockLspConnection {
@@ -673,8 +673,8 @@ describe('server lifecycle and diagnostics orchestration', () => {
         const lsp = createMockLspConnection()
         ClientConnection._setConnection(lsp.connection)
 
-        const mockStatusResult = {
-            status: 'unsupported',
+        const mockReferencesResult = {
+            outcome: 'unsupported',
             reason: 'Workspace indexing disabled.',
             entities: [],
             files: [],
@@ -685,7 +685,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
         const refsWithStatusStub = sinon.stub(
             NavigationSupportProvider.prototype,
             'handleReferencesWithStatusRequest'
-        ).resolves(mockStatusResult)
+        ).resolves(mockReferencesResult)
         const refsStub = sinon.stub(
             NavigationSupportProvider.prototype,
             'handleReferencesRequest'
@@ -723,7 +723,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
             includeImports: false
         }
         const customRes = await customReqCall.args[1](customParams)
-        assert.deepStrictEqual(customRes, mockStatusResult)
+        assert.deepStrictEqual(customRes, mockReferencesResult)
         assert.strictEqual(refsWithStatusStub.calledOnce, true)
         assert.deepStrictEqual(refsWithStatusStub.firstCall.args[0], customParams)
 
@@ -742,7 +742,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
         ClientConnection._setConnection(lsp.connection)
 
         const mockImplResult = {
-            status: 'unsupported' as const,
+            outcome: 'unsupported' as const,
             reason: 'Unsupported target',
             implementationIds: [] as const,
             entities: [] as const,

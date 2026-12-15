@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v27
+# MATLAB Analysis Protocol v28
 
 ## Overview
 
@@ -8,7 +8,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 27
+      "version": 28
     }
   }
 }
@@ -295,43 +295,54 @@ The `entities` table contains exactly the local declarations or local ambiguity 
 
 ### Coverage for references and implementations
 
-For `matlab/referencesWithStatus` and `matlab/resolveImplementations`, a partial response requires `coverageCauses`. This array contains distinct string codes and must have at least one entry. The server emits the codes in lexical order. The client treats them as a set. A partial response has no top-level `reason`. Only an unsupported response carries a top-level `reason`, which must be nonempty. Complete and unsupported responses omit `coverageCauses`.
+Both methods return a closed object with `outcome`, `entities`, `failedFiles`, `skippedFiles` and the method-specific fields below. The outcome determines one additional field.
 
-| Code | Applies to | Evidence |
+| Outcome | Required field | Meaning |
 | --- | --- | --- |
-| `failed_files` | Both | At least one entry in `failedFiles` |
-| `skipped_files` | Both | At least one entry in `skippedFiles` |
-| `unresolved_candidates` | References | At least one entry in `unresolvedCandidates` |
-| `unresolved_owners` | References | At least one site with an unresolved owner |
-| `unresolved_superclasses` | Implementations | At least one entry in `unresolvedSuperclasses` |
-| `inheritance_cycles` | Implementations | At least one entry in `cycles` |
-| `workspace_discovery` | Both | Workspace or class folder discovery was incomplete |
-| `release_unavailable` | Both | MATLAB release information was unavailable for import precedence checks |
-| `unverified_implementation` | Implementations | The server could not verify an implementation, including its declaration or override eligibility |
+| `analyzed` | `limitations` | The server returned its verified findings and all diagnostic evidence. An empty array is valid. |
+| `unsupported` | `reason` | A nonblank explanation of why the search is unavailable. No matches are returned. |
 
-For partial responses, each of the first six codes must be present exactly when its evidence is present. Serena checks this agreement and the allowed codes for the method before applying project rules. The other three causes are independent of the diagnostic arrays. Preserve them even when Serena filters all matches or diagnostics. Individual owner and diagnostic records retain their own reasons.
+The server sends distinct limitation codes in lexical order. Serena treats them as a set. Each method accepts only the codes specified here. Neither method accepts top-level `status` or `coverageCauses`.
 
-Serena counts rejected matches in `dropped_locations` and rejected diagnostics in `dropped_diagnostics`. Each rejected diagnostic carries only its category and the reason for rejection. If a cycle includes a rejected file, withhold the entire cycle because the names can identify the rejected class. Dropping a match makes a complete result partial. Filtering never upgrades a partial result or changes an unsupported result. The REPL and tools use one warning with the retained counts, rejection counts and independent causes.
+| Limitation | Applies to | Meaning |
+| --- | --- | --- |
+| `workspace_discovery` | Both | Workspace or class folder discovery was incomplete. |
+| `release_unavailable` | Both | The server could not check import precedence against the MATLAB release. |
+| `unverified_implementation` | Implementations | The server could not verify an implementation, its declaration or its eligibility to override a member. |
+
+For each analyzed response, Serena combines the limitations with the following causes **before** it applies project rules. The server must return the full diagnostic arrays for these searches. Display limits apply only after admission.
+
+| Cause | Evidence |
+| --- | --- |
+| `failed_files` | At least one entry in `failedFiles` |
+| `skipped_files` | At least one entry in `skippedFiles` |
+| `unresolved_candidates` | At least one entry in `unresolvedCandidates` |
+| `unresolved_owners` | A confirmed reference site with an unresolved owner |
+| `unresolved_superclasses` | At least one entry in `unresolvedSuperclasses` |
+| `inheritance_cycles` | At least one entry in `cycles` |
+
+Any cause or rejected match makes an analyzed result `partial`. All other analyzed results are `complete`. Unsupported results stay `unsupported`. Filtering cannot remove a cause. For example, if a skipped file is ignored and release information is unavailable, Serena retains both causes, counts one rejected diagnostic and reports the release limitation once.
+
+Serena counts rejected matches in `dropped_locations` and rejected diagnostics in `dropped_diagnostics`. Each rejected diagnostic carries only its category and the reason for rejection. If a cycle includes a rejected file, Serena withholds the entire cycle because the names can identify the rejected class. The REPL and tools use one warning with the retained counts, rejection counts and independent limitations.
 
 ### `matlab/referencesWithStatus`
 
-The response has `status`, `entities`, `files`, `failedFiles`, `skippedFiles` and `unresolvedCandidates`. Each status determines the remaining fields.
+The response also requires `files` and `unresolvedCandidates`. The target and scope depend on the outcome.
 
-| Status | Target and scope | Coverage |
+| Outcome | Target and scope | Findings |
 | --- | --- | --- |
-| `complete` | Require `targetEntityId` and `symbolScope`. | All owners are resolved. The three diagnostic arrays are empty. Omit `reason`. |
-| `partial` | Require `targetEntityId` and `symbolScope`. | Retain verified sites and supply `coverageCauses`. |
-| `unsupported` with a verified target | Require `targetEntityId`. Include `symbolScope` only if known. | Give a nonempty `reason`. Return only the target entity and its file with empty `sites`. |
-| `unsupported` without a verified target | Omit `targetEntityId` and `symbolScope`. | Give a nonempty `reason`. Return empty `files` and `entities`. |
+| `analyzed` | Require `targetEntityId` and `symbolScope`. | Return all verified sites, including those with unresolved owners. |
+| `unsupported` with a verified target | Require `targetEntityId`. Include `symbolScope` only if known. | Return only the target entity and its file with empty `sites`. |
+| `unsupported` without a verified target | Omit `targetEntityId` and `symbolScope`. | Return empty `files` and `entities`. |
 
 Each element of `files` has exactly two fields. `revision` is the open or closed source record described above. `sites` is an array of references in that revision. Include one group per canonical file, ordered by indexed URI. Include the target entity's file even when declaration filtering leaves it empty. Each other group must contain at least one site. Files mentioned only in diagnostics do not get a group.
 
 A site has exactly `range`, `source`, `isDeclaration` and `owner`. It inherits its URI from `revision`. The range uses UTF-16 coordinates. The `source` field identifies the match type, such as `identifier` or `import`. The `isDeclaration` field is a boolean. Order sites by start position, end position and match type.
 
 - A resolved owner has the form `{ kind: "entity", entityId }`. The entity must have the exact URI of the group's revision. The entity table contains exactly the target and resolved owners, with one record per ID.
-- An unresolved owner has the form `{ kind: "unresolved", reason }`. Keep the site and report partial coverage. The reason must be nonempty.
+- An unresolved owner has the form `{ kind: "unresolved", reason }`. Keep the site. Serena derives partial coverage from it. The reason must be nonempty.
 
-Serena reports separate counts for confirmed sites with unknown owners (`unresolved_owners`) and possible matches (`unresolved_candidates`). Both categories share the display limit for detailed evidence. When a diagnostic check requires complete references, a partial lookup stops the check and reports the same coverage details.
+Serena shares one immutable `ReferenceCoverage` value across the location, symbol and filtered results. In Python, `result.coverage.unresolved_owners` holds confirmed occurrences with their source snapshots and owner explanations. These sites remain in location results. Only sites with resolved owners can produce referencing symbols. The separate `result.coverage.unresolved_candidates` tuple holds possible matches. The two categories share one display limit, with possible matches first and separate totals and omission counts. When a diagnostic check requires complete references, a partial lookup stops the check and reports the same coverage details.
 
 For owner attribution, prepare one physical symbol tree per file with retained sites in each attempt. Resolve each range independently. Sites with the same physical owner share one entity ID. Prefer the deepest enclosing callable. For script code, use the enclosing explicit section when present. For class-level code, use the enclosing class. Use the file only for proven top-level code. Discard prepared trees before retrying.
 
@@ -341,19 +352,19 @@ Serena checks all revisions and owner links before workspace filtering. A reject
 
 Implementation lookup requires workspace indexing. Standard `textDocument/implementation` is independent of this method.
 
-- **Response (`ImplementationsV7Result`):** Closed-key union discriminated by `status`:
-  - `ImplementationTargetV7`: `{ "kind": "entity", "entityId": string }` **or** `{ "kind": "external", "externalTarget": ExternalTarget }`.
-  - `status: "complete"` — exact keys: `status`, `target`, `implementationIds`, `entities`, `sources`, `failedFiles: []`, `skippedFiles: []`, `unresolvedSuperclasses: []`, `cycles: []` (`reason` forbidden).
-  - `status: "partial"` — two closed variants:
-    - Target-verified: exact keys `status`, `target`, `coverageCauses`, `implementationIds`, `entities`, `sources`, `failedFiles`, `skippedFiles`, `unresolvedSuperclasses`, `cycles`.
-    - Targetless (failed selected superclass metadata lookup): exact keys `status`, `coverageCauses`, `implementationIds: []`, `entities: []`, `sources: []`, `failedFiles`, `skippedFiles`, `unresolvedSuperclasses` (non-empty), `cycles`. Explicit `"target": null` is forbidden.
-  - `status: "unsupported"` — exact keys:
-    - Targetless: `status`, `reason`, `implementationIds: []`, `entities: []`, `sources: []`, `failedFiles`, `skippedFiles`, `unresolvedSuperclasses`, `cycles`.
-    - Target-verified: same plus `target`, where `entities`/`sources` contain only the target entity (if `target.kind === "entity"`) or are empty (if `target.kind === "external"`).
+The response also requires `implementationIds`, `sources`, `unresolvedSuperclasses` and `cycles`. A verified `target` is either `{ "kind": "entity", "entityId": string }` or `{ "kind": "external", "externalTarget": ExternalTarget }`. Omit the key when the target is unavailable. An explicit null is invalid.
+
+| Outcome | Target | Findings |
+| --- | --- | --- |
+| `analyzed` | Verified | Return the target and all verified implementation IDs. |
+| `analyzed` | Unresolved external superclass | Require at least one `unresolvedSuperclasses` diagnostic. Return empty `implementationIds`, `entities` and `sources`. |
+| `unsupported` | Verified | Return empty `implementationIds`. Include only the local target entity and its source. External targets require empty tables. |
+| `unsupported` | Unavailable | Return empty `implementationIds`, `entities` and `sources`. |
+
 - **Target provenance & closure invariants:**
   - Local vs. external target provenance is decided by configured workspace folder containment (`WorkspaceIndexer.getWorkspaceFolderUris()`) and metadata provenance. Any target inside configured workspace folders (even if ignored or excluded from `eligibleFileKeys`) retains `target.kind === "entity"` so the client admission gate refuses ignored/disallowed local targets with `ValueError`. Targets outside all configured workspace folders (e.g., external superclasses or on-path external files) emit `target.kind === "external"` while preserving admitted local workspace implementations.
   - Every `implementationIds[i]` is unique, exists in `entities`, and has `entityKind === "symbol"` (unmatched or ambiguous sites are omitted and mark coverage `partial`; variable `binding` entities are never synthesized).
-  - Local `target` (`target.kind === "entity"`) has `entityKind === "symbol"` for `complete` and `partial`, and `entityKind` in `{"symbol", "section", "file"}` for target-verified `unsupported`.
+  - Local `target` (`target.kind === "entity"`) has `entityKind === "symbol"` for `analyzed`, and `entityKind` in `{"symbol", "section", "file"}` for target-verified `unsupported`.
   - `entities` matches referenced IDs (`implementationIds` ∪ `{target.entityId}`) 1-to-1; `sources` matches the distinct URIs of `entities` 1-to-1.
   - `unresolvedSuperclasses[i]` has exact keys `["subclassUri", "subclassName", "superclassName", "reason"]`; `cycles[i]` has exact keys `["classes", "uris"]` (`uris.length` may be `< classes.length` when a cycle includes external classes).
 

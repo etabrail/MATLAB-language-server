@@ -14,7 +14,7 @@ import PathSynchronizer from '../../../src/lifecycle/PathSynchronizer'
 import NotificationService from '../../../src/notifications/NotificationService'
 import ImplementationProvider from '../../../src/providers/navigation/ImplementationProvider'
 import {
-    parseImplementationsV7Params,
+    parseImplementationsParams,
     parseOutgoingParams,
     parseReferencesParams,
     parseFieldPathUsagesParams,
@@ -37,7 +37,7 @@ describe('MatlabNavigationProtocol', () => {
         const references = (params: object) => parseReferencesParams({
             ...params, includeDeclaration: true, includeImports: false
         })
-        for (const parse of [references, parseImplementationsV7Params, parseOutgoingParams]) {
+        for (const parse of [references, parseImplementationsParams, parseOutgoingParams]) {
             const target = { kind: 'name', source, selector }
             assert.throws(() => parse({ target: { kind: 'name', uri, selector } }), { code: ErrorCodes.InvalidParams })
             assert.throws(() => parse({ target: { ...target, uri } }), { code: ErrorCodes.InvalidParams })
@@ -55,7 +55,7 @@ describe('MatlabNavigationProtocol', () => {
         const references = (params: object) => parseReferencesParams({
             ...params, includeDeclaration: true, includeImports: false
         })
-        for (const parse of [references, parseImplementationsV7Params, parseOutgoingParams]) {
+        for (const parse of [references, parseImplementationsParams, parseOutgoingParams]) {
             assert.deepStrictEqual(parse({ target }).target, target)
             for (const invalid of [
                 { kind: 'all' }, { ...selector, matchMode: 'substring' }, { ...selector, matchMode: 'anchoredSubstring' },
@@ -79,7 +79,7 @@ describe('MatlabNavigationProtocol', () => {
             }
             const source = { uri, lifecycleState: 'closed', rawByteSha256: 'a'.repeat(64) }
             const target = { kind: 'name', source, selector }
-            assert.throws(() => parseImplementationsV7Params({ target }), { code: ErrorCodes.InvalidParams })
+            assert.throws(() => parseImplementationsParams({ target }), { code: ErrorCodes.InvalidParams })
         })
     }
 
@@ -91,7 +91,7 @@ describe('MatlabNavigationProtocol', () => {
             assert.deepStrictEqual(query.scope, { kind: 'file', uri: toCanonicalFileUri(uri) })
             const source = { uri, lifecycleState: 'closed', rawByteSha256: 'a'.repeat(64) }
             const target = { kind: 'name', source, selector }
-            assert.strictEqual(parseImplementationsV7Params({ target }).target.source.uri, toCanonicalFileUri(uri))
+            assert.strictEqual(parseImplementationsParams({ target }).target.source.uri, toCanonicalFileUri(uri))
         }
     })
 
@@ -273,7 +273,7 @@ describe('MatlabNavigationProtocol', () => {
             )
         }
 
-        const validClosed = parseImplementationsV7Params({
+        const validClosed = parseImplementationsParams({
             target: {
                 kind: 'position',
                 source: { uri, lifecycleState: 'closed', rawByteSha256: 'a'.repeat(64) },
@@ -282,7 +282,7 @@ describe('MatlabNavigationProtocol', () => {
         })
         assert.strictEqual(validClosed.target.kind, 'position')
 
-        const validNamed = parseImplementationsV7Params({
+        const validNamed = parseImplementationsParams({
             target: {
                 kind: 'name',
                 source: { uri, lifecycleState: 'closed', rawByteSha256: 'a'.repeat(64) },

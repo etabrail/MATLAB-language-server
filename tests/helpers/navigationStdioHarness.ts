@@ -888,7 +888,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         writeStats()
         try {
             const result = await provider.handleReferencesWithStatusRequest(rawParams as any, liveDocumentManager)
-            stats.outcomes.push({ method, kind: 'result', status: result.status })
+            stats.outcomes.push({ method, kind: 'result', outcome: result.outcome })
             writeStats()
             return result
         } catch (err: unknown) {
@@ -920,7 +920,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
                     }
                 }
             )
-            stats.outcomes.push({ method, kind: 'result', status: result.status })
+            stats.outcomes.push({ method, kind: 'result', outcome: result.outcome })
             writeStats()
             return result
         } catch (err: unknown) {
