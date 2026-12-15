@@ -1,0 +1,418 @@
+{
+  "protocolVersion": 7,
+  "fixtures": {
+    "basic_function": {
+      "callee": {
+        "relativePath": "callee.m",
+        "source": "function y = callee(x)\n    y = x + 1;\nend\n",
+        "sha256": "4da2ddc26fd34a85d463210868cbd2220a29fb90bd91c8cdde8d0ffda23bb113",
+        "declarationName": "callee",
+        "declarationRange": [
+          0,
+          0,
+          2,
+          3
+        ],
+        "selectionRange": [
+          0,
+          13,
+          0,
+          19
+        ]
+      },
+      "caller": {
+        "relativePath": "caller.m",
+        "source": "function out = caller(a)\n    out = callee(a);\nend\n",
+        "sha256": "4d2a12ddc56575d65aba5ed1924e8babfe899eab98169fa57fe61895db3d81e6",
+        "ownerName": "caller",
+        "ownerRange": [
+          0,
+          0,
+          2,
+          3
+        ],
+        "ownerSelectionRange": [
+          0,
+          15,
+          0,
+          21
+        ],
+        "callPosition": [
+          1,
+          12
+        ],
+        "callRange": [
+          1,
+          10,
+          1,
+          16
+        ]
+      }
+    },
+    "stale_replacement": {
+      "alpha": {
+        "relativePath": "alpha.m",
+        "source": "function y = alpha()\n    y = 1;\nend\n",
+        "sha256": "8261cc69c34fc3230918957f74249dd1897ce9f18b25d4f0902619d4faa39bb0",
+        "declarationRange": [
+          0,
+          0,
+          2,
+          3
+        ],
+        "selectionRange": [
+          0,
+          13,
+          0,
+          18
+        ]
+      },
+      "beta_": {
+        "relativePath": "beta_.m",
+        "source": "function y = beta_()\n    y = 2;\nend\n",
+        "sha256": "5e89a19ef708bdc87b2cd22e6cb640d15ba5f319ccac7ac51ee4df22a3431753",
+        "declarationRange": [
+          0,
+          0,
+          2,
+          3
+        ],
+        "selectionRange": [
+          0,
+          13,
+          0,
+          18
+        ]
+      },
+      "callerBefore": {
+        "relativePath": "stale_caller.m",
+        "source": "function out = stale_caller()\n    out = alpha();\nend\n",
+        "sha256": "8032a9c5dbd5feadc7cc4fe3edf816eed2c5c49bfa99a30bc94859eca3f099ed",
+        "callPosition": [
+          1,
+          10
+        ],
+        "callRange": [
+          1,
+          10,
+          1,
+          15
+        ]
+      },
+      "callerAfter": {
+        "relativePath": "stale_caller.m",
+        "source": "function out = stale_caller()\n    out = beta_();\nend\n",
+        "sha256": "b96b8ffdcbc4fd4ab6c94377a19c47445c1cea85fbb0ebf4edd3f13760b9c807",
+        "callPosition": [
+          1,
+          10
+        ],
+        "callRange": [
+          1,
+          10,
+          1,
+          15
+        ]
+      }
+    },
+    "multi_field_writes": {
+      "relativePath": "multi_writes.m",
+      "source": "function v = multi_writes()\n    s.field = 1;\n    s.field = 2;\n    v = s.field;\nend\n",
+      "sha256": "eae1400df6db9d3c067eda4f72314b69ceffb81346d919bea6de235f8da5ff3b",
+      "write1FieldRange": [
+        1,
+        6,
+        1,
+        11
+      ],
+      "write2FieldRange": [
+        2,
+        6,
+        2,
+        11
+      ],
+      "readFieldPosition": [
+        3,
+        11
+      ],
+      "readFieldRange": [
+        3,
+        10,
+        3,
+        15
+      ]
+    },
+    "script_and_sections": {
+      "relativePath": "run_analysis.m",
+      "source": "topRes = callee(0);\n%% Compute\nsecRes = callee(1);\nfunction r = localHelper()\n    r = callee(2);\nend\n",
+      "sha256": "d8fb51d30d82246fd813ecd95a4ae49e9dfdb9bbeecd1cdf71cc5b6263553b18",
+      "topLevelCallRange": [
+        0,
+        9,
+        0,
+        15
+      ],
+      "sectionName": "Compute",
+      "sectionRange": [
+        1,
+        0,
+        2,
+        19
+      ],
+      "sectionCallRange": [
+        2,
+        9,
+        2,
+        15
+      ],
+      "localHelperName": "localHelper",
+      "localHelperRange": [
+        3,
+        0,
+        5,
+        3
+      ],
+      "localHelperSelectionRange": [
+        3,
+        13,
+        3,
+        24
+      ],
+      "localHelperCallRange": [
+        4,
+        8,
+        4,
+        14
+      ]
+    },
+    "external_class_method": {
+      "classdef": {
+        "relativePath": "@Widget/Widget.m",
+        "source": "classdef Widget\n    methods\n        y = compute(obj, x)\n    end\nend\n",
+        "sha256": "6f4be89c248fa6729cd68385bfdb3ac87f35212f38c59e0ddbca36afe02cd56f",
+        "className": "Widget",
+        "classRange": [
+          0,
+          0,
+          4,
+          3
+        ],
+        "classSelectionRange": [
+          0,
+          9,
+          0,
+          15
+        ],
+        "prototypeRange": [
+          2,
+          8,
+          2,
+          27
+        ],
+        "prototypeSelectionRange": [
+          2,
+          12,
+          2,
+          19
+        ]
+      },
+      "implementation": {
+        "relativePath": "@Widget/compute.m",
+        "source": "function y = compute(obj, x)\n    y = callee(x);\nend\n",
+        "sha256": "7a77f98a77da23e2462d1557c3bb74831148668dbfae875424d21d49a2cb7635",
+        "methodName": "compute",
+        "methodRange": [
+          0,
+          0,
+          2,
+          3
+        ],
+        "methodSelectionRange": [
+          0,
+          13,
+          0,
+          20
+        ],
+        "callRange": [
+          1,
+          8,
+          1,
+          14
+        ]
+      }
+    },
+    "recursive_and_imports": {
+      "pkgTarget": {
+        "relativePath": "+pkg/target.m",
+        "package": "pkg",
+        "source": "function y = target(n)\n    if n > 0\n        y = target(n - 1);\n    else\n        y = 0;\n    end\nend\n",
+        "sha256": "a2c1870b7b6777799a4262318521ff8dbc7b8ca97f36d73e65f947d80c23d6e9",
+        "declarationRange": [
+          0,
+          0,
+          6,
+          3
+        ],
+        "selectionRange": [
+          0,
+          13,
+          0,
+          19
+        ],
+        "recursiveCallRange": [
+          2,
+          12,
+          2,
+          18
+        ]
+      },
+      "usesPkg": {
+        "relativePath": "uses_pkg.m",
+        "source": "function y = uses_pkg()\n    import pkg.target\n    y = target(2);\nend\n",
+        "sha256": "c55e8adc16544180f63265ddf235ea24c490c67690697c3d16d34406996adcfb",
+        "importRange": [
+          1,
+          15,
+          1,
+          21
+        ],
+        "callRange": [
+          2,
+          8,
+          2,
+          14
+        ]
+      }
+    },
+    "implementations_hierarchy": {
+      "base": {
+        "relativePath": "Base.m",
+        "source": "classdef Base\n    properties (Abstract)\n        Mode\n    end\n    methods (Abstract)\n        y = run(obj, x)\n    end\n    methods (Access = {?FriendChild})\n        function y = helper(obj)\n            y = 0;\n        end\n    end\n    methods (Sealed)\n        function y = locked(obj)\n            y = 1;\n        end\n    end\n    methods\n        function obj = Base()\n        end\n    end\nend\n",
+        "sha256": "ed5b4b9b9add24678382614703e1ded1fa04c32a08f7c5b5a238dde31952eedf",
+        "classPosition": [
+          0,
+          9
+        ],
+        "modePosition": [
+          2,
+          8
+        ],
+        "runPosition": [
+          5,
+          12
+        ],
+        "helperPosition": [
+          8,
+          21
+        ],
+        "lockedPosition": [
+          13,
+          21
+        ],
+        "ctorPosition": [
+          18,
+          23
+        ]
+      },
+      "left": {
+        "relativePath": "Left.m",
+        "source": "classdef Left < Base\n    properties\n        Mode = 1\n    end\n    methods\n        function y = run(obj, x)\n            y = x + 1;\n        end\n    end\nend\n",
+        "sha256": "1444c9ce426e9980a235aac48d8fca684ecaa469bec2d5ca7142a5dde5e13386"
+      },
+      "right": {
+        "relativePath": "Right.m",
+        "source": "classdef Right < Base\n    properties\n        Mode = 2\n    end\n    methods\n        function y = run(obj, x)\n            y = x + 2;\n        end\n    end\nend\n",
+        "sha256": "1181b7ccea00163750c8a632a9cb1c4e69fa2cc3a90961ba83de7967f5e650f1"
+      },
+      "diamond": {
+        "relativePath": "Diamond.m",
+        "source": "classdef Diamond < Left & Right\n    properties\n        Mode = 3\n    end\n    methods\n        function y = run(obj, x)\n            y = x + 3;\n        end\n    end\nend\n",
+        "sha256": "05c529a266ac411f43223f9f5b6f82340bfb132e9dd568372ae9b6ab935f6fe5"
+      },
+      "friendChild": {
+        "relativePath": "FriendChild.m",
+        "source": "classdef FriendChild < Base\n    properties\n        Mode = 4\n    end\n    methods\n        function y = helper(obj)\n            y = 10;\n        end\n    end\nend\n",
+        "sha256": "c77df1bb8cc37cdbf3f0736e58d50040b0a43dca183e6996ea6172ede6f6ade3"
+      },
+      "nonFriendChild": {
+        "relativePath": "NonFriendChild.m",
+        "source": "classdef NonFriendChild < Base\n    methods\n        function y = helper(obj)\n            y = 20;\n        end\n    end\nend\n",
+        "sha256": "3f561542eb4503d2acb15d85a82f8c599b777c5a9c46a3c32251f4bbf0bc514f"
+      },
+      "sealedBase": {
+        "relativePath": "SealedBase.m",
+        "source": "classdef (Sealed) SealedBase\n    methods\n        function y = run(obj)\n            y = 0;\n        end\n    end\nend\n",
+        "sha256": "414c81932427754409c8d08fc4b8b89ff2664cedaa3e9383d73603e86443d067",
+        "classPosition": [
+          0,
+          18
+        ]
+      },
+      "protoClass": {
+        "relativePath": "@ProtoBase/ProtoBase.m",
+        "source": "classdef ProtoBase\n    methods\n        y = compute(obj, x)\n    end\nend\n",
+        "sha256": "92202e21e810a6e1fe1feac37e4c69371751b9ef963d423c9ad91b3471465c05",
+        "prototypePosition": [
+          2,
+          12
+        ]
+      },
+      "protoImpl": {
+        "relativePath": "@ProtoBase/compute.m",
+        "source": "function y = compute(obj, x)\n    y = x * 2;\nend\n",
+        "sha256": "bf7004b01864554c6a5597d739f6dd418fbf8bc57b0ad94049cef255e3512f02"
+      }
+    },
+    "implementations_replacement_race": {
+      "baseBefore": {
+        "relativePath": "Base.m",
+        "source": "classdef Base\n    methods\n        function y = run(obj)\n            y = 1;\n        end\n    end\nend\n",
+        "sha256": "54fce20e2e537b573dc1a20dd3e1a7403fe611c1eabf72c0e8f38359e7b10638",
+        "methodPosition": [
+          2,
+          21
+        ]
+      },
+      "baseAfter": {
+        "relativePath": "Base.m",
+        "source": "classdef Base\n    methods\n        function y = log(obj)\n            y = 2;\n        end\n    end\nend\n",
+        "sha256": "8654a627fb84031af5fdb0eb5bc7f406fe6135dabb5c561557571d432b0ffd58",
+        "methodPosition": [
+          2,
+          21
+        ]
+      },
+      "childBefore": {
+        "relativePath": "Child.m",
+        "source": "classdef Child < Base\n    methods\n        function y = run(obj)\n            y = 10;\n        end\n    end\nend\n",
+        "sha256": "e6380e2ff762981e7dc618bf71b4f9897127305870a730ac010aa9f355805f68",
+        "methodPosition": [
+          2,
+          21
+        ]
+      },
+      "childAfter": {
+        "relativePath": "Child.m",
+        "source": "classdef Child < Base\n    methods\n        function y = log(obj)\n            y = 20;\n        end\n    end\nend\n",
+        "sha256": "0a8e34db642c5ee9be551ccc9791f03e80481a05c6d668c4785028252021326b",
+        "methodPosition": [
+          2,
+          21
+        ]
+      },
+      "childBoth": {
+        "relativePath": "Child.m",
+        "source": "classdef Child < Base\n    methods\n        function y = run(obj)\n            y = 10;\n        end\n        function y = log(obj)\n            y = 20;\n        end\n    end\nend\n",
+        "sha256": "bac255122ebe3c7421c9d1830b2e47b4835a9e56141315b8efbc7e7978692c42",
+        "runPosition": [
+          2,
+          21
+        ],
+        "logPosition": [
+          5,
+          21
+        ]
+      }
+    }
+  }
+}

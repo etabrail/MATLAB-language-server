@@ -4,7 +4,6 @@ import { TextDocument } from 'vscode-languageserver-textdocument'
 import {
     DidChangeWatchedFilesNotification,
     DidChangeWatchedFilesRegistrationOptions,
-    ImplementationParams,
     InitializeParams,
     InitializeResult,
     RenameParams,
@@ -617,8 +616,8 @@ export async function startServer (): Promise<void> {
         return await implementationProvider.handleImplementationRequest(params, documentManager)
     })
 
-    registerAnalysisRequest('matlab/implementationsWithStatus', async (params: ImplementationParams) => {
-        return await implementationProvider.handleImplementationsWithStatusRequest(params, documentManager)
+    registerAnalysisRequest('matlab/resolveImplementations', async (params: unknown) => {
+        return await implementationProvider.handleResolveImplementationsRequest(params, documentManager)
     })
 
     connection.onReferences(async params => {

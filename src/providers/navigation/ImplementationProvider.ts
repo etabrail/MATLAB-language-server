@@ -7,16 +7,19 @@ import {
     LSPErrorCodes,
     Position,
     ResponseError,
+    SymbolKind,
     TextDocuments
 } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex, {
+    FileIndexEntry,
     MatlabClassdefInfo,
     MatlabClassInfo,
     MatlabCodeInfo,
     MatlabFunctionInfo,
     MatlabFunctionScopeInfo,
-    ScopedNamedRange
+    ScopedNamedRange,
+    TrackedFileInfoView
 } from '../../indexing/FileInfoIndex'
 import {
     buildClassHierarchyIndex,
@@ -44,21 +47,30 @@ import {
     captureWorkspaceAnalysisSnapshot,
     classifyClassFolderRelation,
     collectEligibleWorkspaceKeys,
-    isWorkspaceAnalysisSnapshotUnchanged
+    isWorkspaceAnalysisSnapshotUnchanged,
+    WorkspaceAnalysisSnapshot
 } from '../../indexing/WorkspaceAnalysisSnapshot'
 import { RequestType, reportTelemetry } from '../../indexing/SymbolSearchService'
 import DocumentIndexer from '../../indexing/DocumentIndexer'
 import Indexer from '../../indexing/Indexer'
+import MatlabNavigationSession from '../../indexing/MatlabNavigationSession'
 import WorkspaceIndexer, { WorkspaceIndexState } from '../../indexing/WorkspaceIndexer'
-import ConfigurationManager from '../../lifecycle/ConfigurationManager'
+import ConfigurationManager, { Settings } from '../../lifecycle/ConfigurationManager'
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
+import { ExternalDefinitionTargetInfo } from './DefinitionProvider'
+import { ImplementationsV7Result, parseImplementationsV7Params } from './MatlabNavigationProtocol'
 import PathResolver from './PathResolver'
 import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
 import Logger from '../../logging/Logger'
 import { ActionErrorConditions } from '../../logging/TelemetryUtils'
-import { canonicalFileKey, normalizeMatlabSourceText, toCanonicalFileUri } from '../../utils/CanonicalUriUtils'
+import {
+    canonicalFileKey,
+    isPathWithinFolder,
+    normalizeMatlabSourceText,
+    toCanonicalFileUri
+} from '../../utils/CanonicalUriUtils'
 import { isPositionWithinRange } from '../../utils/PositionUtils'
 import { areRangesEqual } from '../../utils/RangeUtils'
 
@@ -74,8 +86,39 @@ export interface ImplementationsWithStatusResult {
     cycles?: HierarchyCycleInfo[]
 }
 
+export interface ImplementationDeclarationSite {
+    readonly location: Location
+    readonly expectedKinds: ReadonlySet<SymbolKind>
+}
+
+export type EvaluatedImplementationTarget =
+    | {
+        readonly kind: 'local'
+        readonly declarationLocation: Location
+        readonly expectedKinds?: ReadonlySet<SymbolKind>
+    }
+    | {
+        readonly kind: 'external'
+        readonly externalTarget: ExternalDefinitionTargetInfo
+    }
+    | {
+        readonly kind: 'none'
+    }
+
+export interface SingleImplementationEvaluationResult {
+    readonly status: ImplementationCompletenessStatus
+    readonly target: EvaluatedImplementationTarget
+    readonly sites: readonly ImplementationDeclarationSite[]
+    readonly reason?: string
+    readonly failedFiles: readonly string[]
+    readonly skippedFiles: readonly string[]
+    readonly unresolvedSuperclasses: readonly UnresolvedSuperclassInfo[]
+    readonly cycles: readonly HierarchyCycleInfo[]
+}
+
 export interface ImplementationDependencies {
     readonly fileInfoIndex: FileInfoIndex
+    readonly trackedView?: TrackedFileInfoView
     readonly documentManager: TextDocuments<TextDocument>
     readonly documentIndexer: DocumentIndexer
     readonly workspaceIndexer: WorkspaceIndexer
@@ -90,11 +133,47 @@ export interface ImplementationDependencies {
 const DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS = 60_000
 const MAX_SNAPSHOT_ATTEMPTS = 2
 
+const CLASS_EXPECTED_KINDS: ReadonlySet<SymbolKind> = new Set([SymbolKind.Class])
+const METHOD_EXPECTED_KINDS: ReadonlySet<SymbolKind> = new Set([SymbolKind.Method, SymbolKind.Constructor])
+const PROPERTY_EXPECTED_KINDS: ReadonlySet<SymbolKind> = new Set([SymbolKind.Property])
+const FUNCTION_EXPECTED_KINDS: ReadonlySet<SymbolKind> = new Set([SymbolKind.Function])
+const ENUM_EXPECTED_KINDS: ReadonlySet<SymbolKind> = new Set([SymbolKind.EnumMember])
+
+interface SubclassContextInfo {
+    readonly uri: string
+    readonly name: string
+}
+
 type ResolvedImplementationTarget =
-    | { readonly kind: 'constructor' }
-    | { readonly kind: 'unsupported', readonly reason: string }
-    | { readonly kind: 'workspace_class', readonly classKey: string, readonly isInPrivateFolder: boolean }
-    | { readonly kind: 'external_class', readonly qualifiedName: string, readonly isSealed: boolean }
+    | {
+        readonly kind: 'constructor'
+        readonly classUri?: string
+        readonly qualifiedName?: string
+        readonly declarationLocation?: Location
+        readonly expectedKinds?: ReadonlySet<SymbolKind>
+    }
+    | {
+        readonly kind: 'unsupported'
+        readonly reason: string
+        readonly declarationLocation?: Location
+        readonly expectedKinds?: ReadonlySet<SymbolKind>
+        readonly qualifiedName?: string
+        readonly externalKind?: ExternalDefinitionTargetInfo['kind']
+    }
+    | {
+        readonly kind: 'workspace_class'
+        readonly classKey: string
+        readonly classUri: string
+        readonly declarationLocation: Location
+        readonly isInPrivateFolder: boolean
+        readonly originSubclass?: SubclassContextInfo
+    }
+    | {
+        readonly kind: 'external_class'
+        readonly qualifiedName: string
+        readonly isSealed: boolean
+        readonly uri?: string
+    }
     | {
         readonly kind: 'external_class_error'
         readonly qualifiedName: string
@@ -105,18 +184,102 @@ type ResolvedImplementationTarget =
     | {
         readonly kind: 'method'
         readonly classKey: string
+        readonly classUri: string
         readonly methodName: string
         readonly methodInfo: MatlabFunctionInfo
         readonly isPrototype: boolean
+        readonly declarationLocation?: Location
         readonly isInPrivateFolder: boolean
+        readonly originSubclass?: SubclassContextInfo
     }
     | {
         readonly kind: 'property'
         readonly classKey: string
+        readonly classUri: string
         readonly propName: string
         readonly prop: ScopedNamedRange
+        readonly declarationLocation: Location
         readonly isInPrivateFolder: boolean
+        readonly originSubclass?: SubclassContextInfo
     }
+
+function readEntry (uri: string, deps: Pick<ImplementationDependencies, 'fileInfoIndex' | 'trackedView'>): Readonly<FileIndexEntry> | undefined {
+    return deps.trackedView != null
+        ? deps.trackedView.getEntry(uri)
+        : deps.fileInfoIndex.getEntry(uri)
+}
+
+function readEntryByKey (
+    canonicalKey: string,
+    deps: Pick<ImplementationDependencies, 'fileInfoIndex' | 'trackedView'>
+): Readonly<FileIndexEntry> | undefined {
+    return deps.trackedView != null
+        ? deps.trackedView.getEntryByCanonicalKey(canonicalKey)
+        : deps.fileInfoIndex.getEntryByCanonicalKey(canonicalKey)
+}
+
+function isUriInConfiguredWorkspace (
+    uri: string,
+    workspaceIndexer: WorkspaceIndexer,
+    config: Settings
+): boolean {
+    const canonicalUri = toCanonicalFileUri(uri)
+    if (typeof workspaceIndexer.getWorkspaceFolderUris === 'function') {
+        const folders = workspaceIndexer.getWorkspaceFolderUris()
+        if (folders.length > 0) {
+            return folders.some(folderUri => isPathWithinFolder(canonicalUri, folderUri))
+        }
+    }
+    if (typeof workspaceIndexer.isUriEligibleForWorkspace === 'function') {
+        return workspaceIndexer.isUriEligibleForWorkspace(canonicalUri, config)
+    }
+    return false
+}
+
+function formatQualifiedClassName (codeInfo: MatlabCodeInfo, classdef: MatlabClassdefInfo): string {
+    const name = classdef.declarationNameId.name
+    return codeInfo.package.length > 0 ? `${codeInfo.package}.${name}` : name
+}
+
+function getSubclassContextInfo (
+    contextUri: string,
+    deps: ImplementationDependencies
+): SubclassContextInfo {
+    const canonicalUri = toCanonicalFileUri(contextUri)
+    const ctxEntry = readEntry(canonicalUri, deps)
+    const ctxCodeInfo = ctxEntry?.status === 'ok' ? ctxEntry.codeInfo : undefined
+    const ctxClassdef = ctxCodeInfo?.globalScopeInfo.classScope?.classdefInfo
+    const ctxName = ctxCodeInfo != null && ctxClassdef != null
+        ? formatQualifiedClassName(ctxCodeInfo, ctxClassdef)
+        : canonicalUri
+    return {
+        uri: canonicalUri,
+        name: ctxName
+    }
+}
+
+function getMethodTargetDeclarationLocation (
+    methodInfo: MatlabFunctionInfo,
+    isPrototype: boolean
+): Location | undefined {
+    if (isPrototype && methodInfo.prototypeDeclaration != null) {
+        return Location.create(
+            toCanonicalFileUri(methodInfo.prototypeDeclaration.uri),
+            methodInfo.prototypeDeclaration.declarationNameId.range
+        )
+    }
+    const concrete = getConcreteMethodDeclarationLocation(methodInfo)
+    if (concrete != null) {
+        return concrete
+    }
+    if (methodInfo.prototypeDeclaration != null) {
+        return Location.create(
+            toCanonicalFileUri(methodInfo.prototypeDeclaration.uri),
+            methodInfo.prototypeDeclaration.declarationNameId.range
+        )
+    }
+    return undefined
+}
 
 function isInPrivateFolder (uri: string): boolean {
     const normalized = uri.replace(/\\/g, '/')
@@ -197,14 +360,17 @@ function getEnclosingFunctionScopeAt (
 
 function getSourceIndexForCodeInfo (
     codeInfo: MatlabCodeInfo,
-    fileInfoIndex: FileInfoIndex,
-    documentManager: TextDocuments<TextDocument>
+    deps: Pick<ImplementationDependencies, 'fileInfoIndex' | 'trackedView' | 'documentManager'>
 ): SourceIndex | null {
-    const entry = fileInfoIndex.getEntry(codeInfo.uri)
+    if (deps.trackedView != null) {
+        const committed = deps.trackedView.getCommittedNormalizedSourceText(codeInfo.uri)
+        return committed != null ? new SourceIndex(committed) : null
+    }
+    const entry = deps.fileInfoIndex.getEntry(codeInfo.uri)
     if (entry?.normalizedSourceText != null) {
         return new SourceIndex(entry.normalizedSourceText)
     }
-    const openDoc = findOpenDocumentByUri(documentManager, codeInfo.uri)
+    const openDoc = findOpenDocumentByUri(deps.documentManager, codeInfo.uri)
     if (openDoc != null) {
         return new SourceIndex(normalizeMatlabSourceText(openDoc.getText()))
     }
@@ -217,6 +383,7 @@ async function resolveBaseClassRefTarget (
     deps: ImplementationDependencies,
     pathEpoch: number
 ): Promise<ResolvedImplementationTarget> {
+    const originSubclass = getSubclassContextInfo(contextUri, deps)
     const pathRes = await deps.pathResolver.resolvePathDetailed(baseName, contextUri, '')
     if (pathRes.status === 'error') {
         throw new ResponseError(
@@ -226,13 +393,17 @@ async function resolveBaseClassRefTarget (
     }
 
     if (pathRes.status === 'resolved') {
-        const entry = deps.fileInfoIndex.getEntryByCanonicalKey(pathRes.canonicalKey)
+        const entry = readEntryByKey(pathRes.canonicalKey, deps)
         const classdef = entry?.status === 'ok' ? entry.codeInfo?.globalScopeInfo.classScope?.classdefInfo : undefined
         if (entry != null && classdef != null) {
+            const classUri = toCanonicalFileUri(entry.uri)
             return {
                 kind: 'workspace_class',
                 classKey: pathRes.canonicalKey,
-                isInPrivateFolder: isInPrivateFolder(entry.uri)
+                classUri,
+                declarationLocation: Location.create(classUri, classdef.declarationNameId.range),
+                isInPrivateFolder: isInPrivateFolder(classUri),
+                originSubclass
             }
         }
     }
@@ -243,21 +414,16 @@ async function resolveBaseClassRefTarget (
             return {
                 kind: 'external_class',
                 qualifiedName: metaRes.metadata.name,
-                isSealed: metaRes.metadata.isSealed
+                isSealed: metaRes.metadata.isSealed,
+                ...(pathRes.status === 'resolved' ? { uri: toCanonicalFileUri(pathRes.uri) } : {})
             }
         }
         if (metaRes.status === 'error') {
-            const ctxEntry = deps.fileInfoIndex.getEntry(contextUri)
-            const ctxClassdef = ctxEntry?.codeInfo?.globalScopeInfo.classScope?.classdefInfo
-            const ctxPkg = ctxEntry?.codeInfo?.package ?? ''
-            const ctxName = ctxClassdef != null
-                ? (ctxPkg.length > 0 ? `${ctxPkg}.${ctxClassdef.declarationNameId.name}` : ctxClassdef.declarationNameId.name)
-                : contextUri
             return {
                 kind: 'external_class_error',
                 qualifiedName: baseName,
-                subclassUri: toCanonicalFileUri(contextUri),
-                subclassName: ctxName,
+                subclassUri: originSubclass.uri,
+                subclassName: originSubclass.name,
                 reason: metaRes.message
             }
         }
@@ -275,7 +441,7 @@ async function resolveImplementationTarget (
     deps: ImplementationDependencies,
     pathEpoch: number
 ): Promise<ResolvedImplementationTarget> {
-    const entry = deps.fileInfoIndex.getEntry(canonicalUri)
+    const entry = readEntry(canonicalUri, deps)
     const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
     if (codeInfo == null) {
         return {
@@ -289,11 +455,18 @@ async function resolveImplementationTarget (
 
     // 1. Direct declaration-site inspection inside classdef block
     if (classScope != null && classdefInfo != null && isPositionWithinRange(position, classdefInfo.range)) {
-        const classKey = canonicalFileKey(codeInfo.uri)
-        const inPrivate = isInPrivateFolder(codeInfo.uri)
+        const classUri = toCanonicalFileUri(codeInfo.uri)
+        const classKey = canonicalFileKey(classUri)
+        const inPrivate = isInPrivateFolder(classUri)
 
         if (isPositionWithinRange(position, classdefInfo.declarationNameId.range)) {
-            return { kind: 'workspace_class', classKey, isInPrivateFolder: inPrivate }
+            return {
+                kind: 'workspace_class',
+                classKey,
+                classUri,
+                declarationLocation: Location.create(classUri, classdefInfo.declarationNameId.range),
+                isInPrivateFolder: inPrivate
+            }
         }
 
         // Cursor on a superclass name in `classdef Sub < Base`
@@ -311,15 +484,24 @@ async function resolveImplementationTarget (
                 canonicalFileKey(proto.uri) === classKey &&
                 isPositionWithinRange(position, proto.declarationNameId.range)
             ) {
+                const protoLoc = Location.create(toCanonicalFileUri(proto.uri), proto.declarationNameId.range)
                 if (methodInfo.isConstructor) {
-                    return { kind: 'constructor' }
+                    return {
+                        kind: 'constructor',
+                        classUri,
+                        qualifiedName: `${formatQualifiedClassName(codeInfo, classdefInfo)}.${methodName}`,
+                        declarationLocation: protoLoc,
+                        expectedKinds: METHOD_EXPECTED_KINDS
+                    }
                 }
                 return {
                     kind: 'method',
                     classKey,
+                    classUri,
                     methodName,
                     methodInfo,
                     isPrototype: true,
+                    declarationLocation: protoLoc,
                     isInPrivateFolder: inPrivate
                 }
             }
@@ -330,7 +512,11 @@ async function resolveImplementationTarget (
             if (isPositionWithinRange(position, enumInfo.range)) {
                 return {
                     kind: 'unsupported',
-                    reason: 'find_implementations is not supported for class enumeration members.'
+                    reason: 'find_implementations is not supported for class enumeration members.',
+                    declarationLocation: Location.create(classUri, enumInfo.range),
+                    expectedKinds: ENUM_EXPECTED_KINDS,
+                    qualifiedName: `${formatQualifiedClassName(codeInfo, classdefInfo)}.${enumInfo.name}`,
+                    externalKind: 'unknown'
                 }
             }
         }
@@ -341,8 +527,10 @@ async function resolveImplementationTarget (
                 return {
                     kind: 'property',
                     classKey,
+                    classUri,
                     propName: prop.name,
                     prop,
+                    declarationLocation: Location.create(classUri, prop.range),
                     isInPrivateFolder: inPrivate
                 }
             }
@@ -353,42 +541,70 @@ async function resolveImplementationTarget (
     const enclosingFn = getEnclosingFunctionScopeAt(codeInfo, position)
     if (enclosingFn != null && isPositionWithinRange(position, enclosingFn.declarationNameId.range)) {
         const fnName = enclosingFn.declarationNameId.name
+        const fnLoc = Location.create(toCanonicalFileUri(codeInfo.uri), enclosingFn.declarationNameId.range)
         if (fnName.includes('.')) {
+            const assocClassdef = codeInfo.associatedClassInfo?.classdefInfo
+            const assocCodeInfo = assocClassdef?.parentScope.codeInfo
             return {
                 kind: 'unsupported',
-                reason: 'find_implementations is not supported for property accessors or converter methods.'
+                reason: 'find_implementations is not supported for property accessors or converter methods.',
+                declarationLocation: fnLoc,
+                expectedKinds: METHOD_EXPECTED_KINDS,
+                qualifiedName: assocCodeInfo != null && assocClassdef != null
+                    ? `${formatQualifiedClassName(assocCodeInfo, assocClassdef)}.${fnName}`
+                    : fnName,
+                externalKind: 'method'
             }
         }
         if (enclosingFn.functionInfo.isMethod) {
-            if (enclosingFn.functionInfo.isConstructor) {
-                return { kind: 'constructor' }
-            }
             const assocClassdef = codeInfo.associatedClassInfo?.classdefInfo
+            if (enclosingFn.functionInfo.isConstructor) {
+                const classDefUri = assocClassdef != null ? toCanonicalFileUri(assocClassdef.parentScope.codeInfo.uri) : toCanonicalFileUri(codeInfo.uri)
+                const assocCodeInfo = assocClassdef?.parentScope.codeInfo
+                return {
+                    kind: 'constructor',
+                    classUri: classDefUri,
+                    qualifiedName: assocCodeInfo != null && assocClassdef != null
+                        ? `${formatQualifiedClassName(assocCodeInfo, assocClassdef)}.${fnName}`
+                        : fnName,
+                    declarationLocation: fnLoc,
+                    expectedKinds: METHOD_EXPECTED_KINDS
+                }
+            }
             if (assocClassdef == null) {
                 return {
                     kind: 'unsupported',
-                    reason: 'Associated classdef declaration is missing or invalid.'
+                    reason: 'Associated classdef declaration is missing or invalid.',
+                    declarationLocation: fnLoc,
+                    expectedKinds: METHOD_EXPECTED_KINDS
                 }
             }
-            const classDefUri = assocClassdef.parentScope.codeInfo.uri
+            const classDefUri = toCanonicalFileUri(assocClassdef.parentScope.codeInfo.uri)
             return {
                 kind: 'method',
                 classKey: canonicalFileKey(classDefUri),
+                classUri: classDefUri,
                 methodName: fnName,
                 methodInfo: enclosingFn.functionInfo,
                 isPrototype: false,
+                declarationLocation: fnLoc,
                 isInPrivateFolder: isInPrivateFolder(classDefUri)
             }
         }
         return {
             kind: 'unsupported',
-            reason: 'find_implementations is only supported for MATLAB classes, methods, and Abstract properties (not standalone, local, or nested functions).'
+            reason: 'find_implementations is only supported for MATLAB classes, methods, and Abstract properties (not standalone, local, or nested functions).',
+            declarationLocation: fnLoc,
+            expectedKinds: FUNCTION_EXPECTED_KINDS,
+            qualifiedName: codeInfo.package.length > 0 ? `${codeInfo.package}.${fnName}` : fnName,
+            externalKind: 'function'
         }
     }
 
     // 3. Usage site resolution via Wave 3.1 resolveTargetDescriptor
     const target = await resolveTargetDescriptor(canonicalUri, position, {
         fileInfoIndex: deps.fileInfoIndex,
+        trackedView: deps.trackedView,
         documentManager: deps.documentManager,
         documentIndexer: deps.documentIndexer,
         workspaceIndexer: deps.workspaceIndexer,
@@ -400,45 +616,75 @@ async function resolveImplementationTarget (
     })
 
     if (target.kind === 'class') {
+        const ownerEntry = readEntryByKey(target.canonicalDefKey, deps)
+        const ownerCodeInfo = ownerEntry?.status === 'ok' ? ownerEntry.codeInfo : undefined
+        const ownerClassScope = ownerCodeInfo?.globalScopeInfo.classScope
+        const ownerClassdef = ownerClassScope?.classdefInfo
+        const classUri = toCanonicalFileUri(ownerEntry?.uri ?? target.defUri)
         if (target.selectedDeclarationKind === 'constructor') {
-            return { kind: 'constructor' }
+            const ctorName = ownerClassdef?.declarationNameId.name ?? target.name
+            const ctorInfo = ownerClassScope?.functionScopes.get(ctorName)
+            const ctorLoc = ctorInfo != null ? getMethodTargetDeclarationLocation(ctorInfo, false) : undefined
+            return {
+                kind: 'constructor',
+                classUri,
+                qualifiedName: ownerCodeInfo != null && ownerClassdef != null
+                    ? `${formatQualifiedClassName(ownerCodeInfo, ownerClassdef)}.${ctorName}`
+                    : `${target.qualifiedName}.${ctorName}`,
+                declarationLocation: ctorLoc ?? (
+                    ownerClassdef != null ? Location.create(classUri, ownerClassdef.declarationNameId.range) : undefined
+                ),
+                expectedKinds: ctorLoc != null ? METHOD_EXPECTED_KINDS : CLASS_EXPECTED_KINDS
+            }
         }
-        return {
-            kind: 'workspace_class',
-            classKey: target.canonicalDefKey,
-            isInPrivateFolder: isInPrivateFolder(target.defUri)
+        if (ownerClassdef != null) {
+            return {
+                kind: 'workspace_class',
+                classKey: target.canonicalDefKey,
+                classUri,
+                declarationLocation: Location.create(classUri, ownerClassdef.declarationNameId.range),
+                isInPrivateFolder: isInPrivateFolder(classUri)
+            }
         }
     }
 
     if (target.kind === 'static_method' || target.kind === 'private_static_method') {
-        const ownerEntry = deps.fileInfoIndex.getEntryByCanonicalKey(target.canonicalClassDefKey)
-        const ownerMethod = ownerEntry?.codeInfo?.globalScopeInfo.classScope?.functionScopes.get(target.memberName)
+        const ownerEntry = readEntryByKey(target.canonicalClassDefKey, deps)
+        const ownerMethod = ownerEntry?.status === 'ok'
+            ? ownerEntry.codeInfo?.globalScopeInfo.classScope?.functionScopes.get(target.memberName)
+            : undefined
         if (ownerMethod != null) {
+            const classUri = toCanonicalFileUri(ownerEntry?.uri ?? target.classDefUri)
             return {
                 kind: 'method',
                 classKey: target.canonicalClassDefKey,
+                classUri,
                 methodName: target.memberName,
                 methodInfo: ownerMethod,
                 isPrototype: false,
-                isInPrivateFolder: isInPrivateFolder(target.classDefUri)
+                declarationLocation: getMethodTargetDeclarationLocation(ownerMethod, false),
+                isInPrivateFolder: isInPrivateFolder(classUri)
             }
         }
     }
 
     if (target.kind === 'local_class') {
-        const ownerEntry = deps.fileInfoIndex.getEntryByCanonicalKey(target.canonicalClassDefKey)
-        const ownerClass = ownerEntry?.codeInfo?.globalScopeInfo.classScope
+        const ownerEntry = readEntryByKey(target.canonicalClassDefKey, deps)
+        const ownerClass = ownerEntry?.status === 'ok' ? ownerEntry.codeInfo?.globalScopeInfo.classScope : undefined
         if (ownerClass != null && ownerEntry != null) {
+            const classUri = toCanonicalFileUri(ownerEntry.uri)
             if (target.memberKind === 'method') {
                 const ownerMethod = ownerClass.functionScopes.get(target.memberName)
                 if (ownerMethod != null) {
                     return {
                         kind: 'method',
                         classKey: target.canonicalClassDefKey,
+                        classUri,
                         methodName: target.memberName,
                         methodInfo: ownerMethod,
                         isPrototype: false,
-                        isInPrivateFolder: isInPrivateFolder(ownerEntry.uri)
+                        declarationLocation: getMethodTargetDeclarationLocation(ownerMethod, false),
+                        isInPrivateFolder: isInPrivateFolder(classUri)
                     }
                 }
             } else {
@@ -447,9 +693,11 @@ async function resolveImplementationTarget (
                     return {
                         kind: 'property',
                         classKey: target.canonicalClassDefKey,
+                        classUri,
                         propName: target.memberName,
                         prop: ownerProp,
-                        isInPrivateFolder: isInPrivateFolder(ownerEntry.uri)
+                        declarationLocation: Location.create(classUri, ownerProp.range),
+                        isInPrivateFolder: isInPrivateFolder(classUri)
                     }
                 }
             }
@@ -464,16 +712,23 @@ async function resolveImplementationTarget (
     }
 
     if (target.kind === 'public_function') {
+        const declLoc = target.declarations[0]
         return {
             kind: 'unsupported',
-            reason: 'find_implementations is not supported for standalone MATLAB functions.'
+            reason: 'find_implementations is not supported for standalone MATLAB functions.',
+            ...(declLoc != null ? { declarationLocation: Location.create(toCanonicalFileUri(declLoc.uri), declLoc.range), expectedKinds: FUNCTION_EXPECTED_KINDS } : {}),
+            qualifiedName: target.qualifiedName,
+            externalKind: 'function'
         }
     }
 
     if (target.kind === 'local_file') {
+        const isLocalFn = target.localSubtype === 'local_function' || target.localSubtype === 'nested_function'
+        const declLoc = isLocalFn ? target.localDeclarations[0] : undefined
         return {
             kind: 'unsupported',
-            reason: `find_implementations is not supported for file-local symbol (${target.localSubtype}).`
+            reason: `find_implementations is not supported for file-local symbol (${target.localSubtype}).`,
+            ...(declLoc != null ? { declarationLocation: Location.create(toCanonicalFileUri(declLoc.uri), declLoc.range), expectedKinds: FUNCTION_EXPECTED_KINDS } : {})
         }
     }
 
@@ -547,7 +802,7 @@ function collectClassFolderSiblingDiagnostics (
     classDefFolder: string | undefined,
     failedFiles: readonly string[],
     skippedFiles: readonly string[],
-    fileInfoIndex: FileInfoIndex
+    deps: Pick<ImplementationDependencies, 'fileInfoIndex' | 'trackedView'>
 ): { folderFailed: string[], folderSkipped: string[] } {
     if (classDefFolder == null) {
         return { folderFailed: [], folderSkipped: [] }
@@ -564,7 +819,10 @@ function collectClassFolderSiblingDiagnostics (
             folderSkipped.add(uri)
         }
     }
-    for (const entry of fileInfoIndex.getAllEntries()) {
+    const entries = deps.trackedView != null
+        ? deps.trackedView.getClassFolderEntries(classDefFolder)
+        : deps.fileInfoIndex.getAllEntries()
+    for (const entry of entries) {
         if (classifyClassFolderRelation(entry.uri, classDefFolder) === 'direct_method') {
             if (entry.status === 'error') {
                 folderFailed.add(toCanonicalFileUri(entry.uri))
@@ -759,7 +1017,7 @@ function evaluateMethodImplementations (
     methodInfo: MatlabFunctionInfo,
     isPrototype: boolean,
     hierarchy: ClassHierarchyIndex,
-    fileInfoIndex: FileInfoIndex,
+    deps: Pick<ImplementationDependencies, 'fileInfoIndex' | 'trackedView'>,
     failedFiles: readonly string[],
     skippedFiles: readonly string[],
     wsDiscoveryErrors: readonly string[]
@@ -789,7 +1047,7 @@ function evaluateMethodImplementations (
                 ownerNode.classDefFolder,
                 failedFiles,
                 skippedFiles,
-                fileInfoIndex
+                deps
             )
             const protoReasons: string[] = [...wsDiscoveryErrors]
             if (missingOwnPrototypeImplReason != null) {
@@ -825,7 +1083,7 @@ function evaluateMethodImplementations (
                 ownerNode.classDefFolder,
                 failedFiles,
                 skippedFiles,
-                fileInfoIndex
+                deps
             )
             const protoReasons: string[] = [...wsDiscoveryErrors]
             if (missingOwnPrototypeImplReason != null) {
@@ -894,7 +1152,7 @@ function evaluateExternalMethodImplementations (
     isPrototype: boolean,
     ownerClassDefFolder: string | undefined,
     hierarchy: ClassHierarchyIndex,
-    fileInfoIndex: FileInfoIndex,
+    deps: Pick<ImplementationDependencies, 'fileInfoIndex' | 'trackedView'>,
     failedFiles: readonly string[],
     skippedFiles: readonly string[],
     wsDiscoveryErrors: readonly string[]
@@ -938,7 +1196,7 @@ function evaluateExternalMethodImplementations (
                 ownerClassDefFolder,
                 failedFiles,
                 skippedFiles,
-                fileInfoIndex
+                deps
             )
             const protoReasons: string[] = [...wsDiscoveryErrors]
             if (missingOwnPrototypeImplReason != null) {
@@ -973,7 +1231,7 @@ function evaluateExternalMethodImplementations (
                 ownerClassDefFolder,
                 failedFiles,
                 skippedFiles,
-                fileInfoIndex
+                deps
             )
             const protoReasons: string[] = [...wsDiscoveryErrors]
             if (missingOwnPrototypeImplReason != null) {
@@ -1120,23 +1378,23 @@ function evaluateExternalPropertyImplementations (
 
 type ExternalOwnerMetadataResult =
     | { kind: 'ok', metadata: ExternalClassMetadata }
-    | { kind: 'error', qualifiedName: string, subclassUri: string, message: string }
+    | { kind: 'error', qualifiedName: string, subclassUri: string, subclassName: string, message: string }
     | { kind: 'unavailable' }
 
 async function resolveExternalOwnerMetadata (
     classKey: string,
     hierarchy: ClassHierarchyIndex,
     deps: ImplementationDependencies,
-    pathEpoch: number
+    pathEpoch: number,
+    originSubclass?: SubclassContextInfo
 ): Promise<ExternalOwnerMetadataResult> {
-    const ownerEntry = deps.fileInfoIndex.getEntryByCanonicalKey(classKey)
+    const ownerEntry = readEntryByKey(classKey, deps)
     const codeInfo = ownerEntry?.status === 'ok' ? ownerEntry.codeInfo : undefined
     const classdef = codeInfo?.globalScopeInfo.classScope?.classdefInfo
     if (ownerEntry == null || codeInfo == null || classdef == null) {
         return { kind: 'unavailable' }
     }
-    const name = classdef.declarationNameId.name
-    const qualifiedName = codeInfo.package.length > 0 ? `${codeInfo.package}.${name}` : name
+    const qualifiedName = formatQualifiedClassName(codeInfo, classdef)
 
     const existingExt = hierarchy.getExternalClass(qualifiedName)
     if (existingExt?.metadata != null) {
@@ -1151,7 +1409,8 @@ async function resolveExternalOwnerMetadata (
             return {
                 kind: 'error',
                 qualifiedName,
-                subclassUri: toCanonicalFileUri(ownerEntry.uri),
+                subclassUri: originSubclass?.uri ?? toCanonicalFileUri(ownerEntry.uri),
+                subclassName: originSubclass?.name ?? qualifiedName,
                 message: metaRes.message
             }
         }
@@ -1159,10 +1418,629 @@ async function resolveExternalOwnerMetadata (
     return { kind: 'unavailable' }
 }
 
+function buildEvaluatedDeclarationTarget (
+    declarationLocation: Location | undefined,
+    expectedKinds: ReadonlySet<SymbolKind> | undefined,
+    workspaceIndexer: WorkspaceIndexer,
+    config: Settings,
+    externalFallback?: ExternalDefinitionTargetInfo
+): EvaluatedImplementationTarget {
+    if (declarationLocation != null) {
+        const canonicalDeclUri = toCanonicalFileUri(declarationLocation.uri)
+        if (isUriInConfiguredWorkspace(canonicalDeclUri, workspaceIndexer, config)) {
+            return {
+                kind: 'local',
+                declarationLocation: Location.create(canonicalDeclUri, declarationLocation.range),
+                ...(expectedKinds != null ? { expectedKinds } : {})
+            }
+        }
+        if (externalFallback != null) {
+            return {
+                kind: 'external',
+                externalTarget: {
+                    ...externalFallback,
+                    uri: externalFallback.uri ?? canonicalDeclUri
+                }
+            }
+        }
+    }
+    if (externalFallback != null) {
+        return {
+            kind: 'external',
+            externalTarget: externalFallback
+        }
+    }
+    return { kind: 'none' }
+}
+
+function wrapLegacyResultForAttempt (
+    legacy: ImplementationsWithStatusResult,
+    target: EvaluatedImplementationTarget,
+    siteExpectedKinds: ReadonlySet<SymbolKind>
+): SingleImplementationEvaluationResult {
+    return {
+        status: legacy.status,
+        target,
+        sites: legacy.locations.map(location => ({
+            location,
+            expectedKinds: siteExpectedKinds
+        })),
+        ...(legacy.reason != null ? { reason: legacy.reason } : {}),
+        failedFiles: legacy.failedFiles ?? [],
+        skippedFiles: legacy.skippedFiles ?? [],
+        unresolvedSuperclasses: legacy.unresolvedSuperclasses ?? [],
+        cycles: legacy.cycles ?? []
+    }
+}
+
+function toLegacyImplementationsResult (single: SingleImplementationEvaluationResult): ImplementationsWithStatusResult {
+    return {
+        locations: deduplicateAndSortLocations(single.sites.map(site => site.location)),
+        status: single.status,
+        ...(single.reason != null ? { reason: single.reason } : {}),
+        ...(single.failedFiles.length > 0 ? { failedFiles: [...single.failedFiles] } : {}),
+        ...(single.skippedFiles.length > 0 ? { skippedFiles: [...single.skippedFiles] } : {}),
+        ...(single.unresolvedSuperclasses.length > 0 ? { unresolvedSuperclasses: [...single.unresolvedSuperclasses] } : {}),
+        ...(single.cycles.length > 0 ? { cycles: [...single.cycles] } : {})
+    }
+}
+
+function buildPrivateFolderEvaluatedTarget (
+    target: Extract<ResolvedImplementationTarget, { readonly isInPrivateFolder: boolean }>,
+    deps: ImplementationDependencies,
+    config: Settings
+): EvaluatedImplementationTarget {
+    if (target.kind === 'workspace_class') {
+        const ownerEntry = readEntryByKey(target.classKey, deps)
+        const ownerCodeInfo = ownerEntry?.status === 'ok' ? ownerEntry.codeInfo : undefined
+        const ownerClassdef = ownerCodeInfo?.globalScopeInfo.classScope?.classdefInfo
+        const qualifiedName = ownerCodeInfo != null && ownerClassdef != null
+            ? formatQualifiedClassName(ownerCodeInfo, ownerClassdef)
+            : target.classUri
+        return buildEvaluatedDeclarationTarget(
+            target.declarationLocation,
+            CLASS_EXPECTED_KINDS,
+            deps.workspaceIndexer,
+            config,
+            { qualifiedName, kind: 'class', uri: target.classUri }
+        )
+    }
+    if (target.kind === 'method') {
+        const ownerEntry = readEntryByKey(target.classKey, deps)
+        const ownerCodeInfo = ownerEntry?.status === 'ok' ? ownerEntry.codeInfo : undefined
+        const ownerClassdef = ownerCodeInfo?.globalScopeInfo.classScope?.classdefInfo
+        const ownerName = ownerCodeInfo != null && ownerClassdef != null
+            ? formatQualifiedClassName(ownerCodeInfo, ownerClassdef)
+            : target.classUri
+        return buildEvaluatedDeclarationTarget(
+            target.declarationLocation,
+            METHOD_EXPECTED_KINDS,
+            deps.workspaceIndexer,
+            config,
+            { qualifiedName: `${ownerName}.${target.methodName}`, kind: 'method', uri: target.declarationLocation?.uri ?? target.classUri }
+        )
+    }
+    const ownerEntry = readEntryByKey(target.classKey, deps)
+    const ownerCodeInfo = ownerEntry?.status === 'ok' ? ownerEntry.codeInfo : undefined
+    const ownerClassdef = ownerCodeInfo?.globalScopeInfo.classScope?.classdefInfo
+    const ownerName = ownerCodeInfo != null && ownerClassdef != null
+        ? formatQualifiedClassName(ownerCodeInfo, ownerClassdef)
+        : target.classUri
+    return buildEvaluatedDeclarationTarget(
+        target.declarationLocation,
+        PROPERTY_EXPECTED_KINDS,
+        deps.workspaceIndexer,
+        config,
+        { qualifiedName: `${ownerName}.${target.propName}`, kind: 'property', uri: target.declarationLocation.uri }
+    )
+}
+
 /**
- * Core Wave 4 implementation-lookup engine (`textDocument/implementation` and
- * `matlab/implementationsWithStatus`) built on the Wave 3.1 `WorkspaceAnalysisSnapshot`
- * and `ClassHierarchyIndex`.
+ * Pure single-attempt MATLAB OOP implementation evaluation over an already-prepared
+ * workspace analysis snapshot and optional tracked read view.
+ *
+ * Performs zero internal snapshot checks and zero internal retry loops; callers own
+ * final consistency verification and retry budgeting.
+ */
+export async function evaluateImplementationsSingleAttempt (
+    canonicalUri: string,
+    position: Position,
+    wsState: WorkspaceIndexState,
+    config: Settings,
+    pathEpoch: number,
+    snapshot: WorkspaceAnalysisSnapshot,
+    deps: ImplementationDependencies
+): Promise<SingleImplementationEvaluationResult> {
+    const target = await resolveImplementationTarget(canonicalUri, position, deps, pathEpoch)
+
+    if (target.kind === 'constructor') {
+        const evaluatedTarget = buildEvaluatedDeclarationTarget(
+            target.declarationLocation,
+            target.expectedKinds ?? METHOD_EXPECTED_KINDS,
+            deps.workspaceIndexer,
+            config,
+            target.qualifiedName != null
+                ? {
+                        qualifiedName: target.qualifiedName,
+                        kind: 'method',
+                        ...(target.classUri != null ? { uri: target.classUri } : {})
+                    }
+                : undefined
+        )
+        return {
+            status: 'complete',
+            target: evaluatedTarget,
+            sites: [],
+            failedFiles: [],
+            skippedFiles: [],
+            unresolvedSuperclasses: [],
+            cycles: []
+        }
+    }
+
+    if (target.kind === 'unsupported') {
+        const evaluatedTarget = buildEvaluatedDeclarationTarget(
+            target.declarationLocation,
+            target.expectedKinds,
+            deps.workspaceIndexer,
+            config,
+            target.qualifiedName != null
+                ? {
+                        qualifiedName: target.qualifiedName,
+                        ...(target.externalKind != null ? { kind: target.externalKind } : {}),
+                        ...(target.declarationLocation != null ? { uri: toCanonicalFileUri(target.declarationLocation.uri) } : {})
+                    }
+                : undefined
+        )
+        return {
+            status: 'unsupported',
+            target: evaluatedTarget,
+            sites: [],
+            reason: target.reason,
+            failedFiles: [],
+            skippedFiles: [],
+            unresolvedSuperclasses: [],
+            cycles: []
+        }
+    }
+
+    if ('isInPrivateFolder' in target && target.isInPrivateFolder) {
+        const evaluatedTarget = buildPrivateFolderEvaluatedTarget(target, deps, config)
+        return {
+            status: 'unsupported',
+            target: evaluatedTarget,
+            sites: [],
+            reason: 'find_implementations is not supported for classes or members inside private/ folders.',
+            failedFiles: [],
+            skippedFiles: [],
+            unresolvedSuperclasses: [],
+            cycles: []
+        }
+    }
+
+    // Fast-check concrete properties before building full hierarchy
+    if (target.kind === 'property') {
+        const ownerEntry = readEntryByKey(target.classKey, deps)
+        const ownerCodeInfo = ownerEntry?.status === 'ok' ? ownerEntry.codeInfo : undefined
+        const ownerClassdef = ownerCodeInfo?.globalScopeInfo.classScope?.classdefInfo
+        if (ownerCodeInfo != null && ownerClassdef != null) {
+            const ownerSource = getSourceIndexForCodeInfo(ownerCodeInfo, deps)
+            const propAttrs = classifyPropertyAttributes(ownerSource, ownerClassdef, target.prop)
+            if (propAttrs.isAbstract === false) {
+                const ownerQualName = formatQualifiedClassName(ownerCodeInfo, ownerClassdef)
+                const evaluatedTarget = buildEvaluatedDeclarationTarget(
+                    target.declarationLocation,
+                    PROPERTY_EXPECTED_KINDS,
+                    deps.workspaceIndexer,
+                    config,
+                    {
+                        qualifiedName: `${ownerQualName}.${target.propName}`,
+                        kind: 'property',
+                        uri: target.declarationLocation.uri
+                    }
+                )
+                return {
+                    status: 'unsupported',
+                    target: evaluatedTarget,
+                    sites: [],
+                    reason: `find_implementations is only supported for Abstract properties; "${ownerClassdef.declarationNameId.name}.${target.propName}" is concrete.`,
+                    failedFiles: [],
+                    skippedFiles: [],
+                    unresolvedSuperclasses: [],
+                    cycles: []
+                }
+            }
+        }
+    }
+
+    // Build ClassHierarchyIndex over all eligible workspace files
+    const { keysToIndex, failedFiles, skippedFiles } = collectEligibleWorkspaceKeys(wsState, config, deps)
+    const wsDiscoveryErrors = wsState.state === 'partial' && failedFiles.length === 0 && skippedFiles.length === 0
+        ? [wsState.error ?? 'Workspace indexing completed with partial results.']
+        : (wsState.state === 'partial' && wsState.error != null ? [wsState.error] : [])
+    const hierarchy = await buildClassHierarchyIndex(
+        {
+            fileInfoIndex: deps.fileInfoIndex,
+            trackedView: deps.trackedView,
+            documentManager: deps.documentManager,
+            pathResolver: deps.pathResolver,
+            externalMetadataProvider: deps.externalMetadataProvider
+        },
+        snapshot,
+        keysToIndex
+    )
+
+    if (target.kind === 'external_class_error') {
+        const legacy = finalizeImplementationResult(
+            [],
+            failedFiles,
+            skippedFiles,
+            [{
+                subclassUri: target.subclassUri,
+                subclassName: target.subclassName,
+                superclassName: target.qualifiedName,
+                reason: target.reason
+            }],
+            [],
+            [...wsDiscoveryErrors, target.reason]
+        )
+        return wrapLegacyResultForAttempt(
+            legacy,
+            {
+                kind: 'external',
+                externalTarget: {
+                    qualifiedName: target.qualifiedName,
+                    kind: 'class'
+                }
+            },
+            CLASS_EXPECTED_KINDS
+        )
+    }
+
+    if (target.kind === 'workspace_class') {
+        const classNode = hierarchy.getWorkspaceClass(target.classKey)
+        const ownerEntry = readEntryByKey(target.classKey, deps)
+        const ownerCodeInfo = ownerEntry?.status === 'ok' ? ownerEntry.codeInfo : undefined
+        const ownerClassdef = ownerCodeInfo?.globalScopeInfo.classScope?.classdefInfo
+        const fallbackQualifiedName = ownerCodeInfo != null && ownerClassdef != null
+            ? formatQualifiedClassName(ownerCodeInfo, ownerClassdef)
+            : target.classUri
+        const isLocalWorkspaceTarget = isUriInConfiguredWorkspace(target.declarationLocation.uri, deps.workspaceIndexer, config)
+
+        if (classNode == null) {
+            const extOwner = await resolveExternalOwnerMetadata(target.classKey, hierarchy, deps, pathEpoch, target.originSubclass)
+            const resolvedExternalName = extOwner.kind === 'ok'
+                ? extOwner.metadata.name
+                : (extOwner.kind === 'error' ? extOwner.qualifiedName : fallbackQualifiedName)
+            const evaluatedTarget: EvaluatedImplementationTarget = isLocalWorkspaceTarget
+                ? {
+                        kind: 'local',
+                        declarationLocation: target.declarationLocation,
+                        expectedKinds: CLASS_EXPECTED_KINDS
+                    }
+                : {
+                        kind: 'external',
+                        externalTarget: {
+                            qualifiedName: resolvedExternalName,
+                            kind: 'class',
+                            uri: target.classUri
+                        }
+                    }
+
+            if (extOwner.kind === 'ok') {
+                const extKey = externalClassNodeKey(extOwner.metadata.name)
+                const subResult = hierarchy.getTransitiveSubclasses(extKey)
+                const legacy = extOwner.metadata.isSealed
+                    ? finalizeImplementationResult([], [], [], [], subResult.cycles, [])
+                    : finalizeImplementationResult(
+                        subResult.subclasses.map(sub =>
+                            Location.create(sub.defUri, sub.classdefInfo.declarationNameId.range)
+                        ),
+                        failedFiles,
+                        skippedFiles,
+                        hierarchy.getDependentUnresolvedSuperclasses(
+                            extKey,
+                            new Set<string>(subResult.subclasses.map(s => s.canonicalKey))
+                        ),
+                        subResult.cycles,
+                        [...wsDiscoveryErrors, ...subResult.unknownReasons]
+                    )
+                return wrapLegacyResultForAttempt(legacy, evaluatedTarget, CLASS_EXPECTED_KINDS)
+            }
+            if (extOwner.kind === 'error') {
+                const legacy = finalizeImplementationResult(
+                    [],
+                    failedFiles,
+                    skippedFiles,
+                    [{
+                        subclassUri: extOwner.subclassUri,
+                        subclassName: extOwner.subclassName,
+                        superclassName: extOwner.qualifiedName,
+                        reason: extOwner.message
+                    }],
+                    [],
+                    [...wsDiscoveryErrors, extOwner.message]
+                )
+                return wrapLegacyResultForAttempt(legacy, evaluatedTarget, CLASS_EXPECTED_KINDS)
+            }
+            return {
+                status: 'unsupported',
+                target: evaluatedTarget,
+                sites: [],
+                reason: 'Target classdef is not present in the indexed workspace.',
+                failedFiles: [],
+                skippedFiles: [],
+                unresolvedSuperclasses: [],
+                cycles: []
+            }
+        }
+
+        const evaluatedTarget: EvaluatedImplementationTarget = isLocalWorkspaceTarget
+            ? {
+                    kind: 'local',
+                    declarationLocation: target.declarationLocation,
+                    expectedKinds: CLASS_EXPECTED_KINDS
+                }
+            : {
+                    kind: 'external',
+                    externalTarget: {
+                        qualifiedName: classNode.qualifiedName,
+                        kind: 'class',
+                        uri: target.classUri
+                    }
+                }
+        const subResult = hierarchy.getTransitiveSubclasses(classNode.canonicalKey)
+        const legacy = classNode.attributes.isEffectivelySealed === true
+            ? finalizeImplementationResult([], [], [], [], subResult.cycles, [])
+            : finalizeImplementationResult(
+                subResult.subclasses.map(sub =>
+                    Location.create(sub.defUri, sub.classdefInfo.declarationNameId.range)
+                ),
+                failedFiles,
+                skippedFiles,
+                hierarchy.getDependentUnresolvedSuperclasses(
+                    classNode.canonicalKey,
+                    new Set<string>(subResult.subclasses.map(s => s.canonicalKey))
+                ),
+                subResult.cycles,
+                [...wsDiscoveryErrors, ...subResult.unknownReasons]
+            )
+        return wrapLegacyResultForAttempt(legacy, evaluatedTarget, CLASS_EXPECTED_KINDS)
+    }
+
+    if (target.kind === 'external_class') {
+        const extNode = hierarchy.getExternalClass(target.qualifiedName)
+        const extKey = externalClassNodeKey(target.qualifiedName)
+        const subResult = hierarchy.getTransitiveSubclasses(extKey)
+        const legacy = (target.isSealed || extNode?.metadata?.isSealed === true)
+            ? finalizeImplementationResult([], [], [], [], subResult.cycles, [])
+            : finalizeImplementationResult(
+                subResult.subclasses.map(sub =>
+                    Location.create(sub.defUri, sub.classdefInfo.declarationNameId.range)
+                ),
+                failedFiles,
+                skippedFiles,
+                hierarchy.getDependentUnresolvedSuperclasses(
+                    extKey,
+                    new Set<string>(subResult.subclasses.map(s => s.canonicalKey))
+                ),
+                subResult.cycles,
+                [...wsDiscoveryErrors, ...subResult.unknownReasons]
+            )
+        return wrapLegacyResultForAttempt(
+            legacy,
+            {
+                kind: 'external',
+                externalTarget: {
+                    qualifiedName: target.qualifiedName,
+                    kind: 'class',
+                    ...(target.uri != null ? { uri: target.uri } : {})
+                }
+            },
+            CLASS_EXPECTED_KINDS
+        )
+    }
+
+    if (target.kind === 'method') {
+        const ownerNode = hierarchy.getWorkspaceClass(target.classKey)
+        const ownerEntry = readEntryByKey(target.classKey, deps)
+        const ownerCodeInfo = ownerEntry?.status === 'ok' ? ownerEntry.codeInfo : undefined
+        const ownerClassdef = ownerCodeInfo?.globalScopeInfo.classScope?.classdefInfo
+        const fallbackOwnerName = ownerCodeInfo != null && ownerClassdef != null
+            ? formatQualifiedClassName(ownerCodeInfo, ownerClassdef)
+            : target.classUri
+        const targetDeclUri = target.declarationLocation?.uri ?? target.classUri
+        const isLocalWorkspaceTarget = isUriInConfiguredWorkspace(targetDeclUri, deps.workspaceIndexer, config)
+
+        if (ownerNode == null) {
+            const extOwner = await resolveExternalOwnerMetadata(target.classKey, hierarchy, deps, pathEpoch, target.originSubclass)
+            const resolvedOwnerName = extOwner.kind === 'ok'
+                ? extOwner.metadata.name
+                : (extOwner.kind === 'error' ? extOwner.qualifiedName : fallbackOwnerName)
+            const evaluatedTarget: EvaluatedImplementationTarget = (isLocalWorkspaceTarget && target.declarationLocation != null)
+                ? {
+                        kind: 'local',
+                        declarationLocation: target.declarationLocation,
+                        expectedKinds: METHOD_EXPECTED_KINDS
+                    }
+                : {
+                        kind: 'external',
+                        externalTarget: {
+                            qualifiedName: `${resolvedOwnerName}.${target.methodName}`,
+                            kind: 'method',
+                            uri: targetDeclUri
+                        }
+                    }
+
+            if (extOwner.kind === 'ok') {
+                const legacy = evaluateExternalMethodImplementations(
+                    extOwner.metadata,
+                    target.methodName,
+                    target.methodInfo,
+                    target.isPrototype,
+                    ownerCodeInfo?.classDefFolder,
+                    hierarchy,
+                    deps,
+                    failedFiles,
+                    skippedFiles,
+                    wsDiscoveryErrors
+                )
+                return wrapLegacyResultForAttempt(legacy, evaluatedTarget, METHOD_EXPECTED_KINDS)
+            }
+            if (extOwner.kind === 'error') {
+                const legacy = finalizeImplementationResult(
+                    [],
+                    failedFiles,
+                    skippedFiles,
+                    [{
+                        subclassUri: extOwner.subclassUri,
+                        subclassName: extOwner.subclassName,
+                        superclassName: extOwner.qualifiedName,
+                        reason: extOwner.message
+                    }],
+                    [],
+                    [...wsDiscoveryErrors, extOwner.message]
+                )
+                return wrapLegacyResultForAttempt(legacy, evaluatedTarget, METHOD_EXPECTED_KINDS)
+            }
+            return {
+                status: 'unsupported',
+                target: evaluatedTarget,
+                sites: [],
+                reason: 'Owner classdef is not present in the indexed workspace.',
+                failedFiles: [],
+                skippedFiles: [],
+                unresolvedSuperclasses: [],
+                cycles: []
+            }
+        }
+
+        const evaluatedTarget: EvaluatedImplementationTarget = (isLocalWorkspaceTarget && target.declarationLocation != null)
+            ? {
+                    kind: 'local',
+                    declarationLocation: target.declarationLocation,
+                    expectedKinds: METHOD_EXPECTED_KINDS
+                }
+            : {
+                    kind: 'external',
+                    externalTarget: {
+                        qualifiedName: `${ownerNode.qualifiedName}.${target.methodName}`,
+                        kind: 'method',
+                        uri: targetDeclUri
+                    }
+                }
+        const legacy = evaluateMethodImplementations(
+            ownerNode,
+            target.methodName,
+            target.methodInfo,
+            target.isPrototype,
+            hierarchy,
+            deps,
+            failedFiles,
+            skippedFiles,
+            wsDiscoveryErrors
+        )
+        return wrapLegacyResultForAttempt(legacy, evaluatedTarget, METHOD_EXPECTED_KINDS)
+    }
+
+    // target.kind === 'property'
+    const ownerNode = hierarchy.getWorkspaceClass(target.classKey)
+    const ownerEntry = readEntryByKey(target.classKey, deps)
+    const ownerCodeInfo = ownerEntry?.status === 'ok' ? ownerEntry.codeInfo : undefined
+    const ownerClassdef = ownerCodeInfo?.globalScopeInfo.classScope?.classdefInfo
+    const fallbackOwnerName = ownerCodeInfo != null && ownerClassdef != null
+        ? formatQualifiedClassName(ownerCodeInfo, ownerClassdef)
+        : target.classUri
+    const isLocalWorkspaceTarget = isUriInConfiguredWorkspace(target.declarationLocation.uri, deps.workspaceIndexer, config)
+
+    if (ownerNode == null) {
+        const extOwner = await resolveExternalOwnerMetadata(target.classKey, hierarchy, deps, pathEpoch, target.originSubclass)
+        const resolvedOwnerName = extOwner.kind === 'ok'
+            ? extOwner.metadata.name
+            : (extOwner.kind === 'error' ? extOwner.qualifiedName : fallbackOwnerName)
+        const evaluatedTarget: EvaluatedImplementationTarget = isLocalWorkspaceTarget
+            ? {
+                    kind: 'local',
+                    declarationLocation: target.declarationLocation,
+                    expectedKinds: PROPERTY_EXPECTED_KINDS
+                }
+            : {
+                    kind: 'external',
+                    externalTarget: {
+                        qualifiedName: `${resolvedOwnerName}.${target.propName}`,
+                        kind: 'property',
+                        uri: target.declarationLocation.uri
+                    }
+                }
+
+        if (extOwner.kind === 'ok') {
+            const legacy = evaluateExternalPropertyImplementations(
+                extOwner.metadata,
+                target.propName,
+                hierarchy,
+                failedFiles,
+                skippedFiles,
+                wsDiscoveryErrors
+            )
+            return wrapLegacyResultForAttempt(legacy, evaluatedTarget, PROPERTY_EXPECTED_KINDS)
+        }
+        if (extOwner.kind === 'error') {
+            const legacy = finalizeImplementationResult(
+                [],
+                failedFiles,
+                skippedFiles,
+                [{
+                    subclassUri: extOwner.subclassUri,
+                    subclassName: extOwner.subclassName,
+                    superclassName: extOwner.qualifiedName,
+                    reason: extOwner.message
+                }],
+                [],
+                [...wsDiscoveryErrors, extOwner.message]
+            )
+            return wrapLegacyResultForAttempt(legacy, evaluatedTarget, PROPERTY_EXPECTED_KINDS)
+        }
+        return {
+            status: 'unsupported',
+            target: evaluatedTarget,
+            sites: [],
+            reason: 'Owner classdef is not present in the indexed workspace.',
+            failedFiles: [],
+            skippedFiles: [],
+            unresolvedSuperclasses: [],
+            cycles: []
+        }
+    }
+
+    const evaluatedTarget: EvaluatedImplementationTarget = isLocalWorkspaceTarget
+        ? {
+                kind: 'local',
+                declarationLocation: target.declarationLocation,
+                expectedKinds: PROPERTY_EXPECTED_KINDS
+            }
+        : {
+                kind: 'external',
+                externalTarget: {
+                    qualifiedName: `${ownerNode.qualifiedName}.${target.propName}`,
+                    kind: 'property',
+                    uri: target.declarationLocation.uri
+                }
+            }
+    const legacy = evaluatePropertyImplementations(
+        ownerNode,
+        target.propName,
+        target.prop,
+        hierarchy,
+        failedFiles,
+        skippedFiles,
+        wsDiscoveryErrors
+    )
+    return wrapLegacyResultForAttempt(legacy, evaluatedTarget, PROPERTY_EXPECTED_KINDS)
+}
+
+/**
+ * Standard LSP implementation-lookup engine (`textDocument/implementation`) built on
+ * `WorkspaceAnalysisSnapshot`, `ClassHierarchyIndex`, and `evaluateImplementationsSingleAttempt`.
  */
 export async function findImplementations (
     uri: string,
@@ -1239,288 +2117,29 @@ export async function findImplementations (
             throw new ResponseError(ErrorCodes.InternalError, `MATLAB path synchronization failed: ${msg}`)
         }
 
-        // 4. Capture Wave 3.1 immutable snapshot
+        // 4. Capture immutable snapshot
         const snapshot = captureWorkspaceAnalysisSnapshot(deps, {
             workspaceEpoch: wsState.epoch,
             pathEpoch
         })
 
-        // 5. Resolve OOP implementation target
-        const target = await resolveImplementationTarget(canonicalUri, position, deps, pathEpoch)
-
-        if (target.kind === 'constructor') {
-            if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
-                continue
-            }
-            return {
-                locations: [],
-                status: 'complete'
-            }
-        }
-
-        if (target.kind === 'unsupported') {
-            if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
-                continue
-            }
-            return {
-                locations: [],
-                status: 'unsupported',
-                reason: target.reason
-            }
-        }
-
-        if ('isInPrivateFolder' in target && target.isInPrivateFolder) {
-            if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
-                continue
-            }
-            return {
-                locations: [],
-                status: 'unsupported',
-                reason: 'find_implementations is not supported for classes or members inside private/ folders.'
-            }
-        }
-
-        // 6. Fast-check concrete properties before building full hierarchy
-        if (target.kind === 'property') {
-            const ownerEntry = deps.fileInfoIndex.getEntryByCanonicalKey(target.classKey)
-            const ownerCodeInfo = ownerEntry?.status === 'ok' ? ownerEntry.codeInfo : undefined
-            const ownerClassdef = ownerCodeInfo?.globalScopeInfo.classScope?.classdefInfo
-            if (ownerCodeInfo != null && ownerClassdef != null) {
-                const ownerSource = getSourceIndexForCodeInfo(ownerCodeInfo, deps.fileInfoIndex, deps.documentManager)
-                const propAttrs = classifyPropertyAttributes(ownerSource, ownerClassdef, target.prop)
-                if (propAttrs.isAbstract === false) {
-                    if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
-                        continue
-                    }
-                    return {
-                        locations: [],
-                        status: 'unsupported',
-                        reason: `find_implementations is only supported for Abstract properties; "${ownerClassdef.declarationNameId.name}.${target.propName}" is concrete.`
-                    }
-                }
-            }
-        }
-
-        // 7. Build ClassHierarchyIndex over all eligible workspace files
-        const { keysToIndex, failedFiles, skippedFiles } = collectEligibleWorkspaceKeys(wsState, config, deps)
-        const wsDiscoveryErrors = wsState.state === 'partial' && failedFiles.length === 0 && skippedFiles.length === 0
-            ? [wsState.error ?? 'Workspace indexing completed with partial results.']
-            : (wsState.state === 'partial' && wsState.error != null ? [wsState.error] : [])
-        const hierarchy = await buildClassHierarchyIndex(
-            {
-                fileInfoIndex: deps.fileInfoIndex,
-                documentManager: deps.documentManager,
-                pathResolver: deps.pathResolver,
-                externalMetadataProvider: deps.externalMetadataProvider
-            },
+        // 5. Evaluate single attempt
+        const singleResult = await evaluateImplementationsSingleAttempt(
+            canonicalUri,
+            position,
+            wsState,
+            config,
+            pathEpoch,
             snapshot,
-            keysToIndex
+            deps
         )
 
-        let result: ImplementationsWithStatusResult
-        if (target.kind === 'external_class_error') {
-            result = finalizeImplementationResult(
-                [],
-                failedFiles,
-                skippedFiles,
-                [{
-                    subclassUri: target.subclassUri,
-                    subclassName: target.subclassName,
-                    superclassName: target.qualifiedName,
-                    reason: target.reason
-                }],
-                [],
-                [...wsDiscoveryErrors, target.reason]
-            )
-        } else if (target.kind === 'workspace_class') {
-            const classNode = hierarchy.getWorkspaceClass(target.classKey)
-            if (classNode == null) {
-                const extOwner = await resolveExternalOwnerMetadata(target.classKey, hierarchy, deps, pathEpoch)
-                if (extOwner.kind === 'ok') {
-                    const extKey = externalClassNodeKey(extOwner.metadata.name)
-                    const subResult = hierarchy.getTransitiveSubclasses(extKey)
-                    if (extOwner.metadata.isSealed) {
-                        result = finalizeImplementationResult([], [], [], [], subResult.cycles, [])
-                    } else {
-                        const locations = subResult.subclasses.map(sub =>
-                            Location.create(sub.defUri, sub.classdefInfo.declarationNameId.range)
-                        )
-                        const reachableKeys = new Set<string>(subResult.subclasses.map(s => s.canonicalKey))
-                        result = finalizeImplementationResult(
-                            locations,
-                            failedFiles,
-                            skippedFiles,
-                            hierarchy.getDependentUnresolvedSuperclasses(extKey, reachableKeys),
-                            subResult.cycles,
-                            [...wsDiscoveryErrors, ...subResult.unknownReasons]
-                        )
-                    }
-                } else if (extOwner.kind === 'error') {
-                    result = finalizeImplementationResult(
-                        [],
-                        failedFiles,
-                        skippedFiles,
-                        [{
-                            subclassUri: extOwner.subclassUri,
-                            subclassName: extOwner.qualifiedName,
-                            superclassName: extOwner.qualifiedName,
-                            reason: extOwner.message
-                        }],
-                        [],
-                        [...wsDiscoveryErrors, extOwner.message]
-                    )
-                } else {
-                    result = {
-                        locations: [],
-                        status: 'unsupported',
-                        reason: 'Target classdef is not present in the indexed workspace.'
-                    }
-                }
-            } else {
-                const subResult = hierarchy.getTransitiveSubclasses(classNode.canonicalKey)
-                if (classNode.attributes.isEffectivelySealed === true) {
-                    result = finalizeImplementationResult([], [], [], [], subResult.cycles, [])
-                } else {
-                    const locations = subResult.subclasses.map(sub =>
-                        Location.create(sub.defUri, sub.classdefInfo.declarationNameId.range)
-                    )
-                    const reachableKeys = new Set<string>(subResult.subclasses.map(s => s.canonicalKey))
-                    result = finalizeImplementationResult(
-                        locations,
-                        failedFiles,
-                        skippedFiles,
-                        hierarchy.getDependentUnresolvedSuperclasses(classNode.canonicalKey, reachableKeys),
-                        subResult.cycles,
-                        [...wsDiscoveryErrors, ...subResult.unknownReasons]
-                    )
-                }
-            }
-        } else if (target.kind === 'external_class') {
-            const extNode = hierarchy.getExternalClass(target.qualifiedName)
-            const extKey = externalClassNodeKey(target.qualifiedName)
-            const subResult = hierarchy.getTransitiveSubclasses(extKey)
-            if (target.isSealed || extNode?.metadata?.isSealed === true) {
-                result = finalizeImplementationResult([], [], [], [], subResult.cycles, [])
-            } else {
-                const locations = subResult.subclasses.map(sub =>
-                    Location.create(sub.defUri, sub.classdefInfo.declarationNameId.range)
-                )
-                const reachableKeys = new Set<string>(subResult.subclasses.map(s => s.canonicalKey))
-                result = finalizeImplementationResult(
-                    locations,
-                    failedFiles,
-                    skippedFiles,
-                    hierarchy.getDependentUnresolvedSuperclasses(extKey, reachableKeys),
-                    subResult.cycles,
-                    [...wsDiscoveryErrors, ...subResult.unknownReasons]
-                )
-            }
-        } else if (target.kind === 'method') {
-            const ownerNode = hierarchy.getWorkspaceClass(target.classKey)
-            if (ownerNode == null) {
-                const extOwner = await resolveExternalOwnerMetadata(target.classKey, hierarchy, deps, pathEpoch)
-                if (extOwner.kind === 'ok') {
-                    const extOwnerEntry = deps.fileInfoIndex.getEntryByCanonicalKey(target.classKey)
-                    result = evaluateExternalMethodImplementations(
-                        extOwner.metadata,
-                        target.methodName,
-                        target.methodInfo,
-                        target.isPrototype,
-                        extOwnerEntry?.codeInfo?.classDefFolder,
-                        hierarchy,
-                        deps.fileInfoIndex,
-                        failedFiles,
-                        skippedFiles,
-                        wsDiscoveryErrors
-                    )
-                } else if (extOwner.kind === 'error') {
-                    result = finalizeImplementationResult(
-                        [],
-                        failedFiles,
-                        skippedFiles,
-                        [{
-                            subclassUri: extOwner.subclassUri,
-                            subclassName: extOwner.qualifiedName,
-                            superclassName: extOwner.qualifiedName,
-                            reason: extOwner.message
-                        }],
-                        [],
-                        [...wsDiscoveryErrors, extOwner.message]
-                    )
-                } else {
-                    result = {
-                        locations: [],
-                        status: 'unsupported',
-                        reason: 'Owner classdef is not present in the indexed workspace.'
-                    }
-                }
-            } else {
-                result = evaluateMethodImplementations(
-                    ownerNode,
-                    target.methodName,
-                    target.methodInfo,
-                    target.isPrototype,
-                    hierarchy,
-                    deps.fileInfoIndex,
-                    failedFiles,
-                    skippedFiles,
-                    wsDiscoveryErrors
-                )
-            }
-        } else {
-            // target.kind === 'property'
-            const ownerNode = hierarchy.getWorkspaceClass(target.classKey)
-            if (ownerNode == null) {
-                const extOwner = await resolveExternalOwnerMetadata(target.classKey, hierarchy, deps, pathEpoch)
-                if (extOwner.kind === 'ok') {
-                    result = evaluateExternalPropertyImplementations(
-                        extOwner.metadata,
-                        target.propName,
-                        hierarchy,
-                        failedFiles,
-                        skippedFiles,
-                        wsDiscoveryErrors
-                    )
-                } else if (extOwner.kind === 'error') {
-                    result = finalizeImplementationResult(
-                        [],
-                        failedFiles,
-                        skippedFiles,
-                        [{
-                            subclassUri: extOwner.subclassUri,
-                            subclassName: extOwner.qualifiedName,
-                            superclassName: extOwner.qualifiedName,
-                            reason: extOwner.message
-                        }],
-                        [],
-                        [...wsDiscoveryErrors, extOwner.message]
-                    )
-                } else {
-                    result = {
-                        locations: [],
-                        status: 'unsupported',
-                        reason: 'Owner classdef is not present in the indexed workspace.'
-                    }
-                }
-            } else {
-                result = evaluatePropertyImplementations(
-                    ownerNode,
-                    target.propName,
-                    target.prop,
-                    hierarchy,
-                    failedFiles,
-                    skippedFiles,
-                    wsDiscoveryErrors
-                )
-            }
-        }
-
-        // 8. Verify snapshot consistency post-computation; retry once on mid-query mutation
+        // 6. Verify snapshot consistency post-computation; retry once on mid-query mutation
         if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
             continue
         }
 
-        return result
+        return toLegacyImplementationsResult(singleResult)
     }
 
     throw new ResponseError(
@@ -1530,6 +2149,8 @@ export async function findImplementations (
 }
 
 class ImplementationProvider {
+    private readonly navigationSession: MatlabNavigationSession
+
     constructor (
         private readonly matlabLifecycleManager: MatlabLifecycleManager,
         private readonly fileInfoIndex: FileInfoIndex,
@@ -1540,9 +2161,30 @@ class ImplementationProvider {
         private readonly pathSynchronizer: PathSynchronizer,
         private readonly externalMetadataProvider?: ExternalClassMetadataProvider,
         private readonly renameEnvProvider?: RenameEnvironmentProvider
-    ) {}
+    ) {
+        this.navigationSession = new MatlabNavigationSession({
+            matlabLifecycleManager: this.matlabLifecycleManager,
+            fileInfoIndex: this.fileInfoIndex,
+            indexer: this.indexer,
+            documentIndexer: this.documentIndexer,
+            pathResolver: this.pathResolver,
+            workspaceIndexer: this.workspaceIndexer,
+            pathSynchronizer: this.pathSynchronizer,
+            externalMetadataProvider: this.externalMetadataProvider,
+            renameEnvProvider: this.renameEnvProvider
+        })
+    }
 
-    async handleImplementationsWithStatusRequest (
+    async handleResolveImplementationsRequest (
+        rawParams: unknown,
+        documentManager: TextDocuments<TextDocument>,
+        options?: { readonly onAttempt?: () => void }
+    ): Promise<ImplementationsV7Result> {
+        const params = parseImplementationsV7Params(rawParams)
+        return await this.navigationSession.resolveImplementationsV7(params, documentManager, options)
+    }
+
+    private async resolveImplementationsForStandardLsp (
         params: ImplementationParams,
         documentManager: TextDocuments<TextDocument>
     ): Promise<ImplementationsWithStatusResult> {
@@ -1594,7 +2236,7 @@ class ImplementationProvider {
         params: ImplementationParams,
         documentManager: TextDocuments<TextDocument>
     ): Promise<Location[]> {
-        const result = await this.handleImplementationsWithStatusRequest(params, documentManager)
+        const result = await this.resolveImplementationsForStandardLsp(params, documentManager)
         if (result.status === 'partial' || result.status === 'unsupported') {
             Logger.warn(
                 `textDocument/implementation returned ${result.status} results` +

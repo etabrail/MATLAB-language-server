@@ -29,8 +29,8 @@ export function sha256Hex (input: string | Buffer): string {
     return crypto.createHash('sha256').update(buf).digest('hex')
 }
 
-export function loadNavigationV6Fixture (): Record<string, unknown> {
-    const fixturePath = path.resolve(__dirname, '../fixtures/matlab-navigation-v6.json')
+export function loadNavigationV7Fixture (): Record<string, unknown> {
+    const fixturePath = path.resolve(__dirname, '../fixtures/matlab-navigation-v7.json')
     return JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as Record<string, unknown>
 }
 
@@ -165,13 +165,17 @@ export function buildNavigationCodeInfo (
         const nestedScopes: CodeInfo['globalScope']['functionScopes'] = []
         const methodsBlocks: Array<{ name: string, range: [number, number, number, number] }> = []
         const propertiesBlocks: Array<{ name: string, range: [number, number, number, number] }> = []
+        const enumerationsBlocks: Array<{ name: string, range: [number, number, number, number] }> = []
         const properties: Array<{ name: string, range: [number, number, number, number], isPublic: boolean }> = []
+        const enumerations: Array<{ name: string, range: [number, number, number, number], isPublic: boolean }> = []
         let inMethods = false
         let inMethodsStatic = false
         let inMethodsPublic = true
         let inProperties = false
+        let inEnumerations = false
         let methodsStartLine = -1
         let propsStartLine = -1
+        let enumStartLine = -1
         let endLine = lines.length - 1
         while (endLine > 0 && lines[endLine].trim() === '') {
             endLine -= 1
@@ -191,6 +195,11 @@ export function buildNavigationCodeInfo (
                 propsStartLine = li
                 continue
             }
+            if (/^enumeration\b/.test(trimmed)) {
+                inEnumerations = true
+                enumStartLine = li
+                continue
+            }
             if (trimmed === 'end') {
                 if (inMethods) {
                     const startCol = Math.max(0, lines[methodsStartLine].search(/\S/))
@@ -200,6 +209,10 @@ export function buildNavigationCodeInfo (
                     const startCol = Math.max(0, lines[propsStartLine].search(/\S/))
                     propertiesBlocks.push({ name: 'properties', range: [propsStartLine, startCol, li, lines[li].length] })
                     inProperties = false
+                } else if (inEnumerations) {
+                    const startCol = Math.max(0, lines[enumStartLine].search(/\S/))
+                    enumerationsBlocks.push({ name: 'enumeration', range: [enumStartLine, startCol, li, lines[li].length] })
+                    inEnumerations = false
                 }
                 continue
             }
@@ -211,6 +224,14 @@ export function buildNavigationCodeInfo (
                 }
                 continue
             }
+            if (inEnumerations && trimmed.length > 0 && !trimmed.startsWith('%')) {
+                const em = /^([A-Za-z]\w*)/.exec(trimmed)
+                if (em != null) {
+                    const col = lines[li].indexOf(em[1])
+                    enumerations.push({ name: em[1], range: [li, col, li, col + em[1].length], isPublic: true })
+                }
+                continue
+            }
             if (inMethods && trimmed.length > 0 && !trimmed.startsWith('%')) {
                 const fm = /^\s*function\s+(?:(?:\[([^\]]*)\]|([A-Za-z]\w*))\s*=\s*)?([A-Za-z]\w*(?:\.[A-Za-z]\w*)?)(?:\s*\(([^)]*)\))?/.exec(lines[li])
                 if (fm != null) {
@@ -218,10 +239,17 @@ export function buildNavigationCodeInfo (
                     const searchFrom = lines[li].indexOf('=', lines[li].indexOf('function')) + 1 || lines[li].indexOf('function') + 8
                     const fnCol = lines[li].indexOf(fnName, searchFrom)
                     let fnEnd = li
+                    let blockDepth = 0
                     for (let j = li + 1; j <= endLine; j++) {
-                        if (lines[j].trim() === 'end') {
-                            fnEnd = j
-                            break
+                        const bodyTrimmed = lines[j].trim()
+                        if (/^(?:if|for|parfor|while|switch|try|spmd|arguments)\b/.test(bodyTrimmed)) {
+                            blockDepth += 1
+                        } else if (bodyTrimmed === 'end') {
+                            if (blockDepth === 0) {
+                                fnEnd = j
+                                break
+                            }
+                            blockDepth -= 1
                         }
                     }
                     const outRaw = fm[1] ?? fm[2] ?? ''
@@ -297,11 +325,11 @@ export function buildNavigationCodeInfo (
                     isPublic: true,
                     baseClasses,
                     propertiesBlocks,
-                    enumerationsBlocks: [],
+                    enumerationsBlocks,
                     methodsBlocks,
                     eventsBlocks: [],
                     properties,
-                    enumerations: [],
+                    enumerations,
                     nestedScopes
                 },
                 functionScopes: []

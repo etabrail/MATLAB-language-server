@@ -3,7 +3,7 @@
 import * as crypto from 'crypto'
 import { TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import FileInfoIndex from './FileInfoIndex'
+import FileInfoIndex, { TrackedFileInfoView } from './FileInfoIndex'
 import WorkspaceIndexer, { WorkspaceIndexState } from './WorkspaceIndexer'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
 import { Settings } from '../lifecycle/ConfigurationManager'
@@ -325,6 +325,7 @@ export interface CollectEligibleWorkspaceKeysDeps {
     readonly documentManager: TextDocuments<TextDocument>
     readonly fileInfoIndex: FileInfoIndex
     readonly workspaceIndexer: Pick<WorkspaceIndexer, 'isUriEligibleForWorkspace'>
+    readonly trackedView?: TrackedFileInfoView
 }
 
 /**
@@ -354,7 +355,9 @@ export function collectEligibleWorkspaceKeys (
             continue
         }
         keysToIndex.add(docKey)
-        const entry = deps.fileInfoIndex.getEntryByCanonicalKey(docKey)
+        const entry = deps.trackedView != null
+            ? deps.trackedView.getEntryByCanonicalKey(docKey)
+            : deps.fileInfoIndex.getEntryByCanonicalKey(docKey)
         const isCurrentVersion = entry != null &&
             (entry.lifecycleState !== 'open' || entry.indexedOpenVersion === doc.version)
         if (isCurrentVersion && entry.status === 'ok' && entry.codeInfo != null) {

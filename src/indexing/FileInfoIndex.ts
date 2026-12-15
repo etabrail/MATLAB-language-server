@@ -193,6 +193,7 @@ export interface TrackedFileInfoView {
     getCodeInfo: (uri: string) => MatlabCodeInfo | undefined
     getCommittedNormalizedSourceText: (uri: string) => string | undefined
     recordClassFolderDependency: (classDefFolderUri: string) => void
+    getClassFolderEntries: (classDefFolderUri: string) => ReadonlyArray<Readonly<FileIndexEntry>>
 }
 
 export interface ClearFolderOptions {

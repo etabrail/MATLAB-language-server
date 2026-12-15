@@ -1,5 +1,5 @@
 {
-  "protocolVersion": 6,
+  "protocolVersion": 7,
   "vectors": {
     "plain_utf8": {
       "rawBytesBase64": "ZnVuY3Rpb24gZGVtbygpCiAgICB4ID0gMTsKZW5kCg==",
@@ -26,13 +26,18 @@
     "non_bmp": {
       "rawBytesBase64": "ZnVuY3Rpb24gZGVtbygpLCAlIPCfmoAgYm9keSBlbmQ7ICUga2VlcCBzdWZmaXgK",
       "rawByteSha256": "88f0ef397b5561eaf09b77da734173d486af36ce3fbe6dea3b80e4bdc106d41f",
-      "expectedBody": "function demo(), % \ud83d\ude80 body end",
+      "expectedBody": "function demo(), % 🚀 body end",
       "replacementBody": "function demo(), % replaced end",
       "expectedEditedBytesBase64": "ZnVuY3Rpb24gZGVtbygpLCAlIHJlcGxhY2VkIGVuZDsgJSBrZWVwIHN1ZmZpeAo=",
-      "range": [0, 0, 0, 30]
+      "range": [
+        0,
+        0,
+        0,
+        30
+      ]
     },
     "open_bom_crlf": {
-      "text": "\ufefffunction liveBuf()\r\n    v = 42;\r\nend\r\n",
+      "text": "﻿function liveBuf()\r\n    v = 42;\r\nend\r\n",
       "textUtf8Sha256": "e99513a5e843df0a264765d34b3e463cb27c018d9c7dff0517440e5114e3516f",
       "expectedBody": "function liveBuf()\n    v = 42;\nend"
     },
@@ -82,11 +87,16 @@
   "invalidSourceRecords": [
     {
       "id": "closed_missing_digest",
-      "record": { "lifecycleState": "closed" }
+      "record": {
+        "lifecycleState": "closed"
+      }
     },
     {
       "id": "closed_null_digest",
-      "record": { "lifecycleState": "closed", "rawByteSha256": null }
+      "record": {
+        "lifecycleState": "closed",
+        "rawByteSha256": null
+      }
     },
     {
       "id": "closed_with_open_version",
@@ -146,11 +156,18 @@
     },
     {
       "id": "open_missing_digest",
-      "record": { "lifecycleState": "open", "openVersion": 1 }
+      "record": {
+        "lifecycleState": "open",
+        "openVersion": 1
+      }
     },
     {
       "id": "open_null_digest",
-      "record": { "lifecycleState": "open", "openVersion": 1, "textUtf8Sha256": null }
+      "record": {
+        "lifecycleState": "open",
+        "openVersion": 1,
+        "textUtf8Sha256": null
+      }
     },
     {
       "id": "open_missing_version",

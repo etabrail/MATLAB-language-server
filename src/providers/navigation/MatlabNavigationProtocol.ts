@@ -19,6 +19,10 @@ import {
     ReferenceSymbolScope,
     UnresolvedCandidateInfo
 } from '../../indexing/CrossFileReferenceEngine'
+import {
+    HierarchyCycleInfo,
+    UnresolvedSuperclassInfo
+} from '../../indexing/ClassHierarchyIndex'
 import { ExternalDefinitionTargetInfo } from './DefinitionProvider'
 import { toCanonicalFileUri } from '../../utils/CanonicalUriUtils'
 
@@ -55,6 +59,7 @@ export interface NamedReferenceTarget {
 }
 
 export type NavigationReferenceTarget = BoundPositionTarget | NamedReferenceTarget
+export type NavigationTarget = NavigationReferenceTarget
 
 export interface DefinitionV6Params {
     readonly target: BoundPositionTarget
@@ -64,6 +69,10 @@ export interface ReferencesV6Params {
     readonly target: NavigationReferenceTarget
     readonly includeDeclaration: boolean
     readonly includeImports: boolean
+}
+
+export interface ImplementationsV7Params {
+    readonly target: NavigationTarget
 }
 
 export type NavigationDeclarationRole = 'definition' | 'prototype' | 'implementation'
@@ -217,6 +226,64 @@ export type ReferencesV6Result =
         readonly unresolvedCandidates: readonly UnresolvedCandidateInfo[]
     }
 
+export type ImplementationTargetV7 =
+    | {
+        readonly kind: 'entity'
+        readonly entityId: string
+    }
+    | {
+        readonly kind: 'external'
+        readonly externalTarget: ExternalDefinitionTargetInfo
+    }
+
+export type ImplementationsV7Result =
+    | {
+        readonly status: 'complete'
+        readonly target: ImplementationTargetV7
+        readonly implementationIds: readonly string[]
+        readonly entities: readonly NavigationEntity[]
+        readonly sources: readonly NavigationSourceRecord[]
+        readonly failedFiles: readonly []
+        readonly skippedFiles: readonly []
+        readonly unresolvedSuperclasses: readonly []
+        readonly cycles: readonly []
+    }
+    | {
+        readonly status: 'partial'
+        readonly target: ImplementationTargetV7
+        readonly reason: string
+        readonly implementationIds: readonly string[]
+        readonly entities: readonly NavigationEntity[]
+        readonly sources: readonly NavigationSourceRecord[]
+        readonly failedFiles: readonly string[]
+        readonly skippedFiles: readonly string[]
+        readonly unresolvedSuperclasses: readonly UnresolvedSuperclassInfo[]
+        readonly cycles: readonly HierarchyCycleInfo[]
+    }
+    | {
+        readonly status: 'unsupported'
+        readonly reason: string
+        readonly implementationIds: readonly []
+        readonly entities: readonly []
+        readonly sources: readonly []
+        readonly failedFiles: readonly string[]
+        readonly skippedFiles: readonly string[]
+        readonly unresolvedSuperclasses: readonly UnresolvedSuperclassInfo[]
+        readonly cycles: readonly HierarchyCycleInfo[]
+    }
+    | {
+        readonly status: 'unsupported'
+        readonly target: ImplementationTargetV7
+        readonly reason: string
+        readonly implementationIds: readonly []
+        readonly entities: readonly NavigationEntity[]
+        readonly sources: readonly NavigationSourceRecord[]
+        readonly failedFiles: readonly string[]
+        readonly skippedFiles: readonly string[]
+        readonly unresolvedSuperclasses: readonly UnresolvedSuperclassInfo[]
+        readonly cycles: readonly HierarchyCycleInfo[]
+    }
+
 export type TargetSelectionErrorReason = 'target_not_found' | 'target_ambiguous' | 'target_incomplete'
 
 export interface TargetSelectionCandidateSummary {
@@ -258,7 +325,7 @@ function assertExactKeys (
     if (actualKeys.length !== expected.length) {
         invalidParams(
             method,
-            `${context} keys [${actualKeys.sort().join(', ')}] do not match exact v6 keys [${[...expected].sort().join(', ')}].`
+            `${context} keys [${actualKeys.sort().join(', ')}] do not match exact protocol keys [${[...expected].sort().join(', ')}].`
         )
     }
     for (const key of expected) {
@@ -500,6 +567,27 @@ export function parseReferencesV6Params (raw: unknown): ReferencesV6Params {
         includeDeclaration: raw.includeDeclaration,
         includeImports: raw.includeImports
     }
+}
+
+export function parseImplementationsV7Params (raw: unknown): ImplementationsV7Params {
+    const method = 'matlab/resolveImplementations'
+    if (!isPlainObject(raw)) {
+        invalidParams(method, 'expected parameter object with required key "target".')
+    }
+    assertExactKeys(raw, ['target'], method, 'params')
+    if (!isPlainObject(raw.target)) {
+        invalidParams(method, 'params.target must be an object.')
+    }
+    const kind = raw.target.kind
+    let target: NavigationTarget
+    if (kind === 'position') {
+        target = parseBoundPositionTarget(raw.target, method, 'params.target')
+    } else if (kind === 'name') {
+        target = parseNamedReferenceTarget(raw.target, method, 'params.target')
+    } else {
+        invalidParams(method, 'params.target.kind must be "position" or "name".')
+    }
+    return { target }
 }
 
 export function createTargetSelectionError (

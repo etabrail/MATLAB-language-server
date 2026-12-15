@@ -1,7 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import { Range, SymbolInformation, SymbolKind } from 'vscode-languageserver'
-import FileInfoIndex, { FileIndexEntry } from './FileInfoIndex'
+import FileInfoIndex, { FileIndexEntry, TrackedFileInfoView } from './FileInfoIndex'
 import { SourceIndex } from './MatlabSourceRecovery'
 import {
     buildPhysicalFileSymbolTree,
@@ -100,6 +100,7 @@ export interface BuildMatlabSymbolCatalogInput {
     readonly skippedFiles: readonly string[]
     readonly discoveryError?: string
     readonly fileInfoIndex: FileInfoIndex
+    readonly trackedView?: TrackedFileInfoView
 }
 
 export interface ExecuteSymbolCatalogQueryOptions {
@@ -421,7 +422,9 @@ export default class MatlabSymbolCatalog {
 
         const sortedKeys = Array.from(input.eligibleKeys).sort(compareStrings)
         for (const key of sortedKeys) {
-            const entry = input.fileInfoIndex.getEntryByCanonicalKey(key)
+            const entry = input.trackedView != null
+                ? input.trackedView.getEntryByCanonicalKey(key)
+                : input.fileInfoIndex.getEntryByCanonicalKey(key)
             if (entry == null) {
                 failedSet.add(key.startsWith('file:') ? toCanonicalFileUri(key.slice(5)) : key)
                 continue
@@ -442,14 +445,17 @@ export default class MatlabSymbolCatalog {
                 continue
             }
 
+            const committedText = input.trackedView != null
+                ? input.trackedView.getCommittedNormalizedSourceText(entry.uri)
+                : entry.normalizedSourceText
             const classdef = codeInfo.globalScopeInfo.classScope?.classdefInfo
             const needsSourceIndex =
                 classdef != null &&
                 classdef.eventsBlocks.length > 0 &&
-                entry.normalizedSourceText != null &&
-                entry.normalizedSourceText.length > 0
-            const sourceIndex = needsSourceIndex && entry.normalizedSourceText != null
-                ? new SourceIndex(entry.normalizedSourceText)
+                committedText != null &&
+                committedText.length > 0
+            const sourceIndex = needsSourceIndex && committedText != null
+                ? new SourceIndex(committedText)
                 : null
 
             const tree = buildPhysicalFileSymbolTree(codeInfo, sourceIndex)

@@ -1261,7 +1261,8 @@ function resolveVarMemberInClass (
     fileInfoIndex: FileInfoIndex,
     documentManager: TextDocuments<TextDocument>,
     localLocations: Location[],
-    localDeclarations: Location[]
+    localDeclarations: Location[],
+    trackedView?: TrackedFileInfoView
 ): TargetDescriptor | null {
     if (selectedComponentIndex <= 0 || varRef.components.length < 2) {
         return null
@@ -1290,8 +1291,10 @@ function resolveVarMemberInClass (
                                 localDeclarations
                             }
                         }
-                        const classdefEntry = fileInfoIndex.getEntry(classdefInfo.parentScope.codeInfo.uri)
-                        return classifyPropertyTarget(prop, classdefInfo, classdefEntry, documentManager, localLocations, localDeclarations, 'usage')
+                        const classdefEntry = trackedView != null
+                            ? trackedView.getEntry(classdefInfo.parentScope.codeInfo.uri)
+                            : fileInfoIndex.getEntry(classdefInfo.parentScope.codeInfo.uri)
+                        return classifyPropertyTarget(prop, classdefInfo, classdefEntry, documentManager, localLocations, localDeclarations, 'usage', trackedView)
                     }
                     const method = classInfo.functionScopes.get(memberName)
                     if (method != null && !method.isConstructor) {
@@ -1305,7 +1308,7 @@ function resolveVarMemberInClass (
                                 localDeclarations
                             }
                         }
-                        return classifyMethodTarget(method, memberName, classInfo, fileInfoIndex, documentManager, localLocations, localDeclarations, 'usage')
+                        return classifyMethodTarget(method, memberName, classInfo, fileInfoIndex, documentManager, localLocations, localDeclarations, 'usage', trackedView)
                     }
                 }
             }
@@ -1712,7 +1715,8 @@ export function inspectTargetLocally (
                     fileInfoIndex,
                     documentManager,
                     localLocations,
-                    localDeclarations
+                    localDeclarations,
+                    trackedView
                 )
                 if (resolvedMember != null) {
                     return resolvedMember
@@ -1757,7 +1761,9 @@ export function inspectTargetLocally (
     const assocClassInfo = classScope ?? codeInfo.associatedClassInfo
     const assocClassdefInfo = assocClassInfo?.classdefInfo
     const assocClassdefEntry = assocClassdefInfo != null
-        ? fileInfoIndex.getEntry(assocClassdefInfo.parentScope.codeInfo.uri)
+        ? (trackedView != null
+                ? trackedView.getEntry(assocClassdefInfo.parentScope.codeInfo.uri)
+                : fileInfoIndex.getEntry(assocClassdefInfo.parentScope.codeInfo.uri))
         : undefined
     for (const classRefInfo of codeInfo.classReferences.values()) {
         for (const classRef of classRefInfo.references) {
@@ -1781,7 +1787,8 @@ export function inspectTargetLocally (
                                 fileInfoIndex,
                                 documentManager,
                                 localLocations,
-                                localDeclarations
+                                localDeclarations,
+                                trackedView
                             )
                             if (selfMember != null) {
                                 return selfMember

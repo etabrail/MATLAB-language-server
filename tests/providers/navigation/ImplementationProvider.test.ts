@@ -671,9 +671,9 @@ describe('ImplementationProvider (Wave 4)', () => {
             }
         }
 
-        // First attempt mutates snapshot once -> retry succeeds on second attempt
-        let pathCalls = 0
-        let bumpFn!: () => void
+        // First attempt mutates snapshot once inside getMetadata (after snapshot capture) -> retries and succeeds on attempt 2
+        let attempts = 0
+        let singleMutationInjected = false
         const harness = createHarness({
             files: {
                 [subUri]: {
@@ -684,23 +684,28 @@ describe('ImplementationProvider (Wave 4)', () => {
                     })
                 }
             },
-            externalMetadataProvider: extProvider,
-            onAfterPathReady: () => {
-                pathCalls++
-                if (pathCalls === 1) {
-                    // Simulate concurrent workspace mutation after path ready but before verification
-                    setTimeout(() => {}, 0)
+            externalMetadataProvider: {
+                getMetadata: async (className: string, epoch: number): Promise<ExternalClassMetadataResult> => {
+                    if (!singleMutationInjected) {
+                        singleMutationInjected = true
+                        harness.bumpMutationEpoch()
+                    }
+                    return await extProvider.getMetadata(className, epoch)
                 }
+            },
+            onAfterPathReady: () => {
+                attempts += 1
             }
         })
-        bumpFn = harness.bumpMutationEpoch
 
         // Query on `CustomTestBase` inside `classdef tCheck < CustomTestBase`
         const extRes = await findImplementations(subUri, Position.create(0, 20), harness.deps)
+        assert.strictEqual(attempts, 2, 'Snapshot mutation during attempt 1 must trigger deterministic retry on attempt 2')
         assert.strictEqual(extRes.status, 'complete')
         assert.deepStrictEqual(extRes.locations.map(l => l.uri), [toCanonicalFileUri(subUri)])
 
-        // Repeated mutation on every attempt throws LSPErrorCodes.ContentModified
+        // Repeated mutation on every attempt throws LSPErrorCodes.ContentModified after 2 attempts
+        let failingAttempts = 0
         const mutatingHarness = createHarness({
             files: {
                 [subUri]: {
@@ -716,13 +721,16 @@ describe('ImplementationProvider (Wave 4)', () => {
                     mutatingHarness.bumpMutationEpoch()
                     return await extProvider.getMetadata(className, 1)
                 }
+            },
+            onAfterPathReady: () => {
+                failingAttempts += 1
             }
         })
-        assert.ok(typeof bumpFn === 'function')
         await assert.rejects(
             async () => await findImplementations(subUri, Position.create(0, 20), mutatingHarness.deps),
             (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
         )
+        assert.strictEqual(failingAttempts, 2, 'Repeated snapshot mutation must fail after exactly 2 attempts')
     })
 
     it('handles missing @Class impls, intermediate Sealed/Access overrides, external class members, sealed self-cycles, metadata errors, private/@Class, and scoped unresolved bases (Review #2, #3, #6, #7, #9, #10, #15)', async () => {

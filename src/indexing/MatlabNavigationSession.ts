@@ -25,7 +25,11 @@ import {
     runSingleCrossFileReferencesAttempt,
     UnresolvedCandidateInfo
 } from './CrossFileReferenceEngine'
-import { isWorkspaceAnalysisSnapshotUnchanged } from './WorkspaceAnalysisSnapshot'
+import {
+    captureWorkspaceAnalysisSnapshot,
+    isWorkspaceAnalysisSnapshotUnchanged
+} from './WorkspaceAnalysisSnapshot'
+import { WorkspaceIndexState } from './WorkspaceIndexer'
 import MatlabSymbolCatalog from './MatlabSymbolCatalog'
 import { SourceIndex } from './MatlabSourceRecovery'
 import {
@@ -38,27 +42,37 @@ import {
     computeFullAnalysisRange,
     flattenPhysicalSymbolTree,
     materializeEntityForResolvedLocation,
+    materializeExactSymbolEntityForLocation,
     NavigationEntityTableBuilder,
     NavigationEntityWithoutId,
     orderDeclarationEntitySpecs
 } from './MatlabDefinitionResolver'
+import ConfigurationManager from '../lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
 import LifecycleNotificationHelper from '../lifecycle/LifecycleNotificationHelper'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
-import DefinitionProvider, { DefinitionDependencies } from '../providers/navigation/DefinitionProvider'
+import DefinitionProvider, { DefinitionDependencies, ExternalDefinitionTargetInfo } from '../providers/navigation/DefinitionProvider'
+import {
+    evaluateImplementationsSingleAttempt,
+    ImplementationDependencies
+} from '../providers/navigation/ImplementationProvider'
 import PathResolver from '../providers/navigation/PathResolver'
 import {
     BoundPositionTarget,
     createTargetSelectionError,
     DefinitionV6Params,
     DefinitionV6Result,
+    ImplementationsV7Params,
+    ImplementationsV7Result,
+    ImplementationTargetV7,
     NamedNavigationSelector,
     NamedReferenceTarget,
     NavigationSourceRecord,
     ReferenceOccurrenceOwnerV6,
     ReferenceOccurrenceV6,
     ReferencesV6Params,
-    ReferencesV6Result
+    ReferencesV6Result,
+    SymbolNavigationEntity
 } from '../providers/navigation/MatlabNavigationProtocol'
 import { RequestType, reportTelemetry } from './SymbolSearchService'
 import { ActionErrorConditions } from '../logging/TelemetryUtils'
@@ -74,9 +88,11 @@ import { isPositionWithinRange } from '../utils/PositionUtils'
 import { areRangesEqual } from '../utils/RangeUtils'
 
 const MAX_CONSISTENCY_ATTEMPTS = 2
+const DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS = 60_000
 
 export interface NavigationSessionDependencies extends DefinitionDependencies {
     readonly readDiskBytes?: (fsPath: string) => Promise<Buffer>
+    readonly workspaceIndexTimeoutMs?: number
 }
 
 interface PinnedFileEntryState {
@@ -265,6 +281,24 @@ export class NavigationReadTracker implements TrackedFileInfoView {
         }
     }
 
+    getClassFolderEntries (classDefFolderUri: string): ReadonlyArray<Readonly<FileIndexEntry>> {
+        this.recordClassFolderDependency(classDefFolderUri)
+        const canonicalFolder = toCanonicalFileUri(classDefFolderUri)
+        const folderKey = canonicalFileKey(canonicalFolder)
+        const pinned = this.pinnedClassFolders.get(folderKey)
+        if (pinned == null) {
+            return []
+        }
+        const entries: Array<Readonly<FileIndexEntry>> = []
+        for (const memberKey of pinned.memberKeys) {
+            const entry = this.getEntryByCanonicalKey(memberKey)
+            if (entry != null) {
+                entries.push(entry)
+            }
+        }
+        return entries
+    }
+
     private collectFolderMemberKeys (canonicalFolderUri: string): string[] {
         const keys: string[] = []
         for (const entry of this.fileInfoIndex.getAllEntries()) {
@@ -372,8 +406,17 @@ export class ConsistencyInvalidatedError extends Error {
     }
 }
 
+function sanitizeExternalTarget (ext: ExternalDefinitionTargetInfo): ExternalDefinitionTargetInfo {
+    return {
+        qualifiedName: ext.qualifiedName,
+        ...(ext.uri != null && ext.uri.length > 0 ? { uri: ext.uri } : {}),
+        ...(ext.fsPath != null && ext.fsPath.length > 0 ? { fsPath: ext.fsPath } : {}),
+        ...(ext.kind != null ? { kind: ext.kind } : {})
+    }
+}
+
 /**
- * Owns v6 source-bound navigation sessions, targeted dependency tracking, committed-source
+ * Owns v7 source-bound navigation sessions, targeted dependency tracking, committed-source
  * verification, entity/source closure construction, and the single 2-attempt server budget.
  */
 export default class MatlabNavigationSession {
@@ -381,7 +424,7 @@ export default class MatlabNavigationSession {
 
     constructor (
         private readonly deps: NavigationSessionDependencies,
-        private readonly definitionProvider: DefinitionProvider
+        private readonly definitionProvider?: DefinitionProvider
     ) {
         this.readDiskBytes = deps.readDiskBytes ?? (async (fsPath: string) => await fs.readFile(fsPath))
     }
@@ -702,6 +745,12 @@ export default class MatlabNavigationSession {
         this.verifyCommittedEntryMatchesBoundSource(pinnedTargetEntry, target.source)
 
         // 4. Prepare semantic definition session using the tracked read view (no synthetic open document!)
+        if (this.definitionProvider == null) {
+            throw new ResponseError(
+                ErrorCodes.InternalError,
+                'DefinitionProvider is not configured on MatlabNavigationSession.'
+            )
+        }
         const session = await this.definitionProvider.prepareTargetSession(
             canonicalUri,
             openDoc,
@@ -793,7 +842,7 @@ export default class MatlabNavigationSession {
         throw new ResponseError(LSPErrorCodes.ContentModified, lastConsistencyReason)
     }
 
-    private async prepareNamedReferenceFile (
+    private async prepareNamedNavigationFile (
         target: NamedReferenceTarget,
         documentManager: TextDocuments<TextDocument>
     ): Promise<{ canonicalUri: string, entry: Readonly<FileIndexEntry> | undefined }> {
@@ -857,10 +906,11 @@ export default class MatlabNavigationSession {
         }
     }
 
-    private selectNamedReferenceTarget (
+    private selectNamedNavigationTarget (
         canonicalUri: string,
         selector: NamedNavigationSelector,
-        entry: Readonly<FileIndexEntry> | undefined
+        entry: Readonly<FileIndexEntry> | undefined,
+        tracker: NavigationReadTracker
     ): { position: Position, entity: NavigationEntityWithoutId } {
         if (entry == null || entry.status !== 'ok' || entry.codeInfo == null || entry.normalizedSourceText == null) {
             const reason = entry?.status === 'skippedSizeLimit'
@@ -887,7 +937,8 @@ export default class MatlabNavigationSession {
             eligibleKeys: new Set([fileKey]),
             failedFiles: [],
             skippedFiles: [],
-            fileInfoIndex: this.deps.fileInfoIndex
+            fileInfoIndex: this.deps.fileInfoIndex,
+            trackedView: tracker
         })
 
         const queryRes = catalog.query({
@@ -1137,7 +1188,7 @@ export default class MatlabNavigationSession {
             selectedPosition = params.target.position
             boundInputKey = canonicalFileKey(canonicalUri)
         } else {
-            const prepared = await this.prepareNamedReferenceFile(params.target, documentManager)
+            const prepared = await this.prepareNamedNavigationFile(params.target, documentManager)
             canonicalUri = prepared.canonicalUri
             selectedPosition = Position.create(0, 0)
         }
@@ -1172,9 +1223,20 @@ export default class MatlabNavigationSession {
         if (params.target.kind === 'position') {
             this.verifyCommittedEntryMatchesBoundSource(pinnedTargetEntry, params.target.source)
         } else {
-            const selected = this.selectNamedReferenceTarget(canonicalUri, params.target.selector, pinnedTargetEntry)
-            selectedPosition = selected.position
-            preselectedTargetEntity = selected.entity
+            try {
+                const selected = this.selectNamedNavigationTarget(canonicalUri, params.target.selector, pinnedTargetEntry, tracker)
+                selectedPosition = selected.position
+                preselectedTargetEntity = selected.entity
+            } catch (err) {
+                const consistency = tracker.checkConsistency()
+                if (!consistency.consistent) {
+                    if (consistency.kind === 'bound_input') {
+                        throw new BoundInputStaleError(consistency.reason)
+                    }
+                    throw new ConsistencyInvalidatedError(consistency.reason)
+                }
+                throw err
+            }
         }
 
         const refDeps: CrossFileReferencesDependencies = {
@@ -1436,6 +1498,481 @@ export default class MatlabNavigationSession {
 
         if (snapshot != null && !isWorkspaceAnalysisSnapshotUnchanged(snapshot, refDeps)) {
             throw new ConsistencyInvalidatedError('Workspace snapshot changed before returning reference result.')
+        }
+    }
+
+    /**
+     * Executes `matlab/resolveImplementations` (protocol v7) for either a source-bound position
+     * or a file-scoped named selector, returning verified physical entities and committed source
+     * records within one shared 2-attempt server budget.
+     */
+    async resolveImplementationsV7 (
+        params: ImplementationsV7Params,
+        documentManager: TextDocuments<TextDocument>,
+        options?: { readonly onAttempt?: () => void }
+    ): Promise<ImplementationsV7Result> {
+        const matlabConnection = await this.deps.matlabLifecycleManager.getMatlabConnection(true)
+        if (matlabConnection == null) {
+            LifecycleNotificationHelper.notifyMatlabRequirement()
+            reportTelemetry(RequestType.Definition, ActionErrorConditions.MatlabUnavailable)
+            throw new ResponseError(LSPErrorCodes.RequestFailed, 'MATLAB is unavailable.')
+        }
+
+        if (this.deps.workspaceIndexer == null || this.deps.pathSynchronizer == null) {
+            throw new ResponseError(
+                ErrorCodes.InternalError,
+                'Workspace cross-file indexing services are not initialized.'
+            )
+        }
+
+        const config = await ConfigurationManager.getConfiguration()
+        if (!config.indexWorkspace) {
+            return {
+                status: 'unsupported',
+                reason: 'MATLAB find_implementations requires MATLAB.indexWorkspace to be enabled.',
+                implementationIds: [],
+                entities: [],
+                sources: [],
+                failedFiles: [],
+                skippedFiles: [],
+                unresolvedSuperclasses: [],
+                cycles: []
+            }
+        }
+
+        let lastConsistencyReason = 'Workspace or semantic dependencies changed during implementation analysis.'
+
+        for (let attempt = 1; attempt <= MAX_CONSISTENCY_ATTEMPTS; attempt++) {
+            try {
+                return await this.runSingleImplementationsAttempt(params, documentManager, options)
+            } catch (err) {
+                if (err instanceof BoundInputStaleError) {
+                    // Bound input mismatch or mutation is ALWAYS terminal; never retry or rebind.
+                    throw new ResponseError(LSPErrorCodes.ContentModified, err.message)
+                }
+                if (err instanceof ConsistencyInvalidatedError) {
+                    lastConsistencyReason = err.message
+                    if (attempt < MAX_CONSISTENCY_ATTEMPTS) {
+                        continue
+                    }
+                    throw new ResponseError(LSPErrorCodes.ContentModified, lastConsistencyReason)
+                }
+                throw err
+            }
+        }
+
+        throw new ResponseError(LSPErrorCodes.ContentModified, lastConsistencyReason)
+    }
+
+    private async runSingleImplementationsAttempt (
+        params: ImplementationsV7Params,
+        documentManager: TextDocuments<TextDocument>,
+        options?: { readonly onAttempt?: () => void }
+    ): Promise<ImplementationsV7Result> {
+        options?.onAttempt?.()
+
+        const initialSessionRevision = typeof this.deps.matlabLifecycleManager.getEstablishedSessionRevision === 'function'
+            ? this.deps.matlabLifecycleManager.getEstablishedSessionRevision()
+            : null
+
+        const workspaceIndexer = this.deps.workspaceIndexer
+        const pathSynchronizer = this.deps.pathSynchronizer
+        if (workspaceIndexer == null || pathSynchronizer == null) {
+            throw new ResponseError(
+                ErrorCodes.InternalError,
+                'Workspace cross-file indexing services are not initialized.'
+            )
+        }
+
+        const config = await ConfigurationManager.getConfiguration()
+        if (!config.indexWorkspace) {
+            if (params.target.kind === 'position') {
+                await this.verifyBoundSourceMatchesCurrent(params.target.source, documentManager)
+            }
+            return {
+                status: 'unsupported',
+                reason: 'MATLAB find_implementations requires MATLAB.indexWorkspace to be enabled.',
+                implementationIds: [],
+                entities: [],
+                sources: [],
+                failedFiles: [],
+                skippedFiles: [],
+                unresolvedSuperclasses: [],
+                cycles: []
+            }
+        }
+
+        // Resolve release environment BEFORE preparing and pinning target state
+        let inheritNestedImports = true
+        let missingReleaseEnv = false
+        if (this.deps.renameEnvProvider != null) {
+            const envInfo = await this.deps.renameEnvProvider.getEnvironmentInfo()
+            if (envInfo != null) {
+                inheritNestedImports = envInfo.isR2019bOrLater
+            } else {
+                missingReleaseEnv = true
+            }
+        }
+
+        let canonicalUri: string
+        let selectedPosition: Position
+        let preselectedTargetEntity: NavigationEntityWithoutId | null = null
+        let boundInputKey: string | undefined
+
+        if (params.target.kind === 'position') {
+            const prepared = await this.prepareBoundTarget(params.target, documentManager)
+            canonicalUri = prepared.canonicalUri
+            selectedPosition = params.target.position
+            boundInputKey = canonicalFileKey(canonicalUri)
+        } else {
+            const prepared = await this.prepareNamedNavigationFile(params.target, documentManager)
+            canonicalUri = prepared.canonicalUri
+            selectedPosition = Position.create(0, 0)
+        }
+
+        // Await single-flight workspace indexing barrier
+        const timeoutMs = this.deps.workspaceIndexTimeoutMs ?? DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS
+        let wsState: WorkspaceIndexState
+        try {
+            wsState = await workspaceIndexer.ensureWorkspaceIndexed(timeoutMs)
+        } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : String(err)
+            throw new ResponseError(ErrorCodes.InternalError, msg)
+        }
+
+        if (wsState.state === 'failed') {
+            throw new ResponseError(
+                ErrorCodes.InternalError,
+                wsState.error ?? 'Workspace indexing failed.'
+            )
+        }
+        if (wsState.state === 'idle') {
+            if (params.target.kind === 'position') {
+                await this.verifyBoundSourceMatchesCurrent(params.target.source, documentManager)
+            }
+            return {
+                status: 'unsupported',
+                reason: 'Workspace indexing is disabled or unsupported by the client.',
+                implementationIds: [],
+                entities: [],
+                sources: [],
+                failedFiles: [],
+                skippedFiles: [],
+                unresolvedSuperclasses: [],
+                cycles: []
+            }
+        }
+
+        // Flush open documents so live buffers are reflected in the workspace snapshot
+        if (typeof this.deps.documentIndexer.ensureAllOpenDocumentsParsed === 'function') {
+            await this.deps.documentIndexer.ensureAllOpenDocumentsParsed(documentManager.all())
+        } else if (typeof this.deps.documentIndexer.ensureAllOpenDocumentsIndexed === 'function') {
+            await this.deps.documentIndexer.ensureAllOpenDocumentsIndexed(documentManager.all())
+        }
+
+        // Ensure MATLAB path is synchronized BEFORE pinning initialPathEpoch
+        let pathEpoch = pathSynchronizer.getPathEpoch()
+        if (typeof pathSynchronizer.ensurePathReady === 'function') {
+            try {
+                pathEpoch = await pathSynchronizer.ensurePathReady()
+            } catch (err: unknown) {
+                const msg = err instanceof Error ? err.message : String(err)
+                throw new ResponseError(ErrorCodes.InternalError, `MATLAB path synchronization failed: ${msg}`)
+            }
+        }
+
+        const initialResolverCacheEpoch = typeof this.deps.pathResolver.getCacheEpoch === 'function'
+            ? this.deps.pathResolver.getCacheEpoch()
+            : 0
+        const tracker = new NavigationReadTracker(
+            this.deps.fileInfoIndex,
+            pathSynchronizer,
+            this.deps.pathResolver,
+            this.deps.matlabLifecycleManager,
+            pathEpoch,
+            initialResolverCacheEpoch,
+            initialSessionRevision,
+            boundInputKey
+        )
+
+        const implDeps: ImplementationDependencies = {
+            fileInfoIndex: this.deps.fileInfoIndex,
+            trackedView: tracker,
+            documentManager,
+            documentIndexer: this.deps.documentIndexer,
+            workspaceIndexer,
+            pathSynchronizer,
+            pathResolver: this.deps.pathResolver,
+            indexer: this.deps.indexer,
+            externalMetadataProvider: this.deps.externalMetadataProvider,
+            workspaceIndexTimeoutMs: timeoutMs,
+            inheritNestedImports
+        }
+
+        const snapshot = captureWorkspaceAnalysisSnapshot(implDeps, {
+            workspaceEpoch: wsState.epoch,
+            pathEpoch
+        })
+
+        // Re-verify bound input or perform tracked named target selection
+        if (params.target.kind === 'position') {
+            await this.verifyBoundSourceMatchesCurrent(params.target.source, documentManager)
+            const pinnedTargetEntry = tracker.getEntry(canonicalUri)
+            this.verifyCommittedEntryMatchesBoundSource(pinnedTargetEntry, params.target.source)
+        } else {
+            const pinnedTargetEntry = tracker.getEntry(canonicalUri)
+            try {
+                const selected = this.selectNamedNavigationTarget(canonicalUri, params.target.selector, pinnedTargetEntry, tracker)
+                selectedPosition = selected.position
+                preselectedTargetEntity = selected.entity
+            } catch (err) {
+                await this.validateImplementationAttemptFinalConsistency(params, documentManager, snapshot, implDeps, tracker)
+                throw err
+            }
+        }
+
+        const evalOutcome = await evaluateImplementationsSingleAttempt(
+            canonicalUri,
+            selectedPosition,
+            wsState,
+            config,
+            pathEpoch,
+            snapshot,
+            implDeps
+        )
+
+        // Materialize target identity
+        const table = new NavigationEntityTableBuilder()
+        let wireTarget: ImplementationTargetV7 | undefined
+        let targetEntityKind: NavigationEntityWithoutId['entityKind'] | undefined
+
+        if (evalOutcome.target.kind === 'external') {
+            wireTarget = {
+                kind: 'external',
+                externalTarget: sanitizeExternalTarget(evalOutcome.target.externalTarget)
+            }
+        } else if (preselectedTargetEntity != null) {
+            const targetEntry = tracker.getEntry(preselectedTargetEntity.uri)
+            const id = table.addEntity(preselectedTargetEntity, targetEntry)
+            if (id == null) {
+                await this.validateImplementationAttemptFinalConsistency(params, documentManager, snapshot, implDeps, tracker)
+                throw new ResponseError(
+                    LSPErrorCodes.RequestFailed,
+                    `Selected target "${preselectedTargetEntity.namePath}" lacks committed source evidence.`
+                )
+            }
+            wireTarget = { kind: 'entity', entityId: id }
+            targetEntityKind = preselectedTargetEntity.entityKind
+        } else if (evalOutcome.target.kind === 'local') {
+            const declLoc = evalOutcome.target.declarationLocation
+            const declUri = toCanonicalFileUri(declLoc.uri)
+            const declEntry = tracker.getEntry(declUri)
+            const materializedTarget = materializeExactSymbolEntityForLocation(declLoc, declEntry, {
+                expectedKinds: evalOutcome.target.expectedKinds
+            })
+            if (materializedTarget != null) {
+                const id = table.addEntity(materializedTarget, declEntry)
+                if (id == null) {
+                    await this.validateImplementationAttemptFinalConsistency(params, documentManager, snapshot, implDeps, tracker)
+                    throw new ResponseError(
+                        LSPErrorCodes.RequestFailed,
+                        `Selected target at "${declUri}" lacks committed source evidence.`
+                    )
+                }
+                wireTarget = { kind: 'entity', entityId: id }
+                targetEntityKind = materializedTarget.entityKind
+            } else if (evalOutcome.status !== 'unsupported') {
+                await this.validateImplementationAttemptFinalConsistency(params, documentManager, snapshot, implDeps, tracker)
+                throw new ResponseError(
+                    LSPErrorCodes.RequestFailed,
+                    `Selected target at "${declUri}" could not be aligned with a unique physical symbol.`
+                )
+            }
+        }
+
+        const failedFilesSet = new Set<string>(evalOutcome.failedFiles.map(u => toCanonicalFileUri(u)))
+        const skippedFilesSet = new Set<string>(evalOutcome.skippedFiles.map(u => toCanonicalFileUri(u)))
+        const unresolvedSuperclasses = [...evalOutcome.unresolvedSuperclasses]
+        const cycles = [...evalOutcome.cycles]
+
+        // Unsupported exit path (targetless or target-verified)
+        if (evalOutcome.status === 'unsupported') {
+            const unsupReason = (evalOutcome.reason != null && evalOutcome.reason.trim().length > 0)
+                ? evalOutcome.reason
+                : 'Implementation lookup is not supported for this target.'
+            await this.validateImplementationAttemptFinalConsistency(params, documentManager, snapshot, implDeps, tracker)
+
+            const failedFiles = Array.from(failedFilesSet).sort()
+            const skippedFiles = Array.from(skippedFilesSet).sort()
+
+            if (wireTarget == null) {
+                return {
+                    status: 'unsupported',
+                    reason: unsupReason,
+                    implementationIds: [],
+                    entities: [],
+                    sources: [],
+                    failedFiles,
+                    skippedFiles,
+                    unresolvedSuperclasses,
+                    cycles
+                }
+            }
+
+            return {
+                status: 'unsupported',
+                target: wireTarget,
+                reason: unsupReason,
+                implementationIds: [],
+                entities: table.buildEntities(),
+                sources: table.buildSources(),
+                failedFiles,
+                skippedFiles,
+                unresolvedSuperclasses,
+                cycles
+            }
+        }
+
+        if (wireTarget == null || (wireTarget.kind === 'entity' && targetEntityKind !== 'symbol')) {
+            await this.validateImplementationAttemptFinalConsistency(params, documentManager, snapshot, implDeps, tracker)
+            throw new ResponseError(
+                LSPErrorCodes.RequestFailed,
+                'Selected implementation target lacks a verified physical symbol or committed source evidence.'
+            )
+        }
+
+        // Materialize unique physical implementation symbols (never creating variable bindings)
+        const extraPartialReasons: string[] = []
+        const matchedEntities: Array<{ readonly entity: Omit<SymbolNavigationEntity, 'id'>, readonly entry: Readonly<FileIndexEntry> }> = []
+
+        for (const site of evalOutcome.sites) {
+            const siteUri = toCanonicalFileUri(site.location.uri)
+            const siteEntry = tracker.getEntry(siteUri)
+            if (siteEntry == null || siteEntry.status !== 'ok' || buildNavigationSourceRecord(siteEntry) == null) {
+                failedFilesSet.add(siteUri)
+                extraPartialReasons.push(`Omitted implementation in "${siteUri}" because committed source evidence is unavailable.`)
+                continue
+            }
+            const entity = materializeExactSymbolEntityForLocation(site.location, siteEntry, {
+                expectedKinds: site.expectedKinds,
+                allowSection: false
+            })
+            if (entity == null || entity.entityKind !== 'symbol') {
+                extraPartialReasons.push(`Omitted implementation in "${siteUri}" because no unique physical symbol matched the declared range.`)
+                continue
+            }
+            matchedEntities.push({ entity, entry: siteEntry })
+        }
+
+        matchedEntities.sort((a, b) => {
+            if (a.entity.uri !== b.entity.uri) {
+                return a.entity.uri < b.entity.uri ? -1 : 1
+            }
+            const selCmp = compareRanges(a.entity.selectionRange, b.entity.selectionRange)
+            if (selCmp !== 0) {
+                return selCmp
+            }
+            const rngCmp = compareRanges(a.entity.range, b.entity.range)
+            if (rngCmp !== 0) {
+                return rngCmp
+            }
+            return a.entity.namePath < b.entity.namePath ? -1 : (a.entity.namePath > b.entity.namePath ? 1 : 0)
+        })
+
+        const implementationIds: string[] = []
+        const seenImplIds = new Set<string>()
+        for (const item of matchedEntities) {
+            const id = table.addEntity(item.entity, item.entry)
+            if (id == null) {
+                failedFilesSet.add(item.entity.uri)
+                extraPartialReasons.push(`Omitted implementation in "${item.entity.uri}" because committed source evidence is unavailable.`)
+                continue
+            }
+            if (!seenImplIds.has(id)) {
+                seenImplIds.add(id)
+                implementationIds.push(id)
+            }
+        }
+
+        // Single unified final consistency check BEFORE returning
+        await this.validateImplementationAttemptFinalConsistency(params, documentManager, snapshot, implDeps, tracker)
+
+        const failedFiles = Array.from(failedFilesSet).sort()
+        const skippedFiles = Array.from(skippedFilesSet).sort()
+        const isPartial =
+            evalOutcome.status === 'partial' ||
+            missingReleaseEnv ||
+            failedFiles.length > 0 ||
+            skippedFiles.length > 0 ||
+            unresolvedSuperclasses.length > 0 ||
+            cycles.length > 0 ||
+            extraPartialReasons.length > 0
+
+        if (!isPartial) {
+            return {
+                status: 'complete',
+                target: wireTarget,
+                implementationIds,
+                entities: table.buildEntities(),
+                sources: table.buildSources(),
+                failedFiles: [],
+                skippedFiles: [],
+                unresolvedSuperclasses: [],
+                cycles: []
+            }
+        }
+
+        const reasonParts: string[] = []
+        if (evalOutcome.reason != null && evalOutcome.reason.trim().length > 0) {
+            reasonParts.push(evalOutcome.reason)
+        }
+        if (missingReleaseEnv) {
+            reasonParts.push('Could not determine MATLAB release information from MVM; release-aware import precedence could not be verified as complete.')
+        }
+        for (const r of extraPartialReasons) {
+            if (!reasonParts.includes(r)) {
+                reasonParts.push(r)
+            }
+        }
+        const finalReason = reasonParts.length > 0
+            ? reasonParts.join(' ')
+            : 'Implementation search is partial due to incomplete workspace or symbol evidence.'
+
+        return {
+            status: 'partial',
+            target: wireTarget,
+            reason: finalReason,
+            implementationIds,
+            entities: table.buildEntities(),
+            sources: table.buildSources(),
+            failedFiles,
+            skippedFiles,
+            unresolvedSuperclasses,
+            cycles
+        }
+    }
+
+    private async validateImplementationAttemptFinalConsistency (
+        params: ImplementationsV7Params,
+        documentManager: TextDocuments<TextDocument>,
+        snapshot: Parameters<typeof isWorkspaceAnalysisSnapshotUnchanged>[0],
+        implDeps: ImplementationDependencies,
+        tracker: NavigationReadTracker
+    ): Promise<void> {
+        if (params.target.kind === 'position') {
+            await this.verifyBoundSourceMatchesCurrent(params.target.source, documentManager)
+        }
+
+        const consistency = tracker.checkConsistency()
+        if (!consistency.consistent) {
+            if (consistency.kind === 'bound_input') {
+                throw new BoundInputStaleError(consistency.reason)
+            }
+            throw new ConsistencyInvalidatedError(consistency.reason)
+        }
+
+        if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, implDeps)) {
+            throw new ConsistencyInvalidatedError('Workspace snapshot changed before returning implementation result.')
         }
     }
 }

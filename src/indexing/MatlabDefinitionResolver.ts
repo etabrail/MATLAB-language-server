@@ -512,6 +512,57 @@ export function materializeEntityForResolvedLocation (
     }
 }
 
+export interface MaterializeExactSymbolOptions {
+    readonly expectedKinds?: ReadonlySet<SymbolKind>
+    readonly allowSection?: boolean
+}
+
+/**
+ * Matches a concrete physical symbol declaration in `entry` by physical file, exact range,
+ * and optional expected `SymbolKind`s without ever falling back to a synthetic variable/field
+ * binding. Requires a unique match (returns `null` if unmatched or ambiguous).
+ */
+export function materializeExactSymbolEntityForLocation (
+    location: Location,
+    entry: Readonly<FileIndexEntry> | undefined,
+    options: MaterializeExactSymbolOptions = {}
+): Omit<SymbolNavigationEntity, 'id'> | Omit<SectionNavigationEntity, 'id'> | null {
+    if (entry == null || entry.status !== 'ok' || entry.codeInfo == null || entry.normalizedSourceText == null) {
+        return null
+    }
+    const canonicalUri = toCanonicalFileUri(entry.codeInfo.uri)
+    if (canonicalFileKey(canonicalUri) !== canonicalFileKey(location.uri)) {
+        return null
+    }
+
+    const allowSection = options.allowSection === true
+    const expectedKinds = options.expectedKinds
+    const sourceIndex = new SourceIndex(entry.normalizedSourceText)
+    const flattened = flattenPhysicalSymbolTree(entry.codeInfo, sourceIndex).filter(f => {
+        if (!allowSection && f.leaf.symbol.kind === SymbolKind.Module) {
+            return false
+        }
+        if (expectedKinds != null && !expectedKinds.has(f.leaf.symbol.kind)) {
+            return false
+        }
+        return true
+    })
+
+    const selectionMatches = flattened.filter(f => areRangesEqual(f.leaf.symbol.selectionRange, location.range))
+    if (selectionMatches.length === 1) {
+        return buildEntityFromFlattenedNode(canonicalUri, selectionMatches[0])
+    }
+    if (selectionMatches.length > 1) {
+        return null
+    }
+
+    const fullRangeMatches = flattened.filter(f => areRangesEqual(f.leaf.symbol.range, location.range))
+    if (fullRangeMatches.length === 1) {
+        return buildEntityFromFlattenedNode(canonicalUri, fullRangeMatches[0])
+    }
+    return null
+}
+
 /**
  * Orders resolved declaration entities according to v6 contract section 3.4:
  * 1. Prefer concrete implementation over linked prototype for the same method.
