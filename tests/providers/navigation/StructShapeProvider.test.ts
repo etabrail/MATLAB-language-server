@@ -169,6 +169,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             'z = cfg.value;',
             "a = isfield(cfg, 'value');",
             "b = isfield(cfg, 'value');",
+            "c = isfield(cfg, 'value');",
             'out = makeConfig(cfg, key);',
             'end'
         ].join('\n')
@@ -184,6 +185,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             { uri: helper, lifecycleState: 'closed', rawByteSha256: computeSourceDigest(body) }
         ])
         assert.deepStrictEqual(result.fields.value.omittedBySource, [
+            { sourceId: 0, producers: 0, readers: 0, existenceChecks: 1 },
             { sourceId: 1, producers: 0, readers: 1, existenceChecks: 1 }
         ])
         assert.strictEqual(result.fields.value.readers.length, 3)
