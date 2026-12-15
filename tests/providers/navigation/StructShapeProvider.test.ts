@@ -192,6 +192,41 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.ok(result.siteContexts.every(context => context.sourceId === 0))
     })
 
+    it('binds later sampled sites and unresolved examples before files used only in counts', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const src = [
+            'function out = consumer(key)',
+            "cfg = struct('a', 1, 'z', 2);",
+            'x = cfg.a;',
+            'y = cfg.a;',
+            'z = cfg.a;',
+            'v = lateRead(cfg);',
+            'w = moreFields(cfg);',
+            'out = unknownField(cfg, key);',
+            'end'
+        ].join('\n')
+        const uri = h.addFile('/repo/consumer.m', src)
+        const closed = { openInEditor: false }
+        const counted = h.addFile('/repo/lateRead.m', 'function out = lateRead(cfg)\nout = cfg.a;\nend', closed)
+        const sampled = h.addFile('/repo/moreFields.m', 'function out = moreFields(cfg)\nout = cfg.z;\nend', closed)
+        const candidate = h.addFile('/repo/unknownField.m', 'function out = unknownField(cfg, key)\nout = cfg.(key);\nend', closed)
+        const helpers = new Map([['lateRead', counted], ['moreFields', sampled], ['unknownField', candidate]])
+        h.setOnResolvePathDetailed(name => {
+            const helper = helpers.get(name)
+            return helper == null ? { status: 'not_found' } : makeResolvedPathResult(helper)
+        })
+
+        const target = h.target(uri, 1, 0)
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed')
+        assert.deepStrictEqual(result.sources.map(source => source.uri), [uri, sampled, candidate, counted])
+        const { a, z } = result.fields
+        assert.deepStrictEqual(a.readers.map(site => result.siteContexts[site.contextId].sourceId), [0, 0, 0])
+        assert.deepStrictEqual(z.readers.map(site => result.siteContexts[site.contextId].sourceId), [1])
+        assert.deepStrictEqual(result.unresolvedCandidates.map(item => item.sourceId), [2])
+        assert.deepStrictEqual(a.countsBySource.map(row => [row.sourceId, row.readers]), [[0, 3], [3, 1]])
+    })
+
     it('shares identical reads but distinguishes a conditional read of the same expression', async () => {
         const h = createFieldAnalysisProviderHarness()
         const src = [
