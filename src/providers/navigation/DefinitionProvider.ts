@@ -121,6 +121,7 @@ export interface DefinitionCandidateInfo {
 
 export interface DefinitionWithStatusResult {
     readonly locations: Location[]
+    readonly locationBranchRanks?: readonly number[]
     readonly status: DefinitionStatus
     readonly reason?: string
     readonly externalTarget?: ExternalDefinitionTargetInfo

@@ -1,6 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { Location, Position, Range, SymbolKind } from 'vscode-languageserver'
+import { ErrorCodes, Location, Position, Range, ResponseError, SymbolKind } from 'vscode-languageserver'
 import {
     FileIndexEntry,
     MatlabClassInfo,
@@ -39,7 +39,6 @@ import {
     canonicalFileKey,
     toCanonicalFileUri
 } from '../utils/CanonicalUriUtils'
-import { isPositionWithinRange } from '../utils/PositionUtils'
 import { areRangesEqual } from '../utils/RangeUtils'
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
@@ -301,12 +300,26 @@ export function buildEntityFromFlattenedNode (
     }
 }
 
+function isRangeContainedIn (inner: Range, outer: Range): boolean {
+    return comparePositions(outer.start, inner.start) <= 0 && comparePositions(inner.end, outer.end) <= 0
+}
+
+function compareRangeSpan (a: Range, b: Range): number {
+    const aLines = a.end.line - a.start.line
+    const bLines = b.end.line - b.start.line
+    if (aLines !== bLines) {
+        return aLines - bLines
+    }
+    const aChars = a.end.character - a.start.character
+    const bChars = b.end.character - b.start.character
+    return aChars - bChars
+}
+
 function findEnclosingPhysicalCallableOrClass (
     flattened: readonly FlattenedPhysicalNode[],
     range: Range
 ): FlattenedPhysicalNode | null {
     let best: FlattenedPhysicalNode | null = null
-    let bestSpan = Number.POSITIVE_INFINITY
     for (const node of flattened) {
         if (
             node.leaf.symbol.kind === SymbolKind.Function ||
@@ -314,11 +327,12 @@ function findEnclosingPhysicalCallableOrClass (
             node.leaf.symbol.kind === SymbolKind.Constructor ||
             node.leaf.symbol.kind === SymbolKind.Class
         ) {
-            if (isPositionWithinRange(range.start, node.leaf.symbol.range) && isPositionWithinRange(range.end, node.leaf.symbol.range)) {
-                const span = (node.leaf.symbol.range.end.line - node.leaf.symbol.range.start.line) * 100000 +
-                    (node.leaf.symbol.range.end.character - node.leaf.symbol.range.start.character)
-                if (span < bestSpan) {
-                    bestSpan = span
+            if (isRangeContainedIn(range, node.leaf.symbol.range)) {
+                if (
+                    best == null ||
+                    (isRangeContainedIn(node.leaf.symbol.range, best.leaf.symbol.range) && !areRangesEqual(node.leaf.symbol.range, best.leaf.symbol.range)) ||
+                    (!isRangeContainedIn(best.leaf.symbol.range, node.leaf.symbol.range) && compareRangeSpan(node.leaf.symbol.range, best.leaf.symbol.range) < 0)
+                ) {
                     best = node
                 }
             }
@@ -356,9 +370,9 @@ function inferBindingKindAndName (
         }
     }
 
-    // Also inspect variable definitions in scopes to detect field component writes
-    const checkScope = (scope: MatlabFunctionScopeInfo | typeof codeInfo.globalScopeInfo): 'field' | null => {
-        for (const varInfo of scope.variables.values()) {
+    // Also inspect variable definitions across global, function, nested-function, and class method scopes
+    const checkFunctionScope = (fnScope: MatlabFunctionScopeInfo): 'field' | null => {
+        for (const varInfo of fnScope.variables.values()) {
             for (const def of varInfo.definitions) {
                 for (let i = 1; i < def.components.length; i++) {
                     if (areRangesEqual(def.components[i].range, range)) {
@@ -367,9 +381,39 @@ function inferBindingKindAndName (
                 }
             }
         }
+        for (const nestedInfo of fnScope.functionScopes.values()) {
+            if (nestedInfo.functionScopeInfo != null && checkFunctionScope(nestedInfo.functionScopeInfo) === 'field') {
+                return 'field'
+            }
+        }
         return null
     }
-    if (checkScope(codeInfo.globalScopeInfo) === 'field') {
+    const checkGlobalScope = (): 'field' | null => {
+        for (const varInfo of codeInfo.globalScopeInfo.variables.values()) {
+            for (const def of varInfo.definitions) {
+                for (let i = 1; i < def.components.length; i++) {
+                    if (areRangesEqual(def.components[i].range, range)) {
+                        return 'field'
+                    }
+                }
+            }
+        }
+        for (const fnInfo of codeInfo.globalScopeInfo.functionScopes.values()) {
+            if (fnInfo.functionScopeInfo != null && checkFunctionScope(fnInfo.functionScopeInfo) === 'field') {
+                return 'field'
+            }
+        }
+        const classScope = codeInfo.globalScopeInfo.classScope
+        if (classScope != null) {
+            for (const methodInfo of classScope.functionScopes.values()) {
+                if (methodInfo.functionScopeInfo != null && checkFunctionScope(methodInfo.functionScopeInfo) === 'field') {
+                    return 'field'
+                }
+            }
+        }
+        return null
+    }
+    if (checkGlobalScope() === 'field') {
         return { bindingKind: 'field', name: slice.length > 0 ? slice : 'field' }
     }
     return {
@@ -691,11 +735,10 @@ export function buildDefinitionV6FromLegacyOutcome (
             ? outcome.reason
             : 'Multiple conflicting declarations match this target.'
         if (candidates.length === 0) {
-            candidates.push({
-                kind: 'external',
-                label: reason,
-                externalTarget: { qualifiedName: reason, kind: 'unknown' }
-            })
+            throw new ResponseError(
+                ErrorCodes.InternalError,
+                `Ambiguous definition outcome lacked candidate declarations: ${reason}`
+            )
         }
         return {
             result: {
@@ -721,7 +764,8 @@ export function buildDefinitionV6FromLegacyOutcome (
             missingUris.add(canonicalUri)
             continue
         }
-        const spec = materializeEntityForResolvedLocation(loc, entry, 0)
+        const branchRank = outcome.locationBranchRanks?.[i] ?? 0
+        const spec = materializeEntityForResolvedLocation(loc, entry, branchRank)
         if (spec == null) {
             missingUris.add(canonicalUri)
             continue

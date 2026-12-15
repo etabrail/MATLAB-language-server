@@ -8,7 +8,8 @@ import FileInfoIndex, {
     MatlabClassInfo,
     MatlabCodeInfo,
     MatlabFunctionInfo,
-    NamedRange
+    NamedRange,
+    TrackedFileInfoView
 } from './FileInfoIndex'
 import {
     AccessAttributeValue,
@@ -135,6 +136,7 @@ interface TrackedUnresolvedSuperclass {
 
 export interface ClassHierarchyDependencies {
     readonly fileInfoIndex: FileInfoIndex
+    readonly trackedView?: TrackedFileInfoView
     readonly documentManager: TextDocuments<TextDocument>
     readonly pathResolver: PathResolver
     readonly externalMetadataProvider?: ExternalClassMetadataProvider
@@ -431,10 +433,18 @@ export class MvmExternalClassMetadataProvider implements ExternalClassMetadataPr
 
 function getSourceIndexForEntry (
     entry: Readonly<FileIndexEntry> | undefined,
-    documentManager: TextDocuments<TextDocument>
+    documentManager: TextDocuments<TextDocument>,
+    trackedView?: TrackedFileInfoView
 ): SourceIndex | null {
+    if (trackedView != null && entry != null) {
+        const committed = trackedView.getCommittedNormalizedSourceText(entry.uri)
+        return committed != null ? new SourceIndex(committed) : null
+    }
     if (entry?.normalizedSourceText != null) {
         return new SourceIndex(entry.normalizedSourceText)
+    }
+    if (trackedView?.strictCommittedSourceOnly === true) {
+        return null
     }
     if (entry != null) {
         const targetKey = entry.canonicalKey
@@ -1098,9 +1108,12 @@ export async function buildClassHierarchyIndex (
         return created
     }
 
+    const readEntryByKey = (key: string): Readonly<FileIndexEntry> | undefined =>
+        deps.trackedView != null ? deps.trackedView.getEntryByCanonicalKey(key) : deps.fileInfoIndex.getEntryByCanonicalKey(key)
+
     // 1. Collect all valid workspace classdef nodes
     for (const fileKey of candidateFileKeys) {
-        const entry = deps.fileInfoIndex.getEntryByCanonicalKey(fileKey)
+        const entry = readEntryByKey(fileKey)
         const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
         const classInfo = codeInfo?.globalScopeInfo.classScope
         const classdefInfo = classInfo?.classdefInfo
@@ -1108,7 +1121,7 @@ export async function buildClassHierarchyIndex (
             continue
         }
 
-        const sourceIndex = getSourceIndexForEntry(entry, deps.documentManager)
+        const sourceIndex = getSourceIndexForEntry(entry, deps.documentManager, deps.trackedView)
         const attributes: ClassdefAttributes = sourceIndex != null
             ? parseClassdefAttributes(sourceIndex, classdefInfo.range)
             : {
@@ -1157,7 +1170,7 @@ export async function buildClassHierarchyIndex (
     // PathResolver when a direct external parent name could plausibly match an indexed or failed workspace class.
     const failedOrSkippedBasenames = new Set<string>()
     for (const fileKey of candidateFileKeys) {
-        const entry = deps.fileInfoIndex.getEntryByCanonicalKey(fileKey)
+        const entry = readEntryByKey(fileKey)
         if (entry != null && entry.status !== 'ok') {
             const match = /([^/\\]+)\.m$/i.exec(entry.uri)
             if (match != null) {
@@ -1258,7 +1271,7 @@ export async function buildClassHierarchyIndex (
                             })
                             continue
                         }
-                        const ancEntry = deps.fileInfoIndex.getEntryByCanonicalKey(ancPathRes.canonicalKey)
+                        const ancEntry = readEntryByKey(ancPathRes.canonicalKey)
                         if (ancEntry != null && ancEntry.status !== 'ok') {
                             trackedUnresolvedSuperclasses.push({
                                 subclassKey: curExt.canonicalKey,
@@ -1352,7 +1365,7 @@ export async function buildClassHierarchyIndex (
                 }
 
                 // If the resolved file is in the index with non-ok status, record unresolved superclass
-                const resolvedEntry = deps.fileInfoIndex.getEntryByCanonicalKey(pathRes.canonicalKey)
+                const resolvedEntry = readEntryByKey(pathRes.canonicalKey)
                 if (resolvedEntry != null && resolvedEntry.status !== 'ok') {
                     trackedUnresolvedSuperclasses.push({
                         subclassKey: childNode.canonicalKey,

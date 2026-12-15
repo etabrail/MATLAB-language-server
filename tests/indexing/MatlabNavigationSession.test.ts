@@ -9,6 +9,7 @@ import {
     LSPErrorCodes,
     Position,
     ResponseError,
+    SymbolKind,
     TextDocuments
 } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
@@ -57,11 +58,14 @@ interface SessionHarness {
     eligibleKeys: Set<string>
     session: MatlabNavigationSession
     setPathEpoch: (next: number) => void
+    setEnsurePathReadyHook: (fn: ((callNum: number) => number | void) | null) => void
+    setEnvHook: (fn: ((callNum: number) => void) | null) => void
     setSessionRevision: (next: string | null) => void
     setResolveHook: (fn: ((expr: string, callNum: number) => PathResolutionResult | void) | null) => void
     setIndexHook: (fn: ((uri: string, callNum: number) => IndexSingleResult | void) | null) => void
     getResolveCalls: () => number
     getIndexCalls: () => number
+    getEnsurePathReadyCalls: () => number
     seedClosed: (uri: string, source: string | Buffer, opts?: { pkg?: string, classDefFolder?: string, isExternalClassMethod?: boolean, codeInfo?: CodeInfo }) => string
     seedOpen: (uri: string, source: string, version: number, opts?: { pkg?: string, classDefFolder?: string, isExternalClassMethod?: boolean, codeInfo?: CodeInfo }) => string
 }
@@ -83,8 +87,12 @@ function createHarness (indexWorkspace = true): SessionHarness {
     let workspaceMutationEpoch = 1
     let resolveCalls = 0
     let indexCalls = 0
+    let ensurePathReadyCalls = 0
+    let envCalls = 0
     let resolveHook: ((expr: string, callNum: number) => PathResolutionResult | void) | null = null
     let indexHook: ((uri: string, callNum: number) => IndexSingleResult | void) | null = null
+    let ensurePathReadyHook: ((callNum: number) => number | void) | null = null
+    let envHook: ((callNum: number) => void) | null = null
 
     const documentManager = {
         get: (uri: string) => openDocs.get(canonicalFileKey(uri)),
@@ -225,7 +233,14 @@ function createHarness (indexWorkspace = true): SessionHarness {
     } as unknown as WorkspaceIndexer
 
     const pathSynchronizer = {
-        ensurePathReady: async () => pathEpoch,
+        ensurePathReady: async () => {
+            ensurePathReadyCalls += 1
+            const next = ensurePathReadyHook?.(ensurePathReadyCalls)
+            if (typeof next === 'number') {
+                pathEpoch = next
+            }
+            return pathEpoch
+        },
         getPathEpoch: () => pathEpoch
     } as unknown as PathSynchronizer
 
@@ -260,13 +275,17 @@ function createHarness (indexWorkspace = true): SessionHarness {
     } as unknown as MatlabLifecycleManager
 
     const renameEnvProvider: RenameEnvironmentProvider = {
-        getEnvironmentInfo: async () => ({
-            namelengthmax: 63,
-            keywords: new Set(['if', 'end', 'function']),
-            matlabRelease: 'R2026b',
-            isR2019bOrLater: true,
-            isR2026aOrLater: true
-        }),
+        getEnvironmentInfo: async () => {
+            envCalls += 1
+            envHook?.(envCalls)
+            return {
+                namelengthmax: 63,
+                keywords: new Set(['if', 'end', 'function']),
+                matlabRelease: 'R2026b',
+                isR2019bOrLater: true,
+                isR2026aOrLater: true
+            }
+        },
         probeSymbolCollisions: async () => []
     }
 
@@ -318,11 +337,14 @@ function createHarness (indexWorkspace = true): SessionHarness {
         eligibleKeys,
         session,
         setPathEpoch: (next: number) => { pathEpoch = next },
+        setEnsurePathReadyHook: (fn) => { ensurePathReadyHook = fn },
+        setEnvHook: (fn) => { envHook = fn },
         setSessionRevision: (next: string | null) => { sessionRevision = next },
         setResolveHook: (fn) => { resolveHook = fn },
         setIndexHook: (fn) => { indexHook = fn },
         getResolveCalls: () => resolveCalls,
         getIndexCalls: () => indexCalls,
+        getEnsurePathReadyCalls: () => ensurePathReadyCalls,
         seedClosed,
         seedOpen
     }
@@ -733,5 +755,275 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InternalError && /MATLAB worker crashed/.test(err.message)
         )
         assert.strictEqual(errCalls, 1, 'Non-retryable PathResolver error must not consume a consistency retry')
+    })
+
+    it('cold-start pathEpoch 0 -> 1 inside ensurePathReady succeeds on attempt 1 for matlab/referencesWithStatus', async () => {
+        const h = createHarness(true)
+        const targetUri = toCanonicalFileUri('file:///ws/target.m')
+        const callerUri = toCanonicalFileUri('file:///ws/caller.m')
+        h.seedClosed(targetUri, 'function y = target(x)\n    y = x + 1;\nend\n')
+        h.seedClosed(callerUri, 'function z = caller(a)\n    z = target(a);\nend\n')
+        h.pathMap.set('target', targetUri)
+
+        // Cold start: pathEpoch begins at 0 and ensurePathReady() initializes it to 1
+        h.setPathEpoch(0)
+        h.setEnsurePathReadyHook((callNum) => {
+            if (callNum === 1) {
+                return 1
+            }
+            return undefined
+        })
+
+        const params: ReferencesV6Params = {
+            target: {
+                kind: 'name',
+                uri: targetUri,
+                selector: { kind: 'namePath', segments: [{ name: 'target' }], matchMode: 'exact' }
+            },
+            includeDeclaration: false,
+            includeImports: false
+        }
+
+        const res = await h.session.resolveReferencesV6(params, h.documentManager)
+        assert.strictEqual(res.status, 'complete')
+        assert.strictEqual(res.occurrences.length, 1)
+        assert.strictEqual(h.getResolveCalls(), 1, 'Cold-start ensurePathReady 0 -> 1 must not self-invalidate attempt 1')
+    })
+
+    it('named reference selection resolves after environment info so mid-env mutation cannot mix revisions', async () => {
+        const h = createHarness(true)
+        const targetUri = toCanonicalFileUri('file:///ws/target.m')
+        const callerUri = toCanonicalFileUri('file:///ws/caller.m')
+        const v1 = 'function y = target(x)\n    y = x + 1;\nend\n'
+        const v2 = '% header comment shifted target to line 1\nfunction y = target(x)\n    y = x + 2;\nend\n'
+        h.seedClosed(targetUri, v1)
+        h.seedClosed(callerUri, 'function z = caller(a)\n    z = target(a);\nend\n')
+        h.pathMap.set('target', targetUri)
+
+        let v2Sha = ''
+        h.setEnvHook((callNum) => {
+            if (callNum === 1) {
+                v2Sha = h.seedClosed(targetUri, v2)
+            }
+        })
+
+        const params: ReferencesV6Params = {
+            target: {
+                kind: 'name',
+                uri: targetUri,
+                selector: { kind: 'namePath', segments: [{ name: 'target' }], matchMode: 'exact' }
+            },
+            includeDeclaration: false,
+            includeImports: false
+        }
+
+        const res = await h.session.resolveReferencesV6(params, h.documentManager)
+        assert.strictEqual(res.status, 'complete')
+        const targetEnt = res.entities.find(e => e.id === res.targetEntityId)!
+        assert.strictEqual(targetEnt.selectionRange.start.line, 1, 'Selected target entity range must match post-mutation v2')
+        const targetSrc = res.sources.find(s => s.uri === targetUri)!
+        assert.strictEqual(targetSrc.lifecycleState, 'closed')
+        assert.strictEqual(targetSrc.rawByteSha256, v2Sha, 'Target source digest must match v2')
+    })
+
+    it('missing source caused by mid-attempt eviction triggers consistency retry instead of RequestFailed', async () => {
+        const h = createHarness(true)
+        const callerUri = toCanonicalFileUri('file:///ws/caller.m')
+        const calleeUri = toCanonicalFileUri('file:///ws/callee.m')
+        const callerSha = h.seedClosed(callerUri, 'function y = caller(x)\n    y = callee(x);\nend\n')
+        const calleeSrc = 'function y = callee(x)\n    y = x + 1;\nend\n'
+        h.seedClosed(calleeUri, calleeSrc)
+        h.pathMap.set('callee', calleeUri)
+
+        // Evict callee's committed entry right AFTER DefinitionProvider.resolveAtPosition returns on attempt 1
+        // so buildDefinitionV6FromLegacyOutcome observes missingSourceUris after a mid-attempt mutation,
+        // then restore callee before attempt 2. Must retry (not fail immediately with RequestFailed).
+        const defProvider = (h.session as unknown as { definitionProvider: DefinitionProvider }).definitionProvider
+        const origPrepare = defProvider.prepareTargetSession.bind(defProvider)
+        let attemptCount = 0
+        sinon.stub(defProvider, 'prepareTargetSession').callsFake(async (...args) => {
+            attemptCount += 1
+            const curAttempt = attemptCount
+            if (curAttempt === 2) {
+                h.seedClosed(calleeUri, calleeSrc)
+            }
+            const prepared = await origPrepare(...args)
+            return {
+                ...prepared,
+                resolveAtPosition: async (pos) => {
+                    const out = await prepared.resolveAtPosition(pos)
+                    if (curAttempt === 1) {
+                        h.fileInfoIndex.markFileFailed(calleeUri, 'Evicted mid-attempt')
+                    }
+                    return out
+                }
+            }
+        })
+
+        const params: DefinitionV6Params = {
+            target: {
+                kind: 'position',
+                source: { uri: callerUri, lifecycleState: 'closed', rawByteSha256: callerSha },
+                position: Position.create(1, 10)
+            }
+        }
+
+        const res = await h.session.resolveDefinitionV6(params, h.documentManager)
+        assert.strictEqual(res.status, 'resolved')
+        assert.strictEqual(attemptCount, 2, 'Mid-attempt eviction causing missing source must retry instead of throwing RequestFailed')
+    })
+
+    it('N28 intermediate ancestor: mutating an intermediate superclass invalidates inherited definition lookup', async () => {
+        const h = createHarness(true)
+        const baseUri = toCanonicalFileUri('file:///ws/Base.m')
+        const midUri = toCanonicalFileUri('file:///ws/Mid.m')
+        const subUri = toCanonicalFileUri('file:///ws/Sub.m')
+        const callerUri = toCanonicalFileUri('file:///ws/useSub.m')
+
+        const baseSrc = 'classdef Base\n    methods (Static)\n        function y = ping()\n            y = 1;\n        end\n    end\nend\n'
+        const midV1 = 'classdef Mid < Base\nend\n'
+        const midV2 = 'classdef Mid < Base\n    methods (Static)\n        function y = ping()\n            y = 2;\n        end\n    end\nend\n'
+        const subSrc = 'classdef Sub < Mid\nend\n'
+        const callerSrc = 'function y = useSub()\n    y = Sub.ping();\nend\n'
+
+        h.seedClosed(baseUri, baseSrc)
+        h.seedClosed(midUri, midV1)
+        h.seedClosed(subUri, subSrc)
+        const callerSha = h.seedClosed(callerUri, callerSrc)
+        h.pathMap.set('Base', baseUri)
+        h.pathMap.set('Mid', midUri)
+        h.pathMap.set('Sub', subUri)
+
+        // On attempt 1, mutate intermediate ancestor Mid.m when resolving Base (after Mid was pinned!)
+        let midMutated = false
+        h.setResolveHook((expr) => {
+            if (expr === 'Base' && !midMutated) {
+                midMutated = true
+                h.seedClosed(midUri, midV2)
+            }
+        })
+
+        const params: DefinitionV6Params = {
+            target: {
+                kind: 'position',
+                source: { uri: callerUri, lifecycleState: 'closed', rawByteSha256: callerSha },
+                position: Position.create(1, 13)
+            }
+        }
+
+        const res = await h.session.resolveDefinitionV6(params, h.documentManager)
+        assert.strictEqual(res.status, 'resolved')
+        const decl = res.entities.find(e => e.id === res.declarationIds[0])!
+        assert.strictEqual(decl.uri, midUri, 'Mutating intermediate ancestor Mid.m must invalidate attempt 1 and resolve to Mid.ping on attempt 2')
+    })
+
+    it('N08: opaque dotted method (get.Prop) and overloadIndex exact selection work inside matlab/referencesWithStatus', async () => {
+        const h = createHarness(true)
+        const clsUri = toCanonicalFileUri('file:///ws/Holder.m')
+        const clsSrc = [
+            'classdef Holder',
+            '    properties',
+            '        Prop',
+            '    end',
+            '    methods',
+            '        function v = get.Prop(obj)',
+            '            v = obj.Prop;',
+            '        end',
+            '    end',
+            'end',
+            ''
+        ].join('\n')
+        h.seedClosed(clsUri, clsSrc)
+        h.pathMap.set('Holder', clsUri)
+
+        // Opaque dotted segment `get.Prop` selects the getter method cleanly (classified unsupported for cross-file refs, but target-verified!)
+        const params: ReferencesV6Params = {
+            target: {
+                kind: 'name',
+                uri: clsUri,
+                selector: {
+                    kind: 'namePath',
+                    segments: [{ name: 'Holder' }, { name: 'get.Prop' }],
+                    matchMode: 'exact'
+                }
+            },
+            includeDeclaration: false,
+            includeImports: false
+        }
+        const res = await h.session.resolveReferencesV6(params, h.documentManager)
+        assert.strictEqual(res.status, 'unsupported')
+        assert.ok(res.targetEntityId != null, 'Opaque dotted method must be selected and returned as targetEntityId')
+        const targetEnt = res.entities.find(e => e.id === res.targetEntityId)!
+        assert.strictEqual(targetEnt.name, 'get.Prop')
+
+        // Duplicate top-level sections disambiguated strictly by overloadIndex
+        const secUri = toCanonicalFileUri('file:///ws/sections.m')
+        const secSrc = '%% Setup\nx = 1;\n%% Setup\ny = 2;\n'
+        h.seedClosed(secUri, secSrc)
+        const dupParamsNoIdx: ReferencesV6Params = {
+            target: {
+                kind: 'name',
+                uri: secUri,
+                selector: { kind: 'namePath', segments: [{ name: 'Setup' }], matchMode: 'exact' }
+            },
+            includeDeclaration: false,
+            includeImports: false
+        }
+        await assert.rejects(
+            async () => await h.session.resolveReferencesV6(dupParamsNoIdx, h.documentManager),
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.RequestFailed && (err.data as { reason?: string })?.reason === 'target_ambiguous'
+        )
+        const dupParamsWithIdx: ReferencesV6Params = {
+            target: {
+                kind: 'name',
+                uri: secUri,
+                selector: { kind: 'namePath', segments: [{ name: 'Setup', overloadIndex: 1 }], matchMode: 'exact' }
+            },
+            includeDeclaration: false,
+            includeImports: false
+        }
+        const secRes = await h.session.resolveReferencesV6(dupParamsWithIdx, h.documentManager)
+        assert.strictEqual(secRes.status, 'complete')
+        assert.ok(secRes.targetEntityId != null)
+        const secEnt = secRes.entities.find(e => e.id === secRes.targetEntityId)!
+        assert.strictEqual(secEnt.overloadIndex, 1)
+        assert.strictEqual(secEnt.range.start.line, 2)
+    })
+
+    it('classifies multiline function-scoped struct field writes as SymbolKind.Field bindings', async () => {
+        const h = createHarness(true)
+        const fnUri = toCanonicalFileUri('file:///ws/multiField.m')
+        const fnSrc = [
+            'function y = multiField()',
+            '    s. ...',
+            '        alpha = 1;',
+            '    y = s.alpha;',
+            'end',
+            ''
+        ].join('\n')
+        const multiFieldCodeInfo = buildNavigationCodeInfo(fnSrc)
+        multiFieldCodeInfo.globalScope.functionScopes[0].variableDefinitions.push({
+            name: 's.alpha',
+            range: [1, 4, 2, 13],
+            components: [
+                { name: 's', range: [1, 4, 1, 5] },
+                { name: 'alpha', range: [2, 8, 2, 13] }
+            ]
+        })
+        const fnSha = h.seedClosed(fnUri, fnSrc, { codeInfo: multiFieldCodeInfo })
+
+        const params: DefinitionV6Params = {
+            target: {
+                kind: 'position',
+                source: { uri: fnUri, lifecycleState: 'closed', rawByteSha256: fnSha },
+                position: Position.create(3, 11)
+            }
+        }
+        const res = await h.session.resolveDefinitionV6(params, h.documentManager)
+        assert.strictEqual(res.status, 'resolved')
+        const decl = res.entities.find(e => e.id === res.declarationIds[0])!
+        assert.strictEqual(decl.entityKind, 'binding')
+        assert.strictEqual(decl.symbolKind, SymbolKind.Field)
+        assert.strictEqual(decl.name, 'alpha')
     })
 })

@@ -19,9 +19,6 @@ import FileInfoIndex, {
     MatlabCodeInfo,
     TrackedFileInfoView
 } from './FileInfoIndex'
-import type DocumentIndexer from './DocumentIndexer'
-import type Indexer from './Indexer'
-import type WorkspaceIndexer from './WorkspaceIndexer'
 import {
     CrossFileReferencesDependencies,
     findOpenDocumentByUri,
@@ -130,7 +127,7 @@ function areSortedArraysEqual (a: readonly string[], b: readonly string[]): bool
 export class NavigationReadTracker implements TrackedFileInfoView {
     readonly strictCommittedSourceOnly = true
     private readonly pinnedByKey = new Map<string, PinnedFileEntryState>()
-    private readonly pinnedClassFolders = new Map<string, readonly string[]>()
+    private readonly pinnedClassFolders = new Map<string, { readonly folderUri: string, readonly memberKeys: readonly string[] }>()
     private invalidatedReason: string | null = null
 
     constructor (
@@ -255,7 +252,7 @@ export class NavigationReadTracker implements TrackedFileInfoView {
         const memberKeys = this.collectFolderMemberKeys(canonicalFolder)
         const existing = this.pinnedClassFolders.get(folderKey)
         if (existing == null) {
-            this.pinnedClassFolders.set(folderKey, memberKeys)
+            this.pinnedClassFolders.set(folderKey, { folderUri: canonicalFolder, memberKeys })
             // Also pin every member currently in the class folder so sibling edits invalidate
             for (const memberKey of memberKeys) {
                 const entry = this.fileInfoIndex.getEntryByCanonicalKey(memberKey)
@@ -263,7 +260,7 @@ export class NavigationReadTracker implements TrackedFileInfoView {
                     this.pinnedByKey.set(memberKey, this.captureEntryState(memberKey, entry.uri))
                 }
             }
-        } else if (!areSortedArraysEqual(existing, memberKeys)) {
+        } else if (!areSortedArraysEqual(existing.memberKeys, memberKeys)) {
             this.invalidatedReason = `Class folder membership changed for ${canonicalFolder}.`
         }
     }
@@ -346,11 +343,7 @@ export class NavigationReadTracker implements TrackedFileInfoView {
             }
         }
 
-        for (const [folderKey, pinnedMembers] of this.pinnedClassFolders.entries()) {
-            // Reconstruct canonical folder URI from first member or raw key
-            const sampleEntry = pinnedMembers.length > 0 ? this.fileInfoIndex.getEntryByCanonicalKey(pinnedMembers[0]) : undefined
-            const folderUri = sampleEntry?.codeInfo?.classDefFolder ??
-                (folderKey.startsWith('file:') ? toCanonicalFileUri(folderKey.slice(5)) : folderKey)
+        for (const { folderUri, memberKeys: pinnedMembers } of this.pinnedClassFolders.values()) {
             const currentMembers = this.collectFolderMemberKeys(folderUri)
             if (!areSortedArraysEqual(pinnedMembers, currentMembers)) {
                 return {
@@ -535,8 +528,14 @@ export default class MatlabNavigationSession {
                 : await this.deps.documentIndexer.ensureDocumentIndexIsUpdated(openDoc)
             if (!flushed) {
                 const entryAfter = this.deps.fileInfoIndex.getEntry(canonicalUri)
+                if (entryAfter?.status === 'skippedSizeLimit') {
+                    throw new ResponseError(
+                        LSPErrorCodes.RequestFailed,
+                        `Target file exceeds MATLAB.maxFileSizeForAnalysis: ${canonicalUri}`
+                    )
+                }
                 throw new ResponseError(
-                    LSPErrorCodes.RequestFailed,
+                    ErrorCodes.InternalError,
                     entryAfter?.errorInfo ?? `Failed to index bound open document "${canonicalUri}".`
                 )
             }
@@ -564,7 +563,7 @@ export default class MatlabNavigationSession {
                     }
                     if (idxRes.status !== 'ok') {
                         throw new ResponseError(
-                            LSPErrorCodes.RequestFailed,
+                            ErrorCodes.InternalError,
                             `Failed to index bound closed file "${canonicalUri}" (status: ${idxRes.status}).`
                         )
                     }
@@ -725,14 +724,9 @@ export default class MatlabNavigationSession {
             tracker,
             session.isUriInWorkspace
         )
-        if ('missingSourceUris' in built) {
-            throw new ResponseError(
-                LSPErrorCodes.RequestFailed,
-                `Resolved declaration lacks committed source evidence for: ${built.missingSourceUris.join(', ')}.`
-            )
-        }
 
-        // 7. Re-verify bound input against current live source AND verify all pinned dependencies before returning
+        // 7. Re-verify bound input against current live source AND verify all pinned dependencies
+        //    BEFORE deciding whether any missing-source error was caused by concurrent mutation.
         await this.verifyBoundSourceMatchesCurrent(target.source, documentManager)
         const consistency = tracker.checkConsistency()
         if (!consistency.consistent) {
@@ -740,6 +734,13 @@ export default class MatlabNavigationSession {
                 throw new BoundInputStaleError(consistency.reason)
             }
             throw new ConsistencyInvalidatedError(consistency.reason)
+        }
+
+        if ('missingSourceUris' in built) {
+            throw new ResponseError(
+                LSPErrorCodes.RequestFailed,
+                `Resolved declaration lacks committed source evidence for: ${built.missingSourceUris.join(', ')}.`
+            )
         }
 
         return built.result
@@ -822,6 +823,31 @@ export default class MatlabNavigationSession {
                 } else if (typeof this.deps.indexer.indexFile === 'function') {
                     await this.deps.indexer.indexFile(canonicalUri)
                 }
+            }
+        }
+
+        // Flush open documents and sync @Class siblings if target resides in an @Class folder
+        if (typeof this.deps.documentIndexer.ensureAllOpenDocumentsParsed === 'function') {
+            await this.deps.documentIndexer.ensureAllOpenDocumentsParsed(documentManager.all())
+        } else if (typeof this.deps.documentIndexer.ensureAllOpenDocumentsIndexed === 'function') {
+            await this.deps.documentIndexer.ensureAllOpenDocumentsIndexed(documentManager.all())
+        }
+
+        const preparedEntry = this.deps.fileInfoIndex.getEntry(canonicalUri)
+        const classDefFolder = preparedEntry?.codeInfo?.classDefFolder ??
+            (() => {
+                const assoc = getAssociatedClassdefUriFromClassFolder(canonicalUri)
+                if (assoc == null) {
+                    return undefined
+                }
+                const lastSlash = assoc.lastIndexOf('/')
+                return lastSlash > 0 ? assoc.slice(0, lastSlash) : undefined
+            })()
+        if (classDefFolder != null && this.deps.workspaceIndexer != null) {
+            if (typeof this.deps.workspaceIndexer.indexClassFolderSiblings === 'function') {
+                await this.deps.workspaceIndexer.indexClassFolderSiblings(classDefFolder, { doNotJoinActiveWorkspaceScan: true })
+            } else if (typeof this.deps.indexer.indexFolders === 'function') {
+                await this.deps.indexer.indexFolders([classDefFolder])
             }
         }
 
@@ -972,8 +998,6 @@ export default class MatlabNavigationSession {
 
         const sourceIndex = new SourceIndex(entry.normalizedSourceText)
         const flattened = flattenPhysicalSymbolTree(entry.codeInfo, sourceIndex)
-        const spanOf = (r: Range): number =>
-            (r.end.line - r.start.line) * 100000 + (r.end.character - r.start.character)
 
         const pickDeepest = <T extends { readonly leaf: { readonly symbol: { readonly range: Range } } }>(
             candidates: readonly T[]
@@ -981,19 +1005,19 @@ export default class MatlabNavigationSession {
             if (candidates.length === 0) {
                 return { status: 'none' }
             }
-            let minSpan = Number.POSITIVE_INFINITY
-            for (const c of candidates) {
-                const sp = spanOf(c.leaf.symbol.range)
-                if (sp < minSpan) {
-                    minSpan = sp
-                }
-            }
-            const deepest = candidates.filter(c => spanOf(c.leaf.symbol.range) === minSpan)
-            if (deepest.length > 1) {
+            // Minimal elements under range containment: no other candidate is strictly contained inside them
+            const minimal = candidates.filter(cand =>
+                !candidates.some(other =>
+                    other !== cand &&
+                    containsFullRange(cand.leaf.symbol.range, other.leaf.symbol.range) &&
+                    !areRangesEqual(cand.leaf.symbol.range, other.leaf.symbol.range)
+                )
+            )
+            if (minimal.length !== 1) {
                 return { status: 'ambiguous' }
             }
-            // Verify every other enclosing candidate genuinely encloses the deepest one (strict nesting)
-            const chosen = deepest[0]
+            // Verify every other enclosing candidate genuinely encloses the chosen one (strict nesting)
+            const chosen = minimal[0]
             for (const other of candidates) {
                 if (other !== chosen && !containsFullRange(other.leaf.symbol.range, chosen.leaf.symbol.range)) {
                     return { status: 'ambiguous' }
@@ -1080,6 +1104,28 @@ export default class MatlabNavigationSession {
             ? this.deps.matlabLifecycleManager.getEstablishedSessionRevision()
             : null
 
+        const workspaceIndexer = this.deps.workspaceIndexer
+        const pathSynchronizer = this.deps.pathSynchronizer
+        if (workspaceIndexer == null || pathSynchronizer == null) {
+            throw new ResponseError(
+                ErrorCodes.InternalError,
+                'Workspace cross-file indexing services are not initialized.'
+            )
+        }
+
+        // Resolve release environment BEFORE preparing and pinning target state so there is no
+        // async TOCTOU window between named target selection and tracker pinning.
+        let inheritNestedImports = true
+        let missingReleaseEnv = false
+        if (this.deps.renameEnvProvider != null) {
+            const envInfo = await this.deps.renameEnvProvider.getEnvironmentInfo()
+            if (envInfo != null) {
+                inheritNestedImports = envInfo.isR2019bOrLater
+            } else {
+                missingReleaseEnv = true
+            }
+        }
+
         let canonicalUri: string
         let selectedPosition: Position
         let preselectedTargetEntity: NavigationEntityWithoutId | null = null
@@ -1093,32 +1139,22 @@ export default class MatlabNavigationSession {
         } else {
             const prepared = await this.prepareNamedReferenceFile(params.target, documentManager)
             canonicalUri = prepared.canonicalUri
-            const selected = this.selectNamedReferenceTarget(canonicalUri, params.target.selector, prepared.entry)
-            selectedPosition = selected.position
-            preselectedTargetEntity = selected.entity
+            selectedPosition = Position.create(0, 0)
         }
 
-        let inheritNestedImports = true
-        let missingReleaseEnv = false
-        if (this.deps.renameEnvProvider != null) {
-            const envInfo = await this.deps.renameEnvProvider.getEnvironmentInfo()
-            if (envInfo != null) {
-                inheritNestedImports = envInfo.isR2019bOrLater
-            } else {
-                missingReleaseEnv = true
+        // Ensure MATLAB path is synchronized BEFORE pinning initialPathEpoch so cold-start
+        // path initialization (0 -> 1) does not self-invalidate attempt 1.
+        let initialPathEpoch = pathSynchronizer.getPathEpoch()
+        if (typeof pathSynchronizer.ensurePathReady === 'function') {
+            try {
+                initialPathEpoch = await pathSynchronizer.ensurePathReady()
+            } catch (err) {
+                throw new ResponseError(
+                    ErrorCodes.InternalError,
+                    `MATLAB path synchronization failed: ${String(err)}`
+                )
             }
         }
-
-        const workspaceIndexer = this.deps.workspaceIndexer
-        const pathSynchronizer = this.deps.pathSynchronizer
-        if (workspaceIndexer == null || pathSynchronizer == null) {
-            throw new ResponseError(
-                ErrorCodes.InternalError,
-                'Workspace cross-file indexing services are not initialized.'
-            )
-        }
-
-        const initialPathEpoch = pathSynchronizer.getPathEpoch()
         const initialResolverCacheEpoch = typeof this.deps.pathResolver.getCacheEpoch === 'function'
             ? this.deps.pathResolver.getCacheEpoch()
             : 0
@@ -1135,6 +1171,10 @@ export default class MatlabNavigationSession {
         const pinnedTargetEntry = tracker.getEntry(canonicalUri)
         if (params.target.kind === 'position') {
             this.verifyCommittedEntryMatchesBoundSource(pinnedTargetEntry, params.target.source)
+        } else {
+            const selected = this.selectNamedReferenceTarget(canonicalUri, params.target.selector, pinnedTargetEntry)
+            selectedPosition = selected.position
+            preselectedTargetEntity = selected.entity
         }
 
         const refDeps: CrossFileReferencesDependencies = {
@@ -1171,6 +1211,7 @@ export default class MatlabNavigationSession {
             const targetEntry = tracker.getEntry(preselectedTargetEntity.uri)
             const id = table.addEntity(preselectedTargetEntity, targetEntry)
             if (id == null) {
+                await this.validateReferenceAttemptFinalConsistency(params, documentManager, snapshot, refDeps, tracker)
                 throw new ResponseError(
                     LSPErrorCodes.RequestFailed,
                     `Selected target "${preselectedTargetEntity.namePath}" lacks committed source evidence.`
@@ -1193,6 +1234,7 @@ export default class MatlabNavigationSession {
                 const primary = orderDeclarationEntitySpecs(declSpecs)[0]
                 const id = table.addEntity(primary.entity, entryByUri.get(primary.entity.uri))
                 if (id == null) {
+                    await this.validateReferenceAttemptFinalConsistency(params, documentManager, snapshot, refDeps, tracker)
                     throw new ResponseError(
                         LSPErrorCodes.RequestFailed,
                         `Selected target at "${primary.entity.uri}" lacks committed source evidence.`
@@ -1243,6 +1285,7 @@ export default class MatlabNavigationSession {
         }
 
         if (targetEntityId == null) {
+            await this.validateReferenceAttemptFinalConsistency(params, documentManager, snapshot, refDeps, tracker)
             throw new ResponseError(
                 LSPErrorCodes.RequestFailed,
                 'Selected reference target lacks verified declaration or committed source evidence.'

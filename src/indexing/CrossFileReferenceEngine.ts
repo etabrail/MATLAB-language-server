@@ -684,7 +684,8 @@ function classifyMethodTarget (
     documentManager: TextDocuments<TextDocument>,
     localLocations: Location[],
     localDeclarations: Location[],
-    selectedDeclarationKind: SelectedDeclarationKind
+    selectedDeclarationKind: SelectedDeclarationKind,
+    trackedView?: TrackedFileInfoView
 ): TargetDescriptor {
     const classdefInfo = associatedClassInfo?.classdefInfo
     if (associatedClassInfo == null || classdefInfo == null) {
@@ -723,8 +724,10 @@ function classifyMethodTarget (
         memberPosInClassdef = methodInfo.functionScopeInfo.declarationNameId.range.start
     }
 
-    const classdefEntry = fileInfoIndex.getEntry(classdefCodeInfo.uri)
-    const classdefSourceIndex = getSourceIndexForEntry(classdefEntry, documentManager)
+    const classdefEntry = trackedView != null
+        ? trackedView.getEntry(classdefCodeInfo.uri)
+        : fileInfoIndex.getEntry(classdefCodeInfo.uri)
+    const classdefSourceIndex = getSourceIndexForEntry(classdefEntry, documentManager, trackedView)
     const strictlyPrivateStatus = memberPosInClassdef != null
         ? classifyMethodStrictlyPrivateStatus(classdefSourceIndex, classdefInfo, memberPosInClassdef)
         : false
@@ -815,9 +818,10 @@ function classifyPropertyTarget (
     documentManager: TextDocuments<TextDocument>,
     localLocations: Location[],
     localDeclarations: Location[],
-    selectedDeclarationKind: SelectedDeclarationKind
+    selectedDeclarationKind: SelectedDeclarationKind,
+    trackedView?: TrackedFileInfoView
 ): TargetDescriptor {
-    const classdefSourceIndex = getSourceIndexForEntry(classdefEntry, documentManager)
+    const classdefSourceIndex = getSourceIndexForEntry(classdefEntry, documentManager, trackedView)
     const { isConstant, isStrictlyPrivateAccess } = classifyPropertyAttributes(classdefSourceIndex, classdefInfo, prop)
     const classdefCodeInfo = classdefInfo.parentScope.codeInfo
     const declLoc = Location.create(classdefCodeInfo.uri, prop.range)
@@ -1564,7 +1568,7 @@ export function inspectTargetLocally (
                 canonicalFileKey(proto.uri) === canonicalFileKey(codeInfo.uri) &&
                 isPositionWithinRange(position, proto.declarationNameId.range)
             ) {
-                return classifyMethodTarget(methodInfo, methodName, classScope, fileInfoIndex, documentManager, localLocations, localDeclarations, 'prototype')
+                return classifyMethodTarget(methodInfo, methodName, classScope, fileInfoIndex, documentManager, localLocations, localDeclarations, 'prototype', trackedView)
             }
         }
 
@@ -1586,7 +1590,7 @@ export function inspectTargetLocally (
         // Check properties (constant / public / protected / access-list -> unsupported; strictly private non-constant -> local_class)
         for (const prop of classScope.properties.values()) {
             if (isPositionWithinRange(position, prop.range)) {
-                return classifyPropertyTarget(prop, classdefInfo, entry, documentManager, localLocations, localDeclarations, 'property')
+                return classifyPropertyTarget(prop, classdefInfo, entry, documentManager, localLocations, localDeclarations, 'property', trackedView)
             }
         }
     }
@@ -1625,7 +1629,8 @@ export function inspectTargetLocally (
                 documentManager,
                 localLocations,
                 localDeclarations,
-                methodDeclKind
+                methodDeclKind,
+                trackedView
             )
         }
 
@@ -2082,17 +2087,22 @@ function buildImportExpandedExpressions (
 async function ensureDefinitionIndexed (
     defUri: string,
     fileInfoIndex: FileInfoIndex,
-    indexer: Indexer
+    indexer: Indexer,
+    trackedView?: TrackedFileInfoView
 ): Promise<Readonly<FileIndexEntry> | undefined> {
     const existing = fileInfoIndex.getEntry(defUri)
     if (existing?.status === 'ok' && existing.codeInfo != null) {
-        return existing
+        return trackedView != null ? trackedView.getEntry(defUri) : existing
     }
     if (existing?.status === 'error' || existing?.status === 'skippedSizeLimit') {
-        return existing
+        return trackedView != null ? trackedView.getEntry(defUri) : existing
     }
-    await indexer.indexFile(defUri)
-    return fileInfoIndex.getEntry(defUri)
+    if (typeof indexer.indexFileFromDisk === 'function') {
+        await indexer.indexFileFromDisk(defUri)
+    } else {
+        await indexer.indexFile(defUri)
+    }
+    return trackedView != null ? trackedView.getEntry(defUri) : fileInfoIndex.getEntry(defUri)
 }
 
 function classifyMemberInDefinitionFile (
@@ -2101,7 +2111,8 @@ function classifyMemberInDefinitionFile (
     fileInfoIndex: FileInfoIndex,
     documentManager: TextDocuments<TextDocument>,
     localLocations: Location[],
-    localDeclarations: Location[]
+    localDeclarations: Location[],
+    trackedView?: TrackedFileInfoView
 ): TargetDescriptor | null {
     const defCodeInfo = defEntry.codeInfo
     if (defCodeInfo == null) {
@@ -2115,13 +2126,15 @@ function classifyMemberInDefinitionFile (
 
     const method = classInfo.functionScopes.get(memberName)
     if (method != null) {
-        return classifyMethodTarget(method, memberName, classInfo, fileInfoIndex, documentManager, localLocations, localDeclarations, 'usage')
+        return classifyMethodTarget(method, memberName, classInfo, fileInfoIndex, documentManager, localLocations, localDeclarations, 'usage', trackedView)
     }
 
     const prop = classInfo.properties.get(memberName)
     if (prop != null) {
-        const classdefEntry = fileInfoIndex.getEntry(classdefInfo.parentScope.codeInfo.uri)
-        return classifyPropertyTarget(prop, classdefInfo, classdefEntry, documentManager, localLocations, localDeclarations, 'usage')
+        const classdefEntry = trackedView != null
+            ? trackedView.getEntry(classdefInfo.parentScope.codeInfo.uri)
+            : fileInfoIndex.getEntry(classdefInfo.parentScope.codeInfo.uri)
+        return classifyPropertyTarget(prop, classdefInfo, classdefEntry, documentManager, localLocations, localDeclarations, 'usage', trackedView)
     }
 
     const enumMember = classInfo.enumerations.get(memberName)
@@ -2181,7 +2194,7 @@ async function resolveExternalUsageToTarget (
             return 'directory'
         }
         if (res.status === 'resolved') {
-            const defEntry = await ensureDefinitionIndexed(res.uri, deps.fileInfoIndex, deps.indexer)
+            const defEntry = await ensureDefinitionIndexed(res.uri, deps.fileInfoIndex, deps.indexer, deps.trackedView)
             const defCodeInfo = defEntry?.status === 'ok' ? defEntry.codeInfo : undefined
             if (defEntry == null || defCodeInfo == null) {
                 const reason = defEntry?.status === 'skippedSizeLimit'
@@ -2209,7 +2222,8 @@ async function resolveExternalUsageToTarget (
                 deps.fileInfoIndex,
                 deps.documentManager,
                 localLocations,
-                localDeclarations
+                localDeclarations,
+                deps.trackedView
             )
             if (memberTarget != null) {
                 return memberTarget
@@ -2228,7 +2242,7 @@ async function resolveExternalUsageToTarget (
                 throw new ResponseError(ErrorCodes.InternalError, `PathResolver failed while resolving "${classPrefix}": ${classRes.message}`)
             }
             if (classRes.status === 'resolved') {
-                const defEntry = await ensureDefinitionIndexed(classRes.uri, deps.fileInfoIndex, deps.indexer)
+                const defEntry = await ensureDefinitionIndexed(classRes.uri, deps.fileInfoIndex, deps.indexer, deps.trackedView)
                 if (defEntry == null || defEntry.status !== 'ok' || defEntry.codeInfo == null) {
                     const reason = defEntry?.status === 'skippedSizeLimit'
                         ? `Target declaration file exceeds MATLAB.maxFileSizeForAnalysis: ${classRes.uri}`
@@ -2241,7 +2255,8 @@ async function resolveExternalUsageToTarget (
                     deps.fileInfoIndex,
                     deps.documentManager,
                     localLocations,
-                    localDeclarations
+                    localDeclarations,
+                    deps.trackedView
                 )
                 if (memberTarget != null) {
                     return memberTarget
@@ -3358,9 +3373,12 @@ function isProvablyValueProducingExpression (
 function hasZeroDeclaredOutputsForStaticTarget (
     target: StaticMethodTargetDescriptor,
     fileInfoIndex: FileInfoIndex,
-    documentManager: TextDocuments<TextDocument>
+    documentManager: TextDocuments<TextDocument>,
+    trackedView?: TrackedFileInfoView
 ): boolean {
-    const classEntry = fileInfoIndex.getEntryByCanonicalKey(target.canonicalClassDefKey)
+    const classEntry = trackedView != null
+        ? trackedView.getEntryByCanonicalKey(target.canonicalClassDefKey)
+        : fileInfoIndex.getEntryByCanonicalKey(target.canonicalClassDefKey)
     const classInfo = classEntry?.status === 'ok' ? classEntry.codeInfo?.globalScopeInfo.classScope : undefined
     const methodInfo = classInfo?.functionScopes.get(target.memberName)
     const fnScope = methodInfo?.functionScopeInfo
@@ -3371,8 +3389,10 @@ function hasZeroDeclaredOutputsForStaticTarget (
     while ('parentScope' in parent) {
         parent = parent.parentScope
     }
-    const defEntry = fileInfoIndex.getEntry(parent.codeInfo.uri)
-    const defSource = getSourceIndexForEntry(defEntry, documentManager)
+    const defEntry = trackedView != null
+        ? trackedView.getEntry(parent.codeInfo.uri)
+        : fileInfoIndex.getEntry(parent.codeInfo.uri)
+    const defSource = getSourceIndexForEntry(defEntry, documentManager, trackedView)
     if (defSource == null) {
         return false
     }
@@ -3387,9 +3407,12 @@ function hasZeroDeclaredOutputsForStaticTarget (
 
 function classHasCustomIndexingOverload (
     classKey: string,
-    fileInfoIndex: FileInfoIndex
+    fileInfoIndex: FileInfoIndex,
+    trackedView?: TrackedFileInfoView
 ): boolean {
-    const entry = fileInfoIndex.getEntryByCanonicalKey(classKey)
+    const entry = trackedView != null
+        ? trackedView.getEntryByCanonicalKey(classKey)
+        : fileInfoIndex.getEntryByCanonicalKey(classKey)
     if (entry?.status !== 'ok' || entry.codeInfo == null) {
         return true
     }
@@ -3427,14 +3450,17 @@ function classHasCustomIndexingOverload (
 function classOrAncestorsHaveCustomIndexingOverload (
     startNodeKey: string,
     hierarchy: ClassHierarchyIndex | null,
-    fileInfoIndex: FileInfoIndex
+    fileInfoIndex: FileInfoIndex,
+    trackedView?: TrackedFileInfoView
 ): boolean {
     if (hierarchy == null) {
-        if (classHasCustomIndexingOverload(startNodeKey, fileInfoIndex)) {
+        if (classHasCustomIndexingOverload(startNodeKey, fileInfoIndex, trackedView)) {
             return true
         }
         // Without a class hierarchy, fail closed if the class declares any superclass!
-        const entry = fileInfoIndex.getEntryByCanonicalKey(startNodeKey)
+        const entry = trackedView != null
+            ? trackedView.getEntryByCanonicalKey(startNodeKey)
+            : fileInfoIndex.getEntryByCanonicalKey(startNodeKey)
         const baseClasses = entry?.status === 'ok' ? entry.codeInfo?.globalScopeInfo.classScope?.classdefInfo?.baseClasses : undefined
         return (baseClasses?.length ?? 0) > 0
     }
@@ -3489,7 +3515,8 @@ function computeStaticInheritanceContext (
     target: StaticMethodTargetDescriptor,
     hierarchy: ClassHierarchyIndex | null,
     fileInfoIndex: FileInfoIndex,
-    documentManager: TextDocuments<TextDocument>
+    documentManager: TextDocuments<TextDocument>,
+    trackedView?: TrackedFileInfoView
 ): StaticInheritanceContext {
     const baseDesc: StaticMatchClassDescriptor = {
         canonicalClassDefKey: target.canonicalClassDefKey,
@@ -3497,11 +3524,12 @@ function computeStaticInheritanceContext (
         packageName: target.packageName,
         qualifiedClassName: target.qualifiedClassName
     }
-    const targetHasZeroDeclaredOutputs = hasZeroDeclaredOutputsForStaticTarget(target, fileInfoIndex, documentManager)
+    const targetHasZeroDeclaredOutputs = hasZeroDeclaredOutputsForStaticTarget(target, fileInfoIndex, documentManager, trackedView)
     let hasCustomIndexingOverload = classOrAncestorsHaveCustomIndexingOverload(
         target.canonicalClassDefKey,
         hierarchy,
-        fileInfoIndex
+        fileInfoIndex,
+        trackedView
     )
 
     if (target.kind === 'private_static_method' || hierarchy == null) {
@@ -3689,7 +3717,8 @@ function collectCandidatesForFile (
     documentManager: TextDocuments<TextDocument>,
     staticInheritance?: StaticInheritanceContext,
     runSuppression?: RunBindingSuppressionContext,
-    inheritNestedImports: boolean = true
+    inheritNestedImports: boolean = true,
+    trackedView?: TrackedFileInfoView
 ): { candidates: CandidateToVerify[], unresolved: UnresolvedCandidateInfo[], ownedScopes: ScopedVisitContext[], sourceIndex: SourceIndex | null } {
     const candidates: CandidateToVerify[] = []
     const unresolved: UnresolvedCandidateInfo[] = []
@@ -3698,7 +3727,7 @@ function collectCandidatesForFile (
         return { candidates, unresolved, ownedScopes: [], sourceIndex: null }
     }
 
-    const sourceIndex = getSourceIndexForEntry(entry, documentManager)
+    const sourceIndex = getSourceIndexForEntry(entry, documentManager, trackedView)
     const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
     const fileKey = canonicalFileKey(codeInfo.uri)
 
@@ -5255,14 +5284,16 @@ async function verifyAndScanEntries (
     }
 
     for (const key of entryKeySet) {
-        const entry = deps.fileInfoIndex.getEntryByCanonicalKey(key)
+        const entry = deps.trackedView != null
+            ? deps.trackedView.getEntryByCanonicalKey(key)
+            : deps.fileInfoIndex.getEntryByCanonicalKey(key)
         if (entry == null || entry.status !== 'ok' || entry.codeInfo == null) {
             if (!skippedKeys.has(key)) {
                 extraFailedFiles.push(entry?.uri ?? key)
             }
             continue
         }
-        const sourceIndex = getSourceIndexForEntry(entry, deps.documentManager)
+        const sourceIndex = getSourceIndexForEntry(entry, deps.documentManager, deps.trackedView)
         const ownedScopes = collectOwnedScopes(entry.codeInfo, sourceIndex, deps.inheritNestedImports !== false)
         const fileFsPath = tryGetNormalizedFsPath(entry.uri) ?? ''
         const shadowedPathBuiltins = sourceIndex != null
@@ -5767,7 +5798,8 @@ async function verifyAndScanEntries (
             deps.documentManager,
             staticInheritance,
             runSuppression,
-            inheritNestedImports
+            inheritNestedImports,
+            deps.trackedView
         )
         allCandidates.push(...candidates)
         unresolvedCandidates.push(...unresolved)
@@ -5900,13 +5932,15 @@ function collectLocalFileDynamicDispatch (
     const extraLocations: Location[] = []
     const extraUnresolved: UnresolvedCandidateInfo[] = []
     const nonIdentifierMatches: NonIdentifierReferenceMatch[] = []
-    const entry = deps.fileInfoIndex.getEntry(canonicalUri)
+    const entry = deps.trackedView != null
+        ? deps.trackedView.getEntry(canonicalUri)
+        : deps.fileInfoIndex.getEntry(canonicalUri)
     const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
     if (entry == null || codeInfo == null) {
         return { extraLocations, extraUnresolved, nonIdentifierMatches }
     }
 
-    const sourceIndex = getSourceIndexForEntry(entry, deps.documentManager)
+    const sourceIndex = getSourceIndexForEntry(entry, deps.documentManager, deps.trackedView)
     const inheritNestedImports = deps.inheritNestedImports !== false
     const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
     const fileFsPath = tryGetNormalizedFsPath(entry.uri) ?? ''
@@ -6038,11 +6072,13 @@ function collectLocalFileDynamicDispatch (
         const selfKey = canonicalFileKey(canonicalUri)
 
         for (const key of keysToScan) {
-            const otherEntry = deps.fileInfoIndex.getEntryByCanonicalKey(key)
+            const otherEntry = deps.trackedView != null
+                ? deps.trackedView.getEntryByCanonicalKey(key)
+                : deps.fileInfoIndex.getEntryByCanonicalKey(key)
             if (otherEntry == null || otherEntry.status !== 'ok' || otherEntry.codeInfo == null) {
                 continue
             }
-            const otherSource = getSourceIndexForEntry(otherEntry, deps.documentManager)
+            const otherSource = getSourceIndexForEntry(otherEntry, deps.documentManager, deps.trackedView)
             const otherScopes = collectOwnedScopes(otherEntry.codeInfo, otherSource, inheritNestedImports)
             const otherFsPath = tryGetNormalizedFsPath(otherEntry.uri) ?? ''
             const otherDynamic = analyzeFileDynamicDispatch(otherEntry.codeInfo, otherSource, otherFsPath, otherScopes)
@@ -6079,12 +6115,14 @@ function collectLocalClassDynamicDispatch (
 
     const inheritNestedImports = deps.inheritNestedImports !== false
     for (const key of classFileKeys) {
-        const entry = deps.fileInfoIndex.getEntryByCanonicalKey(key)
+        const entry = deps.trackedView != null
+            ? deps.trackedView.getEntryByCanonicalKey(key)
+            : deps.fileInfoIndex.getEntryByCanonicalKey(key)
         const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
         if (entry == null || codeInfo == null) {
             continue
         }
-        const sourceIndex = getSourceIndexForEntry(entry, deps.documentManager)
+        const sourceIndex = getSourceIndexForEntry(entry, deps.documentManager, deps.trackedView)
         const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
         const fileFsPath = tryGetNormalizedFsPath(entry.uri) ?? ''
         const dynamic = analyzeFileDynamicDispatch(codeInfo, sourceIndex, fileFsPath, ownedScopes)
@@ -6443,16 +6481,19 @@ function collectUnresolvedPrivateHelperCandidates (
     memberKind: 'method' | 'property',
     fileInfoIndex: FileInfoIndex,
     documentManager: TextDocuments<TextDocument>,
-    inheritNestedImports: boolean = true
+    inheritNestedImports: boolean = true,
+    trackedView?: TrackedFileInfoView
 ): UnresolvedCandidateInfo[] {
     const unresolved: UnresolvedCandidateInfo[] = []
     for (const helperKey of validPrivateHelperKeys) {
-        const entry = fileInfoIndex.getEntryByCanonicalKey(helperKey)
+        const entry = trackedView != null
+            ? trackedView.getEntryByCanonicalKey(helperKey)
+            : fileInfoIndex.getEntryByCanonicalKey(helperKey)
         const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
         if (codeInfo == null) {
             continue
         }
-        const sourceIndex = getSourceIndexForEntry(entry, documentManager)
+        const sourceIndex = getSourceIndexForEntry(entry, documentManager, trackedView)
         const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
 
         for (const ctx of ownedScopes) {
@@ -6550,7 +6591,8 @@ function buildLocalClassResultDetailed (
             target.memberKind,
             deps.fileInfoIndex,
             deps.documentManager,
-            deps.inheritNestedImports !== false
+            deps.inheritNestedImports !== false,
+            deps.trackedView
         ),
         ...dyn.extraUnresolved
     ]
@@ -6619,7 +6661,8 @@ async function executePrivateStaticMethodSearchDetailed (
         target,
         null,
         deps.fileInfoIndex,
-        deps.documentManager
+        deps.documentManager,
+        deps.trackedView
     )
     const scan = await verifyAndScanEntries(keysToScan, target, deps, skippedKeySet, privateStaticContext)
 
@@ -7517,6 +7560,7 @@ export async function runSingleCrossFileReferencesAttempt (
             hierarchy = await buildClassHierarchyIndex(
                 {
                     fileInfoIndex: deps.fileInfoIndex,
+                    trackedView: deps.trackedView,
                     documentManager: deps.documentManager,
                     pathResolver: deps.pathResolver,
                     externalMetadataProvider: deps.externalMetadataProvider
@@ -7529,7 +7573,8 @@ export async function runSingleCrossFileReferencesAttempt (
             target,
             hierarchy,
             deps.fileInfoIndex,
-            deps.documentManager
+            deps.documentManager,
+            deps.trackedView
         )
     }
 

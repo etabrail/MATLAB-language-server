@@ -212,7 +212,7 @@ export function buildNavigationCodeInfo (
                 continue
             }
             if (inMethods && trimmed.length > 0 && !trimmed.startsWith('%')) {
-                const fm = /^\s*function\s+(?:(?:\[([^\]]*)\]|([A-Za-z]\w*))\s*=\s*)?([A-Za-z]\w*)(?:\s*\(([^)]*)\))?/.exec(lines[li])
+                const fm = /^\s*function\s+(?:(?:\[([^\]]*)\]|([A-Za-z]\w*))\s*=\s*)?([A-Za-z]\w*(?:\.[A-Za-z]\w*)?)(?:\s*\(([^)]*)\))?/.exec(lines[li])
                 if (fm != null) {
                     const fnName = fm[3]
                     const searchFrom = lines[li].indexOf('=', lines[li].indexOf('function')) + 1 || lines[li].indexOf('function') + 8
