@@ -31,7 +31,11 @@ import WorkspaceIndexer, { WorkspaceIndexState } from './WorkspaceIndexer'
 import Indexer from './Indexer'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
 import ConfigurationManager from '../lifecycle/ConfigurationManager'
-import PathResolver, { PathResolutionResult } from '../providers/navigation/PathResolver'
+import PathResolver from '../providers/navigation/PathResolver'
+import MatlabRunResolver, {
+    BARE_SCRIPT_NAME_RE,
+    resolveExpressionFileOnly
+} from './MatlabRunResolver'
 import {
     canonicalFileKey,
     dirnameNormalizedPath,
@@ -2027,31 +2031,6 @@ export function inspectTargetLocally (
 // ============================================================================
 // External Usage Site -> Canonical TargetDescriptor Resolution
 // ============================================================================
-
-async function isDirectoryPath (fsPath: string): Promise<boolean> {
-    try {
-        const stats = await fs.stat(fsPath)
-        return stats.isDirectory()
-    } catch {
-        return false
-    }
-}
-
-async function resolveExpressionFileOnly (
-    expression: string,
-    contextUri: string,
-    scopeKey: string,
-    pathResolver: PathResolver
-): Promise<PathResolutionResult | { status: 'directory', fsPath: string }> {
-    const res = await pathResolver.resolvePathDetailed(expression, contextUri, scopeKey)
-    if (res.status !== 'resolved') {
-        return res
-    }
-    if (await isDirectoryPath(res.fsPath)) {
-        return { status: 'directory', fsPath: res.fsPath }
-    }
-    return res
-}
 
 /**
  * Generates ordered source-faithful candidate expressions to resolve for a usage expression
@@ -4702,22 +4681,6 @@ function collectTargetLeadingNamesForScope (
     return names
 }
 
-function isScriptEntry (entry: Readonly<FileIndexEntry>): boolean {
-    const codeInfo = entry.codeInfo
-    if (entry.status !== 'ok' || codeInfo == null) {
-        return false
-    }
-    if (codeInfo.globalScopeInfo.classScope != null) {
-        return false
-    }
-    for (const fn of codeInfo.globalScopeInfo.functionScopes.values()) {
-        if (fn.isPublic) {
-            return false
-        }
-    }
-    return true
-}
-
 function collectScopeDefinedVariables (
     scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
     sourceIndex: SourceIndex | null,
@@ -5014,8 +4977,6 @@ function buildStringDispatchCandidates (
     }
 }
 
-const BARE_SCRIPT_NAME_RE = /^([A-Za-z][A-Za-z0-9_]*)(?:\.m)?$/
-
 async function resolveRunTargetScriptKey (
     runCall: FileDynamicDispatchAnalysis['runCalls'][number],
     callerUri: string,
@@ -5025,130 +4986,36 @@ async function resolveRunTargetScriptKey (
     hasCdInScope: boolean = false,
     isNestedScriptCwd: boolean = false
 ): Promise<{ status: 'resolved', scriptKey: string, scriptUri: string } | { status: 'unresolved', reason: string }> {
-    if (runCall.resolvedPath == null) {
+    const runResolver = new MatlabRunResolver({
+        pathResolver: deps.pathResolver,
+        lookupEntry: (_uri: string, canonicalKey: string) =>
+            effectiveEligibleKeys.has(canonicalKey)
+                ? deps.fileInfoIndex.getEntryByCanonicalKey(canonicalKey)
+                : undefined,
+        isUriInWorkspace: () => true,
+        allowExternal: false,
+        requireCommittedSourceEvidence: false
+    })
+    const resolution = await runResolver.resolve(runCall, {
+        callerUri,
+        synchronizedWorkingDirectory: effectiveCwd,
+        isNestedScript: isNestedScriptCwd,
+        hasCdInScope
+    })
+    if (resolution.status === 'local') {
+        return {
+            status: 'resolved',
+            scriptKey: resolution.canonicalKey,
+            scriptUri: resolution.uri
+        }
+    }
+    if (resolution.status === 'external') {
         return {
             status: 'unresolved',
-            reason: runCall.unresolvedReason ?? `Dynamic ${runCall.expression} cannot be statically resolved.`
+            reason: `Target of ${runCall.expression} is outside the indexed workspace.`
         }
     }
-
-    const rawPath = runCall.resolvedPath.trim()
-    if (rawPath.length === 0) {
-        return { status: 'unresolved', reason: `Empty path in ${runCall.expression}.` }
-    }
-
-    const resolveAbsoluteCandidate = (absPath: string): { status: 'resolved', scriptKey: string, scriptUri: string } | { status: 'unresolved', reason: string } => {
-        const candidates = absPath.toLowerCase().endsWith('.m')
-            ? [absPath]
-            : [absPath, `${absPath}.m`]
-        for (const cand of candidates) {
-            const key = canonicalFileKey(cand)
-            if (effectiveEligibleKeys.has(key)) {
-                const entry = deps.fileInfoIndex.getEntryByCanonicalKey(key)
-                if (entry != null && isScriptEntry(entry)) {
-                    return { status: 'resolved', scriptKey: key, scriptUri: entry.uri }
-                }
-                return {
-                    status: 'unresolved',
-                    reason: `Target of ${runCall.expression} ("${cand}") is not an indexed MATLAB script.`
-                }
-            }
-        }
-        return {
-            status: 'unresolved',
-            reason: `Target of ${runCall.expression} ("${absPath}") is outside the indexed workspace or does not exist.`
-        }
-    }
-
-    if (runCall.isAbsolutePath) {
-        return resolveAbsoluteCandidate(rawPath)
-    }
-
-    // Any relative `run(...)` (including bare names like `run('setup')`) resolves against
-    // the current working directory first in MATLAB, so runtime `cd` invalidates static resolution.
-    if (hasCdInScope) {
-        return {
-            status: 'unresolved',
-            reason: `Relative path in ${runCall.expression} ("${rawPath}") cannot be statically resolved because the enclosing scope mutates the working directory via cd.`
-        }
-    }
-
-    // Bare relative script name (`run('setup')` or `run('setup.m')`):
-    // When executing inside a nested `run(...)` script, MATLAB temporarily changes CWD to that
-    // script's folder, which takes precedence over the global path/CWD. Check the nested script's
-    // folder FIRST (both indexed entries and disk presence) before falling back to PathResolver!
-    const bareMatch = BARE_SCRIPT_NAME_RE.exec(rawPath)
-    if (bareMatch != null) {
-        if (isNestedScriptCwd) {
-            if (effectiveCwd != null && effectiveCwd.length > 0) {
-                const nestedAbs = path.resolve(effectiveCwd, rawPath)
-                const nestedCandidates = nestedAbs.toLowerCase().endsWith('.m')
-                    ? [nestedAbs]
-                    : [nestedAbs, `${nestedAbs}.m`]
-                for (const cand of nestedCandidates) {
-                    const candKey = canonicalFileKey(cand)
-                    if (effectiveEligibleKeys.has(candKey)) {
-                        const entry = deps.fileInfoIndex.getEntryByCanonicalKey(candKey)
-                        if (entry != null && isScriptEntry(entry)) {
-                            return { status: 'resolved', scriptKey: candKey, scriptUri: entry.uri }
-                        }
-                        return {
-                            status: 'unresolved',
-                            reason: `Nested ${runCall.expression} resolves in script folder to "${cand}", which is not an indexed MATLAB script.`
-                        }
-                    }
-                    let existsOnDisk = false
-                    try {
-                        await fs.access(cand)
-                        existsOnDisk = true
-                    } catch {
-                        existsOnDisk = false
-                    }
-                    if (existsOnDisk) {
-                        return {
-                            status: 'unresolved',
-                            reason: `Nested ${runCall.expression} resolves in script folder to unindexed file "${cand}".`
-                        }
-                    }
-                }
-            }
-            // Fail closed after script-folder miss: ordinary PathResolver runs under global CWD
-            // rather than the executing nested script's temporary CWD + ordered path semantics.
-            return {
-                status: 'unresolved',
-                reason: `Nested ${runCall.expression} ("${rawPath}") did not match a script in the executing script folder and cannot safely fall back to global-CWD path resolution.`
-            }
-        }
-        const res = await resolveExpressionFileOnly(bareMatch[1], callerUri, runCall.scopeKey, deps.pathResolver)
-        if (res.status === 'error') {
-            throw new ResponseError(
-                ErrorCodes.InternalError,
-                `PathResolver failed while resolving run target "${rawPath}": ${res.message}`
-            )
-        }
-        if (res.status === 'resolved' && effectiveEligibleKeys.has(res.canonicalKey)) {
-            const entry = deps.fileInfoIndex.getEntryByCanonicalKey(res.canonicalKey)
-            if (entry != null && isScriptEntry(entry)) {
-                return { status: 'resolved', scriptKey: res.canonicalKey, scriptUri: entry.uri }
-            }
-        }
-        return {
-            status: 'unresolved',
-            reason: `Relative path in ${runCall.expression} ("${rawPath}") could not be statically resolved to an indexed MATLAB script.`
-        }
-    }
-
-    // Deterministic relative path with subdirectories (e.g. `run(fullfile('sub', 'setup.m'))`):
-    // Resolve using synchronized MATLAB CWD semantics (or parent script folder for nested run).
-    if (effectiveCwd != null && effectiveCwd.length > 0) {
-        const resolvedAbs = path.resolve(effectiveCwd, rawPath)
-        return resolveAbsoluteCandidate(resolvedAbs)
-    }
-
-    return {
-        status: 'unresolved',
-        reason: `Relative path in ${runCall.expression} ("${rawPath}") requires synchronized MATLAB CWD without runtime cd to resolve statically.`
-    }
+    return resolution
 }
 
 async function verifyAndScanEntries (
