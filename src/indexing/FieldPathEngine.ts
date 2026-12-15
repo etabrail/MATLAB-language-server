@@ -3,6 +3,14 @@
 import { Position, Range } from 'vscode-languageserver'
 import type { NavigationSourceRecord } from '../providers/navigation/MatlabNavigationProtocol'
 import { buildCommittedSource, matchesIndexedFile } from './CommittedSource'
+import {
+    FieldCoverage,
+    FieldCoverageResult,
+    FieldPathCompletenessStatus,
+    ShapeDimension,
+    UsageDimension,
+    WorkspaceCoverage
+} from './FieldCoverage'
 import FileInfoIndex from './FileInfoIndex'
 import { ExternalClassMetadataProvider } from './ClassHierarchyIndex'
 import PathResolver from '../providers/navigation/PathResolver'
@@ -35,8 +43,6 @@ import { isPositionWithinRange } from '../utils/PositionUtils'
 // ============================================================================
 // Public Response & Engine Types
 // ============================================================================
-
-export type FieldPathCompletenessStatus = 'complete' | 'partial' | 'unsupported'
 
 export type FieldOccurrenceSyntaxKind =
     | 'dotted_write'
@@ -90,14 +96,13 @@ export interface FieldPathUnresolvedCandidate {
     readonly uri: string
     readonly range: Range
     readonly expression: string
-    readonly category: 'producer' | 'reader' | 'existence_check' | 'all'
+    readonly category: UsageDimension | 'all'
     readonly kind: FieldPathUnresolvedKind
     readonly reason: string
 }
 
 export interface FieldPathCategoryResult {
     readonly status: FieldPathCompletenessStatus
-    readonly reasons: readonly string[]
     readonly items: readonly FieldPathOccurrence[]
 }
 
@@ -111,9 +116,7 @@ export interface FieldPathQueryInfo {
     readonly origins: readonly string[]
 }
 
-export interface FieldPathUsagesWithStatusResult {
-    readonly status: FieldPathCompletenessStatus
-    readonly reason?: string
+export interface FieldPathUsagesWithStatusResult extends FieldCoverageResult<UsageDimension> {
     readonly workspaceScope: 'closed_world_indexed_workspace'
     readonly query?: FieldPathQueryInfo
     readonly producers: FieldPathCategoryResult
@@ -168,9 +171,7 @@ export interface StructShapeQueryInfo {
     readonly origins: readonly string[]
 }
 
-export interface StructShapeAnalysis {
-    readonly status: FieldPathCompletenessStatus
-    readonly reason?: string
+export interface StructShapeAnalysis extends FieldCoverageResult<ShapeDimension> {
     readonly workspaceScope: 'closed_world_indexed_workspace'
     readonly query?: StructShapeQueryInfo
     readonly producedStatus: FieldPathCompletenessStatus
@@ -179,7 +180,6 @@ export interface StructShapeAnalysis {
     readonly truncatedByDepth: boolean
     readonly truncatedByFieldLimit: boolean
     readonly fieldCount: number
-    readonly unresolvedCandidateCount: number
     readonly fields: Readonly<Record<string, StructShapeFieldNode<StructShapeSite>>>
     readonly sources: readonly NavigationSourceRecord[]
     readonly unresolvedCandidates: readonly FieldPathUnresolvedCandidate[]
@@ -1765,14 +1765,10 @@ interface ExecResult {
     readonly throwEnvs: VarEnv[]
 }
 
-export interface FindFieldPathUsagesOptions {
+export interface FindFieldPathUsagesOptions extends WorkspaceCoverage {
     readonly targetUri: string
     readonly position: Position
     readonly eligibleKeys: ReadonlySet<string>
-    readonly failedFiles: readonly string[]
-    readonly skippedFiles: readonly string[]
-    readonly discoveryError?: string
-    readonly missingReleaseEnv: boolean
     readonly deps: FieldPathEngineDependencies
 }
 
@@ -1785,14 +1781,12 @@ interface WorkspaceFieldGraphBuildResult {
     readonly canonicalTargetUri: string
     readonly targetKey: string
     readonly targetIR: FileFieldPathIR
-    readonly allScopesByKey: ReadonlyMap<string, ScopeFieldIR>
     readonly graph: VersionGraph
     readonly recordedAccesses: readonly RecordedAccess[]
     readonly recordedCursors: readonly RecordedCursorSite[]
     readonly recordedStructCursors: readonly RecordedStructCursorSite[]
     readonly unlinkedAccesses: readonly UnlinkedAccessRecord[]
-    readonly allWorkspaceSyntaxIssues: readonly FieldPathUnresolvedCandidate[]
-    readonly nonConvergedScopes: ReadonlySet<string>
+    readonly workspaceCandidates: readonly FieldPathUnresolvedCandidate[]
     readonly unspecializedLocalHelperScopes: ReadonlySet<string>
 }
 
@@ -1914,7 +1908,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
     const fileIRs = new Map<string, FileFieldPathIR>()
     const allScopesByKey = new Map<string, ScopeFieldIR>()
     const scopesByFileKey = new Map<string, ScopeFieldIR[]>()
-    const allWorkspaceSyntaxIssues: FieldPathUnresolvedCandidate[] = []
+    const workspaceCandidates: FieldPathUnresolvedCandidate[] = []
     const workspaceResolvableNamesLower = new Set<string>()
 
     if (!eligibleKeys.has(targetKey)) {
@@ -1966,7 +1960,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
             }
         }
         for (const issue of ir.syntaxIssues) {
-            allWorkspaceSyntaxIssues.push({
+            workspaceCandidates.push({
                 uri: issue.uri,
                 range: issue.range,
                 expression: issue.expression,
@@ -2393,7 +2387,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
     const scopeCallerEvalTainted = new Set<string>()
     const scopeBaseEvalTainted = new Set<string>()
     const persistentArgDependentGuards = new Set<string>()
-    const nonConvergedScopes = new Set<string>()
     const recursiveCycleScopes = new Set<string>()
     const helperCalledUnspecialized = new Set<string>()
     let unspecializedLocalHelperScopes = new Set<string>()
@@ -5808,7 +5801,16 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
     }
     if (!converged) {
         for (const dk of lastDirty) {
-            nonConvergedScopes.add(dk)
+            const sc = allScopesByKey.get(dk)
+            if (sc == null) continue
+            workspaceCandidates.push({
+                uri: sc.uri,
+                range: sc.range,
+                expression: sc.qualifiedName,
+                category: 'all',
+                kind: 'fixed_point_not_converged',
+                reason: `Fixed-point propagation did not converge within ${MAX_FIXED_POINT_ITERS} iterations for "${sc.qualifiedName}".`
+            })
         }
     }
     // Final recording pass over converged summaries
@@ -5822,14 +5824,12 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
             canonicalTargetUri: targetIR.uri,
             targetKey,
             targetIR,
-            allScopesByKey,
             graph,
             recordedAccesses,
             recordedCursors,
             recordedStructCursors,
             unlinkedAccesses,
-            allWorkspaceSyntaxIssues,
-            nonConvergedScopes,
+            workspaceCandidates,
             unspecializedLocalHelperScopes
         }
     }
@@ -5840,7 +5840,7 @@ export async function findFieldPathUsages (
 ): Promise<FieldPathUsagesWithStatusResult> {
     const {
         position,
-        discoveryError,
+        workspaceDiscoveryIncomplete,
         missingReleaseEnv,
         deps
     } = options
@@ -5854,13 +5854,11 @@ export async function findFieldPathUsages (
     const {
         canonicalTargetUri,
         targetIR,
-        allScopesByKey,
         graph,
         recordedAccesses,
         recordedCursors,
         unlinkedAccesses,
-        allWorkspaceSyntaxIssues,
-        nonConvergedScopes
+        workspaceCandidates
     } = built.data
 
     // Fail closed immediately if cursor is directly on a syntax issue in the target file
@@ -5947,32 +5945,10 @@ export async function findFieldPathUsages (
     const readerItems: FieldPathOccurrence[] = []
     const existenceItems: FieldPathOccurrence[] = []
     const unresolvedCandidates: FieldPathUnresolvedCandidate[] = []
-    const producerReasons = new Set<string>()
-    const readerReasons = new Set<string>()
-    const existenceReasons = new Set<string>()
     const originLabels = new Set<string>()
 
     const addUnresolved = (cand: FieldPathUnresolvedCandidate): void => {
-        const dup = unresolvedCandidates.some(u =>
-            u.uri === cand.uri &&
-            u.kind === cand.kind &&
-            u.category === cand.category &&
-            u.range.start.line === cand.range.start.line &&
-            u.range.start.character === cand.range.start.character &&
-            u.reason === cand.reason
-        )
-        if (!dup) {
-            unresolvedCandidates.push(cand)
-        }
-        if (cand.category === 'producer' || cand.category === 'all') {
-            producerReasons.add(cand.reason)
-        }
-        if (cand.category === 'reader' || cand.category === 'all') {
-            readerReasons.add(cand.reason)
-        }
-        if (cand.category === 'existence_check' || cand.category === 'all') {
-            existenceReasons.add(cand.reason)
-        }
+        dedupPushCandidate(unresolvedCandidates, cand)
     }
 
     const addOccurrence = (list: FieldPathOccurrence[], occ: FieldPathOccurrence): void => {
@@ -6933,13 +6909,9 @@ export async function findFieldPathUsages (
         }
     }
 
-    // Propagate upstream field-presence uncertainty from backward cone into readers & existenceChecks
-    if (backwardHasUncertainFieldPresence) {
-        for (const r of producerReasons) {
-            readerReasons.add(r)
-            existenceReasons.add(r)
-        }
-    }
+    // Only uncertainty already present in the backward cone propagates to readers and checks.
+    const uncertainPresence = backwardHasUncertainFieldPresence &&
+        unresolvedCandidates.some(c => c.category === 'producer' || c.category === 'all')
 
     // Match all recorded reader & existence-check occurrences against the version-preserving slice
     for (const acc of recordedAccesses) {
@@ -7112,46 +7084,8 @@ export async function findFieldPathUsages (
         }
     }
 
-    // 8. Apply Workspace-Wide Completeness Downgrades to ALL Three Categories
-    for (const syn of allWorkspaceSyntaxIssues) {
-        addUnresolved(syn)
-    }
-    for (const scopeKey of nonConvergedScopes) {
-        const sc = allScopesByKey.get(scopeKey)
-        if (sc != null) {
-            addUnresolved({
-                uri: sc.uri,
-                range: sc.range,
-                expression: sc.qualifiedName,
-                category: 'all',
-                kind: 'fixed_point_not_converged',
-                reason: `Fixed-point propagation did not converge within ${MAX_FIXED_POINT_ITERS} iterations for "${sc.qualifiedName}".`
-            })
-        }
-    }
-    if (failedFiles.length > 0) {
-        const msg = `${failedFiles.length} workspace file(s) failed to index.`
-        producerReasons.add(msg)
-        readerReasons.add(msg)
-        existenceReasons.add(msg)
-    }
-    if (skippedFiles.length > 0) {
-        const msg = `${skippedFiles.length} workspace file(s) were skipped due to size limits.`
-        producerReasons.add(msg)
-        readerReasons.add(msg)
-        existenceReasons.add(msg)
-    }
-    if (discoveryError != null && discoveryError.length > 0) {
-        const msg = `Workspace discovery was partial: ${discoveryError}`
-        producerReasons.add(msg)
-        readerReasons.add(msg)
-        existenceReasons.add(msg)
-    }
-    if (missingReleaseEnv) {
-        const msg = 'MATLAB release information unavailable; release-aware import precedence could not be verified as complete.'
-        producerReasons.add(msg)
-        readerReasons.add(msg)
-        existenceReasons.add(msg)
+    for (const candidate of workspaceCandidates) {
+        addUnresolved(candidate)
     }
 
     const sortOccurrences = (items: FieldPathOccurrence[]): FieldPathOccurrence[] => {
@@ -7168,41 +7102,21 @@ export async function findFieldPathUsages (
         })
     }
 
-    const producersResult: FieldPathCategoryResult = {
-        status: producerReasons.size === 0 ? 'complete' : 'partial',
-        reasons: Array.from(producerReasons),
-        items: sortOccurrences(producerItems)
-    }
-    const readersResult: FieldPathCategoryResult = {
-        status: readerReasons.size === 0 ? 'complete' : 'partial',
-        reasons: Array.from(readerReasons),
-        items: sortOccurrences(readerItems)
-    }
-    const existenceResult: FieldPathCategoryResult = {
-        status: existenceReasons.size === 0 ? 'complete' : 'partial',
-        reasons: Array.from(existenceReasons),
-        items: sortOccurrences(existenceItems)
-    }
-
-    const overallStatus: FieldPathCompletenessStatus =
-        producersResult.status === 'complete' &&
-        readersResult.status === 'complete' &&
-        existenceResult.status === 'complete'
-            ? 'complete'
-            : 'partial'
-
-    const normalizeReason = (r: string): string => {
-        const single = r.replace(/\s+/g, ' ').trim()
-        return single.length > 160 ? `${single.slice(0, 157)}...` : single
-    }
-    const allReasons = Array.from(new Set([...producerReasons, ...readerReasons, ...existenceReasons].map(normalizeReason)))
-    const summaryReason = allReasons.length <= 3
-        ? allReasons.join(' ')
-        : `${allReasons.slice(0, 3).join(' ')} (+${allReasons.length - 3} more)`
+    const coverage = FieldCoverage.usages(
+        { failedFiles, skippedFiles, workspaceDiscoveryIncomplete, missingReleaseEnv },
+        unresolvedCandidates,
+        uncertainPresence
+    )
+    const category = (dimension: UsageDimension, items: FieldPathOccurrence[]): FieldPathCategoryResult => ({
+        status: coverage.statusFor(dimension),
+        items: sortOccurrences(items)
+    })
+    const producers = category('producer', producerItems)
+    const readers = category('reader', readerItems)
+    const existenceChecks = category('existence_check', existenceItems)
 
     return {
-        status: overallStatus,
-        reason: overallStatus === 'partial' ? summaryReason : undefined,
+        ...coverage.result(),
         workspaceScope: 'closed_world_indexed_workspace',
         query: {
             uri: canonicalTargetUri,
@@ -7213,10 +7127,10 @@ export async function findFieldPathUsages (
             enclosingScope: selected.enclosingScope,
             origins: Array.from(originLabels).sort()
         },
-        sources: fieldSources(built.data, producersResult.items, readersResult.items, existenceResult.items, unresolvedCandidates),
-        producers: producersResult,
-        readers: readersResult,
-        existenceChecks: existenceResult,
+        sources: fieldSources(built.data, producers.items, readers.items, existenceChecks.items, unresolvedCandidates),
+        producers,
+        readers,
+        existenceChecks,
         unresolvedCandidates,
         failedFiles,
         skippedFiles
@@ -7230,17 +7144,18 @@ export function makeUnsupportedResult (
 ): FieldPathUsagesWithStatusResult {
     const emptyCat: FieldPathCategoryResult = {
         status: 'unsupported',
-        reasons: [reason],
         items: []
     }
     return {
         status: 'unsupported',
-        reason,
+        unsupportedReason: reason,
+        coverageCauses: [],
         workspaceScope: 'closed_world_indexed_workspace',
         producers: emptyCat,
         readers: emptyCat,
         existenceChecks: emptyCat,
         sources: [],
+        unresolvedCandidateCount: 0,
         unresolvedCandidates: [],
         failedFiles,
         skippedFiles
@@ -7256,7 +7171,8 @@ export function makeUnsupportedStructShapeResult (
     const clampedDepth = Number.isInteger(maxDepth) ? Math.min(8, Math.max(1, maxDepth)) : 4
     return {
         status: 'unsupported',
-        reason,
+        unsupportedReason: reason,
+        coverageCauses: [],
         workspaceScope: 'closed_world_indexed_workspace',
         producedStatus: 'unsupported',
         consumedStatus: 'unsupported',
@@ -7503,14 +7419,14 @@ interface ProducedFieldAcc {
     readonly sites: FieldPathOccurrence[]
     readonly children: Map<string, ProducedFieldAcc>
     truncatedByDepth: boolean
-    readonly partialReasons: Set<string>
+    analysisLimited: boolean
     readonly unresolved: FieldPathUnresolvedCandidate[]
 }
 
 interface ProducedTreeAcc {
     readonly fields: Map<string, ProducedFieldAcc>
     truncatedByDepth: boolean
-    readonly reasons: Set<string>
+    analysisLimited: boolean
     readonly unresolved: FieldPathUnresolvedCandidate[]
     readonly origins: Set<string>
 }
@@ -7537,7 +7453,7 @@ interface ConsumedFieldAcc {
     readonly readers: FieldPathOccurrence[]
     readonly existenceChecks: FieldPathOccurrence[]
     readonly children: Map<string, ConsumedFieldAcc>
-    readonly partialReasons: Set<string>
+    hasUnresolved: boolean
 }
 
 function dedupPushOccurrence (list: FieldPathOccurrence[], occ: FieldPathOccurrence): void {
@@ -7574,7 +7490,7 @@ function shallowCopyProducedFieldAcc (src: ProducedFieldAcc, budget: Materializa
         sites: [...src.sites],
         children: new Map(src.children),
         truncatedByDepth: src.truncatedByDepth,
-        partialReasons: new Set(src.partialReasons),
+        analysisLimited: src.analysisLimited,
         unresolved: [...src.unresolved]
     }
 }
@@ -7583,7 +7499,7 @@ function shallowCloneProducedTreeAcc (src: ProducedTreeAcc): ProducedTreeAcc {
     return {
         fields: new Map(src.fields),
         truncatedByDepth: src.truncatedByDepth,
-        reasons: new Set(src.reasons),
+        analysisLimited: src.analysisLimited,
         unresolved: [...src.unresolved],
         origins: new Set(src.origins)
     }
@@ -7591,7 +7507,7 @@ function shallowCloneProducedTreeAcc (src: ProducedTreeAcc): ProducedTreeAcc {
 
 function downgradeProducedFieldMap (
     fields: ReadonlyMap<string, ProducedFieldAcc>,
-    reasonsToAdd: readonly string[],
+    analysisLimited: boolean,
     unresolvedToAdd: readonly FieldPathUnresolvedCandidate[],
     budget: MaterializationBudget
 ): Map<string, ProducedFieldAcc> {
@@ -7600,23 +7516,19 @@ function downgradeProducedFieldMap (
         if (!chargeMaterialization(budget, 1)) {
             break
         }
-        const partialReasons = new Set(f.partialReasons)
-        for (const r of reasonsToAdd) {
-            partialReasons.add(r)
-        }
         const unresolved = [...f.unresolved]
         for (const u of unresolvedToAdd) {
             dedupPushCandidate(unresolved, u)
         }
         const children = f.children.size > 0
-            ? downgradeProducedFieldMap(f.children, reasonsToAdd, unresolvedToAdd, budget)
+            ? downgradeProducedFieldMap(f.children, analysisLimited, unresolvedToAdd, budget)
             : new Map<string, ProducedFieldAcc>()
         out.set(k, {
             presence: 'conditional',
             sites: [...f.sites],
             children,
             truncatedByDepth: f.truncatedByDepth,
-            partialReasons,
+            analysisLimited: f.analysisLimited || analysisLimited,
             unresolved
         })
     }
@@ -7641,32 +7553,31 @@ function anyFieldTruncatedByDepth (
 
 function collectSurvivingProducedDiagnostics (
     fields: ReadonlyMap<string, ProducedFieldAcc>,
-    outReasons: Set<string>,
     outUnresolved: FieldPathUnresolvedCandidate[],
     seen: Set<ReadonlyMap<string, ProducedFieldAcc>> = new Set()
-): void {
+): boolean {
     if (seen.has(fields)) {
-        return
+        return false
     }
     seen.add(fields)
+    let limited = false
     for (const f of fields.values()) {
-        for (const r of f.partialReasons) {
-            outReasons.add(r)
-        }
+        if (f.analysisLimited) limited = true
         for (const u of f.unresolved) {
             dedupPushCandidate(outUnresolved, u)
         }
-        if (f.children.size > 0) {
-            collectSurvivingProducedDiagnostics(f.children, outReasons, outUnresolved, seen)
+        if (f.children.size > 0 && collectSurvivingProducedDiagnostics(f.children, outUnresolved, seen)) {
+            limited = true
         }
     }
+    return limited
 }
 
 function makeEmptyProducedTree (): ProducedTreeAcc {
     return {
         fields: new Map(),
         truncatedByDepth: false,
-        reasons: new Set(),
+        analysisLimited: false,
         unresolved: [],
         origins: new Set()
     }
@@ -7701,7 +7612,7 @@ function joinProducedFieldMaps (
             presentCount === maps.length &&
             maps.every(m => m.get(k)?.presence === 'always')
         const sites: FieldPathOccurrence[] = []
-        const partialReasons = new Set<string>()
+        let analysisLimited = false
         const unresolved: FieldPathUnresolvedCandidate[] = []
         let truncatedByDepth = false
         const childMaps: Array<ReadonlyMap<string, ProducedFieldAcc>> = []
@@ -7716,9 +7627,7 @@ function joinProducedFieldMaps (
             for (const s of f.sites) {
                 dedupPushOccurrence(sites, s)
             }
-            for (const r of f.partialReasons) {
-                partialReasons.add(r)
-            }
+            if (f.analysisLimited) analysisLimited = true
             for (const u of f.unresolved) {
                 dedupPushCandidate(unresolved, u)
             }
@@ -7737,7 +7646,7 @@ function joinProducedFieldMaps (
             sites,
             children: joinedChildren,
             truncatedByDepth,
-            partialReasons,
+            analysisLimited,
             unresolved
         })
     }
@@ -7755,7 +7664,7 @@ function joinProducedTrees (
     if (trees.length === 1 && !hasAbsentBranch) {
         return shallowCloneProducedTreeAcc(trees[0])
     }
-    const reasons = new Set<string>()
+    let analysisLimited = false
     const unresolved: FieldPathUnresolvedCandidate[] = []
     const origins = new Set<string>()
     let truncatedByDepth = false
@@ -7763,9 +7672,7 @@ function joinProducedTrees (
         if (t.truncatedByDepth) {
             truncatedByDepth = true
         }
-        for (const r of t.reasons) {
-            reasons.add(r)
-        }
+        if (t.analysisLimited) analysisLimited = true
         for (const u of t.unresolved) {
             dedupPushCandidate(unresolved, u)
         }
@@ -7774,10 +7681,7 @@ function joinProducedTrees (
         }
     }
     const fields = joinProducedFieldMaps(trees.map(t => t.fields), hasAbsentBranch, budget)
-    if (budget.exhausted) {
-        reasons.add(`Backward produced shape materialization exceeded node budget (${MAX_MATERIALIZED_FIELD_NODES}).`)
-    }
-    return { fields, truncatedByDepth, reasons, unresolved, origins }
+    return { fields, truncatedByDepth, analysisLimited: analysisLimited || budget.exhausted, unresolved, origins }
 }
 
 function sortAndCapSites (
@@ -7819,7 +7723,7 @@ export async function describeStructShape (
 ): Promise<StructShapeAnalysis> {
     const {
         position,
-        discoveryError,
+        workspaceDiscoveryIncomplete,
         missingReleaseEnv,
         deps
     } = options
@@ -7836,13 +7740,11 @@ export async function describeStructShape (
     const {
         canonicalTargetUri,
         targetIR,
-        allScopesByKey,
         graph,
         recordedAccesses,
         recordedStructCursors,
         unlinkedAccesses,
-        allWorkspaceSyntaxIssues,
-        nonConvergedScopes,
+        workspaceCandidates,
         unspecializedLocalHelperScopes
     } = built.data
 
@@ -7966,10 +7868,9 @@ export async function describeStructShape (
     const queue: string[] = []
     const queuedSet = new Set<string>()
     const consumedVisitedNodes = new Set<VersionId>()
-    const consumedReasons = new Set<string>()
     const consumedUnresolved: FieldPathUnresolvedCandidate[] = []
     const consumedTree = new Map<string, ConsumedFieldAcc>()
-    const consumedSubtreeTaints = new Map<string, Set<string>>()
+    const consumedSubtreeTaints = new Set<string>()
     let consumedTruncatedByDepth = false
     let consumedHasEscapeTaint = false
     let sawStructTaintInForward = false
@@ -7977,15 +7878,8 @@ export async function describeStructShape (
 
     const addConsumedUnresolved = (cand: FieldPathUnresolvedCandidate, relScopePath?: readonly string[]): void => {
         dedupPushCandidate(consumedUnresolved, cand)
-        consumedReasons.add(cand.reason)
         if (relScopePath != null && relScopePath.length > 0) {
-            const pk = pathToKey(relScopePath.slice(0, maxDepth))
-            let s = consumedSubtreeTaints.get(pk)
-            if (s == null) {
-                s = new Set()
-                consumedSubtreeTaints.set(pk, s)
-            }
-            s.add(cand.reason)
+            consumedSubtreeTaints.add(pathToKey(relScopePath.slice(0, maxDepth)))
         }
     }
 
@@ -8057,7 +7951,6 @@ export async function describeStructShape (
         queuedSet.delete(stateKey)
         consumedVisitCount += 1
         if (consumedVisitCount > MAX_SHAPE_VISITS) {
-            consumedReasons.add(`Forward struct consumption traversal exceeded visit budget (${MAX_SHAPE_VISITS}).`)
             break
         }
 
@@ -8565,7 +8458,7 @@ export async function describeStructShape (
                     readers: [],
                     existenceChecks: [],
                     children: new Map(),
-                    partialReasons: new Set()
+                    hasUnresolved: false
                 }
                 curMap.set(seg, curNode)
             }
@@ -8635,13 +8528,10 @@ export async function describeStructShape (
     }
 
     // Attach subtree-scoped consumed taints to matching nodes
-    for (const [pk, rSet] of consumedSubtreeTaints.entries()) {
+    for (const pk of consumedSubtreeTaints) {
         const segs = pk.split('.').filter(s => s.length > 0)
         if (segs.length > 0) {
-            const target = ensureConsumedNode(segs.slice(0, maxDepth))
-            for (const r of rSet) {
-                target.partialReasons.add(r)
-            }
+            ensureConsumedNode(segs).hasUnresolved = true
         }
     }
 
@@ -8738,7 +8628,7 @@ export async function describeStructShape (
             let f: ProducedFieldAcc
             if (existing == null) {
                 if (!chargeMaterialization(materializationBudget, 1)) {
-                    out.reasons.add(`Backward produced shape materialization exceeded node budget (${MAX_MATERIALIZED_FIELD_NODES}).`)
+                    out.analysisLimited = true
                     return { tree: out, hitCycle: true }
                 }
                 f = {
@@ -8746,7 +8636,7 @@ export async function describeStructShape (
                     sites: [],
                     children: new Map(),
                     truncatedByDepth: false,
-                    partialReasons: new Set(),
+                    analysisLimited: false,
                     unresolved: []
                 }
                 curMap.set(seg, f)
@@ -8755,7 +8645,7 @@ export async function describeStructShape (
                 f.presence = 'always'
                 curMap.set(seg, f)
                 if (materializationBudget.exhausted) {
-                    out.reasons.add(`Backward produced shape materialization exceeded node budget (${MAX_MATERIALIZED_FIELD_NODES}).`)
+                    out.analysisLimited = true
                     return { tree: out, hitCycle: true }
                 }
             }
@@ -8775,7 +8665,7 @@ export async function describeStructShape (
         curField.sites.push(occurrence)
         curField.children.clear()
         curField.truncatedByDepth = false
-        curField.partialReasons.clear()
+        curField.analysisLimited = false
         curField.unresolved.length = 0
         let hitCycle = false
         const fullRel = [...parentRelPrefix, ...rel]
@@ -8788,9 +8678,7 @@ export async function describeStructShape (
             if (rhsRes.tree.truncatedByDepth) {
                 curField.truncatedByDepth = true
             }
-            for (const r of rhsRes.tree.reasons) {
-                curField.partialReasons.add(r)
-            }
+            curField.analysisLimited = rhsRes.tree.analysisLimited
             for (const u of rhsRes.tree.unresolved) {
                 dedupPushCandidate(curField.unresolved, u)
             }
@@ -8832,14 +8720,13 @@ export async function describeStructShape (
     ): { readonly tree: ProducedTreeAcc, readonly hitCycle: boolean } => {
         if (materializationBudget.exhausted) {
             const cap = makeEmptyProducedTree()
-            cap.reasons.add(`Backward produced shape materialization exceeded node budget (${MAX_MATERIALIZED_FIELD_NODES}).`)
+            cap.analysisLimited = true
             return { tree: cap, hitCycle: true }
         }
         const curStackCount = producedActiveNodeCounts.get(nodeId) ?? 0
         if (prefixPath.length > MAX_TRAVERSAL_PREFIX_DEPTH || curStackCount >= MAX_SAME_NODE_ACTIVE_STACK) {
             const cyc = makeEmptyProducedTree()
             const reason = 'Recursive or growing-prefix struct value cycle encountered while reconstructing produced shape.'
-            cyc.reasons.add(reason)
             dedupPushCandidate(cyc.unresolved, {
                 uri: canonicalTargetUri,
                 range: selected.range,
@@ -8859,7 +8746,6 @@ export async function describeStructShape (
         if (producedInProgress.has(memoKey)) {
             const cyc = makeEmptyProducedTree()
             const reason = 'Recursive struct value cycle encountered while reconstructing produced shape.'
-            cyc.reasons.add(reason)
             dedupPushCandidate(cyc.unresolved, {
                 uri: canonicalTargetUri,
                 range: selected.range,
@@ -8873,7 +8759,7 @@ export async function describeStructShape (
         producedVisitCount += 1
         if (producedVisitCount > MAX_SHAPE_VISITS) {
             const cap = makeEmptyProducedTree()
-            cap.reasons.add(`Backward produced shape traversal exceeded visit budget (${MAX_SHAPE_VISITS}).`)
+            cap.analysisLimited = true
             return { tree: cap, hitCycle: true }
         }
 
@@ -8915,7 +8801,7 @@ export async function describeStructShape (
                                     continue
                                 }
                                 if (!chargeMaterialization(materializationBudget, 1)) {
-                                    resTree.reasons.add(`Backward produced shape materialization exceeded node budget (${MAX_MATERIALIZED_FIELD_NODES}).`)
+                                    resTree.analysisLimited = true
                                     hitCycle = true
                                     break
                                 }
@@ -8925,7 +8811,7 @@ export async function describeStructShape (
                                     sites: fw != null ? [fw] : [],
                                     children: new Map(),
                                     truncatedByDepth: false,
-                                    partialReasons: new Set(),
+                                    analysisLimited: false,
                                     unresolved: []
                                 }
                                 const childRel = [...relPrefix, k]
@@ -8941,9 +8827,7 @@ export async function describeStructShape (
                                         fieldAcc.truncatedByDepth = true
                                         resTree.truncatedByDepth = true
                                     }
-                                    for (const r of sub.tree.reasons) {
-                                        fieldAcc.partialReasons.add(r)
-                                    }
+                                    fieldAcc.analysisLimited = sub.tree.analysisLimited
                                     for (const u of sub.tree.unresolved) {
                                         dedupPushCandidate(fieldAcc.unresolved, u)
                                     }
@@ -9007,7 +8891,6 @@ export async function describeStructShape (
                         resTree = prevSub.tree
                         hitCycle = prevSub.hitCycle
                         if (pathScopeOverlaps(node.pathScope, prefixPath)) {
-                            resTree.reasons.add(node.reason)
                             dedupPushCandidate(resTree.unresolved, {
                                 uri: node.uri,
                                 range: node.range,
@@ -9032,10 +8915,9 @@ export async function describeStructShape (
                                 kind: 'dynamic_rmfield',
                                 reason: node.reason
                             }
-                            resTree.reasons.add(node.reason)
                             dedupPushCandidate(resTree.unresolved, killCand)
                             if (node.pathScope.kind === 'all' || isPathPrefix(node.pathScope.path, prefixPath)) {
-                                const downgraded = downgradeProducedFieldMap(resTree.fields, [node.reason], [killCand], materializationBudget)
+                                const downgraded = downgradeProducedFieldMap(resTree.fields, false, [killCand], materializationBudget)
                                 resTree.fields.clear()
                                 for (const [dk, df] of downgraded.entries()) {
                                     resTree.fields.set(dk, df)
@@ -9058,9 +8940,8 @@ export async function describeStructShape (
                                 if (leafField != null) {
                                     const copy = shallowCopyProducedFieldAcc(leafField, materializationBudget)
                                     copy.presence = 'conditional'
-                                    copy.partialReasons.add(node.reason)
                                     dedupPushCandidate(copy.unresolved, killCand)
-                                    const downgradedChildren = downgradeProducedFieldMap(copy.children, [node.reason], [killCand], materializationBudget)
+                                    const downgradedChildren = downgradeProducedFieldMap(copy.children, false, [killCand], materializationBudget)
                                     copy.children.clear()
                                     for (const [ck, cf] of downgradedChildren.entries()) {
                                         copy.children.set(ck, cf)
@@ -9072,7 +8953,6 @@ export async function describeStructShape (
                         break
                     }
                     case 'dynamic_project': {
-                        resTree.reasons.add(node.reason)
                         dedupPushCandidate(resTree.unresolved, {
                             uri: node.uri,
                             range: node.range,
@@ -9134,7 +9014,6 @@ export async function describeStructShape (
                                     hitCycle = dSub.hitCycle || sSub.hitCycle
                                     if (dP === 'unknown') {
                                         const reason = `Destination presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
-                                        resTree.reasons.add(reason)
                                         dedupPushCandidate(resTree.unresolved, {
                                             uri: node.uri,
                                             range: node.range,
@@ -9162,7 +9041,6 @@ export async function describeStructShape (
                                     hitCycle = sSub.hitCycle || dSub.hitCycle
                                     if (sP === 'unknown') {
                                         const reason = `Source presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
-                                        resTree.reasons.add(reason)
                                         dedupPushCandidate(resTree.unresolved, {
                                             uri: node.uri,
                                             range: node.range,
@@ -9183,9 +9061,7 @@ export async function describeStructShape (
                         hitCycle = dSub.hitCycle || sSub.hitCycle
                         const merged = makeEmptyProducedTree()
                         merged.truncatedByDepth = dSub.tree.truncatedByDepth || sSub.tree.truncatedByDepth
-                        for (const r of [...dSub.tree.reasons, ...sSub.tree.reasons]) {
-                            merged.reasons.add(r)
-                        }
+                        merged.analysisLimited = dSub.tree.analysisLimited || sSub.tree.analysisLimited
                         for (const u of [...dSub.tree.unresolved, ...sSub.tree.unresolved]) {
                             dedupPushCandidate(merged.unresolved, u)
                         }
@@ -9193,8 +9069,7 @@ export async function describeStructShape (
                             merged.origins.add(o)
                         }
                         const primaryTree = node.mode === 'fill_missing' ? dSub.tree : sSub.tree
-                        const primaryReasons = Array.from(primaryTree.reasons)
-                        const primaryTainted = primaryReasons.length > 0
+                        const primaryTainted = primaryTree.analysisLimited || primaryTree.unresolved.length > 0
                         const allTopKeys = new Set<string>([...dSub.tree.fields.keys(), ...sSub.tree.fields.keys()])
                         for (const k of allTopKeys) {
                             if (!isValidMatlabFieldName(k)) {
@@ -9215,16 +9090,14 @@ export async function describeStructShape (
                                     // Copying keys from an unknown primary cannot delete an existing fallback key:
                                     // preserve fallback's top-level presence while marking value/children partial!
                                     const preserved = shallowCopyProducedFieldAcc(fallback, materializationBudget)
-                                    for (const pr of primaryReasons) {
-                                        preserved.partialReasons.add(pr)
-                                    }
+                                    preserved.analysisLimited = preserved.analysisLimited || primaryTree.analysisLimited
                                     for (const pu of primaryTree.unresolved) {
                                         dedupPushCandidate(preserved.unresolved, pu)
                                     }
                                     if (preserved.children.size > 0) {
                                         const downgradedChildren = downgradeProducedFieldMap(
                                             preserved.children,
-                                            primaryReasons,
+                                            primaryTree.analysisLimited,
                                             primaryTree.unresolved,
                                             materializationBudget
                                         )
@@ -9247,15 +9120,11 @@ export async function describeStructShape (
                                 for (const s of [...primary.sites, ...fallback.sites]) {
                                     dedupPushOccurrence(sites, s)
                                 }
-                                const partialReasons = new Set<string>([...primary.partialReasons, ...fallback.partialReasons])
                                 const unresolved: FieldPathUnresolvedCandidate[] = []
                                 for (const u of [...primary.unresolved, ...fallback.unresolved]) {
                                     dedupPushCandidate(unresolved, u)
                                 }
                                 if (primaryTainted) {
-                                    for (const pr of primaryReasons) {
-                                        partialReasons.add(pr)
-                                    }
                                     for (const pu of primaryTree.unresolved) {
                                         dedupPushCandidate(unresolved, pu)
                                     }
@@ -9266,13 +9135,13 @@ export async function describeStructShape (
                                     sites,
                                     children,
                                     truncatedByDepth: primary.truncatedByDepth || fallback.truncatedByDepth,
-                                    partialReasons,
+                                    analysisLimited: primary.analysisLimited || fallback.analysisLimited || primaryTree.analysisLimited,
                                     unresolved
                                 })
                             }
                         }
                         if (materializationBudget.exhausted) {
-                            merged.reasons.add(`Backward produced shape materialization exceeded node budget (${MAX_MATERIALIZED_FIELD_NODES}).`)
+                            merged.analysisLimited = true
                         }
                         resTree = merged
                         break
@@ -9292,7 +9161,6 @@ export async function describeStructShape (
                         } else {
                             resTree.origins.add(node.label)
                             const reason = `Input parameter "${node.label}" has no statically linked callers in the indexed workspace.`
-                            resTree.reasons.add(reason)
                             dedupPushCandidate(resTree.unresolved, {
                                 uri: canonicalTargetUri,
                                 range: selected.range,
@@ -9309,7 +9177,6 @@ export async function describeStructShape (
                         if (node.mode === 'mutated') {
                             backwardHasEscapeTaint = true
                             const reason = `Persistent variable "${node.varName}" is mutated across invocations.`
-                            resTree.reasons.add(reason)
                             dedupPushCandidate(resTree.unresolved, {
                                 uri: canonicalTargetUri,
                                 range: selected.range,
@@ -9335,7 +9202,6 @@ export async function describeStructShape (
                             resTree = sub.tree
                             hitCycle = sub.hitCycle
                         }
-                        resTree.reasons.add(node.reason)
                         dedupPushCandidate(resTree.unresolved, {
                             uri: node.uri,
                             range: node.range,
@@ -9371,7 +9237,6 @@ export async function describeStructShape (
                 ) {
                     backwardHasEscapeTaint = true
                 }
-                resTree.reasons.add(t.reason)
                 dedupPushCandidate(resTree.unresolved, {
                     uri: t.uri,
                     range: t.range,
@@ -9423,34 +9288,14 @@ export async function describeStructShape (
     // ========================================================================
     // Step 4: Scoped Anti-Silent-Exclusion + Workspace Completeness Downgrades
     // ========================================================================
-    const producedReasons = new Set<string>(producedTree.reasons)
     const directUnresolved: FieldPathUnresolvedCandidate[] = []
     const workspaceUnlinkedUnresolved: FieldPathUnresolvedCandidate[] = []
     for (const u of producedTree.unresolved) {
         dedupPushCandidate(directUnresolved, u)
     }
-    collectSurvivingProducedDiagnostics(producedTree.fields, producedReasons, directUnresolved)
-    if (materializationBudget.exhausted) {
-        producedReasons.add(`Backward produced shape materialization exceeded node budget (${MAX_MATERIALIZED_FIELD_NODES}).`)
-    }
+    const subtreeLimit = collectSurvivingProducedDiagnostics(producedTree.fields, directUnresolved)
     for (const u of consumedUnresolved) {
         dedupPushCandidate(directUnresolved, u)
-    }
-
-    if (unspecializedLocalHelperScopes.has(selected.scopeKey)) {
-        consumedReasons.add(
-            `Struct cursor is inside key-parametric local helper "${selected.enclosingScope}"; dynamic accesses are evaluated at caller specialization sites rather than on the symbolic helper body.`
-        )
-    }
-
-    const addShapeUnresolved = (cand: FieldPathUnresolvedCandidate, isDirect = true): void => {
-        dedupPushCandidate(isDirect ? directUnresolved : workspaceUnlinkedUnresolved, cand)
-        if (cand.category === 'producer' || cand.category === 'all') {
-            producedReasons.add(cand.reason)
-        }
-        if (cand.category === 'reader' || cand.category === 'existence_check' || cand.category === 'all') {
-            consumedReasons.add(cand.reason)
-        }
     }
 
     const isProvenDisjointForShape = (
@@ -9575,52 +9420,18 @@ export async function describeStructShape (
         if (isProvenDisjointForShape(ul.baseVersions, ul.path, ul.isDynamic)) {
             continue
         }
-        addShapeUnresolved({
+        dedupPushCandidate(workspaceUnlinkedUnresolved, {
             uri: ul.uri,
             range: ul.range,
             expression: ul.expression,
             category: ul.role,
             kind: ul.kind ?? (ul.isDynamic ? 'dynamic_field_access' : 'unknown_origin_access'),
             reason: ul.reason
-        }, false)
+        })
     }
 
-    // Apply workspace-wide completeness downgrades
-    for (const syn of allWorkspaceSyntaxIssues) {
-        addShapeUnresolved(syn)
-    }
-    for (const scopeKey of nonConvergedScopes) {
-        const sc = allScopesByKey.get(scopeKey)
-        if (sc != null) {
-            addShapeUnresolved({
-                uri: sc.uri,
-                range: sc.range,
-                expression: sc.qualifiedName,
-                category: 'all',
-                kind: 'fixed_point_not_converged',
-                reason: `Fixed-point propagation did not converge within ${MAX_FIXED_POINT_ITERS} iterations for "${sc.qualifiedName}".`
-            })
-        }
-    }
-    if (failedFiles.length > 0) {
-        const msg = `${failedFiles.length} workspace file(s) failed to index.`
-        producedReasons.add(msg)
-        consumedReasons.add(msg)
-    }
-    if (skippedFiles.length > 0) {
-        const msg = `${skippedFiles.length} workspace file(s) were skipped due to size limits.`
-        producedReasons.add(msg)
-        consumedReasons.add(msg)
-    }
-    if (discoveryError != null && discoveryError.length > 0) {
-        const msg = `Workspace discovery was partial: ${discoveryError}`
-        producedReasons.add(msg)
-        consumedReasons.add(msg)
-    }
-    if (missingReleaseEnv) {
-        const msg = 'MATLAB release information unavailable; release-aware import precedence could not be verified as complete.'
-        producedReasons.add(msg)
-        consumedReasons.add(msg)
+    for (const candidate of workspaceCandidates) {
+        dedupPushCandidate(directUnresolved, candidate)
     }
 
     // ========================================================================
@@ -9671,18 +9482,8 @@ export async function describeStructShape (
             const rawReaders = consumed === 'never' ? [] : (cf?.readers ?? [])
             const rawChecks = !hasExistenceCheck ? [] : (cf?.existenceChecks ?? [])
 
-            const nodeHasProducedPartial = (pf?.partialReasons.size ?? 0) > 0
-            const nodeHasConsumedPartial = (cf?.partialReasons.size ?? 0) > 0
-            if (nodeHasProducedPartial && pf != null) {
-                for (const r of pf.partialReasons) {
-                    producedReasons.add(r)
-                }
-            }
-            if (nodeHasConsumedPartial && cf != null) {
-                for (const r of cf.partialReasons) {
-                    consumedReasons.add(r)
-                }
-            }
+            const nodeHasProducedPartial = pf != null && (pf.analysisLimited || pf.unresolved.length > 0)
+            const nodeHasConsumedPartial = cf?.hasUnresolved === true
 
             const nodeStatus: FieldPathCompletenessStatus =
                 nodeHasProducedPartial || nodeHasConsumedPartial || childRes.anyPartial
@@ -9718,11 +9519,6 @@ export async function describeStructShape (
     }
 
     const assembled = mergeShapeNodes(producedTree.fields, consumedTree, [])
-    if (hitFieldCap) {
-        const capMsg = `Struct shape exceeded maximum returned field node cap (${MAX_SHAPE_FIELDS}).`
-        producedReasons.add(capMsg)
-        consumedReasons.add(capMsg)
-    }
 
     const compareCandidates = (a: FieldPathUnresolvedCandidate, b: FieldPathUnresolvedCandidate): number => {
         const uriCmp = a.uri.localeCompare(b.uri)
@@ -9760,40 +9556,18 @@ export async function describeStructShape (
     const MAX_SHAPE_UNRESOLVED_CANDIDATES = 40
     const returnedCandidates = mergedUnresolved.slice(0, MAX_SHAPE_UNRESOLVED_CANDIDATES)
 
-    const producedStatus: FieldPathCompletenessStatus = producedReasons.size === 0 ? 'complete' : 'partial'
-    const consumedStatus: FieldPathCompletenessStatus = consumedReasons.size === 0 ? 'complete' : 'partial'
-    const overallStatus: FieldPathCompletenessStatus =
-        producedStatus === 'complete' &&
-        consumedStatus === 'complete' &&
-        mergedUnresolved.length === 0 &&
-        !assembled.anyPartial
-            ? 'complete'
-            : 'partial'
-
-    const normalizeReason = (r: string): string => {
-        const single = r.replace(/\s+/g, ' ').trim()
-        return single.length > 160 ? `${single.slice(0, 157)}...` : single
-    }
-    // Keep workspace and limit diagnostics, but quote candidates only from the returned sample.
-    const summaryReasons = new Set([...producedReasons, ...consumedReasons])
-    if (returnedCandidates.length < mergedUnresolved.length) {
-        const sampledReasons = new Set(returnedCandidates.map(c => c.reason))
-        for (const { reason } of mergedUnresolved) {
-            if (!sampledReasons.has(reason)) {
-                summaryReasons.delete(reason)
-            }
+    const coverage = FieldCoverage.shape(
+        { failedFiles, skippedFiles, workspaceDiscoveryIncomplete, missingReleaseEnv },
+        mergedUnresolved,
+        {
+            producedLimit: materializationBudget.exhausted || producedTree.analysisLimited || subtreeLimit,
+            consumedLimit: consumedVisitCount > MAX_SHAPE_VISITS,
+            fieldLimit: hitFieldCap,
+            unspecializedHelper: unspecializedLocalHelperScopes.has(selected.scopeKey)
         }
-    }
-    const allReasons = Array.from(new Set(Array.from(summaryReasons, normalizeReason)))
-    const summaryReason = allReasons.length === 0
-        ? (overallStatus === 'partial' ? 'Struct shape analysis completed with partial coverage.' : undefined)
-        : allReasons.length <= 3
-            ? allReasons.join(' ')
-            : `${allReasons.slice(0, 3).join(' ')} (+${allReasons.length - 3} more)`
-
+    )
     return {
-        status: overallStatus,
-        reason: overallStatus === 'partial' ? summaryReason : undefined,
+        ...coverage.result(),
         workspaceScope: 'closed_world_indexed_workspace',
         query: {
             uri: canonicalTargetUri,
@@ -9804,13 +9578,12 @@ export async function describeStructShape (
             enclosingScope: selected.enclosingScope,
             origins: Array.from(producedTree.origins).sort()
         },
-        producedStatus,
-        consumedStatus,
+        producedStatus: coverage.statusFor('produced'),
+        consumedStatus: coverage.statusFor('consumed'),
         maxDepth,
         truncatedByDepth: producedTree.truncatedByDepth || consumedTruncatedByDepth,
         truncatedByFieldLimit: hitFieldCap,
         fieldCount: totalFieldCount,
-        unresolvedCandidateCount: mergedUnresolved.length,
         sources: fieldSources(built.data, shapeSites(assembled.record), returnedCandidates),
         fields: assembled.record,
         unresolvedCandidates: returnedCandidates,

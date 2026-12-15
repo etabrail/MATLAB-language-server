@@ -91,6 +91,9 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.strictEqual(r1.fieldCount, 0)
         assert.strictEqual(r1.truncatedByFieldLimit, false)
         assert.strictEqual(r1.unresolvedCandidateCount, 0)
+        assert.deepStrictEqual(r1.coverageCauses, [])
+        assert.match(r1.unsupportedReason ?? '', /indexWorkspace/)
+        assert.strictEqual('reason' in r1, false)
         assert.deepStrictEqual(r1.fields, {})
         assert.deepStrictEqual(r1.siteContexts, [])
         assert.deepStrictEqual(r1.sources, [])
@@ -129,9 +132,15 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             assert.strictEqual(result.unresolvedCandidates.length, Math.min(count, 40))
             assert.deepStrictEqual(result.sources.map(s => s.uri), count > 40 ? [uri] : [uri, helper])
             assert.strictEqual(result.unresolvedCandidates.some(c => c.uri === helper), count <= 40)
-            assert.match(result.reason ?? '', /Dynamic field read/)
-            assert.strictEqual(result.reason?.includes('cfg.(helperKey)'), count <= 40)
-            assert.doesNotMatch(result.reason ?? '', /candidates omitted/)
+            assert.strictEqual(result.producedStatus, 'complete')
+            assert.strictEqual(result.consumedStatus, 'partial')
+            assert.deepStrictEqual(result.coverageCauses, [
+                { kind: 'unresolved_candidates', affects: ['consumed'] }
+            ])
+            assert.strictEqual('reason' in result, false)
+            assert.strictEqual('unsupportedReason' in result, false)
+            assert.match(result.unresolvedCandidates[0].reason, /Dynamic field read/)
+            assert.strictEqual(JSON.stringify(result).includes('cfg.(helperKey)'), count <= 40)
         })
     }
 
@@ -148,6 +157,9 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             assert.strictEqual(result.fieldCount, 500)
             assert.strictEqual(Object.keys(result.fields).length, 500)
             assert.strictEqual(result.unresolvedCandidateCount, 0)
+            assert.deepStrictEqual(result.coverageCauses, count > 500
+                ? [{ kind: 'field_limit', affects: ['produced', 'consumed'] }]
+                : [])
 
             const expression = `struct(${args})`
             assert.deepStrictEqual(result.siteContexts, [
@@ -219,6 +231,9 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.strictEqual(resShallow.truncatedByDepth, true)
         assert.strictEqual(resShallow.truncatedByFieldLimit, false)
         assert.strictEqual(resShallow.fieldCount, 1)
+        assert.deepStrictEqual(resShallow.coverageCauses, [])
+        assert.strictEqual(resShallow.unresolvedCandidateCount, 0)
+        assert.strictEqual('unsupportedReason' in resShallow, false)
     })
 
     it('throws ContentModified when workspace snapshot keeps mutating across attempts', async () => {
@@ -300,7 +315,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             maxDepth: 4
         }, h.documentManager)
         assert.strictEqual(res.status, 'unsupported')
-        assert.ok((res.reason ?? '').includes('excluded'))
+        assert.ok((res.unsupportedReason ?? '').includes('excluded'))
         sinon.restore()
 
         // Second attempt reflects updated eligible file keys when workspace changes between attempts

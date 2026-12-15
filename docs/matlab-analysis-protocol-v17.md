@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v16
+# MATLAB Analysis Protocol v17
 
 ## Overview
 
@@ -8,13 +8,13 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 16
+      "version": 17
     }
   }
 }
 ```
 
-Serena and the server accept only the exact version 16 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
+Serena and the server accept only the exact version 17 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
 Install both repositories as a matched pair. The server provides no translation, aliases or downgrade path. Standard LSP rename is independent of custom mutation planning.
 
@@ -153,16 +153,48 @@ The server retains the original source and document lifecycle across both attemp
 
 Both methods require workspace indexing. They use the same source checks and a workspace snapshot for each attempt. A valid partial result reports incomplete coverage. A changed source produces an error, never an empty partial result.
 
-#### Struct shape coverage
+#### Field analysis coverage
 
-Every `matlab/structShapeWithStatus` response includes both fields below. They apply only to this method.
+Both methods return `status`, `coverageCauses`, `unresolvedCandidateCount`, `unresolvedCandidates`, `failedFiles`, `skippedFiles` and `sources`. Only an `unsupported` response has `unsupportedReason`, a nonempty string. A response has no aggregate `reason`. Each field usage category contains exactly `status` and `items`. Each unresolved example keeps its own `reason` and source location.
 
-- `unresolvedCandidateCount` is the nonnegative integer count of distinct unresolved candidates after the server merges and deduplicates them. The server returns the first `min(40, unresolvedCandidateCount)` entries in `unresolvedCandidates`. Direct candidates precede unlinked workspace candidates. Any positive count requires `partial` status.
-- `truncatedByFieldLimit` is a boolean. It is true only when the server omits a field because it already returned 500 nodes across the tree. This requires `partial` status and `fieldCount` of 500. A tree with exactly 500 nodes and no omitted fields has a false flag. The requested depth has its own flag, `truncatedByDepth`.
+A `complete` or `unsupported` result has an empty cause list and zero candidates. A `partial` result has one or more causes. Each cause has a distinct `kind` and a nonempty `affects` array of distinct categories. The union of those arrays equals the set of partial categories before project filtering.
 
-A `complete` or `unsupported` result has a count of zero and a false field limit flag. A partial result can also have these values if another condition limits the analysis.
+- Field usage categories are `producer`, `reader` and `existence_check`. A producer with uncertain field presence can also affect readers and checks.
+- Struct shape categories are `produced` and `consumed`. Both reads and existence checks affect consumption.
 
-Serena checks the array length before filtering paths. It subtracts this length from the total to calculate how many candidates the server omitted. It reports local exclusions separately. The summary shows the unresolved total and identifies field limit truncation. The `reason` explains incomplete coverage. It may quote only candidates in the returned sample. It does not encode an omission count. A file that occurs only in omitted candidates has no source record.
+| Cause kind | Meaning | Categories |
+| --- | --- | --- |
+| `unresolved_candidates` | The total unresolved count is positive. | All affected categories before sampling |
+| `workspace_discovery` | The workspace scan was incomplete. This can occur with no failed or skipped files. | All |
+| `failed_files` | At least one workspace file failed to index. | All |
+| `skipped_files` | The indexer skipped at least one file. | All |
+| `release_unavailable` | MATLAB release information was unavailable for import resolution. | All |
+| `field_limit` | The server omitted fields at the shape limit. | Both shape categories |
+| `analysis_limit` | Shape traversal or materialization reached an internal limit. | Affected shape categories |
+| `analysis_incomplete` | The server could not specialize a local helper. | Consumption |
+
+Compute these effects from the analysis before limiting examples. Do not place expressions, paths or raw discovery errors in the cause list. For example, a field usage query with incomplete workspace discovery and one dynamic read has the following coverage.
+
+```json
+{
+  "status": "partial",
+  "coverageCauses": [
+    {"kind": "workspace_discovery", "affects": ["producer", "reader", "existence_check"]},
+    {"kind": "unresolved_candidates", "affects": ["reader"]}
+  ],
+  "unresolvedCandidateCount": 1
+}
+```
+
+The server counts distinct unresolved candidates after merging and deduplication. Field usage returns all of them. Struct shape returns the first `min(40, unresolvedCandidateCount)` examples, with direct candidates before unlinked workspace candidates. A file that occurs only in omitted candidates has no source record.
+
+Serena checks the example count before filtering. It keeps all server causes and reports the unresolved total as the sum of omitted, filtered and retained candidates. Excluding a known occurrence increments `filtered_occurrence_count` separately and makes the affected category and the overall result partial. A filtered query returns an unsupported result. Only admitted examples may appear in the answer.
+
+The detailed JSON reports `coverage_causes`, `unresolved_candidate_count`, `unresolved_candidates_omitted`, `unresolved_candidates_filtered`, `unresolved_candidates_retained` and `filtered_occurrence_count`. Each cause includes its affected categories. The complete rendered answer, including any warning, must fit `max_answer_chars`. A warning requires at least eight characters. Short answers give priority to status and counts.
+
+#### Struct shape limits
+
+`truncatedByFieldLimit` is true only when the server omits a field after returning 500 nodes across the tree. This requires a partial result, a `field_limit` cause and a `fieldCount` of 500. A tree with exactly 500 nodes and no omitted fields has a false flag. The requested depth has its own flag, `truncatedByDepth`.
 
 #### Struct shape site contexts
 
@@ -277,9 +309,9 @@ Before writing, Serena reserves the affected paths and rejects conflicts with op
 
 ## Paired Release Verification
 
-Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 16 in `tests/fixtures/matlab-source-revision-v16.json` and `tests/fixtures/matlab-navigation-v16.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
+Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 17 in `tests/fixtures/matlab-source-revision-v17.json` and `tests/fixtures/matlab-navigation-v17.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 48 cases to pass with zero skips.
+The gate requires all 56 cases to pass with zero skips.
 
 1. Built-bundle stdio protocol handshake, routing, and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
 2. Real TypeScript catalog producer to Python adapter consumer contract (`test_runtime_matlab_real_catalog_producer_through_python_adapter`).
@@ -308,5 +340,6 @@ The gate requires all 48 cases to pass with zero skips.
 37. Grouped reference sites retain physical owners, snippet order and kind filters (`test_runtime_matlab_reference_files`).
 38-43. Struct shape coverage checks the unresolved candidate count at 39, 40, 41 and 80 candidates and the field limit at 500 and 501 nodes (`test_runtime_matlab_struct_shape_coverage`).
 44-48. Struct shape sites retain exact UTF-16 ranges at the 500-field limit and when one field is omitted. Detailed answers retain 420 distinct assignments at the default character limit and 500 at a larger limit. A filtered helper leaves only admitted contexts (`test_runtime_matlab_struct_shape_sites`).
+49-56. Field usage and struct shape distinguish an excluded dynamic candidate from an excluded known reader. Each method preserves partial workspace discovery and unavailable release information at the tested answer limits (`test_runtime_matlab_field_coverage`).
 
 Release or roll back the two builds together. There is no compatibility mode.

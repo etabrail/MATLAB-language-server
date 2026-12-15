@@ -41,6 +41,47 @@ describe('FieldPathProvider (Wave 9a)', () => {
         })
     }
 
+    it('keeps independent workspace causes separate from a dynamic read in both analyses', async () => {
+        const h = createFieldAnalysisProviderHarness({
+            envInfo: null,
+            wsState: {
+                state: 'partial',
+                error: 'Skipped symbolic link /repo/link.m during MATLAB workspace discovery',
+                failedFiles: [toCanonicalFileUri('/repo/broken.m')],
+                skippedFiles: [toCanonicalFileUri('/repo/large.m')]
+            }
+        })
+        const uri = h.addFile('/repo/main.m', 'function out = main(k)\ns = struct();\ns.value = 3;\nout = s.value;\nv = s.(k);\nend')
+        const usages = await h.provider.handleFieldPathUsagesWithStatusRequest({
+            target: h.target(uri, 3, 8)
+        }, h.documentManager)
+        const shape = await h.provider.handleStructShapeWithStatusRequest({
+            target: h.target(uri, 3, 6), maxDepth: 4
+        }, h.documentManager)
+
+        for (const result of [usages, shape]) {
+            assert.strictEqual(result.status, 'partial')
+            assert.strictEqual(result.unresolvedCandidateCount, 1)
+            assert.strictEqual(result.unresolvedCandidates[0].category, 'reader')
+            assert.strictEqual('reason' in result, false)
+            assert.strictEqual('unsupportedReason' in result, false)
+            assert.doesNotMatch(JSON.stringify(result), /link\.m/)
+            const isShape = 'fields' in result
+            const affects = isShape ? ['produced', 'consumed'] : ['producer', 'reader', 'existence_check']
+            const expected = ['failed_files', 'skipped_files', 'workspace_discovery', 'release_unavailable']
+                .map(kind => ({ kind, affects }))
+            expected.push({ kind: 'unresolved_candidates', affects: [isShape ? 'consumed' : 'reader'] })
+            assert.strictEqual(result.coverageCauses.length, expected.length)
+            assert.deepStrictEqual(new Set([...result.coverageCauses]), new Set(expected))
+        }
+        for (const category of [usages.producers, usages.readers, usages.existenceChecks]) {
+            assert.strictEqual(category.status, 'partial')
+            assert.strictEqual('reasons' in category, false)
+        }
+        assert.strictEqual(shape.producedStatus, 'partial')
+        assert.strictEqual(shape.consumedStatus, 'partial')
+    })
+
     it('includes sources referenced only by unresolved candidates after applying the shape cap', async () => {
         const h = createFieldAnalysisProviderHarness()
         const uri = h.addFile('/repo/main.m', 'function out = main()\ns = struct();\ns.value = 3;\nout = s.value;\nend')
@@ -59,6 +100,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         assert.strictEqual(shape.unresolvedCandidates.length, 40)
         for (const result of [usage, shape]) {
             assert.strictEqual(result.status, 'partial')
+            assert.strictEqual(result.unresolvedCandidateCount, 41)
             assert.deepStrictEqual(result.sources, [
                 target.source,
                 ...result.unresolvedCandidates.map(c => ({
@@ -130,6 +172,13 @@ describe('FieldPathProvider (Wave 9a)', () => {
         )
         assert.strictEqual(r2.status, 'unsupported')
         assert.deepStrictEqual(r2.sources, [])
+        assert.match(r2.unsupportedReason ?? '', /indexWorkspace/)
+        assert.strictEqual('reason' in r2, false)
+        assert.deepStrictEqual(r2.coverageCauses, [])
+        assert.strictEqual(r2.unresolvedCandidateCount, 0)
+        for (const category of [r2.producers, r2.readers, r2.existenceChecks]) {
+            assert.deepStrictEqual(category, { status: 'unsupported', items: [] })
+        }
         sinon.restore()
 
         const h3 = createFieldAnalysisProviderHarness({ wsState: { state: 'idle' } })
@@ -214,7 +263,11 @@ describe('FieldPathProvider (Wave 9a)', () => {
         assert.strictEqual(rDisc.producers.status, 'partial')
         assert.strictEqual(rDisc.readers.status, 'partial')
         assert.strictEqual(rDisc.existenceChecks.status, 'partial')
-        assert.ok((rDisc.reason ?? '').includes('Directory scan permission denied'), rDisc.reason)
+        assert.deepStrictEqual(rDisc.coverageCauses, [
+            { kind: 'workspace_discovery', affects: ['producer', 'reader', 'existence_check'] }
+        ])
+        assert.strictEqual(rDisc.unresolvedCandidateCount, 0)
+        assert.doesNotMatch(JSON.stringify(rDisc), /Directory scan permission denied/)
         sinon.restore()
 
         // #19: Rebuilds workspace roots inside each retry attempt when workspace folders change between attempts
@@ -233,6 +286,9 @@ describe('FieldPathProvider (Wave 9a)', () => {
             hRetry.documentManager
         )
         assert.strictEqual(rRetry.status, 'complete')
+        assert.deepStrictEqual(rRetry.coverageCauses, [])
+        assert.strictEqual(rRetry.unresolvedCandidateCount, 0)
+        assert.strictEqual('unsupportedReason' in rRetry, false)
         assert.strictEqual(hRetry.getWorkspaceFolderCallCount(), 2, 'getWorkspaceFolderUris must be called on each retry attempt')
         assert.ok(hRetry.getPathEpochCallCount() >= 2)
     })

@@ -57,6 +57,8 @@ export interface FieldAnalysisScriptedRevision {
 export interface FieldAnalysisStdioFixture {
     readonly workspaceRootUri: string
     readonly indexWorkspace: boolean
+    readonly discoveryError?: string
+    readonly releaseAvailable?: boolean
     readonly consumer: {
         readonly uri: string
         readonly source: string
@@ -179,7 +181,8 @@ export function startFieldAnalysisStdioHarness (options: FieldAnalysisStdioHarne
 
     const workspaceRootUri = toCanonicalFileUri(fixture.workspaceRootUri)
     const wsState: WorkspaceIndexState = {
-        state: 'complete',
+        state: fixture.discoveryError == null ? 'complete' : 'partial',
+        error: fixture.discoveryError,
         epoch: 1,
         mutationEpoch: 1,
         eligibleFileKeys,
@@ -283,7 +286,7 @@ export function startFieldAnalysisStdioHarness (options: FieldAnalysisStdioHarne
     } as unknown as PathResolver
 
     const renameEnvProvider: FieldPathReleaseEnvironmentProvider = {
-        getEnvironmentInfo: async () => makeDefaultRenameEnvironmentInfo()
+        getEnvironmentInfo: async () => fixture.releaseAvailable === false ? null : makeDefaultRenameEnvironmentInfo()
     }
 
     const provider = createTestFieldProvider({

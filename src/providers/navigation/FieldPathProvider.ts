@@ -199,14 +199,10 @@ class FieldPathProvider {
                 }
             }
 
-            let discoveryError: string | undefined
-            if (wsState.state === 'partial') {
-                if (wsState.error != null) {
-                    discoveryError = wsState.error
-                } else if (eligible.failedFiles.length === 0 && eligible.skippedFiles.length === 0) {
-                    discoveryError = 'Workspace discovery completed with partial results.'
-                }
-            }
+            const workspaceDiscoveryIncomplete = wsState.state === 'partial' &&
+                (wsState.error == null
+                    ? eligible.failedFiles.length === 0 && eligible.skippedFiles.length === 0
+                    : wsState.error.length > 0)
 
             return await execute({
                 targetUri: canonicalUri,
@@ -214,7 +210,7 @@ class FieldPathProvider {
                 eligibleKeys: eligible.keysToIndex,
                 failedFiles: eligible.failedFiles,
                 skippedFiles: eligible.skippedFiles,
-                discoveryError,
+                workspaceDiscoveryIncomplete,
                 missingReleaseEnv,
                 deps: {
                     fileInfoIndex: this.deps.fileInfoIndex,
