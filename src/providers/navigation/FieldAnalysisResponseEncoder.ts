@@ -6,9 +6,6 @@ import type { FieldPathUnresolvedCandidate, UsageDimension } from '../../indexin
 import type { FieldCoverageResult, ShapeDimension } from '../../indexing/FieldCoverage'
 import type {
     FieldAnalysis,
-    FieldMatchRole,
-    FieldOccurrence,
-    FieldPathOccurrence,
     FieldPathUsageAnalysis,
     FieldSourceCounts,
     SelectedField,
@@ -17,6 +14,7 @@ import type {
     StructShapeSites,
     UnsupportedFieldAnalysis
 } from '../../indexing/FieldPathEngine'
+import type { FieldMatchRole, FieldOccurrence, FieldPathOccurrence } from '../../indexing/FieldOccurrences'
 import { canonicalFileKey } from '../../utils/CanonicalUriUtils'
 
 type SourceReference<T> = Omit<T, 'uri'> & { readonly sourceId: number }

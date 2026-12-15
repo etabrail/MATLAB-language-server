@@ -586,6 +586,36 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         assert.strictEqual(res.coverageCauses.some(cause => cause.affects.includes('existence_check')), true)
     })
 
+    it('distinguishes match roles for usages and conditional reads for shapes at one helper call', async () => {
+        const ws = makeWorkspace()
+        const src = [
+            'function cfg = demo(flag)',
+            'cfg = struct(\'value\', struct(\'part\', 1));',
+            'y = readKey(cfg, \'value\', flag);',
+            'end',
+            'function y = readKey(s, key, flag)',
+            'y = s.(key);',
+            'if flag',
+            '    y = s.(key);',
+            'end',
+            'z = s.value.part;',
+            'end'
+        ].join('\n')
+        const uri = ws.addFile('/repo/demo.m', src)
+
+        const usage = await ws.query(uri, findPos(src, 'value', 1))
+        const reads = usage.readers.filter(site => site.syntaxKind === 'helper_read')
+        assert.deepStrictEqual(reads.map(site => [site.matchRole, site.conditional]), [
+            ['exact', false],
+            ['descendant_access', false]
+        ])
+
+        const shape = await ws.queryShape(uri, findPos(src, 'cfg', 0))
+        const sites = shape.fields.value.readers
+        assert.deepStrictEqual(sites.map(site => site.conditional), [false, true])
+        assert.deepStrictEqual(sites.map(site => site.range), reads.map(site => site.range))
+    })
+
     it('specializes 1-level literal-key helpers (getField & copyConfiguredKnobs -> copyKnobs)', async () => {
         const jammerSrc = [
             'function y = generateJammerBatch(jammerCfg)',

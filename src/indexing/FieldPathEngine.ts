@@ -4,6 +4,7 @@ import { Position, Range } from 'vscode-languageserver'
 import { buildCommittedSource, matchesIndexedFile, SymbolSourceRecord } from './CommittedSource'
 import { FieldCandidates, FieldPathUnresolvedCandidate, FieldPathUnresolvedKind, UsageDimension } from './FieldCandidates'
 import { FieldCoverage, FieldCoverageResult, ShapeDimension, WorkspaceCoverage } from './FieldCoverage'
+import { FieldMatchRole, FieldOccurrence, FieldOccurrences, FieldOccurrenceSyntaxKind, FieldPathOccurrence } from './FieldOccurrences'
 import FileInfoIndex from './FileInfoIndex'
 import { ExternalClassMetadataProvider } from './ClassHierarchyIndex'
 import PathResolver from '../providers/navigation/PathResolver'
@@ -36,39 +37,6 @@ import { isPositionWithinRange } from '../utils/PositionUtils'
 // ============================================================================
 // Public Response & Engine Types
 // ============================================================================
-
-export type FieldOccurrenceSyntaxKind =
-    | 'dotted_write'
-    | 'struct_literal'
-    | 'setfield_literal'
-    | 'dotted_read'
-    | 'getfield_literal'
-    | 'isfield_literal'
-    | 'helper_read'
-    | 'helper_existence_check'
-    | 'helper_write'
-
-export type FieldMatchRole =
-    | 'exact'
-    | 'ancestor_write'
-    | 'descendant_write'
-    | 'ancestor_access'
-    | 'descendant_access'
-
-export interface FieldOccurrence {
-    readonly uri: string
-    readonly range: Range
-    readonly expression: string
-    readonly enclosingScope: string
-    readonly syntaxKind: FieldOccurrenceSyntaxKind
-    readonly conditional: boolean
-    readonly viaHelper?: string
-}
-
-export interface FieldPathOccurrence extends FieldOccurrence {
-    readonly matchRole: FieldMatchRole
-    readonly originLabel?: string
-}
 
 export interface UnsupportedFieldAnalysis {
     readonly outcome: 'unsupported'
@@ -5990,24 +5958,11 @@ export async function findFieldPathUsages (
     const selectedVersions = selected.versions
     const selectedPath = selected.path
 
-    const producerItems: FieldPathOccurrence[] = []
-    const readerItems: FieldPathOccurrence[] = []
-    const existenceItems: FieldPathOccurrence[] = []
+    const producerItems = new FieldOccurrences('usage')
+    const readerItems = new FieldOccurrences('usage')
+    const existenceItems = new FieldOccurrences('usage')
     const candidates = new FieldCandidates()
     const originLabels = new Set<string>()
-
-    const addOccurrence = (list: FieldPathOccurrence[], occ: FieldPathOccurrence): void => {
-        const dup = list.some(o =>
-            o.uri === occ.uri &&
-            o.syntaxKind === occ.syntaxKind &&
-            o.matchRole === occ.matchRole &&
-            o.range.start.line === occ.range.start.line &&
-            o.range.start.character === occ.range.start.character
-        )
-        if (!dup) {
-            list.push(occ)
-        }
-    }
 
     // (a) Backward def-use cone for producers
     const backwardVisited = new Set<string>()
@@ -6071,7 +6026,7 @@ export async function findFieldPathUsages (
                     originLabels.add(node.label)
                     if (path.length === 0) {
                         for (const fw of node.fieldWrites.values()) {
-                            addOccurrence(producerItems, { ...fw, matchRole: 'descendant_write' })
+                            producerItems.add({ ...fw, matchRole: 'descendant_write' })
                         }
                         return
                     }
@@ -6080,13 +6035,13 @@ export async function findFieldPathUsages (
                     const childVs = node.fields.get(head)
                     if (fw != null) {
                         if (path.length === 1) {
-                            addOccurrence(producerItems, { ...fw, matchRole: 'exact' })
+                            producerItems.add({ ...fw, matchRole: 'exact' })
                         } else if (childVs != null && childVs.size > 0) {
                             for (const c of childVs) {
                                 walkBackwardProducers(c, path.slice(1))
                             }
                         } else {
-                            addOccurrence(producerItems, { ...fw, matchRole: 'ancestor_write' })
+                            producerItems.add({ ...fw, matchRole: 'ancestor_write' })
                         }
                     }
                     break
@@ -6094,7 +6049,7 @@ export async function findFieldPathUsages (
                 case 'write': {
                     if (pathsEqual(node.path, path)) {
                         originLabels.add(node.occurrence.originLabel ?? node.occurrence.enclosingScope)
-                        addOccurrence(producerItems, { ...node.occurrence, matchRole: 'exact' })
+                        producerItems.add({ ...node.occurrence, matchRole: 'exact' })
                         // STOP: exact write completely defines this path!
                         return
                     }
@@ -6106,13 +6061,13 @@ export async function findFieldPathUsages (
                                 walkBackwardProducers(r, rem)
                             }
                         } else {
-                            addOccurrence(producerItems, { ...node.occurrence, matchRole: 'ancestor_write' })
+                            producerItems.add({ ...node.occurrence, matchRole: 'ancestor_write' })
                         }
                         return
                     }
                     if (isPathPrefix(path, node.path)) {
                     // Querying an intermediate struct: descendant write contributes descendant_write AND continue into prev
-                        addOccurrence(producerItems, { ...node.occurrence, matchRole: 'descendant_write' })
+                        producerItems.add({ ...node.occurrence, matchRole: 'descendant_write' })
                         for (const p of node.prev) {
                             walkBackwardProducers(p, path)
                         }
@@ -6986,9 +6941,9 @@ export async function findFieldPathUsages (
         if (matchedRole != null) {
             const occ: FieldPathOccurrence = { ...acc.occurrence, matchRole: matchedRole }
             if (acc.role === 'reader') {
-                addOccurrence(readerItems, occ)
+                readerItems.add(occ)
             } else {
-                addOccurrence(existenceItems, occ)
+                existenceItems.add(occ)
             }
         }
     }
@@ -7023,8 +6978,8 @@ export async function findFieldPathUsages (
 
     candidates.addAll(workspaceCandidates)
 
-    const sortOccurrences = (items: FieldPathOccurrence[]): FieldPathOccurrence[] => {
-        return [...items].sort((a, b) => {
+    const sortOccurrences = (items: FieldOccurrences): FieldPathOccurrence[] => {
+        return [...items.values()].sort((a, b) => {
             const uriCmp = a.uri.localeCompare(b.uri)
             if (uriCmp !== 0) {
                 return uriCmp
@@ -7319,23 +7274,10 @@ interface ConsumedFieldAcc {
     consumed: StructFieldConsumption
     hasExistenceCheck: boolean
     truncatedByDepth: boolean
-    readonly readers: FieldPathOccurrence[]
-    readonly existenceChecks: FieldPathOccurrence[]
+    readonly readers: FieldOccurrences
+    readonly existenceChecks: FieldOccurrences
     readonly children: Map<string, ConsumedFieldAcc>
     hasUnresolved: boolean
-}
-
-function dedupPushOccurrence (list: FieldPathOccurrence[], occ: FieldPathOccurrence): void {
-    const dup = list.some(o =>
-        o.uri === occ.uri &&
-        o.syntaxKind === occ.syntaxKind &&
-        o.conditional === occ.conditional &&
-        o.range.start.line === occ.range.start.line &&
-        o.range.start.character === occ.range.start.character
-    )
-    if (!dup) {
-        list.push(occ)
-    }
 }
 
 function shallowCopyProducedFieldAcc (src: ProducedFieldAcc, budget: MaterializationBudget): ProducedFieldAcc {
@@ -7462,7 +7404,7 @@ function joinProducedFieldMaps (
             maps.length > 0 &&
             presentCount === maps.length &&
             maps.every(m => m.get(k)?.presence === 'always')
-        const sites: FieldPathOccurrence[] = []
+        const sites = new FieldOccurrences('shape')
         let analysisLimited = false
         const unresolved = new FieldCandidates()
         let truncatedByDepth = false
@@ -7475,9 +7417,7 @@ function joinProducedFieldMaps (
                 childHasAbsent = true
                 continue
             }
-            for (const s of f.sites) {
-                dedupPushOccurrence(sites, s)
-            }
+            sites.addAll(f.sites)
             if (f.analysisLimited) analysisLimited = true
             unresolved.addAll(f.unresolved)
             if (f.truncatedByDepth) {
@@ -7492,7 +7432,7 @@ function joinProducedFieldMaps (
         const joinedChildren = joinProducedFieldMaps(childMaps, childHasAbsent, budget)
         out.set(k, {
             presence: alwaysPresent ? 'always' : 'conditional',
-            sites,
+            sites: [...sites.values()],
             children: joinedChildren,
             truncatedByDepth,
             analysisLimited,
@@ -7548,16 +7488,20 @@ const NO_SHAPE_SITES: readonly FieldOccurrence[] = []
 function partitionShapeSites (
     siteMode: StructShapeSiteMode,
     producers: readonly FieldOccurrence[],
-    readers: readonly FieldOccurrence[],
-    existenceChecks: readonly FieldOccurrence[]
+    readers: Iterable<FieldOccurrence>,
+    existenceChecks: Iterable<FieldOccurrence>
 ): Pick<AnalyzedShapeNode, 'producers' | 'readers' | 'existenceChecks' | 'omittedBySource'> {
     const omitted = new Map<string, ShapeCounts>()
     const groups = { producers, readers, existenceChecks }
     const sample = (role: keyof typeof groups, limit: number): readonly FieldOccurrence[] => {
-        const cap = siteMode === 'sampled' ? limit : 0
-        const sites = cap === 0 ? groups[role] : [...groups[role]].sort(compareShapeSites)
-        for (let i = cap; i < sites.length; i++) {
-            const { uri } = sites[i]
+        const selected: FieldOccurrence[] | undefined = siteMode === 'sampled' ? [] : undefined
+        const sites = selected == null ? groups[role] : [...groups[role]].sort(compareShapeSites)
+        for (const site of sites) {
+            if (selected != null && selected.length < limit) {
+                selected.push(site)
+                continue
+            }
+            const { uri } = site
             const key = canonicalFileKey(uri)
             let row = omitted.get(key)
             if (row == null) {
@@ -7566,7 +7510,7 @@ function partitionShapeSites (
             }
             row[role]++
         }
-        return cap === 0 ? NO_SHAPE_SITES : sites.slice(0, cap)
+        return selected ?? NO_SHAPE_SITES
     }
     const sites = {
         producers: sample('producers', 3),
@@ -8309,8 +8253,8 @@ export async function describeStructShape (
                     consumed: 'never',
                     hasExistenceCheck: false,
                     truncatedByDepth: false,
-                    readers: [],
-                    existenceChecks: [],
+                    readers: new FieldOccurrences('shape'),
+                    existenceChecks: new FieldOccurrences('shape'),
                     children: new Map(),
                     hasUnresolved: false
                 }
@@ -8372,9 +8316,9 @@ export async function describeStructShape (
                     }
                     if (acc.role === 'existence_check') {
                         targetNode.hasExistenceCheck = true
-                        dedupPushOccurrence(targetNode.existenceChecks, acc.occurrence)
+                        targetNode.existenceChecks.add(acc.occurrence)
                     } else {
-                        dedupPushOccurrence(targetNode.readers, acc.occurrence)
+                        targetNode.readers.add(acc.occurrence)
                     }
                 }
             }
@@ -8962,10 +8906,9 @@ export async function describeStructShape (
                                 if (!chargeMaterialization(materializationBudget, 1)) {
                                     break
                                 }
-                                const sites: FieldPathOccurrence[] = []
-                                for (const s of [...primary.sites, ...fallback.sites]) {
-                                    dedupPushOccurrence(sites, s)
-                                }
+                                const sites = new FieldOccurrences('shape')
+                                sites.addAll(primary.sites)
+                                sites.addAll(fallback.sites)
                                 const unresolved = primary.unresolved.clone()
                                 unresolved.addAll(fallback.unresolved)
                                 if (primaryTainted) {
@@ -8974,7 +8917,7 @@ export async function describeStructShape (
                                 const children = joinProducedFieldMaps([primary.children, fallback.children], primaryTainted, materializationBudget)
                                 merged.fields.set(k, {
                                     presence: (primary.presence === 'always' || fallback.presence === 'always') ? 'always' : 'conditional',
-                                    sites,
+                                    sites: [...sites.values()],
                                     children,
                                     truncatedByDepth: primary.truncatedByDepth || fallback.truncatedByDepth,
                                     analysisLimited: primary.analysisLimited || fallback.analysisLimited || primaryTree.analysisLimited,
@@ -9208,8 +9151,8 @@ export async function describeStructShape (
             const nodeTruncated = pf?.truncatedByDepth === true || cf?.truncatedByDepth === true
 
             const rawProducers = produced === 'never' ? [] : (pf?.sites ?? [])
-            const rawReaders = consumed === 'never' ? [] : (cf?.readers ?? [])
-            const rawChecks = !hasExistenceCheck ? [] : (cf?.existenceChecks ?? [])
+            const rawReaders = consumed === 'never' ? [] : (cf?.readers.values() ?? [])
+            const rawChecks = !hasExistenceCheck ? [] : (cf?.existenceChecks.values() ?? [])
 
             const nodeHasProducedPartial = pf != null && (pf.analysisLimited || pf.unresolved.size > 0)
             const nodeHasConsumedPartial = cf?.hasUnresolved === true
