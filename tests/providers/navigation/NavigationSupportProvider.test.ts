@@ -621,5 +621,54 @@ describe('NavigationSupportProvider', () => {
             assert.strictEqual(missingEnvRefs.status, 'partial')
             assert.match(missingEnvRefs.reason ?? '', /release/i)
         })
+
+        it('parses matlab/resolveOutgoingCalls before acquiring MATLAB and forwards onAttempt', async () => {
+            const getConnStub = matlabLifecycleManager.getMatlabConnection as sinon.SinonStub
+            getConnStub.resetHistory()
+            getConnStub.resolves(null)
+
+            await assert.rejects(
+                async () => await provider.handleResolveOutgoingCallsRequest(
+                    { textDocument: { uri: URI }, position: { line: 0, character: 0 } },
+                    documentManager
+                ),
+                (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InvalidParams
+            )
+            assert.strictEqual(getConnStub.called, false, 'Must validate params before acquiring MATLAB')
+
+            getConnStub.resolves({} as MatlabConnection)
+            const scriptUri = toCanonicalFileUri('/script_only.m')
+            const scriptText = 'x = 1;\n'
+            commitNavigationFixtureSource(fileInfoIndex, {
+                uri: scriptUri,
+                rawSource: scriptText,
+                codeInfo: createCodeInfo(),
+                lifecycleState: 'open',
+                openVersion: 1
+            })
+            const scriptDoc = TextDocument.create(scriptUri, 'matlab', 1, scriptText)
+            ;(documentManager.get as sinon.SinonStub).returns(scriptDoc)
+            ;(documentManager.all as sinon.SinonStub).returns([scriptDoc])
+
+            let attempts = 0
+            const res = await provider.handleResolveOutgoingCallsRequest(
+                {
+                    target: {
+                        kind: 'script',
+                        source: {
+                            uri: scriptUri,
+                            lifecycleState: 'open',
+                            openVersion: 1,
+                            textUtf8Sha256: sha256Hex(scriptText)
+                        }
+                    }
+                },
+                documentManager,
+                { onAttempt: () => { attempts += 1 } }
+            )
+            assert.strictEqual(attempts, 1)
+            assert.strictEqual(res.status, 'complete')
+            assert.strictEqual(res.callerKind, 'script')
+        })
     })
 })

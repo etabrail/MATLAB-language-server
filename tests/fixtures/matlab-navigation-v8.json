@@ -1,5 +1,5 @@
 {
-  "protocolVersion": 7,
+  "protocolVersion": 8,
   "fixtures": {
     "basic_function": {
       "callee": {
@@ -412,6 +412,195 @@
           5,
           21
         ]
+      }
+    },
+    "outgoing_scripts": {
+      "variants": {
+        "first_column": {
+          "relativePath": "setup.m",
+          "source": "x = 1;\n",
+          "sha256": "9a02156356e959f9b05a03bc691270d7ea11311ddf83b30b8757d3e212b18973",
+          "expectedStatus": "complete",
+          "expectedTargetKind": "script",
+          "expectedEdgeKind": "dynamic_literal_call"
+        },
+        "one_space": {
+          "relativePath": "setup.m",
+          "source": " x = 1;\n",
+          "sha256": "133a6521c0747592f77cacb134a32f8789f514652db3dcea9526de6390d00aab",
+          "expectedStatus": "complete",
+          "expectedTargetKind": "script",
+          "expectedEdgeKind": "dynamic_literal_call"
+        },
+        "comment": {
+          "relativePath": "setup.m",
+          "source": "% setup\nx = 1;\n",
+          "sha256": "aac8d64dbdfd77d255526399890ad8801b66fe506dab80d0bd61f5ee3b245109",
+          "expectedStatus": "complete",
+          "expectedTargetKind": "script",
+          "expectedEdgeKind": "dynamic_literal_call"
+        }
+      },
+      "callers": {
+        "bare_name": {
+          "relativePath": "caller.m",
+          "source": "run setup\n",
+          "sha256": "fbb6d54c44e08cc1e5f0433bdc67d223daf1abc119ef8f4e48ceab11bc530b39",
+          "expectedRange": [
+            0,
+            0,
+            0,
+            9
+          ],
+          "expectedStatus": "complete"
+        },
+        "relative_name": {
+          "relativePath": "caller.m",
+          "source": "run('setup.m')\n",
+          "sha256": "57f30260cf2c371daebb5bddf38fce1b26e8315cb0dfb39721d5efb3ab5e7f51",
+          "expectedRange": [
+            0,
+            0,
+            0,
+            14
+          ],
+          "expectedStatus": "complete"
+        },
+        "subfolder_name": {
+          "relativePath": "caller.m",
+          "source": "run('sub/setup.m')\n",
+          "sha256": "4c210ee9c404dec9129c8c8157662b2a0d2e4b2d027c0919dac3d70d3776fcdd",
+          "expectedRange": [
+            0,
+            0,
+            0,
+            18
+          ],
+          "expectedStatus": "complete"
+        },
+        "missing_absolute": {
+          "relativePath": "caller.m",
+          "callTemplate": "run('{MISSING_ABS}')\n",
+          "expectedStatus": "partial",
+          "expectedIssue": "not_found"
+        }
+      }
+    },
+    "outgoing_sites": {
+      "dbToPower": {
+        "relativePath": "+aa/dbToPower.m",
+        "package": "aa",
+        "source": "function p = dbToPower(x)\np = 10 .^ (x ./ 10);\nend\n",
+        "sha256": "21ea2f4b909d43703aecb110829f13d37103f0765e259b8121c915abd4cf89e8"
+      },
+      "mainFn": {
+        "relativePath": "mainFn.m",
+        "source": "function y = mainFn(a)\n    p1 = aa.dbToPower(a);\n    p2 = aa.dbToPower(a + 1);\n    y = localHelper(p1 + p2);\n    fn = @localHelper;\n    z = nestedHelper(y);\n    g = @(t) localHelper(t);\n    function r = nestedHelper(v)\n        r = zeros(1, v);\n    end\nend\nfunction out = localHelper(x)\n    out = x;\nend\n",
+        "sha256": "5f2ad81451153e19e5542cba432a7f38fabf9a15355c517144d5286f07fceb20",
+        "expectedLocalHelperSites": [
+          {
+            "line": 3,
+            "edgeKind": "direct_call"
+          },
+          {
+            "line": 4,
+            "edgeKind": "function_handle"
+          },
+          {
+            "line": 6,
+            "edgeKind": "direct_call"
+          }
+        ]
+      },
+      "helper": {
+        "relativePath": "helper.m",
+        "source": "function z = helper(a)\n    z = a + 1;\nend\n",
+        "sha256": "575201e0c0e0d5afdd12dad8379a07b98a69c4d57b73a205e8eb3bcb61d78e1c"
+      },
+      "nonBmpCaller": {
+        "relativePath": "nonBmpCaller.m",
+        "source": "function y = nonBmpCaller(x)\n    s = '🚀'; y = helper(x);\nend\n",
+        "sha256": "7b84745ff3699de0b59a7a1626b8a94d26a261eb22b75f20cd8ffb2f7ca88864",
+        "expectedHelperRange": [
+          1,
+          18,
+          1,
+          24
+        ]
+      },
+      "bomCrlfScript": {
+        "relativePath": "bomCrlfScript.m",
+        "rawBytesBase64": "77u/eSA9IGhlbHBlcigxKTsNCg==",
+        "rawByteSha256": "2b7a40b06c46feee76dd3174f8dde065407f14b127cc05372a8134a01afccb0d",
+        "expectedHelperRange": [
+          0,
+          4,
+          0,
+          10
+        ]
+      },
+      "builtinPartial": {
+        "relativePath": "checkBuiltins.m",
+        "source": "function y = checkBuiltins(x)\n    if nargin < 1\n        y = missingFn(x);\n    end\nend\n",
+        "sha256": "290c51e0606d23ba95bac2d54a6d73fe5bd73bf107ca04c8cb6b396c98959696",
+        "expectedStatus": "partial",
+        "expectedBuiltin": "nargin",
+        "expectedMissing": "missingFn"
+      },
+      "protoClassdef": {
+        "relativePath": "@ProtoCls/ProtoCls.m",
+        "source": "classdef ProtoCls\n    methods\n        y = compute(obj, x)\n    end\nend\n",
+        "sha256": "f380fbfb9e42cd570a08b4aa3500d3c4dfbada853396771ba2fc45e5ab741834"
+      },
+      "protoBody": {
+        "relativePath": "@ProtoCls/compute.m",
+        "source": "function y = compute(obj, x)\n    y = helper(x);\nend\n",
+        "sha256": "cb5f528eef6b618c14c1b6991bc244d329f19f000bb5e8674f1c4cfb41bd5008",
+        "expectedHelperRange": [
+          1,
+          8,
+          1,
+          14
+        ]
+      },
+      "unsupportedClass": {
+        "relativePath": "UnsupportedCls.m",
+        "source": "classdef UnsupportedCls\n    properties\n        p\n    end\nend\n",
+        "sha256": "72da12e2cac628387dbafb82878c679c2d861c8ff2d3761cca6c382ffe4b353d"
+      }
+    },
+    "outgoing_races": {
+      "callerBefore": {
+        "relativePath": "raceCaller.m",
+        "source": "function y = origFn(x)\n    y = helper(x);\nend\n",
+        "sha256": "56f5908fb90bae9e15e9ebcde057166a3a47c4e794bde5a10268b517f99ebb64",
+        "selectorName": "origFn"
+      },
+      "callerAfter": {
+        "relativePath": "raceCaller.m",
+        "source": "function y = replacedFn(x)\n    y = helper(x);\nend\n",
+        "sha256": "9f6d4658d52e2297c53bbcb0a466d9389fdcf56ec2b220402b3763c32766e785",
+        "selectorName": "replacedFn"
+      },
+      "helperV1": {
+        "relativePath": "helper.m",
+        "source": "function z = helper(a)\n    z = a + 1;\nend\n",
+        "sha256": "575201e0c0e0d5afdd12dad8379a07b98a69c4d57b73a205e8eb3bcb61d78e1c"
+      },
+      "helperV2": {
+        "relativePath": "helper.m",
+        "source": "function z = helper(a)\n    z = a + 2;\nend\n",
+        "sha256": "6270df37dbbdcaa57e17e4e2595c102c800eb78095cd3f2c92fd239eec415016"
+      },
+      "scriptBefore": {
+        "relativePath": "raceScript.m",
+        "source": "run setup\n",
+        "sha256": "fbb6d54c44e08cc1e5f0433bdc67d223daf1abc119ef8f4e48ceab11bc530b39"
+      },
+      "scriptAfter": {
+        "relativePath": "raceScript.m",
+        "source": "run setup % edited\n",
+        "sha256": "456e94a50ac14dbee744304018c043564e1ee70c3d7cd6b327a826686d3880b2"
       }
     }
   }

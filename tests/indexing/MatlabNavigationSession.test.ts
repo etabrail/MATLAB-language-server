@@ -27,13 +27,15 @@ import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../src/lifecycle/PathSynchronizer'
 import NotificationService from '../../src/notifications/NotificationService'
 import DefinitionProvider from '../../src/providers/navigation/DefinitionProvider'
-import { DefinitionV6Params, ImplementationsV7Params, ReferencesV6Params } from '../../src/providers/navigation/MatlabNavigationProtocol'
+import { DefinitionV6Params, ImplementationsV7Params, OutgoingParams, ReferencesV6Params } from '../../src/providers/navigation/MatlabNavigationProtocol'
 import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
 import { RenameEnvironmentProvider } from '../../src/refactoring/MatlabRenameEnvironmentService'
-import { canonicalFileKey, isPathWithinFolder, toCanonicalFileUri } from '../../src/utils/CanonicalUriUtils'
+import { canonicalFileKey, isPathWithinFolder, toCanonicalFileUri, tryGetNormalizedFsPath } from '../../src/utils/CanonicalUriUtils'
 import {
     buildNavigationCodeInfo,
     commitNavigationFixtureSource,
+    loadNavigationV8Fixture,
+    makeRawIdentifier,
     sha256Hex
 } from '../helpers/navigationAnalysisTestSupport'
 
@@ -57,11 +59,15 @@ interface SessionHarness {
     openDocs: Map<string, TextDocument>
     diskFiles: Map<string, Buffer>
     pathMap: Map<string, string>
+    builtins: Set<string>
     externalMetadataMap: Map<string, ExternalClassMetadataResult>
     eligibleKeys: Set<string>
     session: MatlabNavigationSession
     bumpMutationEpoch: () => void
     setPathEpoch: (next: number) => void
+    invalidateResolverCache: () => void
+    setSynchronizedWorkingDirectory: (next: string | null) => void
+    setMatlabAvailable: (available: boolean) => void
     setEnsurePathReadyHook: (fn: ((callNum: number) => number | void) | null) => void
     setEnvHook: (fn: ((callNum: number) => void) | null) => void
     setSessionRevision: (next: string | null) => void
@@ -69,13 +75,14 @@ interface SessionHarness {
     setIndexHook: (fn: ((uri: string, callNum: number) => IndexSingleResult | void) | null) => void
     setMetadataHook: (fn: ((className: string, callNum: number) => ExternalClassMetadataResult | void) | null) => void
     getResolveCalls: () => number
+    getCheckBuiltinsCalls: () => number
     getIndexCalls: () => number
     getEnsurePathReadyCalls: () => number
     seedClosed: (uri: string, source: string | Buffer, opts?: { pkg?: string, classDefFolder?: string, isExternalClassMethod?: boolean, codeInfo?: CodeInfo, includeInEligible?: boolean }) => string
     seedOpen: (uri: string, source: string, version: number, opts?: { pkg?: string, classDefFolder?: string, isExternalClassMethod?: boolean, codeInfo?: CodeInfo, includeInEligible?: boolean }) => string
 }
 
-function createHarness (indexWorkspace = true): SessionHarness {
+function createHarness (indexWorkspace = true, workspaceRoot = 'file:///ws'): SessionHarness {
     sinon.stub(ConfigurationManager, 'getConfiguration').resolves(makeSettings(indexWorkspace))
     sinon.stub(NotificationService, 'sendNotification')
 
@@ -83,16 +90,21 @@ function createHarness (indexWorkspace = true): SessionHarness {
     const openDocs = new Map<string, TextDocument>()
     const diskFiles = new Map<string, Buffer>()
     const pathMap = new Map<string, string>()
+    const builtins = new Set<string>()
     const externalMetadataMap = new Map<string, ExternalClassMetadataResult>()
     const eligibleKeys = new Set<string>()
     const excludedKeys = new Set<string>()
     const fileOptsByKey = new Map<string, { pkg?: string, classDefFolder?: string, isExternalClassMethod?: boolean }>()
 
+    const workspaceRootUri = toCanonicalFileUri(workspaceRoot)
+    let synchronizedWorkingDirectory: string | null = tryGetNormalizedFsPath(workspaceRootUri)
+    let matlabAvailable = true
     let pathEpoch = 1
     let resolverCacheEpoch = 1
     let sessionRevision: string | null = '1:1'
     let workspaceMutationEpoch = 1
     let resolveCalls = 0
+    let checkBuiltinsCalls = 0
     let indexCalls = 0
     let ensurePathReadyCalls = 0
     let envCalls = 0
@@ -249,13 +261,13 @@ function createHarness (indexWorkspace = true): SessionHarness {
         awaitPendingMutations: async () => {},
         indexClassFolderSiblings: async () => {},
         getMutationEpoch: () => workspaceMutationEpoch,
-        getWorkspaceFolderUris: () => [toCanonicalFileUri('file:///ws')],
+        getWorkspaceFolderUris: () => [workspaceRootUri],
         isUriEligibleForWorkspace: (uri: string) => {
             const canonical = toCanonicalFileUri(uri)
             if (excludedKeys.has(canonicalFileKey(canonical))) {
                 return false
             }
-            return isPathWithinFolder(canonical, toCanonicalFileUri('file:///ws'))
+            return isPathWithinFolder(canonical, workspaceRootUri)
         }
     } as unknown as WorkspaceIndexer
 
@@ -268,12 +280,17 @@ function createHarness (indexWorkspace = true): SessionHarness {
             }
             return pathEpoch
         },
-        getPathEpoch: () => pathEpoch
+        getPathEpoch: () => pathEpoch,
+        getSynchronizedWorkingDirectory: async () => synchronizedWorkingDirectory
     } as unknown as PathSynchronizer
 
     const pathResolver = {
         getCacheEpoch: () => resolverCacheEpoch,
         invalidateCache: () => { resolverCacheEpoch += 1 },
+        checkBuiltins: async (names: readonly string[]): Promise<Set<string>> => {
+            checkBuiltinsCalls += 1
+            return new Set(names.filter(n => builtins.has(n)))
+        },
         resolvePathDetailed: async (expr: string): Promise<PathResolutionResult> => {
             resolveCalls += 1
             const hookRes = resolveHook?.(expr, resolveCalls)
@@ -289,16 +306,16 @@ function createHarness (indexWorkspace = true): SessionHarness {
                 status: 'resolved',
                 uri,
                 canonicalKey: canonicalFileKey(uri),
-                fsPath: uri.replace('file:///', '/')
+                fsPath: tryGetNormalizedFsPath(uri) ?? uri.replace('file:///', '/')
             }
         }
     } as unknown as PathResolver
 
     const matlabLifecycleManager = {
-        isMatlabConnected: () => true,
-        hasEstablishedMatlabSession: () => sessionRevision != null,
+        isMatlabConnected: () => matlabAvailable,
+        hasEstablishedMatlabSession: () => matlabAvailable && sessionRevision != null,
         getEstablishedSessionRevision: () => sessionRevision,
-        getMatlabConnection: async () => ({} as MatlabConnection)
+        getMatlabConnection: async () => matlabAvailable ? ({} as MatlabConnection) : null
     } as unknown as MatlabLifecycleManager
 
     const renameEnvProvider: RenameEnvironmentProvider = {
@@ -374,11 +391,15 @@ function createHarness (indexWorkspace = true): SessionHarness {
         openDocs,
         diskFiles,
         pathMap,
+        builtins,
         externalMetadataMap,
         eligibleKeys,
         session,
         bumpMutationEpoch: () => { workspaceMutationEpoch += 1 },
         setPathEpoch: (next: number) => { pathEpoch = next },
+        invalidateResolverCache: () => { resolverCacheEpoch += 1 },
+        setSynchronizedWorkingDirectory: (next: string | null) => { synchronizedWorkingDirectory = next },
+        setMatlabAvailable: (available: boolean) => { matlabAvailable = available },
         setEnsurePathReadyHook: (fn) => { ensurePathReadyHook = fn },
         setEnvHook: (fn) => { envHook = fn },
         setSessionRevision: (next: string | null) => { sessionRevision = next },
@@ -386,6 +407,7 @@ function createHarness (indexWorkspace = true): SessionHarness {
         setIndexHook: (fn) => { indexHook = fn },
         setMetadataHook: (fn) => { metadataHook = fn },
         getResolveCalls: () => resolveCalls,
+        getCheckBuiltinsCalls: () => checkBuiltinsCalls,
         getIndexCalls: () => indexCalls,
         getEnsurePathReadyCalls: () => ensurePathReadyCalls,
         seedClosed,
@@ -690,12 +712,12 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
     })
 
     it('N22: preserves exact hashes and UTF-16 coordinates for BOM, CRLF, bare CR, and astral/non-BMP vectors', async () => {
-        const vecPath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v7.json')
+        const vecPath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v8.json')
         const vecData = JSON.parse(fs.readFileSync(vecPath, 'utf8')) as {
             protocolVersion: number
             vectors: Record<string, { rawBytesBase64?: string, rawByteSha256?: string, text?: string, textUtf8Sha256?: string }>
         }
-        assert.strictEqual(vecData.protocolVersion, 7)
+        assert.strictEqual(vecData.protocolVersion, 8)
 
         const h = createHarness(true)
         const callerUri = toCanonicalFileUri('file:///ws/caller.m')
@@ -1649,6 +1671,995 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             assert.strictEqual('target' in disabledRes, false)
             assert.deepStrictEqual(disabledRes.entities, [])
             assert.deepStrictEqual(disabledRes.sources, [])
+        })
+    })
+
+    describe('v8 resolveOutgoingCalls behavioral and consistency suite', () => {
+        function assertEntitySourceClosure (res: Awaited<ReturnType<MatlabNavigationSession['resolveOutgoingCalls']>>): void {
+            if (res.status === 'unsupported') {
+                assert.deepStrictEqual(res.sites, [])
+                assert.deepStrictEqual(res.entities, [])
+                assert.deepStrictEqual(res.sources, [])
+                assert.ok(res.reason.trim().length > 0)
+                return
+            }
+            const entityIds = new Set(res.entities.map(e => e.id))
+            assert.strictEqual(entityIds.size, res.entities.length, 'Entity IDs must be unique')
+
+            const referencedIds = new Set<string>([res.callerId])
+            if (res.prototypeId != null) {
+                referencedIds.add(res.prototypeId)
+            }
+            for (const site of res.sites) {
+                if (site.kind === 'resolved') {
+                    assert.ok(site.edges.length >= 1)
+                    for (const edge of site.edges) {
+                        if (edge.target.kind === 'entity') {
+                            referencedIds.add(edge.target.entityId)
+                            const targetEnt = res.entities.find(e => e.id === edge.target.entityId)
+                            assert.ok(targetEnt != null)
+                            assert.ok(targetEnt.entityKind === 'symbol' || targetEnt.entityKind === 'file')
+                        }
+                    }
+                } else {
+                    for (const cand of site.candidates) {
+                        if (cand.kind === 'local') {
+                            referencedIds.add(cand.entityId)
+                        }
+                    }
+                }
+            }
+            assert.deepStrictEqual(Array.from(referencedIds).sort(), Array.from(entityIds).sort(), 'Entity table must match referenced IDs exactly')
+
+            const entityUris = new Set(res.entities.map(e => e.uri))
+            const sourceUris = new Set(res.sources.map(s => s.uri))
+            assert.strictEqual(sourceUris.size, res.sources.length, 'Source records must have unique URIs')
+            assert.deepStrictEqual(Array.from(sourceUris).sort(), Array.from(entityUris).sort(), 'Source URIs must match local entity URIs')
+        }
+
+        for (const indexWorkspace of [false, true]) {
+            for (const [label, script, call] of [
+                ['first column', 'x = 1;\n', "run('C:/fixture/setup.m')"],
+                ['one space', ' x = 1;\n', "run('C:/fixture/setup.m')"],
+                ['comment', '% setup\nx = 1;\n', "run('C:/fixture/setup.m')"],
+                ['bare name', ' x = 1;\n', 'run setup'],
+                ['relative name', ' x = 1;\n', "run('setup.m')"],
+                ['missing file', '', "run('C:/fixture/missing.m')"]
+            ] as const) {
+                it(`resolves script row (${label}, indexWorkspace=${String(indexWorkspace)}) without fabricated (0,0) selection`, async () => {
+                    const h = createHarness(indexWorkspace, 'C:/fixture')
+                    const setupUri = toCanonicalFileUri('C:/fixture/setup.m')
+                    if (script.length > 0) {
+                        h.seedClosed(setupUri, script)
+                        h.pathMap.set('setup', setupUri)
+                    }
+                    const callerUri = toCanonicalFileUri('C:/fixture/caller.m')
+                    const callerText = `${call}\n`
+                    const baseInfo = buildNavigationCodeInfo(callerText)
+                    const callerInfo: CodeInfo = {
+                        ...baseInfo,
+                        globalScope: {
+                            ...baseInfo.globalScope,
+                            functionOrUnboundReferences: [makeRawIdentifier(0, 0, 'run')]
+                        }
+                    }
+                    const callerSha = h.seedClosed(callerUri, callerText, { codeInfo: callerInfo })
+
+                    let attempts = 0
+                    const res = await h.session.resolveOutgoingCalls(
+                        {
+                            target: {
+                                kind: 'script',
+                                source: { uri: callerUri, lifecycleState: 'closed', rawByteSha256: callerSha }
+                            }
+                        },
+                        h.documentManager,
+                        { onAttempt: () => { attempts += 1 } }
+                    )
+
+                    assert.strictEqual(attempts, 1)
+                    assertEntitySourceClosure(res)
+                    if (script.length > 0) {
+                        assert.strictEqual(res.status, 'complete')
+                        assert.strictEqual(res.callerKind, 'script')
+                        assert.strictEqual(res.sites.length, 1)
+                        assert.strictEqual(res.sites[0].kind, 'resolved')
+                        if (res.sites[0].kind === 'resolved') {
+                            assert.strictEqual(res.sites[0].edges.length, 1)
+                            assert.strictEqual(res.sites[0].edges[0].targetKind, 'script')
+                            assert.strictEqual(res.sites[0].edges[0].edgeKind, 'dynamic_literal_call')
+                            assert.strictEqual(res.sites[0].edges[0].target.kind, 'entity')
+                            if (res.sites[0].edges[0].target.kind === 'entity') {
+                                const targetEntity = res.entities.find(e => e.id === res.sites[0].edges[0].target.entityId)
+                                assert.ok(targetEntity != null)
+                                assert.strictEqual(targetEntity.entityKind, 'file')
+                                assert.strictEqual(targetEntity.uri, setupUri)
+                            }
+                        }
+                    } else {
+                        assert.strictEqual(res.status, 'partial')
+                        assert.strictEqual(res.callerKind, 'script')
+                        assert.strictEqual(res.sites.length, 1)
+                        assert.strictEqual(res.sites[0].kind, 'unresolved')
+                    }
+                })
+            }
+        }
+
+        it('preserves mixed-use per-site edge kinds, excludes nested bodies, and memoizes PathResolver lookups', async () => {
+            const h = createHarness(false)
+            const helperText = 'function p = dbToPower(x)\np = 10 .^ (x ./ 10);\nend\n'
+            const dbUri = toCanonicalFileUri('file:///ws/+aa/dbToPower.m')
+            h.seedClosed(dbUri, helperText, { pkg: 'aa' })
+            h.pathMap.set('aa.dbToPower', dbUri)
+            h.pathMap.set('zeros', toCanonicalFileUri('/matlab/toolbox/matlab/elmat/zeros.m'))
+
+            const callerText = [
+                'function y = mainFn(a)',
+                '    p1 = aa.dbToPower(a);',
+                '    p2 = aa.dbToPower(a + 1);',
+                '    y = localHelper(p1 + p2);',
+                '    fn = @localHelper;',
+                '    z = nestedHelper(y);',
+                '    g = @(t) localHelper(t);',
+                '    function r = nestedHelper(v)',
+                '        r = zeros(1, v);',
+                '    end',
+                'end',
+                'function out = localHelper(x)',
+                '    out = x;',
+                'end'
+            ].join('\n')
+            const callerUri = toCanonicalFileUri('file:///ws/mainFn.m')
+            const callerCodeInfo: CodeInfo = {
+                package: '',
+                sections: [],
+                classReferences: [],
+                conditionalBlocks: [],
+                hasClassInfo: false,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        {
+                            declarationNameId: { name: 'mainFn', range: [0, 13, 0, 19] },
+                            range: [0, 0, 10, 3],
+                            isPublic: true,
+                            isPrototype: false,
+                            isConstructor: false,
+                            isStaticMethod: false,
+                            variableDefinitions: [
+                                makeRawIdentifier(1, 4, 'p1'),
+                                makeRawIdentifier(2, 4, 'p2'),
+                                makeRawIdentifier(4, 4, 'fn'),
+                                makeRawIdentifier(6, 4, 'g')
+                            ],
+                            variableReferences: [],
+                            functionOrUnboundReferences: [
+                                makeRawIdentifier(1, 9, 'aa.dbToPower'),
+                                makeRawIdentifier(2, 9, 'aa.dbToPower'),
+                                makeRawIdentifier(3, 8, 'localHelper'),
+                                makeRawIdentifier(4, 10, 'localHelper'),
+                                makeRawIdentifier(5, 8, 'nestedHelper'),
+                                makeRawIdentifier(6, 13, 'localHelper')
+                            ],
+                            globals: [],
+                            nestedScopes: [{
+                                declarationNameId: { name: 'nestedHelper', range: [7, 17, 7, 29] },
+                                range: [7, 4, 9, 7],
+                                isPublic: false,
+                                isPrototype: false,
+                                isConstructor: false,
+                                isStaticMethod: false,
+                                variableDefinitions: [],
+                                variableReferences: [],
+                                functionOrUnboundReferences: [makeRawIdentifier(8, 12, 'zeros')],
+                                globals: [],
+                                nestedScopes: [],
+                                inputArgs: ['v'],
+                                outputArgs: ['r'],
+                                argumentsBlocks: []
+                            }],
+                            inputArgs: ['a'],
+                            outputArgs: ['y'],
+                            argumentsBlocks: []
+                        },
+                        {
+                            declarationNameId: { name: 'localHelper', range: [11, 15, 11, 26] },
+                            range: [11, 0, 13, 3],
+                            isPublic: false,
+                            isPrototype: false,
+                            isConstructor: false,
+                            isStaticMethod: false,
+                            variableDefinitions: [],
+                            variableReferences: [],
+                            functionOrUnboundReferences: [],
+                            globals: [],
+                            nestedScopes: [],
+                            inputArgs: ['x'],
+                            outputArgs: ['out'],
+                            argumentsBlocks: []
+                        }
+                    ]
+                }
+            }
+            h.seedClosed(callerUri, callerText, { codeInfo: callerCodeInfo })
+
+            const res = await h.session.resolveOutgoingCalls(
+                {
+                    target: {
+                        kind: 'name',
+                        uri: callerUri,
+                        selector: { kind: 'namePath', segments: [{ name: 'mainFn' }], matchMode: 'exact' }
+                    }
+                },
+                h.documentManager
+            )
+
+            assertEntitySourceClosure(res)
+            assert.strictEqual(res.status, 'complete')
+            assert.strictEqual(res.callerKind, 'function')
+            assert.strictEqual(res.prototypeId, undefined)
+
+            const localHelperEntity = res.entities.find(e => e.name === 'localHelper')
+            assert.ok(localHelperEntity != null)
+            const helperSites = res.sites.filter(
+                (s): s is Extract<typeof s, { kind: 'resolved' }> =>
+                    s.kind === 'resolved' &&
+                    s.edges.some(e => e.target.kind === 'entity' && e.target.entityId === localHelperEntity.id)
+            )
+            assert.deepStrictEqual(helperSites.map(s => [s.range.start.line, s.edges[0].edgeKind]), [
+                [3, 'direct_call'], [4, 'function_handle'], [6, 'direct_call']
+            ])
+
+            // Nested helper's `zeros` call must not leak into outer `mainFn`
+            const hasExternal = res.sites.some(
+                s => s.kind === 'resolved' && s.edges.some(e => e.target.kind === 'external')
+            )
+            assert.strictEqual(hasExternal, false)
+
+            // Memoized PathResolver lookup for aa.dbToPower
+            assert.strictEqual(h.getResolveCalls(), 1)
+        })
+
+        it('handles arguments validators, feval/str2func/eval, indirect handles, typed virtual vs superclass dispatch, builtins, and unsupported targets', async () => {
+            const h = createHarness(false)
+            h.builtins.add('nargin')
+            h.builtins.add('error')
+
+            const defaultCfgUri = toCanonicalFileUri('file:///ws/defaultCfg.m')
+            h.seedClosed(defaultCfgUri, 'function c = defaultCfg()\nc = struct();\nend\n')
+            h.pathMap.set('defaultCfg', defaultCfgUri)
+            h.pathMap.set('mustBePositive', toCanonicalFileUri('/matlab/toolbox/matlab/validators/mustBePositive.m'))
+
+            const runTaskText = [
+                'function out = runTask(x, cfg, dynName)',
+                '    arguments',
+                '        x (1,1) double {mustBePositive}',
+                '        cfg = defaultCfg()',
+                '        dynName',
+                '    end',
+                '    h = str2func(\'localWork\');',
+                '    out = feval(\'localWork\', x);',
+                '    out = h(out);',
+                '    feval(dynName, out);',
+                '    eval(\'out = out + 1;\');',
+                '    if nargin < 1',
+                '        error(\'bad\');',
+                '    end',
+                '    missingFn(out);',
+                'end',
+                'function y = localWork(v)',
+                '    y = v;',
+                'end'
+            ].join('\n')
+            const runTaskUri = toCanonicalFileUri('file:///ws/runTask.m')
+            const runTaskCodeInfo: CodeInfo = {
+                package: '',
+                sections: [],
+                classReferences: [],
+                conditionalBlocks: [],
+                hasClassInfo: false,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        {
+                            declarationNameId: { name: 'runTask', range: [0, 15, 0, 22] },
+                            range: [0, 0, 15, 3],
+                            isPublic: true,
+                            isPrototype: false,
+                            isConstructor: false,
+                            isStaticMethod: false,
+                            variableDefinitions: [
+                                makeRawIdentifier(6, 4, 'h'),
+                                makeRawIdentifier(7, 4, 'out'),
+                                makeRawIdentifier(8, 4, 'out')
+                            ],
+                            variableReferences: [makeRawIdentifier(8, 10, 'h')],
+                            functionOrUnboundReferences: [
+                                makeRawIdentifier(6, 8, 'str2func'),
+                                makeRawIdentifier(7, 10, 'feval'),
+                                makeRawIdentifier(9, 4, 'feval'),
+                                makeRawIdentifier(10, 4, 'eval'),
+                                makeRawIdentifier(11, 7, 'nargin'),
+                                makeRawIdentifier(12, 8, 'error'),
+                                makeRawIdentifier(14, 4, 'missingFn')
+                            ],
+                            globals: [],
+                            nestedScopes: [],
+                            inputArgs: ['x', 'cfg', 'dynName'],
+                            outputArgs: ['out'],
+                            argumentsBlocks: [{ range: [1, 4, 5, 7] }]
+                        },
+                        {
+                            declarationNameId: { name: 'localWork', range: [16, 13, 16, 22] },
+                            range: [16, 0, 18, 3],
+                            isPublic: false,
+                            isPrototype: false,
+                            isConstructor: false,
+                            isStaticMethod: false,
+                            variableDefinitions: [],
+                            variableReferences: [],
+                            functionOrUnboundReferences: [],
+                            globals: [],
+                            nestedScopes: [],
+                            inputArgs: ['v'],
+                            outputArgs: ['y'],
+                            argumentsBlocks: []
+                        }
+                    ]
+                }
+            }
+            h.seedClosed(runTaskUri, runTaskText, { codeInfo: runTaskCodeInfo })
+
+            const res = await h.session.resolveOutgoingCalls(
+                {
+                    target: {
+                        kind: 'name',
+                        uri: runTaskUri,
+                        selector: { kind: 'namePath', segments: [{ name: 'runTask' }], matchMode: 'exact' }
+                    }
+                },
+                h.documentManager
+            )
+            assertEntitySourceClosure(res)
+            assert.strictEqual(res.status, 'partial')
+            assert.strictEqual(h.getCheckBuiltinsCalls(), 1)
+
+            const resolvedSites = res.sites.filter((s): s is Extract<typeof s, { kind: 'resolved' }> => s.kind === 'resolved')
+            const unresolvedSites = res.sites.filter((s): s is Extract<typeof s, { kind: 'unresolved' }> => s.kind === 'unresolved')
+            assert.ok(resolvedSites.some(s => s.edges.some(e => e.edgeKind === 'arguments_validator' && e.target.kind === 'external' && e.target.externalTarget.qualifiedName === 'mustBePositive')))
+            assert.ok(resolvedSites.some(s => s.edges.some(e => e.target.kind === 'external' && e.targetKind === 'builtin' && e.target.externalTarget.qualifiedName === 'nargin')))
+            assert.ok(resolvedSites.some(s => s.edges.some(e => e.target.kind === 'external' && e.targetKind === 'builtin' && e.target.externalTarget.qualifiedName === 'error')))
+            const issues = new Set(unresolvedSites.map(s => s.issue))
+            assert.ok(issues.has('indirect_handle_call'))
+            assert.ok(issues.has('dynamic_dispatch'))
+            assert.ok(issues.has('eval_taint'))
+            assert.ok(issues.has('not_found'))
+
+            // Script request on a function file is unsupported
+            const runTaskSha = sha256Hex(runTaskText)
+            let scriptOnFnAttempts = 0
+            const scriptOnFn = await h.session.resolveOutgoingCalls(
+                {
+                    target: {
+                        kind: 'script',
+                        source: { uri: runTaskUri, lifecycleState: 'closed', rawByteSha256: runTaskSha }
+                    }
+                },
+                h.documentManager,
+                { onAttempt: () => { scriptOnFnAttempts += 1 } }
+            )
+            assert.strictEqual(scriptOnFnAttempts, 1)
+            assert.strictEqual(scriptOnFn.status, 'unsupported')
+            assertEntitySourceClosure(scriptOnFn)
+
+            // Virtual vs superclass dispatch + skipping property/struct indexing + untyped receiver + unsupported classdef/property/abstract prototype
+            const baseUri = toCanonicalFileUri('file:///ws/BaseSvc.m')
+            const baseText = [
+                'classdef BaseSvc',
+                '    properties',
+                '        data',
+                '    end',
+                '    methods',
+                '        function y = compute(obj, x)',
+                '            y = x;',
+                '        end',
+                '    end',
+                '    methods (Abstract)',
+                '        y = protoOnly(obj)',
+                '    end',
+                'end'
+            ].join('\n')
+            const baseInfo: CodeInfo = {
+                package: '',
+                sections: [],
+                classReferences: [],
+                conditionalBlocks: [],
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'BaseSvc', range: [0, 9, 0, 16] },
+                        range: [0, 0, 12, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [{ name: 'properties', range: [1, 4, 3, 7] }],
+                        methodsBlocks: [
+                            { name: 'methods', range: [4, 4, 8, 7] },
+                            { name: 'methods', range: [9, 4, 11, 7] }
+                        ],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [{ name: 'data', range: [2, 8, 2, 12], isPublic: true }],
+                        enumerations: [],
+                        nestedScopes: [
+                            {
+                                declarationNameId: { name: 'compute', range: [5, 21, 5, 28] },
+                                range: [5, 8, 7, 11],
+                                isPublic: true,
+                                isPrototype: false,
+                                isConstructor: false,
+                                isStaticMethod: false,
+                                variableDefinitions: [],
+                                variableReferences: [],
+                                functionOrUnboundReferences: [],
+                                globals: [],
+                                nestedScopes: [],
+                                inputArgs: ['obj', 'x'],
+                                outputArgs: ['y'],
+                                argumentsBlocks: []
+                            },
+                            {
+                                declarationNameId: { name: 'protoOnly', range: [10, 12, 10, 21] },
+                                range: [10, 8, 10, 26],
+                                isPublic: true,
+                                isPrototype: true,
+                                isConstructor: false,
+                                isStaticMethod: false,
+                                variableDefinitions: [],
+                                variableReferences: [],
+                                functionOrUnboundReferences: [],
+                                globals: [],
+                                nestedScopes: [],
+                                inputArgs: ['obj'],
+                                outputArgs: ['y'],
+                                argumentsBlocks: []
+                            }
+                        ]
+                    }
+                }
+            }
+            h.seedClosed(baseUri, baseText, { codeInfo: baseInfo })
+            h.pathMap.set('BaseSvc', baseUri)
+
+            // Unsupported: classdef, property, prototype without body
+            for (const segs of [[{ name: 'BaseSvc' }], [{ name: 'BaseSvc' }, { name: 'data' }], [{ name: 'BaseSvc' }, { name: 'protoOnly' }]]) {
+                const unsup = await h.session.resolveOutgoingCalls(
+                    { target: { kind: 'name', uri: baseUri, selector: { kind: 'namePath', segments: segs, matchMode: 'exact' } } },
+                    h.documentManager
+                )
+                assert.strictEqual(unsup.status, 'unsupported')
+                assertEntitySourceClosure(unsup)
+            }
+
+            const subUri = toCanonicalFileUri('file:///ws/SubSvc.m')
+            const subText = [
+                'classdef SubSvc < BaseSvc',
+                '    methods',
+                '        function y = run(obj, cfg, unknownObj)',
+                '            y = obj.compute(1);',
+                '            z = obj.compute@BaseSvc(2);',
+                '            d = obj.data(1);',
+                '            if isfield(cfg, \'arr\')',
+                '                v = cfg.arr(1);',
+                '            end',
+                '            w = unknownObj.mystery(3);',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const subInfo: CodeInfo = {
+                package: '',
+                sections: [],
+                classReferences: [{ name: 'BaseSvc', range: [0, 18, 0, 25] }],
+                conditionalBlocks: [],
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'SubSvc', range: [0, 9, 0, 15] },
+                        range: [0, 0, 12, 3],
+                        isPublic: true,
+                        baseClasses: [{ name: 'BaseSvc', range: [0, 18, 0, 25] }],
+                        propertiesBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 11, 7] }],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [{
+                            declarationNameId: { name: 'run', range: [2, 21, 2, 24] },
+                            range: [2, 8, 10, 11],
+                            isPublic: true,
+                            isPrototype: false,
+                            isConstructor: false,
+                            isStaticMethod: false,
+                            variableDefinitions: [],
+                            variableReferences: [
+                                makeRawIdentifier(3, 16, 'obj.compute'),
+                                makeRawIdentifier(4, 16, 'obj.compute'),
+                                makeRawIdentifier(5, 16, 'obj.data'),
+                                makeRawIdentifier(7, 20, 'cfg.arr'),
+                                makeRawIdentifier(9, 16, 'unknownObj.mystery')
+                            ],
+                            functionOrUnboundReferences: [{
+                                ...makeRawIdentifier(6, 15, 'isfield'),
+                                firstArgIdName: 'cfg'
+                            }],
+                            globals: [],
+                            nestedScopes: [],
+                            inputArgs: ['obj', 'cfg', 'unknownObj'],
+                            outputArgs: ['y'],
+                            argumentsBlocks: []
+                        }]
+                    }
+                }
+            }
+            h.seedClosed(subUri, subText, { codeInfo: subInfo })
+            h.pathMap.set('isfield', toCanonicalFileUri('/matlab/toolbox/matlab/datatypes/isfield.m'))
+
+            const subRes = await h.session.resolveOutgoingCalls(
+                { target: { kind: 'name', uri: subUri, selector: { kind: 'namePath', segments: [{ name: 'SubSvc' }, { name: 'run' }], matchMode: 'exact' } } },
+                h.documentManager
+            )
+            assertEntitySourceClosure(subRes)
+            assert.strictEqual(subRes.status, 'partial')
+            const computeEnt = subRes.entities.find(e => e.name === 'compute')
+            assert.ok(computeEnt != null)
+            const computeSites = subRes.sites.filter(
+                (s): s is Extract<typeof s, { kind: 'resolved' }> =>
+                    s.kind === 'resolved' && s.edges.some(e => e.target.kind === 'entity' && e.target.entityId === computeEnt.id)
+            )
+            assert.deepStrictEqual(computeSites.map(s => [s.range.start.line, s.edges[0].edgeKind, s.edges[0].isVirtualDispatch]), [
+                [3, 'direct_call', true],
+                [4, 'superclass_call', false]
+            ])
+            const subUnresolved = subRes.sites.filter((s): s is Extract<typeof s, { kind: 'unresolved' }> => s.kind === 'unresolved')
+            assert.strictEqual(subUnresolved.length, 1)
+            assert.strictEqual(subUnresolved[0].issue, 'untyped_receiver')
+            assert.strictEqual(subUnresolved[0].expression, 'unknownObj.mystery')
+        })
+
+        it('links @Class prototype to its concrete body in a second file with prototypeId and physical body coordinates', async () => {
+            const h = createHarness(false)
+            const classFolder = toCanonicalFileUri('file:///ws/@Widget')
+            const classdefUri = toCanonicalFileUri('file:///ws/@Widget/Widget.m')
+            const bodyUri = toCanonicalFileUri('file:///ws/@Widget/work.m')
+            const helperUri = toCanonicalFileUri('file:///ws/helper.m')
+
+            const classdefSrc = 'classdef Widget\n    methods\n        y = work(obj, x)\n    end\nend\n'
+            const bodySrc = 'function y = work(obj, x)\n    y = helper(x);\nend\n'
+            const helperSrc = 'function z = helper(a)\n    z = a + 1;\nend\n'
+
+            h.seedClosed(classdefUri, classdefSrc, { classDefFolder: classFolder })
+            h.seedClosed(bodyUri, bodySrc, { classDefFolder: classFolder, isExternalClassMethod: true })
+            h.seedClosed(helperUri, helperSrc)
+            h.pathMap.set('helper', helperUri)
+
+            const res = await h.session.resolveOutgoingCalls(
+                {
+                    target: {
+                        kind: 'name',
+                        uri: classdefUri,
+                        selector: { kind: 'namePath', segments: [{ name: 'Widget' }, { name: 'work' }], matchMode: 'exact' }
+                    }
+                },
+                h.documentManager
+            )
+            assertEntitySourceClosure(res)
+            assert.strictEqual(res.status, 'complete')
+            assert.ok(res.prototypeId != null, 'Expected prototypeId for distinct linked prototype')
+            assert.notStrictEqual(res.prototypeId, res.callerId)
+
+            const callerEntity = res.entities.find(e => e.id === res.callerId)
+            const protoEntity = res.entities.find(e => e.id === res.prototypeId)
+            assert.strictEqual(callerEntity?.uri, bodyUri)
+            assert.strictEqual(protoEntity?.uri, classdefUri)
+            assert.strictEqual(res.sites.length, 1)
+            assert.strictEqual(res.sites[0].range.start.line, 1)
+        })
+
+        it('enforces single-attempt terminal bound failures, one retry for dependency changes, CWD tracking, resolver errors, and cancellation', async () => {
+            // 1. Bound script edit during attempt -> terminal ContentModified in 1 attempt
+            {
+                const h = createHarness(false, 'C:/fixture')
+                const callerUri = toCanonicalFileUri('C:/fixture/caller.m')
+                const setupUri = toCanonicalFileUri('C:/fixture/setup.m')
+                const callerSrc = 'run setup\n'
+                const baseInfo = buildNavigationCodeInfo(callerSrc)
+                const callerSha = h.seedOpen(callerUri, callerSrc, 1, {
+                    codeInfo: { ...baseInfo, globalScope: { ...baseInfo.globalScope, functionOrUnboundReferences: [makeRawIdentifier(0, 0, 'run')] } }
+                })
+                h.seedClosed(setupUri, 'x = 1;\n')
+                h.pathMap.set('setup', setupUri)
+                h.setResolveHook(() => {
+                    h.seedOpen(callerUri, 'run setup % edited\n', 2)
+                })
+                let attempts = 0
+                await assert.rejects(
+                    () => h.session.resolveOutgoingCalls(
+                        { target: { kind: 'script', source: { uri: callerUri, lifecycleState: 'open', openVersion: 1, textUtf8Sha256: callerSha } } },
+                        h.documentManager,
+                        { onAttempt: () => { attempts += 1 } }
+                    ),
+                    (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+                )
+                assert.strictEqual(attempts, 1)
+            }
+
+            // 2. Named caller replaced at same coordinates (original name gone) -> target_not_found after 2 attempts
+            {
+                sinon.restore()
+                const h = createHarness(false)
+                const callerUri = toCanonicalFileUri('file:///ws/caller.m')
+                const helperUri = toCanonicalFileUri('file:///ws/helper.m')
+                h.seedClosed(callerUri, 'function y = origFn(x)\n    y = helper(x);\nend\n')
+                h.seedClosed(helperUri, 'function z = helper(a)\n    z = a;\nend\n')
+                h.pathMap.set('helper', helperUri)
+                h.setResolveHook((_expr, callNum) => {
+                    if (callNum === 1) {
+                        h.seedClosed(callerUri, 'function y = replacedFn(x)\n    y = helper(x);\nend\n')
+                    }
+                })
+                let attempts = 0
+                await assert.rejects(
+                    () => h.session.resolveOutgoingCalls(
+                        { target: { kind: 'name', uri: callerUri, selector: { kind: 'namePath', segments: [{ name: 'origFn' }], matchMode: 'exact' } } },
+                        h.documentManager,
+                        { onAttempt: () => { attempts += 1 } }
+                    ),
+                    (err: unknown) =>
+                        err instanceof ResponseError &&
+                        err.code === LSPErrorCodes.RequestFailed &&
+                        (err.data as { reason?: string } | undefined)?.reason === 'target_not_found'
+                )
+                assert.strictEqual(attempts, 2)
+            }
+
+            // 3. First lazy dependency load succeeds in 1 attempt
+            {
+                sinon.restore()
+                const h = createHarness(false)
+                const callerUri = toCanonicalFileUri('file:///ws/caller.m')
+                const lazyUri = toCanonicalFileUri('file:///ws/lazyHelper.m')
+                h.seedClosed(callerUri, 'function y = caller(x)\n    y = lazyHelper(x);\nend\n')
+                h.diskFiles.set(canonicalFileKey(lazyUri), Buffer.from('function z = lazyHelper(a)\n    z = a + 1;\nend\n', 'utf8'))
+                h.pathMap.set('lazyHelper', lazyUri)
+                let attempts = 0
+                const res = await h.session.resolveOutgoingCalls(
+                    { target: { kind: 'name', uri: callerUri, selector: { kind: 'namePath', segments: [{ name: 'caller' }], matchMode: 'exact' } } },
+                    h.documentManager,
+                    { onAttempt: () => { attempts += 1 } }
+                )
+                assert.strictEqual(attempts, 1)
+                assert.strictEqual(res.status, 'complete')
+                assertEntitySourceClosure(res)
+            }
+
+            // 4. Resolver cache invalidation once -> succeeds in 2 attempts; twice -> ContentModified in 2 attempts
+            {
+                sinon.restore()
+                const h = createHarness(false)
+                const callerUri = toCanonicalFileUri('file:///ws/caller.m')
+                const helperUri = toCanonicalFileUri('file:///ws/helper.m')
+                h.seedClosed(callerUri, 'function y = caller(x)\n    y = helper(x);\nend\n')
+                h.seedClosed(helperUri, 'function z = helper(a)\n    z = a;\nend\n')
+                h.pathMap.set('helper', helperUri)
+                h.setResolveHook((_expr, callNum) => {
+                    if (callNum === 1) {
+                        h.invalidateResolverCache()
+                    }
+                })
+                let attempts = 0
+                const res = await h.session.resolveOutgoingCalls(
+                    { target: { kind: 'name', uri: callerUri, selector: { kind: 'namePath', segments: [{ name: 'caller' }], matchMode: 'exact' } } },
+                    h.documentManager,
+                    { onAttempt: () => { attempts += 1 } }
+                )
+                assert.strictEqual(attempts, 2)
+                assert.strictEqual(res.status, 'complete')
+
+                // Now invalidate on every call -> terminal ContentModified in 2 attempts
+                h.setResolveHook(() => { h.invalidateResolverCache() })
+                attempts = 0
+                await assert.rejects(
+                    () => h.session.resolveOutgoingCalls(
+                        { target: { kind: 'name', uri: callerUri, selector: { kind: 'namePath', segments: [{ name: 'caller' }], matchMode: 'exact' } } },
+                        h.documentManager,
+                        { onAttempt: () => { attempts += 1 } }
+                    ),
+                    (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+                )
+                assert.strictEqual(attempts, 2)
+            }
+
+            // 5. Working directory change during subfolder run -> retries once and succeeds with fresh CWD
+            {
+                sinon.restore()
+                const h = createHarness(false, 'C:/fixture')
+                const callerUri = toCanonicalFileUri('C:/fixture/caller.m')
+                const sub1Uri = toCanonicalFileUri('C:/fixture/a/sub/setup.m')
+                const sub2Uri = toCanonicalFileUri('C:/fixture/b/sub/setup.m')
+                const callerSrc = "run('sub/setup.m')\n"
+                const baseInfo = buildNavigationCodeInfo(callerSrc)
+                const callerSha = h.seedClosed(callerUri, callerSrc, {
+                    codeInfo: { ...baseInfo, globalScope: { ...baseInfo.globalScope, functionOrUnboundReferences: [makeRawIdentifier(0, 0, 'run')] } }
+                })
+                h.diskFiles.set(canonicalFileKey(sub1Uri), Buffer.from('x = 1;\n', 'utf8'))
+                h.diskFiles.set(canonicalFileKey(sub2Uri), Buffer.from('x = 2;\n', 'utf8'))
+                h.setSynchronizedWorkingDirectory('C:/fixture/a')
+                h.setIndexHook((_uri, callNum) => {
+                    if (callNum === 1) {
+                        h.setSynchronizedWorkingDirectory('C:/fixture/b')
+                    }
+                })
+                let attempts = 0
+                const res = await h.session.resolveOutgoingCalls(
+                    { target: { kind: 'script', source: { uri: callerUri, lifecycleState: 'closed', rawByteSha256: callerSha } } },
+                    h.documentManager,
+                    { onAttempt: () => { attempts += 1 } }
+                )
+                assert.strictEqual(attempts, 2)
+                assert.strictEqual(res.status, 'complete')
+                assertEntitySourceClosure(res)
+                assert.ok(res.entities.some(e => e.uri === sub2Uri))
+                assert.strictEqual(res.entities.some(e => e.uri === sub1Uri), false)
+            }
+
+            // 6. Bound input and dependency change together -> bound failure takes priority in 1 attempt
+            {
+                sinon.restore()
+                const h = createHarness(false, 'C:/fixture')
+                const callerUri = toCanonicalFileUri('C:/fixture/caller.m')
+                const setupUri = toCanonicalFileUri('C:/fixture/setup.m')
+                const callerSrc = 'run setup\n'
+                const baseInfo = buildNavigationCodeInfo(callerSrc)
+                const callerSha = h.seedOpen(callerUri, callerSrc, 1, {
+                    codeInfo: { ...baseInfo, globalScope: { ...baseInfo.globalScope, functionOrUnboundReferences: [makeRawIdentifier(0, 0, 'run')] } }
+                })
+                h.seedClosed(setupUri, 'x = 1;\n')
+                h.pathMap.set('setup', setupUri)
+                h.setResolveHook(() => {
+                    h.invalidateResolverCache()
+                    h.seedOpen(callerUri, 'run setup % edited\n', 2)
+                })
+                let attempts = 0
+                await assert.rejects(
+                    () => h.session.resolveOutgoingCalls(
+                        { target: { kind: 'script', source: { uri: callerUri, lifecycleState: 'open', openVersion: 1, textUtf8Sha256: callerSha } } },
+                        h.documentManager,
+                        { onAttempt: () => { attempts += 1 } }
+                    ),
+                    (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+                )
+                assert.strictEqual(attempts, 1)
+            }
+
+            // 7. Resolver error and cancellation propagate immediately on attempt 1
+            {
+                sinon.restore()
+                const h = createHarness(false)
+                const callerUri = toCanonicalFileUri('file:///ws/caller.m')
+                h.seedClosed(callerUri, 'function y = caller(x)\n    y = helper(x);\nend\n')
+                h.setResolveHook(() => ({ status: 'error', message: 'resolver boom' }))
+                let attempts = 0
+                await assert.rejects(
+                    () => h.session.resolveOutgoingCalls(
+                        { target: { kind: 'name', uri: callerUri, selector: { kind: 'namePath', segments: [{ name: 'caller' }], matchMode: 'exact' } } },
+                        h.documentManager,
+                        { onAttempt: () => { attempts += 1 } }
+                    ),
+                    (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InternalError && /resolver boom/.test(err.message)
+                )
+                assert.strictEqual(attempts, 1)
+
+                h.setResolveHook(() => {
+                    throw new ResponseError(LSPErrorCodes.RequestCancelled, 'cancelled by client')
+                })
+                attempts = 0
+                await assert.rejects(
+                    () => h.session.resolveOutgoingCalls(
+                        { target: { kind: 'name', uri: callerUri, selector: { kind: 'namePath', segments: [{ name: 'caller' }], matchMode: 'exact' } } },
+                        h.documentManager,
+                        { onAttempt: () => { attempts += 1 } }
+                    ),
+                    (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.RequestCancelled
+                )
+                assert.strictEqual(attempts, 1)
+
+                // Selection error on clean file takes 1 attempt
+                h.setResolveHook(null)
+                attempts = 0
+                await assert.rejects(
+                    () => h.session.resolveOutgoingCalls(
+                        { target: { kind: 'name', uri: callerUri, selector: { kind: 'namePath', segments: [{ name: 'doesNotExist' }], matchMode: 'exact' } } },
+                        h.documentManager,
+                        { onAttempt: () => { attempts += 1 } }
+                    ),
+                    (err: unknown) =>
+                        err instanceof ResponseError &&
+                        err.code === LSPErrorCodes.RequestFailed &&
+                        (err.data as { reason?: string } | undefined)?.reason === 'target_not_found'
+                )
+                assert.strictEqual(attempts, 1)
+            }
+        })
+
+        it('exercises shared v8 outgoing_scripts, outgoing_sites, outgoing_races fixtures and @Class sibling invalidation', async () => {
+            const fixture = loadNavigationV8Fixture() as {
+                protocolVersion: number
+                fixtures: {
+                    outgoing_scripts: {
+                        variants: Record<string, { relativePath: string, source: string, sha256: string, expectedStatus: string, expectedTargetKind: string, expectedEdgeKind: string }>
+                        callers: {
+                            bare_name: { relativePath: string, source: string, sha256: string, expectedStatus: string }
+                            relative_name: { relativePath: string, source: string, sha256: string, expectedStatus: string }
+                        }
+                    }
+                    outgoing_sites: {
+                        helper: { relativePath: string, source: string, sha256: string }
+                        nonBmpCaller: { relativePath: string, source: string, sha256: string, expectedHelperRange: [number, number, number, number] }
+                        bomCrlfScript: { relativePath: string, rawBytesBase64: string, rawByteSha256: string, expectedHelperRange: [number, number, number, number] }
+                        protoClassdef: { relativePath: string, source: string, sha256: string }
+                        protoBody: { relativePath: string, source: string, sha256: string, expectedHelperRange: [number, number, number, number] }
+                        unsupportedClass: { relativePath: string, source: string, sha256: string }
+                    }
+                    outgoing_races: {
+                        callerBefore: { relativePath: string, source: string, sha256: string, selectorName: string }
+                        callerAfter: { relativePath: string, source: string, sha256: string, selectorName: string }
+                        helperV1: { relativePath: string, source: string, sha256: string }
+                    }
+                }
+            }
+            assert.strictEqual(fixture.protocolVersion, 8)
+            const { outgoing_scripts: scripts, outgoing_sites: sites, outgoing_races: races } = fixture.fixtures
+
+            // 1. Shared outgoing_scripts (first_column + bare_name)
+            {
+                const h = createHarness(false, 'C:/fixture')
+                const setupUri = toCanonicalFileUri(`C:/fixture/${scripts.variants.first_column.relativePath}`)
+                const callerUri = toCanonicalFileUri(`C:/fixture/${scripts.callers.bare_name.relativePath}`)
+                assert.strictEqual(h.seedClosed(setupUri, scripts.variants.first_column.source), scripts.variants.first_column.sha256)
+                h.pathMap.set('setup', setupUri)
+                const baseInfo = buildNavigationCodeInfo(scripts.callers.bare_name.source)
+                const callerSha = h.seedClosed(callerUri, scripts.callers.bare_name.source, {
+                    codeInfo: { ...baseInfo, globalScope: { ...baseInfo.globalScope, functionOrUnboundReferences: [makeRawIdentifier(0, 0, 'run')] } }
+                })
+                assert.strictEqual(callerSha, scripts.callers.bare_name.sha256)
+                const res = await h.session.resolveOutgoingCalls(
+                    { target: { kind: 'script', source: { uri: callerUri, lifecycleState: 'closed', rawByteSha256: callerSha } } },
+                    h.documentManager
+                )
+                assertEntitySourceClosure(res)
+                assert.strictEqual(res.status, scripts.variants.first_column.expectedStatus)
+                assert.strictEqual(res.sites.length, 1)
+                assert.strictEqual(res.sites[0].kind, 'resolved')
+                if (res.sites[0].kind === 'resolved') {
+                    assert.strictEqual(res.sites[0].edges[0].targetKind, scripts.variants.first_column.expectedTargetKind)
+                    assert.strictEqual(res.sites[0].edges[0].edgeKind, scripts.variants.first_column.expectedEdgeKind)
+                }
+            }
+
+            // 2. Shared outgoing_sites: non-BMP UTF-16 offset + BOM/CRLF closed script + @ProtoCls sibling invalidation
+            {
+                sinon.restore()
+                const h = createHarness(false)
+                const helperUri = toCanonicalFileUri(`file:///ws/${sites.helper.relativePath}`)
+                const nonBmpUri = toCanonicalFileUri(`file:///ws/${sites.nonBmpCaller.relativePath}`)
+                const bomScriptUri = toCanonicalFileUri(`file:///ws/${sites.bomCrlfScript.relativePath}`)
+                assert.strictEqual(h.seedClosed(helperUri, sites.helper.source), sites.helper.sha256)
+                h.pathMap.set('helper', helperUri)
+
+                const nonBmpBase = buildNavigationCodeInfo(sites.nonBmpCaller.source)
+                const nonBmpInfo: CodeInfo = {
+                    ...nonBmpBase,
+                    globalScope: {
+                        ...nonBmpBase.globalScope,
+                        functionScopes: [{
+                            ...nonBmpBase.globalScope.functionScopes[0],
+                            functionOrUnboundReferences: [makeRawIdentifier(1, sites.nonBmpCaller.expectedHelperRange[1], 'helper')]
+                        }]
+                    }
+                }
+                assert.strictEqual(h.seedClosed(nonBmpUri, sites.nonBmpCaller.source, { codeInfo: nonBmpInfo }), sites.nonBmpCaller.sha256)
+                const nonBmpRes = await h.session.resolveOutgoingCalls(
+                    { target: { kind: 'name', uri: nonBmpUri, selector: { kind: 'namePath', segments: [{ name: 'nonBmpCaller' }], matchMode: 'exact' } } },
+                    h.documentManager
+                )
+                assertEntitySourceClosure(nonBmpRes)
+                assert.strictEqual(nonBmpRes.status, 'complete')
+                assert.strictEqual(nonBmpRes.sites.length, 1)
+                const r = nonBmpRes.sites[0].range
+                assert.deepStrictEqual([r.start.line, r.start.character, r.end.line, r.end.character], sites.nonBmpCaller.expectedHelperRange)
+
+                const bomBytes = Buffer.from(sites.bomCrlfScript.rawBytesBase64, 'base64')
+                const bomSha = h.seedClosed(bomScriptUri, bomBytes)
+                assert.strictEqual(bomSha, sites.bomCrlfScript.rawByteSha256)
+                const bomRes = await h.session.resolveOutgoingCalls(
+                    { target: { kind: 'script', source: { uri: bomScriptUri, lifecycleState: 'closed', rawByteSha256: bomSha } } },
+                    h.documentManager
+                )
+                assertEntitySourceClosure(bomRes)
+                assert.strictEqual(bomRes.status, 'complete')
+                assert.strictEqual(bomRes.sites.length, 1)
+                const br = bomRes.sites[0].range
+                assert.deepStrictEqual([br.start.line, br.start.character, br.end.line, br.end.character], sites.bomCrlfScript.expectedHelperRange)
+
+                // @Class sibling change invalidates attempt 1 and retries once to succeed on attempt 2
+                const classFolder = toCanonicalFileUri('file:///ws/@ProtoCls')
+                const clsUri = toCanonicalFileUri(`file:///ws/${sites.protoClassdef.relativePath}`)
+                const bodyUri = toCanonicalFileUri(`file:///ws/${sites.protoBody.relativePath}`)
+                const siblingUri = toCanonicalFileUri('file:///ws/@ProtoCls/extra.m')
+                assert.strictEqual(h.seedClosed(clsUri, sites.protoClassdef.source, { classDefFolder: classFolder }), sites.protoClassdef.sha256)
+                assert.strictEqual(h.seedClosed(bodyUri, sites.protoBody.source, { classDefFolder: classFolder, isExternalClassMethod: true }), sites.protoBody.sha256)
+                let siblingMutated = false
+                h.setResolveHook(() => {
+                    if (!siblingMutated) {
+                        siblingMutated = true
+                        h.seedClosed(siblingUri, 'function z = extra(obj)\n    z = 1;\nend\n', { classDefFolder: classFolder, isExternalClassMethod: true })
+                    }
+                })
+                let siblingAttempts = 0
+                const protoRes = await h.session.resolveOutgoingCalls(
+                    { target: { kind: 'name', uri: clsUri, selector: { kind: 'namePath', segments: [{ name: 'ProtoCls' }, { name: 'compute' }], matchMode: 'exact' } } },
+                    h.documentManager,
+                    { onAttempt: () => { siblingAttempts += 1 } }
+                )
+                assert.strictEqual(siblingAttempts, 2)
+                assertEntitySourceClosure(protoRes)
+                assert.strictEqual(protoRes.status, 'complete')
+                assert.ok(protoRes.prototypeId != null)
+            }
+
+            // 3. Shared outgoing_races: named caller replaced at same coordinates
+            {
+                sinon.restore()
+                const h = createHarness(false)
+                const callerUri = toCanonicalFileUri(`file:///ws/${races.callerBefore.relativePath}`)
+                const helperUri = toCanonicalFileUri(`file:///ws/${races.helperV1.relativePath}`)
+                assert.strictEqual(h.seedClosed(callerUri, races.callerBefore.source), races.callerBefore.sha256)
+                assert.strictEqual(h.seedClosed(helperUri, races.helperV1.source), races.helperV1.sha256)
+                h.pathMap.set('helper', helperUri)
+                h.setResolveHook((_expr, callNum) => {
+                    if (callNum === 1) {
+                        assert.strictEqual(h.seedClosed(callerUri, races.callerAfter.source), races.callerAfter.sha256)
+                    }
+                })
+                let attempts = 0
+                await assert.rejects(
+                    () => h.session.resolveOutgoingCalls(
+                        { target: { kind: 'name', uri: callerUri, selector: { kind: 'namePath', segments: [{ name: races.callerBefore.selectorName }], matchMode: 'exact' } } },
+                        h.documentManager,
+                        { onAttempt: () => { attempts += 1 } }
+                    ),
+                    (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.RequestFailed && (err.data as { reason?: string } | undefined)?.reason === 'target_not_found'
+                )
+                assert.strictEqual(attempts, 2)
+            }
         })
     })
 })

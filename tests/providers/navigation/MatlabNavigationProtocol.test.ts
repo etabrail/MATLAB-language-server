@@ -21,7 +21,7 @@ import NavigationSupportProvider from '../../../src/providers/navigation/Navigat
 import PathResolver from '../../../src/providers/navigation/PathResolver'
 import { toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
 
-describe('MatlabNavigationProtocol (v7)', () => {
+describe('MatlabNavigationProtocol (v8)', () => {
     afterEach(() => {
         sinon.restore()
     })

@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v7
+# MATLAB Analysis Protocol v8
 
 ## Overview
 
@@ -8,15 +8,15 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 7
+      "version": 8
     }
   }
 }
 ```
 
-Both the client (Serena) and the server (`MATLAB-language-server`) accept and advertise only version `7`. Earlier versions (`1`–`6`), future/unknown versions (`8`, etc.), extra keys, and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard LSP clients that omit `experimental.matlabAnalysisProtocol` initialize normally for standard LSP features and receive `InvalidRequest` for custom `matlab/*` methods.
+Both the client (Serena) and the server (`MATLAB-language-server`) accept and advertise only version `8`. Earlier versions (`1`–`7`), future/unknown versions (`9`, etc.), extra keys, and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard LSP clients that omit `experimental.matlabAnalysisProtocol` initialize normally for standard LSP features and receive `InvalidRequest` for custom `matlab/*` methods.
 
-No backwards-compatible v6 wire translator, alias, or fallback is supported. `matlab/implementationsWithStatus` is removed from the server (yielding JSON-RPC `MethodNotFound`, `-32601`) and replaced by `matlab/resolveImplementations`. Both repositories must be released and installed as a matched v7 pair.
+No backwards-compatible v7 wire translator, alias, or fallback is supported. `matlab/outgoingCallsWithStatus` is removed from the server (yielding JSON-RPC `MethodNotFound`, `-32601`) and replaced by `matlab/resolveOutgoingCalls`. Both repositories must be released and installed as a matched v8 pair.
 
 ## Exact Source Revision Records (`matlab/querySymbols`)
 
@@ -127,22 +127,48 @@ In protocol v7, `matlab/resolveImplementations` replaces the deleted `matlab/imp
   - Closed files remain closed.
   - `evaluateImplementationsSingleAttempt` performs zero internal snapshot checks or retries; `MatlabNavigationSession` runs one unified final consistency check on every exit path strictly ordered as (1) live bound source (`BoundInputStaleError` -> immediate terminal `ContentModified`, 0 retries), (2) `NavigationReadTracker.checkConsistency()`, and (3) `isWorkspaceAnalysisSnapshotUnchanged`. Benign dependency mutations permit at most one fresh retry (2 attempts total); repeated invalidation returns terminal `ContentModified` (`-32801`).
 
+### `matlab/resolveOutgoingCalls` (Protocol v8)
+
+In protocol v8, `matlab/resolveOutgoingCalls` replaces the deleted `matlab/outgoingCallsWithStatus` endpoint with an authoritative, site-preserving, source-verified depth-1 outgoing call contract owned by `MatlabNavigationSession`:
+
+- **Zero backward compatibility:** `matlab/outgoingCallsWithStatus` is removed from server routing (`MethodNotFound`, `-32601`) and omitted from `general.staleRequestSupport.retryOnContentModified`. Standard LSP `callHierarchy/outgoingCalls` remains independent and is never used as a fallback.
+- **Request (`OutgoingParams`):** Closed-key object with exact key `["target"]`:
+  - File-scoped named target: `{ "target": { "kind": "name", "uri": "file://...", "selector": NamedNavigationSelector } }`.
+  - Source-bound script target: `{ "target": { "kind": "script", "source": OpenSourceRecord | ClosedSourceRecord } }`.
+  - Position targets, legacy `{ textDocument, position }` payloads, missing keys, null fields, or extra keys fail with `InvalidParams` (`-32602`) before acquiring MATLAB.
+  - Named selection failures fail with `RequestFailed` (`-32803`) and closed `error.data` (`target_not_found`, `target_ambiguous`, `target_incomplete`).
+- **Response (`OutgoingResult`):** Closed-key union discriminated by `status`:
+  - `status: "complete"` — `callerId`, `callerKind`, optional `prototypeId`, `sites` (resolved only), `entities`, `sources` (`reason` forbidden).
+  - `status: "partial"` — same plus non-empty `reason`; retains resolved and unresolved `sites` (including explicit `unverified_target` for lost local resolutions).
+  - `status: "unsupported"` — non-empty `reason` and empty `sites: []`, `entities: []`, `sources: []`.
+- **Site & closure invariants:**
+  - `callerId` identifies the physical executable symbol or proven script file; `prototypeId` is included only for a distinct, linked `@Class` method prototype; all site ranges use the physical caller's 0-based UTF-16 coordinates.
+  - Every local `CallTarget` edge points to a verified callable symbol (`symbol`) or proven script (`file`), never a `binding`, `section`, or unknown local target.
+  - Sites are deterministically ordered by `(range.start, range.end, expression)`. Identical edges at the same occurrence are deduplicated keeping first arrival order; distinct edge kinds, targets, and virtual flags are preserved; a failed proof at an occurrence cannot be overwritten by a resolved branch.
+  - `entities` matches the exact set of referenced IDs (`callerId`, optional `prototypeId`, resolved local edges, local unresolved candidates); `sources` matches the distinct local entity URIs 1-to-1.
+- **Single-RPC, two-attempt server ownership:**
+  - Supports both `MATLAB.indexWorkspace: true` and `false` without triggering a full workspace scan; closed files remain closed.
+  - Serena sends zero RPCs for locally rejected inputs and at most one `matlab/resolveOutgoingCalls` RPC for an admitted lookup (never sending a preliminary `matlab/querySymbols` and omitting `matlab/resolveOutgoingCalls` from `retryOnContentModified`).
+  - `MatlabNavigationSession` owns the 2-attempt budget and final consistency check: working-directory recheck (when used for relative subfolder `run`), live bound-source check (for bound scripts; terminal `ContentModified` on attempt 1 taking priority over dependency invalidations), and synchronous `NavigationReadTracker.checkConsistency()` after the last `await`.
+
 ### Other Custom Methods
 
-Other MATLAB custom methods (`matlab/outgoingCallsWithStatus` and mutation endpoints) retain their current declared `retryOnContentModified` behavior until migrated in a separate milestone.
+Mutation endpoints retain their current declared `retryOnContentModified` behavior.
 
 ## Paired Release Verification
 
-Shared test vectors live in `tests/fixtures/matlab-source-revision-v7.json` and `tests/fixtures/matlab-navigation-v7.json`. Before releasing either repository, execute the paired release gate from Serena (`scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server> [--receipt <path>]`), which requires clean committed trees, builds the selected server bundle (`npm run package`), hashes the exact built `out/index.js` artifact, validates both checkout SHAs and lockfile hashes before and after test execution, and runs all eleven required paired tests with zero skips permitted:
+Shared test vectors live in `tests/fixtures/matlab-source-revision-v8.json` and `tests/fixtures/matlab-navigation-v8.json`. Before releasing either repository, execute the paired release gate from Serena (`scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server> [--receipt <path>]`), which requires clean committed trees, builds the selected server bundle (`npm run package`), hashes the exact built `out/index.js` artifact, validates both checkout SHAs and lockfile hashes before and after test execution, and runs all thirteen required paired tests with zero skips permitted:
 
 1. Built-bundle stdio protocol handshake, routing, and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
 2. Real TypeScript catalog producer to Python adapter consumer contract (`test_runtime_matlab_real_catalog_producer_through_python_adapter`).
 3. Real stdio transport attempt-budget enforcement for symbol queries (`test_runtime_matlab_query_symbols_attempt_budget`).
 4. Real stdio transport attempt-budget enforcement for field-path usages (`test_runtime_matlab_field_path_attempt_budget`).
 5. Real stdio transport attempt-budget enforcement for struct shape (`test_runtime_matlab_struct_shape_attempt_budget`).
-6. Real stdio declaration v7 contract (`test_runtime_matlab_declaration_contract`).
-7. Real stdio referencing-symbols and physical-owner v7 contract (`test_runtime_matlab_referencing_symbols_contract`).
+6. Real stdio declaration contract (`test_runtime_matlab_declaration_contract`).
+7. Real stdio referencing-symbols and physical-owner contract (`test_runtime_matlab_referencing_symbols_contract`).
 8. Real stdio bound navigation input-revision and stale-source rejection contract (`test_runtime_matlab_navigation_input_revision`).
 9. Real stdio navigation attempt-budget and consistency contract (`test_runtime_matlab_navigation_attempt_budget`).
 10. Real stdio authoritative implementation lookup contract (`test_runtime_matlab_implementations_contract`).
 11. Real stdio implementation consistency, race prevention, and attempt-budget contract (`test_runtime_matlab_implementations_consistency_and_attempt_budget`).
+12. Real stdio authoritative outgoing-calls v8 contract (`test_runtime_matlab_outgoing_calls_contract`).
+13. Real stdio outgoing-calls consistency and attempt-budget contract (`test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget`).

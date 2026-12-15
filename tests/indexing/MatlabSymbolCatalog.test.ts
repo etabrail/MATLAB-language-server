@@ -1087,7 +1087,7 @@ describe('MatlabSymbolCatalog', () => {
     })
 
     it('emits exact v7 open and closed source record shapes with independent fixed digests and signed int32 version bounds', () => {
-        const fixturePath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v7.json')
+        const fixturePath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v8.json')
         const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as {
             vectors: {
                 bom_crlf: { rawBytesBase64: string, rawByteSha256: string }

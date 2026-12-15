@@ -4,6 +4,7 @@ import * as crypto from 'crypto'
 import * as fs from 'fs/promises'
 import {
     ErrorCodes,
+    Location,
     LSPErrorCodes,
     Position,
     Range,
@@ -17,6 +18,8 @@ import FileInfoIndex, {
     FileLifecycleState,
     MatlabClassInfo,
     MatlabCodeInfo,
+    MatlabFunctionScopeInfo,
+    MatlabGlobalScopeInfo,
     TrackedFileInfoView
 } from './FileInfoIndex'
 import {
@@ -32,6 +35,15 @@ import {
 import { WorkspaceIndexState } from './WorkspaceIndexer'
 import MatlabSymbolCatalog from './MatlabSymbolCatalog'
 import { SourceIndex } from './MatlabSourceRecovery'
+import {
+    analyzeOutgoingCalls,
+    buildCallerQualifiedName,
+    classifyCallerKind,
+    getFunctionScopeOwnerUri,
+    makeUnsupportedOutgoingResult,
+    PreparedOutgoingCaller
+} from './OutgoingCallsEngine'
+import MatlabRunResolver, { isScriptEntry } from './MatlabRunResolver'
 import {
     buildDefinitionV6FromLegacyOutcome,
     buildEntityFromFlattenedNode,
@@ -68,6 +80,8 @@ import {
     NamedNavigationSelector,
     NamedReferenceTarget,
     NavigationSourceRecord,
+    OutgoingParams,
+    OutgoingResult,
     ReferenceOccurrenceOwnerV6,
     ReferenceOccurrenceV6,
     ReferencesV6Params,
@@ -540,18 +554,18 @@ export default class MatlabNavigationSession {
     }
 
     /**
-     * Prepares a bound input target using its actual open or closed lifecycle (never opening closed files),
+     * Prepares a bound source record using its actual open or closed lifecycle (never opening closed files),
      * and guarantees both current source and committed parse match the bound source record.
      */
-    async prepareBoundTarget (
-        target: BoundPositionTarget,
+    private async prepareBoundSource (
+        source: NavigationSourceRecord,
         documentManager: TextDocuments<TextDocument>
     ): Promise<{ canonicalUri: string, openDoc: TextDocument | null, entry: Readonly<FileIndexEntry>, syncedClassFolders: string[] }> {
-        const canonicalUri = toCanonicalFileUri(target.source.uri)
+        const canonicalUri = toCanonicalFileUri(source.uri)
 
         // 1. Check current live source BEFORE indexing/preparing
-        const openDoc = await this.verifyBoundSourceMatchesCurrent(target.source, documentManager)
-        const initialOpenEntry = target.source.lifecycleState === 'open'
+        const openDoc = await this.verifyBoundSourceMatchesCurrent(source, documentManager)
+        const initialOpenEntry = source.lifecycleState === 'open'
             ? this.deps.fileInfoIndex.getEntry(canonicalUri)
             : undefined
         const initialOpenGeneration = initialOpenEntry?.lifecycleState === 'open' ? initialOpenEntry.generation : undefined
@@ -562,7 +576,7 @@ export default class MatlabNavigationSession {
         }
 
         // 3. Prepare using the target's actual lifecycle
-        if (target.source.lifecycleState === 'open') {
+        if (source.lifecycleState === 'open') {
             if (openDoc == null) {
                 throw new BoundInputStaleError(`Bound open document "${canonicalUri}" closed before preparation.`)
             }
@@ -588,7 +602,7 @@ export default class MatlabNavigationSession {
             const existingRecord = buildNavigationSourceRecord(existing)
             const alreadyMatched = existingRecord != null &&
                 existingRecord.lifecycleState === 'closed' &&
-                existingRecord.rawByteSha256 === target.source.rawByteSha256
+                existingRecord.rawByteSha256 === source.rawByteSha256
 
             if (!alreadyMatched) {
                 if (typeof this.deps.indexer.ensureClosedFileIndexedFromDisk === 'function') {
@@ -645,15 +659,15 @@ export default class MatlabNavigationSession {
             syncedClassFolders.push(classDefFolder)
         }
 
-        // 6. Re-check current live source AND committed entry before interpreting position
-        await this.verifyBoundSourceMatchesCurrent(target.source, documentManager)
+        // 6. Re-check current live source AND committed entry before interpreting target
+        await this.verifyBoundSourceMatchesCurrent(source, documentManager)
         const committedEntry = this.deps.fileInfoIndex.getEntry(canonicalUri)
         if (initialOpenGeneration != null && committedEntry?.generation !== initialOpenGeneration) {
             throw new BoundInputStaleError(
                 `Bound open document "${canonicalUri}" underwent a lifecycle transition during preparation.`
             )
         }
-        this.verifyCommittedEntryMatchesBoundSource(committedEntry, target.source)
+        this.verifyCommittedEntryMatchesBoundSource(committedEntry, source)
 
         return {
             canonicalUri,
@@ -661,6 +675,17 @@ export default class MatlabNavigationSession {
             entry: committedEntry,
             syncedClassFolders
         }
+    }
+
+    /**
+     * Prepares a bound input target using its actual open or closed lifecycle (never opening closed files),
+     * and guarantees both current source and committed parse match the bound source record.
+     */
+    async prepareBoundTarget (
+        target: BoundPositionTarget,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<{ canonicalUri: string, openDoc: TextDocument | null, entry: Readonly<FileIndexEntry>, syncedClassFolders: string[] }> {
+        return await this.prepareBoundSource(target.source, documentManager)
     }
 
     /**
@@ -1973,6 +1998,405 @@ export default class MatlabNavigationSession {
 
         if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, implDeps)) {
             throw new ConsistencyInvalidatedError('Workspace snapshot changed before returning implementation result.')
+        }
+    }
+
+    /**
+     * Executes `matlab/resolveOutgoingCalls` (protocol v8) for either a file-scoped named
+     * callable selector or a source-bound script file, supporting both `indexWorkspace` modes
+     * within one shared 2-attempt server consistency budget.
+     */
+    async resolveOutgoingCalls (
+        params: OutgoingParams,
+        documentManager: TextDocuments<TextDocument>,
+        options?: { readonly onAttempt?: () => void }
+    ): Promise<OutgoingResult> {
+        const matlabConnection = await this.deps.matlabLifecycleManager.getMatlabConnection(true)
+        if (matlabConnection == null) {
+            LifecycleNotificationHelper.notifyMatlabRequirement()
+            reportTelemetry(RequestType.Definition, ActionErrorConditions.MatlabUnavailable)
+            throw new ResponseError(LSPErrorCodes.RequestFailed, 'MATLAB is unavailable.')
+        }
+
+        let lastConsistencyReason = 'Semantic dependencies changed during outgoing calls analysis.'
+
+        for (let attempt = 1; attempt <= MAX_CONSISTENCY_ATTEMPTS; attempt++) {
+            try {
+                return await this.runSingleOutgoingCallsAttempt(params, documentManager, options)
+            } catch (err) {
+                if (err instanceof BoundInputStaleError) {
+                    throw new ResponseError(LSPErrorCodes.ContentModified, err.message)
+                }
+                if (err instanceof ConsistencyInvalidatedError) {
+                    lastConsistencyReason = err.message
+                    if (attempt < MAX_CONSISTENCY_ATTEMPTS) {
+                        continue
+                    }
+                    throw new ResponseError(LSPErrorCodes.ContentModified, lastConsistencyReason)
+                }
+                throw err
+            }
+        }
+
+        throw new ResponseError(LSPErrorCodes.ContentModified, lastConsistencyReason)
+    }
+
+    private async runSingleOutgoingCallsAttempt (
+        params: OutgoingParams,
+        documentManager: TextDocuments<TextDocument>,
+        options?: { readonly onAttempt?: () => void }
+    ): Promise<OutgoingResult> {
+        options?.onAttempt?.()
+
+        if (this.definitionProvider == null) {
+            throw new ResponseError(
+                ErrorCodes.InternalError,
+                'DefinitionProvider is not configured on MatlabNavigationSession.'
+            )
+        }
+
+        const initialSessionRevision = typeof this.deps.matlabLifecycleManager.getEstablishedSessionRevision === 'function'
+            ? this.deps.matlabLifecycleManager.getEstablishedSessionRevision()
+            : null
+
+        let canonicalUri: string
+        let initialOpenDoc: TextDocument | null = null
+        let syncedClassFolders: string[] = []
+        let boundInputKey: string | undefined
+
+        if (params.target.kind === 'script') {
+            const prepared = await this.prepareBoundSource(params.target.source, documentManager)
+            canonicalUri = prepared.canonicalUri
+            initialOpenDoc = prepared.openDoc
+            syncedClassFolders = prepared.syncedClassFolders
+            boundInputKey = canonicalFileKey(canonicalUri)
+        } else {
+            const prepared = await this.prepareNamedNavigationFile(params.target, documentManager)
+            canonicalUri = prepared.canonicalUri
+            initialOpenDoc = findOpenDocumentByUri(documentManager, canonicalUri) ?? null
+            const classDefFolder = prepared.entry?.codeInfo?.classDefFolder ?? (() => {
+                const assoc = getAssociatedClassdefUriFromClassFolder(canonicalUri)
+                if (assoc == null) {
+                    return undefined
+                }
+                const assocFs = tryGetNormalizedFsPath(assoc)
+                return assocFs != null ? toCanonicalFileUri(dirnameNormalizedPath(assocFs)) : undefined
+            })()
+            if (classDefFolder != null) {
+                syncedClassFolders = [classDefFolder]
+            }
+        }
+
+        // Ensure MATLAB path is synchronized BEFORE pinning epochs for this attempt
+        let initialPathEpoch = this.deps.pathSynchronizer?.getPathEpoch() ?? 0
+        if (this.deps.pathSynchronizer != null && typeof this.deps.pathSynchronizer.ensurePathReady === 'function') {
+            try {
+                initialPathEpoch = await this.deps.pathSynchronizer.ensurePathReady()
+            } catch (err) {
+                throw new ResponseError(
+                    ErrorCodes.InternalError,
+                    `MATLAB path synchronization failed: ${String(err)}`
+                )
+            }
+        }
+        const initialResolverCacheEpoch = typeof this.deps.pathResolver.getCacheEpoch === 'function'
+            ? this.deps.pathResolver.getCacheEpoch()
+            : 0
+
+        const tracker = new NavigationReadTracker(
+            this.deps.fileInfoIndex,
+            this.deps.pathSynchronizer,
+            this.deps.pathResolver,
+            this.deps.matlabLifecycleManager,
+            initialPathEpoch,
+            initialResolverCacheEpoch,
+            initialSessionRevision,
+            boundInputKey
+        )
+
+        let usedWorkingDirectory = false
+        let initialWorkingDirectory: string | null = null
+        const getSynchronizedWorkingDirectory = async (): Promise<string | null> => {
+            if (!usedWorkingDirectory) {
+                usedWorkingDirectory = true
+                if (this.deps.pathSynchronizer != null && typeof this.deps.pathSynchronizer.getSynchronizedWorkingDirectory === 'function') {
+                    initialWorkingDirectory = await this.deps.pathSynchronizer.getSynchronizedWorkingDirectory()
+                } else {
+                    initialWorkingDirectory = null
+                }
+            }
+            return initialWorkingDirectory
+        }
+
+        const validateConsistency = async (): Promise<void> => {
+            await this.validateOutgoingAttemptFinalConsistency(
+                params,
+                documentManager,
+                tracker,
+                usedWorkingDirectory,
+                initialWorkingDirectory
+            )
+        }
+
+        // Select physical caller (and optional distinct linked prototype)
+        let physicalUri = canonicalUri
+        let physicalOpenDoc: TextDocument | null = initialOpenDoc
+        let physicalEntry: Readonly<FileIndexEntry> | undefined
+        let physicalEntity: NavigationEntityWithoutId | undefined
+        let prototypeEntity: NavigationEntityWithoutId | undefined
+        let prototypeEntry: Readonly<FileIndexEntry> | undefined
+        let targetFunctionDeclRange: Range | null = null
+        const extraSyncedFolders = [...syncedClassFolders]
+
+        if (params.target.kind === 'script') {
+            const pinnedEntry = tracker.getEntry(canonicalUri)
+            this.verifyCommittedEntryMatchesBoundSource(pinnedEntry, params.target.source)
+
+            if (!isScriptEntry(pinnedEntry) || pinnedEntry.normalizedSourceText == null) {
+                await validateConsistency()
+                return makeUnsupportedOutgoingResult(
+                    `Target file "${canonicalUri}" is not a MATLAB script; select a named function, method, or constructor instead.`
+                )
+            }
+
+            physicalEntry = pinnedEntry
+            physicalEntity = buildFileNavigationEntity(canonicalUri, pinnedEntry.normalizedSourceText)
+        } else {
+            const pinnedEntry = tracker.getEntry(canonicalUri)
+            let selected: { position: Position, entity: NavigationEntityWithoutId }
+            try {
+                selected = this.selectNamedNavigationTarget(canonicalUri, params.target.selector, pinnedEntry, tracker)
+            } catch (err) {
+                await validateConsistency()
+                throw err
+            }
+
+            if (selected.entity.entityKind !== 'symbol') {
+                await validateConsistency()
+                return makeUnsupportedOutgoingResult(
+                    `Outgoing calls are not supported on "${selected.entity.namePath}"; select a function, method, constructor, or script.`
+                )
+            }
+
+            const symKind = selected.entity.symbolKind
+            if (symKind === SymbolKind.Class) {
+                await validateConsistency()
+                return makeUnsupportedOutgoingResult(
+                    `Outgoing calls are not supported on classdef declaration "${selected.entity.name}"; select a method or constructor instead.`
+                )
+            }
+            if (symKind !== SymbolKind.Function && symKind !== SymbolKind.Method && symKind !== SymbolKind.Constructor) {
+                await validateConsistency()
+                return makeUnsupportedOutgoingResult(
+                    `Outgoing calls are not supported on "${selected.entity.namePath}"; select a function, method, constructor, or script.`
+                )
+            }
+
+            // Check whether the selected symbol is a method prototype in a classdef methods block
+            const classScope = pinnedEntry?.codeInfo?.globalScopeInfo.classScope
+            let matchedPrototype = false
+            if (classScope != null) {
+                for (const [methodName, methodInfo] of classScope.functionScopes.entries()) {
+                    const proto = methodInfo.prototypeDeclaration
+                    if (
+                        proto != null &&
+                        canonicalFileKey(proto.uri) === canonicalFileKey(canonicalUri) &&
+                        areRangesEqual(proto.declarationNameId.range, selected.entity.selectionRange)
+                    ) {
+                        matchedPrototype = true
+                        const concreteScope = methodInfo.functionScopeInfo
+                        if (concreteScope == null) {
+                            await validateConsistency()
+                            return makeUnsupportedOutgoingResult(
+                                `Method prototype "${methodName}" has no concrete executable body to inspect for outgoing calls.`
+                            )
+                        }
+                        const concreteUri = toCanonicalFileUri(getFunctionScopeOwnerUri(concreteScope))
+                        const concreteOpenDoc = findOpenDocumentByUri(documentManager, concreteUri) ?? null
+
+                        // Lazily index concrete body file before pinning if it lives in a second file
+                        if (canonicalFileKey(concreteUri) !== canonicalFileKey(canonicalUri)) {
+                            if (concreteOpenDoc != null) {
+                                if (typeof this.deps.documentIndexer.ensureDocumentParsed === 'function') {
+                                    await this.deps.documentIndexer.ensureDocumentParsed(concreteOpenDoc)
+                                } else {
+                                    await this.deps.documentIndexer.ensureDocumentIndexIsUpdated(concreteOpenDoc)
+                                }
+                            } else {
+                                const rawExisting = this.deps.fileInfoIndex.getEntry(concreteUri)
+                                if (rawExisting == null || rawExisting.status !== 'ok' || buildNavigationSourceRecord(rawExisting) == null) {
+                                    if (typeof this.deps.indexer.ensureClosedFileIndexedFromDisk === 'function') {
+                                        const idxRes = await this.deps.indexer.ensureClosedFileIndexedFromDisk(concreteUri)
+                                        if (idxRes.status === 'stale') {
+                                            throw new ConsistencyInvalidatedError(`Concrete method body "${concreteUri}" changed while indexing.`)
+                                        }
+                                    } else if (typeof this.deps.indexer.indexFileFromDisk === 'function') {
+                                        await this.deps.indexer.indexFileFromDisk(concreteUri)
+                                    } else if (typeof this.deps.indexer.indexFile === 'function') {
+                                        await this.deps.indexer.indexFile(concreteUri)
+                                    }
+                                }
+                            }
+                        }
+
+                        const concreteEntry = tracker.getEntry(concreteUri)
+                        const concreteEntity = materializeExactSymbolEntityForLocation(
+                            Location.create(concreteUri, concreteScope.declarationNameId.range),
+                            concreteEntry,
+                            {
+                                expectedKinds: new Set([SymbolKind.Function, SymbolKind.Method, SymbolKind.Constructor]),
+                                allowSection: false
+                            }
+                        )
+                        if (concreteEntity == null || concreteEntity.entityKind !== 'symbol' || concreteEntry == null) {
+                            await validateConsistency()
+                            throw new ResponseError(
+                                LSPErrorCodes.RequestFailed,
+                                `Concrete method body for "${methodName}" in "${concreteUri}" could not be verified.`
+                            )
+                        }
+
+                        physicalUri = concreteUri
+                        physicalOpenDoc = concreteOpenDoc
+                        physicalEntry = concreteEntry
+                        physicalEntity = concreteEntity
+                        prototypeEntity = selected.entity
+                        prototypeEntry = pinnedEntry
+                        targetFunctionDeclRange = concreteScope.declarationNameId.range
+                        break
+                    }
+                }
+            }
+
+            if (!matchedPrototype) {
+                physicalEntry = pinnedEntry
+                physicalEntity = selected.entity
+                targetFunctionDeclRange = selected.entity.selectionRange
+            }
+        }
+
+        if (physicalEntry == null || physicalEntity == null) {
+            await validateConsistency()
+            throw new ResponseError(
+                LSPErrorCodes.RequestFailed,
+                `Selected caller in "${physicalUri}" lacks committed parse evidence.`
+            )
+        }
+
+        const session = await this.definitionProvider.prepareTargetSession(
+            physicalUri,
+            physicalOpenDoc,
+            documentManager,
+            {
+                trackedView: tracker,
+                skipInitialTargetPreparation: true,
+                preSyncedClassFolders: extraSyncedFolders
+            }
+        )
+
+        let callerCtx = session.primaryOwnedScopes[0]
+        if (targetFunctionDeclRange != null) {
+            const matchedCtx = session.primaryOwnedScopes.find(
+                ctx => ctx.scope instanceof MatlabFunctionScopeInfo &&
+                    areRangesEqual(ctx.scope.declarationNameId.range, targetFunctionDeclRange as Range)
+            )
+            if (matchedCtx == null) {
+                await validateConsistency()
+                throw new ResponseError(
+                    LSPErrorCodes.RequestFailed,
+                    `Selected callable "${physicalEntity.namePath}" could not be aligned with an executable scope in "${physicalUri}".`
+                )
+            }
+            callerCtx = matchedCtx
+        } else {
+            const globalCtx = session.primaryOwnedScopes.find(ctx => ctx.scope instanceof MatlabGlobalScopeInfo)
+            if (globalCtx == null) {
+                await validateConsistency()
+                throw new ResponseError(
+                    LSPErrorCodes.RequestFailed,
+                    `Script "${physicalUri}" lacks an executable global scope.`
+                )
+            }
+            callerCtx = globalCtx
+        }
+
+        const preparedCaller: PreparedOutgoingCaller = {
+            scope: callerCtx.scope,
+            scopeKey: callerCtx.scopeKey,
+            parentFunctionScopes: callerCtx.parentFunctionScopes,
+            callerKind: classifyCallerKind(callerCtx.scope, callerCtx.parentFunctionScopes),
+            callerLabel: buildCallerQualifiedName(session.codeInfo, callerCtx.scope, callerCtx.parentFunctionScopes),
+            callerEntity: physicalEntity,
+            callerEntry: physicalEntry,
+            ...(prototypeEntity != null && prototypeEntry != null
+                ? { prototypeEntity, prototypeEntry }
+                : {})
+        }
+
+        const runResolver = new MatlabRunResolver({
+            pathResolver: this.deps.pathResolver,
+            lookupEntry: async (uri: string) => await session.ensureFileIndexed(uri),
+            isUriInWorkspace: session.isUriInWorkspace,
+            allowExternal: true,
+            requireCommittedSourceEvidence: true
+        })
+
+        let result: OutgoingResult
+        try {
+            result = await analyzeOutgoingCalls({
+                caller: preparedCaller,
+                session,
+                trackedView: tracker,
+                runResolver,
+                getSynchronizedWorkingDirectory
+            })
+        } catch (err) {
+            if (err instanceof ResponseError && err.code === LSPErrorCodes.RequestFailed) {
+                await validateConsistency()
+            }
+            throw err
+        }
+
+        await validateConsistency()
+        return result
+    }
+
+    private async validateOutgoingAttemptFinalConsistency (
+        params: OutgoingParams,
+        documentManager: TextDocuments<TextDocument>,
+        tracker: NavigationReadTracker,
+        usedWorkingDirectory: boolean,
+        initialWorkingDirectory: string | null
+    ): Promise<void> {
+        // 1. Recheck synchronized working directory if used during this attempt
+        let cwdChangedReason: string | null = null
+        if (
+            usedWorkingDirectory &&
+            this.deps.pathSynchronizer != null &&
+            typeof this.deps.pathSynchronizer.getSynchronizedWorkingDirectory === 'function'
+        ) {
+            const currentCwd = await this.deps.pathSynchronizer.getSynchronizedWorkingDirectory()
+            if (currentCwd !== initialWorkingDirectory) {
+                cwdChangedReason = `MATLAB synchronized working directory changed (${String(initialWorkingDirectory)} -> ${String(currentCwd)}).`
+            }
+        }
+
+        // 2. Verify live bound source BEFORE interpreting any dependency invalidation so bound failures take priority
+        if (params.target.kind === 'script') {
+            await this.verifyBoundSourceMatchesCurrent(params.target.source, documentManager)
+        }
+
+        // 3. Synchronous tracker check AFTER the last await
+        const consistency = tracker.checkConsistency()
+        if (!consistency.consistent) {
+            if (consistency.kind === 'bound_input') {
+                throw new BoundInputStaleError(consistency.reason)
+            }
+            throw new ConsistencyInvalidatedError(consistency.reason)
+        }
+
+        if (cwdChangedReason != null) {
+            throw new ConsistencyInvalidatedError(cwdChangedReason)
         }
     }
 }

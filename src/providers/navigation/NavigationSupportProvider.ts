@@ -42,15 +42,18 @@ import { createHierarchicalDocumentSymbols } from '../../indexing/MatlabSymbolTr
 import { canonicalFileKey, normalizeMatlabSourceText } from '../../utils/CanonicalUriUtils'
 import { DocumentUri } from 'vscode-languageserver-types'
 import DefinitionProvider, { DefinitionWithStatusResult } from './DefinitionProvider'
-import { DefinitionV6Result, parseReferencesV6Params, ReferencesV6Result } from './MatlabNavigationProtocol'
+import {
+    DefinitionV6Result,
+    OutgoingResult,
+    parseOutgoingParams,
+    parseReferencesV6Params,
+    ReferencesV6Result
+} from './MatlabNavigationProtocol'
 import MatlabNavigationSession from '../../indexing/MatlabNavigationSession'
-import OutgoingCallsProvider, { OutgoingCallsParams } from './OutgoingCallsProvider'
-import { OutgoingCallsWithStatusResult } from '../../indexing/OutgoingCallsEngine'
 
 class NavigationSupportProvider {
     private readonly definitionProvider: DefinitionProvider
     private readonly navigationSession: MatlabNavigationSession
-    private readonly outgoingCallsProvider: OutgoingCallsProvider
 
     constructor (
         protected matlabLifecycleManager: MatlabLifecycleManager,
@@ -76,11 +79,6 @@ class NavigationSupportProvider {
         }
         this.definitionProvider = new DefinitionProvider(navDeps)
         this.navigationSession = new MatlabNavigationSession(navDeps, this.definitionProvider)
-        this.outgoingCallsProvider = new OutgoingCallsProvider({
-            matlabLifecycleManager,
-            fileInfoIndex,
-            definitionProvider: this.definitionProvider
-        })
     }
 
     /**
@@ -117,14 +115,16 @@ class NavigationSupportProvider {
     }
 
     /**
-     * Handles custom `matlab/outgoingCallsWithStatus` requests returning depth-1 outgoing
-     * workspace callees, external callees, and unresolved call sites with tri-state status.
+     * Handles custom `matlab/resolveOutgoingCalls` (protocol v8) requests returning
+     * source-verified per-site outgoing calls, entities, and committed source records.
      */
-    async handleOutgoingCallsWithStatusRequest (
-        params: OutgoingCallsParams,
-        documentManager: TextDocuments<TextDocument>
-    ): Promise<OutgoingCallsWithStatusResult> {
-        return await this.outgoingCallsProvider.handleOutgoingCallsWithStatusRequest(params, documentManager)
+    async handleResolveOutgoingCallsRequest (
+        rawParams: unknown,
+        documentManager: TextDocuments<TextDocument>,
+        options?: { readonly onAttempt?: () => void }
+    ): Promise<OutgoingResult> {
+        const params = parseOutgoingParams(rawParams)
+        return await this.navigationSession.resolveOutgoingCalls(params, documentManager, options)
     }
 
     /**

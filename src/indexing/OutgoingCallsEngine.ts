@@ -1,23 +1,43 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { Position, Range, TextDocuments } from 'vscode-languageserver'
-import { TextDocument } from 'vscode-languageserver-textdocument'
-import FileInfoIndex, {
+import {
+    Location,
+    LSPErrorCodes,
+    Position,
+    Range,
+    ResponseError,
+    SymbolKind
+} from 'vscode-languageserver'
+import {
+    FileIndexEntry,
     MatlabClassdefInfo,
     MatlabClassInfo,
     MatlabCodeInfo,
     MatlabFunctionScopeInfo,
-    MatlabGlobalScopeInfo
+    MatlabGlobalScopeInfo,
+    TrackedFileInfoView
 } from './FileInfoIndex'
 import {
     DefinitionCandidateInfo,
     DefinitionWithStatusResult,
+    ExternalDefinitionTargetInfo,
     PreparedDefinitionSession
 } from '../providers/navigation/DefinitionProvider'
 import {
     analyzeFileDynamicDispatch,
     parseArgumentsBlockTypes
 } from './DynamicDispatchAnalyzer'
+import {
+    buildFileNavigationEntity,
+    materializeExactSymbolEntityForLocation,
+    NavigationEntityTableBuilder,
+    NavigationEntityWithoutId
+} from './MatlabDefinitionResolver'
+import MatlabRunResolver, {
+    BARE_SCRIPT_NAME_RE,
+    isScriptEntry
+} from './MatlabRunResolver'
+import OutgoingCallSites from './OutgoingCallSites'
 import {
     classifyMethodAttributes,
     parseEventDeclarations,
@@ -27,12 +47,12 @@ import {
 } from './MatlabSourceRecovery'
 import {
     findFunctionHeaderEndOffset,
-    getSourceIndexForEntry,
     ResolvedClassHandle
 } from './StaticReceiverTypeResolver'
 import {
     canonicalFileKey,
     isInPrivateFolder,
+    normalizeFileSystemPath,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../utils/CanonicalUriUtils'
@@ -40,11 +60,14 @@ import * as FileNameUtils from '../utils/FileNameUtils'
 import { isPositionWithinRange } from '../utils/PositionUtils'
 
 import type {
+    CallEdge,
+    DefinitionCandidateV6,
     OutgoingCallEdgeKind,
     OutgoingCallerKind,
     OutgoingCallsCompletenessStatus,
     OutgoingCallTargetKind,
-    OutgoingCallUnresolvedKind
+    OutgoingCallUnresolvedKind,
+    OutgoingResult
 } from '../providers/navigation/MatlabNavigationProtocol'
 
 export type {
@@ -56,76 +79,36 @@ export type {
 }
 
 // ============================================================================
-// Public Protocol & Engine Types
+// Public Engine Types (Protocol v8)
 // ============================================================================
 
-export interface OutgoingCallerInfo {
-    readonly uri: string
-    readonly name: string
-    readonly qualifiedName: string
-    readonly kind: OutgoingCallerKind
-    readonly range: Range
-    readonly selectionRange: Range
+export interface PreparedOutgoingCaller {
+    readonly scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo
+    readonly scopeKey: string
+    readonly parentFunctionScopes: readonly MatlabFunctionScopeInfo[]
+    readonly callerKind: OutgoingCallerKind
+    readonly callerLabel: string
+    readonly callerEntity: NavigationEntityWithoutId
+    readonly callerEntry: Readonly<FileIndexEntry>
+    readonly prototypeEntity?: NavigationEntityWithoutId
+    readonly prototypeEntry?: Readonly<FileIndexEntry>
 }
 
-export interface OutgoingWorkspaceCallee {
-    readonly uri: string
-    readonly name: string
-    readonly qualifiedName: string
-    readonly kind: OutgoingCallTargetKind
-    readonly range: Range
-    readonly selectionRange: Range
-    readonly edgeKinds: readonly OutgoingCallEdgeKind[]
-    readonly isVirtualDispatch: boolean
-    readonly fromRanges: readonly Range[]
-    readonly expressions: readonly string[]
-}
-
-export interface OutgoingExternalCallee {
-    readonly qualifiedName: string
-    readonly kind: OutgoingCallTargetKind
-    readonly uri?: string
-    readonly fsPath?: string
-    readonly edgeKinds: readonly OutgoingCallEdgeKind[]
-    readonly isVirtualDispatch: boolean
-    readonly fromRanges: readonly Range[]
-    readonly expressions: readonly string[]
-}
-
-export interface OutgoingUnresolvedCall {
-    readonly range: Range
-    readonly expression: string
-    readonly kind: OutgoingCallUnresolvedKind
-    readonly reason: string
-    readonly candidates?: readonly DefinitionCandidateInfo[]
-}
-
-export interface OutgoingCallsWithStatusResult {
-    readonly status: OutgoingCallsCompletenessStatus
-    readonly reason?: string
-    readonly analysisScope: 'targeted_depth_one'
-    readonly caller?: OutgoingCallerInfo
-    readonly workspaceCallees: readonly OutgoingWorkspaceCallee[]
-    readonly externalCallees: readonly OutgoingExternalCallee[]
-    readonly unresolvedCalls: readonly OutgoingUnresolvedCall[]
-}
-
-export interface OutgoingCallsAnalysisOptions {
+export interface PreparedOutgoingAttempt {
+    readonly caller: PreparedOutgoingCaller
     readonly session: PreparedDefinitionSession
-    readonly position: Position
-    readonly fileInfoIndex: FileInfoIndex
-    readonly documentManager: TextDocuments<TextDocument>
-    readonly prepareSessionForUri?: (uri: string) => Promise<PreparedDefinitionSession | null>
+    readonly trackedView: TrackedFileInfoView
+    readonly runResolver: MatlabRunResolver
+    readonly getSynchronizedWorkingDirectory: () => Promise<string | null>
 }
 
-export function makeUnsupportedOutgoingCallsResult (reason: string): OutgoingCallsWithStatusResult {
+export function makeUnsupportedOutgoingResult (reason: string): OutgoingResult {
     return {
         status: 'unsupported',
         reason,
-        analysisScope: 'targeted_depth_one',
-        workspaceCallees: [],
-        externalCallees: [],
-        unresolvedCalls: []
+        sites: [],
+        entities: [],
+        sources: []
     }
 }
 
@@ -157,18 +140,6 @@ function comparePositions (a: Position, b: Position): number {
     return a.character - b.character
 }
 
-function compareRanges (a: Range, b: Range): number {
-    const startCmp = comparePositions(a.start, b.start)
-    if (startCmp !== 0) {
-        return startCmp
-    }
-    return comparePositions(a.end, b.end)
-}
-
-function rangeKey (r: Range): string {
-    return `${r.start.line}:${r.start.character}-${r.end.line}:${r.end.character}`
-}
-
 function isRangeWithinRange (inner: Range, outer: Range): boolean {
     return comparePositions(inner.start, outer.start) >= 0 && comparePositions(inner.end, outer.end) <= 0
 }
@@ -177,7 +148,7 @@ function isNonCallableExternalKind (kind?: string): boolean {
     return kind === 'property' || kind === 'event'
 }
 
-function getFunctionScopeOwnerUri (fnScope: MatlabFunctionScopeInfo): string {
+export function getFunctionScopeOwnerUri (fnScope: MatlabFunctionScopeInfo): string {
     let parent = fnScope.parentScope
     while (!(parent instanceof MatlabGlobalScopeInfo)) {
         parent = parent.parentScope
@@ -195,7 +166,7 @@ function buildQualifiedTopLevelName (codeInfo: MatlabCodeInfo, name: string): st
     return codeInfo.package.length > 0 ? `${codeInfo.package}.${name}` : name
 }
 
-function buildCallerQualifiedName (
+export function buildCallerQualifiedName (
     codeInfo: MatlabCodeInfo,
     scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
     parentFunctions: readonly MatlabFunctionScopeInfo[]
@@ -230,7 +201,7 @@ function buildCallerQualifiedName (
     return fileStem.length > 0 && fileStem !== fnName ? `${fileQual}/${fnName}` : fnName
 }
 
-function classifyCallerKind (
+export function classifyCallerKind (
     scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
     parentFunctions: readonly MatlabFunctionScopeInfo[]
 ): OutgoingCallerKind {
@@ -960,18 +931,45 @@ function isClassSealed (classdefInfo: MatlabClassdefInfo, sourceIndex: SourceInd
     return /\bSealed\b(?:\s*=\s*true\b)?/i.test(header) && !/\bSealed\s*=\s*false\b/i.test(header)
 }
 
+const CALLABLE_SYMBOL_KINDS: ReadonlySet<SymbolKind> = new Set([
+    SymbolKind.Function,
+    SymbolKind.Method,
+    SymbolKind.Constructor,
+    SymbolKind.Class
+])
+
+function isZeroEmptyRange (r: Range): boolean {
+    return r.start.line === 0 && r.start.character === 0 && r.end.line === 0 && r.end.character === 0
+}
+
+function sanitizeExternalTarget (ext: ExternalDefinitionTargetInfo): ExternalDefinitionTargetInfo {
+    const uri = ext.uri != null && ext.uri.length > 0 ? toCanonicalFileUri(ext.uri) : undefined
+    const fsPath = ext.fsPath != null && ext.fsPath.length > 0 ? normalizeFileSystemPath(ext.fsPath) : undefined
+    return {
+        qualifiedName: ext.qualifiedName,
+        ...(uri != null ? { uri } : {}),
+        ...(fsPath != null ? { fsPath } : {}),
+        ...(ext.kind != null ? { kind: ext.kind } : {})
+    }
+}
+
+function sourceIndexFromTrackedEntry (entry: Readonly<FileIndexEntry> | undefined): SourceIndex | null {
+    return entry != null && typeof entry.normalizedSourceText === 'string'
+        ? new SourceIndex(entry.normalizedSourceText)
+        : null
+}
+
 function classifyWorkspaceLocation (
     uri: string,
     selectionRange: Range,
-    fileInfoIndex: FileInfoIndex,
-    documentManager: TextDocuments<TextDocument>
+    trackedView: TrackedFileInfoView
 ): ClassifiedWorkspaceTarget {
     const canonicalUri = toCanonicalFileUri(uri)
-    const entry = fileInfoIndex.getEntry(canonicalUri)
-    const codeInfo = entry?.codeInfo
+    const entry = trackedView.getEntry(canonicalUri)
+    const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
     const fallbackStem = buildFileStem(canonicalUri)
 
-    if (codeInfo == null) {
+    if (entry == null || codeInfo == null) {
         return {
             isCallable: true,
             uri: canonicalUri,
@@ -984,9 +982,26 @@ function classifyWorkspaceLocation (
         }
     }
 
-    const sourceIndex = getSourceIndexForEntry(entry, documentManager)
+    const sourceIndex = sourceIndexFromTrackedEntry(entry)
     const classScope = codeInfo.globalScopeInfo.classScope
     const classdefInfo = classScope?.classdefInfo
+
+    // 0. Proven plain script target at file-level (0,0)-(0,0) checked BEFORE global variable defs
+    //    so a variable assigned at column 0 (`x = 1;`) never shadows the script file itself.
+    if (isScriptEntry(entry) && isZeroEmptyRange(selectionRange)) {
+        const endLine = sourceIndex != null ? Math.max(0, sourceIndex.lineStarts.length - 1) : 0
+        const fullRange = Range.create(0, 0, endLine, 0)
+        return {
+            isCallable: true,
+            uri: canonicalUri,
+            name: fallbackStem,
+            qualifiedName: buildQualifiedTopLevelName(codeInfo, fallbackStem),
+            kind: 'script',
+            range: fullRange,
+            selectionRange: Range.create(0, 0, 0, 0),
+            isVirtualEligible: false
+        }
+    }
 
     // 1. Classdef declaration itself (constructor call / class target)
     if (classdefInfo != null && isPositionWithinRange(selectionRange.start, classdefInfo.declarationNameId.range)) {
@@ -1069,8 +1084,8 @@ function classifyWorkspaceLocation (
                     const ownerClass: MatlabClassInfo | undefined = codeInfo.globalScopeInfo.classScope ?? codeInfo.associatedClassInfo
                     const ownerClassdef = ownerClass?.classdefInfo
                     const ownerUri = ownerClassdef?.parentScope.codeInfo.uri
-                    const ownerEntry = ownerUri != null ? fileInfoIndex.getEntry(ownerUri) : undefined
-                    const ownerSource = getSourceIndexForEntry(ownerEntry, documentManager)
+                    const ownerEntry = ownerUri != null ? trackedView.getEntry(ownerUri) : undefined
+                    const ownerSource = sourceIndexFromTrackedEntry(ownerEntry)
                     const sealedClass = ownerClassdef != null && isClassSealed(ownerClassdef, ownerSource)
                     let memberPos: Position | null = null
                     if (fnInfo.prototypeDeclaration != null) {
@@ -1216,23 +1231,6 @@ function classifyWorkspaceLocation (
         }
     }
 
-    // 5. Plain script target (`Range(0,0,0,0)`)
-    const hasPrimaryFn = Array.from(codeInfo.globalScopeInfo.functionScopes.values()).some(f => f.isPublic && !f.isMethod)
-    if (classScope == null && !hasPrimaryFn && selectionRange.start.line === 0 && selectionRange.start.character === 0) {
-        const endLine = sourceIndex != null ? Math.max(0, sourceIndex.lineStarts.length - 1) : 0
-        const fullRange = Range.create(0, 0, endLine, 0)
-        return {
-            isCallable: true,
-            uri: canonicalUri,
-            name: fallbackStem,
-            qualifiedName: buildQualifiedTopLevelName(codeInfo, fallbackStem),
-            kind: 'script',
-            range: fullRange,
-            selectionRange: Range.create(0, 0, 0, 0),
-            isVirtualEligible: false
-        }
-    }
-
     return {
         isCallable: true,
         uri: canonicalUri,
@@ -1246,128 +1244,53 @@ function classifyWorkspaceLocation (
 }
 
 // ============================================================================
-// Main Outgoing Calls Analysis Engine (Depth-1)
+// Main Outgoing Calls Analysis Engine (Depth-1, Protocol v8)
 // ============================================================================
 
 export async function analyzeOutgoingCalls (
-    options: OutgoingCallsAnalysisOptions
-): Promise<OutgoingCallsWithStatusResult> {
-    let session = options.session
-    let position = options.position
-    const { fileInfoIndex, documentManager } = options
-
-    // 1. Validate & resolve caller scope (including @Class prototype -> concrete @Class/method.m)
-    const initialCodeInfo = session.codeInfo
-    const initialClassScope = initialCodeInfo.globalScopeInfo.classScope
-    const initialClassdef = initialClassScope?.classdefInfo
-
-    if (initialClassScope != null && initialClassdef != null) {
-        if (isPositionWithinRange(position, initialClassdef.declarationNameId.range)) {
-            return makeUnsupportedOutgoingCallsResult(
-                `Outgoing calls are not supported on classdef declaration "${initialClassdef.declarationNameId.name}"; select a method or constructor instead.`
-            )
-        }
-        for (const prop of initialClassScope.properties.values()) {
-            if (isPositionWithinRange(position, prop.range)) {
-                return makeUnsupportedOutgoingCallsResult(
-                    `Outgoing calls are not supported on property "${prop.name}"; select a function, method, constructor, or script.`
-                )
-            }
-        }
-        for (const enumMem of initialClassScope.enumerations.values()) {
-            if (isPositionWithinRange(position, enumMem.range)) {
-                return makeUnsupportedOutgoingCallsResult(
-                    `Outgoing calls are not supported on enumeration member "${enumMem.name}"; select a function, method, constructor, or script.`
-                )
-            }
-        }
-        if (session.sourceIndex != null && initialClassdef.eventsBlocks.length > 0) {
-            for (const ev of parseEventDeclarations(session.sourceIndex, initialClassdef)) {
-                if (isPositionWithinRange(position, ev.range)) {
-                    return makeUnsupportedOutgoingCallsResult(
-                        `Outgoing calls are not supported on event "${ev.name}"; select a function, method, constructor, or script.`
-                    )
-                }
-            }
-        }
-
-        // Check method prototype in classdef `methods` block
-        for (const [methodName, methodInfo] of initialClassScope.functionScopes.entries()) {
-            const proto = methodInfo.prototypeDeclaration
-            if (
-                proto != null &&
-                canonicalFileKey(proto.uri) === canonicalFileKey(initialCodeInfo.uri) &&
-                isPositionWithinRange(position, proto.range)
-            ) {
-                const concreteScope = methodInfo.functionScopeInfo
-                if (concreteScope == null) {
-                    return makeUnsupportedOutgoingCallsResult(
-                        `Method prototype "${methodName}" has no concrete executable body to inspect for outgoing calls.`
-                    )
-                }
-                const concreteUri = getFunctionScopeOwnerUri(concreteScope)
-                if (canonicalFileKey(concreteUri) !== canonicalFileKey(initialCodeInfo.uri)) {
-                    if (options.prepareSessionForUri == null) {
-                        return makeUnsupportedOutgoingCallsResult(
-                            `Cannot inspect external @Class method "${methodName}" without session loader.`
-                        )
-                    }
-                    const nextSession = await options.prepareSessionForUri(concreteUri)
-                    if (nextSession == null) {
-                        return makeUnsupportedOutgoingCallsResult(
-                            `Could not prepare analysis session for external @Class method "${methodName}".`
-                        )
-                    }
-                    session = nextSession
-                    position = concreteScope.declarationNameId.range.start
-                } else {
-                    position = concreteScope.declarationNameId.range.start
-                }
-                break
-            }
-        }
-    }
-
+    attempt: PreparedOutgoingAttempt
+): Promise<OutgoingResult> {
+    const { caller, session, trackedView, runResolver, getSynchronizedWorkingDirectory } = attempt
     const codeInfo = session.codeInfo
     const sourceIndex = session.sourceIndex
     const canonicalUri = session.canonicalUri
+    const callerScope = caller.scope
 
-    // Pick innermost owning scope for `position`
-    let callerCtx = session.primaryOwnedScopes[0]
-    for (const ctx of session.primaryOwnedScopes) {
-        if (ctx.scope instanceof MatlabFunctionScopeInfo && isPositionWithinRange(position, ctx.scope.range)) {
-            callerCtx = ctx
+    const table = new NavigationEntityTableBuilder()
+    const entityLabelById = new Map<string, string>()
+
+    const registerEntity = (
+        spec: NavigationEntityWithoutId,
+        entry: Readonly<FileIndexEntry> | undefined,
+        label?: string
+    ): string | null => {
+        const id = table.addEntity(spec, entry)
+        if (id != null && !entityLabelById.has(id)) {
+            entityLabelById.set(id, label ?? ('qualifiedName' in spec && spec.qualifiedName != null ? spec.qualifiedName : spec.namePath))
         }
+        return id
     }
 
-    const callerScope = callerCtx.scope
-    const hasPrimaryPublicFn = Array.from(codeInfo.globalScopeInfo.functionScopes.values()).some(f => f.isPublic && !f.isMethod)
-    if (callerScope instanceof MatlabGlobalScopeInfo) {
-        if (codeInfo.globalScopeInfo.classScope != null || hasPrimaryPublicFn) {
-            return makeUnsupportedOutgoingCallsResult(
-                'Cursor is outside any executable function, method, or script body.'
+    const callerId = registerEntity(caller.callerEntity, caller.callerEntry, caller.callerLabel)
+    if (callerId == null) {
+        throw new ResponseError(
+            LSPErrorCodes.RequestFailed,
+            `Selected caller "${caller.callerLabel}" lacks committed source evidence.`
+        )
+    }
+
+    let prototypeId: string | undefined
+    if (caller.prototypeEntity != null && caller.prototypeEntry != null) {
+        const protoId = registerEntity(caller.prototypeEntity, caller.prototypeEntry)
+        if (protoId == null) {
+            throw new ResponseError(
+                LSPErrorCodes.RequestFailed,
+                `Linked method prototype for "${caller.callerLabel}" lacks committed source evidence.`
             )
         }
-    }
-
-    // Build caller metadata
-    const callerRange: Range = callerScope instanceof MatlabFunctionScopeInfo
-        ? callerScope.range
-        : Range.create(0, 0, sourceIndex != null ? Math.max(0, sourceIndex.lineStarts.length - 1) : 0, 0)
-    const callerSelectionRange: Range = callerScope instanceof MatlabFunctionScopeInfo
-        ? callerScope.declarationNameId.range
-        : Range.create(0, 0, 0, 0)
-    const callerName = callerScope instanceof MatlabFunctionScopeInfo
-        ? callerScope.declarationNameId.name
-        : buildFileStem(canonicalUri)
-
-    const callerInfo: OutgoingCallerInfo = {
-        uri: canonicalUri,
-        name: callerName,
-        qualifiedName: buildCallerQualifiedName(codeInfo, callerScope, callerCtx.parentFunctionScopes),
-        kind: classifyCallerKind(callerScope, callerCtx.parentFunctionScopes),
-        range: callerRange,
-        selectionRange: callerSelectionRange
+        if (protoId !== callerId) {
+            prototypeId = protoId
+        }
     }
 
     // Compute excluded child-function ranges and signature header boundary
@@ -1414,34 +1337,7 @@ export async function analyzeOutgoingCalls (
         return callerScope.argumentsBlocks.some(b => isRangeWithinRange(r, b))
     }
 
-    // Aggregators
-    interface MutableWorkspaceCallee {
-        uri: string
-        name: string
-        qualifiedName: string
-        kind: OutgoingCallTargetKind
-        range: Range
-        selectionRange: Range
-        edgeKinds: Set<OutgoingCallEdgeKind>
-        isVirtualDispatch: boolean
-        fromRanges: Map<string, Range>
-        expressions: Set<string>
-    }
-    interface MutableExternalCallee {
-        qualifiedName: string
-        kind: OutgoingCallTargetKind
-        uri?: string
-        fsPath?: string
-        edgeKinds: Set<OutgoingCallEdgeKind>
-        isVirtualDispatch: boolean
-        fromRanges: Map<string, Range>
-        expressions: Set<string>
-    }
-
-    const workspaceMap = new Map<string, MutableWorkspaceCallee>()
-    const externalMap = new Map<string, MutableExternalCallee>()
-    const unresolvedList: OutgoingUnresolvedCall[] = []
-    const unresolvedDedup = new Set<string>()
+    const sitesCollector = new OutgoingCallSites(id => entityLabelById.get(id) ?? id)
     const pendingNotFoundBuiltins: Array<{
         bareName: string
         fromRange: Range
@@ -1451,63 +1347,75 @@ export async function analyzeOutgoingCalls (
     }> = []
     const handledStartKeys = new Set<string>()
 
-    const recordUnresolved = (entry: OutgoingUnresolvedCall): void => {
-        const key = `${rangeKey(entry.range)}|${entry.kind}|${entry.expression}`
-        if (unresolvedDedup.has(key)) {
-            return
-        }
-        unresolvedDedup.add(key)
-        unresolvedList.push(entry)
+    const recordUnresolvedSite = (
+        range: Range,
+        expression: string,
+        issue: OutgoingCallUnresolvedKind,
+        reason: string,
+        candidates: readonly DefinitionCandidateV6[] = []
+    ): void => {
+        sitesCollector.record({
+            range,
+            expression,
+            kind: 'unresolved',
+            issue,
+            reason,
+            candidates
+        })
     }
 
-    const recordWorkspaceHit = (
-        target: ClassifiedWorkspaceTarget,
-        fromRange: Range,
-        expression: string,
-        edgeKind: OutgoingCallEdgeKind,
-        viaInstanceDispatch: boolean
-    ): void => {
-        if (!target.isCallable) {
-            return
+    const materializeCandidates = (rawCandidates?: readonly DefinitionCandidateInfo[]): DefinitionCandidateV6[] => {
+        if (rawCandidates == null || rawCandidates.length === 0) {
+            return []
         }
-        const effectiveEdgeKind: OutgoingCallEdgeKind =
-            edgeKind === 'direct_call' && (target.kind === 'class' || target.kind === 'constructor')
-                ? 'constructor'
-                : edgeKind
-        const isVirtual = viaInstanceDispatch && edgeKind !== 'superclass_call' && target.isVirtualEligible
-        const key = `${canonicalFileKey(target.uri)}|${target.selectionRange.start.line}:${target.selectionRange.start.character}`
-        let existing = workspaceMap.get(key)
-        if (existing == null) {
-            existing = {
-                uri: target.uri,
-                name: target.name,
-                qualifiedName: target.qualifiedName,
-                kind: target.kind,
-                range: target.range,
-                selectionRange: target.selectionRange,
-                edgeKinds: new Set<OutgoingCallEdgeKind>(),
-                isVirtualDispatch: isVirtual,
-                fromRanges: new Map<string, Range>(),
-                expressions: new Set<string>()
+        const out: DefinitionCandidateV6[] = []
+        for (const cand of rawCandidates) {
+            if (cand.uri != null && cand.range != null && session.isUriInWorkspace(cand.uri)) {
+                const candUri = toCanonicalFileUri(cand.uri)
+                const candEntry = trackedView.getEntry(candUri)
+                let spec: NavigationEntityWithoutId | null = null
+                if (candEntry != null && isScriptEntry(candEntry) && isZeroEmptyRange(cand.range) && candEntry.normalizedSourceText != null) {
+                    spec = buildFileNavigationEntity(candUri, candEntry.normalizedSourceText)
+                } else {
+                    const exact = materializeExactSymbolEntityForLocation(
+                        Location.create(candUri, cand.range),
+                        candEntry,
+                        { expectedKinds: CALLABLE_SYMBOL_KINDS, allowSection: false }
+                    )
+                    if (exact != null && exact.entityKind === 'symbol') {
+                        spec = exact
+                    }
+                }
+                if (spec != null) {
+                    const id = registerEntity(spec, candEntry, cand.label)
+                    if (id != null) {
+                        out.push({ kind: 'local', label: cand.label, entityId: id })
+                    }
+                }
+            } else if (cand.uri != null && !session.isUriInWorkspace(cand.uri)) {
+                const candUri = toCanonicalFileUri(cand.uri)
+                const fsPath = tryGetNormalizedFsPath(candUri) ?? undefined
+                out.push({
+                    kind: 'external',
+                    label: cand.label,
+                    externalTarget: sanitizeExternalTarget({
+                        qualifiedName: cand.label,
+                        uri: candUri,
+                        ...(fsPath != null ? { fsPath } : {})
+                    })
+                })
             }
-            workspaceMap.set(key, existing)
-        } else if (isVirtual) {
-            existing.isVirtualDispatch = true
         }
-        existing.edgeKinds.add(effectiveEdgeKind)
-        existing.fromRanges.set(rangeKey(fromRange), fromRange)
-        existing.expressions.add(expression)
+        return out
     }
 
-    const recordExternalHit = (
-        ext: NonNullable<DefinitionWithStatusResult['externalTarget']>,
-        fromRange: Range,
-        expression: string,
+    const buildExternalEdge = (
+        ext: ExternalDefinitionTargetInfo,
         edgeKind: OutgoingCallEdgeKind,
         viaInstanceDispatch: boolean
-    ): void => {
+    ): CallEdge | null => {
         if (isNonCallableExternalKind(ext.kind)) {
-            return
+            return null
         }
         const mappedKind: OutgoingCallTargetKind = ((): OutgoingCallTargetKind => {
             switch (ext.kind) {
@@ -1524,26 +1432,12 @@ export async function analyzeOutgoingCalls (
                 ? 'constructor'
                 : edgeKind
         const isVirtual = viaInstanceDispatch && edgeKind !== 'superclass_call' && mappedKind === 'method'
-        const key = `${ext.qualifiedName.toLowerCase()}|${ext.uri != null ? canonicalFileKey(ext.uri) : ''}`
-        let existing = externalMap.get(key)
-        if (existing == null) {
-            existing = {
-                qualifiedName: ext.qualifiedName,
-                kind: mappedKind,
-                uri: ext.uri,
-                fsPath: ext.fsPath,
-                edgeKinds: new Set<OutgoingCallEdgeKind>(),
-                isVirtualDispatch: isVirtual,
-                fromRanges: new Map<string, Range>(),
-                expressions: new Set<string>()
-            }
-            externalMap.set(key, existing)
-        } else if (isVirtual) {
-            existing.isVirtualDispatch = true
+        return {
+            target: { kind: 'external', externalTarget: sanitizeExternalTarget(ext) },
+            targetKind: mappedKind,
+            edgeKind: effectiveEdgeKind,
+            isVirtualDispatch: isVirtual
         }
-        existing.edgeKinds.add(effectiveEdgeKind)
-        existing.fromRanges.set(rangeKey(fromRange), fromRange)
-        existing.expressions.add(expression)
     }
 
     const recordResolutionOutcome = (
@@ -1554,34 +1448,108 @@ export async function analyzeOutgoingCalls (
         viaInstanceDispatch: boolean
     ): void => {
         if (res.status === 'resolved') {
+            const edges: CallEdge[] = []
+            const unverifiedReasons: string[] = []
             for (const loc of res.locations) {
-                const classified = classifyWorkspaceLocation(loc.uri, loc.range, fileInfoIndex, documentManager)
-                recordWorkspaceHit(classified, fromRange, expression, edgeKind, viaInstanceDispatch)
+                const classified = classifyWorkspaceLocation(loc.uri, loc.range, trackedView)
+                if (!classified.isCallable) {
+                    continue
+                }
+                const targetEntry = trackedView.getEntry(classified.uri)
+                let spec: NavigationEntityWithoutId | null = null
+                if (classified.kind === 'script') {
+                    if (targetEntry != null && isScriptEntry(targetEntry) && targetEntry.normalizedSourceText != null) {
+                        spec = buildFileNavigationEntity(classified.uri, targetEntry.normalizedSourceText)
+                    }
+                } else if (classified.kind !== 'unknown') {
+                    const exact = materializeExactSymbolEntityForLocation(loc, targetEntry, {
+                        expectedKinds: CALLABLE_SYMBOL_KINDS,
+                        allowSection: false
+                    })
+                    if (exact != null && exact.entityKind === 'symbol') {
+                        spec = exact
+                    }
+                }
+                if (spec == null) {
+                    unverifiedReasons.push(`Local target "${classified.qualifiedName}" in "${classified.uri}" could not be verified as a callable symbol or script.`)
+                    continue
+                }
+                const entityId = registerEntity(spec, targetEntry, classified.qualifiedName)
+                if (entityId == null) {
+                    unverifiedReasons.push(`Local target "${classified.qualifiedName}" in "${classified.uri}" lacks committed source evidence.`)
+                    continue
+                }
+                const effectiveEdgeKind: OutgoingCallEdgeKind =
+                    edgeKind === 'direct_call' && (classified.kind === 'class' || classified.kind === 'constructor')
+                        ? 'constructor'
+                        : edgeKind
+                const isVirtual = viaInstanceDispatch && edgeKind !== 'superclass_call' && classified.isVirtualEligible
+                edges.push({
+                    target: { kind: 'entity', entityId },
+                    targetKind: classified.kind,
+                    edgeKind: effectiveEdgeKind,
+                    isVirtualDispatch: isVirtual
+                })
+            }
+
+            if (unverifiedReasons.length > 0) {
+                const provenCandidates: DefinitionCandidateV6[] = edges.map(edge =>
+                    edge.target.kind === 'entity'
+                        ? {
+                                kind: 'local',
+                                label: entityLabelById.get(edge.target.entityId) ?? edge.target.entityId,
+                                entityId: edge.target.entityId
+                            }
+                        : {
+                                kind: 'external',
+                                label: edge.target.externalTarget.qualifiedName,
+                                externalTarget: edge.target.externalTarget
+                            }
+                )
+                recordUnresolvedSite(fromRange, expression, 'unverified_target', unverifiedReasons[0], provenCandidates)
+                return
+            }
+
+            if (edges.length > 0) {
+                sitesCollector.record({
+                    range: fromRange,
+                    expression,
+                    kind: 'resolved',
+                    edges
+                })
             }
             return
         }
         if (res.status === 'external' && res.externalTarget != null) {
-            recordExternalHit(res.externalTarget, fromRange, expression, edgeKind, viaInstanceDispatch)
+            const edge = buildExternalEdge(res.externalTarget, edgeKind, viaInstanceDispatch)
+            if (edge != null) {
+                sitesCollector.record({
+                    range: fromRange,
+                    expression,
+                    kind: 'resolved',
+                    edges: [edge]
+                })
+            }
             return
         }
         if (res.status === 'ambiguous') {
-            recordUnresolved({
-                range: fromRange,
+            recordUnresolvedSite(
+                fromRange,
                 expression,
-                kind: 'ambiguous',
-                reason: res.reason ?? `Ambiguous target for "${expression}".`,
-                candidates: res.candidates
-            })
+                'ambiguous',
+                res.reason ?? `Ambiguous target for "${expression}".`,
+                materializeCandidates(res.candidates)
+            )
             return
         }
         if (res.status === 'unsupported') {
             const isRelease = (res.reason ?? '').includes('R2019a vs R2019b+')
-            recordUnresolved({
-                range: fromRange,
+            recordUnresolvedSite(
+                fromRange,
                 expression,
-                kind: isRelease ? 'release_ambiguous' : 'unsupported',
-                reason: res.reason ?? `Unsupported call target "${expression}".`
-            })
+                isRelease ? 'release_ambiguous' : 'unsupported',
+                res.reason ?? `Unsupported call target "${expression}".`
+            )
             return
         }
         const bareCandidate = expression.startsWith('@') ? expression.slice(1) : expression
@@ -1595,12 +1563,12 @@ export async function analyzeOutgoingCalls (
             })
             return
         }
-        recordUnresolved({
-            range: fromRange,
+        recordUnresolvedSite(
+            fromRange,
             expression,
-            kind: 'not_found',
-            reason: res.reason ?? `Could not resolve call target "${expression}".`
-        })
+            'not_found',
+            res.reason ?? `Could not resolve call target "${expression}".`
+        )
     }
 
     // Per-caller memoization for identical bare/dotted names resolved via resolveNameInScope
@@ -1639,55 +1607,85 @@ export async function analyzeOutgoingCalls (
     )
 
     for (const evalCall of dynamicAnalysis.evalCalls) {
-        if (evalCall.scopeKey !== callerCtx.scopeKey || !isOwnedBodyRange(evalCall.range)) {
+        if (evalCall.scopeKey !== caller.scopeKey || !isOwnedBodyRange(evalCall.range)) {
             continue
         }
         markHandledPos(evalCall.range.start)
-        recordUnresolved({
-            range: evalCall.range,
-            expression: evalCall.expression,
-            kind: 'eval_taint',
-            reason: `Dynamic "${evalCall.kind}" call "${evalCall.expression}" may execute arbitrary code that cannot be statically resolved.`
-        })
+        recordUnresolvedSite(
+            evalCall.range,
+            evalCall.expression,
+            'eval_taint',
+            `Dynamic "${evalCall.kind}" call "${evalCall.expression}" may execute arbitrary code that cannot be statically resolved.`
+        )
     }
 
     for (const runCall of dynamicAnalysis.runCalls) {
-        if (runCall.scopeKey !== callerCtx.scopeKey || !isOwnedBodyRange(runCall.range)) {
+        if (runCall.scopeKey !== caller.scopeKey || !isOwnedBodyRange(runCall.range)) {
             continue
         }
         markHandledPos(runCall.range.start)
-        if (runCall.resolvedPath != null) {
-            const targetUri = toCanonicalFileUri(runCall.resolvedPath)
-            if (session.isUriInWorkspace(targetUri)) {
-                await session.ensureFileIndexed(targetUri)
-                const classified = classifyWorkspaceLocation(targetUri, Range.create(0, 0, 0, 0), fileInfoIndex, documentManager)
-                recordWorkspaceHit(classified, runCall.range, runCall.expression, 'dynamic_literal_call', false)
-            } else {
-                recordExternalHit(
-                    {
-                        qualifiedName: buildFileStem(targetUri),
-                        uri: targetUri,
-                        fsPath: runCall.resolvedPath,
-                        kind: 'script'
-                    },
-                    runCall.range,
-                    runCall.expression,
-                    'dynamic_literal_call',
-                    false
-                )
+        const hasCdInScope = dynamicAnalysis.scopesWithCd.has(caller.scopeKey)
+        const needsCwd = runCall.resolvedPath != null &&
+            !runCall.isAbsolutePath &&
+            !BARE_SCRIPT_NAME_RE.test(runCall.resolvedPath.trim())
+        const cwd = needsCwd ? await getSynchronizedWorkingDirectory() : null
+        const runRes = await runResolver.resolve(runCall, {
+            callerUri: canonicalUri,
+            synchronizedWorkingDirectory: cwd,
+            isNestedScript: false,
+            hasCdInScope
+        })
+        if (runRes.status === 'local') {
+            const targetEntry = trackedView.getEntry(runRes.uri)
+            if (targetEntry != null && isScriptEntry(targetEntry) && targetEntry.normalizedSourceText != null) {
+                const scriptSpec = buildFileNavigationEntity(runRes.uri, targetEntry.normalizedSourceText)
+                const entityId = registerEntity(scriptSpec, targetEntry)
+                if (entityId != null) {
+                    sitesCollector.record({
+                        range: runCall.range,
+                        expression: runCall.expression,
+                        kind: 'resolved',
+                        edges: [{
+                            target: { kind: 'entity', entityId },
+                            targetKind: 'script',
+                            edgeKind: 'dynamic_literal_call',
+                            isVirtualDispatch: false
+                        }]
+                    })
+                    continue
+                }
             }
-        } else {
-            recordUnresolved({
-                range: runCall.range,
-                expression: runCall.expression,
-                kind: 'dynamic_dispatch',
-                reason: runCall.unresolvedReason ?? `Dynamic run(...) script path "${runCall.expression}" cannot be statically resolved.`
-            })
+            recordUnresolvedSite(
+                runCall.range,
+                runCall.expression,
+                'unverified_target',
+                `Resolved local script "${runRes.uri}" lacks committed script evidence.`
+            )
+            continue
         }
+        if (runRes.status === 'external') {
+            const edge = buildExternalEdge(runRes.externalTarget, 'dynamic_literal_call', false)
+            if (edge != null) {
+                sitesCollector.record({
+                    range: runCall.range,
+                    expression: runCall.expression,
+                    kind: 'resolved',
+                    edges: [edge]
+                })
+            }
+            continue
+        }
+        const issue: OutgoingCallUnresolvedKind =
+            runCall.resolvedPath == null ||
+            hasCdInScope ||
+            (needsCwd && (cwd == null || cwd.trim().length === 0))
+                ? 'dynamic_dispatch'
+                : 'not_found'
+        recordUnresolvedSite(runCall.range, runCall.expression, issue, runRes.reason)
     }
 
     for (const strCall of dynamicAnalysis.stringDispatchCalls) {
-        if (strCall.scopeKey !== callerCtx.scopeKey || !isOwnedBodyRange(strCall.range)) {
+        if (strCall.scopeKey !== caller.scopeKey || !isOwnedBodyRange(strCall.range)) {
             continue
         }
         if (strCall.kind === 'runtests' || strCall.kind === 'handle') {
@@ -1695,12 +1693,12 @@ export async function analyzeOutgoingCalls (
         }
         markHandledPos(strCall.range.start)
         if (strCall.isUnresolved) {
-            recordUnresolved({
-                range: strCall.range,
-                expression: strCall.expression,
-                kind: 'dynamic_dispatch',
-                reason: strCall.unresolvedReason ?? `Dynamic ${strCall.kind} call "${strCall.expression}" cannot be statically resolved.`
-            })
+            recordUnresolvedSite(
+                strCall.range,
+                strCall.expression,
+                'dynamic_dispatch',
+                strCall.unresolvedReason ?? `Dynamic ${strCall.kind} call "${strCall.expression}" cannot be statically resolved.`
+            )
             continue
         }
         const edgeKind: OutgoingCallEdgeKind = strCall.kind === 'str2func' ? 'function_handle' : 'dynamic_literal_call'
@@ -1740,7 +1738,7 @@ export async function analyzeOutgoingCalls (
         if (callerScope instanceof MatlabFunctionScopeInfo && (callerScope.inputArgs.has(varName) || callerScope.outputArgs.has(varName))) {
             return true
         }
-        for (const parentFn of callerCtx.parentFunctionScopes) {
+        for (const parentFn of caller.parentFunctionScopes) {
             if (parentFn.variables.has(varName) || parentFn.inputArgs.has(varName) || parentFn.outputArgs.has(varName)) {
                 return true
             }
@@ -1798,18 +1796,15 @@ export async function analyzeOutgoingCalls (
 
             if (recovered.hasDynamicMemberAccess) {
                 markHandledPos(callRange.start)
-                recordUnresolved({
-                    range: callRange,
-                    expression: exprText,
-                    kind: 'dynamic_dispatch',
-                    reason: `Dynamic member access "${exprText}" cannot be statically resolved.`
-                })
+                recordUnresolvedSite(
+                    callRange,
+                    exprText,
+                    'dynamic_dispatch',
+                    `Dynamic member access "${exprText}" cannot be statically resolved.`
+                )
                 continue
             }
 
-            // If leading component is a bound variable (e.g., captured outer struct/object inside a
-            // nested or anonymous function), apply variable-receiver rules rather than treating a
-            // bare struct field read `cfg.waveform.nSymbols` as an unresolved call.
             if (!recovered.isFunctionHandle && isBoundVariableInCallerOrParent(firstName)) {
                 const hasParens = sourceIndex != null && isFollowedByOpenParen(sourceIndex, lastComp.range.end)
                 if (sourceIndex != null && isAssignmentLhs(sourceIndex, lastComp.range.end)) {
@@ -1818,12 +1813,12 @@ export async function analyzeOutgoingCalls (
                 if (recovered.components.length === 1) {
                     if (hasParens && handleTaintedVars.has(firstName)) {
                         markHandledPos(callRange.start)
-                        recordUnresolved({
-                            range: callRange,
-                            expression: `${firstName}(...)`,
-                            kind: 'indirect_handle_call',
-                            reason: `Indirect invocation through function-handle variable "${firstName}(...)" cannot be statically guaranteed to target a single callee.`
-                        })
+                        recordUnresolvedSite(
+                            callRange,
+                            `${firstName}(...)`,
+                            'indirect_handle_call',
+                            `Indirect invocation through function-handle variable "${firstName}(...)" cannot be statically guaranteed to target a single callee.`
+                        )
                     }
                     continue
                 }
@@ -1837,12 +1832,12 @@ export async function analyzeOutgoingCalls (
                 }
                 if (hasParens && handleTaintedFields.has(exprText)) {
                     markHandledPos(callRange.start)
-                    recordUnresolved({
-                        range: callRange,
-                        expression: `${exprText}(...)`,
-                        kind: 'indirect_handle_call',
-                        reason: `Indirect invocation through function-handle field "${exprText}(...)" cannot be statically resolved.`
-                    })
+                    recordUnresolvedSite(
+                        callRange,
+                        `${exprText}(...)`,
+                        'indirect_handle_call',
+                        `Indirect invocation through function-handle field "${exprText}(...)" cannot be statically resolved.`
+                    )
                     continue
                 }
                 const receiverClass = await session.resolveReceiverClassAtScope(firstName, callRange.start)
@@ -1851,7 +1846,7 @@ export async function analyzeOutgoingCalls (
                     const res = await session.resolveAtPosition(lastComp.range.start)
                     if (res.status === 'resolved') {
                         const anyCallable = res.locations.some(loc =>
-                            classifyWorkspaceLocation(loc.uri, loc.range, fileInfoIndex, documentManager).isCallable
+                            classifyWorkspaceLocation(loc.uri, loc.range, trackedView).isCallable
                         )
                         if (anyCallable) {
                             markHandledPos(callRange.start)
@@ -1873,12 +1868,12 @@ export async function analyzeOutgoingCalls (
                 }
                 if (hasParens) {
                     markHandledPos(callRange.start)
-                    recordUnresolved({
-                        range: callRange,
-                        expression: exprText,
-                        kind: 'untyped_receiver',
-                        reason: `Cannot statically resolve "${exprText}(...)": receiver "${firstName}" has no statically known class type.`
-                    })
+                    recordUnresolvedSite(
+                        callRange,
+                        exprText,
+                        'untyped_receiver',
+                        `Cannot statically resolve "${exprText}(...)": receiver "${firstName}" has no statically known class type.`
+                    )
                 }
                 continue
             }
@@ -1925,8 +1920,6 @@ export async function analyzeOutgoingCalls (
             if (sourceIndex != null && isInsideImportStatement(sourceIndex, classRef.range.start)) {
                 continue
             }
-            // Only treat class references as outgoing calls when actually invoked (`Cls(...)`) or handled (`@Cls`)
-            // (ignores `classdef Sub < Base`, `?Cls` meta-class refs, and property/argument type annotations).
             const isHandle = sourceIndex != null && isPrecededByAtSign(sourceIndex, classRef.range.start)
             const isCall = sourceIndex != null && isFollowedByOpenParen(sourceIndex, classRef.range.end)
             const isDottedStatic = sourceIndex != null && isFollowedByDot(sourceIndex, classRef.range.end)
@@ -1949,7 +1942,6 @@ export async function analyzeOutgoingCalls (
     // =========================================================================
     // PASS C: Variable-rooted calls (typed methods, obj.method@Super, indirect handle calls, untyped receivers)
     // =========================================================================
-
     for (const [varName, varInfo] of callerScope.variables.entries()) {
         for (const ref of varInfo.references) {
             if (!isOwnedBodyRange(ref.range) || isInArgumentsBlock(ref.range)) {
@@ -1976,12 +1968,12 @@ export async function analyzeOutgoingCalls (
             if (recovered.components.length === 1) {
                 if (hasParens && handleTaintedVars.has(varName) && !isAssignmentLhs(sourceIndex, lastComp.range.end)) {
                     markHandledPos(chainRange.start)
-                    recordUnresolved({
-                        range: chainRange,
-                        expression: `${varName}(...)`,
-                        kind: 'indirect_handle_call',
-                        reason: `Indirect invocation through function-handle variable "${varName}(...)" cannot be statically guaranteed to target a single callee.`
-                    })
+                    recordUnresolvedSite(
+                        chainRange,
+                        `${varName}(...)`,
+                        'indirect_handle_call',
+                        `Indirect invocation through function-handle variable "${varName}(...)" cannot be statically guaranteed to target a single callee.`
+                    )
                 }
                 continue
             }
@@ -2005,12 +1997,12 @@ export async function analyzeOutgoingCalls (
             // Check handle-tainted struct field invocation `s.cb(...)`
             if (hasParens && handleTaintedFields.has(chainText)) {
                 markHandledPos(chainRange.start)
-                recordUnresolved({
-                    range: chainRange,
-                    expression: `${chainText}(...)`,
-                    kind: 'indirect_handle_call',
-                    reason: `Indirect invocation through function-handle field "${chainText}(...)" cannot be statically resolved.`
-                })
+                recordUnresolvedSite(
+                    chainRange,
+                    `${chainText}(...)`,
+                    'indirect_handle_call',
+                    `Indirect invocation through function-handle field "${chainText}(...)" cannot be statically resolved.`
+                )
                 continue
             }
 
@@ -2020,13 +2012,13 @@ export async function analyzeOutgoingCalls (
             if (receiverClass.kind === 'ambiguous') {
                 if (hasParens) {
                     markHandledPos(chainRange.start)
-                    recordUnresolved({
-                        range: chainRange,
-                        expression: chainText,
-                        kind: 'ambiguous',
-                        reason: receiverClass.reason,
-                        candidates: receiverClass.candidates
-                    })
+                    recordUnresolvedSite(
+                        chainRange,
+                        chainText,
+                        'ambiguous',
+                        receiverClass.reason,
+                        materializeCandidates(receiverClass.candidates)
+                    )
                 }
                 continue
             }
@@ -2034,17 +2026,15 @@ export async function analyzeOutgoingCalls (
             const isExplicitStructClass = receiverClass.kind === 'external_class' && receiverClass.qualifiedName.toLowerCase() === 'struct'
 
             if ((receiverClass.kind === 'workspace_class' || receiverClass.kind === 'external_class') && !isExplicitStructClass) {
-                // Known class receiver: resolve member via Wave 7 session
                 const res = await session.resolveAtPosition(lastComp.range.start)
                 if (res.status === 'resolved') {
                     const anyCallable = res.locations.some(loc =>
-                        classifyWorkspaceLocation(loc.uri, loc.range, fileInfoIndex, documentManager).isCallable
+                        classifyWorkspaceLocation(loc.uri, loc.range, trackedView).isCallable
                     )
                     if (anyCallable) {
                         markHandledPos(chainRange.start)
                         recordResolutionOutcome(res, chainRange, chainText, 'direct_call', true)
                     }
-                    // Otherwise it's a property/event/enum read or property array indexing (`obj.data(i)`) -> skip cleanly!
                 } else if (res.status === 'external' && res.externalTarget != null) {
                     if (!isNonCallableExternalKind(res.externalTarget.kind)) {
                         markHandledPos(chainRange.start)
@@ -2057,21 +2047,18 @@ export async function analyzeOutgoingCalls (
                 continue
             }
 
-            // Proven struct receiver (`struct(...)`, dotted writes, `isfield`/`isstruct`, etc.):
-            // `cfg.channel.pJammer(mask)` is struct-field array indexing, NOT a method call.
             if (isExplicitStructClass || knownStructVars.has(varName)) {
                 continue
             }
 
-            // Untyped non-struct variable with `var.member(...)`: fail closed as `untyped_receiver`
             if (hasParens) {
                 markHandledPos(chainRange.start)
-                recordUnresolved({
-                    range: chainRange,
-                    expression: chainText,
-                    kind: 'untyped_receiver',
-                    reason: `Cannot statically resolve "${chainText}(...)": receiver "${varName}" has no statically known class type.`
-                })
+                recordUnresolvedSite(
+                    chainRange,
+                    chainText,
+                    'untyped_receiver',
+                    `Cannot statically resolve "${chainText}(...)": receiver "${varName}" has no statically known class type.`
+                )
             }
         }
     }
@@ -2084,76 +2071,39 @@ export async function analyzeOutgoingCalls (
         const confirmedBuiltins = await session.checkBuiltins(uniqueNames)
         for (const pending of pendingNotFoundBuiltins) {
             if (confirmedBuiltins.has(pending.bareName)) {
-                recordExternalHit(
-                    {
-                        qualifiedName: pending.bareName,
-                        kind: 'builtin'
-                    },
-                    pending.fromRange,
-                    pending.expression,
+                const edge = buildExternalEdge(
+                    { qualifiedName: pending.bareName, kind: 'builtin' },
                     pending.edgeKind,
                     false
                 )
+                if (edge != null) {
+                    sitesCollector.record({
+                        range: pending.fromRange,
+                        expression: pending.expression,
+                        kind: 'resolved',
+                        edges: [edge]
+                    })
+                }
             } else {
-                recordUnresolved({
-                    range: pending.fromRange,
-                    expression: pending.expression,
-                    kind: 'not_found',
-                    reason: pending.reason
-                })
+                recordUnresolvedSite(pending.fromRange, pending.expression, 'not_found', pending.reason)
             }
         }
     }
 
     // =========================================================================
-    // Finalize Deterministic Output & Tri-State Completeness
+    // Finalize Deterministic Site Output & Tri-State Completeness
     // =========================================================================
-    const workspaceCallees: OutgoingWorkspaceCallee[] = Array.from(workspaceMap.values())
-        .map(item => {
-            const sortedFrom = Array.from(item.fromRanges.values()).sort(compareRanges)
-            return {
-                uri: item.uri,
-                name: item.name,
-                qualifiedName: item.qualifiedName,
-                kind: item.kind,
-                range: item.range,
-                selectionRange: item.selectionRange,
-                edgeKinds: Array.from(item.edgeKinds).sort(),
-                isVirtualDispatch: item.isVirtualDispatch,
-                fromRanges: sortedFrom,
-                expressions: Array.from(item.expressions).sort()
-            }
-        })
-        .sort((a, b) => {
-            const cmp = compareRanges(a.fromRanges[0], b.fromRanges[0])
-            return cmp !== 0 ? cmp : a.qualifiedName.localeCompare(b.qualifiedName)
-        })
+    const sites = sitesCollector.finish()
+    const unresolvedSites = sites.filter(
+        (s): s is Extract<typeof s, { kind: 'unresolved' }> => s.kind === 'unresolved'
+    )
+    const entities = table.buildEntities()
+    const sources = table.buildSources()
 
-    const externalCallees: OutgoingExternalCallee[] = Array.from(externalMap.values())
-        .map(item => {
-            const sortedFrom = Array.from(item.fromRanges.values()).sort(compareRanges)
-            return {
-                qualifiedName: item.qualifiedName,
-                kind: item.kind,
-                ...(item.uri != null ? { uri: item.uri } : {}),
-                ...(item.fsPath != null ? { fsPath: item.fsPath } : {}),
-                edgeKinds: Array.from(item.edgeKinds).sort(),
-                isVirtualDispatch: item.isVirtualDispatch,
-                fromRanges: sortedFrom,
-                expressions: Array.from(item.expressions).sort()
-            }
-        })
-        .sort((a, b) => {
-            const cmp = compareRanges(a.fromRanges[0], b.fromRanges[0])
-            return cmp !== 0 ? cmp : a.qualifiedName.localeCompare(b.qualifiedName)
-        })
-
-    const unresolvedCalls = [...unresolvedList].sort((a, b) => compareRanges(a.range, b.range))
-
-    if (unresolvedCalls.length > 0) {
+    if (unresolvedSites.length > 0) {
         const kindCounts = new Map<OutgoingCallUnresolvedKind, number>()
-        for (const u of unresolvedCalls) {
-            kindCounts.set(u.kind, (kindCounts.get(u.kind) ?? 0) + 1)
+        for (const u of unresolvedSites) {
+            kindCounts.set(u.issue, (kindCounts.get(u.issue) ?? 0) + 1)
         }
         const summary = Array.from(kindCounts.entries())
             .sort((a, b) => a[0].localeCompare(b[0]))
@@ -2161,21 +2111,23 @@ export async function analyzeOutgoingCalls (
             .join(', ')
         return {
             status: 'partial',
-            reason: `Outgoing calls for "${callerInfo.qualifiedName}" are partial due to ${unresolvedCalls.length} unresolved call site(s) (${summary}).`,
-            analysisScope: 'targeted_depth_one',
-            caller: callerInfo,
-            workspaceCallees,
-            externalCallees,
-            unresolvedCalls
+            reason: `Outgoing calls for "${caller.callerLabel}" are partial due to ${unresolvedSites.length} unresolved call site(s) (${summary}).`,
+            callerId,
+            callerKind: caller.callerKind,
+            ...(prototypeId != null ? { prototypeId } : {}),
+            sites,
+            entities,
+            sources
         }
     }
 
     return {
         status: 'complete',
-        analysisScope: 'targeted_depth_one',
-        caller: callerInfo,
-        workspaceCallees,
-        externalCallees,
-        unresolvedCalls: []
+        callerId,
+        callerKind: caller.callerKind,
+        ...(prototypeId != null ? { prototypeId } : {}),
+        sites,
+        entities,
+        sources
     }
 }

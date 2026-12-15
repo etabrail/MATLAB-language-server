@@ -28,7 +28,6 @@ import ExecuteCommandProvider, { MatlabLSCommands } from './providers/lspCommand
 import NavigationSupportProvider from './providers/navigation/NavigationSupportProvider'
 import ImplementationProvider from './providers/navigation/ImplementationProvider'
 import FieldPathProvider, { FieldPathUsagesParams, StructShapeParams } from './providers/navigation/FieldPathProvider'
-import { OutgoingCallsParams } from './providers/navigation/OutgoingCallsProvider'
 import WorkspaceSymbolProvider from './providers/navigation/WorkspaceSymbolProvider'
 import { SymbolQueryParams } from './indexing/MatlabSymbolCatalog'
 import SafeDeleteProvider, { SafeDeleteParams } from './providers/refactoring/SafeDeleteProvider'
@@ -636,8 +635,8 @@ export async function startServer (): Promise<void> {
         return await fieldPathProvider.handleStructShapeWithStatusRequest(params, documentManager)
     })
 
-    registerAnalysisRequest('matlab/outgoingCallsWithStatus', async (params: OutgoingCallsParams) => {
-        return await navigationSupportProvider.handleOutgoingCallsWithStatusRequest(params, documentManager)
+    registerAnalysisRequest('matlab/resolveOutgoingCalls', async (params: unknown) => {
+        return await navigationSupportProvider.handleResolveOutgoingCallsRequest(params, documentManager)
     })
 
     connection.onDocumentSymbol(async params => {
