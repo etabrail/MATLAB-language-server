@@ -169,6 +169,37 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         })
     }
 
+    it('counts shared producers once across successive conditional writes', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const src = [
+            'function cfg = build(a, b)',
+            "cfg = struct('stable', struct('value', 1), 'mode', 2);",
+            'if a',
+            '    cfg.mode = 3;',
+            'end',
+            'if b',
+            '    cfg.extra = 4;',
+            'end',
+            'end'
+        ].join('\n')
+        const uri = h.addFile('/repo/build.m', src)
+        const target = h.target(uri, 0, 9)
+
+        for (const siteMode of ['counts', 'sampled'] as const) {
+            const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode }, h.documentManager)
+            assert.ok(result.outcome === 'analyzed')
+            const { stable, mode, extra } = result.fields
+            const fields = [stable, stable.children.value, mode, extra]
+            assert.deepStrictEqual(fields.map(field => field.produced), ['always', 'always', 'always', 'conditional'])
+            if (siteMode === 'counts') {
+                assert.deepStrictEqual(fields.map(field => field.omittedBySource?.[0].producers), [1, 1, 2, 1])
+            } else {
+                assert.ok('siteContexts' in result)
+                assert.deepStrictEqual(fields.map(field => field.producers?.map(site => site.range.start.line)), [[1], [1], [1, 3], [6]])
+            }
+        }
+    })
+
     it('retains revisions for reads and checks beyond the example limits', async () => {
         const h = createFieldAnalysisProviderHarness()
         const src = [

@@ -7398,6 +7398,14 @@ function joinProducedFieldMaps (
         if (!chargeMaterialization(budget, 1)) {
             break
         }
+
+        // Reuse unchanged leaves. Nested joins must still account for children in the materialization budget.
+        const shared = maps[0].get(k)
+        if (!hasAbsentBranch && shared?.presence === 'always' && shared.children.size === 0 && maps.every(m => m.get(k) === shared)) {
+            out.set(k, shared)
+            continue
+        }
+
         const presentCount = maps.reduce((acc, m) => acc + (m.has(k) ? 1 : 0), 0)
         const alwaysPresent =
             !hasAbsentBranch &&
