@@ -1625,7 +1625,8 @@ export async function analyzeOutgoingCalls (
         }
         markHandledPos(runCall.range.start)
         const hasCdInScope = dynamicAnalysis.scopesWithCd.has(caller.scopeKey)
-        const needsCwd = runCall.resolvedPath != null &&
+        const needsCwd = !hasCdInScope &&
+            runCall.resolvedPath != null &&
             !runCall.isAbsolutePath &&
             !BARE_SCRIPT_NAME_RE.test(runCall.resolvedPath.trim())
         const cwd = needsCwd ? await getSynchronizedWorkingDirectory() : null
