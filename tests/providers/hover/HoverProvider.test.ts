@@ -265,19 +265,19 @@ describe('HoverProvider & MvmExternalHelpProvider (Wave 8b & 8c)', () => {
 
         // 1. Context-sensitive / shadowed external cache key separation
         const keyA = buildExternalHelpCacheKey(
-            { qualifiedName: 'shadowFn', fsPath: 'C:/toolboxA/shadowFn.m', kind: 'function' },
+            { origin: 'file', qualifiedName: 'shadowFn', uri: 'file:///c%3A/toolboxA/shadowFn.m', kind: 'function' },
             'file:///repo/dir1/a.m'
         )
         const keyB = buildExternalHelpCacheKey(
-            { qualifiedName: 'shadowFn', fsPath: 'C:/toolboxB/shadowFn.m', kind: 'function' },
+            { origin: 'file', qualifiedName: 'shadowFn', uri: 'file:///c%3A/toolboxB/shadowFn.m', kind: 'function' },
             'file:///repo/dir2/b.m'
         )
         const keyBuiltinCtx1 = buildExternalHelpCacheKey(
-            { qualifiedName: 'helper', kind: 'builtin' },
+            { origin: 'builtin', qualifiedName: 'helper', kind: 'builtin' },
             'file:///repo/dir1/a.m'
         )
         const keyBuiltinCtx2 = buildExternalHelpCacheKey(
-            { qualifiedName: 'helper', kind: 'builtin' },
+            { origin: 'builtin', qualifiedName: 'helper', kind: 'builtin' },
             'file:///repo/dir2/b.m'
         )
         assert.notStrictEqual(keyA, keyB)
@@ -300,8 +300,9 @@ describe('HoverProvider & MvmExternalHelpProvider (Wave 8b & 8c)', () => {
         })
 
         const targetRcos = {
+            origin: 'file' as const,
             qualifiedName: 'rcosdesign',
-            fsPath: 'C:/MATLAB/toolbox/signal/rcosdesign.m',
+            uri: 'file:///c%3A/MATLAB/toolbox/signal/rcosdesign.m',
             kind: 'function' as const
         }
         const [md1, md2] = await Promise.all([
@@ -330,8 +331,9 @@ describe('HoverProvider & MvmExternalHelpProvider (Wave 8b & 8c)', () => {
             })
         })
         const targetStale = {
+            origin: 'file' as const,
             qualifiedName: 'upfirdn',
-            fsPath: 'C:/MATLAB/toolbox/signal/upfirdn.m',
+            uri: 'file:///c%3A/MATLAB/toolbox/signal/upfirdn.m',
             kind: 'function' as const
         }
         const staleLookup = extProvider.lookupExternalHelpBounded(targetStale, CALLER_URI)
@@ -371,8 +373,9 @@ describe('HoverProvider & MvmExternalHelpProvider (Wave 8b & 8c)', () => {
             releaseLate = resolve
         }))
         const targetSlow = {
+            origin: 'file' as const,
             qualifiedName: 'RandStream',
-            fsPath: 'C:/MATLAB/toolbox/matlab/randfun/RandStream.m',
+            uri: 'file:///c%3A/MATLAB/toolbox/matlab/randfun/RandStream.m',
             kind: 'class' as const
         }
         const clock1 = sinon.useFakeTimers()
@@ -438,8 +441,9 @@ describe('HoverProvider & MvmExternalHelpProvider (Wave 8b & 8c)', () => {
         } as unknown as PathSynchronizer
         const slowPathProvider = new MvmExternalHelpProvider(fakeMvm, slowPathSync, fakePathResolver, 30)
         const targetDeferredSync = {
+            origin: 'file' as const,
             qualifiedName: 'fft',
-            fsPath: 'C:/MATLAB/toolbox/matlab/datafun/fft.m',
+            uri: 'file:///c%3A/MATLAB/toolbox/matlab/datafun/fft.m',
             kind: 'function' as const
         }
         fevalStub.onCall(5).resolves({
@@ -475,8 +479,9 @@ describe('HoverProvider & MvmExternalHelpProvider (Wave 8b & 8c)', () => {
 
         // 6. Malformed status='ok', MVM error, rejected feval, and status='not_found' are NEVER cached (Medium #7)
         const uncachedTarget = {
+            origin: 'file' as const,
             qualifiedName: 'malformedTarget',
-            fsPath: 'C:/MATLAB/toolbox/malformedTarget.m',
+            uri: 'file:///c%3A/MATLAB/toolbox/malformedTarget.m',
             kind: 'function' as const
         }
         fevalStub.onCall(6).resolves({ result: [{ status: 'ok' }] })
@@ -502,5 +507,103 @@ describe('HoverProvider & MvmExternalHelpProvider (Wave 8b & 8c)', () => {
         const recoveredMd = await extProvider.getExternalHoverMarkdown(uncachedTarget, CALLER_URI)
         assert.strictEqual(fevalStub.callCount, 12)
         assert.ok(recoveredMd.includes('VALID RECOVERED HELP'))
+    })
+
+    describe('V9 identity', () => {
+        it('separates equal names in different folders, derives native fsPath from file URI, and isolates pathless caller contexts', async () => {
+            const fevalStub = sinon.stub()
+            fevalStub.onCall(0).resolves({
+                result: [makeMdaStruct({
+                    status: 'ok',
+                    name: 'dupFn',
+                    helpText: 'HELP FROM FOLDER A',
+                    resolvedPath: 'C:/toolboxA/dupFn.m',
+                    whichDescription: '',
+                    truncated: false
+                })]
+            })
+            fevalStub.onCall(1).resolves({
+                result: [makeMdaStruct({
+                    status: 'ok',
+                    name: 'dupFn',
+                    helpText: 'HELP FROM FOLDER B',
+                    resolvedPath: 'C:/toolboxB/dupFn.m',
+                    whichDescription: '',
+                    truncated: false
+                })]
+            })
+            fevalStub.onCall(2).resolves({
+                result: [makeMdaStruct({
+                    status: 'ok',
+                    name: 'MetaCls',
+                    helpText: 'META HELP DIR 1',
+                    resolvedPath: '',
+                    whichDescription: 'MetaCls is a built-in class',
+                    truncated: false
+                })]
+            })
+            fevalStub.onCall(3).resolves({
+                result: [makeMdaStruct({
+                    status: 'ok',
+                    name: 'MetaCls',
+                    helpText: 'META HELP DIR 2',
+                    resolvedPath: '',
+                    whichDescription: 'MetaCls is a built-in class',
+                    truncated: false
+                })]
+            })
+
+            const fakeMvm: MvmHelpClient = {
+                isReady: () => true,
+                feval: fevalStub
+            }
+            const extProvider = new MvmExternalHelpProvider(fakeMvm, undefined, undefined, 0)
+
+            const fileTargetA = {
+                origin: 'file' as const,
+                qualifiedName: 'dupFn',
+                kind: 'function' as const,
+                uri: 'file:///c%3A/toolboxA/dupFn.m'
+            }
+            const fileTargetB = {
+                origin: 'file' as const,
+                qualifiedName: 'dupFn',
+                kind: 'function' as const,
+                uri: 'file:///c%3A/toolboxB/dupFn.m'
+            }
+            const metaTarget = {
+                origin: 'metadata' as const,
+                qualifiedName: 'MetaCls',
+                kind: 'class' as const
+            }
+
+            // Distinct folders -> distinct cache keys & separate feval calls with derived native path
+            assert.notStrictEqual(
+                buildExternalHelpCacheKey(fileTargetA, 'file:///repo/dir1/a.m'),
+                buildExternalHelpCacheKey(fileTargetB, 'file:///repo/dir1/a.m')
+            )
+            const mdA = await extProvider.getExternalHoverMarkdown(fileTargetA, 'file:///repo/dir1/a.m')
+            const mdB = await extProvider.getExternalHoverMarkdown(fileTargetB, 'file:///repo/dir1/a.m')
+            assert.strictEqual(fevalStub.callCount, 2)
+            assert.ok(mdA.includes('HELP FROM FOLDER A'))
+            assert.ok(mdB.includes('HELP FROM FOLDER B'))
+            const passedPathA = fevalStub.getCall(0).args[2][1] as string
+            const passedPathB = fevalStub.getCall(1).args[2][1] as string
+            assert.ok(passedPathA.toLowerCase().includes('toolboxa') && passedPathA.toLowerCase().endsWith('dupfn.m'), `Expected derived path for A, got "${passedPathA}"`)
+            assert.ok(passedPathB.toLowerCase().includes('toolboxb') && passedPathB.toLowerCase().endsWith('dupfn.m'), `Expected derived path for B, got "${passedPathB}"`)
+
+            // Pathless metadata target isolates cache by caller directory and passes empty path
+            assert.notStrictEqual(
+                buildExternalHelpCacheKey(metaTarget, 'file:///repo/dir1/a.m'),
+                buildExternalHelpCacheKey(metaTarget, 'file:///repo/dir2/b.m')
+            )
+            const mdMeta1 = await extProvider.getExternalHoverMarkdown(metaTarget, 'file:///repo/dir1/a.m')
+            const mdMeta2 = await extProvider.getExternalHoverMarkdown(metaTarget, 'file:///repo/dir2/b.m')
+            assert.strictEqual(fevalStub.callCount, 4)
+            assert.ok(mdMeta1.includes('META HELP DIR 1'))
+            assert.ok(mdMeta2.includes('META HELP DIR 2'))
+            assert.strictEqual(fevalStub.getCall(2).args[2][1], '')
+            assert.strictEqual(fevalStub.getCall(3).args[2][1], '')
+        })
     })
 })

@@ -59,7 +59,12 @@ import ConfigurationManager, { Settings } from '../../lifecycle/ConfigurationMan
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
-import { ExternalDefinitionTargetInfo } from './DefinitionProvider'
+import {
+    createFileExternalTarget,
+    createMetadataExternalTarget,
+    ExternalFileTargetKind,
+    ExternalTarget
+} from './ExternalTarget'
 import { ImplementationsV7Result, parseImplementationsV7Params } from './MatlabNavigationProtocol'
 import PathResolver from './PathResolver'
 import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
@@ -99,7 +104,10 @@ export type EvaluatedImplementationTarget =
     }
     | {
         readonly kind: 'external'
-        readonly externalTarget: ExternalDefinitionTargetInfo
+        readonly externalTarget: ExternalTarget
+    }
+    | {
+        readonly kind: 'unresolved_external_class'
     }
     | {
         readonly kind: 'none'
@@ -158,7 +166,7 @@ type ResolvedImplementationTarget =
         readonly declarationLocation?: Location
         readonly expectedKinds?: ReadonlySet<SymbolKind>
         readonly qualifiedName?: string
-        readonly externalKind?: ExternalDefinitionTargetInfo['kind']
+        readonly externalKind?: ExternalFileTargetKind
     }
     | {
         readonly kind: 'workspace_class'
@@ -1444,7 +1452,7 @@ function buildEvaluatedDeclarationTarget (
     expectedKinds: ReadonlySet<SymbolKind> | undefined,
     workspaceIndexer: WorkspaceIndexer,
     config: Settings,
-    externalFallback?: ExternalDefinitionTargetInfo
+    externalFallback?: ExternalTarget
 ): EvaluatedImplementationTarget {
     if (declarationLocation != null) {
         const canonicalDeclUri = toCanonicalFileUri(declarationLocation.uri)
@@ -1458,10 +1466,11 @@ function buildEvaluatedDeclarationTarget (
         if (externalFallback != null) {
             return {
                 kind: 'external',
-                externalTarget: {
-                    ...externalFallback,
-                    uri: externalFallback.uri ?? canonicalDeclUri
-                }
+                externalTarget: externalFallback.origin === 'file'
+                    ? externalFallback
+                    : (externalFallback.origin === 'metadata'
+                            ? createFileExternalTarget(externalFallback.qualifiedName, externalFallback.kind, canonicalDeclUri)
+                            : externalFallback)
             }
         }
     }
@@ -1523,7 +1532,7 @@ function buildPrivateFolderEvaluatedTarget (
             CLASS_EXPECTED_KINDS,
             deps.workspaceIndexer,
             config,
-            { qualifiedName, kind: 'class', uri: target.classUri }
+            createFileExternalTarget(qualifiedName, 'class', target.classUri)
         )
     }
     if (target.kind === 'method') {
@@ -1538,7 +1547,7 @@ function buildPrivateFolderEvaluatedTarget (
             METHOD_EXPECTED_KINDS,
             deps.workspaceIndexer,
             config,
-            { qualifiedName: `${ownerName}.${target.methodName}`, kind: 'method', uri: target.declarationLocation?.uri ?? target.classUri }
+            createFileExternalTarget(`${ownerName}.${target.methodName}`, 'method', target.declarationLocation?.uri ?? target.classUri)
         )
     }
     const ownerEntry = readEntryByKey(target.classKey, deps)
@@ -1552,7 +1561,7 @@ function buildPrivateFolderEvaluatedTarget (
         PROPERTY_EXPECTED_KINDS,
         deps.workspaceIndexer,
         config,
-        { qualifiedName: `${ownerName}.${target.propName}`, kind: 'property', uri: target.declarationLocation.uri }
+        createFileExternalTarget(`${ownerName}.${target.propName}`, 'property', target.declarationLocation.uri)
     )
 }
 
@@ -1581,11 +1590,9 @@ export async function evaluateImplementationsSingleAttempt (
             deps.workspaceIndexer,
             config,
             target.qualifiedName != null
-                ? {
-                        qualifiedName: target.qualifiedName,
-                        kind: 'method',
-                        ...(target.classUri != null ? { uri: target.classUri } : {})
-                    }
+                ? (target.classUri != null
+                        ? createFileExternalTarget(target.qualifiedName, 'method', target.classUri)
+                        : createMetadataExternalTarget(target.qualifiedName, 'method'))
                 : undefined
         )
         return {
@@ -1600,18 +1607,19 @@ export async function evaluateImplementationsSingleAttempt (
     }
 
     if (target.kind === 'unsupported') {
+        const externalFallback: ExternalTarget | undefined = target.qualifiedName != null
+            ? (target.declarationLocation != null
+                    ? createFileExternalTarget(target.qualifiedName, target.externalKind ?? 'unknown', target.declarationLocation.uri)
+                    : (target.externalKind === 'class' || target.externalKind === 'method' || target.externalKind === 'property'
+                            ? createMetadataExternalTarget(target.qualifiedName, target.externalKind)
+                            : undefined))
+            : undefined
         const evaluatedTarget = buildEvaluatedDeclarationTarget(
             target.declarationLocation,
             target.expectedKinds,
             deps.workspaceIndexer,
             config,
-            target.qualifiedName != null
-                ? {
-                        qualifiedName: target.qualifiedName,
-                        ...(target.externalKind != null ? { kind: target.externalKind } : {}),
-                        ...(target.declarationLocation != null ? { uri: toCanonicalFileUri(target.declarationLocation.uri) } : {})
-                    }
-                : undefined
+            externalFallback
         )
         return {
             status: 'unsupported',
@@ -1654,11 +1662,7 @@ export async function evaluateImplementationsSingleAttempt (
                     PROPERTY_EXPECTED_KINDS,
                     deps.workspaceIndexer,
                     config,
-                    {
-                        qualifiedName: `${ownerQualName}.${target.propName}`,
-                        kind: 'property',
-                        uri: target.declarationLocation.uri
-                    }
+                    createFileExternalTarget(`${ownerQualName}.${target.propName}`, 'property', target.declarationLocation.uri)
                 )
                 return {
                     status: 'unsupported',
@@ -1707,13 +1711,7 @@ export async function evaluateImplementationsSingleAttempt (
         )
         return wrapLegacyResultForAttempt(
             legacy,
-            {
-                kind: 'external',
-                externalTarget: {
-                    qualifiedName: target.qualifiedName,
-                    kind: 'class'
-                }
-            },
+            { kind: 'unresolved_external_class' },
             CLASS_EXPECTED_KINDS
         )
     }
@@ -1741,11 +1739,7 @@ export async function evaluateImplementationsSingleAttempt (
                     }
                 : {
                         kind: 'external',
-                        externalTarget: {
-                            qualifiedName: resolvedExternalName,
-                            kind: 'class',
-                            uri: target.classUri
-                        }
+                        externalTarget: createFileExternalTarget(resolvedExternalName, 'class', target.classUri)
                     }
 
             if (extOwner.kind === 'ok') {
@@ -1804,11 +1798,7 @@ export async function evaluateImplementationsSingleAttempt (
                 }
             : {
                     kind: 'external',
-                    externalTarget: {
-                        qualifiedName: classNode.qualifiedName,
-                        kind: 'class',
-                        uri: target.classUri
-                    }
+                    externalTarget: createFileExternalTarget(classNode.qualifiedName, 'class', target.classUri)
                 }
         const subResult = hierarchy.getTransitiveSubclasses(classNode.canonicalKey)
         const legacy = classNode.attributes.isEffectivelySealed === true
@@ -1852,11 +1842,9 @@ export async function evaluateImplementationsSingleAttempt (
             legacy,
             {
                 kind: 'external',
-                externalTarget: {
-                    qualifiedName: target.qualifiedName,
-                    kind: 'class',
-                    ...(target.uri != null ? { uri: target.uri } : {})
-                }
+                externalTarget: target.uri != null
+                    ? createFileExternalTarget(target.qualifiedName, 'class', target.uri)
+                    : createMetadataExternalTarget(target.qualifiedName, 'class')
             },
             CLASS_EXPECTED_KINDS
         )
@@ -1886,11 +1874,7 @@ export async function evaluateImplementationsSingleAttempt (
                     }
                 : {
                         kind: 'external',
-                        externalTarget: {
-                            qualifiedName: `${resolvedOwnerName}.${target.methodName}`,
-                            kind: 'method',
-                            uri: targetDeclUri
-                        }
+                        externalTarget: createFileExternalTarget(`${resolvedOwnerName}.${target.methodName}`, 'method', targetDeclUri)
                     }
 
             if (extOwner.kind === 'ok') {
@@ -1944,11 +1928,7 @@ export async function evaluateImplementationsSingleAttempt (
                 }
             : {
                     kind: 'external',
-                    externalTarget: {
-                        qualifiedName: `${ownerNode.qualifiedName}.${target.methodName}`,
-                        kind: 'method',
-                        uri: targetDeclUri
-                    }
+                    externalTarget: createFileExternalTarget(`${ownerNode.qualifiedName}.${target.methodName}`, 'method', targetDeclUri)
                 }
         const legacy = evaluateMethodImplementations(
             ownerNode,
@@ -1987,11 +1967,7 @@ export async function evaluateImplementationsSingleAttempt (
                 }
             : {
                     kind: 'external',
-                    externalTarget: {
-                        qualifiedName: `${resolvedOwnerName}.${target.propName}`,
-                        kind: 'property',
-                        uri: target.declarationLocation.uri
-                    }
+                    externalTarget: createFileExternalTarget(`${resolvedOwnerName}.${target.propName}`, 'property', target.declarationLocation.uri)
                 }
 
         if (extOwner.kind === 'ok') {
@@ -2041,11 +2017,7 @@ export async function evaluateImplementationsSingleAttempt (
             }
         : {
                 kind: 'external',
-                externalTarget: {
-                    qualifiedName: `${ownerNode.qualifiedName}.${target.propName}`,
-                    kind: 'property',
-                    uri: target.declarationLocation.uri
-                }
+                externalTarget: createFileExternalTarget(`${ownerNode.qualifiedName}.${target.propName}`, 'property', target.declarationLocation.uri)
             }
     const legacy = evaluatePropertyImplementations(
         ownerNode,

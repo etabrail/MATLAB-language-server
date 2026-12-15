@@ -6,7 +6,7 @@ import { ErrorCodes, ResponseError } from 'vscode-languageserver'
 import { FileDynamicDispatchAnalysis } from './DynamicDispatchAnalyzer'
 import { FileIndexEntry } from './FileInfoIndex'
 import { buildNavigationSourceRecord } from './MatlabDefinitionResolver'
-import { ExternalDefinitionTargetInfo } from '../providers/navigation/DefinitionProvider'
+import { createFileExternalTarget, FileExternalTarget } from '../providers/navigation/ExternalTarget'
 import { PathResolutionResult } from '../providers/navigation/PathResolver'
 import * as FileNameUtils from '../utils/FileNameUtils'
 import {
@@ -39,7 +39,7 @@ export type RunResolution =
     }
     | {
         readonly status: 'external'
-        readonly externalTarget: ExternalDefinitionTargetInfo
+        readonly externalTarget: FileExternalTarget
     }
     | {
         readonly status: 'unresolved'
@@ -227,12 +227,7 @@ export default class MatlabRunResolver {
                     const canonicalUri = toCanonicalFileUri(normalizedFsPath)
                     return {
                         status: 'external',
-                        externalTarget: {
-                            qualifiedName: buildScriptStem(canonicalUri),
-                            uri: canonicalUri,
-                            fsPath: normalizedFsPath,
-                            kind: 'script'
-                        }
+                        externalTarget: createFileExternalTarget(buildScriptStem(canonicalUri), 'script', canonicalUri)
                     }
                 }
             }
@@ -359,15 +354,9 @@ export default class MatlabRunResolver {
                     }
                 }
                 if (this.allowExternal && FileNameUtils.isMFile(res.fsPath)) {
-                    const normalizedFsPath = normalizeFileSystemPath(res.fsPath)
                     return {
                         status: 'external',
-                        externalTarget: {
-                            qualifiedName: buildScriptStem(canonicalUri),
-                            uri: canonicalUri,
-                            fsPath: normalizedFsPath,
-                            kind: 'script'
-                        }
+                        externalTarget: createFileExternalTarget(buildScriptStem(canonicalUri), 'script', canonicalUri)
                     }
                 }
             }

@@ -1,6 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import { Range } from 'vscode-languageserver'
+import { externalTargetKey } from '../providers/navigation/ExternalTarget'
 import type {
     CallEdge,
     CallSite,
@@ -36,17 +37,19 @@ function occurrenceKey (range: Range, expression: string): string {
 
 function edgeIdentityKey (edge: CallEdge): string {
     const targetKey = edge.target.kind === 'entity'
-        ? `entity:${edge.target.entityId}`
-        : `external:${edge.target.externalTarget.qualifiedName}|${edge.target.externalTarget.uri ?? ''}|${edge.target.externalTarget.fsPath ?? ''}|${edge.target.externalTarget.kind ?? ''}`
-    return `${targetKey}|${edge.targetKind}|${edge.edgeKind}|${edge.isVirtualDispatch ? '1' : '0'}`
+        ? JSON.stringify(['entity', edge.target.entityId])
+        : JSON.stringify(['external', externalTargetKey(edge.target.externalTarget)])
+    return JSON.stringify([targetKey, edge.targetKind, edge.edgeKind, edge.isVirtualDispatch])
 }
 
 function candidateIdentityKey (candidate: DefinitionCandidateV6): string {
     if (candidate.kind === 'local') {
-        return `local:${candidate.entityId}`
+        return JSON.stringify(['local', candidate.entityId])
     }
-    const ext = candidate.externalTarget
-    return `external:${ext.qualifiedName}|${ext.uri ?? ''}|${ext.fsPath ?? ''}|${ext.kind ?? ''}`
+    if (candidate.kind === 'external') {
+        return JSON.stringify(['external', externalTargetKey(candidate.externalTarget)])
+    }
+    return JSON.stringify(['label', candidate.label])
 }
 
 function edgeToCandidate (

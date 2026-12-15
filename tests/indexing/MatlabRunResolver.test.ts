@@ -425,4 +425,72 @@ describe('MatlabRunResolver', () => {
         })
         assert.strictEqual(unknownRes.status, 'unresolved')
     })
+
+    describe('V9 resolution', () => {
+        it('emits file-origin script target without fsPath for an external script', async () => {
+            const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'matlab-run-v9-'))
+            try {
+                const workspaceRoot = path.join(tmpDir, 'v9_ws')
+                const externalDir = path.join(tmpDir, 'v9_ext')
+                await fs.mkdir(workspaceRoot, { recursive: true })
+                await fs.mkdir(externalDir, { recursive: true })
+
+                const callerPath = path.join(workspaceRoot, 'caller.m')
+                const extPath = path.join(externalDir, 'extScript.m')
+                await fs.writeFile(extPath, 'x = 1;\n')
+                const extUri = toCanonicalFileUri(extPath)
+
+                const resolver = new MatlabRunResolver({
+                    pathResolver: {
+                        resolvePathDetailed: async (expr: string) => {
+                            if (expr === 'extScript') {
+                                return {
+                                    status: 'resolved',
+                                    uri: extUri,
+                                    canonicalKey: canonicalFileKey(extUri),
+                                    fsPath: tryGetNormalizedFsPath(extUri) ?? extPath
+                                }
+                            }
+                            return { status: 'not_found' }
+                        }
+                    },
+                    lookupEntry: () => undefined,
+                    isUriInWorkspace: (uri) => isPathWithinFolder(uri, workspaceRoot),
+                    allowExternal: true
+                })
+
+                const extBare = extractSingleRunCall(callerPath, 'run extScript')
+                const extBareRes = await resolver.resolve(extBare.runCall, {
+                    callerUri: extBare.callerUri,
+                    synchronizedWorkingDirectory: workspaceRoot,
+                    isNestedScript: false,
+                    hasCdInScope: false
+                })
+                assert.strictEqual(extBareRes.status, 'external')
+                assert.deepStrictEqual(JSON.parse(JSON.stringify(extBareRes.externalTarget)), {
+                    origin: 'file',
+                    qualifiedName: 'extScript',
+                    kind: 'script',
+                    uri: extUri
+                })
+
+                const extAbs = extractSingleRunCall(callerPath, `run('${extPath.replace(/\\/g, '/')}')`)
+                const extAbsRes = await resolver.resolve(extAbs.runCall, {
+                    callerUri: extAbs.callerUri,
+                    synchronizedWorkingDirectory: workspaceRoot,
+                    isNestedScript: false,
+                    hasCdInScope: false
+                })
+                assert.strictEqual(extAbsRes.status, 'external')
+                assert.deepStrictEqual(JSON.parse(JSON.stringify(extAbsRes.externalTarget)), {
+                    origin: 'file',
+                    qualifiedName: 'extScript',
+                    kind: 'script',
+                    uri: extUri
+                })
+            } finally {
+                await fs.rm(tmpDir, { recursive: true, force: true })
+            }
+        })
+    })
 })

@@ -4,7 +4,10 @@ import FileInfoIndex from '../../indexing/FileInfoIndex'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import Logger from '../../logging/Logger'
 import parse from '../../mvm/MdaParser'
-import { ExternalDefinitionTargetInfo } from '../navigation/DefinitionProvider'
+import {
+    ExternalTarget,
+    getExternalTargetFsPath
+} from '../navigation/ExternalTarget'
 import PathResolver from '../navigation/PathResolver'
 import {
     canonicalFileKey,
@@ -31,7 +34,7 @@ export interface ExternalSymbolHelpInfo {
 export interface ExternalHelpProvider {
     invalidateCache: () => void
     getExternalHoverMarkdown: (
-        target: ExternalDefinitionTargetInfo,
+        target: ExternalTarget,
         callerContextUri: string
     ) => Promise<string>
 }
@@ -42,32 +45,31 @@ export interface ExternalHelpProvider {
  * can never collide on bare `qualifiedName` alone.
  */
 export function buildExternalHelpCacheKey (
-    target: ExternalDefinitionTargetInfo,
+    target: ExternalTarget,
     callerContextUri: string
 ): string {
     let identityPart: string
-    if (target.fsPath != null && target.fsPath.length > 0) {
-        identityPart = `path:${canonicalFileKey(target.fsPath)}`
-    } else if (target.uri != null && target.uri.length > 0) {
-        identityPart = `uri:${canonicalFileKey(target.uri)}`
+    if (target.origin === 'file') {
+        identityPart = `file:${canonicalFileKey(target.uri)}`
     } else {
         const callerFs = tryGetNormalizedFsPath(callerContextUri)
         const callerDir = callerFs != null ? dirnameNormalizedPath(callerFs) : callerContextUri
         identityPart = `ctx:${canonicalFileKey(callerDir)}`
     }
-    return `${identityPart}|kind:${target.kind ?? 'unknown'}|name:${target.qualifiedName}`
+    return JSON.stringify([identityPart, target.origin, target.kind, target.qualifiedName])
 }
 
 export function formatExternalHoverMarkdown (
-    target: ExternalDefinitionTargetInfo,
+    target: ExternalTarget,
     helpInfo: ExternalSymbolHelpInfo | null
 ): string {
-    const kindLabel = target.kind != null && target.kind !== 'unknown'
+    const kindLabel = target.kind !== 'unknown'
         ? `external ${target.kind}`
         : 'external MATLAB symbol'
+    const derivedFsPath = getExternalTargetFsPath(target)
     const displayPath = (helpInfo?.resolvedPath != null && helpInfo.resolvedPath.length > 0)
         ? helpInfo.resolvedPath
-        : (target.fsPath ?? '')
+        : (derivedFsPath ?? '')
 
     const headerLines = [`% ${kindLabel} — ${target.qualifiedName}`]
     if (displayPath.length > 0) {
@@ -150,7 +152,7 @@ export class MvmExternalHelpProvider implements ExternalHelpProvider {
     }
 
     async getExternalHoverMarkdown (
-        target: ExternalDefinitionTargetInfo,
+        target: ExternalTarget,
         callerContextUri: string
     ): Promise<string> {
         const helpInfo = await this.lookupExternalHelpBounded(target, callerContextUri)
@@ -158,7 +160,7 @@ export class MvmExternalHelpProvider implements ExternalHelpProvider {
     }
 
     async lookupExternalHelpBounded (
-        target: ExternalDefinitionTargetInfo,
+        target: ExternalTarget,
         callerContextUri: string
     ): Promise<ExternalSymbolHelpInfo | null> {
         if (!this.mvm.isReady()) {
@@ -222,13 +224,14 @@ export class MvmExternalHelpProvider implements ExternalHelpProvider {
                         return null
                     }
                     try {
+                        const derivedFsPath = getExternalTargetFsPath(target) ?? ''
                         const response = await this.mvm.feval(
                             'matlabls.handlers.navigation.getExternalSymbolHelp',
                             1,
                             [
                                 target.qualifiedName,
-                                target.fsPath ?? '',
-                                target.kind ?? 'unknown'
+                                derivedFsPath,
+                                target.kind
                             ]
                         )
                         if (response == null || typeof response !== 'object') {

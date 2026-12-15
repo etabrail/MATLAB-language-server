@@ -34,7 +34,7 @@ import { canonicalFileKey, isPathWithinFolder, toCanonicalFileUri, tryGetNormali
 import {
     buildNavigationCodeInfo,
     commitNavigationFixtureSource,
-    loadNavigationV8Fixture,
+    loadNavigationV9Fixture,
     makeRawIdentifier,
     sha256Hex
 } from '../helpers/navigationAnalysisTestSupport'
@@ -712,12 +712,12 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
     })
 
     it('N22: preserves exact hashes and UTF-16 coordinates for BOM, CRLF, bare CR, and astral/non-BMP vectors', async () => {
-        const vecPath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v8.json')
+        const vecPath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v9.json')
         const vecData = JSON.parse(fs.readFileSync(vecPath, 'utf8')) as {
             protocolVersion: number
             vectors: Record<string, { rawBytesBase64?: string, rawByteSha256?: string, text?: string, textUtf8Sha256?: string }>
         }
-        assert.strictEqual(vecData.protocolVersion, 8)
+        assert.strictEqual(vecData.protocolVersion, 9)
 
         const h = createHarness(true)
         const callerUri = toCanonicalFileUri('file:///ws/caller.m')
@@ -1523,7 +1523,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             assert.strictEqual(directExtRes.entities.length, 1)
             assert.strictEqual(directExtRes.entities[0].uri, extChildUri)
 
-            // 3. Unresolved external superclass FlakyExt -> partial, target.kind === 'external', preserves FlakySub URI & name
+            // 3. Unresolved external superclass FlakyExt -> targetless partial preserving FlakySub URI & name
             const subFlakySha = h.seedClosed(subFlakyUri, subFlakySrc)
             const flakyRes = await h.session.resolveImplementationsV7({
                 target: {
@@ -1533,12 +1533,16 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 }
             }, h.documentManager)
             assert.strictEqual(flakyRes.status, 'partial')
-            assert.strictEqual(flakyRes.target.kind, 'external')
-            assert.strictEqual(flakyRes.target.externalTarget.qualifiedName, 'FlakyExt')
+            assert.ok(flakyRes.reason.trim().length > 0)
+            assert.ok(!('target' in flakyRes))
+            assert.deepStrictEqual(flakyRes.implementationIds, [])
+            assert.deepStrictEqual(flakyRes.entities, [])
+            assert.deepStrictEqual(flakyRes.sources, [])
             assert.strictEqual(flakyRes.unresolvedSuperclasses.length, 1)
             assert.strictEqual(flakyRes.unresolvedSuperclasses[0].subclassUri, subFlakyUri)
             assert.strictEqual(flakyRes.unresolvedSuperclasses[0].subclassName, 'FlakySub')
             assert.strictEqual(flakyRes.unresolvedSuperclasses[0].superclassName, 'FlakyExt')
+            assert.ok(flakyRes.unresolvedSuperclasses[0].reason.trim().length > 0)
 
             // 4. Ignored workspace base inside file:///ws -> MUST keep local target.kind === 'entity' (never reclassified external)
             const ignoredSubSha = h.seedClosed(ignoredSubUri, ignoredSubSrc)
@@ -1716,6 +1720,125 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             assert.strictEqual(sourceUris.size, res.sources.length, 'Source records must have unique URIs')
             assert.deepStrictEqual(Array.from(sourceUris).sort(), Array.from(entityUris).sort(), 'Source URIs must match local entity URIs')
         }
+
+        describe('V9 resolution', () => {
+            const root = 'C:/fixture'
+            const main = toCanonicalFileUri(root + '/main.m')
+            const helper = toCanonicalFileUri(root + '/helper.m')
+            const name = 'MetaOnly'
+            const outside = toCanonicalFileUri('C:/other/MetaOnly.mexw64')
+            const cases = ['metadata', 'workspace_mex', 'builtin', 'external_mex', 'missing', 'workspace_conflict'] as const
+
+            function arrange (indexed: boolean, evidence: typeof cases[number]): {
+                h: SessionHarness
+                digest: string
+            } {
+                const h = createHarness(indexed, root)
+                const digest = h.seedClosed(main, 'function y = main(x)\n    y = helper(x);\n    z = MetaOnly();\nend\n')
+                h.seedClosed(helper, 'function y = helper(x)\n    y = x + 1;\nend\n')
+                h.pathMap.set('helper', helper)
+                if (evidence === 'workspace_mex' || evidence === 'workspace_conflict') {
+                    h.pathMap.set(name, toCanonicalFileUri(root + '/MetaOnly.mexw64'))
+                }
+                if (evidence === 'external_mex') h.pathMap.set(name, outside)
+                if (evidence === 'builtin') h.builtins.add(name)
+                if (evidence === 'metadata' || evidence === 'workspace_conflict') {
+                    h.externalMetadataMap.set(name, {
+                        status: 'ok',
+                        metadata: {
+                            name,
+                            isAbstract: false,
+                            isSealed: false,
+                            restrictsSubclassing: false,
+                            directSuperclasses: [],
+                            transitiveSuperclasses: [],
+                            abstractMethods: [],
+                            abstractProperties: [],
+                            methods: [],
+                            properties: []
+                        }
+                    })
+                }
+                return { h, digest }
+            }
+
+            for (const indexed of [true, false]) {
+                for (const evidence of cases) {
+                    const label = evidence + ' indexWorkspace=' + String(indexed)
+                    const localBinary = evidence === 'workspace_mex' || evidence === 'workspace_conflict'
+                    const metadata = { origin: 'metadata', qualifiedName: name, kind: 'class' }
+                    const file = { origin: 'file', qualifiedName: name, kind: 'unknown', uri: outside }
+                    const builtin = { origin: 'builtin', qualifiedName: name, kind: 'builtin' }
+
+                    it('definition ' + label, async () => {
+                        const { h, digest } = arrange(indexed, evidence)
+                        const res = await h.session.resolveDefinitionV6({
+                            target: {
+                                kind: 'position',
+                                source: { uri: main, lifecycleState: 'closed', rawByteSha256: digest },
+                                position: Position.create(2, 8)
+                            }
+                        }, h.documentManager)
+                        if (evidence === 'metadata' || evidence === 'external_mex') {
+                            if (res.status !== 'external') {
+                                throw new Error('Expected res.status=external, got ' + res.status)
+                            }
+                            assert.deepStrictEqual(JSON.parse(JSON.stringify(res.externalTarget)), evidence === 'metadata' ? metadata : file)
+                        } else {
+                            assert.strictEqual(res.status, localBinary ? 'unsupported' : 'not_found')
+                            assert.ok(!('externalTarget' in res))
+                        }
+                        assert.strictEqual(h.getCheckBuiltinsCalls(), 0)
+                    })
+
+                    it('outgoing ' + label, async () => {
+                        const { h } = arrange(indexed, evidence)
+                        let attempts = 0
+                        const res = await h.session.resolveOutgoingCalls({
+                            target: {
+                                kind: 'name',
+                                uri: main,
+                                selector: { kind: 'namePath', segments: [{ name: 'main' }], matchMode: 'exact' }
+                            }
+                        }, h.documentManager, { onAttempt: () => { attempts += 1 } })
+                        assert.strictEqual(attempts, 1)
+                        assertEntitySourceClosure(res)
+                        assert.strictEqual(res.sites.length, 2)
+                        const [first, second] = res.sites
+                        if (first.kind !== 'resolved') {
+                            throw new Error('Expected first.kind=resolved, got ' + first.kind)
+                        }
+                        assert.strictEqual(first.edges.length, 1)
+                        const local = first.edges[0].target
+                        if (local.kind !== 'entity') {
+                            throw new Error('Expected local.kind=entity, got ' + local.kind)
+                        }
+                        assert.strictEqual(res.entities.find(e => e.id === local.entityId)?.uri, helper)
+                        assert.strictEqual(second.expression, name)
+                        if (localBinary || evidence === 'missing') {
+                            assert.strictEqual(res.status, 'partial')
+                            if (second.kind !== 'unresolved') {
+                                throw new Error('Expected second.kind=unresolved, got ' + second.kind)
+                            }
+                            assert.strictEqual(second.issue, localBinary ? 'unverified_target' : 'not_found')
+                            assert.ok(second.reason.trim().length > 0)
+                            return
+                        }
+                        assert.strictEqual(res.status, 'complete')
+                        if (second.kind !== 'resolved') {
+                            throw new Error('Expected second.kind=resolved, got ' + second.kind)
+                        }
+                        assert.strictEqual(second.edges.length, 1)
+                        const edge = second.edges[0]
+                        const expected = evidence === 'metadata' ? metadata : evidence === 'builtin' ? builtin : file
+                        assert.deepStrictEqual(JSON.parse(JSON.stringify(edge.target)), { kind: 'external', externalTarget: expected })
+                        assert.strictEqual(edge.targetKind, expected.kind)
+                        if (evidence === 'metadata') assert.strictEqual(edge.edgeKind, 'constructor')
+                        if (evidence === 'builtin') assert.strictEqual(h.getCheckBuiltinsCalls(), 1)
+                    })
+                }
+            }
+        })
 
         for (const indexWorkspace of [false, true]) {
             for (const [label, script, call] of [
@@ -2510,7 +2633,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         })
 
         it('exercises shared v8 outgoing_scripts, outgoing_sites, outgoing_races fixtures and @Class sibling invalidation', async () => {
-            const fixture = loadNavigationV8Fixture() as {
+            const fixture = loadNavigationV9Fixture() as {
                 protocolVersion: number
                 fixtures: {
                     outgoing_scripts: {
@@ -2535,7 +2658,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     }
                 }
             }
-            assert.strictEqual(fixture.protocolVersion, 8)
+            assert.strictEqual(fixture.protocolVersion, 9)
             const { outgoing_scripts: scripts, outgoing_sites: sites, outgoing_races: races } = fixture.fixtures
 
             // 1. Shared outgoing_scripts (first_column + bare_name)

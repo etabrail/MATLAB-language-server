@@ -9,6 +9,7 @@ import {
     ErrorCodes,
     LSPErrorCodes,
     Position,
+    Range,
     ResponseError,
     TextDocuments
 } from 'vscode-languageserver'
@@ -27,6 +28,7 @@ import MatlabLifecycleManager from '../../../src/lifecycle/MatlabLifecycleManage
 import PathSynchronizer from '../../../src/lifecycle/PathSynchronizer'
 import NotificationService from '../../../src/notifications/NotificationService'
 import DefinitionProvider from '../../../src/providers/navigation/DefinitionProvider'
+import { buildDefinitionV6FromLegacyOutcome } from '../../../src/indexing/MatlabDefinitionResolver'
 import PathResolver, { PathResolutionResult } from '../../../src/providers/navigation/PathResolver'
 import { RenameEnvironmentInfo, RenameEnvironmentProvider } from '../../../src/refactoring/MatlabRenameEnvironmentService'
 import { canonicalFileKey, toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
@@ -142,6 +144,9 @@ function makeTestHarness (options: {
         getMetadata: async (className: string) => {
             const found = options.externalMetadata?.[className]
             if (found != null) {
+                if (typeof found === 'object' && 'status' in found) {
+                    return found
+                }
                 return { status: 'ok', metadata: found }
             }
             return { status: 'not_found', className }
@@ -3482,5 +3487,275 @@ describe('DefinitionProvider (Wave 7)', () => {
         )
         assert.strictEqual(r19ClashRes.status, 'resolved')
         assert.strictEqual(canonicalFileKey(r19ClashRes.locations[0].uri), canonicalFileKey(r2019aEnv.pkgFnUri))
+    })
+
+    describe('V9 resolution', () => {
+        it('returns metadata-backed external target for an inherited method with no defining file', async () => {
+            const wsDir = path.join(tempDir, 'v9_inherited_ws')
+            const extDir = path.join(tempDir, 'v9_inherited_ext')
+            await fs.mkdir(wsDir, { recursive: true })
+            await fs.mkdir(extDir, { recursive: true })
+            const extSubPath = path.join(extDir, 'ExtChild.m')
+            await fs.writeFile(extSubPath, 'classdef ExtChild < HiddenBase\nend\n')
+
+            const h = makeTestHarness({
+                workspaceRoots: [toCanonicalFileUri(wsDir)],
+                pathMap: {
+                    ExtChild: extSubPath
+                },
+                externalMetadata: {
+                    ExtChild: {
+                        name: 'ExtChild',
+                        isAbstract: false,
+                        isSealed: false,
+                        restrictsSubclassing: false,
+                        directSuperclasses: ['HiddenBase'],
+                        transitiveSuperclasses: ['HiddenBase'],
+                        abstractMethods: [],
+                        abstractProperties: [],
+                        methods: [{
+                            name: 'inheritedOp',
+                            definingClass: 'HiddenBase',
+                            isAbstract: false,
+                            isSealed: false,
+                            isStatic: false,
+                            access: 'public'
+                        }],
+                        properties: []
+                    }
+                }
+            })
+
+            const callerPath = path.join(wsDir, 'caller.m')
+            const callerSrc = 'function caller()\n    ExtChild.inheritedOp();\nend\n'
+            const callerUri = h.registerFile(callerPath, callerSrc, createCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        createRawFunction('caller', [0, 9, 0, 15], [0, 0, 2, 3], {
+                            functionOrUnboundReferences: [{
+                                name: 'ExtChild.inheritedOp',
+                                range: [1, 4, 1, 24],
+                                components: [
+                                    { name: 'ExtChild', range: [1, 4, 1, 12] },
+                                    { name: 'inheritedOp', range: [1, 13, 1, 24] }
+                                ]
+                            }]
+                        })
+                    ]
+                }
+            }))
+
+            const res = await h.provider.resolveDefinitionStatusForDocument(
+                { textDocument: { uri: callerUri }, position: Position.create(1, 16) },
+                h.documentManager
+            )
+            assert.strictEqual(res.status, 'external')
+            assert.deepStrictEqual(JSON.parse(JSON.stringify(res.externalTarget)), {
+                origin: 'metadata',
+                qualifiedName: 'HiddenBase.inheritedOp',
+                kind: 'method'
+            })
+            assert.deepStrictEqual(res.locations, [])
+        })
+
+        it('keeps a skipped workspace class local instead of fabricating an external metadata target', async () => {
+            const wsDir = path.join(tempDir, 'v9_skipped_ws')
+            await fs.mkdir(wsDir, { recursive: true })
+            const skippedPath = path.join(wsDir, 'HugeBase.m')
+            const skippedUri = toCanonicalFileUri(skippedPath)
+
+            const h = makeTestHarness({
+                workspaceRoots: [toCanonicalFileUri(wsDir)],
+                pathMap: {
+                    HugeBase: skippedPath
+                },
+                externalMetadata: {
+                    HugeBase: {
+                        name: 'HugeBase',
+                        isAbstract: false,
+                        isSealed: false,
+                        restrictsSubclassing: false,
+                        directSuperclasses: [],
+                        transitiveSuperclasses: [],
+                        abstractMethods: [],
+                        abstractProperties: [],
+                        methods: [],
+                        properties: []
+                    }
+                }
+            })
+            h.fileInfoIndex.markFileSkipped(skippedUri, 'exceeds maxFileSizeForAnalysis')
+
+            const subPath = path.join(wsDir, 'SubOfHuge.m')
+            const subSrc = 'classdef SubOfHuge < HugeBase\nend\n'
+            const subUri = h.registerFile(subPath, subSrc, createCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'SubOfHuge', range: [0, 9, 0, 18] },
+                        range: [0, 0, 1, 3],
+                        baseClasses: [{ name: 'HugeBase', range: [0, 21, 0, 29] }],
+                        properties: [],
+                        methods: [],
+                        enumerations: [],
+                        eventsBlocks: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: []
+                    }
+                }
+            }))
+
+            const baseRes = await h.provider.resolveDefinitionStatusForDocument(
+                { textDocument: { uri: subUri }, position: Position.create(0, 23) },
+                h.documentManager
+            )
+            assert.strictEqual(baseRes.status, 'not_found')
+            assert.strictEqual(baseRes.externalTarget, undefined)
+        })
+
+        it('returns not_found instead of fabricating an external target on metadata error', async () => {
+            const wsDir = path.join(tempDir, 'v9_meta_err_ws')
+            await fs.mkdir(wsDir, { recursive: true })
+
+            const h = makeTestHarness({
+                workspaceRoots: [toCanonicalFileUri(wsDir)],
+                pathMap: {},
+                externalMetadata: {
+                    BrokenMeta: {
+                        status: 'error',
+                        className: 'BrokenMeta',
+                        message: 'MATLAB metadata lookup failed.'
+                    }
+                }
+            })
+
+            const callerPath = path.join(wsDir, 'caller.m')
+            const callerSrc = 'function caller()\n    x = BrokenMeta();\nend\n'
+            const callerUri = h.registerFile(callerPath, callerSrc, createCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        createRawFunction('caller', [0, 9, 0, 15], [0, 0, 2, 3], {
+                            functionOrUnboundReferences: [{
+                                name: 'BrokenMeta',
+                                range: [1, 8, 1, 18],
+                                components: [{ name: 'BrokenMeta', range: [1, 8, 1, 18] }]
+                            }]
+                        })
+                    ]
+                }
+            }))
+
+            const res = await h.provider.resolveDefinitionStatusForDocument(
+                { textDocument: { uri: callerUri }, position: Position.create(1, 10) },
+                h.documentManager
+            )
+            assert.strictEqual(res.status, 'not_found')
+            assert.strictEqual(res.externalTarget, undefined)
+        })
+    })
+
+    describe('V9 identity', () => {
+        it('serializes label, metadata external, and verified workspace candidates accurately', () => {
+            const wsRoot = toCanonicalFileUri(path.join(tempDir, 'v9_cand_ws'))
+            const localUri = toCanonicalFileUri(path.join(tempDir, 'v9_cand_ws', 'localFn.m'))
+            const missingLocalUri = toCanonicalFileUri(path.join(tempDir, 'v9_cand_ws', 'unindexedFn.m'))
+            const fileInfoIndex = new FileInfoIndex()
+            const localSrc = 'function localFn()\nend\n'
+            fileInfoIndex.parseAndStoreCodeInfo(localUri, createCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [createRawFunction('localFn', [0, 9, 0, 16], [0, 0, 1, 3])]
+                }
+            }), localSrc, 'a'.repeat(64))
+
+            const isInWs = (uri: string): boolean => uri === localUri || uri === missingLocalUri || uri.startsWith(wsRoot)
+
+            // 1. Bare label + metadata candidate -> exact label record (no entities/sources) + full metadata target
+            const bareAndMeta = buildDefinitionV6FromLegacyOutcome(
+                {
+                    locations: [],
+                    status: 'ambiguous',
+                    reason: 'Multiple candidates match.',
+                    candidates: [
+                        { kind: 'label', label: 'pkgB.compute' },
+                        {
+                            kind: 'external',
+                            label: 'MetaOnly',
+                            externalTarget: { origin: 'metadata', qualifiedName: 'MetaOnly', kind: 'class' }
+                        }
+                    ]
+                },
+                fileInfoIndex,
+                isInWs
+            )
+            assert.ok('result' in bareAndMeta)
+            assert.strictEqual(bareAndMeta.result.status, 'ambiguous')
+            if (bareAndMeta.result.status === 'ambiguous') {
+                assert.deepStrictEqual(bareAndMeta.result.entities, [])
+                assert.deepStrictEqual(bareAndMeta.result.sources, [])
+                assert.deepStrictEqual(JSON.parse(JSON.stringify(bareAndMeta.result.candidates)), [
+                    { kind: 'label', label: 'pkgB.compute' },
+                    {
+                        kind: 'external',
+                        label: 'MetaOnly',
+                        externalTarget: { origin: 'metadata', qualifiedName: 'MetaOnly', kind: 'class' }
+                    }
+                ])
+            }
+
+            // 2. Real workspace candidate requires matching local entity
+            const withLocal = buildDefinitionV6FromLegacyOutcome(
+                {
+                    locations: [],
+                    status: 'ambiguous',
+                    reason: 'Local and label.',
+                    candidates: [
+                        { kind: 'local', label: 'localFn', uri: localUri, range: Range.create(0, 9, 0, 16) },
+                        { kind: 'label', label: 'pkgB.compute' }
+                    ]
+                },
+                fileInfoIndex,
+                isInWs
+            )
+            assert.ok('result' in withLocal)
+            assert.strictEqual(withLocal.result.status, 'ambiguous')
+            if (withLocal.result.status === 'ambiguous') {
+                assert.strictEqual(withLocal.result.entities.length, 1)
+                assert.strictEqual(withLocal.result.sources.length, 1)
+                assert.strictEqual(withLocal.result.candidates[0].kind, 'local')
+                assert.deepStrictEqual(withLocal.result.candidates[1], { kind: 'label', label: 'pkgB.compute' })
+            }
+
+            const missingLocal = buildDefinitionV6FromLegacyOutcome(
+                {
+                    locations: [],
+                    status: 'ambiguous',
+                    reason: 'Missing local.',
+                    candidates: [
+                        { kind: 'local', label: 'unindexedFn', uri: missingLocalUri, range: Range.create(0, 9, 0, 20) }
+                    ]
+                },
+                fileInfoIndex,
+                isInWs
+            )
+            assert.ok('missingSourceUris' in missingLocal)
+            assert.deepStrictEqual(missingLocal.missingSourceUris, [missingLocalUri])
+        })
     })
 })

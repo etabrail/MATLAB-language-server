@@ -29,8 +29,8 @@ export function sha256Hex (input: string | Buffer): string {
     return crypto.createHash('sha256').update(buf).digest('hex')
 }
 
-export function loadNavigationV8Fixture (): Record<string, unknown> {
-    const fixturePath = path.resolve(__dirname, '../fixtures/matlab-navigation-v8.json')
+export function loadNavigationV9Fixture (): Record<string, unknown> {
+    const fixturePath = path.resolve(__dirname, '../fixtures/matlab-navigation-v9.json')
     return JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as Record<string, unknown>
 }
 

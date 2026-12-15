@@ -32,8 +32,7 @@ import {
 } from '../providers/navigation/MatlabNavigationProtocol'
 import {
     DefinitionCandidateInfo,
-    DefinitionWithStatusResult,
-    ExternalDefinitionTargetInfo
+    DefinitionWithStatusResult
 } from '../providers/navigation/DefinitionProvider'
 import {
     canonicalFileKey,
@@ -687,27 +686,26 @@ export class NavigationEntityTableBuilder {
     }
 }
 
-export function sanitizeExternalTarget (raw: ExternalDefinitionTargetInfo): ExternalDefinitionTargetInfo {
-    return {
-        qualifiedName: raw.qualifiedName,
-        ...(raw.uri != null && raw.uri.length > 0 ? { uri: toCanonicalFileUri(raw.uri) } : {}),
-        ...(raw.fsPath != null && raw.fsPath.length > 0 ? { fsPath: raw.fsPath } : {}),
-        ...(raw.kind != null ? { kind: raw.kind } : {})
-    }
-}
-
 export function buildDefinitionV6FromLegacyOutcome (
     outcome: DefinitionWithStatusResult,
     trackedView: TrackedFileInfoView,
     isUriInWorkspace: (uri: string) => boolean
 ): { result: DefinitionV6Result } | { missingSourceUris: readonly string[] } {
     if (outcome.status === 'external') {
-        const externalTarget = sanitizeExternalTarget(
-            outcome.externalTarget ?? {
-                qualifiedName: outcome.reason ?? 'external',
-                kind: 'unknown'
+        if (outcome.externalTarget == null) {
+            const reason = (outcome.reason != null && outcome.reason.trim().length > 0)
+                ? outcome.reason
+                : 'External declaration lacked verified target identity.'
+            return {
+                result: {
+                    status: 'unsupported',
+                    reason,
+                    entities: [],
+                    sources: []
+                }
             }
-        )
+        }
+        const externalTarget = outcome.externalTarget
         const reason = (outcome.reason != null && outcome.reason.trim().length > 0)
             ? outcome.reason
             : `Symbol "${externalTarget.qualifiedName}" is declared outside the workspace.`
@@ -753,8 +751,14 @@ export function buildDefinitionV6FromLegacyOutcome (
         const candidates: DefinitionCandidateV6[] = []
         const rawCandidates: readonly DefinitionCandidateInfo[] = outcome.candidates ?? []
         for (const cand of rawCandidates) {
-            const label = cand.label.trim().length > 0 ? cand.label : (cand.uri ?? 'candidate')
-            if (cand.uri != null && cand.range != null && isUriInWorkspace(cand.uri)) {
+            if (cand.kind === 'local') {
+                const label = cand.label.trim().length > 0 ? cand.label : cand.uri
+                if (!isUriInWorkspace(cand.uri)) {
+                    throw new ResponseError(
+                        ErrorCodes.InternalError,
+                        `Local ambiguity candidate "${label}" points outside the workspace (${cand.uri}).`
+                    )
+                }
                 const entry = trackedView.getEntry(cand.uri)
                 const spec = entry != null
                     ? materializeEntityForResolvedLocation(Location.create(toCanonicalFileUri(cand.uri), cand.range), entry, 0)
@@ -771,15 +775,21 @@ export function buildDefinitionV6FromLegacyOutcome (
                     label,
                     entityId
                 })
-            } else {
+            } else if (cand.kind === 'external') {
+                const label = cand.label.trim().length > 0 ? cand.label : cand.externalTarget.qualifiedName
                 candidates.push({
                     kind: 'external',
                     label,
-                    externalTarget: sanitizeExternalTarget({
-                        qualifiedName: label,
-                        ...(cand.uri != null ? { uri: toCanonicalFileUri(cand.uri) } : {})
-                    })
+                    externalTarget: cand.externalTarget
                 })
+            } else {
+                const label = cand.label.trim()
+                if (label.length > 0) {
+                    candidates.push({
+                        kind: 'label',
+                        label
+                    })
+                }
             }
         }
         const reason = (outcome.reason != null && outcome.reason.trim().length > 0)

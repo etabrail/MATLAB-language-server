@@ -23,7 +23,7 @@ import {
     HierarchyCycleInfo,
     UnresolvedSuperclassInfo
 } from '../../indexing/ClassHierarchyIndex'
-import { ExternalDefinitionTargetInfo } from './DefinitionProvider'
+import { ExternalTarget } from './ExternalTarget'
 import { toCanonicalFileUri } from '../../utils/CanonicalUriUtils'
 
 export type NavigationSourceRecord = SymbolSourceRecord
@@ -119,7 +119,7 @@ export type CallTarget =
     }
     | {
         readonly kind: 'external'
-        readonly externalTarget: ExternalDefinitionTargetInfo
+        readonly externalTarget: ExternalTarget
     }
 
 export interface CallEdge {
@@ -233,7 +233,11 @@ export type DefinitionCandidateV6 =
     | {
         readonly kind: 'external'
         readonly label: string
-        readonly externalTarget: ExternalDefinitionTargetInfo
+        readonly externalTarget: ExternalTarget
+    }
+    | {
+        readonly kind: 'label'
+        readonly label: string
     }
 
 export type DefinitionV6Result =
@@ -245,7 +249,7 @@ export type DefinitionV6Result =
     }
     | {
         readonly status: 'external'
-        readonly externalTarget: ExternalDefinitionTargetInfo
+        readonly externalTarget: ExternalTarget
         readonly reason: string
         readonly entities: readonly []
         readonly sources: readonly []
@@ -342,7 +346,7 @@ export type ImplementationTargetV7 =
     }
     | {
         readonly kind: 'external'
-        readonly externalTarget: ExternalDefinitionTargetInfo
+        readonly externalTarget: ExternalTarget
     }
 
 export type ImplementationsV7Result =
@@ -364,6 +368,17 @@ export type ImplementationsV7Result =
         readonly implementationIds: readonly string[]
         readonly entities: readonly NavigationEntity[]
         readonly sources: readonly NavigationSourceRecord[]
+        readonly failedFiles: readonly string[]
+        readonly skippedFiles: readonly string[]
+        readonly unresolvedSuperclasses: readonly UnresolvedSuperclassInfo[]
+        readonly cycles: readonly HierarchyCycleInfo[]
+    }
+    | {
+        readonly status: 'partial'
+        readonly reason: string
+        readonly implementationIds: readonly []
+        readonly entities: readonly []
+        readonly sources: readonly []
         readonly failedFiles: readonly string[]
         readonly skippedFiles: readonly string[]
         readonly unresolvedSuperclasses: readonly UnresolvedSuperclassInfo[]

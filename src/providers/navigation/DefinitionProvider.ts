@@ -56,6 +56,14 @@ import {
     splitClassRefComponents
 } from '../../indexing/MatlabSourceRecovery'
 import {
+    createFileExternalTarget,
+    createMetadataExternalTarget,
+    ExternalFileTargetKind,
+    ExternalMetadataTargetKind,
+    ExternalTarget,
+    externalTargetKey
+} from './ExternalTarget'
+import {
     extractSingleAssignmentConstructorExpr,
     getImportAmbiguityForAlias,
     getOwnOrInheritedVariableScope,
@@ -66,6 +74,7 @@ import {
     resolveClassByName as resolveSharedClassByName,
     ResolvedClassHandle,
     resolveStaticReceiverClass as resolveSharedStaticReceiverClass,
+    StaticReceiverCandidateInfo,
     StaticReceiverScopeContext
 } from '../../indexing/StaticReceiverTypeResolver'
 import {
@@ -96,35 +105,17 @@ import { isPositionWithinRange } from '../../utils/PositionUtils'
 
 export type DefinitionStatus = 'resolved' | 'external' | 'ambiguous' | 'unsupported' | 'not_found'
 
-export type ExternalDefinitionTargetKind =
-    | 'class'
-    | 'function'
-    | 'method'
-    | 'property'
-    | 'event'
-    | 'builtin'
-    | 'script'
-    | 'unknown'
+export type DefinitionUnsupportedCause = 'unverified_target' | 'release_ambiguous'
 
-export interface ExternalDefinitionTargetInfo {
-    readonly qualifiedName: string
-    readonly uri?: string
-    readonly fsPath?: string
-    readonly kind?: ExternalDefinitionTargetKind
-}
-
-export interface DefinitionCandidateInfo {
-    readonly label: string
-    readonly uri?: string
-    readonly range?: Range
-}
+export type DefinitionCandidateInfo = StaticReceiverCandidateInfo
 
 export interface DefinitionWithStatusResult {
     readonly locations: Location[]
     readonly locationBranchRanks?: readonly number[]
     readonly status: DefinitionStatus
     readonly reason?: string
-    readonly externalTarget?: ExternalDefinitionTargetInfo
+    readonly unsupportedCause?: DefinitionUnsupportedCause
+    readonly externalTarget?: ExternalTarget
     readonly candidates?: DefinitionCandidateInfo[]
 }
 
@@ -172,7 +163,7 @@ type ResolvedMemberOutcome =
     }
     | {
         readonly kind: 'external'
-        readonly externalTarget: ExternalDefinitionTargetInfo
+        readonly externalTarget: ExternalTarget
         readonly locations: Location[]
         readonly reason: string
     }
@@ -559,6 +550,24 @@ function locationsMatch (a: readonly Location[], b: readonly Location[]): boolea
     return true
 }
 
+function definitionCandidateComparisonKey (candidate: DefinitionCandidateInfo): string {
+    if (candidate.kind === 'local') {
+        return JSON.stringify([
+            'local',
+            candidate.label,
+            canonicalFileKey(candidate.uri),
+            candidate.range.start.line,
+            candidate.range.start.character,
+            candidate.range.end.line,
+            candidate.range.end.character
+        ])
+    }
+    if (candidate.kind === 'external') {
+        return JSON.stringify(['external', candidate.label, externalTargetKey(candidate.externalTarget)])
+    }
+    return JSON.stringify(['label', candidate.label])
+}
+
 function definitionResultsMatch (a: DefinitionWithStatusResult, b: DefinitionWithStatusResult): boolean {
     if (a.status !== b.status) {
         return false
@@ -567,15 +576,14 @@ function definitionResultsMatch (a: DefinitionWithStatusResult, b: DefinitionWit
         return locationsMatch(a.locations, b.locations)
     }
     if (a.status === 'external') {
-        return a.externalTarget?.qualifiedName === b.externalTarget?.qualifiedName &&
-            (a.externalTarget?.uri != null ? canonicalFileKey(a.externalTarget.uri) : '') ===
-                (b.externalTarget?.uri != null ? canonicalFileKey(b.externalTarget.uri) : '') &&
-            locationsMatch(a.locations, b.locations)
+        const aKey = a.externalTarget != null ? externalTargetKey(a.externalTarget) : ''
+        const bKey = b.externalTarget != null ? externalTargetKey(b.externalTarget) : ''
+        return aKey === bKey && locationsMatch(a.locations, b.locations)
     }
     if (a.status === 'ambiguous') {
-        const aLabels = (a.candidates ?? []).map(c => c.label).sort().join('|')
-        const bLabels = (b.candidates ?? []).map(c => c.label).sort().join('|')
-        return aLabels === bLabels && (aLabels.length > 0 || a.reason === b.reason)
+        const aKeys = (a.candidates ?? []).map(definitionCandidateComparisonKey).sort().join('\0')
+        const bKeys = (b.candidates ?? []).map(definitionCandidateComparisonKey).sort().join('\0')
+        return aKeys === bKeys && (aKeys.length > 0 || a.reason === b.reason)
     }
     return true
 }
@@ -1258,7 +1266,7 @@ class DefinitionProvider {
         // Per-session memoization caches so multi-site consumers avoid redundant MVM/filesystem work
         const privateFileCache = new Map<string, string | null>()
         const expressionFileCache = new Map<string, PathResolutionResult | { status: 'directory', fsPath: string }>()
-        const externalMFileCache = new Map<string, { location: Location, inferredKind?: ExternalDefinitionTargetKind }>()
+        const externalMFileCache = new Map<string, { location: Location, inferredKind?: ExternalFileTargetKind }>()
         const metaAnalysisCache = new WeakMap<ScopedVisitContext[], ReturnType<typeof analyzeFileMetaClassReferences>>()
         const staticReceiverCache = new Map<string, ResolvedClassHandle>()
         const openDocsByKey = new Map<string, TextDocument>()
@@ -1462,7 +1470,7 @@ class DefinitionProvider {
             fileFsPath: string,
             symbolName: string,
             memberOnly: boolean
-        ): Promise<{ location: Location, inferredKind?: ExternalDefinitionTargetKind }> => {
+        ): Promise<{ location: Location, inferredKind?: ExternalFileTargetKind }> => {
             const canonicalTargetUri = toCanonicalFileUri(fileUri)
             const cacheKey = `${canonicalFileKey(canonicalTargetUri)}\0${symbolName}\0${memberOnly ? '1' : '0'}`
             const cached = externalMFileCache.get(cacheKey)
@@ -1476,8 +1484,8 @@ class DefinitionProvider {
                 return res
             }
             const cacheAndReturn = (
-                res: { location: Location, inferredKind?: ExternalDefinitionTargetKind }
-            ): { location: Location, inferredKind?: ExternalDefinitionTargetKind } => {
+                res: { location: Location, inferredKind?: ExternalFileTargetKind }
+            ): { location: Location, inferredKind?: ExternalFileTargetKind } => {
                 externalMFileCache.set(cacheKey, res)
                 return res
             }
@@ -1625,83 +1633,59 @@ class DefinitionProvider {
 
             if (startClass.kind === 'external_class') {
                 const meta = startClass.metadata
-                if (meta != null) {
-                    const extMethod = meta.methods.find(m => m.name === memberName)
-                    if (extMethod != null) {
-                        const defining = extMethod.definingClass.length > 0 ? extMethod.definingClass : meta.name
-                        if (instanceDispatchOnly) {
-                            const definingShort = defining.split('.').pop()
-                            if (extMethod.isStatic || extMethod.name === definingShort) {
-                                return { kind: 'not_found' }
-                            }
-                            if (!(await isAccessAllowedFromCaller(extMethod.access, null, defining))) {
-                                return { kind: 'not_found' }
-                            }
+                const buildExternalMemberOutcome = async (
+                    defining: string,
+                    memberKind: ExternalMetadataTargetKind
+                ): Promise<Extract<ResolvedMemberOutcome, { kind: 'external' }>> => {
+                    const qualifiedName = `${defining}.${memberName}`
+                    const resolvedExt = await resolveExpressionFile(defining, canonicalUri)
+                    const isSameClass = defining === meta.name
+                    let extUri: string | undefined
+                    let extFsPath: string | undefined
+                    if (resolvedExt.status === 'resolved' && !isUriInWorkspace(resolvedExt.uri)) {
+                        extUri = resolvedExt.uri
+                        extFsPath = resolvedExt.fsPath
+                    } else if (isSameClass && startClass.uri != null && !isUriInWorkspace(startClass.uri)) {
+                        extUri = startClass.uri
+                        extFsPath = startClass.fsPath
+                    }
+                    let locations: Location[] = []
+                    let finalUri = extUri
+                    if (extUri != null && extFsPath != null && FileNameUtils.isMFile(extFsPath)) {
+                        const exact = await resolveExternalMFileLocation(extUri, extFsPath, memberName, true)
+                        locations = [exact.location]
+                        finalUri = exact.location.uri
+                    }
+                    const externalTarget = finalUri != null
+                        ? createFileExternalTarget(qualifiedName, memberKind, finalUri)
+                        : createMetadataExternalTarget(qualifiedName, memberKind)
+                    return {
+                        kind: 'external',
+                        externalTarget,
+                        locations,
+                        reason: `${memberKind === 'method' ? 'Method' : 'Property'} "${qualifiedName}" is declared in external MATLAB class "${defining}".`
+                    }
+                }
+
+                const extMethod = meta.methods.find(m => m.name === memberName)
+                if (extMethod != null) {
+                    const defining = extMethod.definingClass.length > 0 ? extMethod.definingClass : meta.name
+                    if (instanceDispatchOnly) {
+                        const definingShort = defining.split('.').pop()
+                        if (extMethod.isStatic || extMethod.name === definingShort) {
+                            return { kind: 'not_found' }
                         }
-                        const qualifiedName = `${defining}.${memberName}`
-                        const resolvedExt = await resolveExpressionFile(defining, canonicalUri)
-                        const isSameClass = defining === meta.name
-                        const extUri = resolvedExt.status === 'resolved'
-                            ? resolvedExt.uri
-                            : (isSameClass ? startClass.uri : undefined)
-                        const extFsPath = resolvedExt.status === 'resolved'
-                            ? resolvedExt.fsPath
-                            : (isSameClass ? startClass.fsPath : undefined)
-                        let locations: Location[] = []
-                        let finalUri = extUri
-                        let finalFsPath = extFsPath
-                        if (extUri != null && extFsPath != null && FileNameUtils.isMFile(extFsPath)) {
-                            const exact = await resolveExternalMFileLocation(extUri, extFsPath, memberName, true)
-                            locations = [exact.location]
-                            finalUri = exact.location.uri
-                            finalFsPath = tryGetNormalizedFsPath(exact.location.uri) ?? extFsPath
-                        }
-                        return {
-                            kind: 'external',
-                            externalTarget: {
-                                qualifiedName,
-                                uri: finalUri,
-                                fsPath: finalFsPath,
-                                kind: 'method'
-                            },
-                            locations,
-                            reason: `Method "${qualifiedName}" is declared in external MATLAB class "${defining}".`
+                        if (!(await isAccessAllowedFromCaller(extMethod.access, null, defining))) {
+                            return { kind: 'not_found' }
                         }
                     }
-                    if (!instanceDispatchOnly) {
-                        const extProp = meta.properties.find(p => p.name === memberName)
-                        if (extProp != null) {
-                            const defining = extProp.definingClass.length > 0 ? extProp.definingClass : meta.name
-                            const qualifiedName = `${defining}.${memberName}`
-                            const resolvedExt = await resolveExpressionFile(defining, canonicalUri)
-                            const isSameClass = defining === meta.name
-                            const extUri = resolvedExt.status === 'resolved'
-                                ? resolvedExt.uri
-                                : (isSameClass ? startClass.uri : undefined)
-                            const extFsPath = resolvedExt.status === 'resolved'
-                                ? resolvedExt.fsPath
-                                : (isSameClass ? startClass.fsPath : undefined)
-                            let locations: Location[] = []
-                            let finalUri = extUri
-                            let finalFsPath = extFsPath
-                            if (extUri != null && extFsPath != null && FileNameUtils.isMFile(extFsPath)) {
-                                const exact = await resolveExternalMFileLocation(extUri, extFsPath, memberName, true)
-                                locations = [exact.location]
-                                finalUri = exact.location.uri
-                                finalFsPath = tryGetNormalizedFsPath(exact.location.uri) ?? extFsPath
-                            }
-                            return {
-                                kind: 'external',
-                                externalTarget: {
-                                    qualifiedName,
-                                    uri: finalUri,
-                                    fsPath: finalFsPath,
-                                    kind: 'property'
-                                },
-                                locations,
-                                reason: `Property "${qualifiedName}" is declared in external MATLAB class "${defining}".`
-                            }
-                        }
+                    return await buildExternalMemberOutcome(defining, 'method')
+                }
+                if (!instanceDispatchOnly) {
+                    const extProp = meta.properties.find(p => p.name === memberName)
+                    if (extProp != null) {
+                        const defining = extProp.definingClass.length > 0 ? extProp.definingClass : meta.name
+                        return await buildExternalMemberOutcome(defining, 'property')
                     }
                 }
                 return { kind: 'not_found' }
@@ -1726,7 +1710,7 @@ class DefinitionProvider {
                     ambiguousCandidates.push(...resolvedBase.candidates)
                     continue
                 }
-                if (resolvedBase.kind === 'not_found') {
+                if (resolvedBase.kind === 'not_found' || resolvedBase.kind === 'primitive_type') {
                     continue
                 }
                 const subRes = await resolveMemberInClassHierarchy(
@@ -1743,7 +1727,7 @@ class DefinitionProvider {
                         }
                     }
                 } else if (subRes.kind === 'external') {
-                    externalHits.set(subRes.externalTarget.qualifiedName, subRes)
+                    externalHits.set(externalTargetKey(subRes.externalTarget), subRes)
                 } else if (subRes.kind === 'ambiguous') {
                     ambiguousReasons.push(subRes.reason)
                     ambiguousCandidates.push(...subRes.candidates)
@@ -1764,8 +1748,12 @@ class DefinitionProvider {
 
             if (totalDistinct > 1) {
                 const candidates: DefinitionCandidateInfo[] = [
-                    ...wsValues.map(w => ({ label: w.label, uri: w.loc.uri, range: w.loc.range })),
-                    ...extValues.map(e => ({ label: e.externalTarget.qualifiedName, uri: e.externalTarget.uri }))
+                    ...wsValues.map((w): DefinitionCandidateInfo => ({ kind: 'local', label: w.label, uri: w.loc.uri, range: w.loc.range })),
+                    ...extValues.map((e): DefinitionCandidateInfo => ({
+                        kind: 'external',
+                        label: e.externalTarget.qualifiedName,
+                        externalTarget: e.externalTarget
+                    }))
                 ]
                 return {
                     kind: 'ambiguous',
@@ -1853,11 +1841,23 @@ class DefinitionProvider {
 
             const distinctHits = Array.from(resolvedHits.values())
             if (distinctHits.length > 1) {
-                const candidates: DefinitionCandidateInfo[] = distinctHits.map(h => ({
-                    label: h.qualifiedName,
-                    uri: h.uri,
-                    range: h.kind === 'workspace_class' ? h.classdefInfo.declarationNameId.range : undefined
-                }))
+                const candidates: DefinitionCandidateInfo[] = distinctHits.map((h): DefinitionCandidateInfo => {
+                    if (h.kind === 'workspace_class') {
+                        return {
+                            kind: 'local',
+                            label: h.qualifiedName,
+                            uri: h.uri,
+                            range: h.classdefInfo.declarationNameId.range
+                        }
+                    }
+                    return {
+                        kind: 'external',
+                        label: h.qualifiedName,
+                        externalTarget: h.uri != null && !isUriInWorkspace(h.uri)
+                            ? createFileExternalTarget(h.qualifiedName, 'class', h.uri)
+                            : createMetadataExternalTarget(h.qualifiedName, 'class')
+                    }
+                })
                 return {
                     kind: 'ambiguous',
                     reason: `Multiple superclasses of "${ownerClass.qualifiedName}" declare property "${propName}" with conflicting types: ${candidates.map(c => c.label).join(', ')}.`,
@@ -1978,15 +1978,22 @@ class DefinitionProvider {
             }
 
             // Explicit `struct(...)` receiver: resolve direct or nested local field writes (`s.field`, `s.a.b`)
-            if (receiverClass.kind === 'external_class' && receiverClass.qualifiedName.toLowerCase() === 'struct') {
-                const structHit = resolveLocalStructFieldWrites(varName, components, selectedIdx, ctx, true)
-                if (structHit != null) {
-                    return structHit
+            if (receiverClass.kind === 'primitive_type') {
+                if (receiverClass.qualifiedName.toLowerCase() === 'struct') {
+                    const structHit = resolveLocalStructFieldWrites(varName, components, selectedIdx, ctx, true)
+                    if (structHit != null) {
+                        return structHit
+                    }
+                    return {
+                        locations: [],
+                        status: 'unsupported',
+                        reason: `Cannot statically resolve struct field "${exprText}": no matching untainted local field write found.`
+                    }
                 }
                 return {
                     locations: [],
-                    status: 'unsupported',
-                    reason: `Cannot statically resolve struct field "${exprText}": no matching untainted local field write found.`
+                    status: 'not_found',
+                    reason: `Member "${components[selectedIdx].name}" was not found on primitive type "${receiverClass.qualifiedName}".`
                 }
             }
 
@@ -2012,6 +2019,13 @@ class DefinitionProvider {
                         status: 'ambiguous',
                         reason: nextClass.reason,
                         candidates: nextClass.candidates
+                    }
+                }
+                if (nextClass.kind === 'primitive_type') {
+                    return {
+                        locations: [],
+                        status: 'not_found',
+                        reason: `Member "${components[selectedIdx].name}" was not found on primitive type "${nextClass.qualifiedName}".`
                     }
                 }
                 if (nextClass.kind === 'not_found') {
@@ -2067,191 +2081,179 @@ class DefinitionProvider {
                 fileUri: string,
                 fileFsPath: string
             ): Promise<DefinitionWithStatusResult | 'not_found'> => {
-                if (!isUriInWorkspace(fileUri)) {
-                    // External MATLAB / toolbox file: index .m files on demand to recover exact declaration ranges.
-                    // When MVM metadata identifies an inherited member on a different `definingClass`, resolve
-                    // `definingClass` independently rather than pointing at the subclass file!
-                    const extKind: ExternalDefinitionTargetKind = FileNameUtils.isMFile(fileFsPath) ? 'function' : 'builtin'
-                    let qualifiedName = expr
-                    let finalKind: ExternalDefinitionTargetKind = extKind
-                    if (this.deps.externalMetadataProvider != null) {
-                        const metaRes = await this.deps.externalMetadataProvider.getMetadata(expr, pathEpoch)
-                        if (metaRes.status === 'ok') {
-                            qualifiedName = metaRes.metadata.name
-                            finalKind = 'class'
-                        } else if (expr.includes('.')) {
-                            const lastDot = expr.lastIndexOf('.')
-                            const clsPrefix = expr.slice(0, lastDot)
-                            const memName = expr.slice(lastDot + 1)
-                            const clsMeta = await this.deps.externalMetadataProvider.getMetadata(clsPrefix, pathEpoch)
-                            if (clsMeta.status === 'ok') {
-                                const extMethod = clsMeta.metadata.methods.find(m => m.name === memName)
-                                const extProp = clsMeta.metadata.properties.find(p => p.name === memName)
-                                const extMember = extMethod ?? extProp
-                                if (extMember != null) {
-                                    const defining = extMember.definingClass.length > 0 ? extMember.definingClass : clsMeta.metadata.name
-                                    const memberKind: ExternalDefinitionTargetKind = extMethod != null ? 'method' : 'property'
-                                    const memberQName = `${defining}.${memName}`
-                                    const isSameClass = defining === clsMeta.metadata.name
-                                    let targetUri: string | undefined
-                                    let targetFsPath: string | undefined
-                                    if (isSameClass) {
-                                        targetUri = toCanonicalFileUri(fileUri)
-                                        targetFsPath = fileFsPath
-                                    } else {
-                                        const resolvedDef = await resolveExpressionFile(defining, canonicalUri)
-                                        if (resolvedDef.status === 'resolved') {
-                                            targetUri = resolvedDef.uri
-                                            targetFsPath = resolvedDef.fsPath
-                                        }
+                // Workspace membership MUST be checked before extension or external metadata handling.
+                if (isUriInWorkspace(fileUri)) {
+                    if (!FileNameUtils.isMFile(fileFsPath)) {
+                        return {
+                            locations: [],
+                            status: 'unsupported',
+                            unsupportedCause: 'unverified_target',
+                            reason: `Workspace symbol "${expr}" resolves to non-.m file "${fileFsPath}" which has no representable MATLAB source declaration.`
+                        }
+                    }
+
+                    const defEntry = await ensureFileIndexed(fileUri)
+                    const defCodeInfo = defEntry?.status === 'ok' ? defEntry.codeInfo : undefined
+                    if (defEntry == null || defCodeInfo == null) {
+                        const errReason = defEntry?.status === 'skippedSizeLimit'
+                            ? `Target declaration file exceeds MATLAB.maxFileSizeForAnalysis: ${fileUri}`
+                            : (defEntry?.errorInfo ?? `Target declaration file "${fileUri}" could not be indexed.`)
+                        throw new ResponseError(ErrorCodes.InternalError, errReason)
+                    }
+
+                    // 1. Class declaration matching selectedName (resolves to classdef per Q5)
+                    const defClassScope = defCodeInfo.globalScopeInfo.classScope
+                    if (defClassScope?.classdefInfo?.declarationNameId.name === selectedName) {
+                        return {
+                            locations: [getClassdefDeclarationLocation(defClassScope.classdefInfo)],
+                            status: 'resolved'
+                        }
+                    }
+
+                    // 2. Primary public function matching selectedName
+                    const primaryFn = defCodeInfo.globalScopeInfo.functionScopes.get(selectedName)
+                    if (primaryFn?.isPublic === true && primaryFn.functionScopeInfo != null && !primaryFn.isMethod) {
+                        return {
+                            locations: [Location.create(toCanonicalFileUri(defCodeInfo.uri), primaryFn.functionScopeInfo.declarationNameId.range)],
+                            status: 'resolved'
+                        }
+                    }
+
+                    // 3. Class member in resolved classdef file (e.g., `aa.internal.validate.finiteRealScalar` -> `validate.m`)
+                    const ownerClassInfo = defClassScope ?? defCodeInfo.associatedClassInfo
+                    const ownerClassdef = ownerClassInfo?.classdefInfo
+                    if (ownerClassInfo != null && ownerClassdef != null) {
+                        const ownerUri = ownerClassdef.parentScope.codeInfo.uri
+                        const ownerEntry = readEntry(ownerUri)
+                        const pkg = ownerClassdef.parentScope.codeInfo.package
+                        const qName = pkg.length > 0 ? `${pkg}.${ownerClassdef.declarationNameId.name}` : ownerClassdef.declarationNameId.name
+                        const ownerHandle: Extract<ResolvedClassHandle, { kind: 'workspace_class' }> = {
+                            kind: 'workspace_class',
+                            canonicalKey: canonicalFileKey(ownerUri),
+                            uri: ownerUri,
+                            qualifiedName: qName,
+                            codeInfo: ownerClassdef.parentScope.codeInfo,
+                            classInfo: ownerClassInfo,
+                            classdefInfo: ownerClassdef,
+                            sourceIndex: getSourceIndexForEntry(ownerEntry, documentManager, trackedView)
+                        }
+                        const memberRes = await resolveMemberInClassHierarchy(ownerHandle, selectedName)
+                        if (memberRes.kind === 'workspace') {
+                            return { locations: deduplicateLocations(memberRes.locations), status: 'resolved' }
+                        }
+                        if (memberRes.kind === 'external') {
+                            return {
+                                locations: memberRes.locations,
+                                status: 'external',
+                                externalTarget: memberRes.externalTarget,
+                                reason: memberRes.reason
+                            }
+                        }
+                        if (memberRes.kind === 'ambiguous') {
+                            return {
+                                locations: [],
+                                status: 'ambiguous',
+                                reason: memberRes.reason,
+                                candidates: memberRes.candidates
+                            }
+                        }
+                    }
+
+                    // 4. Plain MATLAB script (no classdef and no matching primary function, e.g., `startup.m`)
+                    const fileStem = FileNameUtils.getFilePathFromUri(defCodeInfo.uri).split(/[\\/]/).pop()?.replace(/\.m$/i, '')
+                    if (defClassScope == null && defCodeInfo.globalScopeInfo.functionScopes.size === 0 && fileStem === selectedName) {
+                        return {
+                            locations: [Location.create(toCanonicalFileUri(defCodeInfo.uri), Range.create(0, 0, 0, 0))],
+                            status: 'resolved'
+                        }
+                    }
+
+                    // Also allow scripts with local functions at the bottom when fileStem === selectedName
+                    if (defClassScope == null && primaryFn == null && fileStem === selectedName) {
+                        return {
+                            locations: [Location.create(toCanonicalFileUri(defCodeInfo.uri), Range.create(0, 0, 0, 0))],
+                            status: 'resolved'
+                        }
+                    }
+
+                    return 'not_found'
+                }
+
+                // External MATLAB / toolbox file: index .m files on demand to recover exact declaration ranges.
+                // When MVM metadata identifies an inherited member on a different `definingClass`, resolve
+                // `definingClass` independently rather than pointing at the subclass file!
+                const extKind: ExternalFileTargetKind = FileNameUtils.isMFile(fileFsPath) ? 'function' : 'unknown'
+                let qualifiedName = expr
+                let finalKind: ExternalFileTargetKind = extKind
+                if (this.deps.externalMetadataProvider != null) {
+                    const metaRes = await this.deps.externalMetadataProvider.getMetadata(expr, pathEpoch)
+                    if (metaRes.status === 'ok') {
+                        qualifiedName = metaRes.metadata.name
+                        finalKind = 'class'
+                    } else if (expr.includes('.')) {
+                        const lastDot = expr.lastIndexOf('.')
+                        const clsPrefix = expr.slice(0, lastDot)
+                        const memName = expr.slice(lastDot + 1)
+                        const clsMeta = await this.deps.externalMetadataProvider.getMetadata(clsPrefix, pathEpoch)
+                        if (clsMeta.status === 'ok') {
+                            const extMethod = clsMeta.metadata.methods.find(m => m.name === memName)
+                            const extProp = clsMeta.metadata.properties.find(p => p.name === memName)
+                            const extMember = extMethod ?? extProp
+                            if (extMember != null) {
+                                const defining = extMember.definingClass.length > 0 ? extMember.definingClass : clsMeta.metadata.name
+                                const memberKind: ExternalMetadataTargetKind = extMethod != null ? 'method' : 'property'
+                                const memberQName = `${defining}.${memName}`
+                                const isSameClass = defining === clsMeta.metadata.name
+                                let targetUri: string | undefined
+                                let targetFsPath: string | undefined
+                                if (isSameClass) {
+                                    targetUri = toCanonicalFileUri(fileUri)
+                                    targetFsPath = fileFsPath
+                                } else {
+                                    const resolvedDef = await resolveExpressionFile(defining, canonicalUri)
+                                    if (resolvedDef.status === 'resolved' && !isUriInWorkspace(resolvedDef.uri)) {
+                                        targetUri = resolvedDef.uri
+                                        targetFsPath = resolvedDef.fsPath
                                     }
-                                    let memberLocs: Location[] = []
-                                    if (targetUri != null && targetFsPath != null && FileNameUtils.isMFile(targetFsPath)) {
-                                        const exactMember = await resolveExternalMFileLocation(targetUri, targetFsPath, memName, true)
-                                        memberLocs = [exactMember.location]
-                                        targetUri = exactMember.location.uri
-                                        targetFsPath = tryGetNormalizedFsPath(exactMember.location.uri) ?? targetFsPath
-                                    }
-                                    return {
-                                        locations: memberLocs,
-                                        status: 'external',
-                                        externalTarget: {
-                                            qualifiedName: memberQName,
-                                            uri: targetUri,
-                                            fsPath: targetFsPath,
-                                            kind: memberKind
-                                        },
-                                        reason: `${memberKind === 'method' ? 'Method' : 'Property'} "${memberQName}" is declared in external MATLAB class "${defining}"${targetFsPath != null ? ` (${targetFsPath})` : ''}.`
-                                    }
+                                }
+                                let memberLocs: Location[] = []
+                                if (targetUri != null && targetFsPath != null && FileNameUtils.isMFile(targetFsPath)) {
+                                    const exactMember = await resolveExternalMFileLocation(targetUri, targetFsPath, memName, true)
+                                    memberLocs = [exactMember.location]
+                                    targetUri = exactMember.location.uri
+                                    targetFsPath = tryGetNormalizedFsPath(exactMember.location.uri) ?? targetFsPath
+                                }
+                                const externalTarget = targetUri != null
+                                    ? createFileExternalTarget(memberQName, memberKind, targetUri)
+                                    : createMetadataExternalTarget(memberQName, memberKind)
+                                return {
+                                    locations: memberLocs,
+                                    status: 'external',
+                                    externalTarget,
+                                    reason: `${memberKind === 'method' ? 'Method' : 'Property'} "${memberQName}" is declared in external MATLAB class "${defining}"${targetFsPath != null ? ` (${targetFsPath})` : ''}.`
                                 }
                             }
                         }
                     }
-                    let locations: Location[] = []
-                    let finalUri = toCanonicalFileUri(fileUri)
-                    let finalFsPath = fileFsPath
-                    if (FileNameUtils.isMFile(fileFsPath)) {
-                        const exact = await resolveExternalMFileLocation(fileUri, fileFsPath, selectedName, false)
-                        locations = [exact.location]
-                        finalUri = exact.location.uri
-                        finalFsPath = tryGetNormalizedFsPath(exact.location.uri) ?? fileFsPath
-                        if (finalKind === 'function' && exact.inferredKind != null) {
-                            finalKind = exact.inferredKind
-                        }
-                    }
-                    return {
-                        locations,
-                        status: 'external',
-                        externalTarget: {
-                            qualifiedName,
-                            uri: finalUri,
-                            fsPath: finalFsPath,
-                            kind: finalKind
-                        },
-                        reason: `Symbol "${qualifiedName}" is declared outside the workspace (${finalFsPath}).`
+                }
+                let locations: Location[] = []
+                let finalUri = toCanonicalFileUri(fileUri)
+                let finalFsPath = fileFsPath
+                if (FileNameUtils.isMFile(fileFsPath)) {
+                    const exact = await resolveExternalMFileLocation(fileUri, fileFsPath, selectedName, false)
+                    locations = [exact.location]
+                    finalUri = exact.location.uri
+                    finalFsPath = tryGetNormalizedFsPath(exact.location.uri) ?? fileFsPath
+                    if (finalKind === 'function' && exact.inferredKind != null) {
+                        finalKind = exact.inferredKind
                     }
                 }
-
-                // In-workspace file: index on-demand (+ @Class siblings if applicable)
-                if (!FileNameUtils.isMFile(fileFsPath)) {
-                    return {
-                        locations: [],
-                        status: 'external',
-                        externalTarget: {
-                            qualifiedName: expr,
-                            uri: toCanonicalFileUri(fileUri),
-                            fsPath: fileFsPath,
-                            kind: 'builtin'
-                        },
-                        reason: `Symbol "${expr}" resolves to non-.m file "${fileFsPath}".`
-                    }
+                return {
+                    locations,
+                    status: 'external',
+                    externalTarget: createFileExternalTarget(qualifiedName, finalKind, finalUri),
+                    reason: `Symbol "${qualifiedName}" is declared outside the workspace (${finalFsPath}).`
                 }
-
-                const defEntry = await ensureFileIndexed(fileUri)
-                const defCodeInfo = defEntry?.status === 'ok' ? defEntry.codeInfo : undefined
-                if (defEntry == null || defCodeInfo == null) {
-                    const errReason = defEntry?.status === 'skippedSizeLimit'
-                        ? `Target declaration file exceeds MATLAB.maxFileSizeForAnalysis: ${fileUri}`
-                        : (defEntry?.errorInfo ?? `Target declaration file "${fileUri}" could not be indexed.`)
-                    throw new ResponseError(ErrorCodes.InternalError, errReason)
-                }
-
-                // 1. Class declaration matching selectedName (resolves to classdef per Q5)
-                const defClassScope = defCodeInfo.globalScopeInfo.classScope
-                if (defClassScope?.classdefInfo?.declarationNameId.name === selectedName) {
-                    return {
-                        locations: [getClassdefDeclarationLocation(defClassScope.classdefInfo)],
-                        status: 'resolved'
-                    }
-                }
-
-                // 2. Primary public function matching selectedName
-                const primaryFn = defCodeInfo.globalScopeInfo.functionScopes.get(selectedName)
-                if (primaryFn?.isPublic === true && primaryFn.functionScopeInfo != null && !primaryFn.isMethod) {
-                    return {
-                        locations: [Location.create(toCanonicalFileUri(defCodeInfo.uri), primaryFn.functionScopeInfo.declarationNameId.range)],
-                        status: 'resolved'
-                    }
-                }
-
-                // 3. Class member in resolved classdef file (e.g., `aa.internal.validate.finiteRealScalar` -> `validate.m`)
-                const ownerClassInfo = defClassScope ?? defCodeInfo.associatedClassInfo
-                const ownerClassdef = ownerClassInfo?.classdefInfo
-                if (ownerClassInfo != null && ownerClassdef != null) {
-                    const ownerUri = ownerClassdef.parentScope.codeInfo.uri
-                    const ownerEntry = readEntry(ownerUri)
-                    const pkg = ownerClassdef.parentScope.codeInfo.package
-                    const qName = pkg.length > 0 ? `${pkg}.${ownerClassdef.declarationNameId.name}` : ownerClassdef.declarationNameId.name
-                    const ownerHandle: Extract<ResolvedClassHandle, { kind: 'workspace_class' }> = {
-                        kind: 'workspace_class',
-                        canonicalKey: canonicalFileKey(ownerUri),
-                        uri: ownerUri,
-                        qualifiedName: qName,
-                        codeInfo: ownerClassdef.parentScope.codeInfo,
-                        classInfo: ownerClassInfo,
-                        classdefInfo: ownerClassdef,
-                        sourceIndex: getSourceIndexForEntry(ownerEntry, documentManager, trackedView)
-                    }
-                    const memberRes = await resolveMemberInClassHierarchy(ownerHandle, selectedName)
-                    if (memberRes.kind === 'workspace') {
-                        return { locations: deduplicateLocations(memberRes.locations), status: 'resolved' }
-                    }
-                    if (memberRes.kind === 'external') {
-                        return {
-                            locations: memberRes.locations,
-                            status: 'external',
-                            externalTarget: memberRes.externalTarget,
-                            reason: memberRes.reason
-                        }
-                    }
-                    if (memberRes.kind === 'ambiguous') {
-                        return {
-                            locations: [],
-                            status: 'ambiguous',
-                            reason: memberRes.reason,
-                            candidates: memberRes.candidates
-                        }
-                    }
-                }
-
-                // 4. Plain MATLAB script (no classdef and no matching primary function, e.g., `startup.m`)
-                const fileStem = FileNameUtils.getFilePathFromUri(defCodeInfo.uri).split(/[\\/]/).pop()?.replace(/\.m$/i, '')
-                if (defClassScope == null && defCodeInfo.globalScopeInfo.functionScopes.size === 0 && fileStem === selectedName) {
-                    return {
-                        locations: [Location.create(toCanonicalFileUri(defCodeInfo.uri), Range.create(0, 0, 0, 0))],
-                        status: 'resolved'
-                    }
-                }
-
-                // Also allow scripts with local functions at the bottom when fileStem === selectedName
-                if (defClassScope == null && primaryFn == null && fileStem === selectedName) {
-                    return {
-                        locations: [Location.create(toCanonicalFileUri(defCodeInfo.uri), Range.create(0, 0, 0, 0))],
-                        status: 'resolved'
-                    }
-                }
-
-                return 'not_found'
             }
 
             // 1. Optional private/ folder check for bare names
@@ -2328,10 +2330,7 @@ class DefinitionProvider {
                     return {
                         locations: [],
                         status: 'external',
-                        externalTarget: {
-                            qualifiedName: metaRes.metadata.name,
-                            kind: 'class'
-                        },
+                        externalTarget: createMetadataExternalTarget(metaRes.metadata.name, 'class'),
                         reason: `Class "${metaRes.metadata.name}" is an external MATLAB class.`
                     }
                 }
@@ -2410,8 +2409,10 @@ class DefinitionProvider {
                             return hit
                         }
                         const hitKey = hit.status === 'resolved' && hit.locations.length > 0
-                            ? `${canonicalFileKey(hit.locations[0].uri)}|${hit.locations[0].range.start.line}:${hit.locations[0].range.start.character}`
-                            : `ext:${hit.externalTarget?.qualifiedName ?? cand}`
+                            ? `local:${canonicalFileKey(hit.locations[0].uri)}|${hit.locations[0].range.start.line}:${hit.locations[0].range.start.character}`
+                            : (hit.status === 'external' && hit.externalTarget != null
+                                    ? `ext:${externalTargetKey(hit.externalTarget)}`
+                                    : `label:${cand}`)
                         if (!seenKeys.has(hitKey)) {
                             seenKeys.add(hitKey)
                             wcHits.push(hit)
@@ -2421,17 +2422,25 @@ class DefinitionProvider {
                         return wcHits[0]
                     }
                     if (wcHits.length > 1) {
-                        const candidates: DefinitionCandidateInfo[] = wcHits.map(h => {
+                        const candidates: DefinitionCandidateInfo[] = wcHits.map((h): DefinitionCandidateInfo => {
                             if (h.status === 'resolved' && h.locations.length > 0) {
                                 return {
+                                    kind: 'local',
                                     label: FileNameUtils.getFilePathFromUri(h.locations[0].uri),
                                     uri: h.locations[0].uri,
                                     range: h.locations[0].range
                                 }
                             }
+                            if (h.status === 'external' && h.externalTarget != null) {
+                                return {
+                                    kind: 'external',
+                                    label: h.externalTarget.qualifiedName,
+                                    externalTarget: h.externalTarget
+                                }
+                            }
                             return {
-                                label: h.externalTarget?.qualifiedName ?? rawJoined,
-                                uri: h.externalTarget?.uri
+                                kind: 'label',
+                                label: rawJoined
                             }
                         })
                         return {
@@ -2731,23 +2740,24 @@ class DefinitionProvider {
                         }
                         if (resolvedBase.kind === 'external_class') {
                             let extLocations: Location[] = []
-                            if (resolvedBase.uri != null && resolvedBase.fsPath != null && FileNameUtils.isMFile(resolvedBase.fsPath)) {
+                            let extUri = resolvedBase.uri != null && !isUriInWorkspace(resolvedBase.uri) ? resolvedBase.uri : undefined
+                            let extFsPath = extUri != null ? resolvedBase.fsPath : undefined
+                            if (extUri != null && extFsPath != null && FileNameUtils.isMFile(extFsPath)) {
                                 const baseShort = resolvedBase.qualifiedName.split('.').pop() ?? resolvedBase.qualifiedName
-                                const exact = await resolveExternalMFileLocation(resolvedBase.uri, resolvedBase.fsPath, baseShort, false)
+                                const exact = await resolveExternalMFileLocation(extUri, extFsPath, baseShort, false)
                                 extLocations = [exact.location]
-                            } else if (resolvedBase.uri != null) {
-                                extLocations = [Location.create(toCanonicalFileUri(resolvedBase.uri), Range.create(0, 0, 0, 0))]
+                                extUri = exact.location.uri
+                                extFsPath = tryGetNormalizedFsPath(exact.location.uri) ?? extFsPath
+                            } else if (extUri != null) {
+                                extLocations = [Location.create(toCanonicalFileUri(extUri), Range.create(0, 0, 0, 0))]
                             }
                             return {
                                 locations: extLocations,
                                 status: 'external',
-                                externalTarget: {
-                                    qualifiedName: resolvedBase.qualifiedName,
-                                    uri: resolvedBase.uri,
-                                    fsPath: resolvedBase.fsPath,
-                                    kind: 'class'
-                                },
-                                reason: `Superclass "${resolvedBase.qualifiedName}" is declared outside the workspace${resolvedBase.fsPath != null ? ` (${resolvedBase.fsPath})` : ''}.`
+                                externalTarget: extUri != null
+                                    ? createFileExternalTarget(resolvedBase.qualifiedName, 'class', extUri)
+                                    : createMetadataExternalTarget(resolvedBase.qualifiedName, 'class'),
+                                reason: `Superclass "${resolvedBase.qualifiedName}" is declared outside the workspace${extFsPath != null ? ` (${extFsPath})` : ''}.`
                             }
                         }
                         if (resolvedBase.kind === 'ambiguous') {
@@ -2849,8 +2859,8 @@ class DefinitionProvider {
                     }
                     if (resolvedClass.kind === 'external_class') {
                         let extLocations: Location[] = []
-                        let extUri = resolvedClass.uri
-                        let extFsPath = resolvedClass.fsPath
+                        let extUri = resolvedClass.uri != null && !isUriInWorkspace(resolvedClass.uri) ? resolvedClass.uri : undefined
+                        let extFsPath = extUri != null ? resolvedClass.fsPath : undefined
                         if (extUri != null && extFsPath != null && FileNameUtils.isMFile(extFsPath)) {
                             const clsShort = resolvedClass.qualifiedName.split('.').pop() ?? resolvedClass.qualifiedName
                             const exact = await resolveExternalMFileLocation(extUri, extFsPath, clsShort, false)
@@ -2863,12 +2873,9 @@ class DefinitionProvider {
                         return {
                             locations: extLocations,
                             status: 'external',
-                            externalTarget: {
-                                qualifiedName: resolvedClass.qualifiedName,
-                                uri: extUri,
-                                fsPath: extFsPath,
-                                kind: 'class'
-                            },
+                            externalTarget: extUri != null
+                                ? createFileExternalTarget(resolvedClass.qualifiedName, 'class', extUri)
+                                : createMetadataExternalTarget(resolvedClass.qualifiedName, 'class'),
                             reason: `Imported class "${resolvedClass.qualifiedName}" is declared outside the workspace${extFsPath != null ? ` (${extFsPath})` : ''}.`
                         }
                     }
@@ -2916,8 +2923,8 @@ class DefinitionProvider {
                         }
                         if (resolvedMeta.kind === 'external_class') {
                             let extLocations: Location[] = []
-                            let extUri = resolvedMeta.uri
-                            let extFsPath = resolvedMeta.fsPath
+                            let extUri = resolvedMeta.uri != null && !isUriInWorkspace(resolvedMeta.uri) ? resolvedMeta.uri : undefined
+                            let extFsPath = extUri != null ? resolvedMeta.fsPath : undefined
                             if (extUri != null && extFsPath != null && FileNameUtils.isMFile(extFsPath)) {
                                 const clsShort = resolvedMeta.qualifiedName.split('.').pop() ?? resolvedMeta.qualifiedName
                                 const exact = await resolveExternalMFileLocation(extUri, extFsPath, clsShort, false)
@@ -2930,12 +2937,9 @@ class DefinitionProvider {
                             return {
                                 locations: extLocations,
                                 status: 'external',
-                                externalTarget: {
-                                    qualifiedName: resolvedMeta.qualifiedName,
-                                    uri: extUri,
-                                    fsPath: extFsPath,
-                                    kind: 'class'
-                                },
+                                externalTarget: extUri != null
+                                    ? createFileExternalTarget(resolvedMeta.qualifiedName, 'class', extUri)
+                                    : createMetadataExternalTarget(resolvedMeta.qualifiedName, 'class'),
                                 reason: `Meta-class target "${resolvedMeta.qualifiedName}" is declared outside the workspace${extFsPath != null ? ` (${extFsPath})` : ''}.`
                             }
                         }
@@ -2989,7 +2993,7 @@ class DefinitionProvider {
                             candidates: resolvedSuper.candidates
                         }
                     }
-                    if (resolvedSuper.kind === 'not_found') {
+                    if (resolvedSuper.kind === 'not_found' || resolvedSuper.kind === 'primitive_type') {
                         return {
                             locations: [],
                             status: 'not_found',
@@ -3001,22 +3005,22 @@ class DefinitionProvider {
                             return { locations: [getClassdefDeclarationLocation(resolvedSuper.classdefInfo)], status: 'resolved' }
                         }
                         let extLocations: Location[] = []
-                        if (resolvedSuper.uri != null && resolvedSuper.fsPath != null && FileNameUtils.isMFile(resolvedSuper.fsPath)) {
+                        let extUri = resolvedSuper.uri != null && !isUriInWorkspace(resolvedSuper.uri) ? resolvedSuper.uri : undefined
+                        const extFsPath = extUri != null ? resolvedSuper.fsPath : undefined
+                        if (extUri != null && extFsPath != null && FileNameUtils.isMFile(extFsPath)) {
                             const supShort = resolvedSuper.qualifiedName.split('.').pop() ?? resolvedSuper.qualifiedName
-                            const exact = await resolveExternalMFileLocation(resolvedSuper.uri, resolvedSuper.fsPath, supShort, false)
+                            const exact = await resolveExternalMFileLocation(extUri, extFsPath, supShort, false)
                             extLocations = [exact.location]
-                        } else if (resolvedSuper.uri != null) {
-                            extLocations = [Location.create(toCanonicalFileUri(resolvedSuper.uri), Range.create(0, 0, 0, 0))]
+                            extUri = exact.location.uri
+                        } else if (extUri != null) {
+                            extLocations = [Location.create(toCanonicalFileUri(extUri), Range.create(0, 0, 0, 0))]
                         }
                         return {
                             locations: extLocations,
                             status: 'external',
-                            externalTarget: {
-                                qualifiedName: resolvedSuper.qualifiedName,
-                                uri: resolvedSuper.uri,
-                                fsPath: resolvedSuper.fsPath,
-                                kind: 'class'
-                            },
+                            externalTarget: extUri != null
+                                ? createFileExternalTarget(resolvedSuper.qualifiedName, 'class', extUri)
+                                : createMetadataExternalTarget(resolvedSuper.qualifiedName, 'class'),
                             reason: `Superclass "${resolvedSuper.qualifiedName}" is declared outside the workspace.`
                         }
                     }
@@ -3262,12 +3266,11 @@ class DefinitionProvider {
                     return {
                         locations: deduplicateLocations(fallbackLocs),
                         status: 'external',
-                        externalTarget: {
-                            qualifiedName: fsPath != null ? FileNameUtils.getFilePathFromUri(first.uri) : first.uri,
-                            uri: toCanonicalFileUri(first.uri),
-                            fsPath,
-                            kind: 'unknown'
-                        },
+                        externalTarget: createFileExternalTarget(
+                            fsPath != null ? FileNameUtils.getFilePathFromUri(first.uri) : first.uri,
+                            'unknown',
+                            first.uri
+                        ),
                         reason: `Symbol is declared outside the workspace${fsPath != null ? ` (${fsPath})` : ''}.`
                     }
                 }
@@ -3300,6 +3303,7 @@ class DefinitionProvider {
             return {
                 locations: [],
                 status: 'unsupported',
+                unsupportedCause: 'release_ambiguous',
                 reason: 'Cannot resolve symbol: MATLAB release version is unavailable and resolution depends on R2019a vs R2019b+ import semantics.'
             }
         }
@@ -3357,6 +3361,7 @@ class DefinitionProvider {
             return {
                 locations: [],
                 status: 'unsupported',
+                unsupportedCause: 'release_ambiguous',
                 reason: `Cannot resolve "${dottedName}": MATLAB release version is unavailable and resolution depends on R2019a vs R2019b+ import semantics.`
             }
         }

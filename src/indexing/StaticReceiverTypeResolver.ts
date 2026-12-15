@@ -36,6 +36,11 @@ import { parseArgumentsBlockTypes } from './DynamicDispatchAnalyzer'
 import { findOpenDocumentByUri } from './CrossFileReferenceEngine'
 import PathResolver, { PathResolutionResult } from '../providers/navigation/PathResolver'
 import {
+    createFileExternalTarget,
+    createMetadataExternalTarget,
+    ExternalTarget
+} from '../providers/navigation/ExternalTarget'
+import {
     canonicalFileKey,
     dirnameNormalizedPath,
     joinNormalizedPath,
@@ -46,11 +51,22 @@ import {
 import * as FileNameUtils from '../utils/FileNameUtils'
 import { isPositionWithinRange } from '../utils/PositionUtils'
 
-export interface StaticReceiverCandidateInfo {
-    readonly label: string
-    readonly uri?: string
-    readonly range?: Range
-}
+export type StaticReceiverCandidateInfo =
+    | {
+        readonly kind: 'local'
+        readonly label: string
+        readonly uri: string
+        readonly range: Range
+    }
+    | {
+        readonly kind: 'external'
+        readonly label: string
+        readonly externalTarget: ExternalTarget
+    }
+    | {
+        readonly kind: 'label'
+        readonly label: string
+    }
 
 export interface StaticReceiverScopeContext {
     readonly scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo
@@ -76,7 +92,11 @@ export type ResolvedClassHandle =
         readonly qualifiedName: string
         readonly uri?: string
         readonly fsPath?: string
-        readonly metadata: ExternalClassMetadata | null
+        readonly metadata: ExternalClassMetadata
+    }
+    | {
+        readonly kind: 'primitive_type'
+        readonly qualifiedName: string
     }
     | {
         readonly kind: 'ambiguous'
@@ -481,9 +501,8 @@ export async function resolveClassByName (
 ): Promise<ResolvedClassHandle> {
     if (BUILTIN_PRIMITIVE_TYPES.has(rawClassName.toLowerCase())) {
         return {
-            kind: 'external_class',
-            qualifiedName: rawClassName,
-            metadata: null
+            kind: 'primitive_type',
+            qualifiedName: rawClassName
         }
     }
     const rawParts = rawClassName.split('.')
@@ -534,7 +553,10 @@ export async function resolveClassByName (
 
         const pathRes = await resolveExpr(expr, contextUri)
         if (pathRes.status === 'resolved') {
-            if (deps.isUriInWorkspace(pathRes.uri) && FileNameUtils.isMFile(pathRes.fsPath)) {
+            if (deps.isUriInWorkspace(pathRes.uri)) {
+                if (!FileNameUtils.isMFile(pathRes.fsPath)) {
+                    return { kind: 'not_found' }
+                }
                 const entry = await ensureEntry(pathRes.uri)
                 const ci = entry?.status === 'ok' ? entry.codeInfo : undefined
                 const classScope = ci?.globalScopeInfo.classScope
@@ -562,7 +584,7 @@ export async function resolveClassByName (
                     return {
                         kind: 'external_class',
                         qualifiedName: metaRes.metadata.name,
-                        uri: pathRes.uri,
+                        uri: toCanonicalFileUri(pathRes.uri),
                         fsPath: pathRes.fsPath,
                         metadata: metaRes.metadata
                     }
@@ -613,11 +635,23 @@ export async function resolveClassByName (
                 return {
                     kind: 'ambiguous',
                     reason: `Multiple wildcard imports match class "${rawClassName}": ${wildcardHits.map(h => h.qualifiedName).join(', ')}.`,
-                    candidates: wildcardHits.map(h => ({
-                        label: h.qualifiedName,
-                        uri: h.uri,
-                        range: h.kind === 'workspace_class' ? h.classdefInfo.declarationNameId.range : undefined
-                    }))
+                    candidates: wildcardHits.map((h): StaticReceiverCandidateInfo => {
+                        if (h.kind === 'workspace_class') {
+                            return {
+                                kind: 'local',
+                                label: h.qualifiedName,
+                                uri: h.uri,
+                                range: h.classdefInfo.declarationNameId.range
+                            }
+                        }
+                        return {
+                            kind: 'external',
+                            label: h.qualifiedName,
+                            externalTarget: h.uri != null
+                                ? createFileExternalTarget(h.qualifiedName, 'class', h.uri)
+                                : createMetadataExternalTarget(h.qualifiedName, 'class')
+                        }
+                    })
                 }
             }
         }

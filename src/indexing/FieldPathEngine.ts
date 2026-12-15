@@ -1870,7 +1870,7 @@ async function checkNonStructClassReceiver (
         classDeps
     )
     if (
-        (receiverClass.kind === 'workspace_class' || receiverClass.kind === 'external_class') &&
+        (receiverClass.kind === 'workspace_class' || receiverClass.kind === 'external_class' || receiverClass.kind === 'primitive_type') &&
         receiverClass.qualifiedName.toLowerCase() !== 'struct'
     ) {
         return receiverClass.qualifiedName

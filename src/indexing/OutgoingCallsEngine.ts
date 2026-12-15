@@ -20,9 +20,12 @@ import {
 import {
     DefinitionCandidateInfo,
     DefinitionWithStatusResult,
-    ExternalDefinitionTargetInfo,
     PreparedDefinitionSession
 } from '../providers/navigation/DefinitionProvider'
+import {
+    createBuiltinExternalTarget,
+    ExternalTarget
+} from '../providers/navigation/ExternalTarget'
 import {
     analyzeFileDynamicDispatch,
     parseArgumentsBlockTypes
@@ -52,7 +55,6 @@ import {
 import {
     canonicalFileKey,
     isInPrivateFolder,
-    normalizeFileSystemPath,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../utils/CanonicalUriUtils'
@@ -942,17 +944,6 @@ function isZeroEmptyRange (r: Range): boolean {
     return r.start.line === 0 && r.start.character === 0 && r.end.line === 0 && r.end.character === 0
 }
 
-function sanitizeExternalTarget (ext: ExternalDefinitionTargetInfo): ExternalDefinitionTargetInfo {
-    const uri = ext.uri != null && ext.uri.length > 0 ? toCanonicalFileUri(ext.uri) : undefined
-    const fsPath = ext.fsPath != null && ext.fsPath.length > 0 ? normalizeFileSystemPath(ext.fsPath) : undefined
-    return {
-        qualifiedName: ext.qualifiedName,
-        ...(uri != null ? { uri } : {}),
-        ...(fsPath != null ? { fsPath } : {}),
-        ...(ext.kind != null ? { kind: ext.kind } : {})
-    }
-}
-
 function sourceIndexFromTrackedEntry (entry: Readonly<FileIndexEntry> | undefined): SourceIndex | null {
     return entry != null && typeof entry.normalizedSourceText === 'string'
         ? new SourceIndex(entry.normalizedSourceText)
@@ -1370,7 +1361,10 @@ export async function analyzeOutgoingCalls (
         }
         const out: DefinitionCandidateV6[] = []
         for (const cand of rawCandidates) {
-            if (cand.uri != null && cand.range != null && session.isUriInWorkspace(cand.uri)) {
+            if (cand.kind === 'local') {
+                if (!session.isUriInWorkspace(cand.uri)) {
+                    continue
+                }
                 const candUri = toCanonicalFileUri(cand.uri)
                 const candEntry = trackedView.getEntry(candUri)
                 let spec: NavigationEntityWithoutId | null = null
@@ -1392,25 +1386,25 @@ export async function analyzeOutgoingCalls (
                         out.push({ kind: 'local', label: cand.label, entityId: id })
                     }
                 }
-            } else if (cand.uri != null && !session.isUriInWorkspace(cand.uri)) {
-                const candUri = toCanonicalFileUri(cand.uri)
-                const fsPath = tryGetNormalizedFsPath(candUri) ?? undefined
+            } else if (cand.kind === 'external') {
+                const label = cand.label.trim().length > 0 ? cand.label : cand.externalTarget.qualifiedName
                 out.push({
                     kind: 'external',
-                    label: cand.label,
-                    externalTarget: sanitizeExternalTarget({
-                        qualifiedName: cand.label,
-                        uri: candUri,
-                        ...(fsPath != null ? { fsPath } : {})
-                    })
+                    label,
+                    externalTarget: cand.externalTarget
                 })
+            } else {
+                const label = cand.label.trim()
+                if (label.length > 0) {
+                    out.push({ kind: 'label', label })
+                }
             }
         }
         return out
     }
 
     const buildExternalEdge = (
-        ext: ExternalDefinitionTargetInfo,
+        ext: ExternalTarget,
         edgeKind: OutgoingCallEdgeKind,
         viaInstanceDispatch: boolean
     ): CallEdge | null => {
@@ -1433,7 +1427,7 @@ export async function analyzeOutgoingCalls (
                 : edgeKind
         const isVirtual = viaInstanceDispatch && edgeKind !== 'superclass_call' && mappedKind === 'method'
         return {
-            target: { kind: 'external', externalTarget: sanitizeExternalTarget(ext) },
+            target: { kind: 'external', externalTarget: ext },
             targetKind: mappedKind,
             edgeKind: effectiveEdgeKind,
             isVirtualDispatch: isVirtual
@@ -1543,11 +1537,16 @@ export async function analyzeOutgoingCalls (
             return
         }
         if (res.status === 'unsupported') {
-            const isRelease = (res.reason ?? '').includes('R2019a vs R2019b+')
+            const issue: OutgoingCallUnresolvedKind =
+                res.unsupportedCause === 'unverified_target'
+                    ? 'unverified_target'
+                    : (res.unsupportedCause === 'release_ambiguous'
+                            ? 'release_ambiguous'
+                            : 'unsupported')
             recordUnresolvedSite(
                 fromRange,
                 expression,
-                isRelease ? 'release_ambiguous' : 'unsupported',
+                issue,
                 res.reason ?? `Unsupported call target "${expression}".`
             )
             return
@@ -1842,8 +1841,8 @@ export async function analyzeOutgoingCalls (
                     continue
                 }
                 const receiverClass = await session.resolveReceiverClassAtScope(firstName, callRange.start)
-                const isExplicitStructClass = receiverClass.kind === 'external_class' && receiverClass.qualifiedName.toLowerCase() === 'struct'
-                if ((receiverClass.kind === 'workspace_class' || receiverClass.kind === 'external_class') && !isExplicitStructClass) {
+                const isExplicitStructClass = receiverClass.kind === 'primitive_type' && receiverClass.qualifiedName.toLowerCase() === 'struct'
+                if ((receiverClass.kind === 'workspace_class' || receiverClass.kind === 'external_class' || receiverClass.kind === 'primitive_type') && !isExplicitStructClass) {
                     const res = await session.resolveAtPosition(lastComp.range.start)
                     if (res.status === 'resolved') {
                         const anyCallable = res.locations.some(loc =>
@@ -2024,9 +2023,9 @@ export async function analyzeOutgoingCalls (
                 continue
             }
 
-            const isExplicitStructClass = receiverClass.kind === 'external_class' && receiverClass.qualifiedName.toLowerCase() === 'struct'
+            const isExplicitStructClass = receiverClass.kind === 'primitive_type' && receiverClass.qualifiedName.toLowerCase() === 'struct'
 
-            if ((receiverClass.kind === 'workspace_class' || receiverClass.kind === 'external_class') && !isExplicitStructClass) {
+            if ((receiverClass.kind === 'workspace_class' || receiverClass.kind === 'external_class' || receiverClass.kind === 'primitive_type') && !isExplicitStructClass) {
                 const res = await session.resolveAtPosition(lastComp.range.start)
                 if (res.status === 'resolved') {
                     const anyCallable = res.locations.some(loc =>
@@ -2073,7 +2072,7 @@ export async function analyzeOutgoingCalls (
         for (const pending of pendingNotFoundBuiltins) {
             if (confirmedBuiltins.has(pending.bareName)) {
                 const edge = buildExternalEdge(
-                    { qualifiedName: pending.bareName, kind: 'builtin' },
+                    createBuiltinExternalTarget(pending.bareName),
                     pending.edgeKind,
                     false
                 )

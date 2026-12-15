@@ -63,7 +63,7 @@ import ConfigurationManager from '../lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
 import LifecycleNotificationHelper from '../lifecycle/LifecycleNotificationHelper'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
-import DefinitionProvider, { DefinitionDependencies, ExternalDefinitionTargetInfo } from '../providers/navigation/DefinitionProvider'
+import DefinitionProvider, { DefinitionDependencies } from '../providers/navigation/DefinitionProvider'
 import {
     evaluateImplementationsSingleAttempt,
     ImplementationDependencies
@@ -417,15 +417,6 @@ export class ConsistencyInvalidatedError extends Error {
     constructor (message: string) {
         super(message)
         this.name = 'ConsistencyInvalidatedError'
-    }
-}
-
-function sanitizeExternalTarget (ext: ExternalDefinitionTargetInfo): ExternalDefinitionTargetInfo {
-    return {
-        qualifiedName: ext.qualifiedName,
-        ...(ext.uri != null && ext.uri.length > 0 ? { uri: ext.uri } : {}),
-        ...(ext.fsPath != null && ext.fsPath.length > 0 ? { fsPath: ext.fsPath } : {}),
-        ...(ext.kind != null ? { kind: ext.kind } : {})
     }
 }
 
@@ -1766,6 +1757,26 @@ export default class MatlabNavigationSession {
             implDeps
         )
 
+        if (evalOutcome.target.kind === 'unresolved_external_class') {
+            const partialReason = (evalOutcome.reason != null && evalOutcome.reason.trim().length > 0)
+                ? evalOutcome.reason
+                : 'Implementation search is partial because external superclass metadata could not be resolved.'
+            await this.validateImplementationAttemptFinalConsistency(params, documentManager, snapshot, implDeps, tracker)
+            const failedFiles = Array.from(new Set<string>(evalOutcome.failedFiles.map(u => toCanonicalFileUri(u)))).sort()
+            const skippedFiles = Array.from(new Set<string>(evalOutcome.skippedFiles.map(u => toCanonicalFileUri(u)))).sort()
+            return {
+                status: 'partial',
+                reason: partialReason,
+                implementationIds: [],
+                entities: [],
+                sources: [],
+                failedFiles,
+                skippedFiles,
+                unresolvedSuperclasses: [...evalOutcome.unresolvedSuperclasses],
+                cycles: [...evalOutcome.cycles]
+            }
+        }
+
         // Materialize target identity
         const table = new NavigationEntityTableBuilder()
         let wireTarget: ImplementationTargetV7 | undefined
@@ -1774,7 +1785,7 @@ export default class MatlabNavigationSession {
         if (evalOutcome.target.kind === 'external') {
             wireTarget = {
                 kind: 'external',
-                externalTarget: sanitizeExternalTarget(evalOutcome.target.externalTarget)
+                externalTarget: evalOutcome.target.externalTarget
             }
         } else if (preselectedTargetEntity != null) {
             const targetEntry = tracker.getEntry(preselectedTargetEntity.uri)

@@ -177,4 +177,167 @@ describe('OutgoingCallSites', () => {
             assert.ok(entityIds.includes('e_proven'))
         }
     })
+
+    describe('V9 identity', () => {
+        it('collapses identical external edges and separates different origins, URIs, edge kinds, dispatch flags, and occurrences', () => {
+            const collector = new OutgoingCallSites()
+            const r1 = Range.create(2, 4, 2, 12)
+            const r2 = Range.create(5, 4, 5, 12)
+
+            const fileEdgeA: CallEdge = {
+                target: {
+                    kind: 'external',
+                    externalTarget: {
+                        origin: 'file',
+                        qualifiedName: 'foo',
+                        kind: 'function',
+                        uri: 'file:///C:/toolboxA/foo.m'
+                    }
+                },
+                targetKind: 'function',
+                edgeKind: 'direct_call',
+                isVirtualDispatch: false
+            }
+            const fileEdgeADupCase: CallEdge = {
+                target: {
+                    kind: 'external',
+                    externalTarget: {
+                        origin: 'file',
+                        qualifiedName: 'foo',
+                        kind: 'function',
+                        uri: 'file:///c%3A/toolboxA/foo.m'
+                    }
+                },
+                targetKind: 'function',
+                edgeKind: 'direct_call',
+                isVirtualDispatch: false
+            }
+            const fileEdgeB: CallEdge = {
+                target: {
+                    kind: 'external',
+                    externalTarget: {
+                        origin: 'file',
+                        qualifiedName: 'foo',
+                        kind: 'function',
+                        uri: 'file:///C:/toolboxB/foo.m'
+                    }
+                },
+                targetKind: 'function',
+                edgeKind: 'direct_call',
+                isVirtualDispatch: false
+            }
+            const metaEdge: CallEdge = {
+                target: {
+                    kind: 'external',
+                    externalTarget: {
+                        origin: 'metadata',
+                        qualifiedName: 'foo',
+                        kind: 'class'
+                    }
+                },
+                targetKind: 'class',
+                edgeKind: 'constructor',
+                isVirtualDispatch: false
+            }
+            const builtinEdge: CallEdge = {
+                target: {
+                    kind: 'external',
+                    externalTarget: {
+                        origin: 'builtin',
+                        qualifiedName: 'foo',
+                        kind: 'builtin'
+                    }
+                },
+                targetKind: 'builtin',
+                edgeKind: 'direct_call',
+                isVirtualDispatch: false
+            }
+            const fileEdgeHandle: CallEdge = {
+                ...fileEdgeA,
+                edgeKind: 'function_handle'
+            }
+            const fileEdgeVirtual: CallEdge = {
+                target: {
+                    kind: 'external',
+                    externalTarget: {
+                        origin: 'file',
+                        qualifiedName: 'foo',
+                        kind: 'method',
+                        uri: 'file:///C:/toolboxA/foo.m'
+                    }
+                },
+                targetKind: 'method',
+                edgeKind: 'direct_call',
+                isVirtualDispatch: true
+            }
+            const fileEdgeNonVirtual: CallEdge = {
+                ...fileEdgeVirtual,
+                isVirtualDispatch: false
+            }
+
+            collector.record({ range: r1, expression: 'foo', kind: 'resolved', edges: [fileEdgeA, fileEdgeADupCase, fileEdgeB, metaEdge, builtinEdge, fileEdgeHandle, fileEdgeVirtual, fileEdgeNonVirtual] })
+            collector.record({ range: r2, expression: 'foo', kind: 'resolved', edges: [fileEdgeA] })
+
+            const sites = collector.finish()
+            assert.strictEqual(sites.length, 2)
+            assert.strictEqual(sites[0].kind, 'resolved')
+            assert.strictEqual(sites[1].kind, 'resolved')
+            if (sites[0].kind === 'resolved') {
+                assert.strictEqual(sites[0].edges.length, 7)
+            }
+        })
+
+        it('keeps metadata and builtin targets distinct even when same name and preserves label candidates on downgrade', () => {
+            const collector = new OutgoingCallSites()
+            const range = Range.create(3, 4, 3, 12)
+            const metaEdge: CallEdge = {
+                target: {
+                    kind: 'external',
+                    externalTarget: {
+                        origin: 'metadata',
+                        qualifiedName: 'Dup',
+                        kind: 'class'
+                    }
+                },
+                targetKind: 'class',
+                edgeKind: 'constructor',
+                isVirtualDispatch: false
+            }
+            const metaEdgeSameNameDifferentOrigin: CallEdge = {
+                target: {
+                    kind: 'external',
+                    externalTarget: {
+                        origin: 'file',
+                        qualifiedName: 'Dup',
+                        kind: 'class',
+                        uri: 'file:///C:/ext/Dup.m'
+                    }
+                },
+                targetKind: 'class',
+                edgeKind: 'constructor',
+                isVirtualDispatch: false
+            }
+
+            collector.record({ range, expression: 'Dup', kind: 'resolved', edges: [metaEdge, metaEdgeSameNameDifferentOrigin] })
+            collector.record({
+                range,
+                expression: 'Dup',
+                kind: 'unresolved',
+                issue: 'ambiguous',
+                reason: 'Ambiguous target.',
+                candidates: [
+                    { kind: 'label', label: 'pkgB.compute' },
+                    { kind: 'label', label: 'pkgB.compute' }
+                ]
+            })
+
+            const sites = collector.finish()
+            assert.strictEqual(sites.length, 1)
+            assert.strictEqual(sites[0].kind, 'unresolved')
+            if (sites[0].kind === 'unresolved') {
+                assert.strictEqual(sites[0].candidates.length, 3)
+                assert.deepStrictEqual(sites[0].candidates[0], { kind: 'label', label: 'pkgB.compute' })
+            }
+        })
+    })
 })

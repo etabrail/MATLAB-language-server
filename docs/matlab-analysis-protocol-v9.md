@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v8
+# MATLAB Analysis Protocol v9
 
 ## Overview
 
@@ -8,15 +8,36 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 8
+      "version": 9
     }
   }
 }
 ```
 
-Both the client (Serena) and the server (`MATLAB-language-server`) accept and advertise only version `8`. Earlier versions (`1`–`7`), future/unknown versions (`9`, etc.), extra keys, and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard LSP clients that omit `experimental.matlabAnalysisProtocol` initialize normally for standard LSP features and receive `InvalidRequest` for custom `matlab/*` methods.
+Both the client (Serena) and the server (`MATLAB-language-server`) accept and advertise only version `9`. Earlier versions (`1`–`8`), future/unknown versions (`10`, etc.), extra keys, and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard LSP clients that omit `experimental.matlabAnalysisProtocol` initialize normally for standard LSP features and receive `InvalidRequest` for custom `matlab/*` methods.
 
-No backwards-compatible v7 wire translator, alias, or fallback is supported. `matlab/outgoingCallsWithStatus` is removed from the server (yielding JSON-RPC `MethodNotFound`, `-32601`) and replaced by `matlab/resolveOutgoingCalls`. Both repositories must be released and installed as a matched v8 pair.
+No backwards-compatible v8 wire translator, alias, or fallback is supported. Both repositories must be released and installed as a matched v9 pair.
+
+## Verified External Targets & Ambiguity Candidates (Protocol v9)
+
+Every verified `externalTarget` emitted across `matlab/definitionWithStatus`, `matlab/resolveImplementations`, `matlab/resolveOutgoingCalls`, and ambiguity candidate lists uses one closed discriminated union keyed by `origin`:
+
+| `origin` | Exact Allowed Keys | Allowed `kind` Values & Evidence |
+| --- | --- | --- |
+| `"file"` | `origin`, `qualifiedName`, `kind`, `uri` | `"class"`, `"function"`, `"method"`, `"property"`, `"event"`, `"script"`, `"unknown"`. Requires a canonical absolute `file://` URI outside all configured workspace roots (no query, fragment, `..` traversal, or `fsPath`). Native filesystem paths are derived locally only where needed (e.g., MATLAB help). |
+| `"metadata"` | `origin`, `qualifiedName`, `kind` | `"class"`, `"method"`, `"property"`. Requires a positive MATLAB class or member metadata lookup. Inherited members use their defining class and never attach a subclass file URI. |
+| `"builtin"` | `origin`, `qualifiedName`, `kind` | `"builtin"` only. Requires positive MATLAB built-in confirmation (`exist(name, 'builtin') == 5`); file extensions (such as `.mexw64`) never establish built-in identity. |
+
+Strict invariants enforced by both endpoints:
+
+- `qualifiedName` must be a non-blank string; `null` values, extra keys, legacy untagged records, and `fsPath` are rejected fail-closed as protocol errors.
+- Known workspace membership takes precedence over file extension and external metadata. Non-`.m` files inside the workspace (such as workspace `.mexw64` binaries) are never classified as external: declaration lookup returns `status: "unsupported"` and outgoing calls emit an explicit unresolved site with `issue: "unverified_target"` and `status: "partial"` while preserving all independently verified calls.
+- For external outgoing-call edges, `targetKind` must equal `externalTarget.kind`, property/event targets are non-callable, and `"unknown"` is permitted only for file-backed external targets.
+- Ambiguity candidates in `matlab/definitionWithStatus` and unresolved outgoing-call sites use a closed three-variant union:
+  - `{ "kind": "local", "label": string, "entityId": string }` (backed by a verified local entity and source record)
+  - `{ "kind": "external", "label": string, "externalTarget": ExternalTarget }` (backed by a verified external target)
+  - `{ "kind": "label", "label": string }` (display label only; creates no entity or source record and is never emitted as a resolved call edge)
+- External identity grouping on both sides uses `(origin, qualifiedName, kind, canonicalFileKey(uri) | null)`. Serena's outgoing-calls renderer reports `external_callees_count` when `include_external=False`, includes `origin`, `qualified_name`, `kind`, optional `uri` (for `origin: "file"` only), and per-site `expression`, `range`, `edge_kind`, and `is_virtual_dispatch` when `include_external=True`, and formats pathless metadata declaration messages without inventing file locations.
 
 ## Exact Source Revision Records (`matlab/querySymbols`)
 
@@ -110,9 +131,11 @@ In protocol v7, `matlab/resolveImplementations` replaces the deleted `matlab/imp
   - Bare `{ textDocument, position }`, missing keys, null fields, or extra keys fail with `InvalidParams` (`-32602`).
   - Named selection failures fail with `RequestFailed` (`-32803`) and closed `error.data` (`target_not_found`, `target_ambiguous`, `target_incomplete`). Concurrent mutations observed during named selection invalidate the attempt for the single consistency retry before propagating a selection error.
 - **Response (`ImplementationsV7Result`):** Closed-key union discriminated by `status`:
-  - `ImplementationTargetV7`: `{ "kind": "entity", "entityId": string }` **or** `{ "kind": "external", "externalTarget": { "qualifiedName": string, "uri"?: string, "fsPath"?: string, "kind"?: ExternalKind } }`.
+  - `ImplementationTargetV7`: `{ "kind": "entity", "entityId": string }` **or** `{ "kind": "external", "externalTarget": ExternalTarget }`.
   - `status: "complete"` — exact keys: `status`, `target`, `implementationIds`, `entities`, `sources`, `failedFiles: []`, `skippedFiles: []`, `unresolvedSuperclasses: []`, `cycles: []` (`reason` forbidden).
-  - `status: "partial"` — exact keys: `status`, `target`, `reason` (non-empty), `implementationIds`, `entities`, `sources`, `failedFiles`, `skippedFiles`, `unresolvedSuperclasses`, `cycles`.
+  - `status: "partial"` — two closed variants:
+    - Target-verified: exact keys `status`, `target`, `reason` (non-empty), `implementationIds`, `entities`, `sources`, `failedFiles`, `skippedFiles`, `unresolvedSuperclasses`, `cycles`.
+    - Targetless (failed selected superclass metadata lookup): exact keys `status`, `reason` (non-empty), `implementationIds: []`, `entities: []`, `sources: []`, `failedFiles`, `skippedFiles`, `unresolvedSuperclasses` (non-empty), `cycles`. Explicit `"target": null` is forbidden.
   - `status: "unsupported"` — exact keys:
     - Targetless: `status`, `reason`, `implementationIds: []`, `entities: []`, `sources: []`, `failedFiles`, `skippedFiles`, `unresolvedSuperclasses`, `cycles`.
     - Target-verified: same plus `target`, where `entities`/`sources` contain only the target entity (if `target.kind === "entity"`) or are empty (if `target.kind === "external"`).
@@ -157,7 +180,7 @@ Mutation endpoints retain their current declared `retryOnContentModified` behavi
 
 ## Paired Release Verification
 
-Shared test vectors live in `tests/fixtures/matlab-source-revision-v8.json` and `tests/fixtures/matlab-navigation-v8.json`. Before releasing either repository, execute the paired release gate from Serena (`scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server> [--receipt <path>]`), which requires clean committed trees, builds the selected server bundle (`npm run package`), hashes the exact built `out/index.js` artifact, validates both checkout SHAs and lockfile hashes before and after test execution, and runs all thirteen required paired tests with zero skips permitted:
+Shared test vectors live in `tests/fixtures/matlab-source-revision-v9.json` and `tests/fixtures/matlab-navigation-v9.json`. Before releasing either repository, execute the paired release gate from Serena (`scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server> [--receipt <path>]`), which requires clean committed trees, validates both v9 fixture files and their `protocolVersion === 9`, builds the selected server bundle (`npm run package`), hashes the exact built `out/index.js` artifact, validates both checkout SHAs and lockfile hashes before and after test execution, and runs all 23 required paired tests with zero skips permitted:
 
 1. Built-bundle stdio protocol handshake, routing, and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
 2. Real TypeScript catalog producer to Python adapter consumer contract (`test_runtime_matlab_real_catalog_producer_through_python_adapter`).
@@ -170,5 +193,8 @@ Shared test vectors live in `tests/fixtures/matlab-source-revision-v8.json` and 
 9. Real stdio navigation attempt-budget and consistency contract (`test_runtime_matlab_navigation_attempt_budget`).
 10. Real stdio authoritative implementation lookup contract (`test_runtime_matlab_implementations_contract`).
 11. Real stdio implementation consistency, race prevention, and attempt-budget contract (`test_runtime_matlab_implementations_consistency_and_attempt_budget`).
-12. Real stdio authoritative outgoing-calls v8 contract (`test_runtime_matlab_outgoing_calls_contract`).
+12. Real stdio authoritative outgoing-calls contract (`test_runtime_matlab_outgoing_calls_contract`).
 13. Real stdio outgoing-calls consistency and attempt-budget contract (`test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget`).
+14–23. Real stdio external-target provenance and workspace-precedence matrix (`test_runtime_matlab_external_target[{metadata,workspace_mex,builtin,external_mex,missing}-{on,off}]`).
+
+Release both repositories together only after the paired gate passes with 23/23 executed tests, zero skips, matching HEAD commits, stable lockfiles, and an unchanged bundle SHA-256. Roll back both builds together if operational rollback is needed.
