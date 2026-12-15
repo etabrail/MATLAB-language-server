@@ -224,7 +224,7 @@ function makeWorkspace (options: {
         inheritNestedImports: true
     }
 
-    const query = async (uri: string, pos: Position) => await findFieldPathUsages({
+    const tryQuery = async (uri: string, pos: Position) => await findFieldPathUsages({
         targetUri: uri,
         position: pos,
         eligibleKeys,
@@ -235,7 +235,7 @@ function makeWorkspace (options: {
         deps
     })
 
-    const queryShape = async (uri: string, pos: Position, maxDepth = 4) => await describeStructShape({
+    const tryQueryShape = async (uri: string, pos: Position, maxDepth = 4) => await describeStructShape({
         targetUri: uri,
         position: pos,
         maxDepth,
@@ -247,7 +247,19 @@ function makeWorkspace (options: {
         deps
     })
 
-    return { addFile, query, queryShape, deps, eligibleKeys }
+    const query = async (uri: string, pos: Position) => {
+        const result = await tryQuery(uri, pos)
+        assert.ok(result.outcome === 'analyzed')
+        return result
+    }
+
+    const queryShape = async (uri: string, pos: Position, maxDepth = 4) => {
+        const result = await tryQueryShape(uri, pos, maxDepth)
+        assert.ok(result.outcome === 'analyzed')
+        return result
+    }
+
+    return { addFile, query, queryShape, tryQuery, tryQueryShape, deps, eligibleKeys }
 }
 
 describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
@@ -262,9 +274,6 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         assert.deepStrictEqual(result.coverageCauses, [
             { kind: 'unresolved_candidates', affects: ['producer', 'reader', 'existence_check'] }
         ])
-        for (const category of [result.producers, result.readers, result.existenceChecks]) {
-            assert.strictEqual(category.status, 'partial')
-        }
     })
 
     it('attributes a misdirected lookup to the requested file in both field queries', async () => {
@@ -280,7 +289,7 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
             for (const result of [usages, shape]) {
                 assert.deepStrictEqual(result.failedFiles.map(path => canonicalFileKey(path)), [otherKey])
                 assert.deepStrictEqual(result.skippedFiles, [])
-                assert.strictEqual(result.status, 'partial')
+                assert.ok(result.coverageCauses.some(cause => cause.kind === 'failed_files'))
             }
         }
     })
@@ -325,26 +334,22 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         ws.addFile('/repo/runIt.m', callerSrc)
 
         const res = await ws.query(genUri, findPos(genSrc, 'cfoMaxCyclesPerSample', 1))
-        assert.strictEqual(res.status, 'complete', `Unexpected status: ${JSON.stringify(res.coverageCauses)} | unresolved=${JSON.stringify(res.unresolvedCandidates)}`)
         assert.deepStrictEqual(res.coverageCauses, [])
         assert.strictEqual(res.unresolvedCandidateCount, 0)
-        assert.strictEqual(res.producers.status, 'complete')
-        assert.strictEqual(res.readers.status, 'complete')
-        assert.strictEqual(res.existenceChecks.status, 'complete')
 
         // Single producer from iqScenarioConfig.m (disjoint meta.channel is NOT included!)
-        assert.strictEqual(res.producers.items.length, 1)
-        assert.strictEqual(res.producers.items[0].uri, cfgUri)
-        assert.strictEqual(res.producers.items[0].range.start.line, 3)
+        assert.strictEqual(res.producers.length, 1)
+        assert.strictEqual(res.producers[0].uri, cfgUri)
+        assert.strictEqual(res.producers[0].range.start.line, 3)
 
         // Single reader at line 4 (disjoint meta.channel read at line 7 is NOT included!)
-        assert.strictEqual(res.readers.items.length, 1)
-        assert.strictEqual(res.readers.items[0].uri, genUri)
-        assert.strictEqual(res.readers.items[0].range.start.line, 4)
+        assert.strictEqual(res.readers.length, 1)
+        assert.strictEqual(res.readers[0].uri, genUri)
+        assert.strictEqual(res.readers[0].range.start.line, 4)
 
         // Single existence check at line 1
-        assert.strictEqual(res.existenceChecks.items.length, 1)
-        assert.strictEqual(res.existenceChecks.items[0].range.start.line, 1)
+        assert.strictEqual(res.existenceChecks.length, 1)
+        assert.strictEqual(res.existenceChecks[0].range.start.line, 1)
     })
 
     it('isolates value-copy mutations (cfgNoGuard = cfg) and linear intermediate versions (x = s; s.b = 2; y = s)', async () => {
@@ -377,23 +382,23 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         // Querying v1 = cfg.waveform.guardSymbols must NOT include cfgNoGuard write (line 5) as producer
         // and must NOT include v2 = cfgNoGuard.waveform.guardSymbols (line 6) as reader!
         const rCfg = await ws.query(uri, findPos(src, 'guardSymbols', 1))
-        assert.strictEqual(rCfg.status, 'complete')
-        assert.deepStrictEqual(rCfg.producers.items.map(p => p.range.start.line), [2])
-        assert.deepStrictEqual(rCfg.readers.items.map(r => r.range.start.line), [3])
+        assert.deepStrictEqual(rCfg.coverageCauses, [])
+        assert.deepStrictEqual(rCfg.producers.map(p => p.range.start.line), [2])
+        assert.deepStrictEqual(rCfg.readers.map(r => r.range.start.line), [3])
 
         // Querying v2 = cfgNoGuard.waveform.guardSymbols sees ONLY line 5 as producer and line 6 as reader
         const rNoGuard = await ws.query(uri, findPos(src, 'guardSymbols', 3))
-        assert.strictEqual(rNoGuard.status, 'complete')
-        assert.deepStrictEqual(rNoGuard.producers.items.map(p => p.range.start.line), [5])
-        assert.deepStrictEqual(rNoGuard.readers.items.map(r => r.range.start.line), [6])
+        assert.deepStrictEqual(rNoGuard.coverageCauses, [])
+        assert.deepStrictEqual(rNoGuard.producers.map(p => p.range.start.line), [5])
+        assert.deepStrictEqual(rNoGuard.readers.map(r => r.range.start.line), [6])
 
         // Linear intermediate version counterexample: querying `s` after `s.b = 2` (at `y = s` / `y.a`)
         // must NOT pull earlier `x = s` reads into `y`'s version-preserving slice!
         // Note: querying `y.a` is a leaf query (s.b is disjoint from `a`), whereas querying intermediate `s.b` vs `s` stops at overlapping `s.b = 2`.
         const rY = await ws.query(linUri, findPos(linearSrc, 'b', 0))
-        assert.strictEqual(rY.status, 'complete')
-        assert.deepStrictEqual(rY.producers.items.map(p => p.range.start.line), [5])
-        assert.strictEqual(rY.readers.items.some(r => r.range.start.line === 4), false)
+        assert.deepStrictEqual(rY.coverageCauses, [])
+        assert.deepStrictEqual(rY.producers.map(p => p.range.start.line), [5])
+        assert.strictEqual(rY.readers.some(r => r.range.start.line === 4), false)
     })
 
     it('enforces prefix overwrite kill (TestGroupGenerator.m:122-130) and subvalue prefix drop (follower = cfg.jammer.follower)', async () => {
@@ -426,10 +431,10 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
 
         // Querying follower.onsetDelaySymbols traces back across prefix drop to testFollower line 3!
         const res = await ws.query(genUri, findPos(genSrc, 'onsetDelaySymbols', 1))
-        assert.strictEqual(res.status, 'complete', `Unexpected status: ${JSON.stringify(res.coverageCauses)} | unresolved=${JSON.stringify(res.unresolvedCandidates)}`)
-        assert.strictEqual(res.producers.items.length, 1)
-        assert.strictEqual(res.producers.items[0].uri, testUri)
-        assert.strictEqual(res.producers.items[0].range.start.line, 3)
+        assert.deepStrictEqual(res.coverageCauses, [])
+        assert.strictEqual(res.producers.length, 1)
+        assert.strictEqual(res.producers[0].uri, testUri)
+        assert.strictEqual(res.producers[0].range.start.line, 3)
 
         // Querying cfg.jammer.follower directly AFTER the overwrite at line 5:
         const test2Src = [
@@ -444,7 +449,7 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const u2 = ws2.addFile('/repo/testOverwriteKill.m', test2Src)
         const resKill = await ws2.query(u2, findPos(test2Src, 'follower', 1))
         // Overwriting cfg.jammer at line 3 KILLED line 2!
-        assert.strictEqual(resKill.producers.items.some(p => p.range.start.line === 2), false)
+        assert.strictEqual(resKill.producers.some(p => p.range.start.line === 2), false)
     })
 
     it('isolates validateModel return replacement via shared persistent init group without leaking input writes', async () => {
@@ -489,12 +494,12 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
 
         const res = await ws.query(callerUri, findPos(callerSrc, 'name', 1))
         // Producer of validated.name MUST be iqScenarioModel.m line 2 ONLY — NOT inputModel.name!
-        assert.strictEqual(res.producers.status, 'complete', `Unexpected producer status: ${JSON.stringify(res.coverageCauses)} | unresolved=${JSON.stringify(res.unresolvedCandidates)}`)
-        assert.strictEqual(res.producers.items.length, 1)
-        assert.strictEqual(res.producers.items[0].uri, modelUri)
-        assert.strictEqual(res.producers.items[0].range.start.line, 2)
+        assert.strictEqual(res.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        assert.strictEqual(res.producers.length, 1)
+        assert.strictEqual(res.producers[0].uri, modelUri)
+        assert.strictEqual(res.producers[0].range.start.line, 2)
         // existenceChecks is partial because validateModel calls fieldnames(expected)
-        assert.strictEqual(res.existenceChecks.status, 'partial')
+        assert.strictEqual(res.coverageCauses.some(cause => cause.affects.includes('existence_check')), true)
     })
 
     it('specializes 1-level literal-key helpers (getField & copyConfiguredKnobs -> copyKnobs)', async () => {
@@ -555,18 +560,18 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
 
         // Querying 'overlapFraction' at getField call site resolves producer in main.m + helper_read + helper_existence_check!
         const resGet = await ws.query(jUri, findPos(jammerSrc, 'overlapFraction', 0))
-        assert.strictEqual(resGet.producers.status, 'complete', `Unexpected producer status: ${JSON.stringify(resGet.coverageCauses)} | unresolved=${JSON.stringify(resGet.unresolvedCandidates)}`)
-        assert.strictEqual(resGet.producers.items.length, 1)
-        assert.strictEqual(resGet.producers.items[0].uri, mUri)
-        assert.ok(resGet.readers.items.some(r => r.syntaxKind === 'helper_read' && r.viaHelper === 'generateJammerBatch/getField'))
-        assert.ok(resGet.existenceChecks.items.some(e => e.syntaxKind === 'helper_existence_check' && e.viaHelper === 'generateJammerBatch/getField'))
+        assert.strictEqual(resGet.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        assert.strictEqual(resGet.producers.length, 1)
+        assert.strictEqual(resGet.producers[0].uri, mUri)
+        assert.ok(resGet.readers.some(r => r.syntaxKind === 'helper_read' && r.viaHelper === 'generateJammerBatch/getField'))
+        assert.ok(resGet.existenceChecks.some(e => e.syntaxKind === 'helper_existence_check' && e.viaHelper === 'generateJammerBatch/getField'))
 
         // Querying cfg.jammer.tone at copyConfiguredKnobs resolves cleanly across canonical copyKnobs struct_merge!
         const resKnobs = await ws.query(nUri, findPos(normSrc, 'tone', 0))
-        assert.ok(resKnobs.readers.items.some(r => r.syntaxKind === 'helper_read' && r.viaHelper === 'normalizeSpec/copyConfiguredKnobs'))
-        assert.ok(resKnobs.existenceChecks.items.some(e => e.syntaxKind === 'helper_existence_check' && e.viaHelper === 'normalizeSpec/copyConfiguredKnobs'))
-        assert.strictEqual(resKnobs.readers.status, 'complete')
-        assert.strictEqual(resKnobs.existenceChecks.status, 'complete')
+        assert.ok(resKnobs.readers.some(r => r.syntaxKind === 'helper_read' && r.viaHelper === 'normalizeSpec/copyConfiguredKnobs'))
+        assert.ok(resKnobs.existenceChecks.some(e => e.syntaxKind === 'helper_existence_check' && e.viaHelper === 'normalizeSpec/copyConfiguredKnobs'))
+        assert.strictEqual(resKnobs.coverageCauses.some(cause => cause.affects.includes('reader')), false)
+        assert.strictEqual(resKnobs.coverageCauses.some(cause => cause.affects.includes('existence_check')), false)
 
         // Non-canonical copyKnobs (e.g., `2:numel(fn)` or escaped `fn`) must STILL fail closed to partial!
         const nonCanonNormSrc = normSrc.replace('1:numel(fn)', '2:numel(fn)')
@@ -580,11 +585,11 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const nUriBad = wsNonCanon.addFile('/repo/normalizeSpec.m', nonCanonNormSrc)
         wsNonCanon.addFile('/repo/main.m', mainSrc)
         const resKnobsBad = await wsNonCanon.query(nUriBad, findPos(nonCanonNormSrc, 'tone', 0))
-        assert.strictEqual(resKnobsBad.readers.status, 'partial')
-        assert.strictEqual(resKnobsBad.existenceChecks.status, 'partial')
+        assert.strictEqual(resKnobsBad.coverageCauses.some(cause => cause.affects.includes('reader')), true)
+        assert.strictEqual(resKnobsBad.coverageCauses.some(cause => cause.affects.includes('existence_check')), true)
     })
 
-    it('keeps backward-only producer status complete on iqScenarioModel while flagging forward dynamic writes, and separates independent jsondecode vs dependent externalIdentity', async () => {
+    it('keeps producers independent of downstream writes on iqScenarioModel while flagging forward dynamic writes, and separates independent jsondecode vs dependent externalIdentity', async () => {
         const src = [
             'function testDisjointAndDynamic()',
             'schema = jsondecode(fileread(\'schema.json\'));',
@@ -609,19 +614,16 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const u1 = ws.addFile('/repo/testDisjointAndDynamic.m', src)
         const u2 = ws.addFile('/repo/testDependentExternal.m', depSrc)
 
-        // Cursor on model.name WRITE at line 4:
-        // - producers.status MUST stay 'complete' (backward-only; forward dynamic write mut.(fn) does NOT contaminate producers!)
-        // - schema = jsondecode(fileread(...)) is independent_external_api and does NOT cause false noise!
-        // - readers.status is 'partial' because of downstream mut.(fn) dynamic write on copy!
+        // The downstream dynamic write on the copy affects readers of model.name.
         const r1 = await ws.query(u1, findPos(src, 'name', 2))
-        assert.strictEqual(r1.producers.status, 'complete')
-        assert.strictEqual(r1.producers.items.length, 1)
-        assert.strictEqual(r1.readers.status, 'partial')
+        assert.strictEqual(r1.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        assert.strictEqual(r1.producers.length, 1)
+        assert.strictEqual(r1.coverageCauses.some(cause => cause.affects.includes('reader')), true)
         assert.strictEqual(r1.unresolvedCandidates.some(c => c.expression.includes('schema.name')), false)
 
         // Dependent external API `externalIdentity(cfg)` must NOT be treated as disjoint!
         const r2 = await ws.query(u2, findPos(depSrc, 'alpha', 1))
-        assert.strictEqual(r2.producers.status, 'partial')
+        assert.strictEqual(r2.coverageCauses.some(cause => cause.affects.includes('producer')), true)
         assert.ok(r2.unresolvedCandidates.some(c => c.kind === 'unresolved_call_edge'))
     })
 
@@ -667,29 +669,29 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const ws1 = makeWorkspace()
         const u1 = ws1.addFile('/repo/testBadCfgs.m', src)
         const rBad = await ws1.query(u1, findPos(src, 'cfo', 2))
-        assert.strictEqual(rBad.producers.status, 'partial')
+        assert.strictEqual(rBad.coverageCauses.some(cause => cause.affects.includes('producer')), true)
         assert.ok(rBad.unresolvedCandidates.some(c => c.kind === 'non_scalar_indexing'))
 
         const ws2 = makeWorkspace()
         const u2 = ws2.addFile('/repo/testRmAndOrder.m', rmAndOrderSrc)
         // orderfields preserves provenance cleanly (complete!) with both unconditional & conditional producers
         const rOrd = await ws2.query(u2, findPos(rmAndOrderSrc, 'version', 2))
-        assert.strictEqual(rOrd.status, 'complete')
-        assert.strictEqual(rOrd.producers.items.length, 2)
-        assert.strictEqual(rOrd.producers.items.filter(p => p.conditional).length, 1)
+        assert.deepStrictEqual(rOrd.coverageCauses, [])
+        assert.strictEqual(rOrd.producers.length, 2)
+        assert.strictEqual(rOrd.producers.filter(p => p.conditional).length, 1)
         // rmfield kills cfoPolicy for `gone = stripped.cfoPolicy`
         const rGone = await ws2.query(u2, findPos(rmAndOrderSrc, 'cfoPolicy', 2))
-        assert.strictEqual(rGone.producers.items.length, 0)
+        assert.strictEqual(rGone.producers.length, 0)
         // Cursor directly on rmfield key `'cfoPolicy'` selects pre-kill `(base, ['cfoPolicy'])` and finds the producer!
         const rPreKill = await ws2.query(u2, findPos(rmAndOrderSrc, 'cfoPolicy', 1))
-        assert.strictEqual(rPreKill.producers.items.length, 1)
+        assert.strictEqual(rPreKill.producers.length, 1)
 
         // Per-call-site relational summary isolation: r1.k sees ONLY s1 (line 4), NOT s2 (line 5)!
         const ws3 = makeWorkspace()
         const u3 = ws3.addFile('/repo/testIsolation.m', isoSrc)
         const rIso = await ws3.query(u3, findPos(isoSrc, 'k', 2))
-        assert.strictEqual(rIso.producers.status, 'complete', `Unexpected producer status: ${JSON.stringify(rIso.coverageCauses)} | unresolved=${JSON.stringify(rIso.unresolvedCandidates)}`)
-        assert.deepStrictEqual(rIso.producers.items.map(p => p.range.start.line), [4])
+        assert.strictEqual(rIso.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        assert.deepStrictEqual(rIso.producers.map(p => p.range.start.line), [4])
     })
 
     it('rejects known object properties (RandStream / classdef) as unsupported and handles caller eval, mutated persistent, and recursive cycles', async () => {
@@ -730,27 +732,27 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
             externalMetadata: { RandStream: { name: 'RandStream' } }
         })
         const uObj = wsObj.addFile('/repo/testObj.m', objSrc)
-        const rObj = await wsObj.query(uObj, findPos(objSrc, 'State', 0))
-        assert.strictEqual(rObj.status, 'unsupported')
-        assert.ok((rObj.unsupportedReason ?? '').includes('RandStream'))
+        const rObj = await wsObj.tryQuery(uObj, findPos(objSrc, 'State', 0))
+        assert.ok(rObj.outcome === 'unsupported')
+        assert.ok(rObj.reason.includes('RandStream'))
 
         const wsEval = makeWorkspace()
         const uEval = wsEval.addFile('/repo/evalCaller.m', evalSrc)
         const rEval = await wsEval.query(uEval, findPos(evalSrc, 'x', 1))
-        assert.strictEqual(rEval.status, 'partial')
+        assert.ok(rEval.coverageCauses.some(cause => cause.kind === 'unresolved_candidates'))
         assert.ok(rEval.unresolvedCandidates.some(c => c.kind === 'eval_or_assignin_taint'))
 
         // Recursive cycle terminates cleanly via memoization and reports partial
         const wsRec = makeWorkspace()
         const uRec = wsRec.addFile('/repo/rec.m', recSrc)
         const rRec = await wsRec.query(uRec, findPos(recSrc, 'a', 0))
-        assert.strictEqual(rRec.status, 'partial')
+        assert.ok(rRec.coverageCauses.some(cause => cause.kind === 'unresolved_candidates'))
 
         // Mutated persistent store reports mutated_persistent_storage
         const wsCache = makeWorkspace()
         const uCache = wsCache.addFile('/repo/cacheStore.m', cacheSrc)
         const rCache = await wsCache.query(uCache, findPos(cacheSrc, 'alpha', 1))
-        assert.strictEqual(rCache.status, 'partial')
+        assert.ok(rCache.coverageCauses.some(cause => cause.kind === 'unresolved_candidates'))
         assert.ok(rCache.unresolvedCandidates.some(c => c.kind === 'mutated_persistent_storage'))
     })
 
@@ -768,8 +770,7 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const wsLoop = makeWorkspace()
         const uLoop = wsLoop.addFile('/repo/growLoop.m', loopSrc)
         const rLoop = await wsLoop.query(uLoop, findPos(loopSrc, 'b', 1))
-        assert.strictEqual(rLoop.status, 'partial')
-        assert.strictEqual(rLoop.producers.status, 'partial')
+        assert.strictEqual(rLoop.coverageCauses.some(cause => cause.affects.includes('producer')), true)
         assert.ok(rLoop.unresolvedCandidates.some(c => c.kind === 'loop_carried_taint'))
 
         // #2: Nested break in both branches stops post-break overwrite `s.a = 2`, retaining real producer `s.a = 1`
@@ -791,8 +792,8 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const wsBreak = makeWorkspace()
         const uBreak = wsBreak.addFile('/repo/breakTest.m', breakSrc)
         const rBreak = await wsBreak.query(uBreak, findPos(breakSrc, 'a', 3))
-        assert.strictEqual(rBreak.producers.status, 'complete')
-        const breakProdLines = rBreak.producers.items.map(p => p.range.start.line)
+        assert.strictEqual(rBreak.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        const breakProdLines = rBreak.producers.map(p => p.range.start.line)
         assert.ok(breakProdLines.includes(3), `Expected line 3 (s.a = 1) in producers: ${JSON.stringify(breakProdLines)}`)
         assert.ok(!breakProdLines.includes(9), `Dead post-break write at line 9 must NOT be a producer: ${JSON.stringify(breakProdLines)}`)
 
@@ -815,7 +816,7 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const uTry = wsTry.addFile('/repo/tryTest.m', trySrc)
         const tryReadPos = findPos(trySrc, 'v = s.a;', 0)
         const rTry = await wsTry.query(uTry, Position.create(tryReadPos.line, tryReadPos.character + 6))
-        const tryProdLines = rTry.producers.items.map(p => p.range.start.line)
+        const tryProdLines = rTry.producers.map(p => p.range.start.line)
         assert.ok(tryProdLines.includes(3), `Expected conditional throw-point producer at line 3: ${JSON.stringify(tryProdLines)}`)
     })
 
@@ -834,8 +835,8 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const wsMixed = makeWorkspace()
         const uMixed = wsMixed.addFile('/repo/mixedHelper.m', mixedSrc)
         const rMixed = await wsMixed.query(uMixed, findPos(mixedSrc, 'a', 1))
-        assert.strictEqual(rMixed.producers.items.length, 1)
-        assert.strictEqual(rMixed.producers.items[0].range.start.line, 1)
+        assert.strictEqual(rMixed.producers.length, 1)
+        assert.strictEqual(rMixed.producers[0].range.start.line, 1)
 
         // #6: `assignin('base', ...)` inside callee invoked from script downgrades post-call script reads
         const baseScriptSrc = [
@@ -853,7 +854,7 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         wsBase.addFile('/repo/mutateBase.m', baseMutSrc)
         const baseReadPos = findPos(baseScriptSrc, 'v = s.a;', 0)
         const rBase = await wsBase.query(uBase, Position.create(baseReadPos.line, baseReadPos.character + 6))
-        assert.strictEqual(rBase.producers.status, 'partial')
+        assert.strictEqual(rBase.coverageCauses.some(cause => cause.affects.includes('producer')), true)
         assert.ok(rBase.unresolvedCandidates.some(c => c.kind === 'eval_or_assignin_taint'))
 
         // #7a: Dynamic `getfield(s, k.a)` evaluates `k.a` so `k.a` is reported as a reader!
@@ -867,7 +868,7 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const uGf = wsGf.addFile('/repo/gfKey.m', gfSrc)
         const gfKeyPos = findPos(gfSrc, '\'a\'', 0)
         const rGf = await wsGf.query(uGf, Position.create(gfKeyPos.line, gfKeyPos.character + 1))
-        assert.ok(rGf.readers.items.some(r => r.range.start.line === 2), `Expected k.a reader at line 2: ${JSON.stringify(rGf.readers.items)}`)
+        assert.ok(rGf.readers.some(r => r.range.start.line === 2), `Expected k.a reader at line 2: ${JSON.stringify(rGf.readers)}`)
 
         // #8 & #9: Unknown-origin setfield/rmfield/indexed-write and fresh-root holding unknown nested param downgrade to partial
         const unlinkedSrc = [
@@ -885,7 +886,11 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const wsNested = makeWorkspace()
         const uNested = wsNested.addFile('/repo/freshNested.m', unlinkedSrc)
         const rNested = await wsNested.query(uNested, findPos(unlinkedSrc, 'b', 1))
-        assert.strictEqual(rNested.readers.status, 'partial', 'Fresh root holding unknown nested param must NOT be proven disjoint')
+        assert.strictEqual(
+            rNested.coverageCauses.some(cause => cause.affects.includes('reader')),
+            true,
+            'Fresh root holding unknown nested param must NOT be proven disjoint'
+        )
 
         const sfUnknownSrc = [
             'function main()',
@@ -899,7 +904,11 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const wsSfU = makeWorkspace()
         const uSfU = wsSfU.addFile('/repo/sfUnknown.m', sfUnknownSrc)
         const rSfU = await wsSfU.query(uSfU, findPos(sfUnknownSrc, 'a', 1))
-        assert.strictEqual(rSfU.producers.status, 'partial', 'Unlinked setfield write must downgrade producers to partial')
+        assert.strictEqual(
+            rSfU.coverageCauses.some(cause => cause.affects.includes('producer')),
+            true,
+            'Unlinked setfield write must downgrade producers to partial'
+        )
 
         // #10: Ancestor reader `t = s.a` and ancestor check `isfield(s, 'a')` emitted with matchRole='ancestor_access'
         const ancSrc = [
@@ -914,9 +923,9 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const wsAnc = makeWorkspace()
         const uAnc = wsAnc.addFile('/repo/testAnc.m', ancSrc)
         const rAnc = await wsAnc.query(uAnc, findPos(ancSrc, 'b', 1))
-        assert.strictEqual(rAnc.status, 'complete')
-        assert.ok(rAnc.readers.items.some(r => r.range.start.line === 4 && r.matchRole === 'ancestor_access'))
-        assert.ok(rAnc.existenceChecks.items.some(e => e.range.start.line === 3 && e.matchRole === 'ancestor_access'))
+        assert.deepStrictEqual(rAnc.coverageCauses, [])
+        assert.ok(rAnc.readers.some(r => r.range.start.line === 4 && r.matchRole === 'ancestor_access'))
+        assert.ok(rAnc.existenceChecks.some(e => e.range.start.line === 3 && e.matchRole === 'ancestor_access'))
 
         // #11a: Argument-dependent persistent init is flagged as partial (mutated_persistent_storage)
         const persArgSrc = [
@@ -938,7 +947,7 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const wsPersArg = makeWorkspace()
         const uPersArg = wsPersArg.addFile('/repo/persArg.m', persArgSrc)
         const rPersArg = await wsPersArg.query(uPersArg, findPos(persArgSrc, 'x', 2))
-        assert.strictEqual(rPersArg.producers.status, 'partial')
+        assert.strictEqual(rPersArg.coverageCauses.some(cause => cause.affects.includes('producer')), true)
         assert.ok(rPersArg.unresolvedCandidates.some(c => c.kind === 'mutated_persistent_storage'))
 
         // #12: Script dotted write is NOT treated as fresh local struct
@@ -949,7 +958,7 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const wsScr = makeWorkspace()
         const uScr = wsScr.addFile('/repo/scrWrite.m', scrWriteSrc)
         const rScr = await wsScr.query(uScr, findPos(scrWriteSrc, 'bar', 0))
-        assert.strictEqual(rScr.producers.status, 'partial')
+        assert.strictEqual(rScr.coverageCauses.some(cause => cause.affects.includes('producer')), true)
 
         // #16: Bare zero-arg function calls (`out = makeCfg;` and `abort;`)
         const bareSrc = [
@@ -971,8 +980,8 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const wsBare = makeWorkspace()
         const uBare = wsBare.addFile('/repo/bareCalls.m', bareSrc)
         const rBare = await wsBare.query(uBare, findPos(bareSrc, 'x', 1))
-        assert.strictEqual(rBare.producers.status, 'complete')
-        assert.deepStrictEqual(rBare.producers.items.map(p => p.range.start.line), [9])
+        assert.strictEqual(rBare.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        assert.deepStrictEqual(rBare.producers.map(p => p.range.start.line), [9])
 
         // #18: Non-retroactive eval keeps pre-eval producers complete while post-eval producers are partial
         const nonRetroSrc = [
@@ -986,11 +995,11 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const wsEvalOrd = makeWorkspace()
         const uEvalOrd = wsEvalOrd.addFile('/repo/evalOrder.m', nonRetroSrc)
         const rBefore = await wsEvalOrd.query(uEvalOrd, findPos(nonRetroSrc, 'a', 1))
-        assert.strictEqual(rBefore.producers.status, 'complete')
-        assert.strictEqual(rBefore.readers.status, 'partial')
+        assert.strictEqual(rBefore.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        assert.strictEqual(rBefore.coverageCauses.some(cause => cause.affects.includes('reader')), true)
         const afterPos = findPos(nonRetroSrc, 'v2 = s.a;', 0)
         const rAfter = await wsEvalOrd.query(uEvalOrd, Position.create(afterPos.line, afterPos.character + 7))
-        assert.strictEqual(rAfter.producers.status, 'partial')
+        assert.strictEqual(rAfter.coverageCauses.some(cause => cause.affects.includes('producer')), true)
 
         // #13 & #24: Real classdef with operator overload `plus(a, b)` vs normal instance method `readMax(obj)`
         const clsOpSrc = [
@@ -1048,13 +1057,17 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const uOp = wsOp.addFile('/repo/checkOp.m', callerOpSrc)
         // Operator overload `plus(a, b)` reading `a.foo` must NOT be suppressed as disjoint -> partial readers
         const rOpFoo = await wsOp.query(uOp, findPos(callerOpSrc, 'foo', 1))
-        assert.strictEqual(rOpFoo.readers.status, 'partial', 'Operator overload plus(a, b) reading a.foo must NOT be suppressed as disjoint')
+        assert.strictEqual(
+            rOpFoo.coverageCauses.some(cause => cause.affects.includes('reader')),
+            true,
+            'Operator overload plus(a, b) reading a.foo must NOT be suppressed as disjoint'
+        )
         // Normal instance method `readMax(obj)` reading `obj.bar` IS proven non-struct -> `s.bar` stays complete!
         const rOpBar = await wsOp.query(uOp, findPos(callerOpSrc, 'bar', 1))
-        assert.strictEqual(rOpBar.readers.status, 'complete', `Normal classdef method obj.bar should remain disjoint: ${JSON.stringify(rOpBar.coverageCauses)}`)
+        assert.strictEqual(rOpBar.coverageCauses.some(cause => cause.affects.includes('reader')), false)
         // Direct query on `obj.bar` inside classdef method returns unsupported
-        const rDirectObj = await wsOp.query(uBox, findPos(clsOpSrc, 'bar', 0))
-        assert.strictEqual(rDirectObj.status, 'unsupported')
+        const rDirectObj = await wsOp.tryQuery(uBox, findPos(clsOpSrc, 'bar', 0))
+        assert.ok(rDirectObj.outcome === 'unsupported')
     })
 
     it('covers re-review regressions: specialized arg-dependent persistent, direct global assignin, dotted/multi-target helper keys, dynamic-first LHS tail, two-state catch ambiguity, literal-only getfield helper, 3-hop alwaysThrows, and xor overload', async () => {
@@ -1081,7 +1094,7 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const uSpecPers = wsSpecPers.addFile('/repo/specPers.m', specPersSrc)
         const spPos = findPos(specPersSrc, 'v = r2.x;', 0)
         const rSpecPers = await wsSpecPers.query(uSpecPers, Position.create(spPos.line, spPos.character + 7))
-        assert.strictEqual(rSpecPers.producers.status, 'partial')
+        assert.strictEqual(rSpecPers.coverageCauses.some(cause => cause.affects.includes('producer')), true)
         assert.ok(rSpecPers.unresolvedCandidates.some(c => c.kind === 'mutated_persistent_storage'))
 
         // R2: Direct same-function `global cfg; cfg = ...; assignin('base', ...); v = cfg.a;`
@@ -1097,7 +1110,7 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const uDirGlob = wsDirGlob.addFile('/repo/dirGlob.m', dirGlobSrc)
         const dgPos = findPos(dirGlobSrc, 'v = cfg.a;', 0)
         const rDirGlob = await wsDirGlob.query(uDirGlob, Position.create(dgPos.line, dgPos.character + 8))
-        assert.strictEqual(rDirGlob.producers.status, 'partial')
+        assert.strictEqual(rDirGlob.coverageCauses.some(cause => cause.affects.includes('producer')), true)
         assert.ok(rDirGlob.unresolvedCandidates.some(c => c.kind === 'eval_or_assignin_taint'))
 
         // R3: Dotted-base helper key `h(a, b, 'x')` with `b.inner.(k)` selects `b.inner.x` (NOT `a.x`!),
@@ -1117,8 +1130,8 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const uDotH = wsDotH.addFile('/repo/dottedHelper.m', dottedHelperSrc)
         const dhPos = findPos(dottedHelperSrc, 'h(a, b, \'x\')', 0)
         const rDotH = await wsDotH.query(uDotH, Position.create(dhPos.line, dhPos.character + 9))
-        assert.strictEqual(rDotH.producers.status, 'complete')
-        assert.deepStrictEqual(rDotH.producers.items.map(p => p.range.start.line), [3])
+        assert.strictEqual(rDotH.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        assert.deepStrictEqual(rDotH.producers.map(p => p.range.start.line), [3])
 
         const multiHelperSrc = [
             'function caller()',
@@ -1133,8 +1146,8 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const wsMultiH = makeWorkspace()
         const uMultiH = wsMultiH.addFile('/repo/multiHelper.m', multiHelperSrc)
         const mhPos = findPos(multiHelperSrc, 'h(a, b, \'x\')', 0)
-        const rMultiH = await wsMultiH.query(uMultiH, Position.create(mhPos.line, mhPos.character + 9))
-        assert.strictEqual(rMultiH.status, 'unsupported')
+        const rMultiH = await wsMultiH.tryQuery(uMultiH, Position.create(mhPos.line, mhPos.character + 9))
+        assert.ok(rMultiH.outcome === 'unsupported')
 
         // R4: Dynamic-first LHS tail `s.(k).a(keys.b) = 0; v = keys.b;` reports LHS read of `keys.b`
         const dynLhsSrc = [
@@ -1148,7 +1161,7 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const uDynLhs = wsDynLhs.addFile('/repo/dynLhs.m', dynLhsSrc)
         const dlPos = findPos(dynLhsSrc, 'v = keys.b;', 0)
         const rDynLhs = await wsDynLhs.query(uDynLhs, Position.create(dlPos.line, dlPos.character + 9))
-        assert.ok(rDynLhs.readers.items.some(r => r.range.start.line === 2), `Expected keys.b reader at line 2: ${JSON.stringify(rDynLhs.readers.items)}`)
+        assert.ok(rDynLhs.readers.some(r => r.range.start.line === 2), `Expected keys.b reader at line 2: ${JSON.stringify(rDynLhs.readers)}`)
 
         // R8: 3-hop transitive alwaysThrows (`main -> a -> b -> c -> error`) terminates unreachable write
         const hopSrc = [
@@ -1174,8 +1187,8 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const uHop = wsHop.addFile('/repo/hopThrow.m', hopSrc)
         const hopPos = findPos(hopSrc, 'v = s.x;', 0)
         const rHop = await wsHop.query(uHop, Position.create(hopPos.line, hopPos.character + 6))
-        assert.strictEqual(rHop.producers.status, 'complete')
-        assert.deepStrictEqual(rHop.producers.items.map(p => p.range.start.line), [1])
+        assert.strictEqual(rHop.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        assert.deepStrictEqual(rHop.producers.map(p => p.range.start.line), [1])
 
         // R9: Two-state catch ambiguity (`s = struct('a', 0); try; s.a = 1; error('boom'); catch; v = s.a; end`) emits try_catch_ambiguous
         const twoTrySrc = [
@@ -1193,7 +1206,7 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const uTwoTry = wsTwoTry.addFile('/repo/twoTry.m', twoTrySrc)
         const ttPos = findPos(twoTrySrc, 'v = s.a;', 0)
         const rTwoTry = await wsTwoTry.query(uTwoTry, Position.create(ttPos.line, ttPos.character + 6))
-        assert.strictEqual(rTwoTry.producers.status, 'partial')
+        assert.strictEqual(rTwoTry.coverageCauses.some(cause => cause.affects.includes('producer')), true)
         assert.ok(rTwoTry.unresolvedCandidates.some(c => c.kind === 'try_catch_ambiguous'))
 
         // R10: Literal-only `getfield(s, k)` helper stays `complete`
@@ -1210,8 +1223,8 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const uGfH = wsGfH.addFile('/repo/gfHelper.m', gfHelpSrc)
         const gfhPos = findPos(gfHelpSrc, '\'a\'', 0)
         const rGfH = await wsGfH.query(uGfH, Position.create(gfhPos.line, gfhPos.character + 1))
-        assert.strictEqual(rGfH.status, 'complete', `Expected complete for literal-only getfield helper: ${JSON.stringify(rGfH.coverageCauses)} | ${JSON.stringify(rGfH.unresolvedCandidates)}`)
-        assert.ok(rGfH.readers.items.some(r => r.syntaxKind === 'helper_read'))
+        assert.deepStrictEqual(rGfH.coverageCauses, [])
+        assert.ok(rGfH.readers.some(r => r.syntaxKind === 'helper_read'))
 
         // R11: `xor(a, b)` classdef operator overload does NOT suppress `a.foo` as a class instance
         const xorClsSrc = [
@@ -1258,7 +1271,7 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         wsXor.addFile('/repo/XorBox.m', xorClsSrc, '', xorCodeInfo)
         const uXor = wsXor.addFile('/repo/checkXor.m', xorCallerSrc)
         const rXor = await wsXor.query(uXor, findPos(xorCallerSrc, 'foo', 1))
-        assert.strictEqual(rXor.readers.status, 'partial')
+        assert.strictEqual(rXor.coverageCauses.some(cause => cause.affects.includes('reader')), true)
 
         // Round 3 #1: Mixed supported var target + unsupported indexed target poisons helper key -> unsupported
         const mixedTargetSrc = [
@@ -1274,8 +1287,8 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const wsMixT = makeWorkspace()
         const uMixT = wsMixT.addFile('/repo/mixedTarget.m', mixedTargetSrc)
         const mixTPos = findPos(mixedTargetSrc, '\'x\'', 2)
-        const rMixT = await wsMixT.query(uMixT, Position.create(mixTPos.line, mixTPos.character + 1))
-        assert.strictEqual(rMixT.status, 'unsupported')
+        const rMixT = await wsMixT.tryQuery(uMixT, Position.create(mixTPos.line, mixTPos.character + 1))
+        assert.ok(rMixT.outcome === 'unsupported')
 
         // Round 3 #2: Conditional normal return before `error` in recursive helper does NOT drop later reader `v = s.y`
         const condRetEngSrc = [
@@ -1297,9 +1310,9 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const uCondRet = wsCondRet.addFile('/repo/condRetEng.m', condRetEngSrc)
         const yLitPos = findPos(condRetEngSrc, '\'y\'', 0)
         const rCondRet = await wsCondRet.query(uCondRet, Position.create(yLitPos.line, yLitPos.character + 1))
-        assert.strictEqual(rCondRet.status, 'complete')
-        assert.strictEqual(rCondRet.readers.items.length, 1)
-        assert.ok(rCondRet.readers.items[0].expression.includes('s.y'))
+        assert.deepStrictEqual(rCondRet.coverageCauses, [])
+        assert.strictEqual(rCondRet.readers.length, 1)
+        assert.ok(rCondRet.readers[0].expression.includes('s.y'))
 
         // Round 3 #3: Always-throwing assignment RHS (`x = abort()`) terminates execution before unreachable `s.a = 2`
         const assignThrowSrc = [
@@ -1317,9 +1330,9 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const uAssignThrow = wsAssignThrow.addFile('/repo/assignThrow.m', assignThrowSrc)
         const aLitPos = findPos(assignThrowSrc, '\'a\'', 0)
         const rAssignThrow = await wsAssignThrow.query(uAssignThrow, Position.create(aLitPos.line, aLitPos.character + 1))
-        assert.strictEqual(rAssignThrow.status, 'complete')
-        assert.strictEqual(rAssignThrow.producers.items.length, 1)
-        assert.strictEqual(rAssignThrow.readers.items.length, 0)
+        assert.deepStrictEqual(rAssignThrow.coverageCauses, [])
+        assert.strictEqual(rAssignThrow.producers.length, 1)
+        assert.strictEqual(rAssignThrow.readers.length, 0)
 
         // Round 3 #5: Multi-assignment target call pre-resolution (`[s.('x').a(indexOf(keys)), u] = deal(1, 2)`)
         const multiCallTargetSrc = [
@@ -1335,9 +1348,9 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const wsMultiCall = makeWorkspace()
         const uMultiCall = wsMultiCall.addFile('/repo/multiCallTarget.m', multiCallTargetSrc)
         const rMultiCall = await wsMultiCall.query(uMultiCall, findPos(multiCallTargetSrc, 'b', 1))
-        assert.strictEqual(rMultiCall.status, 'complete', `Expected complete: ${JSON.stringify(rMultiCall.coverageCauses)} | ${JSON.stringify(rMultiCall.unresolvedCandidates)}`)
-        assert.strictEqual(rMultiCall.readers.items.length, 1)
-        assert.ok(rMultiCall.readers.items[0].expression.includes('k.b'))
+        assert.deepStrictEqual(rMultiCall.coverageCauses, [])
+        assert.strictEqual(rMultiCall.readers.length, 1)
+        assert.ok(rMultiCall.readers[0].expression.includes('k.b'))
     })
 })
 
@@ -1365,7 +1378,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const ws = makeWorkspace()
         const uri = ws.addFile('/repo/build.m', src)
         const res = await ws.queryShape(uri, findPos(src, 'cfg', 0))
-        assert.strictEqual(res.status, 'complete', `Unexpected partial: ${JSON.stringify(res.coverageCauses)}`)
+        assert.deepStrictEqual(res.coverageCauses, [])
         assert.strictEqual(res.fields.alwaysField.produced, 'always')
         assert.strictEqual(res.fields.optSub.produced, 'conditional')
         assert.strictEqual(res.fields.optSub.children.x.produced, 'conditional')
@@ -1374,7 +1387,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
 
         // Post-loop joined version `afterLoop = loopVar` carries absent branch from pre-loop -> conditional, not always!
         const resLoop = await ws.queryShape(uri, findPos(src, 'afterLoop', 0))
-        assert.strictEqual(resLoop.status, 'complete', `Unexpected loop taint: ${JSON.stringify(resLoop.coverageCauses)}`)
+        assert.deepStrictEqual(resLoop.coverageCauses, [])
         assert.strictEqual(resLoop.fields.a.produced, 'conditional')
     })
 
@@ -1399,13 +1412,13 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const rrcUri = ws.addFile('/repo/rrcChannel.m', rrcSrc)
 
         const outerRes = await ws.queryShape(mainUri, findPos(mainSrc, 'cfg', 0))
-        assert.strictEqual(outerRes.status, 'complete', `Unexpected partial: ${JSON.stringify(outerRes.coverageCauses)}`)
+        assert.deepStrictEqual(outerRes.coverageCauses, [])
         assert.strictEqual(outerRes.fields.waveform.children.nSymbols.consumed, 'required')
         assert.strictEqual(outerRes.fields.waveform.children.rrcBeta.consumed, 'optional')
         assert.strictEqual(outerRes.fields.waveform.children.rrcSpan.consumed, 'optional')
 
         const innerRes = await ws.queryShape(rrcUri, findPos(rrcSrc, 'cfg', 0))
-        assert.strictEqual(innerRes.status, 'complete', `Unexpected partial: ${JSON.stringify(innerRes.coverageCauses)}`)
+        assert.deepStrictEqual(innerRes.coverageCauses, [])
         assert.strictEqual(innerRes.fields.waveform.children.rrcBeta.consumed, 'required')
         assert.strictEqual(innerRes.fields.waveform.children.rrcSpan.consumed, 'required')
     })
@@ -1435,7 +1448,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const uri = ws.addFile('/repo/demo.m', src)
         // Query `cfg` right after `cfg.sub = struct(...)` (line 2) before `cfg.sub.k = 99`
         const res = await ws.queryShape(uri, findPos(src, 'cfg', 2))
-        assert.strictEqual(res.status, 'complete', `Unexpected partial: ${JSON.stringify(res.coverageCauses)}`)
+        assert.deepStrictEqual(res.coverageCauses, [])
         // `s = cfg.sub; x = s.a` reads `cfg.sub.a` via project node -> rebased under `sub.a`!
         assert.strictEqual(res.fields.sub.children.a.consumed, 'required')
         // `cfg.sub.k = 99` overwrote `k` before `s = cfg.sub; y = s.k` -> masked out for line-2 version!
@@ -1534,7 +1547,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         ws.addFile('/repo/main.m', callerSrc)
 
         const res = await ws.queryShape(rUri, findPos(src, 'spec', 0))
-        assert.strictEqual(res.status, 'complete', `Expected complete: ${JSON.stringify(res.coverageCauses)} | ${JSON.stringify(res.unresolvedCandidates)}`)
+        assert.deepStrictEqual(res.coverageCauses, [])
         assert.strictEqual(res.fields.alpha.consumed, 'required')
         assert.strictEqual(res.fields.beta.consumed, 'required')
         assert.strictEqual(res.fields.snrDb.consumed, 'optional')
@@ -1555,7 +1568,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wsCol = makeWorkspace()
         const colUri = wsCol.addFile('/repo/col.m', colSrc)
         const colRes = await wsCol.queryShape(colUri, findPos(colSrc, 's', 0))
-        assert.strictEqual(colRes.consumedStatus, 'partial')
+        assert.strictEqual(colRes.coverageCauses.some(cause => cause.affects.includes('consumed')), true)
         assert.ok(colRes.unresolvedCandidates.some(u => u.kind === 'dynamic_field_access'))
 
         const nlColSrc = [
@@ -1571,7 +1584,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wsNl = makeWorkspace()
         const nlUri = wsNl.addFile('/repo/nlCol.m', nlColSrc)
         const nlRes = await wsNl.queryShape(nlUri, findPos(nlColSrc, 's', 0))
-        assert.strictEqual(nlRes.consumedStatus, 'partial')
+        assert.strictEqual(nlRes.coverageCauses.some(cause => cause.affects.includes('consumed')), true)
         assert.strictEqual(nlRes.fields.a, undefined)
         assert.strictEqual(nlRes.fields.b, undefined)
 
@@ -1585,7 +1598,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wsPar = makeWorkspace()
         const parUri = wsPar.addFile('/repo/par.m', parforSrc)
         const parRes = await wsPar.queryShape(parUri, findPos(parforSrc, 's', 0))
-        assert.strictEqual(parRes.consumedStatus, 'partial')
+        assert.strictEqual(parRes.coverageCauses.some(cause => cause.affects.includes('consumed')), true)
         assert.ok(parRes.unresolvedCandidates.some(u => u.kind === 'dynamic_field_access'))
     })
 
@@ -1608,7 +1621,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const ws = makeWorkspace()
         const uri = ws.addFile('/repo/testShallow.m', src)
         const outRes = await ws.queryShape(uri, findPos(src, 'out', 0))
-        assert.strictEqual(outRes.status, 'complete', `Expected complete: ${JSON.stringify(outRes.coverageCauses)}`)
+        assert.deepStrictEqual(outRes.coverageCauses, [])
         // Shallow 1-level: `dst.shared` wins whole-value; `src.shared.fromSrc` MUST NOT leak into `out.shared`!
         assert.strictEqual(outRes.fields.shared.produced, 'always')
         assert.ok(outRes.fields.shared.children.fromDst != null)
@@ -1617,7 +1630,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
 
         // Merge-local consumption on `src`: `onlySrc` is read optionally (guarded by `fieldnames(src)`), `shared` is NOT read from src (always in dst)!
         const srcRes = await ws.queryShape(uri, findPos(src, 'src', 0))
-        assert.strictEqual(srcRes.status, 'complete', `Expected complete: ${JSON.stringify(srcRes.coverageCauses)}`)
+        assert.deepStrictEqual(srcRes.coverageCauses, [])
         assert.strictEqual(srcRes.fields.onlySrc.consumed, 'optional')
         assert.strictEqual(srcRes.fields.onlySrc.readerCount, 1)
         assert.strictEqual(srcRes.fields.shared.consumed, 'never')
@@ -1638,7 +1651,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wsWc = makeWorkspace()
         const wcUri = wsWc.addFile('/repo/testWc.m', wcSrc)
         const wcRes = await wsWc.queryShape(wcUri, findPos(wcSrc, 'out', 0))
-        assert.strictEqual(wcRes.producedStatus, 'partial')
+        assert.strictEqual(wcRes.coverageCauses.some(cause => cause.affects.includes('produced')), true)
     })
 
     it('handles maxDepth rollup, empty struct(), projected scalar-leaf unsupported, cycle partial, and scoped anti-silent-exclusion', async () => {
@@ -1659,7 +1672,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
 
         // maxDepth = 1 rolls up `cfg.a.b.c` onto `cfg.a` with truncatedByDepth=true, consumed='required', hasExistenceCheck=true
         const d1 = await ws.queryShape(uri, findPos(src, 'cfg', 0), 1)
-        assert.strictEqual(d1.status, 'complete', `Unexpected partial: ${JSON.stringify(d1.coverageCauses)}`)
+        assert.deepStrictEqual(d1.coverageCauses, [])
         assert.strictEqual(d1.truncatedByDepth, true)
         assert.strictEqual(d1.fields.a.truncatedByDepth, true)
         assert.strictEqual(d1.fields.a.consumed, 'required')
@@ -1670,14 +1683,14 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
 
         // Empty struct() -> complete with fields: {} and fieldCount: 0
         const emptyRes = await ws.queryShape(uri, findPos(src, 'emptyS', 0))
-        assert.strictEqual(emptyRes.status, 'complete')
+        assert.deepStrictEqual(emptyRes.coverageCauses, [])
         assert.strictEqual(emptyRes.fieldCount, 0)
         assert.deepStrictEqual(emptyRes.fields, {})
 
         // Projected scalar leaf `cfg.a.b.c` -> unsupported!
         const leafStart = findPos(src, 'cfg.a.b.c', 0)
-        const leafRes = await ws.queryShape(uri, Position.create(leafStart.line, leafStart.character + 'cfg.a.b.'.length))
-        assert.strictEqual(leafRes.status, 'unsupported')
+        const leafRes = await ws.tryQueryShape(uri, Position.create(leafStart.line, leafStart.character + 'cfg.a.b.'.length))
+        assert.ok(leafRes.outcome === 'unsupported')
 
         // Recursive function cycle -> partial with recursive_cycle (no stack overflow!)
         const cycSrc = [
@@ -1691,7 +1704,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wsCyc = makeWorkspace()
         const cycUri = wsCyc.addFile('/repo/rec.m', cycSrc)
         const cycRes = await wsCyc.queryShape(cycUri, findPos(cycSrc, 's', 0))
-        assert.strictEqual(cycRes.producedStatus, 'partial')
+        assert.strictEqual(cycRes.coverageCauses.some(cause => cause.affects.includes('produced')), true)
         assert.ok(cycRes.unresolvedCandidates.some(u => u.kind === 'recursive_cycle'))
     })
 
@@ -1789,7 +1802,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
 
         // 1. Shape of `cfg` in iqScenarioConfig.m -> complete!
         const cfgShape = await ws.queryShape(cfgUri, findPos(cfgSrc, 'cfg', 0))
-        assert.strictEqual(cfgShape.status, 'complete', `Expected complete cfgShape: ${JSON.stringify(cfgShape.coverageCauses)}`)
+        assert.deepStrictEqual(cfgShape.coverageCauses, [])
         assert.strictEqual(cfgShape.fields.waveform.produced, 'always')
         assert.strictEqual(cfgShape.fields.jammer.children.tone.produced, 'always')
         assert.strictEqual(cfgShape.fields.jammer.children.tone.children.toneFreqJitterCyclesPerSample.produced, 'conditional')
@@ -1799,7 +1812,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
 
         // 2. Shape of `spec` in normalizeSpec.m -> complete!
         const specShape = await ws.queryShape(normUri, findPos(normSrc, 'spec', 0))
-        assert.strictEqual(specShape.status, 'complete', `Expected complete specShape: ${JSON.stringify(specShape.coverageCauses)}`)
+        assert.deepStrictEqual(specShape.coverageCauses, [])
         assert.strictEqual(specShape.fields.isJammed.consumed, 'required')
         assert.strictEqual(specShape.fields.snrDb.consumed, 'optional')
         assert.strictEqual(specShape.fields.snr.consumed, 'optional')
@@ -1807,8 +1820,8 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
 
         // 3. Wave 9a `findFieldPathUsages` on `toneFreqJitterCyclesPerSample` reaches generateJammerBatch cleanly!
         const fieldRes = await ws.query(cfgUri, findPos(cfgSrc, 'toneFreqJitterCyclesPerSample', 0))
-        assert.strictEqual(fieldRes.status, 'complete', `Expected complete fieldRes: ${JSON.stringify(fieldRes.coverageCauses)}`)
-        assert.ok(fieldRes.readers.items.some(r => r.uri === jammerUri))
+        assert.deepStrictEqual(fieldRes.coverageCauses, [])
+        assert.ok(fieldRes.readers.some(r => r.uri === jammerUri))
     })
 
     it('primary key-list helper specialization does not leak unspecialized dynamic taint back to specialized callers', async () => {
@@ -1838,15 +1851,14 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
 
         // Specialized caller stays complete with zero dynamic leak
         const sShape = await ws.queryShape(mainUri, findPos(mainSrc, 's', 0))
-        assert.strictEqual(sShape.status, 'complete', `Expected complete specialized caller: ${JSON.stringify(sShape.coverageCauses)}`)
+        assert.deepStrictEqual(sShape.coverageCauses, [])
         assert.strictEqual(sShape.fields.freq.consumed, 'optional')
         assert.strictEqual(sShape.fields.freq.hasExistenceCheck, true)
         assert.strictEqual(sShape.fields.jitter.consumed, 'optional')
 
         // Querying directly inside the primary helper itself still fails closed to partial
         const helperShape = await ws.queryShape(helperUri, findPos(helperSrc, 'src', 0))
-        assert.strictEqual(helperShape.status, 'partial')
-        assert.strictEqual(helperShape.consumedStatus, 'partial')
+        assert.strictEqual(helperShape.coverageCauses.some(cause => cause.affects.includes('consumed')), true)
     })
 
     it('H1 & H2: bounds shared exponential DAG materialization and handles growing-prefix aggregate/persistent cycles without stack overflow', async () => {
@@ -1865,8 +1877,6 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const t0 = Date.now()
         const dagRes = await wsDag.queryShape(dagUri, findPos(dagSrc, 'out', 0), 8)
         assert.ok(Date.now() - t0 < 5000, 'Bounded DAG materialization took unexpectedly long')
-        assert.strictEqual(dagRes.status, 'partial')
-        assert.strictEqual(dagRes.producedStatus, 'partial')
         assert.ok(dagRes.fieldCount <= 500)
         assert.strictEqual(dagRes.unresolvedCandidateCount, 0)
         assert.deepStrictEqual(new Set(dagRes.coverageCauses), new Set([
@@ -1889,7 +1899,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wsAgg = makeWorkspace()
         const aggUri = wsAgg.addFile('/repo/aggCyc.m', aggCycSrc)
         const aggRes = await wsAgg.queryShape(aggUri, findPos(aggCycSrc, 'b', 0))
-        assert.strictEqual(aggRes.producedStatus, 'partial')
+        assert.strictEqual(aggRes.coverageCauses.some(cause => cause.affects.includes('produced')), true)
         assert.strictEqual(aggRes.fields.foo.consumed, 'required')
 
         // H2b: mutated persistent arg-dependent growing-prefix merge cycle does not stack-overflow
@@ -1915,7 +1925,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wsPers = makeWorkspace()
         const persUri = wsPers.addFile('/repo/persCyc.m', persCycSrc)
         const persRes = await wsPers.queryShape(persUri, findPos(persCycSrc, 'out', 0))
-        assert.strictEqual(persRes.producedStatus, 'partial')
+        assert.strictEqual(persRes.coverageCauses.some(cause => cause.affects.includes('produced')), true)
         assert.strictEqual(persRes.fields.k.produced, 'always')
     })
 
@@ -1942,7 +1952,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const t0 = Date.now()
         const res = await ws.queryShape(uri, findPos(src, 's', 0))
         assert.ok(Date.now() - t0 < 5000, 'Nested unrolling budget exceeded expected runtime')
-        assert.strictEqual(res.status, 'partial')
+        assert.ok(res.coverageCauses.some(cause => cause.kind === 'unresolved_candidates'))
         assert.ok(res.unresolvedCandidates.some(u => u.kind === 'loop_carried_taint'))
     })
 
@@ -1964,7 +1974,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wsJ = makeWorkspace()
         const jUri = wsJ.addFile('/repo/joinId.m', joinIdSrc)
         const jRes = await wsJ.queryShape(jUri, findPos(joinIdSrc, 's', 2))
-        assert.strictEqual(jRes.status, 'complete', `Unexpected partial: ${JSON.stringify(jRes.coverageCauses)}`)
+        assert.deepStrictEqual(jRes.coverageCauses, [])
         assert.notStrictEqual(jRes.fields.a.consumed, 'never')
 
         // H5b: try_catch_ambiguous attached to catchEntry join survives subsequent `if` join
@@ -1987,7 +1997,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wsT = makeWorkspace()
         const tUri = wsT.addFile('/repo/tryJoin.m', taintJoinSrc)
         const tRes = await wsT.queryShape(tUri, findPos(taintJoinSrc, 'out', 0))
-        assert.strictEqual(tRes.producedStatus, 'partial')
+        assert.strictEqual(tRes.coverageCauses.some(cause => cause.affects.includes('produced')), true)
         assert.ok(tRes.unresolvedCandidates.some(u => u.kind === 'try_catch_ambiguous'))
 
         // H6: correlated killedMask + uncondMask in BOTH call orders
@@ -2023,7 +2033,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
             const ws = makeWorkspace()
             const uri = ws.addFile(`/repo/h6_${label}.m`, code)
             const res = await ws.queryShape(uri, findPos(code, 's', 0))
-            assert.strictEqual(res.status, 'complete', `H6 order ${label}: ${JSON.stringify(res.coverageCauses)}`)
+            assert.deepStrictEqual(res.coverageCauses, [])
             assert.strictEqual(res.fields.x.consumed, 'optional', `H6 order ${label} falsely invented required read`)
         }
     })
@@ -2061,7 +2071,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
             ws.addFile('/repo/pick.m', pickHelper)
             const cUri = ws.addFile(`/repo/entry_${label}.m`, cSrc)
             const res = await ws.queryShape(cUri, findPos(cSrc, 'b', 0))
-            assert.strictEqual(res.status, 'complete', `H7 ${label}: ${JSON.stringify(res.coverageCauses)}`)
+            assert.deepStrictEqual(res.coverageCauses, [])
             assert.strictEqual(res.fields.leaf.produced, 'always')
             assert.strictEqual(res.fields.leaf.consumed, 'required')
         }
@@ -2086,18 +2096,18 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const pUri = ws8A.addFile('/repo/pickPrim.m', pickPrimSrc)
         const mUri = ws8A.addFile('/repo/mixEntry.m', mixCallerSrc)
         const formalRes = await ws8A.queryShape(pUri, findPos(pickPrimSrc, 's', 0))
-        assert.strictEqual(formalRes.producedStatus, 'complete', `H8A formal producedStatus: ${JSON.stringify(formalRes.coverageCauses)}`)
+        assert.strictEqual(formalRes.coverageCauses.some(cause => cause.affects.includes('produced')), false)
         assert.strictEqual(formalRes.fields.fixed.produced, 'always')
         assert.strictEqual(formalRes.fields.specOnly.produced, 'conditional')
         assert.strictEqual(formalRes.fields.dynOnly.produced, 'conditional')
         const specCallerRes = await ws8A.queryShape(mUri, findPos(mixCallerSrc, 's1', 0))
-        assert.strictEqual(specCallerRes.status, 'complete', `H8A specialized caller leaked taint: ${JSON.stringify(specCallerRes.coverageCauses)}`)
+        assert.deepStrictEqual(specCallerRes.coverageCauses, [])
         assert.strictEqual(specCallerRes.fields.fixed.consumed, 'required')
         assert.strictEqual(specCallerRes.fields.specOnly.consumed, 'required')
         // Static Wave 9a query on `s.fixed` inside primary helper sees BOTH callers
         const fixedFieldRes = await ws8A.query(pUri, findPos(pickPrimSrc, 'fixed', 0))
-        assert.strictEqual(fixedFieldRes.producers.status, 'complete')
-        assert.strictEqual(fixedFieldRes.producers.items.length, 2)
+        assert.strictEqual(fixedFieldRes.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        assert.strictEqual(fixedFieldRes.producers.length, 2)
 
         // H8B: parameter-dependent output query inside `wrap` sees caller consumption while keeping distinct callers isolated
         const wrapSrc = [
@@ -2117,7 +2127,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wUri1 = ws8B1.addFile('/repo/wrap.m', wrapSrc)
         ws8B1.addFile('/repo/main.m', wrapSingleCaller)
         const outRes1 = await ws8B1.queryShape(wUri1, findPos(wrapSrc, 'out', 0))
-        assert.strictEqual(outRes1.status, 'complete', `H8B single caller: ${JSON.stringify(outRes1.coverageCauses)}`)
+        assert.deepStrictEqual(outRes1.coverageCauses, [])
         assert.strictEqual(outRes1.fields.cfg.children.a.consumed, 'required')
 
         const wrapTwoCallers = [
@@ -2133,7 +2143,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wUri2 = ws8B2.addFile('/repo/wrap.m', wrapSrc)
         const cUri2 = ws8B2.addFile('/repo/main.m', wrapTwoCallers)
         const s1Res = await ws8B2.queryShape(cUri2, findPos(wrapTwoCallers, 's1', 0))
-        assert.strictEqual(s1Res.status, 'complete')
+        assert.deepStrictEqual(s1Res.coverageCauses, [])
         assert.strictEqual(s1Res.fields.a.consumed, 'never', 'Caller 1 must stay isolated from Caller 2')
         const outRes2 = await ws8B2.queryShape(wUri2, findPos(wrapSrc, 'out', 0))
         assert.strictEqual(outRes2.fields.cfg.children.a.consumed, 'optional')
@@ -2158,7 +2168,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const f8CUri = ws8C.addFile('/repo/fillFormal.m', fillSrc)
         const formalSrcPos = findPos(fillSrc, 'src)', 0)
         const formalSrcRes = await ws8C.queryShape(f8CUri, formalSrcPos)
-        assert.strictEqual(formalSrcRes.status, 'complete', `H8C formal src: ${JSON.stringify(formalSrcRes.coverageCauses)}`)
+        assert.deepStrictEqual(formalSrcRes.coverageCauses, [])
         assert.strictEqual(formalSrcRes.fields.onlySrc.consumed, 'optional')
         assert.strictEqual(formalSrcRes.fields.onlySrc.readerCount, 1)
 
@@ -2175,7 +2185,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const ws9 = makeWorkspace()
         const w9Uri = ws9.addFile('/repo/wrapDyn.m', dynLitSrc)
         const r9Res = await ws9.queryShape(w9Uri, findPos(dynLitSrc, 'r = wrapDyn', 0))
-        assert.strictEqual(r9Res.producedStatus, 'partial')
+        assert.strictEqual(r9Res.coverageCauses.some(cause => cause.affects.includes('produced')), true)
         assert.ok(r9Res.unresolvedCandidates.some(u => u.kind === 'dynamic_field_access'))
     })
 
@@ -2211,7 +2221,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         assert.strictEqual(s10Res.fields.c.consumed, 'optional')
         assert.strictEqual(s10Res.fields.d.consumed, 'optional')
         const out10Res = await ws10.queryShape(u10, findPos(h10Src, 'out', 0))
-        assert.strictEqual(out10Res.status, 'complete', `H10 final-iter continue: ${JSON.stringify(out10Res.coverageCauses)}`)
+        assert.deepStrictEqual(out10Res.coverageCauses, [])
         assert.strictEqual(out10Res.fields.fromCont.produced, 'conditional')
 
         // H11: disjoint dynamic write `s.other.(k) = 2` does not drop `y = s.good.x` or contaminate `s.good`
@@ -2226,13 +2236,13 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const ws11 = makeWorkspace()
         const u11 = ws11.addFile('/repo/disjointDyn.m', h11Src)
         const goodShape = await ws11.queryShape(u11, findPos(h11Src, 'good', 0))
-        assert.strictEqual(goodShape.status, 'complete', `H11 good shape: ${JSON.stringify(goodShape.coverageCauses)}`)
+        assert.deepStrictEqual(goodShape.coverageCauses, [])
         assert.strictEqual(goodShape.fields.x.produced, 'always')
         assert.strictEqual(goodShape.fields.x.consumed, 'required')
         assert.strictEqual(goodShape.unresolvedCandidates.length, 0)
         const goodField = await ws11.query(u11, findPos(h11Src, 'x', 0))
-        assert.strictEqual(goodField.status, 'complete', `H11 Wave 9a: ${JSON.stringify(goodField.coverageCauses)}`)
-        assert.strictEqual(goodField.readers.items.length, 1)
+        assert.deepStrictEqual(goodField.coverageCauses, [])
+        assert.strictEqual(goodField.readers.length, 1)
 
         // H12a: unknown primary in overwrite merge preserves guaranteed fallback field `mustStay`
         const h12aSrc = [
@@ -2247,7 +2257,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const ws12a = makeWorkspace()
         const u12a = ws12a.addFile('/repo/overwriteUnknown.m', h12aSrc)
         const res12a = await ws12a.queryShape(u12a, findPos(h12aSrc, 'dst', 0))
-        assert.strictEqual(res12a.producedStatus, 'partial')
+        assert.strictEqual(res12a.coverageCauses.some(cause => cause.affects.includes('produced')), true)
         assert.ok(res12a.fields.mustStay != null, 'mustStay was dropped under unknown primary merge')
         assert.strictEqual(res12a.fields.mustStay.produced, 'always')
         assert.strictEqual(res12a.fields.mustStay.status, 'partial')
@@ -2280,11 +2290,11 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const ws12bc = makeWorkspace()
         const u12bc = ws12bc.addFile('/repo/mergeOwnership.m', h12bcSrc)
         const srcShape = await ws12bc.queryShape(u12bc, findPos(h12bcSrc, 'src', 0))
-        assert.strictEqual(srcShape.status, 'complete', `H12b src: ${JSON.stringify(srcShape.coverageCauses)}`)
+        assert.deepStrictEqual(srcShape.coverageCauses, [])
         assert.strictEqual(srcShape.fields.own, undefined, 'dst.own must not leak onto src')
         assert.strictEqual(srcShape.fields.new.consumed, 'required')
         const src2Shape = await ws12bc.queryShape(u12bc, findPos(h12bcSrc, 'src2', 0))
-        assert.strictEqual(src2Shape.status, 'complete', `H12c src2: ${JSON.stringify(src2Shape.coverageCauses)}`)
+        assert.deepStrictEqual(src2Shape.coverageCauses, [])
         assert.strictEqual(src2Shape.fields.k.consumed, 'optional', 'Conditionally shadowed key must be optional, not required')
     })
 
@@ -2300,7 +2310,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wsM1 = makeWorkspace()
         const uM1 = wsM1.addFile('/repo/probes.m', m1Src)
         const rM1 = await wsM1.queryShape(uM1, findPos(m1Src, 's', 0))
-        assert.strictEqual(rM1.status, 'complete', `M1: ${JSON.stringify(rM1.coverageCauses)}`)
+        assert.deepStrictEqual(rM1.coverageCauses, [])
         const serializedM1 = JSON.parse(JSON.stringify(rM1))
         assert.strictEqual(serializedM1.fieldCount, Object.keys(serializedM1.fields).length)
         assert.strictEqual(serializedM1.fields[''], undefined)
@@ -2326,7 +2336,11 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
             const ws = makeWorkspace()
             const uri = ws.addFile(`/repo/m2_${swap ? 'ba' : 'ab'}.m`, code)
             const res = await ws.queryShape(uri, findPos(code, 'out', 0))
-            assert.strictEqual(res.producedStatus, 'partial', `M2 swap=${swap} missed unbound p`)
+            assert.strictEqual(
+                res.coverageCauses.some(cause => cause.affects.includes('produced')),
+                true,
+                `M2 swap=${swap} missed unbound p`
+            )
             assert.strictEqual(res.fields.b.children.u.status, 'partial')
             assert.ok(res.unresolvedCandidates.some(u => u.kind === 'unbound_param'))
         }
@@ -2347,7 +2361,11 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         wsM4.addFile('/repo/private/length.m', shadowLenSrc)
         const uM4 = wsM4.addFile('/repo/mergeShadow.m', m4Src)
         const rM4 = await wsM4.queryShape(uM4, findPos(m4Src, 'dst', 0))
-        assert.strictEqual(rM4.producedStatus, 'partial', 'Shadowed length must prevent canonical merge collapse')
+        assert.strictEqual(
+            rM4.coverageCauses.some(cause => cause.affects.includes('produced')),
+            true,
+            'Shadowed length must prevent canonical merge collapse'
+        )
 
         // M5: direct loop literal cursor (`generateGroupBatch` pattern), repeated lexical cursor union, and reassigned formal rejection
         const m5Src = [
@@ -2369,11 +2387,10 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wsM5 = makeWorkspace()
         const uM5 = wsM5.addFile('/repo/m5.m', m5Src)
         const directLitRes = await wsM5.query(uM5, findPos(m5Src, 'waveform', 0))
-        assert.notStrictEqual(directLitRes.status, 'unsupported', `M5 direct loop literal cursor failed: ${directLitRes.unsupportedReason}`)
         assert.strictEqual(directLitRes.query?.canonicalPath, 'waveform')
-        assert.ok(directLitRes.existenceChecks.items.length >= 1)
+        assert.ok(directLitRes.existenceChecks.length >= 1)
         const itemShape = await wsM5.queryShape(uM5, findPos(m5Src, 'item', 0))
-        assert.strictEqual(itemShape.status, 'complete', `M5 repeated lexical cursor: ${JSON.stringify(itemShape.coverageCauses)}`)
+        assert.deepStrictEqual(itemShape.coverageCauses, [])
         assert.strictEqual(itemShape.fields.a.produced, 'conditional')
         assert.strictEqual(itemShape.fields.b.produced, 'conditional')
 
@@ -2389,8 +2406,8 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         ].join('\n')
         const wsM5r = makeWorkspace()
         const uM5r = wsM5r.addFile('/repo/m5r.m', m5ReassignSrc)
-        const badKeyCursor = await wsM5r.query(uM5r, findPos(m5ReassignSrc, '\'x\'', 1))
-        assert.strictEqual(badKeyCursor.status, 'unsupported')
+        const badKeyCursor = await wsM5r.tryQuery(uM5r, findPos(m5ReassignSrc, '\'x\'', 1))
+        assert.ok(badKeyCursor.outcome === 'unsupported')
 
         // M6: dynamic rmfield downgrades always->conditional; exact overwrite clears stale truncatedByDepth and subtree uncertainty
         const m6RmSrc = [
@@ -2402,7 +2419,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wsM6a = makeWorkspace()
         const uM6a = wsM6a.addFile('/repo/dynRm.m', m6RmSrc)
         const rM6a = await wsM6a.queryShape(uM6a, findPos(m6RmSrc, 's', 0))
-        assert.strictEqual(rM6a.producedStatus, 'partial')
+        assert.strictEqual(rM6a.coverageCauses.some(cause => cause.affects.includes('produced')), true)
         assert.strictEqual(rM6a.fields.a.produced, 'conditional')
         assert.strictEqual(rM6a.fields.a.status, 'partial')
         assert.strictEqual(rM6a.fields.b.produced, 'conditional')
@@ -2418,7 +2435,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wsM6b = makeWorkspace()
         const uM6b = wsM6b.addFile('/repo/overwriteClean.m', m6OwSrc)
         const rM6b = await wsM6b.queryShape(uM6b, findPos(m6OwSrc, 's', 0), 1)
-        assert.strictEqual(rM6b.status, 'complete', `M6 overwrite should clear stale uncertainty/truncation: ${JSON.stringify(rM6b.coverageCauses)}`)
+        assert.deepStrictEqual(rM6b.coverageCauses, [])
         assert.strictEqual(rM6b.truncatedByDepth, false)
 
         // M7: single & / | short-circuiting in `if` + nonempty throwing literal-loop helper summary
@@ -2459,15 +2476,15 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wsM8 = makeWorkspace()
         const uM8 = wsM8.addFile('/repo/m8.m', m8Src)
         const rM8 = await wsM8.query(uM8, findPos(m8Src, 'targetField', 0))
-        assert.strictEqual(rM8.status, 'partial')
+        assert.ok(rM8.coverageCauses.some(cause => cause.kind === 'unresolved_candidates'))
         assert.ok(rM8.unresolvedCandidates.some(u => u.kind === 'fieldnames_introspection'))
 
         // M12: excluded target file (absent from eligibleKeys) returns unsupported
         const wsM12 = makeWorkspace()
         const uM12 = wsM12.addFile('/repo/node_modules/excluded.m', 'function s = excluded()\ns = struct(\'a\', 1);\nend\n')
         wsM12.eligibleKeys.delete(canonicalFileKey(uM12))
-        const rM12Shape = await wsM12.queryShape(uM12, findPos('function s = excluded()\ns = struct(\'a\', 1);\nend\n', 's', 0))
-        assert.strictEqual(rM12Shape.status, 'unsupported')
-        assert.ok((rM12Shape.unsupportedReason ?? '').includes('excluded'))
+        const rM12Shape = await wsM12.tryQueryShape(uM12, findPos('function s = excluded()\ns = struct(\'a\', 1);\nend\n', 's', 0))
+        assert.ok(rM12Shape.outcome === 'unsupported')
+        assert.ok(rM12Shape.reason.includes('excluded'))
     })
 })

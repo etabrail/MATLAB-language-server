@@ -30,7 +30,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
 
         const target = h.target(uri, 1, 0)
         const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
-        assert.strictEqual(result.status, 'partial')
+        assert.ok(result.outcome === 'analyzed')
+        assert.ok(result.coverageCauses.some(cause => cause.kind === 'failed_files'))
         assert.deepStrictEqual(result.failedFiles, [helper])
         assert.deepStrictEqual(result.sources, [target.source])
         assert.strictEqual(result.fields.value?.producerCount ?? 0, 0)
@@ -45,6 +46,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
         const target = h.target(uri, 1, 0)
         const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed')
         const value = result.fields.inner.children.value
         assert.deepStrictEqual(value.producers.map(site => result.siteContexts[site.contextId].uri), [helper])
         assert.deepStrictEqual(value.readers.map(site => result.siteContexts[site.contextId].uri), [uri])
@@ -84,19 +86,9 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             target: hDisabled.target(uri, 0, 9),
             maxDepth: 2
         }, hDisabled.documentManager)
-        assert.strictEqual(r1.status, 'unsupported')
-        assert.strictEqual(r1.producedStatus, 'unsupported')
-        assert.strictEqual(r1.consumedStatus, 'unsupported')
-        assert.strictEqual(r1.maxDepth, 2)
-        assert.strictEqual(r1.fieldCount, 0)
-        assert.strictEqual(r1.truncatedByFieldLimit, false)
-        assert.strictEqual(r1.unresolvedCandidateCount, 0)
-        assert.deepStrictEqual(r1.coverageCauses, [])
-        assert.match(r1.unsupportedReason ?? '', /indexWorkspace/)
-        assert.strictEqual('reason' in r1, false)
-        assert.deepStrictEqual(r1.fields, {})
-        assert.deepStrictEqual(r1.siteContexts, [])
-        assert.deepStrictEqual(r1.sources, [])
+        assert.ok(r1.outcome === 'unsupported')
+        assert.match(r1.reason, /indexWorkspace/)
+        assert.deepStrictEqual(r1, { outcome: 'unsupported', reason: r1.reason, failedFiles: [], skippedFiles: [] })
 
         sinon.restore()
         const hIdle = createFieldAnalysisProviderHarness({ wsState: { state: 'idle' } })
@@ -105,9 +97,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             target: hIdle.target(uri2, 0, 9),
             maxDepth: 8
         }, hIdle.documentManager)
-        assert.strictEqual(r2.status, 'unsupported')
-        assert.strictEqual(r2.maxDepth, 8)
-        assert.deepStrictEqual(r2.siteContexts, [])
+        assert.ok(r2.outcome === 'unsupported')
     })
 
     for (const count of [39, 40, 41, 80]) {
@@ -126,19 +116,14 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
 
             const target = h.target(uri, 1, 0)
             const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
-            assert.strictEqual(result.status, 'partial')
+            assert.ok(result.outcome === 'analyzed')
             assert.strictEqual(result.unresolvedCandidateCount, count)
-            assert.strictEqual(result.truncatedByFieldLimit, false)
             assert.strictEqual(result.unresolvedCandidates.length, Math.min(count, 40))
             assert.deepStrictEqual(result.sources.map(s => s.uri), count > 40 ? [uri] : [uri, helper])
             assert.strictEqual(result.unresolvedCandidates.some(c => c.uri === helper), count <= 40)
-            assert.strictEqual(result.producedStatus, 'complete')
-            assert.strictEqual(result.consumedStatus, 'partial')
             assert.deepStrictEqual(result.coverageCauses, [
                 { kind: 'unresolved_candidates', affects: ['consumed'] }
             ])
-            assert.strictEqual('reason' in result, false)
-            assert.strictEqual('unsupportedReason' in result, false)
             assert.match(result.unresolvedCandidates[0].reason, /Dynamic field read/)
             assert.strictEqual(JSON.stringify(result).includes('cfg.(helperKey)'), count <= 40)
         })
@@ -151,8 +136,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             const uri = h.addFile('/repo/build.m', `function cfg = build()\ncfg = struct(${args});\nend`)
             const target = h.target(uri, 0, 9)
             const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
-            assert.strictEqual(result.status, count > 500 ? 'partial' : 'complete')
-            assert.strictEqual(result.truncatedByFieldLimit, count > 500)
+            assert.ok(result.outcome === 'analyzed')
             assert.strictEqual(result.truncatedByDepth, false)
             assert.strictEqual(result.fieldCount, 500)
             assert.strictEqual(Object.keys(result.fields).length, 500)
@@ -193,7 +177,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         const uri = h.addFile('/repo/build.m', src)
         const target = h.target(uri, 0, 9)
         const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
-        assert.strictEqual(result.status, 'complete')
+        assert.ok(result.outcome === 'analyzed')
+        assert.deepStrictEqual(result.coverageCauses, [])
         assert.deepStrictEqual(result.fields.a.producers.map(site => site.contextId), [0])
         assert.deepStrictEqual(result.fields.a.readers.map(site => [site.contextId, site.range.start.line]), [[1, 4], [1, 5], [2, 7]])
         assert.deepStrictEqual(result.fields.z.producers.map(site => site.contextId), [3])
@@ -217,7 +202,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             target: h.target(uri, 0, 9),
             maxDepth: 4
         }, h.documentManager)
-        assert.strictEqual(resFull.status, 'complete')
+        assert.ok(resFull.outcome === 'analyzed')
+        assert.deepStrictEqual(resFull.coverageCauses, [])
         assert.strictEqual(resFull.maxDepth, 4)
         assert.strictEqual(resFull.truncatedByDepth, false)
         assert.strictEqual(resFull.fieldCount, 3)
@@ -226,14 +212,12 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             target: h.target(uri, 0, 9),
             maxDepth: 1
         }, h.documentManager)
-        assert.strictEqual(resShallow.status, 'complete')
+        assert.ok(resShallow.outcome === 'analyzed')
         assert.strictEqual(resShallow.maxDepth, 1)
         assert.strictEqual(resShallow.truncatedByDepth, true)
-        assert.strictEqual(resShallow.truncatedByFieldLimit, false)
         assert.strictEqual(resShallow.fieldCount, 1)
         assert.deepStrictEqual(resShallow.coverageCauses, [])
         assert.strictEqual(resShallow.unresolvedCandidateCount, 0)
-        assert.strictEqual('unsupportedReason' in resShallow, false)
     })
 
     it('throws ContentModified when workspace snapshot keeps mutating across attempts', async () => {
@@ -314,8 +298,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             target: h.target(uri, 0, 9),
             maxDepth: 4
         }, h.documentManager)
-        assert.strictEqual(res.status, 'unsupported')
-        assert.ok((res.unsupportedReason ?? '').includes('excluded'))
+        assert.ok(res.outcome === 'unsupported')
+        assert.match(res.reason, /excluded/)
         sinon.restore()
 
         // Second attempt reflects updated eligible file keys when workspace changes between attempts
@@ -345,7 +329,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             target: hElig.target(targetUri, 0, 9),
             maxDepth: 4
         }, hElig.documentManager)
-        assert.strictEqual(res2.status, 'complete')
+        assert.ok(res2.outcome === 'analyzed')
+        assert.deepStrictEqual(res2.coverageCauses, [])
         assert.strictEqual(hElig.ensureAllOpenStub.callCount, 2)
         assert.ok(res2.fields.a != null)
         assert.ok(res2.fields.peerField != null, 'Expected retry to include newly eligible peer file')

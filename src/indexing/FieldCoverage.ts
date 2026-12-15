@@ -2,7 +2,6 @@
 
 import type { FieldCandidates, UsageDimension } from './FieldCandidates'
 
-export type FieldPathCompletenessStatus = 'complete' | 'partial' | 'unsupported'
 export type ShapeDimension = 'produced' | 'consumed'
 
 type CauseKind =
@@ -21,8 +20,6 @@ interface CoverageCause<D> {
 }
 
 export interface FieldCoverageResult<D> {
-    readonly status: FieldPathCompletenessStatus
-    readonly unsupportedReason?: string
     readonly unresolvedCandidateCount: number
     readonly coverageCauses: ReadonlyArray<CoverageCause<D>>
 }
@@ -60,20 +57,20 @@ export class FieldCoverage<D extends UsageDimension | ShapeDimension> {
         workspace: WorkspaceCoverage,
         candidates: FieldCandidates,
         uncertainPresence: boolean
-    ): FieldCoverage<UsageDimension> {
+    ): FieldCoverageResult<UsageDimension> {
         const coverage = new FieldCoverage<UsageDimension>(['producer', 'reader', 'existence_check'], candidates.size, workspace)
         for (const category of candidates.categories) {
             coverage.record('unresolved_candidates', category)
         }
         if (uncertainPresence) coverage.record('unresolved_candidates')
-        return coverage
+        return coverage.result()
     }
 
     static shape (
         workspace: WorkspaceCoverage,
         candidates: FieldCandidates,
         limits: ShapeLimits
-    ): FieldCoverage<ShapeDimension> {
+    ): FieldCoverageResult<ShapeDimension> {
         const coverage = new FieldCoverage<ShapeDimension>(['produced', 'consumed'], candidates.size, workspace)
         for (const category of candidates.categories) {
             coverage.record('unresolved_candidates', category === 'producer' ? 'produced' : category === 'all' ? 'all' : 'consumed')
@@ -82,7 +79,7 @@ export class FieldCoverage<D extends UsageDimension | ShapeDimension> {
         if (limits.consumedLimit) coverage.record('analysis_limit', 'consumed')
         if (limits.unspecializedHelper) coverage.record('analysis_incomplete', 'consumed')
         if (limits.fieldLimit) coverage.record('field_limit')
-        return coverage
+        return coverage.result()
     }
 
     private record (kind: CauseKind, dimension: D | 'all' = 'all'): void {
@@ -98,16 +95,8 @@ export class FieldCoverage<D extends UsageDimension | ShapeDimension> {
         }
     }
 
-    statusFor (dimension: D): 'complete' | 'partial' {
-        for (const affected of this.effects.values()) {
-            if (affected.has(dimension)) return 'partial'
-        }
-        return 'complete'
-    }
-
-    result (): FieldCoverageResult<D> {
+    private result (): FieldCoverageResult<D> {
         return {
-            status: this.effects.size === 0 ? 'complete' : 'partial',
             unresolvedCandidateCount: this.candidateCount,
             coverageCauses: Array.from(this.effects, ([kind, affected]) => ({
                 kind,

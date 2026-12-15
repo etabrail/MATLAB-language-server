@@ -83,7 +83,7 @@ export interface CommittedSourceChangeRecord {
 export interface FieldAnalysisOutcomeRecord {
     readonly method: string
     readonly kind: 'result' | 'error'
-    readonly status?: string
+    readonly outcome?: 'analyzed' | 'unsupported'
     readonly errorCode?: number
     readonly message?: string
 }
@@ -347,7 +347,7 @@ export function startFieldAnalysisStdioHarness (options: FieldAnalysisStdioHarne
             writeStats()
             try {
                 const result = await provider.handleFieldPathUsagesWithStatusRequest(rawParams, documents)
-                stats.outcomes.push({ method, kind: 'result', status: result.status })
+                stats.outcomes.push({ method, kind: 'result', outcome: result.outcome })
                 writeStats()
                 return result
             } catch (err: unknown) {
@@ -373,7 +373,7 @@ export function startFieldAnalysisStdioHarness (options: FieldAnalysisStdioHarne
             writeStats()
             try {
                 const result = await provider.handleStructShapeWithStatusRequest(rawParams, documents)
-                stats.outcomes.push({ method, kind: 'result', status: result.status })
+                stats.outcomes.push({ method, kind: 'result', outcome: result.outcome })
                 writeStats()
                 return result
             } catch (err: unknown) {

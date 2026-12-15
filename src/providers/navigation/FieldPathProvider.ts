@@ -22,7 +22,7 @@ import {
     FieldPathUsagesWithStatusResult,
     findFieldPathUsages,
     makeUnsupportedResult,
-    makeUnsupportedStructShapeResult
+    UnsupportedFieldAnalysis
 } from '../../indexing/FieldPathEngine'
 import ConfigurationManager from '../../lifecycle/ConfigurationManager'
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
@@ -62,18 +62,13 @@ const DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS = 60_000
 class FieldPathProvider {
     constructor (private readonly deps: FieldPathProviderDependencies) {}
 
-    /**
-     * Handles custom `matlab/fieldPathUsagesWithStatus` requests returning cross-file
-     * struct field-path producers, readers, and existence checks with per-category
-     * tri-state completeness (`complete | partial | unsupported`).
-     */
     async handleFieldPathUsagesWithStatusRequest (
         raw: unknown,
         documentManager: TextDocuments<TextDocument>,
         options?: BoundAnalysisOptions
     ): Promise<FieldPathUsagesWithStatusResult> {
         const { target } = parseFieldPathUsagesParams(raw)
-        return await this.runWithWorkspaceSnapshot(target, documentManager, options, makeUnsupportedResult, findFieldPathUsages)
+        return await this.runWithWorkspaceSnapshot(target, documentManager, options, findFieldPathUsages)
     }
 
     async handleStructShapeWithStatusRequest (
@@ -86,19 +81,17 @@ class FieldPathProvider {
             target,
             documentManager,
             options,
-            reason => makeUnsupportedStructShapeResult(reason, maxDepth),
             async context => await describeStructShape({ ...context, maxDepth })
         )
-        return encodeStructShape(analysis)
+        return analysis.outcome === 'unsupported' ? analysis : encodeStructShape(analysis)
     }
 
     private async runWithWorkspaceSnapshot<T> (
         target: BoundPositionTarget,
         documentManager: TextDocuments<TextDocument>,
         options: BoundAnalysisOptions | undefined,
-        makeUnsupported: (reason: string) => T,
         execute: (ctx: FindFieldPathUsagesOptions) => Promise<T>
-    ): Promise<T> {
+    ): Promise<T | UnsupportedFieldAnalysis> {
         return await this.deps.navigation.runBoundAnalysis(target, documentManager, options, async guard => {
             const matlabConnection = await this.deps.matlabLifecycleManager.getMatlabConnection(true)
             if (matlabConnection == null) {
@@ -109,7 +102,7 @@ class FieldPathProvider {
             guard.beginSession()
             const config = await ConfigurationManager.getConfiguration()
             if (!config.indexWorkspace) {
-                return makeUnsupported(
+                return makeUnsupportedResult(
                     'MATLAB workspace indexing (indexWorkspace) is disabled; cross-file field-path analysis requires workspace indexing.'
                 )
             }
@@ -148,7 +141,7 @@ class FieldPathProvider {
                 )
             }
             if (wsState.state === 'idle') {
-                return makeUnsupported(
+                return makeUnsupportedResult(
                     'Workspace indexing is disabled or unsupported by the client.'
                 )
             }

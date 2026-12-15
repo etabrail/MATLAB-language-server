@@ -4,13 +4,7 @@ import { Position, Range } from 'vscode-languageserver'
 import type { NavigationSourceRecord } from '../providers/navigation/MatlabNavigationProtocol'
 import { buildCommittedSource, matchesIndexedFile } from './CommittedSource'
 import { FieldCandidates, FieldPathUnresolvedCandidate, FieldPathUnresolvedKind, UsageDimension } from './FieldCandidates'
-import {
-    FieldCoverage,
-    FieldCoverageResult,
-    FieldPathCompletenessStatus,
-    ShapeDimension,
-    WorkspaceCoverage
-} from './FieldCoverage'
+import { FieldCoverage, FieldCoverageResult, ShapeDimension, WorkspaceCoverage } from './FieldCoverage'
 import FileInfoIndex from './FileInfoIndex'
 import { ExternalClassMetadataProvider } from './ClassHierarchyIndex'
 import PathResolver from '../providers/navigation/PathResolver'
@@ -74,9 +68,20 @@ export interface FieldPathOccurrence {
     readonly viaHelper?: string
 }
 
-export interface FieldPathCategoryResult {
-    readonly status: FieldPathCompletenessStatus
-    readonly items: readonly FieldPathOccurrence[]
+export interface UnsupportedFieldAnalysis {
+    readonly outcome: 'unsupported'
+    readonly reason: string
+    readonly failedFiles: readonly string[]
+    readonly skippedFiles: readonly string[]
+}
+
+interface FieldAnalysis<D> extends FieldCoverageResult<D> {
+    readonly outcome: 'analyzed'
+    readonly workspaceScope: 'closed_world_indexed_workspace'
+    readonly sources: readonly NavigationSourceRecord[]
+    readonly unresolvedCandidates: readonly FieldPathUnresolvedCandidate[]
+    readonly failedFiles: readonly string[]
+    readonly skippedFiles: readonly string[]
 }
 
 export interface FieldPathQueryInfo {
@@ -89,17 +94,14 @@ export interface FieldPathQueryInfo {
     readonly origins: readonly string[]
 }
 
-export interface FieldPathUsagesWithStatusResult extends FieldCoverageResult<UsageDimension> {
-    readonly workspaceScope: 'closed_world_indexed_workspace'
-    readonly query?: FieldPathQueryInfo
-    readonly producers: FieldPathCategoryResult
-    readonly readers: FieldPathCategoryResult
-    readonly existenceChecks: FieldPathCategoryResult
-    readonly sources: readonly NavigationSourceRecord[]
-    readonly unresolvedCandidates: readonly FieldPathUnresolvedCandidate[]
-    readonly failedFiles: readonly string[]
-    readonly skippedFiles: readonly string[]
+interface FieldPathUsages extends FieldAnalysis<UsageDimension> {
+    readonly query: FieldPathQueryInfo
+    readonly producers: readonly FieldPathOccurrence[]
+    readonly readers: readonly FieldPathOccurrence[]
+    readonly existenceChecks: readonly FieldPathOccurrence[]
 }
+
+export type FieldPathUsagesWithStatusResult = FieldPathUsages | UnsupportedFieldAnalysis
 
 export type StructFieldPresence = 'always' | 'conditional' | 'never'
 export type StructFieldConsumption = 'required' | 'optional' | 'never'
@@ -123,7 +125,7 @@ export interface StructShapeFieldNode<TSite> {
     readonly produced: StructFieldPresence
     readonly consumed: StructFieldConsumption
     readonly hasExistenceCheck: boolean
-    readonly status: FieldPathCompletenessStatus
+    readonly status: 'complete' | 'partial'
     readonly truncatedByDepth?: boolean
     readonly producerCount: number
     readonly readerCount: number
@@ -144,20 +146,12 @@ export interface StructShapeQueryInfo {
     readonly origins: readonly string[]
 }
 
-export interface StructShapeAnalysis extends FieldCoverageResult<ShapeDimension> {
-    readonly workspaceScope: 'closed_world_indexed_workspace'
-    readonly query?: StructShapeQueryInfo
-    readonly producedStatus: FieldPathCompletenessStatus
-    readonly consumedStatus: FieldPathCompletenessStatus
+export interface StructShapeAnalysis<TSite = StructShapeSite> extends FieldAnalysis<ShapeDimension> {
+    readonly query: StructShapeQueryInfo
     readonly maxDepth: number
     readonly truncatedByDepth: boolean
-    readonly truncatedByFieldLimit: boolean
     readonly fieldCount: number
-    readonly fields: Readonly<Record<string, StructShapeFieldNode<StructShapeSite>>>
-    readonly sources: readonly NavigationSourceRecord[]
-    readonly unresolvedCandidates: readonly FieldPathUnresolvedCandidate[]
-    readonly failedFiles: readonly string[]
-    readonly skippedFiles: readonly string[]
+    readonly fields: Readonly<Record<string, StructShapeFieldNode<TSite>>>
 }
 
 export interface FieldPathEngineDependencies {
@@ -5933,7 +5927,7 @@ export async function findFieldPathUsages (
         }
     }
 
-    // (a) Backward Def-Use Cone for Producers (exclusively determines backward producer status!)
+    // (a) Backward def-use cone for producers
     const backwardVisited = new Set<string>()
     const backwardVisitedNodes = new Set<VersionId>()
     const backwardOriginNodes = new Set<VersionId>()
@@ -7076,16 +7070,13 @@ export async function findFieldPathUsages (
         uncertainPresence
     )
     const unresolvedCandidates = candidates.examples()
-    const category = (dimension: UsageDimension, items: FieldPathOccurrence[]): FieldPathCategoryResult => ({
-        status: coverage.statusFor(dimension),
-        items: sortOccurrences(items)
-    })
-    const producers = category('producer', producerItems)
-    const readers = category('reader', readerItems)
-    const existenceChecks = category('existence_check', existenceItems)
+    const producers = sortOccurrences(producerItems)
+    const readers = sortOccurrences(readerItems)
+    const existenceChecks = sortOccurrences(existenceItems)
 
     return {
-        ...coverage.result(),
+        outcome: 'analyzed',
+        ...coverage,
         workspaceScope: 'closed_world_indexed_workspace',
         query: {
             uri: canonicalTargetUri,
@@ -7096,7 +7087,7 @@ export async function findFieldPathUsages (
             enclosingScope: selected.enclosingScope,
             origins: Array.from(originLabels).sort()
         },
-        sources: fieldSources(built.data, producers.items, readers.items, existenceChecks.items, unresolvedCandidates),
+        sources: fieldSources(built.data, producers, readers, existenceChecks, unresolvedCandidates),
         producers,
         readers,
         existenceChecks,
@@ -7110,52 +7101,8 @@ export function makeUnsupportedResult (
     reason: string,
     failedFiles: readonly string[] = [],
     skippedFiles: readonly string[] = []
-): FieldPathUsagesWithStatusResult {
-    const emptyCat: FieldPathCategoryResult = {
-        status: 'unsupported',
-        items: []
-    }
-    return {
-        status: 'unsupported',
-        unsupportedReason: reason,
-        coverageCauses: [],
-        workspaceScope: 'closed_world_indexed_workspace',
-        producers: emptyCat,
-        readers: emptyCat,
-        existenceChecks: emptyCat,
-        sources: [],
-        unresolvedCandidateCount: 0,
-        unresolvedCandidates: [],
-        failedFiles,
-        skippedFiles
-    }
-}
-
-export function makeUnsupportedStructShapeResult (
-    reason: string,
-    maxDepth = 4,
-    failedFiles: readonly string[] = [],
-    skippedFiles: readonly string[] = []
-): StructShapeAnalysis {
-    const clampedDepth = Number.isInteger(maxDepth) ? Math.min(8, Math.max(1, maxDepth)) : 4
-    return {
-        status: 'unsupported',
-        unsupportedReason: reason,
-        coverageCauses: [],
-        workspaceScope: 'closed_world_indexed_workspace',
-        producedStatus: 'unsupported',
-        consumedStatus: 'unsupported',
-        maxDepth: clampedDepth,
-        truncatedByDepth: false,
-        truncatedByFieldLimit: false,
-        fieldCount: 0,
-        unresolvedCandidateCount: 0,
-        fields: {},
-        sources: [],
-        unresolvedCandidates: [],
-        failedFiles,
-        skippedFiles
-    }
+): UnsupportedFieldAnalysis {
+    return { outcome: 'unsupported', reason, failedFiles, skippedFiles }
 }
 
 // ============================================================================
@@ -7667,7 +7614,7 @@ function sortAndCapSites (
 
 export async function describeStructShape (
     options: DescribeStructShapeOptions
-): Promise<StructShapeAnalysis> {
+): Promise<StructShapeAnalysis | UnsupportedFieldAnalysis> {
     const {
         position,
         workspaceDiscoveryIncomplete,
@@ -7681,7 +7628,7 @@ export async function describeStructShape (
     const built = await buildWorkspaceFieldGraph(options)
     const { failedFiles, skippedFiles } = built
     if (!built.ok) {
-        return makeUnsupportedStructShapeResult(built.reason, maxDepth, failedFiles, skippedFiles)
+        return makeUnsupportedResult(built.reason, failedFiles, skippedFiles)
     }
 
     const {
@@ -7698,9 +7645,8 @@ export async function describeStructShape (
     // Fail closed if cursor is directly on a syntax issue in the target file
     for (const issue of targetIR.syntaxIssues) {
         if (isPositionWithinRange(position, issue.range)) {
-            return makeUnsupportedStructShapeResult(
+            return makeUnsupportedResult(
                 `Target expression failed syntax recovery (${issue.reason}).`,
-                maxDepth,
                 failedFiles,
                 skippedFiles
             )
@@ -7711,9 +7657,8 @@ export async function describeStructShape (
     for (const sc of targetIR.scopes) {
         for (const declRange of sc.nonStructDeclRanges) {
             if (isPositionWithinRange(position, declRange)) {
-                return makeUnsupportedStructShapeResult(
+                return makeUnsupportedResult(
                     'Cursor is inside an arguments block or persistent/global declaration rather than an executable struct variable or parameter.',
-                    maxDepth,
                     failedFiles,
                     skippedFiles
                 )
@@ -7735,9 +7680,8 @@ export async function describeStructShape (
     }
     const matchingCursors = recordedStructCursors.filter(c => isPositionWithinRange(position, c.range))
     if (matchingCursors.length === 0) {
-        return makeUnsupportedStructShapeResult(
+        return makeUnsupportedResult(
             'No struct variable, function parameter, output parameter, or dotted struct prefix found at cursor position.',
-            maxDepth,
             failedFiles,
             skippedFiles
         )
@@ -7770,9 +7714,8 @@ export async function describeStructShape (
     const selected: RecordedStructCursorSite = { ...bestCursor, versions: mergedStructVersions }
 
     if (selected.cursorKind === 'unsupported') {
-        return makeUnsupportedStructShapeResult(
+        return makeUnsupportedResult(
             selected.unsupportedReason ?? 'Selected target is not supported for struct shape analysis.',
-            maxDepth,
             failedFiles,
             skippedFiles
         )
@@ -7787,9 +7730,8 @@ export async function describeStructShape (
         deps
     )
     if (nonStructClass != null) {
-        return makeUnsupportedStructShapeResult(
+        return makeUnsupportedResult(
             `Target is an object of class "${nonStructClass}", not a struct; use get_symbols_overview or find_declaration instead.`,
-            maxDepth,
             failedFiles,
             skippedFiles
         )
@@ -8488,9 +8430,8 @@ export async function describeStructShape (
     const hasStructProv = hasTransitiveStructProvenanceAt(graph, projVs, [])
     const hasProjStructTaint = hasStructSpecificNodeTaint(graph, projVs, selected.scopeKey)
     if (!hasStructProv && !hasProjStructTaint && consumedTree.size === 0 && !sawStructTaintInForward) {
-        return makeUnsupportedStructShapeResult(
+        return makeUnsupportedResult(
             'Target expression does not resolve to a struct value (it appears to be a scalar, array, or non-struct leaf).',
-            maxDepth,
             failedFiles,
             skippedFiles
         )
@@ -9411,7 +9352,7 @@ export async function describeStructShape (
             const nodeHasProducedPartial = pf != null && (pf.analysisLimited || pf.unresolved.size > 0)
             const nodeHasConsumedPartial = cf?.hasUnresolved === true
 
-            const nodeStatus: FieldPathCompletenessStatus =
+            const nodeStatus =
                 nodeHasProducedPartial || nodeHasConsumedPartial || childRes.anyPartial
                     ? 'partial'
                     : 'complete'
@@ -9458,7 +9399,8 @@ export async function describeStructShape (
     )
     const unresolvedCandidates = candidates.examples()
     return {
-        ...coverage.result(),
+        outcome: 'analyzed',
+        ...coverage,
         workspaceScope: 'closed_world_indexed_workspace',
         query: {
             uri: canonicalTargetUri,
@@ -9469,11 +9411,8 @@ export async function describeStructShape (
             enclosingScope: selected.enclosingScope,
             origins: Array.from(producedTree.origins).sort()
         },
-        producedStatus: coverage.statusFor('produced'),
-        consumedStatus: coverage.statusFor('consumed'),
         maxDepth,
         truncatedByDepth: producedTree.truncatedByDepth || consumedTruncatedByDepth,
-        truncatedByFieldLimit: hitFieldCap,
         fieldCount: totalFieldCount,
         sources: fieldSources(built.data, shapeSites(assembled.record), unresolvedCandidates),
         fields: assembled.record,

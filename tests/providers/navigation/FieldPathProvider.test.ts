@@ -31,12 +31,13 @@ describe('FieldPathProvider (Wave 9a)', () => {
                 ? await h.provider.handleFieldPathUsagesWithStatusRequest({ target }, h.documentManager)
                 : await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
 
+            assert.ok(result.outcome === 'analyzed')
             assert.deepStrictEqual(result.sources, [{ ...target.source, uri }])
-            assert.strictEqual(result.query?.uri, uri)
+            assert.strictEqual(result.query.uri, uri)
             assert.deepStrictEqual(result.unresolvedCandidates.map(candidate => candidate.uri), [uri])
             const sites = 'fields' in result
                 ? [...result.fields.value.producers, ...result.fields.value.readers].map(site => result.siteContexts[site.contextId])
-                : [...result.producers.items, ...result.readers.items]
+                : [...result.producers, ...result.readers]
             assert.deepStrictEqual(sites.map(site => site.uri), [uri, uri])
         })
     }
@@ -60,11 +61,9 @@ describe('FieldPathProvider (Wave 9a)', () => {
         }, h.documentManager)
 
         for (const result of [usages, shape]) {
-            assert.strictEqual(result.status, 'partial')
+            assert.ok(result.outcome === 'analyzed')
             assert.strictEqual(result.unresolvedCandidateCount, 1)
             assert.strictEqual(result.unresolvedCandidates[0].category, 'reader')
-            assert.strictEqual('reason' in result, false)
-            assert.strictEqual('unsupportedReason' in result, false)
             assert.doesNotMatch(JSON.stringify(result), /link\.m/)
             const isShape = 'fields' in result
             const affects = isShape ? ['produced', 'consumed'] : ['producer', 'reader', 'existence_check']
@@ -74,12 +73,6 @@ describe('FieldPathProvider (Wave 9a)', () => {
             assert.strictEqual(result.coverageCauses.length, expected.length)
             assert.deepStrictEqual(new Set([...result.coverageCauses]), new Set(expected))
         }
-        for (const category of [usages.producers, usages.readers, usages.existenceChecks]) {
-            assert.strictEqual(category.status, 'partial')
-            assert.strictEqual('reasons' in category, false)
-        }
-        assert.strictEqual(shape.producedStatus, 'partial')
-        assert.strictEqual(shape.consumedStatus, 'partial')
     })
 
     it('includes sources referenced only by sampled candidates in both analyses', async () => {
@@ -97,7 +90,8 @@ describe('FieldPathProvider (Wave 9a)', () => {
             target: h.target(uri, 3, 6), maxDepth: 4
         }, h.documentManager)
         for (const result of [usage, shape]) {
-            assert.strictEqual(result.status, 'partial')
+            assert.ok(result.outcome === 'analyzed')
+            assert.ok(result.coverageCauses.some(cause => cause.kind === 'unresolved_candidates'))
             assert.strictEqual(result.unresolvedCandidateCount, 41)
             assert.strictEqual(result.unresolvedCandidates.length, 40)
             assert.deepStrictEqual(result.sources, [
@@ -131,13 +125,11 @@ describe('FieldPathProvider (Wave 9a)', () => {
 
         const target = h.target(uri, 2, 8)
         const result = await h.provider.handleFieldPathUsagesWithStatusRequest({ target }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed')
         assert.strictEqual(result.unresolvedCandidateCount, 41)
         assert.deepStrictEqual(result.unresolvedCandidates.map(c => c.uri), [...Array<string>(39).fill(uri), first])
         assert.deepStrictEqual(result.sources.map(s => s.uri), [uri, first])
-        assert.strictEqual(result.readers.items.length, 41)
-        assert.strictEqual(result.producers.status, 'complete')
-        assert.strictEqual(result.readers.status, 'partial')
-        assert.strictEqual(result.existenceChecks.status, 'partial')
+        assert.strictEqual(result.readers.length, 41)
         assert.deepStrictEqual(result.coverageCauses, [
             { kind: 'unresolved_candidates', affects: ['reader', 'existence_check'] }
         ])
@@ -156,6 +148,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
 
         const target = h.target(uri, 2, 8)
         const result = await h.provider.handleFieldPathUsagesWithStatusRequest({ target }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed')
         assert.strictEqual(result.unresolvedCandidateCount, 41)
         assert.deepStrictEqual(result.unresolvedCandidates.map(c => c.uri), Array<string>(40).fill(uri))
         assert.deepStrictEqual(result.sources, [target.source])
@@ -178,6 +171,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
                 ? await h.provider.handleFieldPathUsagesWithStatusRequest({ target }, h.documentManager)
                 : await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
 
+            assert.ok(result.outcome === 'analyzed')
             assert.strictEqual(result.unresolvedCandidateCount, 41)
             assert.deepStrictEqual(result.unresolvedCandidates.map(c => c.uri), Array<string>(40).fill(uri))
             assert.deepStrictEqual(result.sources, [target.source])
@@ -194,6 +188,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         const target = h.target(uri, 2, 8)
         const result = await h.provider.handleFieldPathUsagesWithStatusRequest({ target }, h.documentManager)
 
+        assert.ok(result.outcome === 'analyzed')
         assert.strictEqual(result.unresolvedCandidateCount, 2)
         const [first, second] = result.unresolvedCandidates
         assert.deepStrictEqual(first.range, second.range)
@@ -210,11 +205,12 @@ describe('FieldPathProvider (Wave 9a)', () => {
 
         const target = h.target(uri, 2, 10)
         const result = await h.provider.handleFieldPathUsagesWithStatusRequest({ target }, h.documentManager)
-        assert.strictEqual(result.status, 'partial')
+        assert.ok(result.outcome === 'analyzed')
+        assert.ok(result.coverageCauses.some(cause => cause.kind === 'failed_files'))
         assert.deepStrictEqual(result.failedFiles, [helper])
         assert.deepStrictEqual(result.sources, [target.source])
-        assert.ok(result.readers.items.some(item => item.uri === uri))
-        assert.ok(result.producers.items.every(item => item.uri !== helper))
+        assert.ok(result.readers.some(item => item.uri === uri))
+        assert.ok(result.producers.every(item => item.uri !== helper))
     })
 
     it('refreshes producers after a watched helper changes during path synchronization', async () => {
@@ -237,8 +233,9 @@ describe('FieldPathProvider (Wave 9a)', () => {
         const result = await h.provider.handleFieldPathUsagesWithStatusRequest(
             { target: h.target(uri, 2, 10) }, h.documentManager
         )
-        assert.strictEqual(result.status, 'complete')
-        assert.deepStrictEqual(result.producers.items.map(item => item.expression), ['cfg.value = 20'])
+        assert.ok(result.outcome === 'analyzed')
+        assert.deepStrictEqual(result.coverageCauses, [])
+        assert.deepStrictEqual(result.producers.map(item => item.expression), ['cfg.value = 20'])
         assert.strictEqual(h.ensureWorkspaceIndexedStub.callCount, 2)
     })
 
@@ -260,15 +257,9 @@ describe('FieldPathProvider (Wave 9a)', () => {
             { target: h2.target(u2, 1, 2) },
             h2.documentManager
         )
-        assert.strictEqual(r2.status, 'unsupported')
-        assert.deepStrictEqual(r2.sources, [])
-        assert.match(r2.unsupportedReason ?? '', /indexWorkspace/)
-        assert.strictEqual('reason' in r2, false)
-        assert.deepStrictEqual(r2.coverageCauses, [])
-        assert.strictEqual(r2.unresolvedCandidateCount, 0)
-        for (const category of [r2.producers, r2.readers, r2.existenceChecks]) {
-            assert.deepStrictEqual(category, { status: 'unsupported', items: [] })
-        }
+        assert.ok(r2.outcome === 'unsupported')
+        assert.match(r2.reason, /indexWorkspace/)
+        assert.deepStrictEqual(r2, { outcome: 'unsupported', reason: r2.reason, failedFiles: [], skippedFiles: [] })
         sinon.restore()
 
         const h3 = createFieldAnalysisProviderHarness({ wsState: { state: 'idle' } })
@@ -277,7 +268,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
             { target: h3.target(u3, 1, 2) },
             h3.documentManager
         )
-        assert.strictEqual(r3.status, 'unsupported')
+        assert.ok(r3.outcome === 'unsupported')
     })
 
     it('propagates workspace cancellation without retrying field analysis', async () => {
@@ -327,10 +318,12 @@ describe('FieldPathProvider (Wave 9a)', () => {
             { target: hPartial.target(uPart, 3, 6) },
             hPartial.documentManager
         )
-        assert.strictEqual(rPart.status, 'partial')
-        assert.strictEqual(rPart.producers.status, 'partial')
-        assert.strictEqual(rPart.readers.status, 'partial')
-        assert.strictEqual(rPart.existenceChecks.status, 'partial')
+        assert.ok(rPart.outcome === 'analyzed')
+        const affects = ['producer', 'reader', 'existence_check']
+        assert.deepStrictEqual(new Set(rPart.coverageCauses), new Set([
+            { kind: 'failed_files', affects },
+            { kind: 'release_unavailable', affects }
+        ]))
         assert.strictEqual(rPart.failedFiles.length, 1)
     })
 
@@ -349,10 +342,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
             { target: hDisc.target(uDisc, 3, 6) },
             hDisc.documentManager
         )
-        assert.strictEqual(rDisc.status, 'partial')
-        assert.strictEqual(rDisc.producers.status, 'partial')
-        assert.strictEqual(rDisc.readers.status, 'partial')
-        assert.strictEqual(rDisc.existenceChecks.status, 'partial')
+        assert.ok(rDisc.outcome === 'analyzed')
         assert.deepStrictEqual(rDisc.coverageCauses, [
             { kind: 'workspace_discovery', affects: ['producer', 'reader', 'existence_check'] }
         ])
@@ -375,10 +365,9 @@ describe('FieldPathProvider (Wave 9a)', () => {
             { target: hRetry.target(uRetry, 3, 6) },
             hRetry.documentManager
         )
-        assert.strictEqual(rRetry.status, 'complete')
+        assert.ok(rRetry.outcome === 'analyzed')
         assert.deepStrictEqual(rRetry.coverageCauses, [])
         assert.strictEqual(rRetry.unresolvedCandidateCount, 0)
-        assert.strictEqual('unsupportedReason' in rRetry, false)
         assert.strictEqual(hRetry.getWorkspaceFolderCallCount(), 2, 'getWorkspaceFolderUris must be called on each retry attempt')
         assert.ok(hRetry.getPathEpochCallCount() >= 2)
     })
@@ -419,7 +408,8 @@ describe('FieldPathProvider (Wave 9a)', () => {
             { target: hStable.target(consumerUri, 2, 10) },
             hStable.documentManager
         )
-        assert.strictEqual(stableRes.status, 'complete')
+        assert.ok(stableRes.outcome === 'analyzed')
+        assert.deepStrictEqual(stableRes.coverageCauses, [])
         assert.deepStrictEqual(stableRes.sources, [
             hStable.target(consumerUri, 2, 10).source,
             { uri: helperUri, lifecycleState: 'closed', rawByteSha256: computeSourceDigest(helperV1) }
@@ -428,11 +418,11 @@ describe('FieldPathProvider (Wave 9a)', () => {
         assert.strictEqual(hStable.ensureWorkspaceIndexedStub.callCount, 1)
         assert.strictEqual(hStable.ensurePathReadyStub.callCount, 1)
         assert.ok(
-            stableRes.producers.items.some(item => item.uri === helperUri && item.range.start.line === 3),
+            stableRes.producers.some(item => item.uri === helperUri && item.range.start.line === 3),
             'Expected producer on line 3 of makeConfig.m'
         )
         assert.ok(
-            stableRes.readers.items.some(item => item.uri === consumerUri && item.range.start.line === 2),
+            stableRes.readers.some(item => item.uri === consumerUri && item.range.start.line === 2),
             'Expected reader on line 2 of consumer.m'
         )
         sinon.restore()
@@ -456,7 +446,8 @@ describe('FieldPathProvider (Wave 9a)', () => {
             { target: hRetry.target(retryConsumerUri, 2, 10) },
             hRetry.documentManager
         )
-        assert.strictEqual(retryRes.status, 'complete')
+        assert.ok(retryRes.outcome === 'analyzed')
+        assert.deepStrictEqual(retryRes.coverageCauses, [])
         assert.deepStrictEqual(retryRes.sources, [
             hRetry.target(retryConsumerUri, 2, 10).source,
             { uri: retryHelperUri, lifecycleState: 'closed', rawByteSha256: computeSourceDigest(helperV2) }
@@ -465,11 +456,11 @@ describe('FieldPathProvider (Wave 9a)', () => {
         assert.strictEqual(hRetry.ensureWorkspaceIndexedStub.callCount, 2)
         assert.strictEqual(hRetry.ensurePathReadyStub.callCount, 2)
         assert.ok(
-            retryRes.producers.items.some(item => item.uri === retryHelperUri && item.range.start.line === 4),
+            retryRes.producers.some(item => item.uri === retryHelperUri && item.range.start.line === 4),
             'Expected fresh producer on line 4 of updated makeConfig.m'
         )
         assert.ok(
-            !retryRes.producers.items.some(item => item.uri === retryHelperUri && item.range.start.line === 3),
+            !retryRes.producers.some(item => item.uri === retryHelperUri && item.range.start.line === 3),
             'Expected stale v1 producer line to be replaced'
         )
     })
@@ -555,9 +546,10 @@ describe('FieldPathProvider (Wave 9a)', () => {
         req2Attempt1Gate.resolve(2)
 
         const res2 = await p2
-        assert.strictEqual(res2.status, 'complete')
-        assert.strictEqual(res2.producers.items.length, 1)
-        assert.strictEqual(res2.producers.items[0].uri, uriB)
+        assert.ok(res2.outcome === 'analyzed')
+        assert.deepStrictEqual(res2.coverageCauses, [])
+        assert.strictEqual(res2.producers.length, 1)
+        assert.strictEqual(res2.producers[0].uri, uriB)
 
         // Wait for request 1 to enter attempt 2, then bump pathEpoch to 3 so attempt 2 exhausts its budget.
         await req1EnteredAttempt2.promise

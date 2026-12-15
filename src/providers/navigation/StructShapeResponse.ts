@@ -3,9 +3,9 @@
 import type { Range } from 'vscode-languageserver'
 import type {
     StructShapeAnalysis,
-    StructShapeFieldNode,
     StructShapeSite,
-    StructShapeSiteContext
+    StructShapeSiteContext,
+    UnsupportedFieldAnalysis
 } from '../../indexing/FieldPathEngine'
 
 export interface StructShapeSiteReference {
@@ -13,13 +13,14 @@ export interface StructShapeSiteReference {
     readonly range: Range
 }
 
-export interface StructShapeWithStatusResult extends Omit<StructShapeAnalysis, 'fields'> {
+interface EncodedStructShape extends StructShapeAnalysis<StructShapeSiteReference> {
     readonly siteContexts: readonly StructShapeSiteContext[]
-    readonly fields: Readonly<Record<string, StructShapeFieldNode<StructShapeSiteReference>>>
 }
 
+export type StructShapeWithStatusResult = EncodedStructShape | UnsupportedFieldAnalysis
+
 /** Assign IDs in first-use order to the sites retained by a successful analysis attempt. */
-export function encodeStructShape (analysis: StructShapeAnalysis): StructShapeWithStatusResult {
+export function encodeStructShape (analysis: StructShapeAnalysis): EncodedStructShape {
     const siteContexts: StructShapeSiteContext[] = []
     const byExpression = new Map<string, Map<string, number>>()
 
@@ -49,7 +50,7 @@ export function encodeStructShape (analysis: StructShapeAnalysis): StructShapeWi
         return { contextId, range }
     }
 
-    function encodeFields (fields: StructShapeAnalysis['fields']): StructShapeWithStatusResult['fields'] {
+    function encodeFields (fields: StructShapeAnalysis['fields']): EncodedStructShape['fields'] {
         return Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, {
             ...field,
             producers: field.producers.map(reference),
