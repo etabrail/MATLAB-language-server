@@ -17,9 +17,9 @@ import { ExternalClassMetadataProvider, ExternalClassMetadataResult } from '../.
 import DocumentIndexer from '../../src/indexing/DocumentIndexer'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import Indexer, { IndexSingleResult } from '../../src/indexing/Indexer'
-import { buildDefinitionV6FromLegacyOutcome, buildFileNavigationEntity, NavigationEntityTableBuilder } from '../../src/indexing/MatlabDefinitionResolver'
+import { buildDefinitionV6FromLegacyOutcome, NavigationEntityTableBuilder } from '../../src/indexing/MatlabDefinitionResolver'
 import MatlabNavigationSession, { NavigationReadTracker } from '../../src/indexing/MatlabNavigationSession'
-import MatlabSymbolCatalog from '../../src/indexing/MatlabSymbolCatalog'
+import PhysicalFileAnalysis from '../../src/indexing/PhysicalFileAnalysis'
 import WorkspaceIndexer, { WorkspaceIndexState } from '../../src/indexing/WorkspaceIndexer'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../../src/lifecycle/ConfigurationManager'
 import { MatlabConnection } from '../../src/lifecycle/MatlabCommunicationManager'
@@ -429,6 +429,20 @@ function createHarness (
     }
 }
 
+function newTracker (h: SessionHarness): NavigationReadTracker {
+    const resolver = sinon.createStubInstance(PathResolver)
+    resolver.getCacheEpoch.returns(0)
+    const lifecycle = sinon.createStubInstance(MatlabLifecycleManager)
+    lifecycle.getEstablishedSessionRevision.returns(null)
+    return new NavigationReadTracker(h.fileInfoIndex, undefined, resolver, lifecycle, 0, 0, null)
+}
+
+function physicalFileFor (h: SessionHarness, uri: string): PhysicalFileAnalysis {
+    const entry = h.fileInfoIndex.getEntry(uri)
+    assert.ok(entry?.codeInfo != null && entry.normalizedSourceText != null)
+    return new PhysicalFileAnalysis(entry.codeInfo, entry.normalizedSourceText)
+}
+
 function sourceFor (h: SessionHarness, uri: string): NavigationSourceRecord {
     const key = canonicalFileKey(uri)
     const open = h.openDocs.get(key)
@@ -473,10 +487,12 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             const original = h.fileInfoIndex.getEntry(uri)
             assert.ok(original != null)
             const first = { ...original }
+            const firstFile = physicalFileFor(h, uri)
             h.seedClosed(uri, replacement)
             const current = h.fileInfoIndex.getEntry(uri)
             const tracker = sinon.createStubInstance(NavigationReadTracker)
             tracker.getEntry.returns(current).onFirstCall().returns(first)
+            tracker.getPhysicalFile.returns(physicalFileFor(h, uri)).onFirstCall().returns(firstFile)
             const loc = { uri, range: Range.create(0, 0, 0, 0) }
             const built = buildDefinitionV6FromLegacyOutcome({
                 status: 'resolved',
@@ -496,13 +512,31 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         h.seedClosed(uri, 'x=10000;')
         const current = h.fileInfoIndex.getEntry(uri)
         sinon.stub(h.fileInfoIndex, 'getEntryByCanonicalKey').returns(current).onFirstCall().returns(first)
-        const resolver = sinon.createStubInstance(PathResolver)
-        resolver.getCacheEpoch.returns(0)
-        const lifecycle = sinon.createStubInstance(MatlabLifecycleManager)
-        lifecycle.getEstablishedSessionRevision.returns(null)
-        const tracker = new NavigationReadTracker(h.fileInfoIndex, undefined, resolver, lifecycle, 0, 0, null)
+        const tracker = newTracker(h)
         assert.strictEqual(tracker.getEntry(uri)?.normalizedSourceText, 'x=1;')
         assert.strictEqual(tracker.checkConsistency().consistent, false)
+    })
+
+    it('shares physical analysis across aliases and detects replacement before the next attempt', () => {
+        const h = createHarness()
+        const uri = toCanonicalFileUri('file:///ws/script.m')
+        const alias = 'file:///ws/%73cript.m'
+
+        h.seedClosed(uri, '')
+        const tracker = newTracker(h)
+        const first = tracker.getPhysicalFile(uri)
+        assert.ok(first != null)
+        const repeated = tracker.getPhysicalFile(alias)
+        assert.strictEqual(repeated?.sourceIndex, first.sourceIndex)
+        assert.strictEqual(repeated?.symbols, first.symbols)
+        assert.strictEqual(repeated?.fileEntity, first.fileEntity)
+        assert.deepStrictEqual(first.fileEntity.range, Range.create(0, 0, 0, 0))
+        assert.strictEqual(tracker.checkConsistency().consistent, true)
+
+        h.seedClosed(uri, 'x=10000;\n')
+        assert.strictEqual(tracker.checkConsistency().consistent, false)
+        const current = newTracker(h).getPhysicalFile(uri)
+        assert.deepStrictEqual(current?.fileEntity.range, Range.create(0, 0, 0, 8))
     })
 
     it('rejects navigation entities and occurrences backed by another file', () => {
@@ -515,7 +549,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         const table = new NavigationEntityTableBuilder()
 
         assert.strictEqual(table.addSourceForUri(entry, wrongUri), null)
-        assert.strictEqual(table.addEntity(buildFileNavigationEntity(wrongUri, text), entry), null)
+        assert.strictEqual(table.addEntity({ ...physicalFileFor(h, sourceUri).fileEntity, uri: wrongUri }, entry), null)
         assert.deepStrictEqual(table.getMissingSourceUris(), [wrongUri])
         assert.deepStrictEqual(table.buildSources(), [])
         assert.deepStrictEqual(table.buildEntities(), [])
@@ -530,7 +564,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
 
         if (process.platform !== 'win32') {
             const table = new NavigationEntityTableBuilder()
-            assert.strictEqual(table.addEntity(buildFileNavigationEntity(alias, text), h.fileInfoIndex.getEntry(uri)), null)
+            assert.strictEqual(table.addEntity({ ...physicalFileFor(h, uri).fileEntity, uri: alias }, h.fileInfoIndex.getEntry(uri)), null)
             return
         }
 
@@ -558,13 +592,13 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         const first = sourceFor(h, uri)
         const table = new NavigationEntityTableBuilder()
 
-        const id = table.addEntity(buildFileNavigationEntity(uri, text), h.fileInfoIndex.getEntry(uri))
+        const id = table.addEntity(physicalFileFor(h, uri).fileEntity, h.fileInfoIndex.getEntry(uri))
         assert.ok(id != null)
         assert.deepStrictEqual(table.addSourceForUri(h.fileInfoIndex.getEntry(alias), alias), first)
         assert.deepStrictEqual(table.buildSources(), [first])
 
         h.seedOpen(uri, text, 1)
-        assert.strictEqual(table.addEntity(buildFileNavigationEntity(uri, text), h.fileInfoIndex.getEntry(uri)), null)
+        assert.strictEqual(table.addEntity(physicalFileFor(h, uri).fileEntity, h.fileInfoIndex.getEntry(uri)), null)
         assert.strictEqual(table.addSourceForUri(h.fileInfoIndex.getEntry(alias), alias), null)
         assert.deepStrictEqual(table.getMissingSourceUris(), [uri])
         assert.deepStrictEqual(table.buildSources(), [first])
@@ -1374,6 +1408,43 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         assert.strictEqual(secEnt.range.start.line, 2)
     })
 
+    it('selects the declared event by exact qualified name in matlab/referencesWithStatus', async () => {
+        const h = createHarness()
+        const uri = toCanonicalFileUri('file:///ws/Sensor.m')
+        const src = [
+            'classdef Sensor < handle',
+            '    events',
+            '        StateChanged',
+            '        DataReady',
+            '    end',
+            'end',
+            ''
+        ].join('\n')
+        const codeInfo = buildNavigationCodeInfo(src)
+        codeInfo.globalScope.classScope!.eventsBlocks.push({ name: 'events', range: [1, 4, 4, 7] })
+        h.seedClosed(uri, src, { codeInfo })
+        const source = sourceFor(h, uri)
+
+        const res = await h.session.resolveReferences({
+            target: {
+                kind: 'name',
+                source,
+                selector: { kind: 'qualifiedName', qualifiedPath: 'Sensor.DataReady', matchMode: 'exact' }
+            },
+            includeDeclaration: false,
+            includeImports: false
+        }, h.documentManager)
+
+        assert.ok('targetEntityId' in res && res.targetEntityId != null)
+        const event = res.entities.find(e => e.id === res.targetEntityId)
+        assert.ok(event?.entityKind === 'symbol')
+        assert.strictEqual(event.symbolKind, SymbolKind.Event)
+        assert.strictEqual(event.name, 'DataReady')
+        assert.strictEqual(event.qualifiedName, 'Sensor.DataReady')
+        assert.deepStrictEqual(event.selectionRange, Range.create(3, 8, 3, 17))
+        assert.deepStrictEqual(res.files, [{ revision: source, sites: [] }])
+    })
+
     it('classifies multiline function-scoped struct field writes as SymbolKind.Field bindings', async () => {
         const h = createHarness(true)
         const fnUri = toCanonicalFileUri('file:///ws/multiField.m')
@@ -1606,17 +1677,14 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             h.setResolveHook(null)
             let selAttempts = 0
             let injectedSelectionRace = false
-            const realCatalogBuild = MatlabSymbolCatalog.build.bind(MatlabSymbolCatalog)
-            sinon.stub(MatlabSymbolCatalog, 'build').callsFake(input => {
+            const select = h.session.selectNamedNavigationTarget.bind(h.session)
+            sinon.stub(h.session, 'selectNamedNavigationTarget').callsFake((uri, selector, entry, tracker) => {
                 if (!injectedSelectionRace) {
                     injectedSelectionRace = true
                     h.bumpMutationEpoch()
-                    return realCatalogBuild({
-                        ...input,
-                        eligibleKeys: new Set<string>()
-                    })
+                    return select(uri, { kind: 'namePath', segments: [{ name: 'missing' }], matchMode: 'exact' }, entry, tracker)
                 }
-                return realCatalogBuild(input)
+                return select(uri, selector, entry, tracker)
             })
             const namedRes = await h.session.resolveImplementationsV7(
                 {
@@ -2267,6 +2335,41 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             }
         }
 
+        for (const [ending, endLine, endCharacter] of [
+            ['', 0, 10],
+            ['\n', 0, 10],
+            ['\n\n', 1, 0]
+        ] as const) {
+            it('shares one script target with the correct UTF-16 range for ending ' + JSON.stringify(ending), async () => {
+                const h = createHarness(false, 'C:/fixture')
+                const setupUri = toCanonicalFileUri('C:/fixture/setup.m')
+                h.seedClosed(setupUri, "disp('\u{1F680}')" + ending)
+                h.pathMap.set('setup', setupUri)
+                const callerUri = toCanonicalFileUri('C:/fixture/caller.m')
+                const callerText = "run('setup.m')\nrun('setup.m')\n"
+                const codeInfo = buildNavigationCodeInfo(callerText)
+                codeInfo.globalScope.functionOrUnboundReferences = [makeRawIdentifier(0, 0, 'run'), makeRawIdentifier(1, 0, 'run')]
+                h.seedClosed(callerUri, callerText, { codeInfo })
+
+                const res = await h.session.resolveOutgoingCalls({
+                    target: { kind: 'script', source: sourceFor(h, callerUri) }
+                }, h.documentManager)
+
+                assertAnalyzedCalls(res)
+                const targets = res.entities.filter(e => e.uri === setupUri)
+                assert.strictEqual(targets.length, 1)
+                const [target] = targets
+                assert.strictEqual(target.entityKind, 'file')
+                assert.deepStrictEqual(target.range, Range.create(0, 0, endLine, endCharacter))
+                assert.deepStrictEqual(target.selectionRange, target.range)
+                assert.strictEqual(res.sites.length, 2)
+                for (const site of res.sites) {
+                    assert.ok(site.kind === 'resolved')
+                    assert.deepStrictEqual(site.edges.map(edge => edge.target), [{ kind: 'entity', entityId: target.id }])
+                }
+            })
+        }
+
         it('preserves mixed-use per-site edge kinds, excludes nested bodies, and memoizes PathResolver lookups', async () => {
             const h = createHarness(false)
             const helperText = 'function p = dbToPower(x)\np = 10 .^ (x ./ 10);\nend\n'
@@ -2380,26 +2483,32 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             )
 
             assertAnalyzedCalls(res)
-            assert.ok(res.sites.every(site => site.kind === 'resolved'))
             assert.strictEqual(res.callerKind, 'function')
             assert.strictEqual(res.prototypeId, undefined)
 
-            const localHelperEntity = res.entities.find(e => e.name === 'localHelper')
-            assert.ok(localHelperEntity != null)
-            const helperSites = res.sites.filter(
-                (s): s is Extract<typeof s, { kind: 'resolved' }> =>
-                    s.kind === 'resolved' &&
-                    s.edges.some(e => e.target.kind === 'entity' && e.target.entityId === localHelperEntity.id)
-            )
-            assert.deepStrictEqual(helperSites.map(s => [s.range.start.line, s.edges[0].edgeKind]), [
-                [3, 'direct_call'], [4, 'function_handle'], [6, 'direct_call']
+            const targetId = (uri: string, namePath: string, line: number): string => {
+                const entity = res.entities.find(e => e.uri === uri && e.namePath === namePath)
+                assert.ok(entity != null, namePath)
+                assert.strictEqual(entity.selectionRange.start.line, line)
+                return entity.id
+            }
+            const db = targetId(dbUri, 'dbToPower', 0)
+            const local = targetId(callerUri, 'localHelper', 11)
+            const nested = targetId(callerUri, 'mainFn/nestedHelper', 7)
+            assert.deepStrictEqual(res.sites.map(site => {
+                assert.ok(site.kind === 'resolved')
+                assert.strictEqual(site.edges.length, 1)
+                const { edgeKind, target } = site.edges[0]
+                assert.ok(target.kind === 'entity')
+                return [site.range.start.line, edgeKind, target.entityId]
+            }), [
+                [1, 'direct_call', db],
+                [2, 'direct_call', db],
+                [3, 'direct_call', local],
+                [4, 'function_handle', local],
+                [5, 'direct_call', nested],
+                [6, 'direct_call', local]
             ])
-
-            // Nested helper's `zeros` call must not leak into outer `mainFn`
-            const hasExternal = res.sites.some(
-                s => s.kind === 'resolved' && s.edges.some(e => e.target.kind === 'external')
-            )
-            assert.strictEqual(hasExternal, false)
 
             // Memoized PathResolver lookup for aa.dbToPower
             assert.strictEqual(h.getResolveCalls(), 1)

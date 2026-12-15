@@ -4,22 +4,13 @@ import { ErrorCodes, Location, Position, Range, ResponseError, SymbolKind } from
 import { buildCommittedSource, sameSourceRevision } from './CommittedSource'
 import {
     FileIndexEntry,
-    MatlabClassInfo,
     MatlabCodeInfo,
     MatlabFunctionScopeInfo,
     TrackedFileInfoView
 } from './FileInfoIndex'
 import { SourceIndex } from './MatlabSourceRecovery'
-import {
-    buildPhysicalFileSymbolTree,
-    computeContainerNameFromChain,
-    computeQualifiedSegmentsFromChain,
-    formatNamePathSegments,
-    formatQualifiedSegments,
-    parseMatlabPathContext,
-    PhysicalSymbolNode,
-    SymbolPathSegment
-} from './MatlabSymbolTree'
+import { parseMatlabPathContext } from './MatlabSymbolTree'
+import PhysicalFileAnalysis, { FlattenedPhysicalNode } from './PhysicalFileAnalysis'
 import {
     BindingNavigationEntity,
     DefinitionCandidateV6,
@@ -95,128 +86,6 @@ export function compareRanges (a: Range, b: Range): number {
         return startCmp
     }
     return comparePositions(a.end, b.end)
-}
-
-/**
- * Computes the full verified analysis-text range in UTF-16 LSP coordinates.
- * Matches MATLAB analysis line semantics (trailing empty line after a final `\n` is excluded).
- */
-export function computeFullAnalysisRange (normalizedSourceText: string): Range {
-    const lines = normalizedSourceText.split('\n')
-    if (lines.length > 1 && lines[lines.length - 1] === '') {
-        lines.pop()
-    }
-    const endLine = Math.max(0, lines.length - 1)
-    const endChar = lines[endLine]?.length ?? 0
-    return Range.create(0, 0, endLine, endChar)
-}
-
-interface FlattenedPhysicalNode {
-    readonly chain: readonly PhysicalSymbolNode[]
-    readonly leaf: PhysicalSymbolNode
-    readonly namePathSegments: readonly SymbolPathSegment[]
-    readonly namePath: string
-    readonly qualifiedName?: string
-    readonly containerName: string
-    readonly declarationRole: NavigationDeclarationRole
-    readonly linkedMethodKey?: string
-}
-
-function nodeToPathSegment (node: PhysicalSymbolNode): SymbolPathSegment {
-    return node.overloadIndex != null
-        ? { name: node.symbol.name, overloadIndex: node.overloadIndex }
-        : { name: node.symbol.name }
-}
-
-function computeDeclarationRoleForNode (
-    node: PhysicalSymbolNode,
-    codeInfo: MatlabCodeInfo,
-    isExternalClassMethodFile: boolean
-): { role: NavigationDeclarationRole, linkedMethodKey?: string } {
-    if (node.isPrototype) {
-        const classdef = codeInfo.globalScopeInfo.classScope?.classdefInfo
-        const classKey = classdef != null ? canonicalFileKey(classdef.parentScope.codeInfo.uri) : canonicalFileKey(codeInfo.uri)
-        return {
-            role: 'prototype',
-            linkedMethodKey: `${classKey}::${node.symbol.name}`
-        }
-    }
-    if (node.symbol.kind === SymbolKind.Method) {
-        const classInfo: MatlabClassInfo | undefined = codeInfo.globalScopeInfo.classScope ?? codeInfo.associatedClassInfo
-        const methodInfo = classInfo?.functionScopes.get(node.symbol.name)
-        const classdefUri = classInfo?.classdefInfo?.parentScope.codeInfo.uri
-        const linkedMethodKey = classdefUri != null ? `${canonicalFileKey(classdefUri)}::${node.symbol.name}` : undefined
-        if (isExternalClassMethodFile || methodInfo?.prototypeDeclaration != null) {
-            return {
-                role: 'implementation',
-                linkedMethodKey
-            }
-        }
-    }
-    return { role: 'definition' }
-}
-
-export function flattenPhysicalSymbolTree (
-    codeInfo: MatlabCodeInfo,
-    sourceIndex: SourceIndex | null
-): FlattenedPhysicalNode[] {
-    const uri = toCanonicalFileUri(codeInfo.uri)
-    const pathContext = parseMatlabPathContext(uri)
-    const isExternalClassMethodFile = pathContext.classFolder != null && !pathContext.isClassdefFile
-    const roots = buildPhysicalFileSymbolTree(codeInfo, sourceIndex)
-    const out: FlattenedPhysicalNode[] = []
-
-    const visit = (nodes: readonly PhysicalSymbolNode[], ancestors: readonly PhysicalSymbolNode[]): void => {
-        for (const node of nodes) {
-            const chain = [...ancestors, node]
-            const segments = chain.map(nodeToPathSegment)
-            const namePath = formatNamePathSegments(segments)
-            const structuredQual = computeQualifiedSegmentsFromChain(pathContext, chain)
-            const qualifiedName = structuredQual != null ? formatQualifiedSegments(structuredQual) : undefined
-            const containerName = computeContainerNameFromChain(pathContext, chain)
-            const { role, linkedMethodKey } = computeDeclarationRoleForNode(node, codeInfo, isExternalClassMethodFile)
-            out.push({
-                chain,
-                leaf: node,
-                namePathSegments: segments,
-                namePath,
-                qualifiedName,
-                containerName,
-                declarationRole: role,
-                linkedMethodKey
-            })
-            if (node.children.length > 0) {
-                visit(node.children, chain)
-            }
-        }
-    }
-
-    visit(roots, [])
-    return out
-}
-
-export function buildFileNavigationEntity (
-    uri: string,
-    normalizedSourceText: string
-): Omit<FileNavigationEntity, 'id'> {
-    const canonicalUri = toCanonicalFileUri(uri)
-    const pathContext = parseMatlabPathContext(canonicalUri)
-    const fullRange = computeFullAnalysisRange(normalizedSourceText)
-    const containerName = pathContext.isPrivate ? 'private' : pathContext.packageParts.join('.')
-    const qualifiedName = !pathContext.isPrivate && pathContext.packageParts.length > 0
-        ? `${pathContext.packageParts.join('.')}.${pathContext.fileStem}`
-        : undefined
-    return {
-        entityKind: 'file',
-        uri: canonicalUri,
-        name: pathContext.fileStem,
-        namePath: pathContext.fileStem,
-        containerName,
-        symbolKind: SymbolKind.File,
-        range: fullRange,
-        selectionRange: fullRange,
-        ...(qualifiedName != null ? { qualifiedName } : {})
-    }
 }
 
 export function buildEntityFromFlattenedNode (
@@ -411,33 +280,33 @@ function isScriptSentinelRange (range: Range): boolean {
         range.end.character === 0
 }
 
-export function materializeEntityForResolvedLocation (
+function materializeEntityForResolvedLocation (
     location: Location,
     entry: Readonly<FileIndexEntry>,
+    trackedView: TrackedFileInfoView,
     branchRank: number
 ): MaterializedNavigationEntitySpec | null {
     const source = buildCommittedSource(entry, canonicalFileKey(location.uri))
-    if (source == null || entry.codeInfo == null || entry.normalizedSourceText == null) {
-        return null
-    }
+    if (source == null) return null
     const canonicalUri = source.uri
-    const sourceIndex = new SourceIndex(entry.normalizedSourceText)
+    const file = trackedView.getPhysicalFile(canonicalUri)
+    if (file == null) return null
 
     // Script sentinel (0,0)-(0,0) -> explicit file entity with full verified analysis range
     if (isScriptSentinelRange(location.range)) {
-        const classScope = entry.codeInfo.globalScopeInfo.classScope
+        const classScope = file.codeInfo.globalScopeInfo.classScope
         const pathCtx = parseMatlabPathContext(canonicalUri)
-        const primaryFn = entry.codeInfo.globalScopeInfo.functionScopes.get(pathCtx.fileStem)
+        const primaryFn = file.codeInfo.globalScopeInfo.functionScopes.get(pathCtx.fileStem)
         if (classScope == null && primaryFn == null) {
             return {
                 source,
-                entity: buildFileNavigationEntity(canonicalUri, entry.normalizedSourceText),
+                entity: file.fileEntity,
                 branchRank
             }
         }
     }
 
-    const flattened = flattenPhysicalSymbolTree(entry.codeInfo, sourceIndex)
+    const flattened = file.symbols
 
     // 1. Match catalog symbol by exact selectionRange (ignoring explicit sections so declarations never bind to a section)
     const exactMatch = flattened.find(
@@ -470,7 +339,7 @@ export function materializeEntityForResolvedLocation (
     // 3. Otherwise this is a local-variable or struct-field write binding with exact identifier/component range
     return {
         source,
-        entity: buildBindingNavigationEntity(canonicalUri, location.range, entry.codeInfo, sourceIndex, flattened),
+        entity: buildBindingNavigationEntity(canonicalUri, location.range, file.codeInfo, file.sourceIndex, flattened),
         branchRank
     }
 }
@@ -481,27 +350,24 @@ export interface MaterializeExactSymbolOptions {
 }
 
 /**
- * Matches a concrete physical symbol declaration in `entry` by physical file, exact range,
+ * Matches a concrete physical symbol declaration in the pinned file by physical file, exact range,
  * and optional expected `SymbolKind`s without ever falling back to a synthetic variable/field
  * binding. Requires a unique match (returns `null` if unmatched or ambiguous).
  */
 export function materializeExactSymbolEntityForLocation (
     location: Location,
-    entry: Readonly<FileIndexEntry> | undefined,
+    file: PhysicalFileAnalysis | undefined,
     options: MaterializeExactSymbolOptions = {}
 ): Omit<SymbolNavigationEntity, 'id'> | Omit<SectionNavigationEntity, 'id'> | null {
-    if (entry == null || entry.status !== 'ok' || entry.codeInfo == null || entry.normalizedSourceText == null) {
-        return null
-    }
-    const canonicalUri = toCanonicalFileUri(entry.codeInfo.uri)
+    if (file == null) return null
+    const canonicalUri = toCanonicalFileUri(file.codeInfo.uri)
     if (canonicalFileKey(canonicalUri) !== canonicalFileKey(location.uri)) {
         return null
     }
 
     const allowSection = options.allowSection === true
     const expectedKinds = options.expectedKinds
-    const sourceIndex = new SourceIndex(entry.normalizedSourceText)
-    const flattened = flattenPhysicalSymbolTree(entry.codeInfo, sourceIndex).filter(f => {
+    const flattened = file.symbols.filter(f => {
         if (!allowSection && f.leaf.symbol.kind === SymbolKind.Module) {
             return false
         }
@@ -608,7 +474,7 @@ export class NavigationEntityTableBuilder {
             const uri = toCanonicalFileUri(location.uri)
             const entry = trackedView.getEntry(uri)
             const spec = entry != null
-                ? materializeEntityForResolvedLocation(location, entry, options.branchRanks?.[index] ?? 0)
+                ? materializeEntityForResolvedLocation(location, entry, trackedView, options.branchRanks?.[index] ?? 0)
                 : null
             const source = this.pinSource(uri, spec?.source ?? null)
             if (spec != null && source != null) {

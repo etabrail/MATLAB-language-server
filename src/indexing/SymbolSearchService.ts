@@ -13,7 +13,7 @@ import PathResolver from '../providers/navigation/PathResolver'
 import * as fs from 'fs/promises'
 import Indexer from './Indexer'
 import { isPositionWithinRange } from '../utils/PositionUtils'
-import { canonicalFileKey, normalizeMatlabSourceText } from '../utils/CanonicalUriUtils'
+import { canonicalFileKey } from '../utils/CanonicalUriUtils'
 import { areRangesEqual } from '../utils/RangeUtils'
 import {
     EMPTY_SCOPE_IMPORT_TABLE,
@@ -71,6 +71,21 @@ export interface RefsAndDefsResult {
     definitions: Location[]
 }
 
+function getScopeImportsForSearch (
+    sourceIndex: SourceIndex | null | undefined,
+    scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
+    parentImports?: ScopeImportTable
+): ScopeImportTable {
+    if (sourceIndex == null) {
+        return EMPTY_SCOPE_IMPORT_TABLE
+    }
+    if (!scope.functionOrUnboundReferences.has('import') && parentImports?.hasAnyImportOrAmbiguity !== true) {
+        return EMPTY_SCOPE_IMPORT_TABLE
+    }
+    const globalScope = getGlobalScope(scope)
+    return parseScopeImports(sourceIndex, scope, globalScope.codeInfo.conditionalBlocks, parentImports, globalScope.codeInfo.uri)
+}
+
 /**
  * Finds references of the identifier at a particular position in a document.
  *
@@ -93,44 +108,6 @@ export interface RefsAndDefsResult {
  * Finds local (file / @Class-scoped) references of the identifier at a particular position.
  * Used by file-local features (e.g. RenameSymbolProvider) that intentionally stay file/@Class-scoped.
  */
-function getSourceIndexForSearch (
-    uri: string,
-    fileInfoIndex: FileInfoIndex,
-    documentManager: TextDocuments<TextDocument>,
-    trackedView?: TrackedFileInfoView
-): SourceIndex | null {
-    if (trackedView != null) {
-        const committed = trackedView.getCommittedNormalizedSourceText(uri)
-        return committed != null ? new SourceIndex(committed) : null
-    }
-    const entry = fileInfoIndex.getEntry(uri)
-    if (entry?.normalizedSourceText != null) {
-        return new SourceIndex(entry.normalizedSourceText)
-    }
-    const targetKey = canonicalFileKey(uri)
-    const openDoc = documentManager.get(uri) ??
-        documentManager.all().find(doc => canonicalFileKey(doc.uri) === targetKey)
-    if (openDoc != null) {
-        return new SourceIndex(normalizeMatlabSourceText(openDoc.getText()))
-    }
-    return null
-}
-
-function getScopeImportsForSearch (
-    sourceIndex: SourceIndex | null | undefined,
-    scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
-    parentImports?: ScopeImportTable
-): ScopeImportTable {
-    if (sourceIndex == null) {
-        return EMPTY_SCOPE_IMPORT_TABLE
-    }
-    if (!scope.functionOrUnboundReferences.has('import') && parentImports?.hasAnyImportOrAmbiguity !== true) {
-        return EMPTY_SCOPE_IMPORT_TABLE
-    }
-    const globalScope = getGlobalScope(scope)
-    return parseScopeImports(sourceIndex, scope, globalScope.codeInfo.conditionalBlocks, parentImports, globalScope.codeInfo.uri)
-}
-
 export function findLocalReferences (
     uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>,
     requestType: RequestType
@@ -144,7 +121,7 @@ export function findLocalReferences (
     }
 
     const [scopedId, codeInfo] = refsParams
-    const sourceIndex = getSourceIndexForSearch(codeInfo.uri, fileInfoIndex, documentManager)
+    const sourceIndex = SourceIndex.forUri(codeInfo.uri, fileInfoIndex, documentManager)
 
     reportTelemetry(requestType)
     return findRefsOrDefs(scopedId, codeInfo, ResultType.References, sourceIndex)
@@ -200,7 +177,7 @@ export async function findDefinitions (
     }
 
     const [scopedId, codeInfo] = defsParams
-    const sourceIndex = getSourceIndexForSearch(codeInfo.uri, fileInfoIndex, documentManager, trackedView)
+    const sourceIndex = SourceIndex.forUri(codeInfo.uri, fileInfoIndex, documentManager, trackedView)
 
     reportTelemetry(requestType)
 
@@ -266,7 +243,7 @@ export function findLocalReferencesAndDefinitions (
     }
 
     const [scopedId, codeInfo] = refsAndDefsParams
-    const sourceIndex = getSourceIndexForSearch(codeInfo.uri, fileInfoIndex, documentManager, trackedView)
+    const sourceIndex = SourceIndex.forUri(codeInfo.uri, fileInfoIndex, documentManager, trackedView)
 
     reportTelemetry(requestType)
     return findRefsOrDefs(scopedId, codeInfo, ResultType.All, sourceIndex)
@@ -2208,7 +2185,7 @@ function getScopedIdAndCodeInfo (
         }
     }
 
-    const sourceIndex = getSourceIndexForSearch(codeInfo.uri, fileInfoIndex, documentManager, trackedView)
+    const sourceIndex = SourceIndex.forUri(codeInfo.uri, fileInfoIndex, documentManager, trackedView)
     const scopedId: ScopedReference | null = getIdentifierAtPosition(codeInfo, position, sourceIndex)
     if (scopedId == null) {
         if (requestType !== RequestType.DocumentHighlight) {

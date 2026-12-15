@@ -33,7 +33,6 @@ import {
     SourceIndex
 } from './MatlabSourceRecovery'
 import { parseArgumentsBlockTypes } from './DynamicDispatchAnalyzer'
-import { findOpenDocumentByUri } from './CrossFileReferenceEngine'
 import PathResolver, { PathResolutionResult } from '../providers/navigation/PathResolver'
 import {
     createFileExternalTarget,
@@ -45,7 +44,6 @@ import {
     canonicalFileKey,
     dirnameNormalizedPath,
     joinNormalizedPath,
-    normalizeMatlabSourceText,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../utils/CanonicalUriUtils'
@@ -398,30 +396,6 @@ export function extractSingleAssignmentConstructorExpr (
     }
 }
 
-export function getSourceIndexForEntry (
-    entry: Readonly<FileIndexEntry> | undefined,
-    documentManager?: TextDocuments<TextDocument>,
-    trackedView?: TrackedFileInfoView
-): SourceIndex | null {
-    if (trackedView != null && entry != null) {
-        const committedText = trackedView.getCommittedNormalizedSourceText(entry.uri)
-        return committedText != null ? new SourceIndex(committedText) : null
-    }
-    if (entry?.normalizedSourceText != null) {
-        return new SourceIndex(entry.normalizedSourceText)
-    }
-    if (trackedView?.strictCommittedSourceOnly === true) {
-        return null
-    }
-    if (entry != null && documentManager != null) {
-        const openDoc = findOpenDocumentByUri(documentManager, entry.uri)
-        if (openDoc != null) {
-            return new SourceIndex(normalizeMatlabSourceText(openDoc.getText()))
-        }
-    }
-    return null
-}
-
 async function isDirectoryPath (fsPath: string): Promise<boolean> {
     try {
         const stats = await fs.stat(fsPath)
@@ -546,7 +520,7 @@ export async function resolveClassByName (
                         codeInfo: ci,
                         classInfo: classScope,
                         classdefInfo,
-                        sourceIndex: getSourceIndexForEntry(entry, deps.documentManager, deps.trackedView)
+                        sourceIndex: SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
                     }
                 }
                 return { kind: 'not_found' }
@@ -574,7 +548,7 @@ export async function resolveClassByName (
                         codeInfo: ci,
                         classInfo: classScope,
                         classdefInfo,
-                        sourceIndex: getSourceIndexForEntry(entry, deps.documentManager, deps.trackedView)
+                        sourceIndex: SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
                     }
                 }
                 return { kind: 'not_found' }
@@ -710,7 +684,7 @@ export async function resolveStaticReceiverClass (
                 codeInfo: assocClassdef.parentScope.codeInfo,
                 classInfo: codeInfo.associatedClassInfo,
                 classdefInfo: assocClassdef,
-                sourceIndex: getSourceIndexForEntry(assocEntry, deps.documentManager, deps.trackedView)
+                sourceIndex: SourceIndex.forEntry(assocEntry, deps.documentManager, deps.trackedView)
             }
         }
 

@@ -35,8 +35,8 @@ import {
     isWorkspaceAnalysisSnapshotUnchanged
 } from './WorkspaceAnalysisSnapshot'
 import { WorkspaceIndexState } from './WorkspaceIndexer'
-import MatlabSymbolCatalog from './MatlabSymbolCatalog'
-import { SourceIndex } from './MatlabSourceRecovery'
+import { matchesNamedSelector } from './MatlabSymbolCatalog'
+import PhysicalFileAnalysis from './PhysicalFileAnalysis'
 import {
     analyzeOutgoingCalls,
     buildCallerQualifiedName,
@@ -49,10 +49,8 @@ import MatlabRunResolver, { isScriptEntry } from './MatlabRunResolver'
 import {
     buildDefinitionV6FromLegacyOutcome,
     buildEntityFromFlattenedNode,
-    buildFileNavigationEntity,
     comparePositions,
     compareRanges,
-    flattenPhysicalSymbolTree,
     materializeExactSymbolEntityForLocation,
     NavigationEntityTableBuilder,
     NavigationEntityWithoutId
@@ -113,6 +111,7 @@ export interface NavigationSessionDependencies extends DefinitionDependencies {
 }
 
 interface PinnedFileEntryState {
+    analysis?: PhysicalFileAnalysis
     readonly canonicalKey: string
     readonly uri: string
     readonly present: boolean
@@ -172,7 +171,6 @@ function areSortedArraysEqual (a: readonly string[], b: readonly string[]): bool
  * detecting any mutation or class semantic replacement of already-read dependencies.
  */
 export class NavigationReadTracker implements TrackedFileInfoView {
-    readonly strictCommittedSourceOnly = true
     private readonly pinnedByKey = new Map<string, PinnedFileEntryState>()
     private readonly pinnedClassFolders = new Map<string, { readonly folderUri: string, readonly memberKeys: readonly string[] }>()
     private invalidatedReason: string | null = null
@@ -288,11 +286,14 @@ export class NavigationReadTracker implements TrackedFileInfoView {
         return entry?.status === 'ok' ? entry.codeInfo : undefined
     }
 
-    getCommittedNormalizedSourceText (uri: string): string | undefined {
+    getPhysicalFile (uri: string): PhysicalFileAnalysis | undefined {
         const canonicalUri = toCanonicalFileUri(uri)
         const key = canonicalFileKey(canonicalUri)
         this.pinOrVerifyKey(key, canonicalUri)
-        return this.pinnedByKey.get(key)?.normalizedSourceText
+        const pinned = this.pinnedByKey.get(key)
+        if (pinned?.status !== 'ok' || pinned.codeInfo == null || pinned.normalizedSourceText == null) return undefined
+        pinned.analysis ??= new PhysicalFileAnalysis(pinned.codeInfo, pinned.normalizedSourceText)
+        return pinned.analysis
     }
 
     recordClassFolderDependency (classDefFolderUri: string): void {
@@ -917,9 +918,9 @@ export default class MatlabNavigationSession {
             )
         }
 
-        const fileKey = canonicalFileKey(canonicalUri)
-        const sourceRecord = buildCommittedSource(entry, fileKey)
-        if (sourceRecord == null) {
+        const file = tracker.getPhysicalFile(canonicalUri)
+        const sourceRecord = buildCommittedSource(entry, canonicalFileKey(canonicalUri))
+        if (file == null || sourceRecord == null) {
             throw createTargetSelectionError(
                 'target_incomplete',
                 `Cannot establish unique target in "${canonicalUri}": committed source evidence is unavailable.`,
@@ -927,38 +928,7 @@ export default class MatlabNavigationSession {
             )
         }
 
-        const catalog = MatlabSymbolCatalog.build({
-            eligibleKeys: new Set([fileKey]),
-            failedFiles: [],
-            skippedFiles: [],
-            fileInfoIndex: this.deps.fileInfoIndex,
-            trackedView: tracker
-        })
-
-        const queryRes = catalog.query({
-            scopeKind: 'file',
-            view: 'physical',
-            selector,
-            depth: 0
-        })
-
-        if (queryRes.status !== 'complete') {
-            const reason = queryRes.reason ?? 'File scope is incomplete for named target selection.'
-            const failedFiles = queryRes.failedFiles.length > 0
-                ? queryRes.failedFiles.map(u => ({ uri: u, reason }))
-                : [{ uri: canonicalUri, reason }]
-            throw createTargetSelectionError(
-                'target_incomplete',
-                `Cannot establish unique target in "${canonicalUri}": ${reason}`,
-                { failedFiles }
-            )
-        }
-
-        const byId = new Map(queryRes.symbols.map(s => [s.id, s]))
-        let matched = queryRes.matchedRootIds
-            .map(id => byId.get(id))
-            .filter((s): s is NonNullable<typeof s> => s != null)
-
+        let matched = file.symbols.filter(node => matchesNamedSelector(node, selector))
         if (matched.length === 0) {
             throw createTargetSelectionError(
                 'target_not_found',
@@ -972,51 +942,33 @@ export default class MatlabNavigationSession {
                 ...selector,
                 matchMode: 'exact'
             }
-            const exactRes = catalog.query({
-                scopeKind: 'file',
-                view: 'physical',
-                selector: exactSelector,
-                depth: 0
-            })
-            const exactById = new Map(exactRes.symbols.map(s => [s.id, s]))
-            const exactMatched = exactRes.matchedRootIds
-                .map(id => exactById.get(id))
-                .filter((s): s is NonNullable<typeof s> => s != null)
-            if (exactMatched.length === 1) {
-                matched = exactMatched
-            }
+            const exact = matched.filter(node => matchesNamedSelector(node, exactSelector))
+            if (exact.length === 1) matched = exact
         }
 
         if (matched.length > 1) {
+            matched.sort((a, b) => {
+                const order = comparePositions(a.leaf.symbol.range.start, b.leaf.symbol.range.start)
+                if (order !== 0) return order
+                if (a.namePath !== b.namePath) return a.namePath < b.namePath ? -1 : 1
+                return a.leaf.symbol.kind - b.leaf.symbol.kind
+            })
             throw createTargetSelectionError(
                 'target_ambiguous',
                 `Multiple symbols in "${canonicalUri}" match the requested selector.`,
                 {
                     candidates: matched.map(m => ({
                         label: m.qualifiedName ?? m.namePath,
-                        uri: m.uri
+                        uri: sourceRecord.uri
                     }))
                 }
             )
         }
 
         const selected = matched[0]
-        const sourceIndex = new SourceIndex(entry.normalizedSourceText)
-        const flattened = flattenPhysicalSymbolTree(entry.codeInfo, sourceIndex)
-        const flatMatch = flattened.find(
-            f => f.namePath === selected.namePath && areRangesEqual(f.leaf.symbol.selectionRange, selected.selectionRange)
-        )
-        if (flatMatch == null) {
-            throw createTargetSelectionError(
-                'target_incomplete',
-                `Selected symbol "${selected.namePath}" could not be aligned with committed physical tree in "${canonicalUri}".`,
-                { failedFiles: [{ uri: canonicalUri, reason: 'Physical symbol tree mismatch.' }] }
-            )
-        }
-
         return {
-            position: selected.selectionRange.start,
-            entity: buildEntityFromFlattenedNode(canonicalUri, flatMatch)
+            position: selected.leaf.symbol.selectionRange.start,
+            entity: buildEntityFromFlattenedNode(canonicalUri, selected)
         }
     }
 
@@ -1024,9 +976,10 @@ export default class MatlabNavigationSession {
     private preparePhysicalOwners (
         canonicalUri: string,
         entry: Readonly<FileIndexEntry>,
+        analysis: PhysicalFileAnalysis | undefined,
         table: NavigationEntityTableBuilder
     ): (range: Range) => ReferenceOwner | null {
-        if (entry.status !== 'ok' || entry.codeInfo == null || entry.normalizedSourceText == null) {
+        if (analysis == null) {
             return () => ({ kind: 'unresolved', reason: 'Committed source or AST unavailable for owner attribution.' })
         }
         const errorInfo = entry.errorInfo
@@ -1034,8 +987,8 @@ export default class MatlabNavigationSession {
             return () => ({ kind: 'unresolved', reason: `File has parse errors: ${errorInfo}` })
         }
 
-        const file = buildFileNavigationEntity(canonicalUri, entry.normalizedSourceText)
-        const flattened = flattenPhysicalSymbolTree(entry.codeInfo, new SourceIndex(entry.normalizedSourceText))
+        const file = analysis.fileEntity
+        const flattened = analysis.symbols
 
         // Resolve containment per site, but register each physical owner only once for this file.
         type OwnerNode = typeof flattened[number] | null
@@ -1312,7 +1265,7 @@ export default class MatlabNavigationSession {
             const group = groups.get(canonicalFileKey(revision.uri))
             if (group == null) continue
 
-            const resolveOwner = this.preparePhysicalOwners(revision.uri, group.entry, table)
+            const resolveOwner = this.preparePhysicalOwners(revision.uri, group.entry, tracker.getPhysicalFile(revision.uri), table)
             group.matches.sort((a, b) => {
                 const order = compareRanges(a.range, b.range)
                 if (order !== 0) return order
@@ -1549,7 +1502,7 @@ export default class MatlabNavigationSession {
             const declLoc = evalOutcome.target.declarationLocation
             const declUri = toCanonicalFileUri(declLoc.uri)
             const declEntry = tracker.getEntry(declUri)
-            const materializedTarget = materializeExactSymbolEntityForLocation(declLoc, declEntry, {
+            const materializedTarget = materializeExactSymbolEntityForLocation(declLoc, tracker.getPhysicalFile(declUri), {
                 expectedKinds: evalOutcome.target.expectedKinds
             })
             if (materializedTarget != null) {
@@ -1616,7 +1569,7 @@ export default class MatlabNavigationSession {
                 unverifiedImplementation = true
                 continue
             }
-            const entity = materializeExactSymbolEntityForLocation(site.location, siteEntry, {
+            const entity = materializeExactSymbolEntityForLocation(site.location, tracker.getPhysicalFile(siteUri), {
                 expectedKinds: site.expectedKinds,
                 allowSection: false
             })
@@ -1742,14 +1695,15 @@ export default class MatlabNavigationSession {
         const extraSyncedFolders = [...syncedClassFolders]
 
         if (params.target.kind === 'script') {
-            if (!isScriptEntry(pinnedEntry) || pinnedEntry.normalizedSourceText == null) {
+            const script = tracker.getPhysicalFile(canonicalUri)
+            if (!isScriptEntry(pinnedEntry) || script == null) {
                 return makeUnsupportedOutgoingResult(
                     `Target file "${canonicalUri}" is not a MATLAB script; select a named function, method, or constructor instead.`
                 )
             }
 
             physicalEntry = pinnedEntry
-            physicalEntity = buildFileNavigationEntity(canonicalUri, pinnedEntry.normalizedSourceText)
+            physicalEntity = script.fileEntity
         } else {
             const selected = this.selectNamedNavigationTarget(canonicalUri, params.target.selector, pinnedEntry, tracker)
 
@@ -1820,7 +1774,7 @@ export default class MatlabNavigationSession {
                         const concreteEntry = tracker.getEntry(concreteUri)
                         const concreteEntity = materializeExactSymbolEntityForLocation(
                             Location.create(concreteUri, concreteScope.declarationNameId.range),
-                            concreteEntry,
+                            tracker.getPhysicalFile(concreteUri),
                             {
                                 expectedKinds: new Set([SymbolKind.Function, SymbolKind.Method, SymbolKind.Constructor]),
                                 allowSection: false

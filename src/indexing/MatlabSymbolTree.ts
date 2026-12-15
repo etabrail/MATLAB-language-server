@@ -284,7 +284,7 @@ export function formatNamePathSegments (segments: readonly SymbolPathSegment[]):
     return segments.map(formatPathSegment).join('/')
 }
 
-function nodeToSegment (node: PhysicalSymbolNode): SymbolPathSegment {
+export function nodeToSegment (node: PhysicalSymbolNode): SymbolPathSegment {
     return node.overloadIndex != null
         ? { name: node.symbol.name, overloadIndex: node.overloadIndex }
         : { name: node.symbol.name }

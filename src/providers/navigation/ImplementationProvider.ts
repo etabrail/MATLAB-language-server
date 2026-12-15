@@ -73,7 +73,6 @@ import { ActionErrorConditions } from '../../logging/TelemetryUtils'
 import {
     canonicalFileKey,
     isPathWithinFolder,
-    normalizeMatlabSourceText,
     toCanonicalFileUri
 } from '../../utils/CanonicalUriUtils'
 import { isPositionWithinRange } from '../../utils/PositionUtils'
@@ -372,25 +371,6 @@ function getEnclosingFunctionScopeAt (
         }
     }
     return best
-}
-
-function getSourceIndexForCodeInfo (
-    codeInfo: MatlabCodeInfo,
-    deps: Pick<ImplementationDependencies, 'fileInfoIndex' | 'trackedView' | 'documentManager'>
-): SourceIndex | null {
-    if (deps.trackedView != null) {
-        const committed = deps.trackedView.getCommittedNormalizedSourceText(codeInfo.uri)
-        return committed != null ? new SourceIndex(committed) : null
-    }
-    const entry = deps.fileInfoIndex.getEntry(codeInfo.uri)
-    if (entry?.normalizedSourceText != null) {
-        return new SourceIndex(entry.normalizedSourceText)
-    }
-    const openDoc = findOpenDocumentByUri(deps.documentManager, codeInfo.uri)
-    if (openDoc != null) {
-        return new SourceIndex(normalizeMatlabSourceText(openDoc.getText()))
-    }
-    return null
 }
 
 async function resolveBaseClassRefTarget (
@@ -1653,7 +1633,7 @@ export async function evaluateImplementationsSingleAttempt (
         const ownerCodeInfo = ownerEntry?.status === 'ok' ? ownerEntry.codeInfo : undefined
         const ownerClassdef = ownerCodeInfo?.globalScopeInfo.classScope?.classdefInfo
         if (ownerCodeInfo != null && ownerClassdef != null) {
-            const ownerSource = getSourceIndexForCodeInfo(ownerCodeInfo, deps)
+            const ownerSource = SourceIndex.forUri(ownerCodeInfo.uri, deps.fileInfoIndex, deps.documentManager, deps.trackedView)
             const propAttrs = classifyPropertyAttributes(ownerSource, ownerClassdef, target.prop)
             if (propAttrs.isAbstract === false) {
                 const ownerQualName = formatQualifiedClassName(ownerCodeInfo, ownerClassdef)

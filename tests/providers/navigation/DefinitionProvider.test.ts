@@ -29,6 +29,7 @@ import PathSynchronizer from '../../../src/lifecycle/PathSynchronizer'
 import NotificationService from '../../../src/notifications/NotificationService'
 import DefinitionProvider from '../../../src/providers/navigation/DefinitionProvider'
 import { createFileExternalTarget } from '../../../src/providers/navigation/ExternalTarget'
+import { NavigationReadTracker } from '../../../src/indexing/MatlabNavigationSession'
 import { buildDefinitionV6FromLegacyOutcome } from '../../../src/indexing/MatlabDefinitionResolver'
 import PathResolver, { PathResolutionResult } from '../../../src/providers/navigation/PathResolver'
 import { RenameEnvironmentInfo, RenameEnvironmentProvider } from '../../../src/refactoring/MatlabRenameEnvironmentService'
@@ -3762,6 +3763,11 @@ describe('DefinitionProvider (Wave 7)', () => {
 
             const isInWs = (uri: string): boolean => uri === localUri || uri === missingLocalUri || uri.startsWith(wsRoot)
 
+            const tracker = new NavigationReadTracker(
+                fileInfoIndex, undefined, sinon.createStubInstance(PathResolver), sinon.createStubInstance(MatlabLifecycleManager),
+                0, 0, null
+            )
+
             // 1. Bare label + metadata candidate -> exact label record (no entities/sources) + full metadata target
             const bareAndMeta = buildDefinitionV6FromLegacyOutcome(
                 {
@@ -3777,7 +3783,7 @@ describe('DefinitionProvider (Wave 7)', () => {
                         }
                     ]
                 },
-                fileInfoIndex,
+                tracker,
                 isInWs
             )
             assert.ok('result' in bareAndMeta)
@@ -3806,7 +3812,7 @@ describe('DefinitionProvider (Wave 7)', () => {
                         { kind: 'label', label: 'pkgB.compute' }
                     ]
                 },
-                fileInfoIndex,
+                tracker,
                 isInWs
             )
             assert.ok('result' in withLocal)
@@ -3827,7 +3833,7 @@ describe('DefinitionProvider (Wave 7)', () => {
                         { kind: 'local', label: 'unindexedFn', uri: missingLocalUri, range: Range.create(0, 9, 0, 20) }
                     ]
                 },
-                fileInfoIndex,
+                tracker,
                 isInWs
             )
             assert.ok('missingSourceUris' in missingLocal)

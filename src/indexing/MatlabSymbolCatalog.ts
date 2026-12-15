@@ -2,7 +2,7 @@
 
 import { Range, SymbolInformation, SymbolKind } from 'vscode-languageserver'
 import { buildCommittedSource, matchesIndexedFile, SymbolSourceRecord } from './CommittedSource'
-import FileInfoIndex, { TrackedFileInfoView } from './FileInfoIndex'
+import FileInfoIndex from './FileInfoIndex'
 import { SourceIndex } from './MatlabSourceRecovery'
 import {
     buildPhysicalFileSymbolTree,
@@ -12,6 +12,7 @@ import {
     formatNamePathSegments,
     formatQualifiedSegments,
     MatlabPathContext,
+    nodeToSegment,
     parseMatlabPathContext,
     PhysicalSymbolNode,
     StructuredQualifiedSegments,
@@ -86,7 +87,6 @@ export interface BuildMatlabSymbolCatalogInput {
     readonly skippedFiles: readonly string[]
     readonly discoveryError?: string
     readonly fileInfoIndex: FileInfoIndex
-    readonly trackedView?: TrackedFileInfoView
 }
 
 export interface ExecuteSymbolCatalogQueryOptions {
@@ -332,6 +332,38 @@ function matchesQualifiedSelector (
     )
 }
 
+/** Apply the same structured selector to catalog records and physical declarations. */
+export function matchesNamedSelector (
+    rec: Pick<InternalCatalogRecord, 'namePathSegments' | 'structuredQualifiedSegments' | 'isPrivateFolder'>,
+    selector: Exclude<SymbolSelector, { kind: 'all' }>
+): boolean {
+    switch (selector.kind) {
+        case 'namePath':
+            return matchesNamePathSelector(rec.namePathSegments, selector.segments, selector.matchMode)
+        case 'qualifiedName': {
+            if (matchesQualifiedSelector(rec.structuredQualifiedSegments, selector)) {
+                return true
+            }
+            // Bare opaque dotted names (e.g. `get.Prop`) inside `private/` classes have no
+            // qualifiedSegments, so allow unanchored single-component matching against leaf name only.
+            if (
+                rec.structuredQualifiedSegments == null &&
+                rec.isPrivateFolder &&
+                !isAnchoredMode(selector.matchMode) &&
+                (selector.localSegments == null || selector.localSegments.length === 0) &&
+                rec.namePathSegments.length > 0
+            ) {
+                const leafSeg = rec.namePathSegments[rec.namePathSegments.length - 1]
+                const patternSeg: SymbolPathSegment = selector.overloadIndex != null
+                    ? { name: selector.qualifiedPath, overloadIndex: selector.overloadIndex }
+                    : { name: selector.qualifiedPath }
+                return segmentMatches(patternSeg, leafSeg, isSubstringMode(selector.matchMode))
+            }
+            return false
+        }
+    }
+}
+
 /**
  * Computed, snapshot-scoped MATLAB symbol catalog built over `FileInfoIndex` and
  * `MatlabSymbolTree`. Owns MATLAB qualification, logical `@Class` ownership,
@@ -370,9 +402,7 @@ export default class MatlabSymbolCatalog {
 
         const sortedKeys = Array.from(input.eligibleKeys).sort(compareStrings)
         for (const key of sortedKeys) {
-            const entry = input.trackedView != null
-                ? input.trackedView.getEntryByCanonicalKey(key)
-                : input.fileInfoIndex.getEntryByCanonicalKey(key)
+            const entry = input.fileInfoIndex.getEntryByCanonicalKey(key)
             if (entry == null || !matchesIndexedFile(entry, key)) {
                 failedSet.add(key.startsWith('file:') ? toCanonicalFileUri(key.slice(5)) : key)
                 continue
@@ -388,9 +418,7 @@ export default class MatlabSymbolCatalog {
                 continue
             }
 
-            const committedText = input.trackedView != null
-                ? input.trackedView.getCommittedNormalizedSourceText(entry.uri)
-                : entry.normalizedSourceText
+            const committedText = entry.normalizedSourceText
             const classdef = codeInfo.globalScopeInfo.classScope?.classdefInfo
             const needsSourceIndex =
                 classdef != null &&
@@ -414,11 +442,7 @@ export default class MatlabSymbolCatalog {
                 parentRecord: InternalCatalogRecord | undefined
             ): void => {
                 const chain = [...ancestors, node]
-                const namePathSegments: SymbolPathSegment[] = chain.map(n =>
-                    n.overloadIndex != null
-                        ? { name: n.symbol.name, overloadIndex: n.overloadIndex }
-                        : { name: n.symbol.name }
-                )
+                const namePathSegments = chain.map(nodeToSegment)
                 const namePath = formatNamePathSegments(namePathSegments)
                 const structuredQualifiedSegments = computeQualifiedSegmentsFromChain(ctx, chain)
                 const qualifiedName = structuredQualifiedSegments != null
@@ -593,7 +617,10 @@ export default class MatlabSymbolCatalog {
             if (includeSet != null && !includeSet.has(rec.kind)) {
                 continue
             }
-            if (!this.matchesSelector(rec, options.selector)) {
+            const matches = options.selector.kind === 'all'
+                ? options.selector.topLevelOnly !== true || rec.lexicalParentId == null
+                : matchesNamedSelector(rec, options.selector)
+            if (!matches) {
                 continue
             }
             matchedRootIds.push(rec.id)
@@ -725,35 +752,5 @@ export default class MatlabSymbolCatalog {
         return (view === 'logical' && rec.allLogicalMemberIds != null)
             ? rec.allLogicalMemberIds
             : rec.allLexicalChildIds
-    }
-
-    private matchesSelector (rec: InternalCatalogRecord, selector: SymbolSelector): boolean {
-        switch (selector.kind) {
-            case 'all':
-                return selector.topLevelOnly === true ? rec.lexicalParentId == null : true
-            case 'namePath':
-                return matchesNamePathSelector(rec.namePathSegments, selector.segments, selector.matchMode)
-            case 'qualifiedName': {
-                if (matchesQualifiedSelector(rec.structuredQualifiedSegments, selector)) {
-                    return true
-                }
-                // Bare opaque dotted names (e.g. `get.Prop`) inside `private/` classes have no
-                // qualifiedSegments, so allow unanchored single-component matching against leaf name only.
-                if (
-                    rec.structuredQualifiedSegments == null &&
-                    rec.isPrivateFolder &&
-                    !isAnchoredMode(selector.matchMode) &&
-                    (selector.localSegments == null || selector.localSegments.length === 0) &&
-                    rec.namePathSegments.length > 0
-                ) {
-                    const leafSeg = rec.namePathSegments[rec.namePathSegments.length - 1]
-                    const patternSeg: SymbolPathSegment = selector.overloadIndex != null
-                        ? { name: selector.qualifiedPath, overloadIndex: selector.overloadIndex }
-                        : { name: selector.qualifiedPath }
-                    return segmentMatches(patternSeg, leafSeg, isSubstringMode(selector.matchMode))
-                }
-                return false
-            }
-        }
     }
 }

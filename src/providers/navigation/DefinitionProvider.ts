@@ -68,7 +68,6 @@ import {
     getImportAmbiguityForAlias,
     getOwnOrInheritedVariableScope,
     getRootBodyAssignments,
-    getSourceIndexForEntry,
     hasNestedMutationOfVar,
     hasScopeDynamicTaint,
     resolveClassByName as resolveSharedClassByName,
@@ -1218,7 +1217,7 @@ class DefinitionProvider {
             )
         }
 
-        const sourceIndex = getSourceIndexForEntry(refreshedEntry, documentManager, trackedView)
+        const sourceIndex = SourceIndex.forEntry(refreshedEntry, documentManager, trackedView)
         let releaseMode: 'r2019b_plus' | 'pre_r2019b' | 'unknown' = 'unknown'
         if (this.deps.renameEnvProvider != null) {
             const envInfo = await this.deps.renameEnvProvider.getEnvironmentInfo()
@@ -1525,7 +1524,7 @@ class DefinitionProvider {
                 if (extOwnerClass != null && extOwnerClassdef != null) {
                     const extOwnerUri = extOwnerClassdef.parentScope.codeInfo.uri
                     const extOwnerEntry = readEntry(extOwnerUri)
-                    const extSourceIndex = getSourceIndexForEntry(extOwnerEntry, documentManager, trackedView)
+                    const extSourceIndex = SourceIndex.forEntry(extOwnerEntry, documentManager, trackedView)
                     const method = extOwnerClass.functionScopes.get(symbolName)
                     if (method != null && !method.isConstructor) {
                         const methodLoc = getPreferredMethodLocation(method)
@@ -2177,7 +2176,7 @@ class DefinitionProvider {
                             codeInfo: ownerClassdef.parentScope.codeInfo,
                             classInfo: ownerClassInfo,
                             classdefInfo: ownerClassdef,
-                            sourceIndex: getSourceIndexForEntry(ownerEntry, documentManager, trackedView)
+                            sourceIndex: SourceIndex.forEntry(ownerEntry, documentManager, trackedView)
                         }
                         const memberRes = await resolveMemberInClassHierarchy(ownerHandle, selectedName)
                         if (memberRes.kind === 'workspace') {

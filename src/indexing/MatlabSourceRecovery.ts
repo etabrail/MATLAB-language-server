@@ -1,8 +1,13 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { Position, Range } from 'vscode-languageserver'
+import { Position, Range, TextDocuments } from 'vscode-languageserver'
+import type { TextDocument } from 'vscode-languageserver-textdocument'
+import type FileInfoIndex from './FileInfoIndex'
+import { canonicalFileKey, normalizeMatlabSourceText } from '../utils/CanonicalUriUtils'
 import {
     ConditionalBlockInfo,
+    FileIndexEntry,
+    TrackedFileInfoView,
     FunctionParentScope,
     MatlabClassdefInfo,
     MatlabFunctionScopeInfo,
@@ -32,6 +37,38 @@ export class SourceIndex {
             }
         }
         this.lineStarts = starts
+    }
+
+    static forEntry (
+        entry: Readonly<FileIndexEntry> | undefined,
+        documents?: TextDocuments<TextDocument>,
+        trackedView?: TrackedFileInfoView
+    ): SourceIndex | null {
+        if (entry == null) return null
+        if (trackedView != null) return trackedView.getPhysicalFile(entry.uri)?.sourceIndex ?? null
+        return SourceIndex.untracked(entry.uri, entry.normalizedSourceText, documents)
+    }
+
+    static forUri (
+        uri: string,
+        fileInfoIndex: FileInfoIndex,
+        documents: TextDocuments<TextDocument>,
+        trackedView?: TrackedFileInfoView
+    ): SourceIndex | null {
+        if (trackedView != null) return trackedView.getPhysicalFile(uri)?.sourceIndex ?? null
+        return SourceIndex.untracked(uri, fileInfoIndex.getEntry(uri)?.normalizedSourceText, documents)
+    }
+
+    private static untracked (
+        uri: string,
+        text: string | undefined,
+        documents?: TextDocuments<TextDocument>
+    ): SourceIndex | null {
+        if (text != null) return new SourceIndex(text)
+        if (documents == null) return null
+        const key = canonicalFileKey(uri)
+        const doc = documents.get(uri) ?? documents.all().find(d => canonicalFileKey(d.uri) === key)
+        return doc != null ? new SourceIndex(normalizeMatlabSourceText(doc.getText())) : null
     }
 
     positionToOffset (pos: Position): number {

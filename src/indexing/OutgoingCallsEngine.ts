@@ -31,7 +31,6 @@ import {
     parseArgumentsBlockTypes
 } from './DynamicDispatchAnalyzer'
 import {
-    buildFileNavigationEntity,
     materializeExactSymbolEntityForLocation,
     NavigationEntityTableBuilder,
     NavigationEntityWithoutId
@@ -43,7 +42,6 @@ import MatlabRunResolver, {
 import OutgoingCallSites from './OutgoingCallSites'
 import {
     classifyMethodAttributes,
-    parseEventDeclarations,
     recoverDottedChainAt,
     skipHorizontalWhitespaceAndContinuations,
     SourceIndex
@@ -908,11 +906,8 @@ function extractArgumentsBlockCalls (
 interface ClassifiedWorkspaceTarget {
     readonly isCallable: boolean
     readonly uri: string
-    readonly name: string
     readonly qualifiedName: string
     readonly kind: OutgoingCallTargetKind
-    readonly range: Range
-    readonly selectionRange: Range
     readonly isVirtualEligible: boolean
 }
 
@@ -937,12 +932,6 @@ function isZeroEmptyRange (r: Range): boolean {
     return r.start.line === 0 && r.start.character === 0 && r.end.line === 0 && r.end.character === 0
 }
 
-function sourceIndexFromTrackedEntry (entry: Readonly<FileIndexEntry> | undefined): SourceIndex | null {
-    return entry != null && typeof entry.normalizedSourceText === 'string'
-        ? new SourceIndex(entry.normalizedSourceText)
-        : null
-}
-
 function classifyWorkspaceLocation (
     uri: string,
     selectionRange: Range,
@@ -957,32 +946,23 @@ function classifyWorkspaceLocation (
         return {
             isCallable: true,
             uri: canonicalUri,
-            name: fallbackStem,
             qualifiedName: fallbackStem,
             kind: 'unknown',
-            range: selectionRange,
-            selectionRange,
             isVirtualEligible: false
         }
     }
 
-    const sourceIndex = sourceIndexFromTrackedEntry(entry)
     const classScope = codeInfo.globalScopeInfo.classScope
     const classdefInfo = classScope?.classdefInfo
 
     // 0. Proven plain script target at file-level (0,0)-(0,0) checked BEFORE global variable defs
     //    so a variable assigned at column 0 (`x = 1;`) never shadows the script file itself.
     if (isScriptEntry(entry) && isZeroEmptyRange(selectionRange)) {
-        const endLine = sourceIndex != null ? Math.max(0, sourceIndex.lineStarts.length - 1) : 0
-        const fullRange = Range.create(0, 0, endLine, 0)
         return {
             isCallable: true,
             uri: canonicalUri,
-            name: fallbackStem,
             qualifiedName: buildQualifiedTopLevelName(codeInfo, fallbackStem),
             kind: 'script',
-            range: fullRange,
-            selectionRange: Range.create(0, 0, 0, 0),
             isVirtualEligible: false
         }
     }
@@ -993,11 +973,8 @@ function classifyWorkspaceLocation (
         return {
             isCallable: true,
             uri: canonicalUri,
-            name,
             qualifiedName: buildQualifiedTopLevelName(codeInfo, name),
             kind: 'class',
-            range: classdefInfo.range,
-            selectionRange: classdefInfo.declarationNameId.range,
             isVirtualEligible: false
         }
     }
@@ -1009,11 +986,8 @@ function classifyWorkspaceLocation (
                 return {
                     isCallable: false,
                     uri: canonicalUri,
-                    name: prop.name,
                     qualifiedName: `${buildQualifiedTopLevelName(codeInfo, classdefInfo.declarationNameId.name)}.${prop.name}`,
                     kind: 'unknown',
-                    range: prop.range,
-                    selectionRange: prop.range,
                     isVirtualEligible: false
                 }
             }
@@ -1023,26 +997,20 @@ function classifyWorkspaceLocation (
                 return {
                     isCallable: false,
                     uri: canonicalUri,
-                    name: enumMem.name,
                     qualifiedName: `${buildQualifiedTopLevelName(codeInfo, classdefInfo.declarationNameId.name)}.${enumMem.name}`,
                     kind: 'unknown',
-                    range: enumMem.range,
-                    selectionRange: enumMem.range,
                     isVirtualEligible: false
                 }
             }
         }
-        if (sourceIndex != null && classdefInfo.eventsBlocks.length > 0) {
-            for (const ev of parseEventDeclarations(sourceIndex, classdefInfo)) {
-                if (isPositionWithinRange(selectionRange.start, ev.range)) {
+        if (classdefInfo.eventsBlocks.length > 0) {
+            for (const { leaf: { symbol: ev } } of trackedView.getPhysicalFile(canonicalUri)?.symbols ?? []) {
+                if (ev.kind === SymbolKind.Event && isPositionWithinRange(selectionRange.start, ev.range)) {
                     return {
                         isCallable: false,
                         uri: canonicalUri,
-                        name: ev.name,
                         qualifiedName: `${buildQualifiedTopLevelName(codeInfo, classdefInfo.declarationNameId.name)}.${ev.name}`,
                         kind: 'unknown',
-                        range: ev.range,
-                        selectionRange: ev.range,
                         isVirtualEligible: false
                     }
                 }
@@ -1056,7 +1024,6 @@ function classifyWorkspaceLocation (
         parents: readonly MatlabFunctionScopeInfo[]
     ): ClassifiedWorkspaceTarget | null => {
         if (isPositionWithinRange(selectionRange.start, fnScope.declarationNameId.range)) {
-            const name = fnScope.declarationNameId.name
             const fnInfo = fnScope.functionInfo
             let kind: OutgoingCallTargetKind
             let isVirtualEligible = false
@@ -1068,8 +1035,7 @@ function classifyWorkspaceLocation (
                     const ownerClass: MatlabClassInfo | undefined = codeInfo.globalScopeInfo.classScope ?? codeInfo.associatedClassInfo
                     const ownerClassdef = ownerClass?.classdefInfo
                     const ownerUri = ownerClassdef?.parentScope.codeInfo.uri
-                    const ownerEntry = ownerUri != null ? trackedView.getEntry(ownerUri) : undefined
-                    const ownerSource = sourceIndexFromTrackedEntry(ownerEntry)
+                    const ownerSource = ownerUri != null ? trackedView.getPhysicalFile(ownerUri)?.sourceIndex ?? null : null
                     const sealedClass = ownerClassdef != null && isClassSealed(ownerClassdef, ownerSource)
                     let memberPos: Position | null = null
                     if (fnInfo.prototypeDeclaration != null) {
@@ -1095,11 +1061,8 @@ function classifyWorkspaceLocation (
             return {
                 isCallable: true,
                 uri: canonicalUri,
-                name,
                 qualifiedName: buildCallerQualifiedName(codeInfo, fnScope, parents),
                 kind,
-                range: fnScope.range,
-                selectionRange: fnScope.declarationNameId.range,
                 isVirtualEligible
             }
         }
@@ -1126,17 +1089,15 @@ function classifyWorkspaceLocation (
             if (proto != null && canonicalFileKey(proto.uri) === canonicalFileKey(canonicalUri) && isPositionWithinRange(selectionRange.start, proto.declarationNameId.range)) {
                 const name = proto.declarationNameId.name
                 const clsName = classdefInfo?.declarationNameId.name ?? fallbackStem
+                const sourceIndex = trackedView.getPhysicalFile(canonicalUri)?.sourceIndex ?? null
                 const attrs = classdefInfo != null ? classifyMethodAttributes(sourceIndex, classdefInfo, proto.range.start) : null
                 const isStatic = methodInfo.isStaticMethod || attrs?.isStatic === true
                 const sealedClass = classdefInfo != null && isClassSealed(classdefInfo, sourceIndex)
                 return {
                     isCallable: true,
                     uri: canonicalUri,
-                    name,
                     qualifiedName: `${buildQualifiedTopLevelName(codeInfo, clsName)}.${name}`,
                     kind: isStatic ? 'static_method' : 'method',
-                    range: proto.range,
-                    selectionRange: proto.declarationNameId.range,
                     isVirtualEligible: !isStatic && !sealedClass && attrs?.accessLevel !== 'private' && attrs?.isSealed !== true
                 }
             }
@@ -1159,11 +1120,8 @@ function classifyWorkspaceLocation (
                 return {
                     isCallable: false,
                     uri: canonicalUri,
-                    name: varName,
                     qualifiedName: varName,
                     kind: 'unknown',
-                    range: def.range,
-                    selectionRange: def.range,
                     isVirtualEligible: false
                 }
             }
@@ -1189,11 +1147,8 @@ function classifyWorkspaceLocation (
             return {
                 isCallable: false,
                 uri: canonicalUri,
-                name: fallbackStem,
                 qualifiedName: fallbackStem,
                 kind: 'unknown',
-                range: selectionRange,
-                selectionRange,
                 isVirtualEligible: false
             }
         }
@@ -1204,11 +1159,8 @@ function classifyWorkspaceLocation (
                 return {
                     isCallable: false,
                     uri: canonicalUri,
-                    name: fallbackStem,
                     qualifiedName: fallbackStem,
                     kind: 'unknown',
-                    range: selectionRange,
-                    selectionRange,
                     isVirtualEligible: false
                 }
             }
@@ -1218,11 +1170,8 @@ function classifyWorkspaceLocation (
     return {
         isCallable: true,
         uri: canonicalUri,
-        name: fallbackStem,
         qualifiedName: buildQualifiedTopLevelName(codeInfo, fallbackStem),
         kind: 'unknown',
-        range: selectionRange,
-        selectionRange,
         isVirtualEligible: false
     }
 }
@@ -1360,13 +1309,14 @@ export async function analyzeOutgoingCalls (
                 }
                 const candUri = toCanonicalFileUri(cand.uri)
                 const candEntry = trackedView.getEntry(candUri)
+                const file = trackedView.getPhysicalFile(candUri)
                 let spec: NavigationEntityWithoutId | null = null
-                if (candEntry != null && isScriptEntry(candEntry) && isZeroEmptyRange(cand.range) && candEntry.normalizedSourceText != null) {
-                    spec = buildFileNavigationEntity(candUri, candEntry.normalizedSourceText)
+                if (candEntry != null && isScriptEntry(candEntry) && isZeroEmptyRange(cand.range)) {
+                    spec = file?.fileEntity ?? null
                 } else {
                     const exact = materializeExactSymbolEntityForLocation(
                         Location.create(candUri, cand.range),
-                        candEntry,
+                        file,
                         { expectedKinds: CALLABLE_SYMBOL_KINDS, allowSection: false }
                     )
                     if (exact != null && exact.entityKind === 'symbol') {
@@ -1445,11 +1395,9 @@ export async function analyzeOutgoingCalls (
                 const targetEntry = trackedView.getEntry(classified.uri)
                 let spec: NavigationEntityWithoutId | null = null
                 if (classified.kind === 'script') {
-                    if (targetEntry != null && isScriptEntry(targetEntry) && targetEntry.normalizedSourceText != null) {
-                        spec = buildFileNavigationEntity(classified.uri, targetEntry.normalizedSourceText)
-                    }
+                    spec = trackedView.getPhysicalFile(classified.uri)?.fileEntity ?? null
                 } else if (classified.kind !== 'unknown') {
-                    const exact = materializeExactSymbolEntityForLocation(loc, targetEntry, {
+                    const exact = materializeExactSymbolEntityForLocation(loc, trackedView.getPhysicalFile(classified.uri), {
                         expectedKinds: CALLABLE_SYMBOL_KINDS,
                         allowSection: false
                     })
@@ -1639,9 +1587,9 @@ export async function analyzeOutgoingCalls (
         })
         if (runRes.status === 'local') {
             const targetEntry = trackedView.getEntry(runRes.uri)
-            if (targetEntry != null && isScriptEntry(targetEntry) && targetEntry.normalizedSourceText != null) {
-                const scriptSpec = buildFileNavigationEntity(runRes.uri, targetEntry.normalizedSourceText)
-                const entityId = registerEntity(scriptSpec, targetEntry)
+            const script = trackedView.getPhysicalFile(runRes.uri)
+            if (targetEntry != null && isScriptEntry(targetEntry) && script != null) {
+                const entityId = registerEntity(script.fileEntity, targetEntry)
                 if (entityId != null) {
                     sitesCollector.record({
                         range: runCall.range,

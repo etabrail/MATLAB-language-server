@@ -1,6 +1,7 @@
 // Copyright 2022 - 2026 The MathWorks, Inc.
 
 import { Range } from 'vscode-languageserver'
+import type PhysicalFileAnalysis from './PhysicalFileAnalysis'
 import Logger from '../logging/Logger'
 import {
     canonicalFileKey,
@@ -189,11 +190,10 @@ export interface FileIndexEntry {
  * resolvers) is pinned on first read and checked for consistency before returning.
  */
 export interface TrackedFileInfoView {
-    readonly strictCommittedSourceOnly: boolean
     getEntry: (uri: string) => Readonly<FileIndexEntry> | undefined
     getEntryByCanonicalKey: (canonicalKey: string) => Readonly<FileIndexEntry> | undefined
     getCodeInfo: (uri: string) => MatlabCodeInfo | undefined
-    getCommittedNormalizedSourceText: (uri: string) => string | undefined
+    getPhysicalFile: (uri: string) => PhysicalFileAnalysis | undefined
     recordClassFolderDependency: (classDefFolderUri: string) => void
     getClassFolderEntries: (classDefFolderUri: string) => ReadonlyArray<Readonly<FileIndexEntry>>
 }

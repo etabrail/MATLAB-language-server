@@ -28,7 +28,7 @@ import PathSynchronizer from '../lifecycle/PathSynchronizer'
 import MVM from '../mvm/impl/MVM'
 import parse from '../mvm/MdaParser'
 import Logger from '../logging/Logger'
-import { canonicalFileKey, normalizeMatlabSourceText, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
+import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
 
 export interface ExternalMethodMetadata {
     readonly name: string
@@ -429,32 +429,6 @@ export class MvmExternalClassMetadataProvider implements ExternalClassMetadataPr
 
         return result
     }
-}
-
-function getSourceIndexForEntry (
-    entry: Readonly<FileIndexEntry> | undefined,
-    documentManager: TextDocuments<TextDocument>,
-    trackedView?: TrackedFileInfoView
-): SourceIndex | null {
-    if (trackedView != null && entry != null) {
-        const committed = trackedView.getCommittedNormalizedSourceText(entry.uri)
-        return committed != null ? new SourceIndex(committed) : null
-    }
-    if (entry?.normalizedSourceText != null) {
-        return new SourceIndex(entry.normalizedSourceText)
-    }
-    if (trackedView?.strictCommittedSourceOnly === true) {
-        return null
-    }
-    if (entry != null) {
-        const targetKey = entry.canonicalKey
-        const openDoc = documentManager.get(entry.uri) ??
-            documentManager.all().find(d => canonicalFileKey(d.uri) === targetKey)
-        if (openDoc != null) {
-            return new SourceIndex(normalizeMatlabSourceText(openDoc.getText()))
-        }
-    }
-    return null
 }
 
 function evaluateWorkspaceSubclassEdgeLegality (
@@ -1121,7 +1095,7 @@ export async function buildClassHierarchyIndex (
             continue
         }
 
-        const sourceIndex = getSourceIndexForEntry(entry, deps.documentManager, deps.trackedView)
+        const sourceIndex = SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
         const attributes: ClassdefAttributes = sourceIndex != null
             ? parseClassdefAttributes(sourceIndex, classdefInfo.range)
             : {

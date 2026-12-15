@@ -40,7 +40,6 @@ import {
     canonicalFileKey,
     dirnameNormalizedPath,
     isInPrivateFolder,
-    normalizeMatlabSourceText,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../utils/CanonicalUriUtils'
@@ -404,30 +403,6 @@ function filterDeclarationsIfExcluded (
     return deduped.filter(loc => !excluded.has(getLocationDedupKey(loc)))
 }
 
-function getSourceIndexForEntry (
-    entry: Readonly<FileIndexEntry> | undefined,
-    documentManager?: TextDocuments<TextDocument>,
-    trackedView?: TrackedFileInfoView
-): SourceIndex | null {
-    if (trackedView != null && entry != null) {
-        const committed = trackedView.getCommittedNormalizedSourceText(entry.uri)
-        return committed != null ? new SourceIndex(committed) : null
-    }
-    if (entry?.normalizedSourceText != null) {
-        return new SourceIndex(entry.normalizedSourceText)
-    }
-    if (trackedView?.strictCommittedSourceOnly === true) {
-        return null
-    }
-    if (entry != null && documentManager != null) {
-        const openDoc = findOpenDocumentByUri(documentManager, entry.uri)
-        if (openDoc != null) {
-            return new SourceIndex(normalizeMatlabSourceText(openDoc.getText()))
-        }
-    }
-    return null
-}
-
 /**
  * Enumerates EVERY scope belonging strictly to `codeInfo.uri` (never double-visiting
  * supplementary `@Class` method files owned by other URIs) along with each scope's
@@ -734,7 +709,7 @@ function classifyMethodTarget (
     const classdefEntry = trackedView != null
         ? trackedView.getEntry(classdefCodeInfo.uri)
         : fileInfoIndex.getEntry(classdefCodeInfo.uri)
-    const classdefSourceIndex = getSourceIndexForEntry(classdefEntry, documentManager, trackedView)
+    const classdefSourceIndex = SourceIndex.forEntry(classdefEntry, documentManager, trackedView)
     const strictlyPrivateStatus = memberPosInClassdef != null
         ? classifyMethodStrictlyPrivateStatus(classdefSourceIndex, classdefInfo, memberPosInClassdef)
         : false
@@ -828,7 +803,7 @@ function classifyPropertyTarget (
     selectedDeclarationKind: SelectedDeclarationKind,
     trackedView?: TrackedFileInfoView
 ): TargetDescriptor {
-    const classdefSourceIndex = getSourceIndexForEntry(classdefEntry, documentManager, trackedView)
+    const classdefSourceIndex = SourceIndex.forEntry(classdefEntry, documentManager, trackedView)
     const { isConstant, isStrictlyPrivateAccess } = classifyPropertyAttributes(classdefSourceIndex, classdefInfo, prop)
     const classdefCodeInfo = classdefInfo.parentScope.codeInfo
     const declLoc = Location.create(classdefCodeInfo.uri, prop.range)
@@ -1556,7 +1531,7 @@ export function inspectTargetLocally (
         return { kind: 'none' }
     }
 
-    const sourceIndex = getSourceIndexForEntry(entry, documentManager, trackedView)
+    const sourceIndex = SourceIndex.forEntry(entry, documentManager, trackedView)
     const localRes = findLocalReferencesAndDefinitions(uri, position, fileInfoIndex, documentManager, requestType, trackedView)
     const localLocations = localRes.references
     const localDeclarations = localRes.definitions
@@ -3381,7 +3356,7 @@ function hasZeroDeclaredOutputsForStaticTarget (
     const defEntry = trackedView != null
         ? trackedView.getEntry(parent.codeInfo.uri)
         : fileInfoIndex.getEntry(parent.codeInfo.uri)
-    const defSource = getSourceIndexForEntry(defEntry, documentManager, trackedView)
+    const defSource = SourceIndex.forEntry(defEntry, documentManager, trackedView)
     if (defSource == null) {
         return false
     }
@@ -3716,7 +3691,7 @@ function collectCandidatesForFile (
         return { candidates, unresolved, ownedScopes: [], sourceIndex: null }
     }
 
-    const sourceIndex = getSourceIndexForEntry(entry, documentManager, trackedView)
+    const sourceIndex = SourceIndex.forEntry(entry, documentManager, trackedView)
     const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
     const fileKey = canonicalFileKey(codeInfo.uri)
 
@@ -5170,7 +5145,7 @@ async function verifyAndScanEntries (
             }
             continue
         }
-        const sourceIndex = getSourceIndexForEntry(entry, deps.documentManager, deps.trackedView)
+        const sourceIndex = SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
         const ownedScopes = collectOwnedScopes(entry.codeInfo, sourceIndex, deps.inheritNestedImports !== false)
         const fileFsPath = tryGetNormalizedFsPath(entry.uri) ?? ''
         const shadowedPathBuiltins = sourceIndex != null
@@ -5835,7 +5810,7 @@ function collectLocalFileDynamicDispatch (
         return { extraLocations, extraUnresolved, nonIdentifierMatches }
     }
 
-    const sourceIndex = getSourceIndexForEntry(entry, deps.documentManager, deps.trackedView)
+    const sourceIndex = SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
     const inheritNestedImports = deps.inheritNestedImports !== false
     const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
     const fileFsPath = tryGetNormalizedFsPath(entry.uri) ?? ''
@@ -5973,7 +5948,7 @@ function collectLocalFileDynamicDispatch (
             if (otherEntry == null || otherEntry.status !== 'ok' || otherEntry.codeInfo == null) {
                 continue
             }
-            const otherSource = getSourceIndexForEntry(otherEntry, deps.documentManager, deps.trackedView)
+            const otherSource = SourceIndex.forEntry(otherEntry, deps.documentManager, deps.trackedView)
             const otherScopes = collectOwnedScopes(otherEntry.codeInfo, otherSource, inheritNestedImports)
             const otherFsPath = tryGetNormalizedFsPath(otherEntry.uri) ?? ''
             const otherDynamic = analyzeFileDynamicDispatch(otherEntry.codeInfo, otherSource, otherFsPath, otherScopes)
@@ -6017,7 +5992,7 @@ function collectLocalClassDynamicDispatch (
         if (entry == null || codeInfo == null) {
             continue
         }
-        const sourceIndex = getSourceIndexForEntry(entry, deps.documentManager, deps.trackedView)
+        const sourceIndex = SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
         const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
         const fileFsPath = tryGetNormalizedFsPath(entry.uri) ?? ''
         const dynamic = analyzeFileDynamicDispatch(codeInfo, sourceIndex, fileFsPath, ownedScopes)
@@ -6326,7 +6301,7 @@ function collectUnresolvedPrivateHelperCandidates (
         if (codeInfo == null) {
             continue
         }
-        const sourceIndex = getSourceIndexForEntry(entry, documentManager, trackedView)
+        const sourceIndex = SourceIndex.forEntry(entry, documentManager, trackedView)
         const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
 
         for (const ctx of ownedScopes) {
