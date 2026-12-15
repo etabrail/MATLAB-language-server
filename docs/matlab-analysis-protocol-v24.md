@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v23
+# MATLAB Analysis Protocol v24
 
 ## Overview
 
@@ -8,13 +8,13 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 23
+      "version": 24
     }
   }
 }
 ```
 
-Serena and the server accept only the exact version 23 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
+Serena and the server accept only the exact version 24 object above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
 Install both repositories as a matched pair. The server provides no translation, aliases or downgrade path. Standard LSP rename is independent of custom mutation planning.
 
@@ -129,7 +129,7 @@ Every request below requires a `target` object. The table lists the only accepte
 | `matlab/resolveImplementations` | position, name | None |
 | `matlab/resolveOutgoingCalls` | name, script | None |
 | `matlab/fieldPathUsagesWithStatus` | position | None |
-| `matlab/structShapeWithStatus` | position | `maxDepth`, integer from 1 to 8. Serena supplies 4 by default. |
+| `matlab/structShapeWithStatus` | position | `maxDepth` is an integer from 1 to 8. Serena supplies 4 by default. `siteMode` must be `sampled` or `counts`. |
 | `matlab/planMutation` | position, name | `operation` and, for rename only, `newName` |
 
 The target has exactly one of these forms. Each `source` is an open or closed record as specified above.
@@ -158,12 +158,12 @@ Both methods require workspace indexing. They use the same source checks and a w
 Each response has one of two closed forms, selected by `outcome`.
 
 - `unsupported` has exactly `outcome`, a nonempty `reason`, `failedFiles` and `skippedFiles`. Serena uses the requested depth for an unsupported shape.
-- `analyzed` has `outcome`, `workspaceScope` set to `closed_world_indexed_workspace`, `query`, `sources`, `siteContexts`, `coverageCauses`, `unresolvedCandidateCount`, `unresolvedCandidates`, `failedFiles` and `skippedFiles`, plus the fields for the selected method below.
+- `analyzed` has `outcome`, `workspaceScope` set to `closed_world_indexed_workspace`, `query`, `sources`, `coverageCauses`, `unresolvedCandidateCount`, `unresolvedCandidates`, `failedFiles` and `skippedFiles`, plus the fields for the selected method below.
 
 | Method | Additional fields |
 | --- | --- |
-| `matlab/fieldPathUsagesWithStatus` | `producers`, `readers` and `existenceChecks` are arrays of confirmed occurrences. |
-| `matlab/structShapeWithStatus` | `maxDepth`, `truncatedByDepth` and `fields`. Each node retains its own `status`. |
+| `matlab/fieldPathUsagesWithStatus` | `siteContexts`, `producers`, `readers` and `existenceChecks`. Return all confirmed occurrences. |
+| `matlab/structShapeWithStatus` | `maxDepth`, `truncatedByDepth` and `fields`. Include `siteContexts` only for `sampled`. Each node has its own `status`. |
 
 Each cause has a distinct `kind` and a nonempty `affects` array of distinct categories. The union of those arrays determines all partial categories before project filtering. An empty union means complete coverage. Each unresolved example keeps its own `reason` and location.
 
@@ -208,7 +208,7 @@ Both methods return the same `query` structure. The only keys are `sourceId`, `r
 
 For example, a selection of `radio` in `cfg.radio.channel.gain` has root variable `cfg` and segments `["radio"]`. Selecting `gain` in `isfield(cfg.radio, 'gain')` gives root variable `cfg` and segments `["radio", "gain"]`. The range covers only `gain`. Serena joins the segments with dots for display. Detailed answers use `query.segments` for both methods.
 
-Both methods use two tables for each successful response. Build the tables after applying the sampling and field limits. IDs are zero-based integer indices local to the response. Reject unused or duplicate entries and out-of-range IDs.
+Each analyzed response includes a source table. Field usages and sampled shapes also include a site context table. Build the tables after applying the sampling and field limits. IDs are zero-based indices local to the response. Reject unused or duplicate entries and out-of-range IDs.
 
 - `sources` holds the committed revision of each reported file. The query must use `sourceId` 0. Other sources can be referenced in any order. Resolve each `sourceId` against this array, including IDs that occur only in omitted counts.
 - `siteContexts` holds the distinct contexts of confirmed occurrences. Use an empty array if there are no sites. Assign consecutive `contextId` values in first-use order. Reject out-of-order first references to contexts. Visit producers, readers and existence checks in order. For a shape, visit each field in returned order and process its sites before descending into its children.
@@ -224,7 +224,7 @@ Serena resolves the references before rendering. Its Python sites retain their f
 
 The keys of `fields` and `children` are field names. Join successive keys with dots to form a path relative to the selection. For example, when the selection is `cfg.radio`, a field `channel` with child `gain` gives the path `channel.gain`. The query prefix is `radio`.
 
-Each node requires `produced`, `consumed`, `hasExistenceCheck`, `status`, `producers`, `readers`, `existenceChecks` and `children`. Only the boolean `truncatedByDepth` and the array `omittedBySource` are optional. A leaf has an empty `children` object. Reject any extra keys in a shape response, query or node.
+Each node requires `produced`, `consumed`, `hasExistenceCheck`, `status` and `children`. The boolean `truncatedByDepth` and array `omittedBySource` are optional. The requested site mode determines the remaining keys at every level. A leaf has an empty `children` object. Reject extra keys in a shape response, query or node.
 
 #### Struct shape limits
 
@@ -232,11 +232,20 @@ Count all returned nodes recursively, including parent nodes. Reject a tree with
 
 #### Struct shape sites
 
-For each field, partition confirmed occurrences by role before project filtering. Rank unconditional sites first, then order by URI, start line, start character and syntax kind. Keep the first three producers, three readers and two existence checks, or all available occurrences if fewer. Each occurrence contributes either one sampled site or one omitted count.
+Serena requires `site_mode` on `get_struct_shape`. It sends exactly `target`, `maxDepth` and `siteMode` in one request. The server rejects a missing or invalid mode with `InvalidParams` before analysis. Serena decodes the response using the requested mode. The server does not echo the mode.
 
-Group the remaining occurrences by canonical file in `omittedBySource`. Omit this property when all occurrences fit in the samples. If present, it must be a nonempty array with one row per contributing file in canonical URI order. Each row has exactly `sourceId`, `producers`, `readers` and `existenceChecks`. Counts are nonnegative integers. At least one count in each row must be positive. A positive count requires a full sample for that role. A source can supply both sites and omitted counts.
+For each field, partition confirmed occurrences by role before project filtering. Each occurrence contributes either one sampled site or one count in `omittedBySource`.
 
-For example, if the selected file supplies three sampled reads and a helper supplies a fourth read, the field includes this omission.
+| `siteMode` | Confirmed sites | Counts per source |
+| --- | --- | --- |
+| `sampled` | Require a top-level `siteContexts` table. Every node must include the arrays `producers`, `readers` and `existenceChecks`, even when empty. | Count each occurrence beyond the sample limit. |
+| `counts` | Omit the top-level `siteContexts` table. Omit all three site arrays on every node. Skip ranking. | Count every occurrence. |
+
+In `sampled` mode, rank unconditional sites first. Then order by URI, start line, start character and syntax kind. Keep the first three producers, three readers and two existence checks, or all available occurrences if fewer. The limits for `counts` mode are zero. The mode does not change unresolved examples, coverage, source verification or tree limits.
+
+Group unsampled occurrences by canonical file in `omittedBySource`. Omit this property when there are no such occurrences. Otherwise return one row per contributing file in canonical URI order. Each row has exactly `sourceId`, `producers`, `readers` and `existenceChecks`. Counts are nonnegative integers. At least one count in each row must be positive. In `sampled` mode, a positive count requires a full sample for that role. A source can supply both sites and omitted counts.
+
+Suppose the selected file supplies three reads and a helper supplies a fourth. In `sampled` mode, the selected file supplies the three sampled reads. The field includes the following omission.
 
 ```json
 {
@@ -246,9 +255,22 @@ For example, if the selected file supplies three sampled reads and a helper supp
 }
 ```
 
-Add the raw sample length and the omitted counts for each role to obtain its total. Add excluded samples and excluded omitted counts once to obtain the filtered count. Verify each admitted revision, including a revision that occurs only in an omission row. Report dropped locations only for excluded samples. Excluded producers affect production coverage. Excluded readers and checks affect consumption coverage. Mark the affected nodes, their ancestors and overall coverage partial. In the example, excluding the helper makes consumption partial even if all three displayed reads are admitted.
+In `counts` mode, the same field reports both sources.
 
-Detailed shape answers number admitted contexts again in first-use order. `site_contexts` contains project-relative paths and the shared expression, scope, syntax kind, conditional flag and optional helper. Each displayed site has `context_id` and the zero-based start `line`. When `include_sites=True`, the detailed answer includes an empty `site_contexts` array if no sites remain. Answers with `include_sites=False` and reduced representations omit the table.
+```json
+{
+  "omittedBySource": [
+    {"sourceId": 0, "producers": 0, "readers": 3, "existenceChecks": 0},
+    {"sourceId": 1, "producers": 0, "readers": 1, "existenceChecks": 0}
+  ]
+}
+```
+
+Add the raw sample length and the unsampled counts for each role to obtain its total. Add excluded samples and excluded unsampled counts once to obtain `filtered_occurrence_count`. Verify each admitted revision once, including sources referenced only by counts. Only excluded locations that the server returned produce dropped-location diagnostics. These can include unresolved examples in either mode.
+
+Excluded producers affect production coverage. Excluded readers and checks affect consumption coverage. Mark the affected nodes, their ancestors and overall coverage partial. In this example both modes report four reads. Excluding the helper makes consumption partial and adds one filtered occurrence.
+
+Serena stores `site_mode` on the Python result. In `counts` mode, Python site lists are empty. In `sampled` mode, the result retains all admitted samples even if the answer limit hides them. A detailed sampled answer numbers admitted contexts in first-use order. `site_contexts` contains project-relative paths and the shared expression, scope, syntax kind, conditional flag and optional helper. Each displayed site has `context_id` and the zero-based start `line`. If no sites remain, return an empty table. Counts and reduced answers omit the table. Reducing the answer never triggers another request.
 
 #### Source revisions for field results
 
@@ -344,41 +366,21 @@ Before writing, Serena reserves the affected paths and rejects conflicts with op
 
 ## Paired Release Verification
 
-Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 23 in `tests/fixtures/matlab-source-revision-v23.json` and `tests/fixtures/matlab-navigation-v23.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
+Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate requires `protocolVersion` 24 in `tests/fixtures/matlab-source-revision-v24.json` and `tests/fixtures/matlab-navigation-v24.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 78 cases to pass with zero skips.
+The gate requires all 114 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
 
-1. Built-bundle stdio protocol handshake, routing, and teardown (`test_runtime_matlab_server_bundle_protocol_handshake_and_teardown`).
-2. Real TypeScript catalog producer to Python adapter consumer contract (`test_runtime_matlab_real_catalog_producer_through_python_adapter`).
-3. Real stdio transport attempt-budget enforcement for symbol queries (`test_runtime_matlab_query_symbols_attempt_budget`).
-4. Real stdio transport attempt-budget enforcement for field-path usages (`test_runtime_matlab_field_path_attempt_budget`).
-5. Real stdio transport attempt-budget enforcement for struct shape (`test_runtime_matlab_struct_shape_attempt_budget`).
-6. Real stdio declaration contract (`test_runtime_matlab_declaration_contract`).
-7. Real stdio referencing-symbols and physical-owner contract (`test_runtime_matlab_referencing_symbols_contract`).
-8. Real stdio bound navigation input-revision and stale-source rejection contract (`test_runtime_matlab_navigation_input_revision`).
-9. Real stdio navigation attempt-budget and consistency contract (`test_runtime_matlab_navigation_attempt_budget`).
-10. Real stdio authoritative implementation lookup contract (`test_runtime_matlab_implementations_contract`).
-11. Real stdio implementation consistency, race prevention, and attempt-budget contract (`test_runtime_matlab_implementations_consistency_and_attempt_budget`).
-12. Real stdio authoritative outgoing-calls contract (`test_runtime_matlab_outgoing_calls_contract`).
-13. Real stdio outgoing-calls consistency and attempt-budget contract (`test_runtime_matlab_outgoing_calls_consistency_and_attempt_budget`).
-14–23. Real stdio external-target provenance and workspace-precedence matrix (`test_runtime_matlab_external_target[{metadata,workspace_mex,builtin,external_mex,missing}-{on,off}]`).
-24. Named rename and source revision checks (`test_runtime_matlab_mutation_planning[rename]`).
-25. Safe delete and source revision checks (`test_runtime_matlab_mutation_planning[safeDelete]`).
-26. Field usage target replacement (`test_runtime_matlab_field_path_target_revision`).
-27. Struct shape target replacement (`test_runtime_matlab_struct_shape_target_revision`).
-28-31. Close and reopen during path synchronization (`test_runtime_matlab_target_lifecycle` for definition, references, implementations and outgoing calls).
-32. A field usage result identifies the analyzed revision of each file (`test_runtime_matlab_field_result_revision[field_path]`).
-33. A struct shape result identifies the analyzed revision of each file (`test_runtime_matlab_field_result_revision[struct_shape]`).
-34. Snippets use the verified field result even if the file changes before rendering (`test_runtime_matlab_verified_field_snippets`).
-35. The client rejects duplicate file identities for either symbol order, even for metadata-only queries (`test_symbol_query_rejects_duplicate_file_identities`).
-36. A symbol body requires the exact admitted URI and revision (`test_symbol_body_requires_exact_admitted_revision`).
-37. Grouped reference sites retain physical owners, snippet order and kind filters (`test_runtime_matlab_reference_files`).
-38-43. Struct shape coverage checks the unresolved candidate count at 39, 40, 41 and 80 candidates and the field limit at 500 and 501 nodes (`test_runtime_matlab_struct_shape_coverage`).
-44-49. Struct shape sites retain exact UTF-16 ranges at the 500-field limit and when one field is omitted. Detailed answers retain 420 distinct assignments at the default character limit and 500 at a larger limit. A filtered helper leaves only admitted contexts. A nested selection preserves its prefix, relative field paths and recursive count (`test_runtime_matlab_struct_shape_sites`).
-50-57. Field usage and struct shape distinguish an excluded dynamic candidate from an excluded known reader. Each method preserves partial workspace discovery and unavailable release information at the tested answer limits (`test_runtime_matlab_field_coverage`).
-58-61. Field usage coverage at 39, 40, 41 and 80 candidates preserves confirmed sites and accounts for a dynamic existence check outside the sample (`test_runtime_matlab_field_path_coverage`).
-
-62-75. Struct reads and existence checks cover excluded helpers before and beyond the sample limit, admitted helpers, multiple excluded occurrences and helpers that contribute both sampled and omitted occurrences (`test_runtime_matlab_struct_shape_counts`).
-76-78. A fourth producer, a nested field and a changed source referenced only by counts verify production coverage, ancestor status and source freshness (`test_runtime_matlab_struct_shape_counts`).
+| Cases | Checks |
+| ---: | --- |
+| 1-6 | Built bundle handshake, catalog integration and attempt limits for symbol, field and shape queries |
+| 7-14 | Declaration, references, bound navigation, implementations and outgoing calls |
+| 15-26 | External targets with indexing enabled and disabled, rename and safe delete |
+| 27-35 | Source identity, symbol body revisions, target replacement and document lifecycle |
+| 36-40 | Result revisions, verified snippets and grouped references |
+| 41-56 | Field and shape coverage at 39, 40, 41 and 80 unresolved candidates and shape limits at 500 and 501 fields |
+| 57-68 | Wide constructors, distinct assignments, nested selection, excluded helpers and mode-specific response keys |
+| 69-96 | Readers and existence checks from admitted and excluded helpers within and beyond sample limits |
+| 97-102 | Producers, ancestor coverage and changed sources referenced only by counts |
+| 103-114 | Known and unresolved helper reads with incomplete workspace discovery or unavailable release information |
 
 Release or roll back the two builds together. There is no compatibility mode.

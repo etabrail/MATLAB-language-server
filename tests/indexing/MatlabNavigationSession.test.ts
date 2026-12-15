@@ -950,12 +950,12 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
     })
 
     it('N22: preserves exact hashes and UTF-16 coordinates for BOM, CRLF, bare CR, and astral/non-BMP vectors', async () => {
-        const vecPath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v23.json')
+        const vecPath = path.resolve(__dirname, '../fixtures/matlab-source-revision-v24.json')
         const vecData = JSON.parse(fs.readFileSync(vecPath, 'utf8')) as {
             protocolVersion: number
             vectors: Record<string, { rawBytesBase64?: string, rawByteSha256?: string, text?: string, textUtf8Sha256?: string }>
         }
-        assert.strictEqual(vecData.protocolVersion, 23)
+        assert.strictEqual(vecData.protocolVersion, 24)
 
         const h = createHarness(true)
         const callerUri = toCanonicalFileUri('file:///ws/caller.m')
@@ -2950,7 +2950,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     }
                 }
             }
-            assert.strictEqual(fixture.protocolVersion, 23)
+            assert.strictEqual(fixture.protocolVersion, 24)
             const { outgoing_scripts: scripts, outgoing_sites: sites, outgoing_races: races } = fixture.fixtures
 
             // 1. Shared outgoing_scripts (first_column + bare_name)

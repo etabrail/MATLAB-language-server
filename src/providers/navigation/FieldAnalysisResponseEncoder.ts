@@ -14,6 +14,7 @@ import type {
     SelectedField,
     StructShapeAnalysis,
     StructShapeFieldNode,
+    StructShapeSites,
     UnsupportedFieldAnalysis
 } from '../../indexing/FieldPathEngine'
 import { canonicalFileKey } from '../../utils/CanonicalUriUtils'
@@ -37,23 +38,30 @@ interface FieldResponse<D> extends FieldCoverageResult<D> {
     readonly workspaceScope: 'closed_world_indexed_workspace'
     readonly query: FieldSelection
     readonly sources: readonly SymbolSourceRecord[]
-    readonly siteContexts: readonly FieldSiteContext[]
     readonly unresolvedCandidates: ReadonlyArray<SourceReference<FieldPathUnresolvedCandidate>>
     readonly failedFiles: readonly string[]
     readonly skippedFiles: readonly string[]
 }
 
 interface EncodedUsages extends FieldResponse<UsageDimension> {
+    readonly siteContexts: readonly FieldSiteContext[]
     readonly producers: readonly FieldUsageSite[]
     readonly readers: readonly FieldUsageSite[]
     readonly existenceChecks: readonly FieldUsageSite[]
 }
 
-interface EncodedShape extends FieldResponse<ShapeDimension> {
+type EncodedFields<TSites> = Readonly<Record<string, StructShapeFieldNode<TSites, SourceReference<FieldSourceCounts>>>>
+type NoSamples = { readonly [K in keyof StructShapeSites<never>]?: never }
+
+interface ShapeResponse extends FieldResponse<ShapeDimension> {
     readonly maxDepth: number
     readonly truncatedByDepth: boolean
-    readonly fields: Readonly<Record<string, StructShapeFieldNode<FieldSite, SourceReference<FieldSourceCounts>>>>
 }
+
+type EncodedShape = ShapeResponse & (
+    | { readonly fields: EncodedFields<NoSamples> }
+    | { readonly fields: EncodedFields<StructShapeSites<FieldSite>>, readonly siteContexts: readonly FieldSiteContext[] }
+)
 
 export type FieldPathUsagesWithStatusResult = EncodedUsages | UnsupportedFieldAnalysis
 export type StructShapeWithStatusResult = EncodedShape | UnsupportedFieldAnalysis
@@ -73,6 +81,7 @@ export class FieldAnalysisResponseEncoder<D> {
     static usages (analysis: FieldPathUsageAnalysis): EncodedUsages {
         const encoder = new FieldAnalysisResponseEncoder(analysis)
         return encoder.finish({
+            siteContexts: encoder.siteContexts,
             producers: analysis.producers.map(item => encoder.usage(item)),
             readers: analysis.readers.map(item => encoder.usage(item)),
             existenceChecks: analysis.existenceChecks.map(item => encoder.usage(item))
@@ -81,10 +90,23 @@ export class FieldAnalysisResponseEncoder<D> {
 
     static shape (analysis: StructShapeAnalysis): EncodedShape {
         const encoder = new FieldAnalysisResponseEncoder(analysis)
+        const { maxDepth, truncatedByDepth, fields } = analysis
+        if (analysis.siteMode === 'counts') {
+            return encoder.finish({
+                maxDepth,
+                truncatedByDepth,
+                fields: encoder.fields<NoSamples>(fields, () => ({}))
+            })
+        }
         return encoder.finish({
-            maxDepth: analysis.maxDepth,
-            truncatedByDepth: analysis.truncatedByDepth,
-            fields: encoder.fields(analysis.fields)
+            maxDepth,
+            truncatedByDepth,
+            siteContexts: encoder.siteContexts,
+            fields: encoder.fields(fields, sites => ({
+                producers: sites.producers.map(item => encoder.site(item)),
+                readers: sites.readers.map(item => encoder.site(item)),
+                existenceChecks: sites.existenceChecks.map(item => encoder.site(item))
+            }))
         })
     }
 
@@ -135,16 +157,17 @@ export class FieldAnalysisResponseEncoder<D> {
         return { ...this.site(item), matchRole, ...(originLabel != null ? { originLabel } : {}) }
     }
 
-    private fields (fields: StructShapeAnalysis['fields']): EncodedShape['fields'] {
+    private fields<TSites> (
+        fields: StructShapeAnalysis['fields'],
+        encodeSites: (sites: StructShapeSites<FieldOccurrence>) => TSites
+    ): EncodedFields<TSites> {
         return Object.fromEntries(Object.entries(fields).map(([key, field]) => {
             const { omittedBySource, producers, readers, existenceChecks, children, ...metadata } = field
             return [key, {
                 ...metadata,
-                producers: producers.map(item => this.site(item)),
-                readers: readers.map(item => this.site(item)),
-                existenceChecks: existenceChecks.map(item => this.site(item)),
+                ...encodeSites({ producers, readers, existenceChecks }),
                 ...(omittedBySource != null ? { omittedBySource: omittedBySource.map(row => this.locate(row)) } : {}),
-                children: this.fields(children)
+                children: this.fields(children, encodeSites)
             }]
         }))
     }
@@ -156,7 +179,6 @@ export class FieldAnalysisResponseEncoder<D> {
             workspaceScope: 'closed_world_indexed_workspace',
             query: this.query,
             sources: this.sources,
-            siteContexts: this.siteContexts,
             coverageCauses,
             unresolvedCandidateCount,
             unresolvedCandidates: unresolvedCandidates.map(item => this.locate(item)),

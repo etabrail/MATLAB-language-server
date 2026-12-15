@@ -30,7 +30,7 @@ export function sha256Hex (input: string | Buffer): string {
 }
 
 export function loadNavigationFixture (): Record<string, unknown> {
-    const fixturePath = path.resolve(__dirname, '../fixtures/matlab-navigation-v23.json')
+    const fixturePath = path.resolve(__dirname, '../fixtures/matlab-navigation-v24.json')
     return JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as Record<string, unknown>
 }
 

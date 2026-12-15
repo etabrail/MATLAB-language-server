@@ -113,23 +113,31 @@ interface ShapeCounts {
 
 export type FieldSourceCounts = Readonly<ShapeCounts>
 
-export interface StructShapeFieldNode<TSite, TCounts> {
+export type StructShapeSiteMode = 'sampled' | 'counts'
+
+export interface StructShapeSites<TSite> {
+    readonly producers: readonly TSite[]
+    readonly readers: readonly TSite[]
+    readonly existenceChecks: readonly TSite[]
+}
+
+export type StructShapeFieldNode<TSites, TCounts> = TSites & {
     readonly produced: StructFieldPresence
     readonly consumed: StructFieldConsumption
     readonly hasExistenceCheck: boolean
     readonly status: 'complete' | 'partial'
     readonly truncatedByDepth?: boolean
     readonly omittedBySource?: readonly TCounts[]
-    readonly producers: readonly TSite[]
-    readonly readers: readonly TSite[]
-    readonly existenceChecks: readonly TSite[]
-    readonly children: Readonly<Record<string, StructShapeFieldNode<TSite, TCounts>>>
+    readonly children: Readonly<Record<string, StructShapeFieldNode<TSites, TCounts>>>
 }
+
+type AnalyzedShapeNode = StructShapeFieldNode<StructShapeSites<FieldOccurrence>, FieldSourceCounts>
 
 export interface StructShapeAnalysis extends FieldAnalysis<ShapeDimension> {
     readonly maxDepth: number
+    readonly siteMode: StructShapeSiteMode
     readonly truncatedByDepth: boolean
-    readonly fields: Readonly<Record<string, StructShapeFieldNode<FieldOccurrence, FieldSourceCounts>>>
+    readonly fields: Readonly<Record<string, AnalyzedShapeNode>>
 }
 
 export interface FieldPathEngineDependencies {
@@ -1730,6 +1738,7 @@ export interface FindFieldPathUsagesOptions extends WorkspaceCoverage {
 
 export interface DescribeStructShapeOptions extends FindFieldPathUsagesOptions {
     readonly maxDepth: number
+    readonly siteMode: StructShapeSiteMode
 }
 
 interface WorkspaceFieldGraphBuildResult {
@@ -7533,18 +7542,22 @@ function compareShapeSites (a: FieldOccurrence, b: FieldOccurrence): number {
     return a.syntaxKind.localeCompare(b.syntaxKind)
 }
 
+const NO_SHAPE_SITES: readonly FieldOccurrence[] = []
+
 /** Each occurrence contributes either a site or one count for its source. */
 function partitionShapeSites (
+    siteMode: StructShapeSiteMode,
     producers: readonly FieldOccurrence[],
     readers: readonly FieldOccurrence[],
     existenceChecks: readonly FieldOccurrence[]
-): Pick<StructShapeFieldNode<FieldOccurrence, FieldSourceCounts>, 'producers' | 'readers' | 'existenceChecks' | 'omittedBySource'> {
+): Pick<AnalyzedShapeNode, 'producers' | 'readers' | 'existenceChecks' | 'omittedBySource'> {
     const omitted = new Map<string, ShapeCounts>()
     const groups = { producers, readers, existenceChecks }
-    const sample = (role: keyof typeof groups, cap: number): FieldOccurrence[] => {
-        const ranked = [...groups[role]].sort(compareShapeSites)
-        for (let i = cap; i < ranked.length; i++) {
-            const { uri } = ranked[i]
+    const sample = (role: keyof typeof groups, limit: number): readonly FieldOccurrence[] => {
+        const cap = siteMode === 'sampled' ? limit : 0
+        const sites = cap === 0 ? groups[role] : [...groups[role]].sort(compareShapeSites)
+        for (let i = cap; i < sites.length; i++) {
+            const { uri } = sites[i]
             const key = canonicalFileKey(uri)
             let row = omitted.get(key)
             if (row == null) {
@@ -7553,7 +7566,7 @@ function partitionShapeSites (
             }
             row[role]++
         }
-        return ranked.slice(0, cap)
+        return cap === 0 ? NO_SHAPE_SITES : sites.slice(0, cap)
     }
     const sites = {
         producers: sample('producers', 3),
@@ -7572,11 +7585,10 @@ export async function describeStructShape (
         position,
         workspaceDiscoveryIncomplete,
         missingReleaseEnv,
-        deps
+        deps,
+        maxDepth,
+        siteMode
     } = options
-    const maxDepth = Number.isInteger(options.maxDepth)
-        ? Math.min(8, Math.max(1, options.maxDepth))
-        : 4
 
     const built = await buildWorkspaceFieldGraph(options)
     const { failedFiles, skippedFiles } = built
@@ -9162,7 +9174,7 @@ export async function describeStructShape (
     const mergeShapeNodes = (
         pMap: ReadonlyMap<string, ProducedFieldAcc> | undefined,
         cMap: ReadonlyMap<string, ConsumedFieldAcc> | undefined
-    ): { readonly record: Record<string, StructShapeFieldNode<FieldOccurrence, FieldSourceCounts>>, readonly anyPartial: boolean } => {
+    ): { readonly record: Record<string, AnalyzedShapeNode>, readonly anyPartial: boolean } => {
         const keySet = new Set<string>()
         if (pMap != null) {
             for (const k of pMap.keys()) {
@@ -9175,7 +9187,7 @@ export async function describeStructShape (
             }
         }
         const sortedKeys = Array.from(keySet).filter(isValidMatlabFieldName).sort()
-        const record: Record<string, StructShapeFieldNode<FieldOccurrence, FieldSourceCounts>> = {}
+        const record: Record<string, AnalyzedShapeNode> = {}
         let anyPartial = false
 
         for (const k of sortedKeys) {
@@ -9217,7 +9229,7 @@ export async function describeStructShape (
                     hasExistenceCheck,
                     status: nodeStatus,
                     ...(nodeTruncated ? { truncatedByDepth: true } : {}),
-                    ...partitionShapeSites(rawProducers, rawReaders, rawChecks),
+                    ...partitionShapeSites(siteMode, rawProducers, rawReaders, rawChecks),
                     children: childRes.record
                 },
                 enumerable: true,
@@ -9243,6 +9255,7 @@ export async function describeStructShape (
     return {
         ...fieldAnalysis(built, selected, producedTree.origins, candidates, coverage),
         maxDepth,
+        siteMode,
         truncatedByDepth: producedTree.truncatedByDepth || consumedTruncatedByDepth,
         fields: assembled.record
     }

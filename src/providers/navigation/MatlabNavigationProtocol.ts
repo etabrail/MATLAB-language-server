@@ -13,6 +13,7 @@ import {
     OpenSymbolSourceRecord,
     SymbolSourceRecord
 } from '../../indexing/CommittedSource'
+import type { StructShapeSiteMode } from '../../indexing/FieldPathEngine'
 import type { SymbolMatchMode, SymbolQueryParams, SymbolQueryScope, SymbolSelector } from '../../indexing/MatlabSymbolCatalog'
 import { SymbolPathSegment } from '../../indexing/MatlabSymbolTree'
 import {
@@ -170,6 +171,7 @@ export interface FieldPathUsagesParams {
 
 export interface StructShapeParams extends FieldPathUsagesParams {
     readonly maxDepth: number
+    readonly siteMode: StructShapeSiteMode
 }
 
 export interface DefinitionV6Params {
@@ -737,11 +739,14 @@ export function parseFieldPathUsagesParams (raw: unknown): FieldPathUsagesParams
 
 export function parseStructShapeParams (raw: unknown): StructShapeParams {
     const method = 'matlab/structShapeWithStatus'
-    const target = parsePositionRequest(raw, method, ['target', 'maxDepth'])
+    const target = parsePositionRequest(raw, method, ['target', 'maxDepth', 'siteMode'])
     if (!isPlainObject(raw) || typeof raw.maxDepth !== 'number' || !Number.isInteger(raw.maxDepth) || raw.maxDepth < 1 || raw.maxDepth > 8) {
         invalidParams(method, 'maxDepth must be an integer from 1 through 8.')
     }
-    return { target, maxDepth: raw.maxDepth }
+    if (raw.siteMode !== 'sampled' && raw.siteMode !== 'counts') {
+        invalidParams(method, 'siteMode must be "sampled" or "counts".')
+    }
+    return { target, maxDepth: raw.maxDepth, siteMode: raw.siteMode }
 }
 
 export function parseReferencesParams (raw: unknown): ReferencesParams {

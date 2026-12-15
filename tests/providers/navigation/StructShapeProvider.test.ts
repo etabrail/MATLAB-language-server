@@ -29,8 +29,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         h.fileInfoIndex.commitCodeInfo(helper, buildFunctionCodeInfo(src), token, undefined, computeSourceDigest(src))
 
         const target = h.target(uri, 1, 0)
-        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
-        assert.ok(result.outcome === 'analyzed')
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
         assert.ok(result.coverageCauses.some(cause => cause.kind === 'failed_files'))
         assert.deepStrictEqual(result.failedFiles, [helper])
         assert.deepStrictEqual(result.sources, [target.source])
@@ -45,14 +45,22 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         h.addFile('/repo/other.m', 'function other()\nend')
         h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
         const target = h.target(uri, 1, 0)
-        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
-        assert.ok(result.outcome === 'analyzed')
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
         const value = result.fields.inner.children.value
         assert.deepStrictEqual(value.producers.map(site => result.siteContexts[site.contextId].sourceId), [1])
         assert.deepStrictEqual(value.readers.map(site => result.siteContexts[site.contextId].sourceId), [0])
         assert.deepStrictEqual(result.sources, [
             target.source,
             { uri: helper, lifecycleState: 'closed', rawByteSha256: computeSourceDigest(src) }
+        ])
+
+        const counts = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'counts' }, h.documentManager)
+        assert.ok(counts.outcome === 'analyzed')
+        assert.deepStrictEqual(counts.sources, result.sources)
+        assert.deepStrictEqual(counts.fields.inner.children.value.omittedBySource, [
+            { sourceId: 0, producers: 0, readers: 1, existenceChecks: 0 },
+            { sourceId: 1, producers: 1, readers: 0, existenceChecks: 0 }
         ])
     })
 
@@ -73,7 +81,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         })
 
         await assert.rejects(
-            h.provider.handleStructShapeWithStatusRequest({ target: h.target(uri, 1, 0), maxDepth: 4 }, h.documentManager),
+            h.provider.handleStructShapeWithStatusRequest({ target: h.target(uri, 1, 0), maxDepth: 4, siteMode: 'sampled' }, h.documentManager),
             (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
         )
         assert.strictEqual(h.ensureWorkspaceIndexedStub.callCount, 2)
@@ -84,7 +92,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         const uri = hDisabled.addFile('/repo/f.m', 'function s = f()\ns = struct(\'a\', 1);\nend')
         const r1 = await hDisabled.provider.handleStructShapeWithStatusRequest({
             target: hDisabled.target(uri, 0, 9),
-            maxDepth: 2
+            maxDepth: 2,
+            siteMode: 'sampled'
         }, hDisabled.documentManager)
         assert.ok(r1.outcome === 'unsupported')
         assert.match(r1.reason, /indexWorkspace/)
@@ -95,7 +104,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         const uri2 = hIdle.addFile('/repo/f.m', 'function s = f()\ns = struct(\'a\', 1);\nend')
         const r2 = await hIdle.provider.handleStructShapeWithStatusRequest({
             target: hIdle.target(uri2, 0, 9),
-            maxDepth: 8
+            maxDepth: 8,
+            siteMode: 'sampled'
         }, hIdle.documentManager)
         assert.ok(r2.outcome === 'unsupported')
     })
@@ -115,8 +125,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             h.setOnResolvePathDetailed(name => name === 'last' ? makeResolvedPathResult(helper) : { status: 'not_found' })
 
             const target = h.target(uri, 1, 0)
-            const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
-            assert.ok(result.outcome === 'analyzed')
+            const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+            assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
             assert.strictEqual(result.unresolvedCandidateCount, count)
             assert.strictEqual(result.unresolvedCandidates.length, Math.min(count, 40))
             assert.deepStrictEqual(result.sources.map(s => s.uri), count > 40 ? [uri] : [uri, helper])
@@ -135,8 +145,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             const args = Array.from({ length: count }, (_, i) => `'field${i}', ${i}`).join(', ')
             const uri = h.addFile('/repo/build.m', `function cfg = build()\ncfg = struct(${args});\nend`)
             const target = h.target(uri, 0, 9)
-            const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
-            assert.ok(result.outcome === 'analyzed')
+            const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+            assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
             assert.strictEqual(result.truncatedByDepth, false)
             assert.strictEqual(Object.keys(result.fields).length, 500)
             assert.strictEqual(result.unresolvedCandidateCount, 0)
@@ -178,8 +188,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         const helper = h.addFile('/repo/makeConfig.m', body, { openInEditor: false })
         h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
         const target = h.target(uri, 1, 0)
-        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
-        assert.ok(result.outcome === 'analyzed')
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
         assert.deepStrictEqual(result.sources, [
             target.source,
             { uri: helper, lifecycleState: 'closed', rawByteSha256: computeSourceDigest(body) }
@@ -191,6 +201,53 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.strictEqual(result.fields.value.readers.length, 3)
         assert.strictEqual(result.fields.value.existenceChecks.length, 2)
         assert.ok(result.siteContexts.every(context => context.sourceId === 0))
+
+        const counts = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'counts' }, h.documentManager)
+        assert.ok(counts.outcome === 'analyzed')
+        assert.deepStrictEqual(new Set(Object.keys(counts)), new Set([
+            'outcome', 'workspaceScope', 'query', 'sources', 'coverageCauses', 'unresolvedCandidateCount',
+            'unresolvedCandidates', 'failedFiles', 'skippedFiles', 'maxDepth', 'truncatedByDepth', 'fields'
+        ]))
+        assert.deepStrictEqual(counts.sources, result.sources)
+        assert.deepStrictEqual(counts.fields.value, {
+            produced: 'always',
+            consumed: 'required',
+            hasExistenceCheck: true,
+            status: 'complete',
+            omittedBySource: [
+                { sourceId: 0, producers: 1, readers: 3, existenceChecks: 3 },
+                { sourceId: 1, producers: 0, readers: 1, existenceChecks: 1 }
+            ],
+            children: {}
+        })
+    })
+
+    it('ranks unconditional reads ahead of earlier conditional reads and counts both', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const uri = h.addFile('/repo/build.m', [
+            'function cfg = build(flag)',
+            "cfg = struct('value', 1);",
+            'if flag',
+            '    a = cfg.value;',
+            'end',
+            'b = cfg.value;',
+            'c = cfg.value;',
+            'd = cfg.value;',
+            'end'
+        ].join('\n'))
+        const target = h.target(uri, 1, 0)
+        const sampled = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+        assert.ok(sampled.outcome === 'analyzed' && 'siteContexts' in sampled)
+        assert.deepStrictEqual(sampled.fields.value.readers.map(site => site.range.start.line), [5, 6, 7])
+        assert.deepStrictEqual(sampled.fields.value.omittedBySource, [
+            { sourceId: 0, producers: 0, readers: 1, existenceChecks: 0 }
+        ])
+
+        const counts = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'counts' }, h.documentManager)
+        assert.ok(counts.outcome === 'analyzed')
+        assert.deepStrictEqual(counts.fields.value.omittedBySource, [
+            { sourceId: 0, producers: 1, readers: 4, existenceChecks: 0 }
+        ])
     })
 
     it('partitions reads and existence checks from the same file across both limits', async () => {
@@ -210,8 +267,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         ].join('\n')
         const uri = h.addFile('/repo/consumer.m', src)
         const target = h.target(uri, 1, 0)
-        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
-        assert.ok(result.outcome === 'analyzed')
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
         const { value } = result.fields
         assert.deepStrictEqual(value.producers.map(site => site.range.start.line), [1])
         assert.deepStrictEqual(value.readers.map(site => site.range.start.line), [2, 3, 4])
@@ -246,8 +303,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         })
 
         const target = h.target(uri, 1, 0)
-        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
-        assert.ok(result.outcome === 'analyzed')
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
         assert.deepStrictEqual(result.sources[0], target.source)
         assert.strictEqual(result.sources.length, 4)
         const sourceUri = (sourceId: number): string => result.sources[sourceId].uri
@@ -275,8 +332,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         ].join('\n')
         const uri = h.addFile('/repo/build.m', src)
         const target = h.target(uri, 0, 9)
-        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
-        assert.ok(result.outcome === 'analyzed')
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
         assert.deepStrictEqual(result.coverageCauses, [])
         assert.deepStrictEqual(result.fields.a.producers.map(site => site.contextId), [0])
         assert.deepStrictEqual(result.fields.a.readers.map(site => [site.contextId, site.range.start.line]), [[1, 4], [1, 5], [2, 7]])
@@ -297,8 +354,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         ].join('\n')
         const uri = h.addFile('/repo/build.m', src)
         const target = h.target(uri, 3, 8)
-        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
-        assert.ok(result.outcome === 'analyzed')
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
         assert.deepStrictEqual(new Set(Object.keys(result)), new Set([
             'outcome', 'workspaceScope', 'query', 'sources', 'coverageCauses', 'unresolvedCandidateCount',
             'unresolvedCandidates', 'failedFiles', 'skippedFiles', 'maxDepth', 'truncatedByDepth', 'fields', 'siteContexts'
@@ -339,7 +396,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
 
         const resFull = await h.provider.handleStructShapeWithStatusRequest({
             target: h.target(uri, 0, 9),
-            maxDepth: 4
+            maxDepth: 4,
+            siteMode: 'sampled'
         }, h.documentManager)
         assert.ok(resFull.outcome === 'analyzed')
         assert.deepStrictEqual(resFull.coverageCauses, [])
@@ -352,7 +410,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
 
         const resShallow = await h.provider.handleStructShapeWithStatusRequest({
             target: h.target(uri, 0, 9),
-            maxDepth: 1
+            maxDepth: 1,
+            siteMode: 'sampled'
         }, h.documentManager)
         assert.ok(resShallow.outcome === 'analyzed')
         assert.strictEqual(resShallow.maxDepth, 1)
@@ -370,23 +429,26 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         await assert.rejects(
             async () => await h.provider.handleStructShapeWithStatusRequest({
                 target: h.target(uri, 0, 9),
-                maxDepth: 4
+                maxDepth: 4,
+                siteMode: 'sampled'
             }, h.documentManager),
             (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
         )
         assert.strictEqual(h.ensureAllOpenStub.callCount, 2)
     })
 
-    it('rejects missing and invalid shape depths before connecting to MATLAB', async () => {
+    it('rejects missing or invalid site modes and depths before connecting to MATLAB', async () => {
         const h = createFieldAnalysisProviderHarness({ matlabAvailable: false })
         const uri = h.addFile('/repo/f.m', 'function s = f()\ns = struct();\nend')
         const target = h.target(uri, 0, 9)
-        for (const maxDepth of [undefined, null, true, '4', 1.5, 0, 9]) {
+        for (const request of [
+            { target, maxDepth: 4 },
+            { target, maxDepth: 4, siteMode: 'invalid' },
+            { target, siteMode: 'sampled' },
+            ...[null, true, '4', 1.5, 0, 9].map(maxDepth => ({ target, maxDepth, siteMode: 'sampled' }))
+        ]) {
             await assert.rejects(
-                h.provider.handleStructShapeWithStatusRequest(
-                    maxDepth === undefined ? { target } : { target, maxDepth },
-                    h.documentManager
-                ),
+                h.provider.handleStructShapeWithStatusRequest(request, h.documentManager),
                 (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InvalidParams
             )
         }
@@ -402,7 +464,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         })
 
         await assert.rejects(
-            h.provider.handleStructShapeWithStatusRequest({ target: h.target(uri, 0, 9), maxDepth: 4 }, h.documentManager),
+            h.provider.handleStructShapeWithStatusRequest({ target: h.target(uri, 0, 9), maxDepth: 4, siteMode: 'sampled' }, h.documentManager),
             (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
         )
         assert.strictEqual(h.ensurePathReadyStub.callCount, 1)
@@ -421,7 +483,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         await assert.rejects(
             h.provider.handleStructShapeWithStatusRequest({
                 target: h.target(uri, 0, 9),
-                maxDepth: 4
+                maxDepth: 4,
+                siteMode: 'sampled'
             }, h.documentManager),
             (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
         )
@@ -439,7 +502,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         )
         const res = await h.provider.handleStructShapeWithStatusRequest({
             target: h.target(uri, 0, 9),
-            maxDepth: 4
+            maxDepth: 4,
+            siteMode: 'sampled'
         }, h.documentManager)
         assert.ok(res.outcome === 'unsupported')
         assert.match(res.reason, /excluded/)
@@ -470,7 +534,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         })
         const res2 = await hElig.provider.handleStructShapeWithStatusRequest({
             target: hElig.target(targetUri, 0, 9),
-            maxDepth: 4
+            maxDepth: 4,
+            siteMode: 'sampled'
         }, hElig.documentManager)
         assert.ok(res2.outcome === 'analyzed')
         assert.deepStrictEqual(res2.coverageCauses, [])

@@ -80,12 +80,12 @@ class FieldPathProvider {
         documentManager: TextDocuments<TextDocument>,
         options?: BoundAnalysisOptions
     ): Promise<StructShapeWithStatusResult> {
-        const { target, maxDepth } = parseStructShapeParams(raw)
+        const { target, maxDepth, siteMode } = parseStructShapeParams(raw)
         const analysis = await this.runWithWorkspaceSnapshot(
             target,
             documentManager,
             options,
-            async context => await describeStructShape({ ...context, maxDepth })
+            async context => await describeStructShape({ ...context, maxDepth, siteMode })
         )
         return analysis.outcome === 'unsupported' ? analysis : FieldAnalysisResponseEncoder.shape(analysis)
     }

@@ -95,24 +95,35 @@ describe('MatlabNavigationProtocol', () => {
         }
     })
 
-    it('validates field targets and depth before analysis', () => {
+    it('validates field targets, depth and site mode before analysis', () => {
         const uri = toCanonicalFileUri('/repo/main.m')
         const source = { uri, lifecycleState: 'closed', rawByteSha256: 'b'.repeat(64) }
         const position = { line: 0, character: 5 }
         const target = { kind: 'position', source, position }
         assert.deepStrictEqual(parseFieldPathUsagesParams({ target }), { target })
-        assert.deepStrictEqual(parseStructShapeParams({ target, maxDepth: 8 }), { target, maxDepth: 8 })
+        for (const siteMode of ['sampled', 'counts']) {
+            const request = { target, maxDepth: 8, siteMode }
+            assert.deepStrictEqual(parseStructShapeParams(request), request)
+            assert.throws(() => parseFieldPathUsagesParams({ target, siteMode }), { code: ErrorCodes.InvalidParams })
+        }
+        for (const params of [
+            { target, maxDepth: 4 },
+            { target, maxDepth: 4, siteMode: 'counts', includeSites: false },
+            ...[null, false, 0, 'all', 'sample', 'Counts'].map(siteMode => ({ target, maxDepth: 4, siteMode }))
+        ]) {
+            assert.throws(() => parseStructShapeParams(params), { code: ErrorCodes.InvalidParams })
+        }
         for (const badUri of ['file:///repo/ma\tin.m', 'file:///repo/ma\nin.m', 'file:///repo%5Cmain.m', 'file:///repo/ma%0Ain.m']) {
             const input = { target: { ...target, source: { ...source, uri: badUri } } }
             assert.throws(() => parseFieldPathUsagesParams(input), { code: ErrorCodes.InvalidParams })
-            assert.throws(() => parseStructShapeParams({ ...input, maxDepth: 4 }), { code: ErrorCodes.InvalidParams })
+            assert.throws(() => parseStructShapeParams({ ...input, maxDepth: 4, siteMode: 'counts' }), { code: ErrorCodes.InvalidParams })
         }
         for (const maxDepth of [undefined, null, 0, 9, 1.5, true, '4']) {
-            assert.throws(() => parseStructShapeParams({ target, maxDepth }), { code: ErrorCodes.InvalidParams })
+            assert.throws(() => parseStructShapeParams({ target, maxDepth, siteMode: 'sampled' }), { code: ErrorCodes.InvalidParams })
         }
         for (const input of [{ textDocument: { uri }, position }, { target: { ...target, uri } }, { target: { kind: 'script', source } }]) {
             assert.throws(() => parseFieldPathUsagesParams(input), { code: ErrorCodes.InvalidParams })
-            assert.throws(() => parseStructShapeParams({ ...input, maxDepth: 4 }), { code: ErrorCodes.InvalidParams })
+            assert.throws(() => parseStructShapeParams({ ...input, maxDepth: 4, siteMode: 'counts' }), { code: ErrorCodes.InvalidParams })
         }
     })
 

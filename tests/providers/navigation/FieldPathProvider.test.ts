@@ -29,9 +29,9 @@ describe('FieldPathProvider (Wave 9a)', () => {
             const target = h.target(alias, 3, operation === 'usages' ? 8 : 6)
             const result = operation === 'usages'
                 ? await h.provider.handleFieldPathUsagesWithStatusRequest({ target }, h.documentManager)
-                : await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
+                : await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
 
-            assert.ok(result.outcome === 'analyzed')
+            assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
             assert.deepStrictEqual(result.sources, [{ ...target.source, uri }])
             assert.strictEqual(result.query.sourceId, 0)
             assert.deepStrictEqual(result.query.segments, operation === 'usages' ? ['value'] : [])
@@ -131,7 +131,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
             target: h.target(uri, 3, 8)
         }, h.documentManager)
         const shape = await h.provider.handleStructShapeWithStatusRequest({
-            target: h.target(uri, 3, 6), maxDepth: 4
+            target: h.target(uri, 3, 6), maxDepth: 4, siteMode: 'sampled'
         }, h.documentManager)
 
         for (const result of [usages, shape]) {
@@ -161,7 +161,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         const target = h.target(uri, 3, 8)
         const usage = await h.provider.handleFieldPathUsagesWithStatusRequest({ target }, h.documentManager)
         const shape = await h.provider.handleStructShapeWithStatusRequest({
-            target: h.target(uri, 3, 6), maxDepth: 4
+            target: h.target(uri, 3, 6), maxDepth: 4, siteMode: 'sampled'
         }, h.documentManager)
         for (const result of [usage, shape]) {
             assert.ok(result.outcome === 'analyzed')
@@ -265,7 +265,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
             const target = operation === 'usages' ? h.target(uri, 2, 8) : h.target(uri, 1, 0)
             const result = operation === 'usages'
                 ? await h.provider.handleFieldPathUsagesWithStatusRequest({ target }, h.documentManager)
-                : await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4 }, h.documentManager)
+                : await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
 
             assert.ok(result.outcome === 'analyzed')
             assert.strictEqual(result.unresolvedCandidateCount, 41)

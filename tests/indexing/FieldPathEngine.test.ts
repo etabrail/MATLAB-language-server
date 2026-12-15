@@ -240,6 +240,7 @@ function makeWorkspace (options: {
         targetUri: uri,
         position: pos,
         maxDepth,
+        siteMode: 'sampled',
         eligibleKeys,
         failedFiles: [],
         skippedFiles: [],
