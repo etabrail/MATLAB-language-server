@@ -1090,7 +1090,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
 
         for (const result of [refs, impl]) {
             assert.ok(result.status === 'partial')
-            assert.deepStrictEqual([...result.coverageCauses].sort(), ['release_unavailable', 'skipped_files', 'workspace_discovery'])
+            assert.deepStrictEqual(result.coverageCauses, ['release_unavailable', 'skipped_files', 'workspace_discovery'])
             assert.deepStrictEqual(result.skippedFiles, skippedFiles)
         }
         assert.deepStrictEqual(refs.files.filter(file => file.sites.length > 0).map(file => file.revision.uri), [caller])
@@ -1900,7 +1900,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             }, h.documentManager)
 
             assert.ok(result.status === 'partial')
-            assert.deepStrictEqual([...result.coverageCauses].sort(), ['release_unavailable', 'unresolved_superclasses'])
+            assert.deepStrictEqual(result.coverageCauses, ['release_unavailable', 'unresolved_superclasses'])
             assert.deepStrictEqual(result.unresolvedSuperclasses.map(item => item.superclassName), ['ExternalBase'])
         })
 

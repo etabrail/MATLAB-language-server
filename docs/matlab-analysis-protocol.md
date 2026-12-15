@@ -329,6 +329,8 @@ A site has exactly `range`, `source`, `isDeclaration` and `owner`. It inherits i
 - A resolved owner has the form `{ kind: "entity", entityId }`. The entity must have the exact URI of the group's revision. The entity table contains exactly the target and resolved owners, with one record per ID.
 - An unresolved owner has the form `{ kind: "unresolved", reason }`. Keep the site and report partial coverage. The reason must be nonempty.
 
+Serena reports separate counts for confirmed sites with unknown owners (`unresolved_owners`) and possible matches (`unresolved_candidates`). Both categories share the display limit for detailed evidence. When a diagnostic check requires complete references, a partial lookup stops the check and reports the same coverage details.
+
 For owner attribution, prepare one physical symbol tree per file with retained sites in each attempt. Resolve each range independently. Sites with the same physical owner share one entity ID. Prefer the deepest enclosing callable. For script code, use the enclosing explicit section when present. For class-level code, use the enclosing class. Use the file only for proven top-level code. Discard prepared trees before retrying.
 
 Serena checks all revisions and owner links before workspace filtering. A rejected target stops the request. Dropped sites retain individual diagnostic entries. Kind filters affect confirmed references only. When preparing snippets, Serena verifies each retained snapshot once per request. It extracts all windows for that snapshot from the same verified text and returns them in reference order. A change before verification raises `StaleSymbolSourceError`. A later change cannot replace text in the result. Each new request verifies its snapshots again.
