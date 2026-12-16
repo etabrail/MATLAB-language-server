@@ -693,6 +693,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             assert.strictEqual(edit.edits[0].range.start.line, 3)
             assert.strictEqual(edit.edits[0].newText, '')
             assert.strictEqual(result.planToken.touchedFileHashes[uri], computeRawByteSha256(await fs.readFile(path.join(h.rootDir, 'main.m'))))
+            assert.deepStrictEqual(result.planToken.touchedDirectoryUris, [])
             const seal = await h.mutationPlanManager.validatePlanFreshness({
                 planId: result.planToken.planId,
                 editDigest: result.planToken.editDigest
@@ -959,6 +960,14 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                     soloClassUri,
                     toCanonicalFileUri(emptyPrivDir),
                     toCanonicalFileUri(path.join(h.rootDir, '@SoloClass'))
+                ]
+            )
+            // The v33 token inventories the class folder tree, empty subdirectories included.
+            assert.deepStrictEqual(
+                classRes.planToken.touchedDirectoryUris,
+                [
+                    toCanonicalFileUri(path.join(h.rootDir, '@SoloClass')),
+                    toCanonicalFileUri(emptyPrivDir)
                 ]
             )
 

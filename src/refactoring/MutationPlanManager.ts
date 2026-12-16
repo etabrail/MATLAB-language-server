@@ -43,6 +43,7 @@ export interface MutationPlanToken {
     readonly planId: string
     readonly editDigest: string
     readonly touchedFileHashes: Readonly<Record<string, string>>
+    readonly touchedDirectoryUris: readonly string[]
 }
 
 export interface ValidatePlanFreshnessParams {
@@ -129,6 +130,8 @@ export interface ExpectedRenamedDirTree {
     readonly rootUri: string
     readonly expectedFileHashesByKey: ReadonlyMap<string, string>
     readonly expectedSubdirKeys: ReadonlySet<string>
+    /** Original on-disk URI spelling for every expected subdirectory (case preserved). */
+    readonly expectedSubdirUris: readonly string[]
 }
 
 export interface ExpectedAbsentDestination {
@@ -179,6 +182,7 @@ export interface PreparedMutationPlan {
     readonly snapshot: WorkspaceAnalysisSnapshot
     readonly evidence: MutationPlanEvidence
     readonly touchedFileHashes: Readonly<Record<string, string>>
+    readonly touchedDirectoryUris: readonly string[]
 }
 
 interface StoredMutationPlan extends MutationPlanEvidence {
@@ -452,6 +456,7 @@ async function captureRenamedDirTreeSnapshot (
 
     const expectedFileHashesByKey = new Map<string, string>()
     const expectedSubdirKeys = new Set<string>()
+    const expectedSubdirUris: string[] = []
     const fileHashesByUri: Array<{ uri: string, sha256: string }> = []
     let entryCount = 0
 
@@ -472,6 +477,7 @@ async function captureRenamedDirTreeSnapshot (
             const childKey = canonicalFileKey(childUri)
             if (entry.isDirectory()) {
                 expectedSubdirKeys.add(childKey)
+                expectedSubdirUris.push(childUri)
                 if (!(await walk(childPath))) {
                     return false
                 }
@@ -515,7 +521,8 @@ async function captureRenamedDirTreeSnapshot (
             rootFsPath: normalizedRoot,
             rootUri: toCanonicalFileUri(dirUri),
             expectedFileHashesByKey,
-            expectedSubdirKeys
+            expectedSubdirKeys,
+            expectedSubdirUris
         },
         fileHashesByUri
     }
@@ -750,6 +757,7 @@ export default class MutationPlanManager {
         const expectedAbsentDestinations: ExpectedAbsentDestination[] = []
         const seenAbsentDestKeys = new Set<string>()
         const renameDirKeys = new Set<string>()
+        const directorySourceUris: string[] = []
 
         if (Array.isArray(workspaceEdit.documentChanges)) {
             for (const change of workspaceEdit.documentChanges) {
@@ -851,6 +859,9 @@ export default class MutationPlanManager {
                     isDir = false
                 }
                 if (isDir) {
+                    // Every directory source referenced by the edit must appear in the
+                    // directory inventory discovered during planning (see the check below).
+                    directorySourceUris.push(uri)
                     continue
                 }
             }
@@ -903,6 +914,44 @@ export default class MutationPlanManager {
             touchedFileHashesByKey.set(canonicalFileKey(uri), hash)
         }
 
+        // Compute touchedDirectoryUris: every original directory the edit touches, including
+        // empty subdirectories, in canonical order with original on-disk URI spelling preserved
+        // (matters for Windows case-only renames where the destination aliases the source).
+        const expectedClassFolderTrees = input.operation === 'safe_delete' ? input.expectedClassFolderTrees ?? [] : []
+        const touchedDirectoryUris: string[] = []
+        const seenTouchedDirectoryKeys = new Set<string>()
+        const addTouchedDirectory = (uri: string): void => {
+            const key = canonicalFileKey(uri)
+            if (!seenTouchedDirectoryKeys.has(key)) {
+                seenTouchedDirectoryKeys.add(key)
+                touchedDirectoryUris.push(toCanonicalFileUri(uri))
+            }
+        }
+        for (const tree of expectedRenamedDirTrees) {
+            addTouchedDirectory(tree.rootUri)
+            for (const subdirUri of tree.expectedSubdirUris) {
+                addTouchedDirectory(subdirUri)
+            }
+        }
+        for (const classTree of expectedClassFolderTrees) {
+            addTouchedDirectory(classTree.rootUri)
+            for (const subdirUri of classTree.expectedEmptySubdirUris) {
+                addTouchedDirectory(subdirUri)
+            }
+        }
+        touchedDirectoryUris.sort((a, b) => {
+            const keyA = canonicalFileKey(a)
+            const keyB = canonicalFileKey(b)
+            return keyA < keyB ? -1 : (keyA > keyB ? 1 : 0)
+        })
+
+        // Fail closed if the edit references a directory the planner did not inventory.
+        for (const uri of directorySourceUris) {
+            if (!seenTouchedDirectoryKeys.has(canonicalFileKey(uri))) {
+                return null
+            }
+        }
+
         const evidence: MutationPlanEvidence = {
             operation: input.operation,
             target: input.target,
@@ -915,7 +964,7 @@ export default class MutationPlanManager {
             eligibleDiskKeys,
             closedFileHashes,
             openFileRecords,
-            expectedClassFolderTrees: input.operation === 'safe_delete' ? input.expectedClassFolderTrees ?? [] : [],
+            expectedClassFolderTrees,
             expectedRenamedDirTrees,
             expectedAbsentDestinations,
             workspaceEpoch: snapshot.workspaceEpoch,
@@ -924,12 +973,12 @@ export default class MutationPlanManager {
             pathEpoch: snapshot.pathEpoch,
             resolverCacheEpoch: snapshot.resolverCacheEpoch
         }
-        return { revision, snapshot, evidence, touchedFileHashes }
+        return { revision, snapshot, evidence, touchedFileHashes, touchedDirectoryUris }
     }
 
     /** Verify and publish synchronously so only a successful attempt can evict another plan. */
     publishPlan (prepared: PreparedMutationPlan): MutationPlanToken {
-        const { revision, snapshot, evidence, touchedFileHashes } = prepared
+        const { revision, snapshot, evidence, touchedFileHashes, touchedDirectoryUris } = prepared
         if (revision !== this.revision || !isWorkspaceAnalysisSnapshotUnchanged(snapshot, this.deps)) {
             throw new ConsistencyInvalidatedError('Workspace state changed before plan publication.')
         }
@@ -938,7 +987,7 @@ export default class MutationPlanManager {
         const createdAtMs = Date.now()
         this.prunePlans(createdAtMs)
         this.plans.set(planId, { ...evidence, planId, createdAtMs })
-        return { planId, editDigest: evidence.editDigest, touchedFileHashes }
+        return { planId, editDigest: evidence.editDigest, touchedFileHashes, touchedDirectoryUris }
     }
 
     private getActivePlan (planId: string): StoredMutationPlan | undefined {
