@@ -16,7 +16,7 @@ import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import Indexer, { computeRawByteSha256 } from '../../src/indexing/Indexer'
 import DocumentIndexer from '../../src/indexing/DocumentIndexer'
-import WorkspaceIndexer from '../../src/indexing/WorkspaceIndexer'
+import WorkspaceIndexer, { WorkspaceIndexTimeoutError } from '../../src/indexing/WorkspaceIndexer'
 import { canonicalFileKey } from '../../src/utils/CanonicalUriUtils'
 import getMockMvm from '../mocks/Mvm.mock'
 
@@ -1461,16 +1461,17 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
             })
         })
 
-        // Original untimed caller + timed caller + joined sibling waiter share deferred Run 1
+        // Two timed callers and an untimed caller share the deferred run with a sibling waiter.
         const untimedCaller = workspaceIndexer.ensureWorkspaceIndexed()
         const timedCaller = workspaceIndexer.ensureWorkspaceIndexed(40)
+        const joinedCaller = workspaceIndexer.ensureWorkspaceIndexed(5000)
         await new Promise(resolve => setTimeout(resolve, 15))
         assert.strictEqual(workspaceIndexer.getState().state, 'indexing')
 
         const oldJoinedSibling = workspaceIndexer.indexClassFolderSiblings(URI.file(classDir).toString())
 
         // Wait for Run 1 timeout -> timed caller AND old joined sibling waiter BOTH reject immediately
-        await assert.rejects(async () => { await timedCaller }, /timed out/)
+        await assert.rejects(timedCaller, WorkspaceIndexTimeoutError)
         await assert.rejects(async () => { await oldJoinedSibling }, /timed out/)
 
         // Start deferred Retry Run 2 while Run 1 is STILL pending
@@ -1485,6 +1486,7 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
         // Release old Run 1 while Retry Run 2 is STILL indexing -> untimedCaller MUST receive Run 1's timeout failure, NOT 'indexing'
         resolveRun1()
         const untimedState = await untimedCaller
+        await assert.rejects(joinedCaller, WorkspaceIndexTimeoutError)
         assert.strictEqual(untimedState.state, 'failed')
         assert.match(untimedState.error ?? '', /timed out/)
 

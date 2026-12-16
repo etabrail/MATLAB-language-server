@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v29
+# MATLAB Analysis Protocol v30
 
 ## Overview
 
@@ -8,7 +8,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 29
+      "version": 30
     }
   }
 }
@@ -102,7 +102,34 @@ Before constructing catalog nodes, symbol IDs, root IDs, child links, or logical
 2. A valid 64-character lowercase hex digest committed with that parse.
 3. For an `open` entry, valid signed 32-bit `indexedOpenVersion` and `openVersion` with `indexedOpenVersion === openVersion`.
 
-The server never reconstructs missing evidence by rehashing current disk bytes or current buffer text during a query. Any entry lacking usable committed evidence is omitted completely (no symbols, no `sources` record), its canonical URI is added to `failedFiles`, remaining verified sources are preserved, and the response reports `status: "partial"` (including when no symbols remain). When an external `@Class` method file is excluded, a valid classdef prototype is preserved unlinked so all returned root and child IDs stay closed within `symbols`.
+The server uses only the revision committed with the parse. If a file lacks usable evidence, omit its symbols and source record and report its canonical URI in `failedFiles`. Retain verified results from other files. If an external `@Class` method file is excluded, keep its valid classdef prototype unlinked. Every returned root and child ID must resolve within `symbols`.
+
+## Symbol query coverage
+
+Each `matlab/querySymbols` response echoes the requested `scopeKind` and `view`. The response must have exactly the keys for its outcome.
+
+| Outcome | Required keys in addition to `outcome`, `scopeKind` and `view` |
+| --- | --- |
+| `analyzed` | `matchedRootIds`, `symbols`, `sources`, `failedFiles`, `skippedFiles`, `limitations` |
+| `unsupported` | `code` |
+
+An unsupported query uses one of `matlab_unavailable`, `indexing_disabled`, `outside_workspace` or `not_indexed`. These codes identify an unavailable MATLAB session, disabled workspace indexing, a scope outside the workspace or a class file outside the eligible index.
+
+An analyzed query includes all six arrays, even when they are empty. Each diagnostic array contains unique absolute file URIs in canonical order. Report each file in at most one diagnostic array, using the current document version. A file that failed to index belongs in `failedFiles`. A file omitted because of the analysis size limit belongs in `skippedFiles`. The server reports these files within the query scope. A diagnostic alone requires no source record.
+
+The `limitations` array contains distinct codes for conditions independent of file counts.
+
+| Code | Meaning |
+| --- | --- |
+| `workspace_discovery` | The server could not enumerate all relevant workspace files. |
+| `indexing_failed` | Workspace or class folder indexing failed. |
+| `indexing_timeout` | The workspace index did not finish within the allotted time. |
+
+Keep detailed error messages and discovery paths on the server. The response carries no `status` or `reason` field.
+
+Serena checks file identities before it filters diagnostics. It retains only project-relative paths admitted for the query scope. Each rejected diagnostic contributes one path-free record with its category and rejection reason. Each category total includes the admitted paths and all rejected records for that category. A workspace search omits matches from additional-only folders by design. Excluded diagnostics from those folders still count.
+
+Serena derives `coverage.status` from the evidence. If all participating providers report unsupported, the result is `unsupported`. Otherwise, any limitation, failed or skipped file, unexpected location drop or unsupported provider makes the result `partial`. Other results are `complete`, including searches with zero matches. The search and overview render one warning. A unique match requires complete coverage.
 
 ## Attempt Ownership and Retry Policy
 
@@ -113,7 +140,7 @@ For `matlab/querySymbols`, the server (`SymbolQueryAnalysisSession`) is the sole
 - Serena sends at most one `matlab/querySymbols` wire request for any locally admitted remote query and omits `matlab/querySymbols` from `general.staleRequestSupport.retryOnContentModified`.
 - The server executes an initial analysis attempt and, when an invalidation signal occurs (closed-file indexing returns `stale` or the final snapshot/evidence freshness check fails), performs at most one fresh retry (two server attempts total).
 - Within each attempt, evidence capture, catalog execution, and final connection/freshness verification execute synchronously with no intervening `await`.
-- If the second server attempt is also invalidated, the server responds with `LSPErrorCodes.ContentModified` (`-32801`) and Serena maps that response directly to an explicit `partial` result preserving query metadata (`scope_kind`, `view`, `depth`) and a descriptive reason.
+- If the second server attempt is also invalidated, the server responds with `LSPErrorCodes.ContentModified` (`-32801`) and Serena maps that response directly to an explicit `partial` result preserving query metadata (`scope_kind`, `view`, `depth`) and the local limitation `content_modified`. A client request timeout yields `timeout` with the same metadata.
 
 
 ### Source revisions for selected targets
@@ -427,7 +454,7 @@ Before writing, Serena reserves the affected paths and rejects conflicts with op
 
 Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in both `tests/fixtures/matlab-source-revision.json` and `tests/fixtures/matlab-navigation.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 132 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
+The gate requires all 136 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
 
 | Cases | Checks |
 | ---: | --- |
@@ -446,5 +473,6 @@ The gate requires all 132 cases to pass with zero skips. Each struct shape scena
 | 123-126 | Outgoing calls with and without a missing call, an admitted or ignored helper in a second workspace, and a 60-character answer limit |
 | 127-128 | Ambiguous wildcard imports with both candidates admitted or one ignored in a second workspace |
 | 129-132 | Rename and safe-delete refusals with direct and literal calls, with and without a conditional import |
+| 133-136 | Symbol search with excluded failures, excluded skips, mixed diagnostics and discovery alone. Each case retains a verified match. |
 
 Release or roll back the two builds together. There is no compatibility mode.

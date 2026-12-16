@@ -5,7 +5,7 @@ import * as crypto from 'crypto'
 import { SymbolKind } from 'vscode-languageserver'
 
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
-import MatlabSymbolCatalog, { CatalogSymbolRecord, SymbolQueryResult } from '../../src/indexing/MatlabSymbolCatalog'
+import MatlabSymbolCatalog, { AnalyzedSymbolQueryResult, CatalogSymbolRecord } from '../../src/indexing/MatlabSymbolCatalog'
 import { canonicalFileKey } from '../../src/utils/CanonicalUriUtils'
 import { loadMatlabFixture } from '../helpers/matlabAnalysisFixtures'
 
@@ -62,7 +62,9 @@ function createCodeInfo (
     }
 }
 
-function assertProjectedViewInvariants (result: SymbolQueryResult, depth: number): void {
+function assertProjectedViewInvariants (result: AnalyzedSymbolQueryResult, depth: number): void {
+    assert.strictEqual(result.outcome, 'analyzed')
+    assert.deepStrictEqual(result.limitations, [])
     const normalizedDepth = Math.max(0, depth)
     const byId = new Map<string, CatalogSymbolRecord>()
     for (const sym of result.symbols) {
@@ -448,7 +450,8 @@ describe('MatlabSymbolCatalog', () => {
             selector: { kind: 'all' },
             depth: 0
         })
-        assert.strictEqual(res.status, 'complete')
+        assert.deepStrictEqual(res.failedFiles, [])
+        assert.deepStrictEqual(res.skippedFiles, [])
         assertProjectedViewInvariants(res, 0)
 
         const byUriAndPath = new Map(res.symbols.map(s => [`${canonicalFileKey(s.uri)}#${s.namePath}`, s]))
@@ -493,7 +496,8 @@ describe('MatlabSymbolCatalog', () => {
             selector: { kind: 'qualifiedName', qualifiedPath: 'pkg.Widget', matchMode: 'exact' },
             depth: 1
         })
-        assert.strictEqual(res.status, 'complete')
+        assert.deepStrictEqual(res.failedFiles, [])
+        assert.deepStrictEqual(res.skippedFiles, [])
         assertProjectedViewInvariants(res, 1)
 
         // Two distinct pkg.Widget classes (src and alt)
@@ -837,7 +841,8 @@ describe('MatlabSymbolCatalog', () => {
             selector: { kind: 'all' },
             depth: 0
         })
-        assert.strictEqual(allRes.status, 'partial')
+        assert.strictEqual(allRes.outcome, 'analyzed')
+        assert.deepStrictEqual(allRes.limitations, [])
         assert.strictEqual(allRes.failedFiles.length, 1)
         assert.ok(allRes.failedFiles[0].startsWith('file://'), `Expected file:// URI, got ${allRes.failedFiles[0]}`)
 
@@ -902,7 +907,8 @@ describe('MatlabSymbolCatalog', () => {
             selector: { kind: 'all' },
             depth: 1
         })
-        assert.strictEqual(depth1.status, 'complete')
+        assert.deepStrictEqual(depth1.failedFiles, [])
+        assert.deepStrictEqual(depth1.skippedFiles, [])
         assertProjectedViewInvariants(depth1, 1)
         assert.strictEqual(depth1.matchedRootIds.length, 3)
         assert.strictEqual(depth1.symbols.length, 3)
@@ -919,7 +925,8 @@ describe('MatlabSymbolCatalog', () => {
             selector: { kind: 'all' },
             depth: 0
         })
-        assert.strictEqual(depth0.status, 'complete')
+        assert.deepStrictEqual(depth0.failedFiles, [])
+        assert.deepStrictEqual(depth0.skippedFiles, [])
         assertProjectedViewInvariants(depth0, 0)
         assert.strictEqual(depth0.matchedRootIds.length, 3)
         for (const sym of depth0.symbols) {
@@ -940,7 +947,6 @@ describe('MatlabSymbolCatalog', () => {
                 fileInfoIndex
             }).query({ scopeKind: 'workspace', view: 'physical', selector: { kind: 'all' }, depth: 0 })
 
-            assert.strictEqual(result.status, 'partial')
             assert.deepStrictEqual(result.failedFiles.map(uri => canonicalFileKey(uri)), [otherKey])
             assert.deepStrictEqual(result.skippedFiles, [])
             assert.deepStrictEqual(result.sources.map(source => source.uri), [compile.uri])
@@ -963,7 +969,6 @@ describe('MatlabSymbolCatalog', () => {
             fileInfoIndex
         }).query({ scopeKind: 'workspace', view: 'physical', selector: { kind: 'all' }, depth: 0 })
 
-        assert.strictEqual(result.status, 'partial')
         assert.deepStrictEqual(result.failedFiles, [other.uri])
         assert.deepStrictEqual(result.sources, [{
             uri: compile.uri,
@@ -973,11 +978,11 @@ describe('MatlabSymbolCatalog', () => {
         assertProjectedViewInvariants(result, 0)
     })
 
-    it('excludes malformed digests, missing indexedOpenVersion, and outdated open versions with partial coverage', () => {
+    it('excludes malformed digests, missing indexedOpenVersion, and outdated open versions and reports their files', () => {
         const localIndex = new FileInfoIndex()
         const shaOf = (text: string): string => crypto.createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex')
 
-        // 1. Malformed stored hashes (uppercase, short, non-hex) -> all excluded, partial even when empty
+        // 1. Malformed stored hashes (uppercase, short, non-hex) are reported even for an empty result
         const badUpperUri = 'file:///repo/src/badUpper.m'
         const badShortUri = 'file:///repo/src/badShort.m'
         const badHexUri = 'file:///repo/src/badHex.m'
@@ -1006,19 +1011,18 @@ describe('MatlabSymbolCatalog', () => {
             canonicalFileKey(noVerUri),
             canonicalFileKey(staleVerUri)
         ])
-        const emptyPartialCatalog = MatlabSymbolCatalog.build({
+        const unverifiedCatalog = MatlabSymbolCatalog.build({
             eligibleKeys: allBadKeys,
             failedFiles: [],
             skippedFiles: [],
             fileInfoIndex: localIndex
         })
-        const emptyRes = emptyPartialCatalog.query({
+        const emptyRes = unverifiedCatalog.query({
             scopeKind: 'workspace',
             view: 'logical',
             selector: { kind: 'all' },
             depth: 0
         })
-        assert.strictEqual(emptyRes.status, 'partial')
         assertProjectedViewInvariants(emptyRes, 0)
         assert.deepStrictEqual(emptyRes.matchedRootIds, [])
         assert.deepStrictEqual(emptyRes.symbols, [])
@@ -1111,7 +1115,6 @@ describe('MatlabSymbolCatalog', () => {
             depth: 1
         })
 
-        assert.strictEqual(res.status, 'partial')
         assertProjectedViewInvariants(res, 1)
         assert.ok(res.failedFiles.some(u => canonicalFileKey(u) === canonicalFileKey(badExtUri)))
         assert.ok(!res.sources.some(s => canonicalFileKey(s.uri) === canonicalFileKey(badExtUri)))
@@ -1191,7 +1194,6 @@ describe('MatlabSymbolCatalog', () => {
             depth: 0
         })
 
-        assert.strictEqual(res.status, 'partial')
         assertProjectedViewInvariants(res, 0)
         assert.ok(res.failedFiles.some(u => canonicalFileKey(u) === canonicalFileKey(openOutOfRangeUri)))
 

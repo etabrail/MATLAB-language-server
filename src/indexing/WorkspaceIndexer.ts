@@ -28,6 +28,8 @@ import * as FileNameUtils from '../utils/FileNameUtils'
 
 export type WorkspaceIndexStatus = 'idle' | 'indexing' | 'complete' | 'partial' | 'failed'
 
+export class WorkspaceIndexTimeoutError extends Error {}
+
 export interface WorkspaceIndexState {
     state: WorkspaceIndexStatus
     epoch: number
@@ -560,7 +562,7 @@ export default class WorkspaceIndexer {
 
         let timer: NodeJS.Timeout | undefined
         try {
-            return await Promise.race([
+            const state = await Promise.race([
                 promise,
                 new Promise<WorkspaceIndexState>((_resolve, reject) => {
                     timer = setTimeout(() => {
@@ -582,10 +584,15 @@ export default class WorkspaceIndexer {
                             }
                             barrierToken.onCancel.clear()
                         }
-                        reject(new Error(barrierToken.reason ?? `Workspace indexing timed out after ${timeoutMs}ms`))
+                        reject(new WorkspaceIndexTimeoutError(barrierToken.reason ?? `Workspace indexing timed out after ${timeoutMs}ms`))
                     }, timeoutMs)
                 })
             ])
+            // A shorter deadline can cancel the shared run before this caller's timer fires.
+            if (barrierToken.cancelled) {
+                throw new WorkspaceIndexTimeoutError(barrierToken.reason)
+            }
+            return state
         } finally {
             if (timer != null) {
                 clearTimeout(timer)

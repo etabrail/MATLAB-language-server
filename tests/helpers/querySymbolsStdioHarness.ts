@@ -58,7 +58,7 @@ export interface StdioIndexRefreshRecord {
 
 export interface StdioQueryOutcomeRecord {
     readonly kind: 'result' | 'error'
-    readonly status?: SymbolQueryResult['status']
+    readonly outcome?: SymbolQueryResult['outcome']
     readonly errorCode?: number
     readonly message?: string
 }
@@ -245,7 +245,7 @@ export function startQuerySymbolsStdioHarness (options: StdioHarnessOptions): vo
         writeStats()
         try {
             const result = await provider.handleQuerySymbolsRequest(rawParams, documents)
-            stats.outcomes.push({ kind: 'result', status: result.status })
+            stats.outcomes.push({ kind: 'result', outcome: result.outcome })
             writeStats()
             return result
         } catch (err: unknown) {

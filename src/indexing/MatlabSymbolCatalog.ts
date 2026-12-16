@@ -18,9 +18,10 @@ import {
     StructuredQualifiedSegments,
     SymbolPathSegment
 } from './MatlabSymbolTree'
-import { dirnameNormalizedPath, toCanonicalFileUri, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
+import { canonicalFileKey, dirnameNormalizedPath, toCanonicalFileUri, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
 
-export type SymbolQueryCompletenessStatus = 'complete' | 'partial' | 'unsupported'
+export type SymbolQueryLimitation = 'workspace_discovery' | 'indexing_failed' | 'indexing_timeout'
+export type SymbolQueryUnsupportedCode = 'matlab_unavailable' | 'indexing_disabled' | 'outside_workspace' | 'not_indexed'
 export type SymbolQueryScopeKind = 'workspace' | 'directory' | 'file'
 export type SymbolQueryView = 'physical' | 'logical'
 export type SymbolMatchMode = 'exact' | 'suffix' | 'substring' | 'anchoredSubstring'
@@ -69,9 +70,18 @@ export interface CatalogSymbolRecord {
     readonly childIds?: readonly string[]
 }
 
-export interface SymbolQueryResult {
-    readonly status: SymbolQueryCompletenessStatus
-    readonly reason?: string
+export interface UnsupportedSymbolQueryResult {
+    readonly outcome: 'unsupported'
+    readonly scopeKind: SymbolQueryScopeKind
+    readonly view: SymbolQueryView
+    readonly code: SymbolQueryUnsupportedCode
+}
+
+export type SymbolQueryResult = AnalyzedSymbolQueryResult | UnsupportedSymbolQueryResult
+
+export interface AnalyzedSymbolQueryResult {
+    readonly outcome: 'analyzed'
+    readonly limitations: readonly SymbolQueryLimitation[]
     readonly scopeKind: SymbolQueryScopeKind
     readonly view: SymbolQueryView
     readonly matchedRootIds: readonly string[]
@@ -85,11 +95,11 @@ export interface BuildMatlabSymbolCatalogInput {
     readonly eligibleKeys: ReadonlySet<string>
     readonly failedFiles: readonly string[]
     readonly skippedFiles: readonly string[]
-    readonly discoveryError?: string
     readonly fileInfoIndex: FileInfoIndex
 }
 
 export interface ExecuteSymbolCatalogQueryOptions {
+    readonly limitations?: ReadonlySet<SymbolQueryLimitation>
     readonly scopeKind: SymbolQueryScopeKind
     readonly view: SymbolQueryView
     readonly selector: SymbolSelector
@@ -127,44 +137,6 @@ interface InternalCatalogRecord {
 interface BfsQueueEntry {
     readonly id: string
     readonly remainingDepth: number
-}
-
-export function makeUnsupportedSymbolQueryResult (
-    scopeKind: SymbolQueryScopeKind,
-    view: SymbolQueryView,
-    reason: string
-): SymbolQueryResult {
-    return {
-        status: 'unsupported',
-        reason,
-        scopeKind,
-        view,
-        matchedRootIds: [],
-        symbols: [],
-        sources: [],
-        failedFiles: [],
-        skippedFiles: []
-    }
-}
-
-export function makePartialEmptySymbolQueryResult (
-    scopeKind: SymbolQueryScopeKind,
-    view: SymbolQueryView,
-    reason: string,
-    failedFiles: readonly string[] = [],
-    skippedFiles: readonly string[] = []
-): SymbolQueryResult {
-    return {
-        status: 'partial',
-        reason,
-        scopeKind,
-        view,
-        matchedRootIds: [],
-        symbols: [],
-        sources: [],
-        failedFiles: [...failedFiles].sort(compareStrings),
-        skippedFiles: [...skippedFiles].sort(compareStrings)
-    }
 }
 
 function compareStrings (a: string, b: string): number {
@@ -367,7 +339,7 @@ export function matchesNamedSelector (
 /**
  * Computed, snapshot-scoped MATLAB symbol catalog built over `FileInfoIndex` and
  * `MatlabSymbolTree`. Owns MATLAB qualification, logical `@Class` ownership,
- * prototype-to-implementation linking, exact selector matching, and tri-state completeness.
+ * prototype-to-implementation linking, exact selector matching, and file diagnostics.
  */
 export default class MatlabSymbolCatalog {
     private readonly records: readonly InternalCatalogRecord[]
@@ -375,46 +347,47 @@ export default class MatlabSymbolCatalog {
     private readonly sourcesByUri: ReadonlyMap<string, SymbolSourceRecord>
     private readonly failedFiles: readonly string[]
     private readonly skippedFiles: readonly string[]
-    private readonly discoveryError?: string
 
     private constructor (
         records: readonly InternalCatalogRecord[],
         recordById: ReadonlyMap<string, InternalCatalogRecord>,
         sourcesByUri: ReadonlyMap<string, SymbolSourceRecord>,
         failedFiles: readonly string[],
-        skippedFiles: readonly string[],
-        discoveryError?: string
+        skippedFiles: readonly string[]
     ) {
         this.records = records
         this.recordById = recordById
         this.sourcesByUri = sourcesByUri
         this.failedFiles = failedFiles
         this.skippedFiles = skippedFiles
-        this.discoveryError = discoveryError
     }
 
     static build (input: BuildMatlabSymbolCatalogInput): MatlabSymbolCatalog {
-        const failedSet = new Set<string>(input.failedFiles)
-        const skippedSet = new Set<string>(input.skippedFiles)
+        const failed = new Map(input.failedFiles.map(uri => [canonicalFileKey(uri), toCanonicalFileUri(uri)]))
+        const skipped = new Map(input.skippedFiles.map(uri => [canonicalFileKey(uri), toCanonicalFileUri(uri)]))
         const rawRecords: InternalCatalogRecord[] = []
         const sourcesByUri = new Map<string, SymbolSourceRecord>()
         const parentRecordByChild = new Map<InternalCatalogRecord, InternalCatalogRecord>()
 
         const sortedKeys = Array.from(input.eligibleKeys).sort(compareStrings)
         for (const key of sortedKeys) {
+            // Workspace diagnostics account for open edits newer than the last indexed version.
+            if (failed.has(key) || skipped.has(key)) {
+                continue
+            }
             const entry = input.fileInfoIndex.getEntryByCanonicalKey(key)
             if (entry == null || !matchesIndexedFile(entry, key)) {
-                failedSet.add(key.startsWith('file:') ? toCanonicalFileUri(key.slice(5)) : key)
+                failed.set(key, toCanonicalFileUri(key.slice('file:'.length)))
                 continue
             }
             if (entry.status === 'skippedSizeLimit') {
-                skippedSet.add(entry.uri)
+                skipped.set(key, entry.uri)
                 continue
             }
             const codeInfo = entry.codeInfo
             const sourceRecord = buildCommittedSource(entry, key)
             if (sourceRecord == null || codeInfo == null) {
-                failedSet.add(entry.uri)
+                failed.set(key, entry.uri)
                 continue
             }
 
@@ -587,13 +560,12 @@ export default class MatlabSymbolCatalog {
             rawRecords,
             recordById,
             sourcesByUri,
-            Array.from(failedSet).sort(compareStrings),
-            Array.from(skippedSet).sort(compareStrings),
-            input.discoveryError
+            Array.from(failed.values()).sort(compareStrings),
+            Array.from(skipped.values()).sort(compareStrings)
         )
     }
 
-    query (options: ExecuteSymbolCatalogQueryOptions): SymbolQueryResult {
+    query (options: ExecuteSymbolCatalogQueryOptions): AnalyzedSymbolQueryResult {
         const includeSet = options.includeKinds != null ? new Set<SymbolKind>(options.includeKinds) : null
         const excludeSet = options.excludeKinds != null ? new Set<SymbolKind>(options.excludeKinds) : null
         const depth = Math.max(0, options.depth)
@@ -682,29 +654,9 @@ export default class MatlabSymbolCatalog {
             .map(uri => this.sourcesByUri.get(uri))
             .filter((src): src is SymbolSourceRecord => src != null)
 
-        const isPartial =
-            this.discoveryError != null ||
-            this.failedFiles.length > 0 ||
-            this.skippedFiles.length > 0
-
-        let reason: string | undefined
-        if (isPartial) {
-            const parts: string[] = []
-            if (this.discoveryError != null) {
-                parts.push(this.discoveryError)
-            }
-            if (this.failedFiles.length > 0) {
-                parts.push(`${this.failedFiles.length} file(s) failed to index`)
-            }
-            if (this.skippedFiles.length > 0) {
-                parts.push(`${this.skippedFiles.length} file(s) skipped`)
-            }
-            reason = parts.join('; ')
-        }
-
         return {
-            status: isPartial ? 'partial' : 'complete',
-            ...(reason != null ? { reason } : {}),
+            outcome: 'analyzed',
+            limitations: Array.from(options.limitations ?? []),
             scopeKind: options.scopeKind,
             view: options.view,
             matchedRootIds,

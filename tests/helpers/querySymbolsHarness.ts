@@ -16,7 +16,7 @@ import DocumentIndexer from '../../src/indexing/DocumentIndexer'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import Indexer from '../../src/indexing/Indexer'
 import { SymbolQueryParams } from '../../src/indexing/MatlabSymbolCatalog'
-import WorkspaceIndexer from '../../src/indexing/WorkspaceIndexer'
+import WorkspaceIndexer, { WorkspaceIndexState } from '../../src/indexing/WorkspaceIndexer'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../../src/lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../src/lifecycle/PathSynchronizer'
@@ -45,6 +45,9 @@ type HarnessCommand =
         readonly workspaceFolderUris: readonly string[]
         readonly indexWorkspace?: boolean
         readonly files: readonly HarnessFileFixture[]
+        readonly failedFiles?: readonly string[]
+        readonly skippedFiles?: readonly string[]
+        readonly discoveryError?: string
     }
     | {
         readonly op: 'setFile'
@@ -84,6 +87,7 @@ async function main (): Promise<void> {
     const openDocs = new Map<string, TextDocument>()
     let workspaceFolderUris: string[] = []
     let indexWorkspace = true
+    let discoveryError: string | undefined
 
     ConfigurationManager.getConfiguration = async (): Promise<Settings> => createSettings(indexWorkspace)
 
@@ -102,14 +106,20 @@ async function main (): Promise<void> {
         ensureClosedFileIndexedFromDisk: async () => ({ status: 'ok' as const })
     } as unknown as Indexer
 
-    const makeWsState = () => ({
-        state: 'complete' as const,
-        epoch: 1,
-        mutationEpoch: 0,
-        eligibleFileKeys: eligibleKeys,
-        failedFiles: [] as string[],
-        skippedFiles: [] as string[]
-    })
+    const makeWsState = (): WorkspaceIndexState => {
+        const entries = Array.from(fileInfoIndex.getAllEntries())
+        const failedFiles = entries.filter(entry => entry.status === 'error').map(entry => entry.uri)
+        const skippedFiles = entries.filter(entry => entry.status === 'skippedSizeLimit').map(entry => entry.uri)
+        return {
+            state: discoveryError != null || failedFiles.length > 0 || skippedFiles.length > 0 ? 'partial' : 'complete',
+            epoch: 1,
+            mutationEpoch: 0,
+            eligibleFileKeys: eligibleKeys,
+            failedFiles,
+            skippedFiles,
+            error: discoveryError
+        }
+    }
 
     const workspaceIndexer = {
         ensureWorkspaceIndexed: async () => makeWsState(),
@@ -197,6 +207,15 @@ async function main (): Promise<void> {
             if (cmd.op === 'init') {
                 workspaceFolderUris = [...cmd.workspaceFolderUris]
                 indexWorkspace = cmd.indexWorkspace ?? true
+                discoveryError = cmd.discoveryError
+                for (const uri of cmd.failedFiles ?? []) {
+                    fileInfoIndex.markFileFailed(uri, 'Indexing failed.')
+                    eligibleKeys.add(canonicalFileKey(uri))
+                }
+                for (const uri of cmd.skippedFiles ?? []) {
+                    fileInfoIndex.markFileSkipped(uri, 'File exceeds maxFileSizeForAnalysis.')
+                    eligibleKeys.add(canonicalFileKey(uri))
+                }
                 for (const file of cmd.files) {
                     applyFileFixture(file)
                 }

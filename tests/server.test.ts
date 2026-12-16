@@ -57,7 +57,7 @@ import PathSynchronizer from '../src/lifecycle/PathSynchronizer'
 import PathResolver from '../src/providers/navigation/PathResolver'
 import { startServer } from '../src/server'
 
-const MATLAB_ANALYSIS_PROTOCOL_VERSION = 29
+const MATLAB_ANALYSIS_PROTOCOL_VERSION = 30
 const analysisCapabilities = { matlabAnalysisProtocol: { version: MATLAB_ANALYSIS_PROTOCOL_VERSION } } as const
 
 interface MockLspConnection {
@@ -1009,7 +1009,8 @@ describe('server lifecycle and diagnostics orchestration', () => {
         ClientConnection._setConnection(lsp.connection)
 
         const mockQueryRes = {
-            status: 'complete' as const,
+            outcome: 'analyzed' as const,
+            limitations: [],
             scopeKind: 'workspace' as const,
             view: 'logical' as const,
             matchedRootIds: [],

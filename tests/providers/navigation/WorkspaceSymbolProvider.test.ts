@@ -19,9 +19,10 @@ import { URI } from 'vscode-uri'
 import DocumentIndexer from '../../../src/indexing/DocumentIndexer'
 import FileInfoIndex, { CodeInfo } from '../../../src/indexing/FileInfoIndex'
 import Indexer from '../../../src/indexing/Indexer'
+import type { AnalyzedSymbolQueryResult, SymbolQueryResult } from '../../../src/indexing/MatlabSymbolCatalog'
 import { createHierarchicalDocumentSymbols } from '../../../src/indexing/MatlabSymbolTree'
 import { SourceIndex } from '../../../src/indexing/MatlabSourceRecovery'
-import WorkspaceIndexer from '../../../src/indexing/WorkspaceIndexer'
+import WorkspaceIndexer, { WorkspaceIndexTimeoutError } from '../../../src/indexing/WorkspaceIndexer'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../../../src/lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from '../../../src/lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../../src/lifecycle/PathSynchronizer'
@@ -98,6 +99,13 @@ function createCodeInfo (
     }
 }
 
+function assertCleanAnalysis (result: SymbolQueryResult): asserts result is AnalyzedSymbolQueryResult {
+    assert.strictEqual(result.outcome, 'analyzed')
+    assert.deepStrictEqual(result.limitations, [])
+    assert.deepStrictEqual(result.failedFiles, [])
+    assert.deepStrictEqual(result.skippedFiles, [])
+}
+
 describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
     let fileInfoIndex: FileInfoIndex
     let matlabLifecycleManager: MatlabLifecycleManager
@@ -109,7 +117,6 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
     let documentManager: TextDocuments<TextDocument>
     let provider: WorkspaceSymbolProvider
     let eligibleKeys: Set<string>
-    let classFolderErrors: Map<string, string>
     let tempDirs: string[]
 
     const COMPILE_URI = 'file:///repo/matlab/src/+aa/+scenario/compile.m'
@@ -284,7 +291,6 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         tempDirs = []
         fileInfoIndex = new FileInfoIndex()
         eligibleKeys = new Set()
-        classFolderErrors = new Map()
         populateFixtureWorkspace()
 
         matlabLifecycleManager = new MatlabLifecycleManager()
@@ -315,10 +321,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             getState: sinon.stub().returns(wsState),
             getMutationEpoch: sinon.stub().returns(0),
             getWorkspaceFolderUris: sinon.stub().returns(['file:///repo']),
-            getClassFolderErrorState: sinon.stub().callsFake((dir: string) => {
-                const err = classFolderErrors.get(dir)
-                return err != null ? { status: 'error', error: err } : { status: 'ok' }
-            }),
+            getClassFolderErrorState: sinon.stub().returns({ status: 'ok' }),
             isUriEligibleForWorkspace: sinon.stub().returns(false)
         } as unknown as WorkspaceIndexer
 
@@ -379,7 +382,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             view: 'logical',
             depth: 0
         }, documentManager)
-        assert.strictEqual(dirRes.status, 'complete')
+        assertCleanAnalysis(dirRes)
         assert.strictEqual(dirRes.scopeKind, 'directory')
         assert.ok(dirRes.symbols.every(s => canonicalFileKey(s.uri) === canonicalFileKey(COMPILE_URI)))
         assert.strictEqual(dirRes.sources.length, 1)
@@ -392,7 +395,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             view: 'physical',
             depth: 0
         }, documentManager)
-        assert.strictEqual(physFileRes.status, 'complete')
+        assertCleanAnalysis(physFileRes)
         assert.strictEqual(physFileRes.matchedRootIds.length, 1)
         const protoSym = physFileRes.symbols.find(s => s.id === physFileRes.matchedRootIds[0])!
         assert.strictEqual(canonicalFileKey(protoSym.uri), canonicalFileKey(WIDGET_CLASS_URI))
@@ -406,7 +409,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             view: 'logical',
             depth: 1
         }, documentManager)
-        assert.strictEqual(logicalOverview.status, 'complete')
+        assertCleanAnalysis(logicalOverview)
         assert.strictEqual(logicalOverview.matchedRootIds.length, 1)
         const byId = new Map(logicalOverview.symbols.map(s => [s.id, s]))
         const widgetRoot = byId.get(logicalOverview.matchedRootIds[0])!
@@ -441,7 +444,9 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             view: 'logical',
             depth: 0
         }, documentManager)
-        assert.strictEqual(wsRes.status, 'unsupported')
+        assert.deepStrictEqual(wsRes, {
+            outcome: 'unsupported', scopeKind: 'workspace', view: 'logical', code: 'indexing_disabled'
+        })
 
         const dirRes = await provider.handleQuerySymbolsRequest({
             scope: { kind: 'directory', uri: 'file:///repo/matlab/src' },
@@ -449,7 +454,9 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             view: 'logical',
             depth: 0
         }, documentManager)
-        assert.strictEqual(dirRes.status, 'unsupported')
+        assert.deepStrictEqual(dirRes, {
+            outcome: 'unsupported', scopeKind: 'directory', view: 'logical', code: 'indexing_disabled'
+        })
 
         // Single-file physical query succeeds even with indexWorkspace=false
         const filePhysRes = await provider.handleQuerySymbolsRequest({
@@ -458,7 +465,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             view: 'physical',
             depth: 1
         }, documentManager)
-        assert.strictEqual(filePhysRes.status, 'complete')
+        assertCleanAnalysis(filePhysRes)
         assert.strictEqual(filePhysRes.matchedRootIds.length, 1)
 
         // Single-file logical overview on a non-@Class file succeeds with indexWorkspace=false
@@ -468,7 +475,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             view: 'logical',
             depth: 1
         }, documentManager)
-        assert.strictEqual(nonAtClassLogical.status, 'complete')
+        assertCleanAnalysis(nonAtClassLogical)
         assert.strictEqual(nonAtClassLogical.matchedRootIds.length, 2)
 
         // Single-file logical depth=0 on @Class classdef stays targeted and succeeds with indexWorkspace=false
@@ -478,7 +485,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             view: 'logical',
             depth: 0
         }, documentManager)
-        assert.strictEqual(atClassLogicalDepthZero.status, 'complete')
+        assertCleanAnalysis(atClassLogicalDepthZero)
         assert.strictEqual(atClassLogicalDepthZero.matchedRootIds.length, 1)
 
         // Single-file logical overview with depth>0 on @Class classdef returns unsupported when indexWorkspace=false
@@ -488,7 +495,9 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             view: 'logical',
             depth: 1
         }, documentManager)
-        assert.strictEqual(atClassLogical.status, 'unsupported')
+        assert.deepStrictEqual(atClassLogical, {
+            outcome: 'unsupported', scopeKind: 'file', view: 'logical', code: 'indexing_disabled'
+        })
     })
 
     it('standard workspace/symbol is strictly passive and never triggers MATLAB launch when disconnected', async () => {
@@ -505,11 +514,13 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             view: 'logical',
             depth: 0
         }, documentManager)
-        assert.strictEqual(statusRes.status, 'unsupported')
+        assert.deepStrictEqual(statusRes, {
+            outcome: 'unsupported', scopeKind: 'workspace', view: 'logical', code: 'matlab_unavailable'
+        })
         assert.strictEqual(getConnStub.called, false)
     })
 
-    it('returns partial WITH available healthy symbols when a dirty open document fails to parse', async () => {
+    it('reports failed files and retains healthy symbols when a dirty open document fails to parse', async () => {
         const dirtyUri = 'file:///repo/matlab/src/broken.m'
         const dirtyDoc = TextDocument.create(dirtyUri, 'matlab', 2, 'function broken(\n')
         const dirtyTok = fileInfoIndex.markDocumentOpen(dirtyUri, 2)
@@ -526,35 +537,153 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             view: 'logical',
             depth: 0
         }, documentManager)
-        assert.strictEqual(res.status, 'partial')
+        assert.strictEqual(res.outcome, 'analyzed')
+        assert.deepStrictEqual(res.limitations, [])
         assert.ok(res.failedFiles.some(f => canonicalFileKey(f) === canonicalFileKey(dirtyUri)))
-        // Healthy symbols are still returned alongside partial completeness
         assert.strictEqual(res.matchedRootIds.length, 1)
         assert.strictEqual(res.symbols[0].qualifiedName, 'aa.scenario.compile')
 
-        // Single-file Path A query on the dirty open document reports partial with failedFiles
+        // The single-file query identifies the same failed document
         const dirtyFileRes = await provider.handleQuerySymbolsRequest({
             scope: { kind: 'file', uri: dirtyUri },
             selector: { kind: 'all' },
             view: 'physical',
             depth: 0
         }, documentManager)
-        assert.strictEqual(dirtyFileRes.status, 'partial')
+        assert.strictEqual(dirtyFileRes.outcome, 'analyzed')
+        assert.deepStrictEqual(dirtyFileRes.limitations, [])
         assert.deepStrictEqual(dirtyFileRes.symbols, [])
         assert.ok(dirtyFileRes.failedFiles.some(f => canonicalFileKey(f) === canonicalFileKey(dirtyUri)))
 
-        // Path B logical @Widget overview preserves healthy Widget + unprototyped when helper.m fails
+        // The logical overview preserves Widget and unprototyped when helper.m fails
         assert.strictEqual(fileInfoIndex.markFileFailed(WIDGET_HELPER_URI, 'Syntax error in helper.m'), true)
-        const partialWidgetOverview = await provider.handleQuerySymbolsRequest({
+        const widgetOverview = await provider.handleQuerySymbolsRequest({
             scope: { kind: 'file', uri: WIDGET_CLASS_URI },
             selector: { kind: 'all', topLevelOnly: true },
             view: 'logical',
             depth: 1
         }, documentManager)
-        assert.strictEqual(partialWidgetOverview.status, 'partial')
-        assert.ok(partialWidgetOverview.failedFiles.some(f => canonicalFileKey(f) === canonicalFileKey(WIDGET_HELPER_URI)))
-        assert.strictEqual(partialWidgetOverview.matchedRootIds.length, 1)
-        assert.ok(partialWidgetOverview.symbols.some(s => s.name === 'unprototyped'))
+        assert.strictEqual(widgetOverview.outcome, 'analyzed')
+        assert.deepStrictEqual(widgetOverview.limitations, [])
+        assert.ok(widgetOverview.failedFiles.some(f => canonicalFileKey(f) === canonicalFileKey(WIDGET_HELPER_URI)))
+        assert.strictEqual(widgetOverview.matchedRootIds.length, 1)
+        assert.ok(widgetOverview.symbols.some(s => s.name === 'unprototyped'))
+    })
+
+    it('reports workspace discovery independently of file diagnostics, even without matches', async () => {
+        const query = {
+            scope: { kind: 'workspace' }, view: 'logical', depth: 0,
+            selector: { kind: 'namePath', segments: [{ name: 'noMatch' }], matchMode: 'exact' }
+        }
+        const empty = {
+            outcome: 'analyzed', scopeKind: 'workspace', view: 'logical',
+            matchedRootIds: [], symbols: [], sources: [], failedFiles: [], skippedFiles: [], limitations: []
+        }
+        assert.deepStrictEqual(await provider.handleQuerySymbolsRequest(query, documentManager), empty)
+
+        const state = workspaceIndexer.getState()
+        state.state = 'partial'
+        state.error = 'Skipped symbolic link /repo/private/link during MATLAB workspace discovery'
+        const limited = { ...empty, limitations: ['workspace_discovery'] }
+        assert.deepStrictEqual(await provider.handleQuerySymbolsRequest(query, documentManager), limited)
+
+        const failed = 'file:///repo/matlab/broken.m'
+        const skipped = 'file:///repo/matlab/large.m'
+        state.failedFiles = [failed]
+        state.skippedFiles = [skipped]
+        state.eligibleFileKeys.add(canonicalFileKey(failed))
+        state.eligibleFileKeys.add(canonicalFileKey(skipped))
+        fileInfoIndex.markFileFailed(failed, 'Parse failed')
+        fileInfoIndex.markFileSkipped(skipped, 'Size limit')
+        assert.deepStrictEqual(await provider.handleQuerySymbolsRequest(query, documentManager), {
+            ...limited, failedFiles: [failed], skippedFiles: [skipped]
+        })
+    })
+
+    it('counts an edited file once when the previous open version exceeded the size limit', async () => {
+        const uri = 'file:///repo/matlab/large.m'
+        const token = fileInfoIndex.markDocumentOpen(uri, 1)
+        fileInfoIndex.markFileSkipped(uri, 'Size limit', token)
+        const state = workspaceIndexer.getState()
+        state.eligibleFileKeys.add(canonicalFileKey(uri))
+        state.state = 'partial'
+        state.skippedFiles = [uri]
+
+        // The edit arrives after the initial document flush, while workspace indexing is pending.
+        let document = TextDocument.create(uri, 'matlab', 1, '%'.repeat(10_000))
+        documentManager.all = () => [document]
+        ;(workspaceIndexer.ensureWorkspaceIndexed as sinon.SinonStub).callsFake(async () => {
+            document = TextDocument.update(document, [{ text: 'x = 2;\n' }], 2)
+            fileInfoIndex.markDocumentChanged(uri, 2)
+            return state
+        })
+
+        const result = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'workspace' }, selector: { kind: 'all' }, view: 'physical', depth: 0
+        }, documentManager)
+        assert.strictEqual(result.outcome, 'analyzed')
+        assert.deepStrictEqual(result.failedFiles, [uri])
+        assert.deepStrictEqual(result.skippedFiles, [])
+    })
+
+    it('reports discovery once when the workspace and class folder are both incomplete', async () => {
+        const state = workspaceIndexer.getState()
+        state.state = 'partial'
+        state.error = 'Workspace discovery interrupted'
+        ;(workspaceIndexer.getClassFolderErrorState as sinon.SinonStub).returns({
+            status: 'partial', error: 'Skipped symbolic link in @Widget'
+        })
+        const result = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'file', uri: WIDGET_CLASS_URI },
+            selector: { kind: 'all', topLevelOnly: true }, view: 'logical', depth: 1
+        }, documentManager)
+        assert.strictEqual(result.outcome, 'analyzed')
+        assert.deepStrictEqual(result.limitations, ['workspace_discovery'])
+        assert.strictEqual(result.matchedRootIds.length, 1)
+    })
+
+    it('distinguishes indexing timeouts from indexing failures without returning error text', async () => {
+        for (const [error, limitation] of [
+            [new WorkspaceIndexTimeoutError('Workspace indexing timed out after 1ms'), 'indexing_timeout'],
+            [new Error('Could not index /repo/private'), 'indexing_failed']
+        ] as const) {
+            ;(workspaceIndexer.ensureWorkspaceIndexed as sinon.SinonStub).rejects(error)
+            const result = await provider.handleQuerySymbolsRequest({
+                scope: { kind: 'workspace' }, selector: { kind: 'all' }, view: 'physical', depth: 0
+            }, documentManager)
+            assert.deepStrictEqual(result, {
+                outcome: 'analyzed', scopeKind: 'workspace', view: 'physical', limitations: [limitation],
+                matchedRootIds: [], symbols: [], sources: [], failedFiles: [], skippedFiles: []
+            })
+        }
+    })
+
+    it('keeps distinct in-scope diagnostics when workspace indexing fails', async () => {
+        const state = workspaceIndexer.getState()
+        const failed = 'file:///repo/sub/failed.m'
+        const skipped = 'file:///repo/sub/skipped.m'
+        state.state = 'failed'
+        state.error = 'Could not index /repo/sub'
+        state.failedFiles = [failed, 'file:///repo/sub/%66ailed.m', 'file:///repo/outer.m']
+        state.skippedFiles = [skipped, 'file:///repo/other.m']
+        const result = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'directory', uri: 'file:///repo/sub' },
+            selector: { kind: 'all' }, view: 'physical', depth: 0
+        }, documentManager)
+        assert.deepStrictEqual(result, {
+            outcome: 'analyzed', scopeKind: 'directory', view: 'physical', limitations: ['indexing_failed'],
+            matchedRootIds: [], symbols: [], sources: [], failedFiles: [failed], skippedFiles: [skipped]
+        })
+    })
+
+    it('distinguishes an unindexed class from one outside the workspace', async () => {
+        const result = await provider.handleQuerySymbolsRequest({
+            scope: { kind: 'file', uri: 'file:///repo/matlab/src/@Missing/Missing.m' },
+            selector: { kind: 'all', topLevelOnly: true }, view: 'logical', depth: 1
+        }, documentManager)
+        assert.deepStrictEqual(result, {
+            outcome: 'unsupported', scopeKind: 'file', view: 'logical', code: 'not_indexed'
+        })
     })
 
     it('retries once on mid-query snapshot mutation and throws ContentModified if mutation persists', async () => {
@@ -635,6 +764,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
                 view: 'logical',
                 depth: 0
             }, documentManager)
+            assertCleanAnalysis(result)
             assert.ok(result.symbols.some(symbol => symbol.name === 'compile'))
         }
     })
@@ -646,7 +776,9 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             view: 'logical',
             depth: 0
         }, documentManager)
-        assert.strictEqual(outsideDir.status, 'unsupported')
+        assert.deepStrictEqual(outsideDir, {
+            outcome: 'unsupported', scopeKind: 'directory', view: 'logical', code: 'outside_workspace'
+        })
 
         // Malformed queries throw InvalidParams
         const badPayloads: unknown[] = [
@@ -724,7 +856,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         assert.notStrictEqual(entry3.rawByteSha256, sha1)
     })
 
-    it('excludes closed sources missing digest evidence and returns partial coverage with healthy symbols', async () => {
+    it('reports closed sources missing digest evidence and keeps healthy symbols', async () => {
         const localIndex = new FileInfoIndex()
         const healthyUri = 'file:///repo/matlab/src/healthy.m'
         const missingDigestUri = 'file:///repo/matlab/src/hashless.m'
@@ -775,7 +907,8 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             depth: 0
         }, documentManager)
 
-        assert.strictEqual(res.status, 'partial')
+        assert.strictEqual(res.outcome, 'analyzed')
+        assert.deepStrictEqual(res.limitations, [])
         assert.deepStrictEqual(res.symbols.map(s => s.name), ['healthy'])
         assert.strictEqual(res.sources.length, 1)
         assert.strictEqual(canonicalFileKey(res.sources[0].uri), canonicalFileKey(healthyUri))
@@ -859,7 +992,8 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             depth: 0
         }, localDocMgr)
 
-        assert.strictEqual(res.status, 'partial')
+        assert.strictEqual(res.outcome, 'analyzed')
+        assert.deepStrictEqual(res.limitations, [])
         assert.deepStrictEqual(res.symbols.map(s => s.name), ['healthy'])
         assert.strictEqual(res.sources.length, 1)
         assert.strictEqual(canonicalFileKey(res.sources[0].uri), canonicalFileKey(healthyUri))
@@ -899,7 +1033,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         }, documentManager)
 
         assert.strictEqual(ensureClosedStub.callCount, 2)
-        assert.strictEqual(res.status, 'complete')
+        assertCleanAnalysis(res)
         assert.deepStrictEqual(res.symbols.map(s => s.name), ['freshFn'])
         assert.deepStrictEqual(res.sources, [{ uri: targetUri, lifecycleState: 'closed', rawByteSha256: currentDigest }])
     })
@@ -1018,10 +1152,10 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
 
         assert.strictEqual(callsByUri.get(uriA), 2)
         assert.strictEqual(callsByUri.get(uriB), 2)
-        assert.strictEqual(resA.status, 'complete')
+        assertCleanAnalysis(resA)
         assert.deepStrictEqual(resA.symbols.map(s => s.name), ['alphaCurrent'])
         assert.deepStrictEqual(resA.sources, [{ uri: uriA, lifecycleState: 'closed', rawByteSha256: digestA }])
-        assert.strictEqual(resB.status, 'complete')
+        assertCleanAnalysis(resB)
         assert.deepStrictEqual(resB.symbols.map(s => s.name), ['betaCurrent'])
         assert.deepStrictEqual(resB.sources, [{ uri: uriB, lifecycleState: 'closed', rawByteSha256: digestB }])
     })
