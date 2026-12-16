@@ -19,6 +19,7 @@ import {
     NavigationDeclarationRole,
     NavigationEntity,
     NavigationSourceRecord,
+    normalizeAmbiguityCodes,
     SectionNavigationEntity,
     SymbolNavigationEntity
 } from '../providers/navigation/MatlabNavigationProtocol'
@@ -554,7 +555,44 @@ export class NavigationEntityTableBuilder {
     }
 }
 
-export function buildDefinitionV6FromLegacyOutcome (
+type LocalDefinitionCandidateInfo = Extract<DefinitionCandidateInfo, { kind: 'local' }>
+
+export function encodeDefinitionCandidates (
+    rawCandidates: readonly DefinitionCandidateInfo[],
+    encodeLocal: (candidate: LocalDefinitionCandidateInfo) => string | null
+): DefinitionCandidateV6[] {
+    const candidates: DefinitionCandidateV6[] = []
+    for (const cand of rawCandidates) {
+        if (cand.kind === 'local') {
+            const entityId = encodeLocal(cand)
+            if (entityId != null) {
+                candidates.push({
+                    kind: 'local',
+                    label: cand.label.trim().length > 0 ? cand.label : cand.uri,
+                    entityId
+                })
+            }
+        } else if (cand.kind === 'external') {
+            const label = cand.label.trim().length > 0 ? cand.label : cand.externalTarget.qualifiedName
+            candidates.push({
+                kind: 'external',
+                label,
+                externalTarget: cand.externalTarget
+            })
+        } else {
+            const label = cand.label.trim()
+            if (label.length > 0) {
+                candidates.push({
+                    kind: 'label',
+                    label
+                })
+            }
+        }
+    }
+    return candidates
+}
+
+export function buildDefinitionFromOutcome (
     outcome: DefinitionWithStatusResult,
     trackedView: TrackedFileInfoView,
     isUriInWorkspace: (uri: string) => boolean
@@ -616,57 +654,25 @@ export function buildDefinitionV6FromLegacyOutcome (
 
     if (outcome.status === 'ambiguous') {
         const table = new NavigationEntityTableBuilder()
-        const candidates: DefinitionCandidateV6[] = []
-        const rawCandidates: readonly DefinitionCandidateInfo[] = outcome.candidates ?? []
-        for (const cand of rawCandidates) {
-            if (cand.kind === 'local') {
+        const candidates = encodeDefinitionCandidates(outcome.candidates, cand => {
+            if (!isUriInWorkspace(cand.uri)) {
                 const label = cand.label.trim().length > 0 ? cand.label : cand.uri
-                if (!isUriInWorkspace(cand.uri)) {
-                    throw new ResponseError(
-                        ErrorCodes.InternalError,
-                        `Local ambiguity candidate "${label}" points outside the workspace (${cand.uri}).`
-                    )
-                }
-                const ids = table.addDeclarations([Location.create(cand.uri, cand.range)], trackedView)
-                if (ids == null) {
-                    return { missingSourceUris: table.getMissingSourceUris() }
-                }
-                const entityId = ids[0]
-                candidates.push({
-                    kind: 'local',
-                    label,
-                    entityId
-                })
-            } else if (cand.kind === 'external') {
-                const label = cand.label.trim().length > 0 ? cand.label : cand.externalTarget.qualifiedName
-                candidates.push({
-                    kind: 'external',
-                    label,
-                    externalTarget: cand.externalTarget
-                })
-            } else {
-                const label = cand.label.trim()
-                if (label.length > 0) {
-                    candidates.push({
-                        kind: 'label',
-                        label
-                    })
-                }
+                throw new ResponseError(
+                    ErrorCodes.InternalError,
+                    `Local ambiguity candidate "${label}" points outside the workspace (${cand.uri}).`
+                )
             }
-        }
-        const reason = (outcome.reason != null && outcome.reason.trim().length > 0)
-            ? outcome.reason
-            : 'Multiple conflicting declarations match this target.'
-        if (candidates.length === 0) {
-            throw new ResponseError(
-                ErrorCodes.InternalError,
-                `Ambiguous definition outcome lacked candidate declarations: ${reason}`
-            )
+            const ids = table.addDeclarations([Location.create(cand.uri, cand.range)], trackedView)
+            return ids?.[0] ?? null
+        })
+        const missingSourceUris = table.getMissingSourceUris()
+        if (missingSourceUris.length > 0) {
+            return { missingSourceUris }
         }
         return {
             result: {
                 status: 'ambiguous',
-                reason,
+                ambiguityCodes: normalizeAmbiguityCodes(outcome.ambiguityCodes),
                 candidates,
                 entities: table.buildEntities(),
                 sources: table.buildSources()

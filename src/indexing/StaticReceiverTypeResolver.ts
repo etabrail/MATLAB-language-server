@@ -49,6 +49,7 @@ import {
 } from '../utils/CanonicalUriUtils'
 import * as FileNameUtils from '../utils/FileNameUtils'
 import { isPositionWithinRange } from '../utils/PositionUtils'
+import { AmbiguityCode } from '../providers/navigation/MatlabNavigationProtocol'
 
 export type StaticReceiverCandidateInfo =
     | {
@@ -99,7 +100,7 @@ export type ResolvedClassHandle =
     }
     | {
         readonly kind: 'ambiguous'
-        readonly reason: string
+        readonly ambiguityCodes: readonly AmbiguityCode[]
         readonly candidates: StaticReceiverCandidateInfo[]
     }
     | {
@@ -485,7 +486,7 @@ export async function resolveClassByName (
     if (aliasAmbiguityReasons.length > 0) {
         return {
             kind: 'ambiguous',
-            reason: `Ambiguous import prevents resolving class "${rawClassName}": ${aliasAmbiguityReasons.join('; ')}`,
+            ambiguityCodes: ['import_scope'],
             candidates: []
         }
     }
@@ -591,7 +592,10 @@ export async function resolveClassByName (
         }
 
         if (activeImports.wildcardPrefixes.length > 0) {
-            const wildcardHits: Array<Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' }>> = []
+            const wildcardHits: Array<{
+                handle: Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' }>
+                label: string
+            }> = []
             const seenHitKeys = new Set<string>()
             for (const prefix of activeImports.wildcardPrefixes) {
                 const cand = `${prefix}.${rawClassName}`
@@ -606,29 +610,29 @@ export async function resolveClassByName (
                         )}`
                     if (!seenHitKeys.has(hitKey)) {
                         seenHitKeys.add(hitKey)
-                        wildcardHits.push(hit)
+                        wildcardHits.push({ handle: hit, label: cand })
                     }
                 }
             }
             if (wildcardHits.length === 1) {
-                return wildcardHits[0]
+                return wildcardHits[0].handle
             }
             if (wildcardHits.length > 1) {
                 return {
                     kind: 'ambiguous',
-                    reason: `Multiple wildcard imports match class "${rawClassName}": ${wildcardHits.map(h => h.qualifiedName).join(', ')}.`,
-                    candidates: wildcardHits.map((h): StaticReceiverCandidateInfo => {
+                    ambiguityCodes: ['wildcard_import'],
+                    candidates: wildcardHits.map(({ handle: h, label }): StaticReceiverCandidateInfo => {
                         if (h.kind === 'workspace_class') {
                             return {
                                 kind: 'local',
-                                label: h.qualifiedName,
+                                label,
                                 uri: h.uri,
                                 range: h.classdefInfo.declarationNameId.range
                             }
                         }
                         return {
                             kind: 'external',
-                            label: h.qualifiedName,
+                            label,
                             externalTarget: h.uri != null
                                 ? createFileExternalTarget(h.qualifiedName, 'class', h.uri)
                                 : createMetadataExternalTarget(h.qualifiedName, 'class')

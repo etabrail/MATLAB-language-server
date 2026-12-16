@@ -17,7 +17,7 @@ import { ExternalClassMetadataProvider, ExternalClassMetadataResult } from '../.
 import DocumentIndexer from '../../src/indexing/DocumentIndexer'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import Indexer, { IndexSingleResult } from '../../src/indexing/Indexer'
-import { buildDefinitionV6FromLegacyOutcome, NavigationEntityTableBuilder } from '../../src/indexing/MatlabDefinitionResolver'
+import { buildDefinitionFromOutcome, NavigationEntityTableBuilder } from '../../src/indexing/MatlabDefinitionResolver'
 import MatlabNavigationSession, { NavigationReadTracker } from '../../src/indexing/MatlabNavigationSession'
 import PhysicalFileAnalysis from '../../src/indexing/PhysicalFileAnalysis'
 import WorkspaceIndexer, { WorkspaceIndexState } from '../../src/indexing/WorkspaceIndexer'
@@ -471,10 +471,15 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             const tracker = sinon.createStubInstance(NavigationReadTracker)
             tracker.getEntry.returns(entry)
             const range = Range.create(0, 0, 0, 0)
-            const built = buildDefinitionV6FromLegacyOutcome({
+            const built = buildDefinitionFromOutcome({
                 status,
                 locations: status === 'resolved' ? [{ uri, range }] : [],
-                candidates: status === 'ambiguous' ? [{ kind: 'local', label: 'a', uri, range }] : undefined
+                ...(status === 'ambiguous'
+                    ? {
+                        ambiguityCodes: ['import_scope'] as const,
+                        candidates: [{ kind: 'local' as const, label: 'a', uri, range }]
+                    }
+                    : {})
             }, tracker, () => true)
             assert.deepStrictEqual(built, { missingSourceUris: [uri] })
         })
@@ -495,7 +500,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             tracker.getEntry.returns(current).onFirstCall().returns(first)
             tracker.getPhysicalFile.returns(physicalFileFor(h, uri)).onFirstCall().returns(firstFile)
             const loc = { uri, range: Range.create(0, 0, 0, 0) }
-            const built = buildDefinitionV6FromLegacyOutcome({
+            const built = buildDefinitionFromOutcome({
                 status: 'resolved',
                 locations: [loc, loc]
             }, tracker, () => true)
@@ -1335,7 +1340,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         h.pathMap.set('callee', calleeUri)
 
         // Evict callee's committed entry right AFTER DefinitionProvider.resolveAtPosition returns on attempt 1
-        // so buildDefinitionV6FromLegacyOutcome observes missingSourceUris after a mid-attempt mutation,
+        // so buildDefinitionFromOutcome observes missingSourceUris after a mid-attempt mutation,
         // then restore callee before attempt 2. Must retry (not fail immediately with RequestFailed).
         const defProvider = (h.session as unknown as { definitionProvider: DefinitionProvider }).definitionProvider
         const origPrepare = defProvider.prepareTargetSession.bind(defProvider)

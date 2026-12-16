@@ -2,6 +2,10 @@
 
 import { Range } from 'vscode-languageserver'
 import { externalTargetKey } from '../providers/navigation/ExternalTarget'
+import {
+    AmbiguityCode,
+    normalizeAmbiguityCodes
+} from '../providers/navigation/MatlabNavigationProtocol'
 import type {
     CallEdge,
     CallSite,
@@ -19,15 +23,26 @@ interface MutableResolvedSite {
     readonly edgeKeys: Set<string>
 }
 
-interface MutableUnresolvedSite {
+interface MutableUnresolvedSiteBase {
     readonly range: Range
     readonly expression: string
     readonly kind: 'unresolved'
-    readonly issue: OutgoingCallUnresolvedKind
-    readonly reason: string
     readonly candidates: DefinitionCandidateV6[]
     readonly candidateKeys: Set<string>
 }
+
+type MutableUnresolvedSite = MutableUnresolvedSiteBase & (
+    | {
+        readonly issue: 'ambiguous'
+        ambiguityCodes: AmbiguityCode[]
+        readonly reason?: never
+    }
+    | {
+        readonly issue: Exclude<OutgoingCallUnresolvedKind, 'ambiguous'>
+        readonly reason: string
+        readonly ambiguityCodes?: never
+    }
+)
 
 type MutableSiteEntry = MutableResolvedSite | MutableUnresolvedSite
 
@@ -162,15 +177,24 @@ export default class OutgoingCallSites {
 
         // Incoming site is unresolved
         if (existing == null) {
-            const entry: MutableUnresolvedSite = {
+            const base = {
                 range: cloneRange(site.range),
                 expression: site.expression,
-                kind: 'unresolved',
-                issue: site.issue,
-                reason: site.reason,
+                kind: 'unresolved' as const,
                 candidates: [],
                 candidateKeys: new Set<string>()
             }
+            const entry: MutableUnresolvedSite = site.issue === 'ambiguous'
+                ? {
+                        ...base,
+                        issue: 'ambiguous',
+                        ambiguityCodes: normalizeAmbiguityCodes(site.ambiguityCodes)
+                    }
+                : {
+                        ...base,
+                        issue: site.issue,
+                        reason: site.reason
+                    }
             for (const cand of site.candidates) {
                 this.appendCandidate(entry, cand)
             }
@@ -179,23 +203,49 @@ export default class OutgoingCallSites {
         }
 
         if (existing.kind === 'unresolved') {
+            let target = existing
+            if (site.issue === 'ambiguous') {
+                if (existing.issue === 'ambiguous') {
+                    existing.ambiguityCodes.push(...site.ambiguityCodes)
+                } else {
+                    target = {
+                        range: existing.range,
+                        expression: existing.expression,
+                        kind: 'unresolved',
+                        issue: 'ambiguous',
+                        ambiguityCodes: normalizeAmbiguityCodes(site.ambiguityCodes),
+                        candidates: existing.candidates,
+                        candidateKeys: existing.candidateKeys
+                    }
+                    this.entries.set(key, target)
+                }
+            }
             for (const cand of site.candidates) {
-                this.appendCandidate(existing, cand)
+                this.appendCandidate(target, cand)
             }
             return
         }
 
         // Existing was resolved, incoming failed proof -> downgrade to unresolved and preserve
         // both incoming candidates and previously proven edges as candidates.
-        const downgraded: MutableUnresolvedSite = {
+        const base = {
             range: existing.range,
             expression: existing.expression,
-            kind: 'unresolved',
-            issue: site.issue,
-            reason: site.reason,
+            kind: 'unresolved' as const,
             candidates: [],
             candidateKeys: new Set<string>()
         }
+        const downgraded: MutableUnresolvedSite = site.issue === 'ambiguous'
+            ? {
+                    ...base,
+                    issue: 'ambiguous',
+                    ambiguityCodes: normalizeAmbiguityCodes(site.ambiguityCodes)
+                }
+            : {
+                    ...base,
+                    issue: site.issue,
+                    reason: site.reason
+                }
         for (const cand of site.candidates) {
             this.appendCandidate(downgraded, cand)
         }
@@ -217,14 +267,23 @@ export default class OutgoingCallSites {
                 }
                 return resolved
             }
-            const unresolved: UnresolvedCallSite = {
+            const base = {
                 range: cloneRange(entry.range),
                 expression: entry.expression,
-                kind: 'unresolved',
-                issue: entry.issue,
-                reason: entry.reason,
+                kind: 'unresolved' as const,
                 candidates: [...entry.candidates]
             }
+            const unresolved: UnresolvedCallSite = entry.issue === 'ambiguous'
+                ? {
+                        ...base,
+                        issue: 'ambiguous',
+                        ambiguityCodes: normalizeAmbiguityCodes(entry.ambiguityCodes)
+                    }
+                : {
+                        ...base,
+                        issue: entry.issue,
+                        reason: entry.reason
+                    }
             return unresolved
         })
     }

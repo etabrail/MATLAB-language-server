@@ -31,6 +31,7 @@ import {
     parseArgumentsBlockTypes
 } from './DynamicDispatchAnalyzer'
 import {
+    encodeDefinitionCandidates,
     materializeExactSymbolEntityForLocation,
     NavigationEntityTableBuilder,
     NavigationEntityWithoutId
@@ -59,6 +60,10 @@ import {
 import * as FileNameUtils from '../utils/FileNameUtils'
 import { isPositionWithinRange } from '../utils/PositionUtils'
 
+import {
+    AmbiguityCode,
+    normalizeAmbiguityCodes
+} from '../providers/navigation/MatlabNavigationProtocol'
 import type {
     AnalyzedCalls,
     CallEdge,
@@ -1284,66 +1289,59 @@ export async function analyzeOutgoingCalls (
         range: Range,
         expression: string,
         issue: OutgoingCallUnresolvedKind,
-        reason: string,
+        detail: string | readonly AmbiguityCode[],
         candidates: readonly DefinitionCandidateV6[] = []
     ): void => {
+        if (issue === 'ambiguous') {
+            if (typeof detail === 'string') {
+                throw new Error('Ambiguous outgoing call requires structured ambiguity codes.')
+            }
+            sitesCollector.record({
+                range,
+                expression,
+                kind: 'unresolved',
+                issue,
+                ambiguityCodes: normalizeAmbiguityCodes(detail),
+                candidates
+            })
+            return
+        }
+        if (typeof detail !== 'string') {
+            throw new Error(`Outgoing call issue "${issue}" requires a reason.`)
+        }
         sitesCollector.record({
             range,
             expression,
             kind: 'unresolved',
             issue,
-            reason,
+            reason: detail,
             candidates
         })
     }
 
     const materializeCandidates = (rawCandidates?: readonly DefinitionCandidateInfo[]): DefinitionCandidateV6[] => {
-        if (rawCandidates == null || rawCandidates.length === 0) {
-            return []
-        }
-        const out: DefinitionCandidateV6[] = []
-        for (const cand of rawCandidates) {
-            if (cand.kind === 'local') {
-                if (!session.isUriInWorkspace(cand.uri)) {
-                    continue
-                }
-                const candUri = toCanonicalFileUri(cand.uri)
-                const candEntry = trackedView.getEntry(candUri)
-                const file = trackedView.getPhysicalFile(candUri)
-                let spec: NavigationEntityWithoutId | null = null
-                if (candEntry != null && isScriptEntry(candEntry) && isZeroEmptyRange(cand.range)) {
-                    spec = file?.fileEntity ?? null
-                } else {
-                    const exact = materializeExactSymbolEntityForLocation(
-                        Location.create(candUri, cand.range),
-                        file,
-                        { expectedKinds: CALLABLE_SYMBOL_KINDS, allowSection: false }
-                    )
-                    if (exact != null && exact.entityKind === 'symbol') {
-                        spec = exact
-                    }
-                }
-                if (spec != null) {
-                    const id = registerEntity(spec, candEntry, cand.label)
-                    if (id != null) {
-                        out.push({ kind: 'local', label: cand.label, entityId: id })
-                    }
-                }
-            } else if (cand.kind === 'external') {
-                const label = cand.label.trim().length > 0 ? cand.label : cand.externalTarget.qualifiedName
-                out.push({
-                    kind: 'external',
-                    label,
-                    externalTarget: cand.externalTarget
-                })
+        return encodeDefinitionCandidates(rawCandidates ?? [], cand => {
+            if (!session.isUriInWorkspace(cand.uri)) {
+                return null
+            }
+            const candUri = toCanonicalFileUri(cand.uri)
+            const candEntry = trackedView.getEntry(candUri)
+            const file = trackedView.getPhysicalFile(candUri)
+            let spec: NavigationEntityWithoutId | null = null
+            if (candEntry != null && isScriptEntry(candEntry) && isZeroEmptyRange(cand.range)) {
+                spec = file?.fileEntity ?? null
             } else {
-                const label = cand.label.trim()
-                if (label.length > 0) {
-                    out.push({ kind: 'label', label })
+                const exact = materializeExactSymbolEntityForLocation(
+                    Location.create(candUri, cand.range),
+                    file,
+                    { expectedKinds: CALLABLE_SYMBOL_KINDS, allowSection: false }
+                )
+                if (exact != null && exact.entityKind === 'symbol') {
+                    spec = exact
                 }
             }
-        }
-        return out
+            return spec == null ? null : registerEntity(spec, candEntry, cand.label)
+        })
     }
 
     const buildExternalEdge = (
@@ -1481,7 +1479,7 @@ export async function analyzeOutgoingCalls (
                 fromRange,
                 expression,
                 'ambiguous',
-                res.reason ?? `Ambiguous target for "${expression}".`,
+                res.ambiguityCodes,
                 materializeCandidates(res.candidates)
             )
             return
@@ -1966,7 +1964,7 @@ export async function analyzeOutgoingCalls (
                         chainRange,
                         chainText,
                         'ambiguous',
-                        receiverClass.reason,
+                        receiverClass.ambiguityCodes,
                         materializeCandidates(receiverClass.candidates)
                     )
                 }

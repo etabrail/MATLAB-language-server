@@ -202,7 +202,9 @@ describe('HoverProvider & MvmExternalHelpProvider (Wave 8b & 8c)', () => {
             resolveStub.resolves({
                 status: badStatus,
                 locations: [],
-                reason: 'test reason'
+                ...(badStatus === 'ambiguous'
+                    ? { ambiguityCodes: ['import_scope'] as const, candidates: [] }
+                    : { reason: 'test reason' })
             } satisfies DefinitionWithStatusResult)
             const badHover = await provider.handleHoverRequest(
                 { textDocument: { uri: CALLER_URI }, position: Position.create(0, 10) },

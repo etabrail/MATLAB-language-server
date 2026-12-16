@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v35
+# MATLAB Analysis Protocol v36
 
 ## Overview
 
@@ -8,7 +8,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 35
+      "version": 36
     }
   }
 }
@@ -16,7 +16,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 
 Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
-Install both repositories as a matched v35 pair. Both sides reject v34. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v36 pair. Both sides reject v35. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -47,6 +47,21 @@ Strict invariants enforced by both endpoints:
   - `{ "kind": "external", "label": string, "externalTarget": ExternalTarget }` (backed by a verified external target)
   - `{ "kind": "label", "label": string }` (display label only; creates no entity or source record and is never emitted as a resolved call edge)
 - External identity grouping on both sides uses `(origin, qualifiedName, kind, canonicalFileKey(uri) | null)`. Serena's outgoing-calls renderer reports `external_callees_count` when `include_external=False`, includes `origin`, `qualified_name`, `kind`, optional `uri` (for `origin: "file"` only), and per-site `expression`, `range`, `edge_kind`, and `is_virtual_dispatch` when `include_external=True`, and formats pathless metadata declaration messages without inventing file locations.
+
+### Ambiguity decisions and candidate evidence
+
+Ambiguous definition results and ambiguous outgoing-call sites replace free-text `reason` with a nonempty `ambiguityCodes` array. Codes are distinct and ordered lexically. `candidates` is always present and may be empty; it is evidence, not a requirement for reporting ambiguity.
+
+| Code | Meaning |
+| --- | --- |
+| `import_scope` | An import rule prevents unique resolution in this scope. |
+| `wildcard_import` | More than one wildcard import matches the name or class. |
+| `inherited_member` | More than one superclass defines the member. |
+| `inherited_property_type` | Superclasses specify different types for the property. |
+
+An ambiguous definition has exactly `status`, `ambiguityCodes`, `candidates`, `entities` and `sources`. An ambiguous outgoing site has exactly `kind: "unresolved"`, `issue: "ambiguous"`, `range`, `expression`, `ambiguityCodes` and `candidates`. Other unresolved issues keep their own `reason`; release-dependent disagreement remains `release_ambiguous`, and named target selection failure remains `target_ambiguous`.
+
+Serena validates the complete entity and source tables before applying project rules. Excluded local or file-backed external alternatives produce one path-free drop per candidate occurrence. Admitted candidates stay ambiguous even when only one remains, and excluded candidates are never converted to display labels. Serena generates the explanation from the codes after admission and shows at most five visible declaration labels plus the hidden count.
 
 ## Source identity and revisions
 
@@ -318,7 +333,7 @@ Serena checks the source table against all returned locations before it filters 
 
 ### `matlab/definitionWithStatus`
 
-The `entities` table contains exactly the local declarations or local ambiguity candidates. Each entity is a symbol, binding, file or section. The `sources` table identifies the revision of each distinct entity file. For a resolved definition, `declarationIds` lists all valid declarations in order. The primary entity comes first. A concrete `@Class/method.m` implementation takes precedence over its linked prototype.
+The `entities` table contains exactly the local declarations or local ambiguity candidates. Each entity is a symbol, binding, file or section. The `sources` table identifies the revision of each distinct entity file. For a resolved definition, `declarationIds` lists all valid declarations in order. The primary entity comes first. A concrete `@Class/method.m` implementation takes precedence over its linked prototype. An ambiguous result uses `ambiguityCodes` and may have an empty `candidates`, `entities` and `sources` table when the conflict is known without candidate declarations.
 
 ### Coverage for references and implementations
 
@@ -403,7 +418,7 @@ Outgoing calls work with either workspace indexing setting. The server checks th
 
 The response has one of two closed forms.
 
-- `outcome: "analyzed"` requires `callerId`, `callerKind`, `sites`, `entities` and `sources`. It permits an optional `prototypeId`. The sites can be resolved, unresolved or a mixture. Each unresolved site carries its own `issue`, nonempty `reason` and `candidates`.
+- `outcome: "analyzed"` requires `callerId`, `callerKind`, `sites`, `entities` and `sources`. It permits an optional `prototypeId`. The sites can be resolved, unresolved or a mixture. Each unresolved site carries its own `issue` and `candidates`; non-ambiguous issues also carry `reason`, while ambiguous sites carry `ambiguityCodes`.
 - `outcome: "unsupported"` has only `outcome` and a nonempty `reason`.
 
 `callerId` identifies the physical executable symbol or proven script file. Include `prototypeId` only for a distinct, linked `@Class` method prototype. All site ranges use the physical caller's zero-based UTF-16 coordinates.
@@ -513,7 +528,7 @@ A stale result stops the transaction before any write. A synchronization failure
 
 Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in both `tests/fixtures/matlab-source-revision.json` and `tests/fixtures/matlab-navigation.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 172 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
+The gate requires all 176 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
 
 | Cases | Checks |
 | ---: | --- |
@@ -543,5 +558,9 @@ The gate requires all 172 cases to pass with zero skips. Each struct shape scena
 | 170 | Safe delete of `@Solo` exposing the single `resources` inventory with its class folder tree, and a committed deletion over both |
 | 171 | Rejection of a legacy v34-shaped token (`touchedFileHashes`/`touchedDirectoryUris`) and of edits decoded outside the plan inventory |
 | 172 | Decode-once execution: the immutable operations survive wire-edit tampering, while the digest still binds the submitted edit |
+| 173 | Conflicting exact imports produce `import_scope` with zero candidates in definition and outgoing calls |
+| 174 | Visible receiver alternatives preserve both qualified candidates and zero drops |
+| 175 | Mixed receiver visibility retains one candidate and reports one hidden candidate per lookup/site |
+| 176 | Fully hidden receiver alternatives retain ambiguity and report two hidden candidates per lookup/site |
 
 Release or roll back the two builds together.

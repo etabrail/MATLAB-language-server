@@ -28,7 +28,9 @@ import FileInfoIndex, {
 import { PrepareDefinitionSessionOptions } from '../../indexing/MatlabDefinitionResolver'
 import MatlabNavigationSession, { BoundAnalysisOptions, NavigationSessionDependencies } from '../../indexing/MatlabNavigationSession'
 import {
+    AmbiguityCode,
     DefinitionV6Result,
+    normalizeAmbiguityCodes,
     parseDefinitionV6Params
 } from './MatlabNavigationProtocol'
 import DocumentIndexer from '../../indexing/DocumentIndexer'
@@ -108,15 +110,26 @@ export type DefinitionUnsupportedCause = 'unverified_target' | 'release_ambiguou
 
 export type DefinitionCandidateInfo = StaticReceiverCandidateInfo
 
-export interface DefinitionWithStatusResult {
+interface DefinitionOutcomeBase {
     readonly locations: Location[]
     readonly locationBranchRanks?: readonly number[]
-    readonly status: DefinitionStatus
     readonly reason?: string
     readonly unsupportedCause?: DefinitionUnsupportedCause
     readonly externalTarget?: ExternalTarget
     readonly candidates?: DefinitionCandidateInfo[]
 }
+
+export type DefinitionWithStatusResult =
+    | (DefinitionOutcomeBase & { readonly status: 'resolved' })
+    | (DefinitionOutcomeBase & { readonly status: 'external' })
+    | (Omit<DefinitionOutcomeBase, 'reason'> & {
+        readonly status: 'ambiguous'
+        readonly ambiguityCodes: readonly AmbiguityCode[]
+        readonly candidates: DefinitionCandidateInfo[]
+        readonly reason?: never
+    })
+    | (DefinitionOutcomeBase & { readonly status: 'unsupported' })
+    | (DefinitionOutcomeBase & { readonly status: 'not_found' })
 
 export interface DefinitionDependencies {
     readonly matlabLifecycleManager: MatlabLifecycleManager
@@ -168,7 +181,7 @@ type ResolvedMemberOutcome =
     }
     | {
         readonly kind: 'ambiguous'
-        readonly reason: string
+        readonly ambiguityCodes: readonly AmbiguityCode[]
         readonly candidates: DefinitionCandidateInfo[]
     }
     | {
@@ -179,6 +192,18 @@ type ResolvedMemberOutcome =
     | {
         readonly kind: 'not_found'
     }
+
+function ambiguousDefinition (
+    ambiguityCodes: readonly AmbiguityCode[],
+    candidates: DefinitionCandidateInfo[] = []
+): DefinitionWithStatusResult {
+    return {
+        locations: [],
+        status: 'ambiguous',
+        ambiguityCodes: normalizeAmbiguityCodes(ambiguityCodes),
+        candidates
+    }
+}
 
 const IDENT_START_RE = /[A-Za-z]/
 const IDENT_CONT_RE = /[A-Za-z0-9_]/
@@ -584,10 +609,12 @@ function definitionResultsMatch (a: DefinitionWithStatusResult, b: DefinitionWit
         const bKey = b.externalTarget != null ? externalTargetKey(b.externalTarget) : ''
         return aKey === bKey && locationsMatch(a.locations, b.locations)
     }
-    if (a.status === 'ambiguous') {
-        const aKeys = (a.candidates ?? []).map(definitionCandidateComparisonKey).sort().join('\0')
-        const bKeys = (b.candidates ?? []).map(definitionCandidateComparisonKey).sort().join('\0')
-        return aKeys === bKeys && (aKeys.length > 0 || a.reason === b.reason)
+    if (a.status === 'ambiguous' && b.status === 'ambiguous') {
+        const aKeys = a.candidates.map(definitionCandidateComparisonKey).sort().join('\0')
+        const bKeys = b.candidates.map(definitionCandidateComparisonKey).sort().join('\0')
+        const aCodes = normalizeAmbiguityCodes(a.ambiguityCodes).join('\0')
+        const bCodes = normalizeAmbiguityCodes(b.ambiguityCodes).join('\0')
+        return aKeys === bKeys && aCodes === bCodes
     }
     if (a.status === 'unsupported') {
         return a.unsupportedCause === b.unsupportedCause
@@ -1727,14 +1754,16 @@ class DefinitionProvider {
             // Walk upward through direct superclasses
             const workspaceHits = new Map<string, { loc: Location, label: string }>()
             const externalHits = new Map<string, Extract<ResolvedMemberOutcome, { kind: 'external' }>>()
-            const ambiguousReasons: string[] = []
+            const ambiguousCodes = new Set<AmbiguityCode>()
             const ambiguousCandidates: DefinitionCandidateInfo[] = []
             let firstUnsupported: Extract<ResolvedMemberOutcome, { kind: 'unsupported' }> | undefined
 
             for (const baseRef of startClass.classdefInfo.baseClasses) {
                 const resolvedBase = await resolveClassByName(baseRef.name, startClass.uri, undefined)
                 if (resolvedBase.kind === 'ambiguous') {
-                    ambiguousReasons.push(resolvedBase.reason)
+                    for (const code of resolvedBase.ambiguityCodes) {
+                        ambiguousCodes.add(code)
+                    }
                     ambiguousCandidates.push(...resolvedBase.candidates)
                     continue
                 }
@@ -1757,38 +1786,37 @@ class DefinitionProvider {
                 } else if (subRes.kind === 'external') {
                     externalHits.set(externalTargetKey(subRes.externalTarget), subRes)
                 } else if (subRes.kind === 'ambiguous') {
-                    ambiguousReasons.push(subRes.reason)
+                    for (const code of subRes.ambiguityCodes) {
+                        ambiguousCodes.add(code)
+                    }
                     ambiguousCandidates.push(...subRes.candidates)
                 } else if (subRes.kind === 'unsupported' && firstUnsupported == null) {
                     firstUnsupported = subRes
                 }
             }
 
-            if (ambiguousReasons.length > 0) {
-                return {
-                    kind: 'ambiguous',
-                    reason: ambiguousReasons.join('; '),
-                    candidates: ambiguousCandidates
-                }
-            }
-
             const wsValues = Array.from(workspaceHits.values())
             const extValues = Array.from(externalHits.values())
             const totalDistinct = wsValues.length + extValues.length
+            const directCandidates: DefinitionCandidateInfo[] = totalDistinct > 1
+                ? [
+                        ...wsValues.map((w): DefinitionCandidateInfo => ({ kind: 'local', label: w.label, uri: w.loc.uri, range: w.loc.range })),
+                        ...extValues.map((e): DefinitionCandidateInfo => ({
+                            kind: 'external',
+                            label: e.externalTarget.qualifiedName,
+                            externalTarget: e.externalTarget
+                        }))
+                    ]
+                : []
 
             if (totalDistinct > 1) {
-                const candidates: DefinitionCandidateInfo[] = [
-                    ...wsValues.map((w): DefinitionCandidateInfo => ({ kind: 'local', label: w.label, uri: w.loc.uri, range: w.loc.range })),
-                    ...extValues.map((e): DefinitionCandidateInfo => ({
-                        kind: 'external',
-                        label: e.externalTarget.qualifiedName,
-                        externalTarget: e.externalTarget
-                    }))
-                ]
+                ambiguousCodes.add('inherited_member')
+            }
+            if (ambiguousCodes.size > 0) {
                 return {
                     kind: 'ambiguous',
-                    reason: `Multiple superclasses of "${startClass.qualifiedName}" define "${memberName}": ${candidates.map(c => c.label).join(', ')}.`,
-                    candidates
+                    ambiguityCodes: normalizeAmbiguityCodes([...ambiguousCodes]),
+                    candidates: [...ambiguousCandidates, ...directCandidates]
                 }
             }
 
@@ -1835,13 +1863,15 @@ class DefinitionProvider {
             }
 
             const resolvedHits = new Map<string, Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' }>>()
-            const ambiguousReasons: string[] = []
+            const ambiguousCodes = new Set<AmbiguityCode>()
             const ambiguousCandidates: DefinitionCandidateInfo[] = []
 
             for (const baseRef of ownerClass.classdefInfo.baseClasses) {
                 const resolvedBase = await resolveClassByName(baseRef.name, ownerClass.uri, undefined)
                 if (resolvedBase.kind === 'ambiguous') {
-                    ambiguousReasons.push(resolvedBase.reason)
+                    for (const code of resolvedBase.ambiguityCodes) {
+                        ambiguousCodes.add(code)
+                    }
                     ambiguousCandidates.push(...resolvedBase.candidates)
                     continue
                 }
@@ -1859,22 +1889,16 @@ class DefinitionProvider {
                         resolvedHits.set(extKey, hit)
                     }
                 } else if (hit.kind === 'ambiguous') {
-                    ambiguousReasons.push(hit.reason)
+                    for (const code of hit.ambiguityCodes) {
+                        ambiguousCodes.add(code)
+                    }
                     ambiguousCandidates.push(...hit.candidates)
                 }
             }
 
-            if (ambiguousReasons.length > 0) {
-                return {
-                    kind: 'ambiguous',
-                    reason: ambiguousReasons.join('; '),
-                    candidates: ambiguousCandidates
-                }
-            }
-
             const distinctHits = Array.from(resolvedHits.values())
-            if (distinctHits.length > 1) {
-                const candidates: DefinitionCandidateInfo[] = distinctHits.map((h): DefinitionCandidateInfo => {
+            const directCandidates: DefinitionCandidateInfo[] = distinctHits.length > 1
+                ? distinctHits.map((h): DefinitionCandidateInfo => {
                     if (h.kind === 'workspace_class') {
                         return {
                             kind: 'local',
@@ -1891,10 +1915,16 @@ class DefinitionProvider {
                             : createMetadataExternalTarget(h.qualifiedName, 'class')
                     }
                 })
+                : []
+
+            if (distinctHits.length > 1) {
+                ambiguousCodes.add('inherited_property_type')
+            }
+            if (ambiguousCodes.size > 0) {
                 return {
                     kind: 'ambiguous',
-                    reason: `Multiple superclasses of "${ownerClass.qualifiedName}" declare property "${propName}" with conflicting types: ${candidates.map(c => c.label).join(', ')}.`,
-                    candidates
+                    ambiguityCodes: normalizeAmbiguityCodes([...ambiguousCodes]),
+                    candidates: [...ambiguousCandidates, ...directCandidates]
                 }
             }
             if (distinctHits.length === 1) {
@@ -2002,12 +2032,7 @@ class DefinitionProvider {
             const receiverClass = await resolveStaticReceiverClass(varName, ctx)
 
             if (receiverClass.kind === 'ambiguous') {
-                return {
-                    locations: [],
-                    status: 'ambiguous',
-                    reason: receiverClass.reason,
-                    candidates: receiverClass.candidates
-                }
+                return ambiguousDefinition(receiverClass.ambiguityCodes, receiverClass.candidates)
             }
 
             // Explicit `struct(...)` receiver: resolve direct or nested local field writes (`s.field`, `s.a.b`)
@@ -2047,12 +2072,7 @@ class DefinitionProvider {
                 const intermediateProp = components[k].name
                 const nextClass = await resolveTypedPropertyClass(currentClass, intermediateProp)
                 if (nextClass.kind === 'ambiguous') {
-                    return {
-                        locations: [],
-                        status: 'ambiguous',
-                        reason: nextClass.reason,
-                        candidates: nextClass.candidates
-                    }
+                    return ambiguousDefinition(nextClass.ambiguityCodes, nextClass.candidates)
                 }
                 if (nextClass.kind === 'primitive_type') {
                     return {
@@ -2085,12 +2105,7 @@ class DefinitionProvider {
                 }
             }
             if (memberOutcome.kind === 'ambiguous') {
-                return {
-                    locations: [],
-                    status: 'ambiguous',
-                    reason: memberOutcome.reason,
-                    candidates: memberOutcome.candidates
-                }
+                return ambiguousDefinition(memberOutcome.ambiguityCodes, memberOutcome.candidates)
             }
             if (memberOutcome.kind === 'unsupported') {
                 return {
@@ -2191,12 +2206,7 @@ class DefinitionProvider {
                             }
                         }
                         if (memberRes.kind === 'ambiguous') {
-                            return {
-                                locations: [],
-                                status: 'ambiguous',
-                                reason: memberRes.reason,
-                                candidates: memberRes.candidates
-                            }
+                            return ambiguousDefinition(memberRes.ambiguityCodes, memberRes.candidates)
                         }
                         if (memberRes.kind === 'unsupported') {
                             return {
@@ -2344,12 +2354,7 @@ class DefinitionProvider {
                 const memberName = expr.slice(lastDot + 1)
                 const resolvedClass = await resolveClassByName(classPrefix, contextUri, undefined)
                 if (resolvedClass.kind === 'ambiguous') {
-                    return {
-                        locations: [],
-                        status: 'ambiguous',
-                        reason: resolvedClass.reason,
-                        candidates: resolvedClass.candidates
-                    }
+                    return ambiguousDefinition(resolvedClass.ambiguityCodes, resolvedClass.candidates)
                 }
                 if (resolvedClass.kind === 'workspace_class' || resolvedClass.kind === 'external_class') {
                     const memberRes = await resolveMemberInClassHierarchy(resolvedClass, memberName)
@@ -2365,12 +2370,7 @@ class DefinitionProvider {
                         }
                     }
                     if (memberRes.kind === 'ambiguous') {
-                        return {
-                            locations: [],
-                            status: 'ambiguous',
-                            reason: memberRes.reason,
-                            candidates: memberRes.candidates
-                        }
+                        return ambiguousDefinition(memberRes.ambiguityCodes, memberRes.candidates)
                     }
                     if (memberRes.kind === 'unsupported') {
                         return {
@@ -2416,11 +2416,7 @@ class DefinitionProvider {
 
             const aliasAmbiguityReasons = getImportAmbiguityForAlias(activeImports, selectedSlice[0])
             if (aliasAmbiguityReasons.length > 0) {
-                return {
-                    locations: [],
-                    status: 'ambiguous',
-                    reason: `Ambiguous import prevents resolving "${rawJoined}": ${aliasAmbiguityReasons.join('; ')}`
-                }
+                return ambiguousDefinition(['import_scope'])
             }
 
             let sawDirectory = false
@@ -2503,12 +2499,7 @@ class DefinitionProvider {
                                 label: candidateLabel
                             }
                         })
-                        return {
-                            locations: [],
-                            status: 'ambiguous',
-                            reason: `Multiple wildcard imports match "${rawJoined}".`,
-                            candidates
-                        }
+                        return ambiguousDefinition(['wildcard_import'], candidates)
                     }
                 }
             }
@@ -2566,11 +2557,7 @@ class DefinitionProvider {
                             const frameTable = frameTables[i]
                             const ownAmbiguity = frameTable.getOwnAmbiguityForAlias(bareName)
                             if (ownAmbiguity.length > 0) {
-                                return {
-                                    locations: [],
-                                    status: 'ambiguous',
-                                    reason: `Ambiguous import prevents resolving "${bareName}": ${ownAmbiguity.join('; ')}`
-                                }
+                                return ambiguousDefinition(['import_scope'])
                             }
                             const ownExact = frameTable.getOwnExactByAlias().get(bareName)
                             if (ownExact != null) {
@@ -2599,11 +2586,7 @@ class DefinitionProvider {
                     } else {
                         const ownAmbiguity = ctxForMode.importTable.getOwnAmbiguityForAlias(bareName)
                         if (ownAmbiguity.length > 0) {
-                            return {
-                                locations: [],
-                                status: 'ambiguous',
-                                reason: `Ambiguous import prevents resolving "${bareName}": ${ownAmbiguity.join('; ')}`
-                            }
+                            return ambiguousDefinition(['import_scope'])
                         }
                         if (scopeImports.exactByAlias.has(bareName)) {
                             return await resolveWithImportsAndPackageCheck(components, 0, scopeImports, false)
@@ -2640,11 +2623,7 @@ class DefinitionProvider {
                 } else {
                     const ownAmbiguity = ctxForMode.importTable.getOwnAmbiguityForAlias(bareName)
                     if (ownAmbiguity.length > 0) {
-                        return {
-                            locations: [],
-                            status: 'ambiguous',
-                            reason: `Ambiguous import prevents resolving "${bareName}": ${ownAmbiguity.join('; ')}`
-                        }
+                        return ambiguousDefinition(['import_scope'])
                     }
                     const ownExact = ctxForMode.importTable.getOwnExactByAlias().get(bareName)
                     if (ownExact != null) {
@@ -2715,12 +2694,7 @@ class DefinitionProvider {
                 if (!isFunctionHandle && firstArgIdName != null) {
                     const firstArgClass = await resolveStaticReceiverClass(firstArgIdName, ctxForMode)
                     if (firstArgClass.kind === 'ambiguous') {
-                        return {
-                            locations: [],
-                            status: 'ambiguous',
-                            reason: firstArgClass.reason,
-                            candidates: firstArgClass.candidates
-                        }
+                        return ambiguousDefinition(firstArgClass.ambiguityCodes, firstArgClass.candidates)
                     }
                     if (firstArgClass.kind === 'workspace_class' || firstArgClass.kind === 'external_class') {
                         const methodOutcome = await resolveMemberInClassHierarchy(
@@ -2741,12 +2715,7 @@ class DefinitionProvider {
                             }
                         }
                         if (methodOutcome.kind === 'ambiguous') {
-                            return {
-                                locations: [],
-                                status: 'ambiguous',
-                                reason: methodOutcome.reason,
-                                candidates: methodOutcome.candidates
-                            }
+                            return ambiguousDefinition(methodOutcome.ambiguityCodes, methodOutcome.candidates)
                         }
                         if (methodOutcome.kind === 'unsupported') {
                             return {
@@ -2829,12 +2798,7 @@ class DefinitionProvider {
                             }
                         }
                         if (resolvedBase.kind === 'ambiguous') {
-                            return {
-                                locations: [],
-                                status: 'ambiguous',
-                                reason: resolvedBase.reason,
-                                candidates: resolvedBase.candidates
-                            }
+                            return ambiguousDefinition(resolvedBase.ambiguityCodes, resolvedBase.candidates)
                         }
                         return {
                             locations: [],
@@ -3012,12 +2976,7 @@ class DefinitionProvider {
                             }
                         }
                         if (resolvedMeta.kind === 'ambiguous') {
-                            return {
-                                locations: [],
-                                status: 'ambiguous',
-                                reason: resolvedMeta.reason,
-                                candidates: resolvedMeta.candidates
-                            }
+                            return ambiguousDefinition(resolvedMeta.ambiguityCodes, resolvedMeta.candidates)
                         }
                         return {
                             locations: [],
@@ -3054,12 +3013,7 @@ class DefinitionProvider {
                         enclosingCtx.importTable.getScopeImports()
                     )
                     if (resolvedSuper.kind === 'ambiguous') {
-                        return {
-                            locations: [],
-                            status: 'ambiguous',
-                            reason: resolvedSuper.reason,
-                            candidates: resolvedSuper.candidates
-                        }
+                        return ambiguousDefinition(resolvedSuper.ambiguityCodes, resolvedSuper.candidates)
                     }
                     if (resolvedSuper.kind === 'not_found' || resolvedSuper.kind === 'primitive_type') {
                         return {
@@ -3106,12 +3060,7 @@ class DefinitionProvider {
                         }
                     }
                     if (memberRes.kind === 'ambiguous') {
-                        return {
-                            locations: [],
-                            status: 'ambiguous',
-                            reason: memberRes.reason,
-                            candidates: memberRes.candidates
-                        }
+                        return ambiguousDefinition(memberRes.ambiguityCodes, memberRes.candidates)
                     }
                     if (memberRes.kind === 'unsupported') {
                         return {

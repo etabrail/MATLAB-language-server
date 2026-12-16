@@ -105,6 +105,23 @@ export type OutgoingCallUnresolvedKind =
     | 'not_found'
     | 'unverified_target'
 
+export const AMBIGUITY_CODES = [
+    'import_scope',
+    'wildcard_import',
+    'inherited_member',
+    'inherited_property_type'
+] as const
+
+export type AmbiguityCode = typeof AMBIGUITY_CODES[number]
+
+export function normalizeAmbiguityCodes (codes: readonly AmbiguityCode[]): AmbiguityCode[] {
+    const distinct = new Set(codes)
+    if (distinct.size === 0) {
+        throw new Error('Ambiguous result requires at least one cause.')
+    }
+    return [...distinct].sort()
+}
+
 export type CallTarget =
     | {
         readonly kind: 'entity'
@@ -129,14 +146,25 @@ export interface ResolvedCallSite {
     readonly edges: readonly CallEdge[]
 }
 
-export interface UnresolvedCallSite {
+interface UnresolvedCallSiteBase {
     readonly range: Range
     readonly expression: string
     readonly kind: 'unresolved'
-    readonly issue: OutgoingCallUnresolvedKind
-    readonly reason: string
     readonly candidates: readonly DefinitionCandidateV6[]
 }
+
+export type UnresolvedCallSite = UnresolvedCallSiteBase & (
+    | {
+        readonly issue: 'ambiguous'
+        readonly ambiguityCodes: readonly AmbiguityCode[]
+        readonly reason?: never
+    }
+    | {
+        readonly issue: Exclude<OutgoingCallUnresolvedKind, 'ambiguous'>
+        readonly reason: string
+        readonly ambiguityCodes?: never
+    }
+)
 
 export type CallSite = ResolvedCallSite | UnresolvedCallSite
 
@@ -249,7 +277,7 @@ export type DefinitionV6Result =
     }
     | {
         readonly status: 'ambiguous'
-        readonly reason: string
+        readonly ambiguityCodes: readonly AmbiguityCode[]
         readonly candidates: readonly DefinitionCandidateV6[]
         readonly entities: readonly NavigationEntity[]
         readonly sources: readonly NavigationSourceRecord[]

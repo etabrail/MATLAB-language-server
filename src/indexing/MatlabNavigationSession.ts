@@ -47,7 +47,7 @@ import {
 } from './OutgoingCallsEngine'
 import MatlabRunResolver, { isScriptEntry } from './MatlabRunResolver'
 import {
-    buildDefinitionV6FromLegacyOutcome,
+    buildDefinitionFromOutcome,
     buildEntityFromFlattenedNode,
     comparePositions,
     compareRanges,
@@ -882,10 +882,10 @@ export default class MatlabNavigationSession {
 
         reportTelemetry(RequestType.Definition)
 
-        const legacyOutcome = await session.resolveAtPosition(target.position)
+        const outcome = await session.resolveAtPosition(target.position)
 
-        const built = buildDefinitionV6FromLegacyOutcome(
-            legacyOutcome,
+        const built = buildDefinitionFromOutcome(
+            outcome,
             tracker,
             session.isUriInWorkspace
         )

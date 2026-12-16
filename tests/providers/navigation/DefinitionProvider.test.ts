@@ -30,7 +30,7 @@ import NotificationService from '../../../src/notifications/NotificationService'
 import DefinitionProvider from '../../../src/providers/navigation/DefinitionProvider'
 import { createFileExternalTarget } from '../../../src/providers/navigation/ExternalTarget'
 import { NavigationReadTracker } from '../../../src/indexing/MatlabNavigationSession'
-import { buildDefinitionV6FromLegacyOutcome } from '../../../src/indexing/MatlabDefinitionResolver'
+import { buildDefinitionFromOutcome } from '../../../src/indexing/MatlabDefinitionResolver'
 import PathResolver, { PathResolutionResult } from '../../../src/providers/navigation/PathResolver'
 import { RenameEnvironmentInfo, RenameEnvironmentProvider } from '../../../src/refactoring/MatlabRenameEnvironmentService'
 import { canonicalFileKey, toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
@@ -591,7 +591,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         )
         assert.strictEqual(ambRes.status, 'ambiguous')
         assert.strictEqual(ambRes.locations.length, 0)
-        assert.strictEqual(ambRes.reason, 'Multiple wildcard imports match "compute".')
+        assert.deepStrictEqual(ambRes.ambiguityCodes, ['wildcard_import'])
         assert.deepStrictEqual(ambRes.candidates?.map(({ kind, label }) => ({ kind, label })), [
             { kind: 'local', label: 'pkgA.compute' },
             { kind: 'local', label: 'pkgB.compute' }
@@ -1578,7 +1578,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(unaffectedRes.locations[0].range.start.line, 4)
     })
 
-    it('fails closed on reassigned/tainted self-receiver, filters static/private methods in Step 7, and detects conflicting inherited typed properties', async () => {
+    it('fails closed on reassigned/tainted self-receiver, filters static/private methods in Step 7, and detects inherited member and property conflicts', async () => {
         const classAPath = path.join(tempDir, 'ClassA.m')
         const classBPath = path.join(tempDir, 'ClassB.m')
         const pathStaticPath = path.join(tempDir, 'statFn.m')
@@ -1621,13 +1621,34 @@ describe('DefinitionProvider (Wave 7)', () => {
             'end'
         ].join('\n')
 
-        const base1Src = 'classdef PropBase1\n    properties\n        child ClassA\n    end\nend\n'
-        const base2Src = 'classdef PropBase2\n    properties\n        child ClassB\n    end\nend\n'
+        const base1Src = [
+            'classdef PropBase1',
+            '    properties',
+            '        child ClassA',
+            '    end',
+            '    methods',
+            '        function shared(obj)',
+            '        end',
+            '    end',
+            'end'
+        ].join('\n')
+        const base2Src = [
+            'classdef PropBase2',
+            '    properties',
+            '        child ClassB',
+            '    end',
+            '    methods',
+            '        function shared(obj)',
+            '        end',
+            '    end',
+            'end'
+        ].join('\n')
         const derivedSrc = [
             'classdef PropDerived < PropBase1 & PropBase2',
             '    methods',
             '        function go(obj)',
             '            obj.child.bar();',
+            '            obj.shared();',
             '        end',
             '    end',
             'end'
@@ -1641,7 +1662,8 @@ describe('DefinitionProvider (Wave 7)', () => {
                 statFn: pathStaticPath,
                 privFn: pathPrivPath,
                 PropBase1: base1Path,
-                PropBase2: base2Path
+                PropBase2: base2Path,
+                PropDerived: derivedPath
             }
         })
 
@@ -1800,16 +1822,18 @@ describe('DefinitionProvider (Wave 7)', () => {
                 globals: [],
                 classScope: {
                     declarationNameId: { name: 'PropBase1', range: [0, 9, 0, 18] },
-                    range: [0, 0, 4, 3],
+                    range: [0, 0, 8, 3],
                     isPublic: true,
                     baseClasses: [],
                     propertiesBlocks: [{ name: 'properties', range: [1, 4, 3, 7] }],
                     enumerationsBlocks: [],
-                    methodsBlocks: [],
+                    methodsBlocks: [{ name: 'methods', range: [4, 4, 6, 7] }],
                     eventsBlocks: [],
                     properties: [{ name: 'child', range: [2, 8, 2, 13], isPublic: true }],
                     enumerations: [],
-                    nestedScopes: []
+                    nestedScopes: [
+                        createRawFunction('shared', [5, 17, 5, 23], [5, 8, 6, 11], { inputArgs: ['obj'] })
+                    ]
                 },
                 functionScopes: []
             }
@@ -1824,16 +1848,18 @@ describe('DefinitionProvider (Wave 7)', () => {
                 globals: [],
                 classScope: {
                     declarationNameId: { name: 'PropBase2', range: [0, 9, 0, 18] },
-                    range: [0, 0, 4, 3],
+                    range: [0, 0, 8, 3],
                     isPublic: true,
                     baseClasses: [],
                     propertiesBlocks: [{ name: 'properties', range: [1, 4, 3, 7] }],
                     enumerationsBlocks: [],
-                    methodsBlocks: [],
+                    methodsBlocks: [{ name: 'methods', range: [4, 4, 6, 7] }],
                     eventsBlocks: [],
                     properties: [{ name: 'child', range: [2, 8, 2, 13], isPublic: true }],
                     enumerations: [],
-                    nestedScopes: []
+                    nestedScopes: [
+                        createRawFunction('shared', [5, 17, 5, 23], [5, 8, 6, 11], { inputArgs: ['obj'] })
+                    ]
                 },
                 functionScopes: []
             }
@@ -1848,7 +1874,7 @@ describe('DefinitionProvider (Wave 7)', () => {
                 globals: [],
                 classScope: {
                     declarationNameId: { name: 'PropDerived', range: [0, 9, 0, 20] },
-                    range: [0, 0, 6, 3],
+                    range: [0, 0, 7, 3],
                     isPublic: true,
                     baseClasses: [
                         { name: 'PropBase1', range: [0, 23, 0, 32] },
@@ -1861,17 +1887,27 @@ describe('DefinitionProvider (Wave 7)', () => {
                     properties: [],
                     enumerations: [],
                     nestedScopes: [
-                        createRawFunction('go', [2, 17, 2, 19], [2, 8, 4, 11], {
+                        createRawFunction('go', [2, 17, 2, 19], [2, 8, 5, 11], {
                             inputArgs: ['obj'],
-                            variableReferences: [{
-                                name: 'obj.child.bar',
-                                range: [3, 12, 3, 25],
-                                components: [
-                                    { name: 'obj', range: [3, 12, 3, 15] },
-                                    { name: 'child', range: [3, 16, 3, 21] },
-                                    { name: 'bar', range: [3, 22, 3, 25] }
-                                ]
-                            }]
+                            variableReferences: [
+                                {
+                                    name: 'obj.child.bar',
+                                    range: [3, 12, 3, 25],
+                                    components: [
+                                        { name: 'obj', range: [3, 12, 3, 15] },
+                                        { name: 'child', range: [3, 16, 3, 21] },
+                                        { name: 'bar', range: [3, 22, 3, 25] }
+                                    ]
+                                },
+                                {
+                                    name: 'obj.shared',
+                                    range: [4, 12, 4, 21],
+                                    components: [
+                                        { name: 'obj', range: [4, 12, 4, 15] },
+                                        { name: 'shared', range: [4, 16, 4, 21] }
+                                    ]
+                                }
+                            ]
                         })
                     ]
                 },
@@ -1915,7 +1951,16 @@ describe('DefinitionProvider (Wave 7)', () => {
             h.documentManager
         )
         assert.strictEqual(conflictPropRes.status, 'ambiguous')
+        assert.deepStrictEqual(conflictPropRes.ambiguityCodes, ['inherited_property_type'])
         assert.ok((conflictPropRes.candidates?.length ?? 0) >= 2)
+
+        const conflictMemberRes = await h.provider.resolveDefinitionStatusForDocument(
+            { textDocument: { uri: derivedUri }, position: Position.create(4, 18) },
+            h.documentManager
+        )
+        assert.strictEqual(conflictMemberRes.status, 'ambiguous')
+        assert.deepStrictEqual(conflictMemberRes.ambiguityCodes, ['inherited_member'])
+        assert.deepStrictEqual(conflictMemberRes.candidates.map(c => c.label), ['PropBase1.shared', 'PropBase2.shared'])
     })
 
     it('recovers exact external .m ranges, scopes import ambiguity per alias, handles empty workspace roots, and omits unresolved external definingClass URI', async () => {
@@ -2098,6 +2143,8 @@ describe('DefinitionProvider (Wave 7)', () => {
             h.documentManager
         )
         assert.strictEqual(ambigXRes.status, 'ambiguous')
+        assert.deepStrictEqual(ambigXRes.ambiguityCodes, ['import_scope'])
+        assert.deepStrictEqual(ambigXRes.candidates, [])
 
         // 2. Findings #8 & #14: empty workspaceRoots still classifies external toolboxFn.m as `external`
         //    AND standard textDocument/definition returns exact line 2 (NOT line 0)!
@@ -3769,11 +3816,11 @@ describe('DefinitionProvider (Wave 7)', () => {
             )
 
             // 1. Bare label + metadata candidate -> exact label record (no entities/sources) + full metadata target
-            const bareAndMeta = buildDefinitionV6FromLegacyOutcome(
+            const bareAndMeta = buildDefinitionFromOutcome(
                 {
                     locations: [],
                     status: 'ambiguous',
-                    reason: 'Multiple candidates match.',
+                    ambiguityCodes: ['wildcard_import'],
                     candidates: [
                         { kind: 'label', label: 'pkgB.compute' },
                         {
@@ -3802,11 +3849,11 @@ describe('DefinitionProvider (Wave 7)', () => {
             }
 
             // 2. Real workspace candidate requires matching local entity
-            const withLocal = buildDefinitionV6FromLegacyOutcome(
+            const withLocal = buildDefinitionFromOutcome(
                 {
                     locations: [],
                     status: 'ambiguous',
-                    reason: 'Local and label.',
+                    ambiguityCodes: ['import_scope'],
                     candidates: [
                         { kind: 'local', label: 'localFn', uri: localUri, range: Range.create(0, 9, 0, 16) },
                         { kind: 'label', label: 'pkgB.compute' }
@@ -3824,11 +3871,11 @@ describe('DefinitionProvider (Wave 7)', () => {
                 assert.deepStrictEqual(withLocal.result.candidates[1], { kind: 'label', label: 'pkgB.compute' })
             }
 
-            const missingLocal = buildDefinitionV6FromLegacyOutcome(
+            const missingLocal = buildDefinitionFromOutcome(
                 {
                     locations: [],
                     status: 'ambiguous',
-                    reason: 'Missing local.',
+                    ambiguityCodes: ['import_scope'],
                     candidates: [
                         { kind: 'local', label: 'unindexedFn', uri: missingLocalUri, range: Range.create(0, 9, 0, 20) }
                     ]
@@ -3838,6 +3885,26 @@ describe('DefinitionProvider (Wave 7)', () => {
             )
             assert.ok('missingSourceUris' in missingLocal)
             assert.deepStrictEqual(missingLocal.missingSourceUris, [missingLocalUri])
+
+            const withoutCandidates = buildDefinitionFromOutcome(
+                {
+                    locations: [],
+                    status: 'ambiguous',
+                    ambiguityCodes: ['import_scope'],
+                    candidates: []
+                },
+                tracker,
+                isInWs
+            )
+            assert.deepStrictEqual(withoutCandidates, {
+                result: {
+                    status: 'ambiguous',
+                    ambiguityCodes: ['import_scope'],
+                    candidates: [],
+                    entities: [],
+                    sources: []
+                }
+            })
         })
 
         it('preserves qualified wildcard candidate labels when a workspace binary conflicts with a local function', async () => {
@@ -3894,7 +3961,7 @@ describe('DefinitionProvider (Wave 7)', () => {
             )
             assert.strictEqual(res.status, 'ambiguous')
             assert.ok(res.candidates != null && res.candidates.length === 2)
-            assert.strictEqual(res.reason, 'Multiple wildcard imports match "compute".')
+            assert.deepStrictEqual(res.ambiguityCodes, ['wildcard_import'])
             assert.strictEqual(res.candidates[0].kind, 'local')
             assert.strictEqual(res.candidates[0].label, 'pkgA.compute')
             assert.deepStrictEqual(res.candidates[1], { kind: 'label', label: 'pkgB.compute' })
