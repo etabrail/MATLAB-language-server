@@ -69,6 +69,7 @@ import {
     RenameCollisionInfo,
     validateMatlabRename
 } from '../../refactoring/MatlabRenameValidator'
+import MutationPathPolicy from '../../refactoring/MutationPathPolicy'
 import {
     canonicalFileKey,
     joinNormalizedPath,
@@ -76,7 +77,6 @@ import {
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../../utils/CanonicalUriUtils'
-import MutationPathPolicy from '../../refactoring/MutationPathPolicy'
 import * as FileNameUtils from '../../utils/FileNameUtils'
 
 export interface RenameCrossFileDependencies {

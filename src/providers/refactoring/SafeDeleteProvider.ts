@@ -364,9 +364,11 @@ interface ClassFolderInspection {
 /**
  * Recursively enumerates all files and subdirectories inside an `@Class` folder.
  * Rejects symbolic-link or non-directory `@Class` roots, verifies realpath containment inside
- * configured workspace roots, refuses if ANY file other than `Class.m` exists anywhere inside
- * `@Class/` (including `@Class/private/` or non-`.m` files) or if any symlink/unreadable dir
- * is found, and returns empty subdirectories in deepest-first (child-before-parent) order.
+ * configured workspace roots, refuses `@Class` roots that equal or contain a configured workspace
+ * root (`workspace_root_conflict`) before walking children, refuses if ANY file other than
+ * `Class.m` exists anywhere inside `@Class/` (including `@Class/private/` or non-`.m` files) or
+ * if any symlink/unreadable dir is found, and returns empty subdirectories in deepest-first
+ * (child-before-parent) order.
  */
 async function inspectClassFolderForDeletion (
     classFolderFsPath: string,
