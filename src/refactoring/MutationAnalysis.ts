@@ -137,6 +137,13 @@ export async function analyzeMutation (
     }
     selection?.guard.throwIfCancelled()
     if (workspace.state !== 'complete') {
+        // An open file can finish indexing during the final read of a closed target.
+        selection?.guard.onValidate(() => {
+            const current = workspaceIndexer.getState()
+            if (current.epoch !== workspace.epoch || current.mutationEpoch !== workspace.mutationEpoch) {
+                throw new ConsistencyInvalidatedError('Workspace coverage changed during mutation planning.')
+            }
+        })
         return refuse(workspace.state === 'idle' ? 'unsupported' : 'partial',
             workspace.error ?? `Workspace indexing is ${workspace.state}.`, workspace)
     }
@@ -165,6 +172,7 @@ export async function analyzeMutation (
             throw new ConsistencyInvalidatedError('Workspace changed during mutation planning.')
         }
     }
+    if (attempt.kind !== 'analyzed') selection?.guard.onValidate(checkCurrent)
     if (attempt.kind === 'noPositionTarget') {
         return refuse('unsupported', `No ${rename ? 'renameable' : 'deletable'} MATLAB symbol found at the specified position.`)
     }

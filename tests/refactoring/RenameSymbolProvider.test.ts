@@ -1305,7 +1305,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
         }
     })
 
-    it('gates standard textDocument/rename on documentChanges + resourceOperations:["rename"] while allowing pure local renames on legacy clients', async () => {
+    it('requires versioned edits for standard textDocument/rename and resource support only for moves', async () => {
         const h = await createRenameHarness()
         try {
             const src = [
@@ -1330,27 +1330,28 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             h.resolveMap.set('pubFn', { status: 'resolved', uri, canonicalKey: canonicalFileKey(uri), fsPath: tryGetNormalizedFsPath(uri)! })
-            await h.openDoc(uri)
-
-            // Legacy client lacking `documentChanges` and `resourceOperations: ['rename']`
-            ClientCapabilitiesManager.initialize({ workspace: { workspaceEdit: { documentChanges: false } } })
-
-            // 1. Public function rename requires RenameFile -> MUST throw ResponseError(InvalidRequest) (never broken text-only!)
-            await assert.rejects(
-                async () => await h.renameProvider.handleRenameRequest(
-                    { textDocument: { uri }, position: Position.create(0, 14), newName: 'renamedPubFn' },
-                    h.documentManager
-                ),
-                (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InvalidRequest
-            )
-
-            // 2. Local variable rename has ZERO RenameFile ops -> succeeds cleanly with legacy `changes` map!
-            const localEdit = await h.renameProvider.handleRenameRequest(
+            const doc = await h.openDoc(uri, src, 7)
+            const renameLocal = async () => await h.renameProvider.handleRenameRequest(
                 { textDocument: { uri }, position: Position.create(0, 20), newName: 'renamedArg' },
                 h.documentManager
             )
-            assert.ok(localEdit?.changes != null)
-            assert.strictEqual(localEdit.changes[uri]?.length, 2)
+            const renameFile = async () => await h.renameProvider.handleRenameRequest(
+                { textDocument: { uri }, position: Position.create(0, 14), newName: 'renamedPubFn' },
+                h.documentManager
+            )
+            const invalidRequest = (err: unknown): boolean => err instanceof ResponseError && err.code === ErrorCodes.InvalidRequest
+
+            ClientCapabilitiesManager.initialize({ workspace: { workspaceEdit: { documentChanges: false } } })
+            await assert.rejects(renameLocal, invalidRequest)
+            await assert.rejects(renameFile, invalidRequest)
+
+            ClientCapabilitiesManager.initialize({ workspace: { workspaceEdit: { documentChanges: true } } })
+            await assert.rejects(renameFile, invalidRequest)
+            const localEdit = await renameLocal()
+            assert.deepStrictEqual(Object.keys(localEdit ?? {}), ['documentChanges'])
+            const [change] = localEdit?.documentChanges as TextDocumentEdit[]
+            assert.deepStrictEqual(change.textDocument, { uri, version: doc.version })
+            assert.strictEqual(change.edits.length, 2)
         } finally {
             await h.cleanup()
         }

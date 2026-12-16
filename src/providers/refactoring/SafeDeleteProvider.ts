@@ -614,15 +614,15 @@ export default class SafeDeleteProvider {
             }
         }
 
-        if (refResult.status === 'partial') {
-            return { ...refuse('partial', partialReferenceReason(refResult), refResult), blockingReferences: blockingRefs }
-        }
-
         if (target.kind === 'local_file' && target.localSubtype !== 'local_function' && target.localSubtype !== 'nested_function') {
             return {
                 ...refuse('unsupported', `Deleting ${target.localSubtype} variables is not supported by safe_delete_symbol.`, refResult),
                 blockingReferences: blockingRefs
             }
+        }
+
+        if (refResult.status === 'partial') {
+            return { ...refuse('partial', partialReferenceReason(refResult), refResult), blockingReferences: blockingRefs }
         }
 
         const guard = evaluateMatlabContractGuards({

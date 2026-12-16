@@ -1150,13 +1150,19 @@ describe('server lifecycle and diagnostics orchestration', () => {
 
         // 2. Standard editor client (no matlabAnalysisProtocol, unrelated experimental key allowed):
         //    initialize succeeds without experimental.matlabAnalysisProtocol, standard LSP works, custom requests fail
+        const unversioned = lsp.triggerInitialize({})
+        assert.strictEqual(unversioned.capabilities.renameProvider, false)
+        assert.strictEqual(await lsp.connection.onPrepareRename.firstCall.args[0]({
+            textDocument: { uri: 'file:///C:/repo/a.m' }, position: { line: 0, character: 0 }
+        }), null)
+
         const editorInit = lsp.triggerInitialize({
-            workspace: { workspaceFolders: true, configuration: true },
+            workspace: { workspaceFolders: true, configuration: true, workspaceEdit: { documentChanges: true } },
             experimental: { otherEditorExtension: true }
         })
         assert.strictEqual(editorInit.capabilities.experimental, undefined)
         assert.strictEqual(editorInit.capabilities.definitionProvider, true)
-        assert.strictEqual(editorInit.capabilities.renameProvider != null, true)
+        assert.deepStrictEqual(editorInit.capabilities.renameProvider, { prepareProvider: true })
         await lsp.connection.onDefinition.firstCall.args[0]({ textDocument: { uri: 'file:///C:/repo/a.m' }, position: { line: 0, character: 0 } })
         await lsp.connection.onRenameRequest.firstCall.args[0]({ textDocument: { uri: 'file:///C:/repo/a.m' }, position: { line: 0, character: 0 }, newName: 'b' })
         assert.strictEqual(stdDefStub.calledOnce, true)

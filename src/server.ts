@@ -293,9 +293,7 @@ export async function startServer (): Promise<void> {
                 },
                 documentSymbolProvider: true,
                 workspaceSymbolProvider: true,
-                renameProvider: {
-                    prepareProvider: true
-                },
+                renameProvider: ClientCapabilitiesManager.hasWorkspaceEditDocumentChanges() ? { prepareProvider: true } : false,
                 documentHighlightProvider: true,
                 semanticTokensProvider: {
                     legend: {
@@ -645,6 +643,7 @@ export async function startServer (): Promise<void> {
 
     /** --------------------  RENAME & SAFE DELETE SUPPORT   -------------------- **/
     connection.onPrepareRename(async params => {
+        if (!ClientCapabilitiesManager.hasWorkspaceEditDocumentChanges()) return null
         return await renameSymbolProvider.prepareRename(params, documentManager)
     })
 

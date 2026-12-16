@@ -682,6 +682,29 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
         }
     })
 
+    it('keeps variable deletion unsupported and reports both direct and dynamic reads', async () => {
+        const h = await createDiskHarness()
+        try {
+            const raw = makeCodeInfo({})
+            raw.globalScope.functionScopes.push(makeFn('example', [0, 9, 0, 16], [0, 0, 4, 3], {
+                variableDefinitions: [makeRef(1, 4, 'value')],
+                variableReferences: [makeRef(1, 4, 'value'), makeRef(2, 9, 'value')],
+                functionOrUnboundReferences: [makeRef(2, 4, 'disp'), makeRef(3, 4, 'eval')]
+            }))
+            const uri = await h.addDiskFile(
+                'example.m',
+                'function example()\n    value = 1;\n    disp(value);\n    eval(\'disp(value)\');\nend\n',
+                raw
+            )
+            const result = await h.planSafeDelete(uri, [1, 4])
+            assertRefused(result, 'unsupported')
+            assert.deepStrictEqual(result.blockingReferences.map(loc => loc.range.start.line), [2])
+            assert.deepStrictEqual(result.unresolvedCandidates.map(candidate => candidate.range.start.line), [3])
+        } finally {
+            await h.cleanup()
+        }
+    })
+
     it('plans sole primary function deletion, refuses referenced/multi-function/functiontests/local-var targets, and enforces client capabilities', async () => {
         const h = await createDiskHarness()
         try {

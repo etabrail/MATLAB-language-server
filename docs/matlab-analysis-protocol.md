@@ -16,7 +16,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 
 Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
-Install both repositories as a matched pair. The server provides no translation, aliases or downgrade path. Standard LSP rename is independent of custom mutation planning.
+Install both repositories as a matched pair. The server provides no translation, aliases or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -409,7 +409,7 @@ The response has one of two closed forms.
 
 Only a planned response authorizes an edit. The edit contains only a nonempty `documentChanges` array. The token contains exactly `planId`, `editDigest` and `touchedFileHashes`. The server collects this evidence without registering the draft. After the final cancellation, source, dependency and revocation checks, the server publishes the plan synchronously. Only a successful publication may evict an older plan to make room. Standard LSP rename uses an unregistered edit.
 
-A refusal requires a nonblank reason. The code is `unsupported` for an unavailable operation, `partial` for an incomplete check or `rejected` for a confirmed conflict. All evidence arrays are required, including empty arrays. A partial result can include confirmed conflicts. If preparation stopped before the scan, an empty array records that no evidence was collected.
+A refusal requires a nonblank reason. The code is `unsupported` for an unavailable operation, `partial` for an incomplete check or `rejected` for a confirmed conflict. All evidence arrays are required, including empty arrays. A partial result can include confirmed conflicts. Safe delete reports `unsupported` for a variable even when some uses remain unresolved. It retains the evidence from the scan. If preparation stopped before the scan, an empty array records that no evidence was collected.
 
 - For rename, `collisions` contains records with `uri`, `kind`, `message` and optional `range`. Include confirmed literal dispatch and script execution conflicts.
 - For safe delete, `blockingReferences` contains locations with `uri` and `range`. Exclude declarations and self-references inside property accessors removed with the property.

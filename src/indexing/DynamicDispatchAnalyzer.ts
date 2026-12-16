@@ -602,7 +602,8 @@ export function analyzeFileMetaClassReferences (
             }
             const tok = args.tokens[0]
             const quoted = parseExactStringLiteralSpan(text, tok)
-            const rawVal = quoted != null ? quoted.value : text.slice(tok.startOffset, tok.endOffset)
+            const expression = text.slice(tok.startOffset, tok.endOffset)
+            const rawVal = quoted?.value ?? expression
             const innerStart = quoted != null ? quoted.innerStartOffset : tok.startOffset
             if (quoted?.hasEscapedQuotes !== true && DOTTED_IDENT_RE.test(rawVal)) {
                 references.push({
@@ -614,7 +615,7 @@ export function analyzeFileMetaClassReferences (
             } else {
                 ambiguous.push({
                     range: sourceIndex.rangeFromOffsets(tok.startOffset, tok.endOffset),
-                    expression: rawVal,
+                    expression,
                     reason: `Dynamic or non-identifier argument to ${fullExpr} cannot be statically verified.`
                 })
             }

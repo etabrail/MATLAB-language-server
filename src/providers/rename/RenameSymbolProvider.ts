@@ -420,6 +420,9 @@ class RenameSymbolProvider {
         params: RenameParams,
         documentManager: TextDocuments<TextDocument>
     ): Promise<WorkspaceEdit | null> {
+        if (!ClientCapabilitiesManager.hasWorkspaceEditDocumentChanges()) {
+            throw new ResponseError(ErrorCodes.InvalidRequest, 'MATLAB rename requires workspace.workspaceEdit.documentChanges.')
+        }
         const textDocument = findOpenDocumentByUri(documentManager, params.textDocument.uri)
         if (textDocument == null) {
             reportTelemetry(RequestType.RenameSymbol, 'No document')
@@ -482,33 +485,12 @@ class RenameSymbolProvider {
             throw new ResponseError(ErrorCodes.InvalidRequest, planned.reason)
         }
 
-        const supportsDocChanges = ClientCapabilitiesManager.hasWorkspaceEditDocumentChanges()
-        const supportsRenameOp = ClientCapabilitiesManager.hasWorkspaceEditResourceOperation('rename')
-
-        if (planned.hasResourceOperations && (!supportsDocChanges || !supportsRenameOp)) {
+        if (planned.hasResourceOperations && !ClientCapabilitiesManager.hasWorkspaceEditResourceOperation('rename')) {
             throw new ResponseError(
                 ErrorCodes.InvalidRequest,
-                'Renaming this MATLAB symbol requires file/folder rename support (workspace.workspaceEdit.documentChanges and resourceOperations: ["rename"]).'
+                'Renaming this MATLAB symbol requires file or folder rename support in workspace.workspaceEdit.resourceOperations.'
             )
         }
-
-        if (!planned.hasResourceOperations && !supportsDocChanges) {
-            // Use the text-only representation negotiated by the standard LSP client.
-            const changes: Record<string, TextEdit[]> = {}
-            for (const change of planned.workspaceEdit.documentChanges ?? []) {
-                if ('textDocument' in change) {
-                    const uri = change.textDocument.uri
-                    const existing = changes[uri]
-                    if (existing != null) {
-                        existing.push(...change.edits)
-                    } else {
-                        changes[uri] = [...change.edits]
-                    }
-                }
-            }
-            return { changes }
-        }
-
         return planned.workspaceEdit
     }
 
@@ -529,7 +511,7 @@ class RenameSymbolProvider {
             return { ...refuse('partial', partialReferenceReason(refResult), refResult), collisions }
         }
         if (collisions.length > 0) {
-            return rejectRename('rejected', `Cannot safely rename symbol because of dynamic string/script reference: ${collisions[0].message}`, collisions)
+            return rejectRename('rejected', collisions[0].message, collisions)
         }
 
         const oldName = extractTargetOldName(target)

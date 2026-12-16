@@ -1,11 +1,21 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import assert from 'assert'
+import sinon from 'sinon'
 import { CancellationTokenSource, ErrorCodes, LSPErrorCodes, ResponseError, TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
+import ClientConnection from '../../src/ClientConnection'
 import FileInfoIndex from '../../src/indexing/FileInfoIndex'
 import MatlabNavigationSession, { NavigationSessionDependencies } from '../../src/indexing/MatlabNavigationSession'
+import { WorkspaceIndexState } from '../../src/indexing/WorkspaceIndexer'
+import ClientCapabilitiesManager from '../../src/lifecycle/ClientCapabilitiesManager'
+import ConfigurationManager, { Settings } from '../../src/lifecycle/ConfigurationManager'
 import { parsePlanMutationParams } from '../../src/providers/navigation/MatlabNavigationProtocol'
+import { MutationDependencies } from '../../src/refactoring/MutationAnalysis'
+import MutationPlanningSession from '../../src/refactoring/MutationPlanningSession'
+import { canonicalFileKey } from '../../src/utils/CanonicalUriUtils'
+import { assertRefused } from '../helpers/mutationTestSupport'
+import getMockConnection from '../mocks/Connection.mock'
 import { buildNavigationCodeInfo, commitNavigationFixtureSource, sha256Hex } from '../helpers/navigationAnalysisTestSupport'
 import MutationPlanManager, { MutationPlanManagerDependencies } from '../../src/refactoring/MutationPlanManager'
 
@@ -40,6 +50,60 @@ describe('Source-bound mutation planning', () => {
                 JSON.stringify(malformed))
         }
     })
+
+    for (const initial of ['partial', 'complete'] as const) {
+        it('rechecks a refusal if ' + initial + ' workspace coverage changes during final source verification', async () => {
+            const fileInfoIndex = new FileInfoIndex()
+            const documents = { all: () => [], get: () => undefined } as unknown as TextDocuments<TextDocument>
+            commitNavigationFixtureSource(fileInfoIndex, {
+                uri, lifecycleState: 'closed', rawSource: text, codeInfo: buildNavigationCodeInfo(text)
+            })
+            // The declaration is outside the workspace. An eligible caller finishes indexing
+            // while the server rereads the declaration from disk.
+            const caller = 'file:///workspace/sub/caller.m'
+            const workspace = (state: 'partial' | 'complete', mutationEpoch: number): WorkspaceIndexState => ({
+                state, epoch: 1, mutationEpoch, eligibleFileKeys: new Set([canonicalFileKey(caller)]),
+                failedFiles: state === 'partial' ? [caller] : [], skippedFiles: []
+            })
+            let current = workspace(initial, 1)
+            let attempts = 0
+            const deps = {
+                fileInfoIndex,
+                documentIndexer: { ensureAllOpenDocumentsIndexed: async () => true },
+                matlabLifecycleManager: { isMatlabConnected: () => true },
+                pathResolver: { getCacheEpoch: () => 0 },
+                pathSynchronizer: { getPathEpoch: () => 0, ensurePathReady: async () => 0 },
+                renameEnvProvider: { getEnvironmentInfo: async () => ({ isR2019bOrLater: true }) },
+                workspaceIndexer: {
+                    getState: () => current,
+                    getMutationEpoch: () => current.mutationEpoch,
+                    ensureWorkspaceIndexed: async () => current
+                },
+                readDiskBytes: async () => {
+                    if (attempts === 1) current = workspace(initial === 'partial' ? 'complete' : 'partial', 2)
+                    return Buffer.from(text)
+                }
+            } as unknown as MutationDependencies
+            const fail = (): never => assert.fail('Refusal must precede edit preparation')
+            const session = new MutationPlanningSession(deps, { planRename: fail }, { planSafeDelete: fail },
+                { preparePlan: fail, publishPlan: fail })
+            const closed = { uri, lifecycleState: 'closed', rawByteSha256: sha256Hex(text) }
+            const sandbox = sinon.createSandbox()
+            try {
+                sandbox.stub(ClientConnection, 'getConnection').returns(getMockConnection())
+                sandbox.stub(ConfigurationManager, 'getConfiguration').resolves({ indexWorkspace: true } as Settings)
+                sandbox.stub(ClientCapabilitiesManager, 'hasWorkspaceEditDocumentChanges').returns(true)
+                sandbox.stub(ClientCapabilitiesManager, 'hasWorkspaceEditResourceOperation').returns(true)
+                const result = await session.plan({ ...params, target: { ...target, source: closed } }, documents,
+                    { onAttempt: () => { attempts++ } })
+                assertRefused(result, initial === 'partial' ? 'unsupported' : 'partial')
+                assert.deepStrictEqual(result.failedFiles, current.failedFiles)
+                assert.strictEqual(attempts, 2)
+            } finally {
+                sandbox.restore()
+            }
+        })
+    }
 
     for (const event of ['startup', 'restart']) {
         it('keeps the mutation retry for dependency changes during MATLAB ' + event, async () => {

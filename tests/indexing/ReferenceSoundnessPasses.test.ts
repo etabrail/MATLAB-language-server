@@ -448,7 +448,14 @@ describe('Wave 5 Reference Soundness Passes 3-5 & Static Inheritance/Receivers',
             assert.strictEqual(lineText.slice(loc.range.start.character, loc.range.end.character), 'Friend')
         }
 
-        // Dynamic meta.class.fromName(var) downgrades `class` target to partial
+        // Keep the source spelling of unresolved command arguments, even when their values are blank.
+        const dynamicSource = [
+            'function dynMeta(clsName)',
+            '    mc = meta.class.fromName(clsName);',
+            '    meta.class.fromName \'\';',
+            '    matlab.metadata.Class.fromName \'   \';',
+            'end'
+        ].join('\n')
         h.addFile(
             'file:///repo/dynMeta.m',
             makeCodeInfo({
@@ -457,16 +464,24 @@ describe('Wave 5 Reference Soundness Passes 3-5 & Static Inheritance/Receivers',
                     variableReferences: [],
                     functionOrUnboundReferences: [],
                     globals: [],
-                    functionScopes: [makeFn('dynMeta', [0, 9, 0, 16], [0, 0, 2, 3], {
+                    functionScopes: [makeFn('dynMeta', [0, 9, 0, 16], [0, 0, 4, 3], {
                         inputArgs: ['clsName'],
-                        functionOrUnboundReferences: [makeRef(1, 9, 'meta.class.fromName')]
+                        functionOrUnboundReferences: [
+                            makeRef(1, 9, 'meta.class.fromName'),
+                            makeRef(2, 4, 'meta.class.fromName'),
+                            makeRef(3, 4, 'matlab.metadata.Class.fromName')
+                        ]
                     })]
                 }
             }),
-            'function dynMeta(clsName)\n    mc = meta.class.fromName(clsName);\nend\n'
+            dynamicSource
         )
         const resPartial = await h.query(friendUri, 0, 10, false)
         assert.strictEqual(resPartial.status, 'partial')
+        const unresolved = resPartial.unresolvedCandidates ?? []
+        assert.ok(unresolved.some(u => u.expression === 'meta.class.fromName(clsName)'))
+        assert.ok(unresolved.some(u => u.expression === '\'\''))
+        assert.ok(unresolved.some(u => u.expression === '\'   \''))
     })
 
     it('Pass 5: handles eval*/assignin caller propagation, feval/str2func/runtests literals vs dynamic calls', async () => {
@@ -2206,9 +2221,8 @@ describe('Wave 5 Reference Soundness Passes 3-5 & Static Inheritance/Receivers',
             const subDir5 = path.join(tmpRoot, 'sub5')
             await fs.mkdir(subDir5, { recursive: true })
             const makeShadowHarness = (resolvedFullfilePath: string): ReturnType<typeof createHarness> => {
-                const hh = createHarness()
+                const hh = createHarness([subDir5])
                 ;(hh.deps.pathSynchronizer as any).getMatlabRoot = async () => fakeMatlabRoot
-                hh.deps.activePathDirs = [subDir5]
                 const tUri = hh.addFile(
                     path.join(tmpRoot, 't5.m'),
                     makeCodeInfo({
@@ -2508,6 +2522,7 @@ describe('Wave 5 Reference Soundness Passes 3-5 & Static Inheritance/Receivers',
                 const bothEntry = hContFevalBoth.fileInfoIndex.getEntryByCanonicalKey(canonicalFileKey('file:///repo/continuedFevalBoth.m'))
                 assert.ok(bothEntry?.codeInfo != null)
                 const bothFnScope = Array.from(bothEntry.codeInfo.globalScopeInfo.functionScopes.values())[0].functionScopeInfo
+                assert.ok(bothFnScope != null)
                 const dedupAnalysis = analyzeFileDynamicDispatch(
                     bothEntry.codeInfo,
                     new SourceIndex(contFevalSrc),
@@ -2675,6 +2690,7 @@ describe('Wave 5 Reference Soundness Passes 3-5 & Static Inheritance/Receivers',
                 const entry = hImp.fileInfoIndex.getEntryByCanonicalKey(canonicalFileKey(uri))
                 assert.ok(entry?.codeInfo != null)
                 const fnScope = Array.from(entry.codeInfo.globalScopeInfo.functionScopes.values())[0].functionScopeInfo
+                assert.ok(fnScope != null)
                 const sIdx = new SourceIndex(src)
                 const impTable = parseScopeImports(sIdx, fnScope, [], undefined, uri)
                 assert.strictEqual(impTable.getScopeImports().exactByAlias.get('run'), 'pkg.run')
