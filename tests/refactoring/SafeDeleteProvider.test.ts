@@ -588,7 +588,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 const checkActive = async (): Promise<void> => {
                     for (const token of tokens) {
                         const seal = await manager.validatePlanFreshness(token)
-                        assert.strictEqual(seal.fresh, true, seal.reason)
+                        assert.strictEqual(seal.outcome, 'fresh')
                     }
                 }
 
@@ -626,7 +626,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 await publishNext()
                 const oldest = tokens.shift()
                 assert.ok(oldest != null)
-                assert.strictEqual((await manager.validatePlanFreshness(oldest)).fresh, false)
+                assert.strictEqual((await manager.validatePlanFreshness(oldest)).outcome, 'stale')
                 await checkActive()
             } finally {
                 await h.cleanup()
@@ -653,8 +653,29 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                     sinon.stub(Date, 'now').returns(future)
                 }
                 const result = await pending
-                assert.strictEqual(result.fresh, false)
-                assert.strictEqual(result.sealedPlanId, undefined)
+                assert.deepStrictEqual(result, { outcome: 'stale', reasonCode: 'plan_inactive', affectedUris: [] })
+            } finally {
+                await h.cleanup()
+            }
+        })
+    }
+
+    for (const reasonCode of ['path_changed', 'workspace_changed'] as const) {
+        it('reports ' + reasonCode + ' without inventing an affected file', async () => {
+            const h = await createDiskHarness()
+            try {
+                const uri = await addLocalFunction(h)
+                const plan = await h.planSafeDelete(uri, 'helper')
+                assertPlanned(plan)
+                const { planId, editDigest } = plan.planToken
+                if (reasonCode === 'path_changed') {
+                    await h.pathSynchronizer.runRehash()
+                } else {
+                    const epoch = h.workspaceIndexer.getMutationEpoch()
+                    sinon.stub(h.workspaceIndexer, 'getMutationEpoch').returns(epoch + 1)
+                }
+                const result = await h.mutationPlanManager.validatePlanFreshness({ planId, editDigest })
+                assert.deepStrictEqual(result, { outcome: 'stale', reasonCode, affectedUris: [] })
             } finally {
                 await h.cleanup()
             }
@@ -676,7 +697,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 planId: result.planToken.planId,
                 editDigest: result.planToken.editDigest
             })
-            assert.strictEqual(seal.fresh, true, seal.reason)
+            assert.strictEqual(seal.outcome, 'fresh')
         } finally {
             await h.cleanup()
         }
@@ -1338,15 +1359,14 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 planId: planRes.planToken.planId,
                 editDigest: '0'.repeat(64)
             })
-            assert.strictEqual(badDigest.fresh, false)
+            assert.deepStrictEqual(badDigest, { outcome: 'stale', reasonCode: 'digest_mismatch', affectedUris: [] })
 
             // 2. Validate the same closed revision.
             const sealOk = await h.mutationPlanManager.validatePlanFreshness({
                 planId: planRes.planToken.planId,
                 editDigest: computeWorkspaceEditDigest(planRes.workspaceEdit)
             })
-            assert.strictEqual(sealOk.fresh, true)
-            assert.strictEqual(sealOk.sealedPlanId, planRes.planToken.planId)
+            assert.deepStrictEqual(sealOk, { outcome: 'fresh', sealedPlanId: planRes.planToken.planId })
 
             // 3. Unobserved external `.m` file created on disk (no watcher!) -> MUST fail closed!
             const sneakyPath = path.join(h.rootDir, 'sneakyCaller.m')
@@ -1355,8 +1375,9 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 planId: planRes.planToken.planId,
                 editDigest: planRes.planToken.editDigest
             })
-            assert.strictEqual(sealWithNewFile.fresh, false)
-            assert.ok((sealWithNewFile.staleUris ?? []).some(u => canonicalFileKey(u) === canonicalFileKey(sneakyPath)))
+            assert.deepStrictEqual(sealWithNewFile, {
+                outcome: 'stale', reasonCode: 'file_set_changed', affectedUris: [toCanonicalFileUri(sneakyPath)]
+            })
             await fs.unlink(sneakyPath)
 
             // 4. External byte modification on disk -> MUST fail closed!
@@ -1365,7 +1386,9 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 planId: planRes.planToken.planId,
                 editDigest: planRes.planToken.editDigest
             })
-            assert.strictEqual(sealWithByteDrift.fresh, false)
+            assert.deepStrictEqual(sealWithByteDrift, {
+                outcome: 'stale', reasonCode: 'disk_content_changed', affectedUris: [targetUri]
+            })
 
             // 5. Simulate deleting file on disk and running syncAfterWorkspaceMutation barrier
             await fs.unlink(path.join(h.rootDir, 'crlfTarget.m'))
@@ -1373,8 +1396,9 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             const syncRes = await h.mutationPlanManager.syncAfterWorkspaceMutation({
                 changedUris: [targetUri]
             })
-            assert.strictEqual(syncRes.synced, true)
-            assert.strictEqual(syncRes.pathEpoch, pathBefore + 1)
+            assert.deepStrictEqual(syncRes, {
+                outcome: 'synced', workspaceEpoch: h.workspaceIndexer.getState().epoch, pathEpoch: pathBefore + 1
+            })
             assert.strictEqual(h.fileInfoIndex.getEntry(targetUri), undefined)
 
             // Plan was cleared by syncAfterWorkspaceMutation
@@ -1382,15 +1406,16 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 planId: planRes.planToken.planId,
                 editDigest: planRes.planToken.editDigest
             })
-            assert.strictEqual(afterSyncValidate.fresh, false)
+            assert.deepStrictEqual(afterSyncValidate, { outcome: 'stale', reasonCode: 'plan_inactive', affectedUris: [] })
 
-            // 6. Non-complete terminal index state -> syncAfterWorkspaceMutation returns synced: false!
-            h.setWsState('partial', { failedFiles: ['file:///repo/broken.m'] })
+            // A partial index reports each affected file once, with no successful epochs.
+            h.setWsState('partial', { failedFiles: ['file:///repo/broken.m'], skippedFiles: ['file:///repo/%62roken.m'] })
             const failedSync = await h.mutationPlanManager.syncAfterWorkspaceMutation({
                 changedUris: [targetUri]
             })
-            assert.strictEqual(failedSync.synced, false)
-            assert.ok((failedSync.failedUris ?? []).includes('file:///repo/broken.m'))
+            assert.deepStrictEqual(failedSync, {
+                outcome: 'failed', reasonCode: 'index_incomplete', affectedUris: ['file:///repo/broken.m']
+            })
         } finally {
             await h.cleanup()
         }
@@ -1595,8 +1620,9 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 planId: sealPlan.planToken.planId,
                 editDigest: sealPlan.planToken.editDigest
             })
-            assert.strictEqual(openDiskDriftRes.fresh, false)
-            assert.ok((openDiskDriftRes.staleUris ?? []).some(u => canonicalFileKey(u) === canonicalFileKey(stayOpenUri)))
+            assert.deepStrictEqual(openDiskDriftRes, {
+                outcome: 'stale', reasonCode: 'disk_content_changed', affectedUris: [stayOpenUri]
+            })
             // Restore stayOpen.m
             await fs.writeFile(stayOpenPath, origStayOpen, 'utf8')
 
@@ -1607,7 +1633,9 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 planId: sealPlan.planToken.planId,
                 editDigest: sealPlan.planToken.editDigest
             })
-            assert.strictEqual(treeDriftRes.fresh, false)
+            assert.deepStrictEqual(treeDriftRes, {
+                outcome: 'stale', reasonCode: 'directory_changed', affectedUris: [toCanonicalFileUri(atFolderDir)]
+            })
             await fs.unlink(extraNonM)
 
             // Clean state now seals!
@@ -1615,7 +1643,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 planId: sealPlan.planToken.planId,
                 editDigest: sealPlan.planToken.editDigest
             })
-            assert.strictEqual(sealOk2.fresh, true)
+            assert.strictEqual(sealOk2.outcome, 'fresh')
 
             // #23: Hard discovery error during validatePlanFreshness throws ResponseError(InternalError)
             const origDiscover = (h.mutationPlanManager as any).deps.indexer.discoverMFiles
@@ -1629,8 +1657,19 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                     planId: sealPlan.planToken.planId,
                     editDigest: sealPlan.planToken.editDigest
                 }),
-                (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InternalError
+                (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InternalError && !err.message.includes('EACCES')
             )
+            // Discovery reports skipped symlinks as text. Do not expose the embedded path.
+            ;(h.mutationPlanManager as any).deps.indexer.discoverMFiles = async () => ({
+                files: [],
+                errors: [],
+                skippedSymlinks: ['Skipped symbolic link in ' + h.rootDir]
+            })
+            const unverified = await h.mutationPlanManager.validatePlanFreshness({
+                planId: sealPlan.planToken.planId,
+                editDigest: sealPlan.planToken.editDigest
+            })
+            assert.deepStrictEqual(unverified, { outcome: 'stale', reasonCode: 'unverified_symlink', affectedUris: [] })
             ;(h.mutationPlanManager as any).deps.indexer.discoverMFiles = origDiscover
             await h.closeDoc(stayOpenUri)
 
@@ -1737,7 +1776,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 throw new Error('simulated rehash failure')
             }
             const failedSyncRes = await h.mutationPlanManager.syncAfterWorkspaceMutation({ changedUris: [] })
-            assert.strictEqual(failedSyncRes.synced, false)
+            assert.deepStrictEqual(failedSyncRes, { outcome: 'failed', reasonCode: 'sync_failed', affectedUris: [] })
             assert.strictEqual(resolverInvalidations, 1)
             ;(h.mutationPlanManager as any).deps.pathSynchronizer.runRehash = origRehash
         } finally {
@@ -1842,8 +1881,8 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             })
             ;(h.mutationPlanManager as any).deps.indexer.discoverMFiles = origDiscover
             assert.strictEqual(injectedMidScan, true)
-            assert.strictEqual(midScanSeal.fresh, false)
-            assert.ok(midScanSeal.reason?.includes('Disk content behind open document'))
+            assert.strictEqual(midScanSeal.outcome, 'stale')
+            assert.strictEqual(midScanSeal.reasonCode, 'disk_content_changed')
             // Restore r2Open.m on disk for subsequent checks
             await fs.writeFile(path.join(h.rootDir, 'r2Open.m'), openCallerSrc, 'utf8')
 
@@ -1869,7 +1908,9 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 planId: planM6.planToken.planId,
                 editDigest: planM6.planToken.editDigest
             })
-            assert.strictEqual(sealM6.fresh, false)
+            assert.deepStrictEqual(sealM6, {
+                outcome: 'stale', reasonCode: 'open_documents_changed', affectedUris: [crlfCallerUri]
+            })
 
             // --- M7: Open unsaved file (absent on disk at planning) removed from eligibleDiskKeys ---
             const unsavedPath = path.join(h.rootDir, 'unsavedM7.m')
@@ -1901,7 +1942,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 planId: planM7.planToken.planId,
                 editDigest: planM7.planToken.editDigest
             })
-            assert.strictEqual(sealM7.fresh, true, `Expected absent open file not to fail eligibleDiskKeys check: ${sealM7.reason ?? ''}`)
+            assert.strictEqual(sealM7.outcome, 'fresh')
             h.eligibleFileKeys.delete(canonicalFileKey(unsavedUri))
             h.openDocs.delete(canonicalFileKey(unsavedUri))
             h.fileInfoIndex.deleteFile(unsavedUri)
@@ -1924,7 +1965,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 throw new Error('pre-rehash disk sync failure')
             }
             const earlyFail = await h.mutationPlanManager.syncAfterWorkspaceMutation({ changedUris: [tgtUri] })
-            assert.strictEqual(earlyFail.synced, false)
+            assert.deepStrictEqual(earlyFail, { outcome: 'failed', reasonCode: 'sync_failed', affectedUris: [tgtUri] })
             assert.strictEqual(earlyInvalidations, 1)
             ;(h.mutationPlanManager as any).deps.workspaceIndexer.syncChangedUrisFromDisk = origSyncDisk
             ;(h.mutationPlanManager as any).deps.pathResolver.invalidateCache = origInv2
@@ -1932,8 +1973,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             // --- H9: syncAfterWorkspaceMutation rejects surviving eligible file missing from eligibleFileKeys ---
             h.eligibleFileKeys.delete(canonicalFileKey(tgtUri))
             const h9Sync = await h.mutationPlanManager.syncAfterWorkspaceMutation({ changedUris: [tgtUri] })
-            assert.strictEqual(h9Sync.synced, false)
-            assert.ok((h9Sync.failedUris ?? []).some(u => canonicalFileKey(u) === canonicalFileKey(tgtUri)))
+            assert.deepStrictEqual(h9Sync, { outcome: 'failed', reasonCode: 'index_mismatch', affectedUris: [tgtUri] })
             h.eligibleFileKeys.add(canonicalFileKey(tgtUri))
 
             // --- M5: Ignored `.m` directory symlink with negation rule is NOT silently skipped ---
@@ -1951,7 +1991,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 assert.ok(discM5.skippedSymlinks.length > 0, 'Expected ignored .m directory symlink with negation rule to be recorded in skippedSymlinks')
                 // Also H8: directly supplied symlink dir in syncAfterWorkspaceMutation fails closed!
                 const symSync = await h.mutationPlanManager.syncAfterWorkspaceMutation({ changedUris: [toCanonicalFileUri(linkMDir)] })
-                assert.strictEqual(symSync.synced, false)
+                assert.strictEqual(symSync.outcome, 'failed')
             } finally {
                 await fs.rm(linkMDir, { recursive: true, force: true })
                 await fs.rm(targetMDir, { recursive: true, force: true })
@@ -2013,8 +2053,8 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                     planId: rootPlan.planToken.planId,
                     editDigest: rootPlan.planToken.editDigest
                 })
-                assert.strictEqual(retargetSeal.fresh, false)
-                assert.ok(retargetSeal.reason?.includes('symlink target changed'))
+                assert.strictEqual(retargetSeal.outcome, 'stale')
+                assert.strictEqual(retargetSeal.reasonCode, 'workspace_roots_changed')
             } finally {
                 await hRoot.cleanup()
             }
@@ -2045,8 +2085,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             const origSyncDisk = (hDir2File.mutationPlanManager as any).deps.workspaceIndexer.syncChangedUrisFromDisk
             ;(hDir2File.mutationPlanManager as any).deps.workspaceIndexer.syncChangedUrisFromDisk = async () => {}
             const staleDir2FileRes = await hDir2File.mutationPlanManager.syncAfterWorkspaceMutation({ changedUris: [pkgUri] })
-            assert.strictEqual(staleDir2FileRes.synced, false)
-            assert.ok((staleDir2FileRes.failedUris ?? []).some(u => canonicalFileKey(u) === canonicalFileKey(pkgUri)))
+            assert.deepStrictEqual(staleDir2FileRes, { outcome: 'failed', reasonCode: 'index_mismatch', affectedUris: [pkgUri] })
             ;(hDir2File.mutationPlanManager as any).deps.workspaceIndexer.syncChangedUrisFromDisk = origSyncDisk
 
             // Real WorkspaceIndexer.syncChangedUrisFromDisk MUST emit Deleted for `pkg/a.m` when `pkg/` becomes a regular file!
@@ -2122,14 +2161,13 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 planId: planR3_9.planToken.planId,
                 editDigest: planR3_9.planToken.editDigest
             })
-            assert.strictEqual(cleanR3_9.fresh, true, cleanR3_9.reason)
+            assert.strictEqual(cleanR3_9.outcome, 'fresh')
             await fs.writeFile(path.join(hDir2File.rootDir, 'crlfOnly.m'), crlfTargetSrc.replace(/\r\n/g, '\n'), 'utf8')
             const sealR3_9 = await hDir2File.mutationPlanManager.validatePlanFreshness({
                 planId: planR3_9.planToken.planId,
                 editDigest: planR3_9.planToken.editDigest
             })
-            assert.strictEqual(sealR3_9.fresh, false)
-            assert.ok(sealR3_9.staleUris?.some(u => canonicalFileKey(u) === canonicalFileKey(crlfTargetUri)))
+            assert.deepStrictEqual(sealR3_9, { outcome: 'stale', reasonCode: 'disk_content_changed', affectedUris: [crlfTargetUri] })
 
             await fs.writeFile(path.join(hDir2File.rootDir, 'crlfOnly.m'), crlfTargetSrc, 'utf8')
 
@@ -2189,7 +2227,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 planId: dirtyPlan.planToken.planId,
                 editDigest: dirtyPlan.planToken.editDigest
             })
-            assert.strictEqual(dirtySeal.fresh, false)
+            assert.strictEqual(dirtySeal.outcome, 'stale')
 
             // --- Round-4 #4: File-to-directory replacement (`foo2dir.m` -> empty dir `foo2dir.m/`) evicts exact file key ---
             const f2dUri = await hDir2File.addDiskFile('foo2dir.m', 'function foo2dir()\nend\n', makeCodeInfo({
@@ -2207,7 +2245,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             // Terminal check MUST reject if exact former file key stays indexed/eligible!
             ;(hDir2File.mutationPlanManager as any).deps.workspaceIndexer.syncChangedUrisFromDisk = async () => {}
             const f2dFail = await hDir2File.mutationPlanManager.syncAfterWorkspaceMutation({ changedUris: [f2dUri] })
-            assert.strictEqual(f2dFail.synced, false)
+            assert.strictEqual(f2dFail.outcome, 'failed')
             ;(hDir2File.mutationPlanManager as any).deps.workspaceIndexer.syncChangedUrisFromDisk = origSyncDisk
             // Real WorkspaceIndexer.syncChangedUrisFromDisk emits Deleted for exact key `foo2dir.m`!
             emittedEvents.length = 0
@@ -2282,19 +2320,18 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 planId: doToken.planId,
                 editDigest: doToken.editDigest
             })
-            assert.strictEqual(doSeal.fresh, false)
-            assert.ok(doSeal.reason?.includes('planToken.touchedFileHashes'))
+            assert.strictEqual(doSeal.outcome, 'stale')
+            assert.strictEqual(doSeal.reasonCode, 'touched_file_mismatch')
             await hDir2File.closeDoc(dirtyOpenTgtUri)
 
-            // --- Round-4 #6: Concurrent epoch drift during Step 5 of syncAfterWorkspaceMutation returns synced: false ---
+            // Concurrent epoch drift during terminal verification invalidates the sync result.
             const origGetState = (hDir2File.mutationPlanManager as any).deps.workspaceIndexer.getState
             ;(hDir2File.mutationPlanManager as any).deps.workspaceIndexer.getState = () => {
                 const st = origGetState()
                 return { ...st, epoch: st.epoch + 1 }
             }
             const driftSync = await hDir2File.mutationPlanManager.syncAfterWorkspaceMutation({ changedUris: [dTgtUri] })
-            assert.strictEqual(driftSync.synced, false)
-            assert.ok(driftSync.reason?.includes('Concurrent workspace or index mutation'))
+            assert.deepStrictEqual(driftSync, { outcome: 'failed', reasonCode: 'workspace_changed', affectedUris: [dTgtUri] })
             ;(hDir2File.mutationPlanManager as any).deps.workspaceIndexer.getState = origGetState
 
             // --- Round-5 #2: Terminal sync MUST reject stale open-document AST (`indexedOpenVersion !== openVersion`) ---
@@ -2315,8 +2352,9 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             )
             hDir2File.fileInfoIndex.markDocumentChanged(staleOpenUri, 2)
             const staleOpenSync = await hDir2File.mutationPlanManager.syncAfterWorkspaceMutation({ changedUris: [staleOpenUri] })
-            assert.strictEqual(staleOpenSync.synced, false)
-            assert.ok(staleOpenSync.failedUris?.includes(staleOpenUri))
+            assert.deepStrictEqual(staleOpenSync, {
+                outcome: 'failed', reasonCode: 'index_mismatch', affectedUris: [staleOpenUri]
+            })
             await hDir2File.closeDoc(staleOpenUri)
 
             // --- Round-5 #3: Non-regular filesystem replacement flushes BOTH exact former file AND descendant deletions ---

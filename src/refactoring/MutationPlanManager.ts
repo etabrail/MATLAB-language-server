@@ -35,7 +35,7 @@ import {
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../utils/CanonicalUriUtils'
-import type { BoundSymbolTarget } from '../providers/navigation/MatlabNavigationProtocol'
+import { BoundSymbolTarget, parseNonEmptyCanonicalFileUri } from '../providers/navigation/MatlabNavigationProtocol'
 
 export type MutationOperationKind = 'safe_delete' | 'rename'
 
@@ -50,23 +50,58 @@ export interface ValidatePlanFreshnessParams {
     readonly editDigest: string
 }
 
-export interface ValidatePlanFreshnessResult {
-    readonly fresh: boolean
-    readonly sealedPlanId?: string
-    readonly reason?: string
-    readonly staleUris?: readonly string[]
+export type StalePlanReasonCode =
+    | 'plan_inactive'
+    | 'digest_mismatch'
+    | 'path_changed'
+    | 'workspace_roots_changed'
+    | 'open_documents_changed'
+    | 'disk_content_changed'
+    | 'touched_file_mismatch'
+    | 'workspace_changed'
+    | 'unverified_symlink'
+    | 'file_set_changed'
+    | 'directory_changed'
+    | 'rename_destination_changed'
+
+interface StalePlan {
+    readonly outcome: 'stale'
+    readonly reasonCode: StalePlanReasonCode
+    readonly affectedUris: readonly string[]
 }
+
+export type ValidatePlanFreshnessResult =
+    | { readonly outcome: 'fresh', readonly sealedPlanId: string }
+    | StalePlan
 
 export interface SyncAfterWorkspaceMutationParams {
     readonly changedUris: readonly string[]
 }
 
-export interface SyncAfterWorkspaceMutationResult {
-    readonly synced: boolean
-    readonly workspaceEpoch?: number
-    readonly pathEpoch?: number
-    readonly failedUris?: readonly string[]
-    readonly reason?: string
+export type SyncFailureReasonCode = 'index_incomplete' | 'index_mismatch' | 'workspace_changed' | 'sync_failed'
+
+export type SyncAfterWorkspaceMutationResult =
+    | { readonly outcome: 'synced', readonly workspaceEpoch: number, readonly pathEpoch: number }
+    | { readonly outcome: 'failed', readonly reasonCode: SyncFailureReasonCode, readonly affectedUris: readonly string[] }
+
+/** Only file identities belong in diagnostics. An untitled buffer can still invalidate a plan. */
+function affectedFileUris (uris: readonly string[]): string[] {
+    const files = new Map<string, string>()
+    for (const uri of uris) {
+        if (tryGetNormalizedFsPath(uri) == null) continue
+        const canonical = toCanonicalFileUri(uri)
+        const key = canonicalFileKey(canonical)
+        if (!files.has(key)) files.set(key, canonical)
+    }
+    return [...files.values()].sort()
+}
+
+function stalePlan (reasonCode: StalePlanReasonCode, uris: readonly string[] = []): StalePlan {
+    return { outcome: 'stale', reasonCode, affectedUris: affectedFileUris(uris) }
+}
+
+function failedSync (reasonCode: SyncFailureReasonCode, uris: readonly string[]): SyncAfterWorkspaceMutationResult {
+    return { outcome: 'failed', reasonCode, affectedUris: affectedFileUris(uris) }
 }
 
 export interface MutationPlanManagerDependencies {
@@ -285,7 +320,7 @@ async function readFileRawSha256Strict (fsPath: string): Promise<DiskHashReadRes
         }
         throw new ResponseError(
             ErrorCodes.InternalError,
-            `Failed to read "${fsPath}" during freshness verification: ${String(err)}`
+            'Failed to read a file during freshness verification.'
         )
     }
 }
@@ -299,7 +334,7 @@ const MAX_CLASS_TREE_SEAL_ENTRIES = 1000
  */
 async function verifyExpectedClassFolderTree (
     tree: ExpectedClassFolderTree
-): Promise<{ ok: true } | { ok: false, reason: string }> {
+): Promise<boolean> {
     const normalizedRoot = normalizeFileSystemPath(tree.rootFsPath)
     const normalizedAllowed = normalizeFileSystemPath(tree.allowedFileFsPath)
     const compareKey = (p: string): string => process.platform === 'win32' ? p.toLowerCase() : p
@@ -310,81 +345,79 @@ async function verifyExpectedClassFolderTree (
         rootLstat = await fs.lstat(normalizedRoot)
     } catch (err: unknown) {
         if (isMissingFsError(err)) {
-            return { ok: false, reason: `@Class folder "${tree.rootUri}" no longer exists on disk.` }
+            return false
         }
         throw new ResponseError(
             ErrorCodes.InternalError,
-            `Failed to inspect @Class folder "${normalizedRoot}": ${String(err)}`
+            'Failed to inspect the class folder during freshness verification.'
         )
     }
     if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
-        return { ok: false, reason: `@Class folder "${tree.rootUri}" is a symbolic link or not a directory.` }
+        return false
     }
 
     const foundSubdirKeys = new Set<string>()
     let foundAllowedFile = false
     let entryCount = 0
 
-    const walk = async (dirFsPath: string): Promise<string | null> => {
+    const walk = async (dirFsPath: string): Promise<boolean> => {
         let entries
         try {
             entries = await fs.readdir(dirFsPath, { withFileTypes: true })
         } catch (err: unknown) {
             if (isMissingFsError(err)) {
-                return `Subdirectory "${dirFsPath}" disappeared inside @Class folder.`
+                return false
             }
             throw new ResponseError(
                 ErrorCodes.InternalError,
-                `Failed to enumerate @Class folder "${dirFsPath}": ${String(err)}`
+                'Failed to enumerate the class folder during freshness verification.'
             )
         }
         for (const entry of entries) {
             entryCount += 1
             if (entryCount > MAX_CLASS_TREE_SEAL_ENTRIES) {
-                return `@Class folder "${tree.rootUri}" exceeds maximum verifiable entry count.`
+                return false
             }
             if (entry.isSymbolicLink()) {
-                return `@Class folder "${tree.rootUri}" now contains symbolic link "${entry.name}".`
+                return false
             }
             const childPath = joinNormalizedPath(dirFsPath, entry.name)
             if (entry.isDirectory()) {
                 foundSubdirKeys.add(canonicalFileKey(childPath))
-                const subErr = await walk(childPath)
-                if (subErr != null) {
-                    return subErr
+                if (!(await walk(childPath))) {
+                    return false
                 }
             } else if (entry.isFile()) {
                 if (compareKey(normalizeFileSystemPath(childPath)) === allowedKey) {
                     foundAllowedFile = true
                 } else {
-                    return `@Class folder "${tree.rootUri}" now contains unexpected file "${path.relative(normalizedRoot, childPath)}".`
+                    return false
                 }
             } else {
-                return `@Class folder "${tree.rootUri}" now contains non-regular entry "${entry.name}".`
+                return false
             }
         }
-        return null
+        return true
     }
 
-    const walkErr = await walk(normalizedRoot)
-    if (walkErr != null) {
-        return { ok: false, reason: walkErr }
+    if (!(await walk(normalizedRoot))) {
+        return false
     }
     if (!foundAllowedFile) {
-        return { ok: false, reason: `Expected classdef file "${tree.allowedFileFsPath}" is missing from @Class folder.` }
+        return false
     }
 
     const expectedSubdirKeys = new Set(tree.expectedEmptySubdirUris.map(u => canonicalFileKey(u)))
     if (foundSubdirKeys.size !== expectedSubdirKeys.size) {
-        return { ok: false, reason: `Subdirectory set inside @Class folder "${tree.rootUri}" changed since planning.` }
+        return false
     }
     for (const k of expectedSubdirKeys) {
         if (!foundSubdirKeys.has(k)) {
-            return { ok: false, reason: `Expected subdirectory changed inside @Class folder "${tree.rootUri}" since planning.` }
+            return false
         }
     }
 
-    return { ok: true }
+    return true
 }
 
 function isCaseOnlyRenamePair (oldFsPath: string, newFsPath: string): boolean {
@@ -491,97 +524,95 @@ async function captureRenamedDirTreeSnapshot (
 async function verifyExpectedRenamedDirTree (
     tree: ExpectedRenamedDirTree,
     openKeys: ReadonlySet<string>
-): Promise<{ ok: true } | { ok: false, reason: string }> {
+): Promise<boolean> {
     const normalizedRoot = normalizeFileSystemPath(tree.rootFsPath)
     let rootLstat
     try {
         rootLstat = await fs.lstat(normalizedRoot)
     } catch (err: unknown) {
         if (isMissingFsError(err)) {
-            return { ok: false, reason: `Renamed directory "${tree.rootUri}" no longer exists on disk.` }
+            return false
         }
         throw new ResponseError(
             ErrorCodes.InternalError,
-            `Failed to inspect renamed directory "${normalizedRoot}": ${String(err)}`
+            'Failed to inspect the rename source directory during freshness verification.'
         )
     }
     if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
-        return { ok: false, reason: `Renamed directory "${tree.rootUri}" is a symbolic link or not a directory.` }
+        return false
     }
 
     const foundFileKeys = new Set<string>()
     const foundSubdirKeys = new Set<string>()
     let entryCount = 0
 
-    const walk = async (curDir: string): Promise<string | null> => {
+    const walk = async (curDir: string): Promise<boolean> => {
         let entries
         try {
             entries = await fs.readdir(curDir, { withFileTypes: true })
         } catch (err: unknown) {
             if (isMissingFsError(err)) {
-                return `Subdirectory "${curDir}" disappeared inside renamed directory.`
+                return false
             }
             throw new ResponseError(
                 ErrorCodes.InternalError,
-                `Failed to enumerate renamed directory "${curDir}": ${String(err)}`
+                'Failed to enumerate the rename source directory during freshness verification.'
             )
         }
         for (const entry of entries) {
             entryCount += 1
             if (entryCount > MAX_CLASS_TREE_SEAL_ENTRIES) {
-                return `Renamed directory "${tree.rootUri}" exceeds maximum verifiable entry count.`
+                return false
             }
             if (entry.isSymbolicLink()) {
-                return `Renamed directory "${tree.rootUri}" now contains symbolic link "${entry.name}".`
+                return false
             }
             const childPath = joinNormalizedPath(curDir, entry.name)
             const childKey = canonicalFileKey(childPath)
             if (entry.isDirectory()) {
                 foundSubdirKeys.add(childKey)
-                const subErr = await walk(childPath)
-                if (subErr != null) {
-                    return subErr
+                if (!(await walk(childPath))) {
+                    return false
                 }
             } else if (entry.isFile()) {
                 foundFileKeys.add(childKey)
                 const expectedHash = tree.expectedFileHashesByKey.get(childKey)
                 if (expectedHash == null) {
-                    return `Renamed directory "${tree.rootUri}" now contains unexpected file "${path.relative(normalizedRoot, childPath)}".`
+                    return false
                 }
                 if (!openKeys.has(childKey)) {
                     const diskInfo = await readFileRawSha256Strict(childPath)
                     if (diskInfo.status !== 'ok' || diskInfo.rawSha256 !== expectedHash) {
-                        return `File "${path.relative(normalizedRoot, childPath)}" inside renamed directory "${tree.rootUri}" changed on disk.`
+                        return false
                     }
                 }
             } else {
-                return `Renamed directory "${tree.rootUri}" now contains non-regular entry "${entry.name}".`
+                return false
             }
         }
-        return null
+        return true
     }
 
-    const walkErr = await walk(normalizedRoot)
-    if (walkErr != null) {
-        return { ok: false, reason: walkErr }
+    if (!(await walk(normalizedRoot))) {
+        return false
     }
     if (foundFileKeys.size !== tree.expectedFileHashesByKey.size) {
-        return { ok: false, reason: `File set inside renamed directory "${tree.rootUri}" changed since planning.` }
+        return false
     }
     for (const k of tree.expectedFileHashesByKey.keys()) {
         if (!foundFileKeys.has(k)) {
-            return { ok: false, reason: `Expected file missing inside renamed directory "${tree.rootUri}".` }
+            return false
         }
     }
     if (foundSubdirKeys.size !== tree.expectedSubdirKeys.size) {
-        return { ok: false, reason: `Subdirectory set inside renamed directory "${tree.rootUri}" changed since planning.` }
+        return false
     }
     for (const k of tree.expectedSubdirKeys) {
         if (!foundSubdirKeys.has(k)) {
-            return { ok: false, reason: `Expected subdirectory changed inside renamed directory "${tree.rootUri}".` }
+            return false
         }
     }
-    return { ok: true }
+    return true
 }
 
 /**
@@ -938,17 +969,11 @@ export default class MutationPlanManager {
         }
         const plan = this.getActivePlan(params.planId)
         if (plan == null) {
-            return {
-                fresh: false,
-                reason: 'Mutation plan not found, expired or invalidated. Re-plan before applying.'
-            }
+            return stalePlan('plan_inactive')
         }
 
         if (plan.editDigest !== params.editDigest) {
-            return {
-                fresh: false,
-                reason: 'WorkspaceEdit digest does not match the stored server mutation plan.'
-            }
+            return stalePlan('digest_mismatch')
         }
 
         // Drain pending workspace changes before comparing the snapshot.
@@ -956,10 +981,7 @@ export default class MutationPlanManager {
 
         // 2. Verify workspace roots and pathEpoch have not changed.
         if (this.deps.pathSynchronizer.getPathEpoch() !== plan.pathEpoch) {
-            return {
-                fresh: false,
-                reason: 'MATLAB search path changed since the mutation plan was created.'
-            }
+            return stalePlan('path_changed')
         }
 
         const currentRoots = this.deps.workspaceIndexer.getWorkspaceFolderUris().map(u => toCanonicalFileUri(u))
@@ -967,43 +989,31 @@ export default class MutationPlanManager {
             currentRoots.length !== plan.allowedWorkspaceRoots.length ||
             currentRoots.some((r, idx) => canonicalFileKey(r) !== canonicalFileKey(plan.allowedWorkspaceRoots[idx]))
         ) {
-            return {
-                fresh: false,
-                reason: 'Workspace folders changed since the mutation plan was created.'
-            }
+            return stalePlan('workspace_roots_changed')
         }
 
-        const verifyWorkspaceRootRealpaths = async (): Promise<ValidatePlanFreshnessResult | null> => {
+        const verifyWorkspaceRootRealpaths = async (): Promise<StalePlan | null> => {
             for (const rootUri of plan.allowedWorkspaceRoots) {
                 const rootKey = canonicalFileKey(rootUri)
                 const expectedRealKey = plan.allowedWorkspaceRootRealpaths.get(rootKey)
                 const rootFsPath = tryGetNormalizedFsPath(rootUri)
                 if (expectedRealKey == null || rootFsPath == null) {
-                    return {
-                        fresh: false,
-                        reason: `Workspace folder "${rootUri}" realpath binding is invalid.`
-                    }
+                    return stalePlan('workspace_roots_changed', [rootUri])
                 }
                 let actualRealKey: string
                 try {
                     actualRealKey = canonicalFileKey(normalizeFileSystemPath(await fs.realpath(rootFsPath)))
                 } catch (err: unknown) {
                     if (isMissingFsError(err)) {
-                        return {
-                            fresh: false,
-                            reason: `Workspace folder "${rootUri}" no longer exists on disk.`
-                        }
+                        return stalePlan('workspace_roots_changed', [rootUri])
                     }
                     throw new ResponseError(
                         ErrorCodes.InternalError,
-                        `Failed to verify workspace root realpath "${rootFsPath}": ${String(err)}`
+                        'Failed to verify the identity of a workspace root.'
                     )
                 }
                 if (actualRealKey !== expectedRealKey) {
-                    return {
-                        fresh: false,
-                        reason: `Workspace folder "${rootUri}" symlink target changed since the mutation plan was created.`
-                    }
+                    return stalePlan('workspace_roots_changed', [rootUri])
                 }
             }
             return null
@@ -1018,7 +1028,7 @@ export default class MutationPlanManager {
         // behind every remaining-open document (run both pre-scan and post-scan to eliminate TOCTOU).
         type OpenBuffersCheckResult =
             | { ok: true, currentOpenByKey: Map<string, TextDocument> }
-            | { ok: false, failure: ValidatePlanFreshnessResult }
+            | { ok: false, failure: StalePlan }
         const verifyOpenBuffersAndDisk = async (): Promise<OpenBuffersCheckResult> => {
             const currentOpenDocs = this.deps.documentManager.all()
             const openByKey = new Map<string, TextDocument>()
@@ -1038,50 +1048,22 @@ export default class MutationPlanManager {
                         changedOpenUris.push(rec.uri)
                     }
                 }
-                return {
-                    ok: false,
-                    failure: {
-                        fresh: false,
-                        reason: 'Set of open editor documents changed since the mutation plan was created.',
-                        staleUris: changedOpenUris
-                    }
-                }
+                return { ok: false, failure: stalePlan('open_documents_changed', changedOpenUris) }
             }
 
             for (const [key, doc] of openByKey.entries()) {
                 const rec = plan.openFileRecords.get(key)
                 if (rec == null) {
-                    return {
-                        ok: false,
-                        failure: {
-                            fresh: false,
-                            reason: `Unexpected open document "${doc.uri}" appeared after planning.`,
-                            staleUris: [toCanonicalFileUri(doc.uri)]
-                        }
-                    }
+                    return { ok: false, failure: stalePlan('open_documents_changed', [doc.uri]) }
                 }
                 const entry = this.deps.fileInfoIndex.getEntryByCanonicalKey(key)
                 const actualGen = entry?.generation ?? -1
                 if (doc.version !== rec.version || actualGen !== rec.generation) {
-                    return {
-                        ok: false,
-                        failure: {
-                            fresh: false,
-                            reason: `Open document "${rec.uri}" changed since planning.`,
-                            staleUris: [rec.uri]
-                        }
-                    }
+                    return { ok: false, failure: stalePlan('open_documents_changed', [rec.uri]) }
                 }
                 const currentOpenHash = computeRawByteSha256(Buffer.from(doc.getText(), 'utf8'))
                 if (currentOpenHash !== rec.openRawSha256) {
-                    return {
-                        ok: false,
-                        failure: {
-                            fresh: false,
-                            reason: `Open document content for "${rec.uri}" changed since planning.`,
-                            staleUris: [rec.uri]
-                        }
-                    }
+                    return { ok: false, failure: stalePlan('open_documents_changed', [rec.uri]) }
                 }
 
                 const fsPath = tryGetNormalizedFsPath(rec.uri)
@@ -1089,38 +1071,17 @@ export default class MutationPlanManager {
                     const diskInfo = await readFileRawSha256Strict(fsPath)
                     if (rec.planningDiskExists) {
                         if (diskInfo.status !== 'ok' || diskInfo.rawSha256 !== rec.planningDiskRawSha256) {
-                            return {
-                                ok: false,
-                                failure: {
-                                    fresh: false,
-                                    reason: `Disk content behind open document "${rec.uri}" changed since planning.`,
-                                    staleUris: [rec.uri]
-                                }
-                            }
+                            return { ok: false, failure: stalePlan('disk_content_changed', [rec.uri]) }
                         }
                     } else if (diskInfo.status !== 'missing') {
-                        return {
-                            ok: false,
-                            failure: {
-                                fresh: false,
-                                reason: `File appeared on disk behind previously unsaved open document "${rec.uri}" since planning.`,
-                                staleUris: [rec.uri]
-                            }
-                        }
+                        return { ok: false, failure: stalePlan('disk_content_changed', [rec.uri]) }
                     }
                     // Enforce touchedFileHashesByKey on disk even for documents left open!
                     // Prevents a dirty open touched file (e.g. unsaved `@Class/method.m`) from
                     // sealing when disk bytes do not match immutable `planToken.touchedFileHashes`.
                     const expectedTouchedHash = plan.touchedFileHashesByKey.get(key)
                     if (expectedTouchedHash != null && (diskInfo.status !== 'ok' || diskInfo.rawSha256 !== expectedTouchedHash)) {
-                        return {
-                            ok: false,
-                            failure: {
-                                fresh: false,
-                                reason: `Open touched document "${rec.uri}" does not match planToken.touchedFileHashes on disk; save and close it before sealing.`,
-                                staleUris: [rec.uri]
-                            }
-                        }
+                        return { ok: false, failure: stalePlan('touched_file_mismatch', [rec.uri]) }
                     }
                 }
             }
@@ -1149,10 +1110,7 @@ export default class MutationPlanManager {
             preScanPathEpoch !== plan.pathEpoch ||
             preScanResolverEpoch !== plan.resolverCacheEpoch
         ) {
-            return {
-                fresh: false,
-                reason: 'Workspace or index epochs changed since the mutation plan was created.'
-            }
+            return stalePlan('workspace_changed')
         }
 
         // Verify membership and raw bytes of every eligible closed file on disk.
@@ -1167,14 +1125,11 @@ export default class MutationPlanManager {
         if (discovered.errors.length > 0) {
             throw new ResponseError(
                 ErrorCodes.InternalError,
-                `Failed to enumerate workspace files during freshness check: ${discovered.errors[0]}`
+                'Failed to enumerate workspace files during freshness verification.'
             )
         }
         if ((discovered.skippedSymlinks?.length ?? 0) > 0) {
-            return {
-                fresh: false,
-                reason: `Unverified symbolic link detected during freshness check: ${discovered.skippedSymlinks[0]}`
-            }
+            return stalePlan('unverified_symlink')
         }
 
         const discoveredByKey = new Map<string, { fsPath: string, uri: string }>()
@@ -1182,12 +1137,13 @@ export default class MutationPlanManager {
             discoveredByKey.set(file.canonicalKey, { fsPath: file.fsPath, uri: file.uri })
         }
 
-        const staleUris: string[] = []
+        const changedFiles: string[] = []
+        let missingFileIdentity = false
 
         // Check for newly created eligible `.m` files unobserved by watcher
         for (const [key, info] of discoveredByKey.entries()) {
             if (!plan.eligibleDiskKeys.has(key)) {
-                staleUris.push(info.uri)
+                changedFiles.push(info.uri)
             }
         }
 
@@ -1196,16 +1152,17 @@ export default class MutationPlanManager {
             if (!discoveredByKey.has(plannedKey)) {
                 const entry = this.deps.fileInfoIndex.getEntryByCanonicalKey(plannedKey)
                 const openRec = plan.openFileRecords.get(plannedKey)
-                staleUris.push(entry?.uri ?? openRec?.uri ?? plannedKey)
+                const uri = entry?.uri ?? openRec?.uri
+                if (uri != null) {
+                    changedFiles.push(uri)
+                } else {
+                    missingFileIdentity = true
+                }
             }
         }
 
-        if (staleUris.length > 0) {
-            return {
-                fresh: false,
-                reason: `Workspace eligible .m file set changed on disk (${staleUris.length} created/deleted file(s)).`,
-                staleUris
-            }
+        if (missingFileIdentity || changedFiles.length > 0) {
+            return stalePlan('file_set_changed', changedFiles)
         }
 
         // Verify exact raw-byte SHA-256 of EVERY closed discovered file on disk
@@ -1215,33 +1172,24 @@ export default class MutationPlanManager {
             }
             const expectedHash = plan.closedFileHashes.get(key)
             if (expectedHash == null) {
-                staleUris.push(info.uri)
+                changedFiles.push(info.uri)
                 continue
             }
             const diskInfo = await readFileRawSha256Strict(info.fsPath)
             if (diskInfo.status !== 'ok' || diskInfo.rawSha256 !== expectedHash) {
-                staleUris.push(info.uri)
+                changedFiles.push(info.uri)
             }
         }
 
-        if (staleUris.length > 0) {
-            return {
-                fresh: false,
-                reason: `Disk content changed in ${staleUris.length} file(s) since the mutation plan was created.`,
-                staleUris
-            }
+        if (changedFiles.length > 0) {
+            return stalePlan('disk_content_changed', changedFiles)
         }
 
         // 6b. Re-verify complete filesystem tree for any `@Class` folder bound into this plan
         //     (catches non-`.m` files, new empty subdirectories, or symlinks added after planning).
         for (const classTree of plan.expectedClassFolderTrees) {
-            const treeCheck = await verifyExpectedClassFolderTree(classTree)
-            if (!treeCheck.ok) {
-                return {
-                    fresh: false,
-                    reason: treeCheck.reason,
-                    staleUris: [classTree.rootUri]
-                }
+            if (!(await verifyExpectedClassFolderTree(classTree))) {
+                return stalePlan('directory_changed', [classTree.rootUri])
             }
         }
 
@@ -1249,13 +1197,8 @@ export default class MutationPlanManager {
         //     and verify non-case-only RenameFile destinations still do not exist on disk.
         const openKeySet = new Set<string>(currentOpenByKey.keys())
         for (const renamedTree of plan.expectedRenamedDirTrees) {
-            const treeCheck = await verifyExpectedRenamedDirTree(renamedTree, openKeySet)
-            if (!treeCheck.ok) {
-                return {
-                    fresh: false,
-                    reason: treeCheck.reason,
-                    staleUris: [renamedTree.rootUri]
-                }
+            if (!(await verifyExpectedRenamedDirTree(renamedTree, openKeySet))) {
+                return stalePlan('directory_changed', [renamedTree.rootUri])
             }
         }
         for (const dest of plan.expectedAbsentDestinations) {
@@ -1269,28 +1212,16 @@ export default class MutationPlanManager {
                     try {
                         dirEntries = await fs.readdir(parentDir)
                     } catch {
-                        return {
-                            fresh: false,
-                            reason: `Case-only rename parent directory "${parentDir}" is no longer accessible.`,
-                            staleUris: [dest.uri]
-                        }
+                        return stalePlan('rename_destination_changed', [dest.uri])
                     }
                     if (!dirEntries.includes(oldBase) || dirEntries.includes(newBase)) {
-                        return {
-                            fresh: false,
-                            reason: `Case-only rename target "${dest.uri}" changed on disk after planning.`,
-                            staleUris: [dest.uri]
-                        }
+                        return stalePlan('rename_destination_changed', [dest.uri])
                     }
                     let srcLstat
                     try {
                         srcLstat = await fs.lstat(dest.caseOnlySourceFsPath)
                     } catch {
-                        return {
-                            fresh: false,
-                            reason: `Case-only rename source "${dest.caseOnlySourceFsPath}" disappeared after planning.`,
-                            staleUris: [dest.uri]
-                        }
+                        return stalePlan('rename_destination_changed', [dest.uri])
                     }
                     const stillSamePhysicalEntity =
                         !destLstat.isSymbolicLink() &&
@@ -1302,24 +1233,16 @@ export default class MutationPlanManager {
                         continue
                     }
                 }
-                return {
-                    fresh: false,
-                    reason: `Rename destination "${dest.uri}" appeared on disk after planning.`,
-                    staleUris: [dest.uri]
-                }
+                return stalePlan('rename_destination_changed', [dest.uri])
             } catch (err: unknown) {
                 if (!isMissingFsError(err)) {
                     throw new ResponseError(
                         ErrorCodes.InternalError,
-                        `Failed to inspect rename destination "${dest.fsPath}": ${String(err)}`
+                        'Failed to inspect the rename destination.'
                     )
                 }
                 if (dest.caseOnlySourceFsPath != null) {
-                    return {
-                        fresh: false,
-                        reason: `Case-only rename source "${dest.caseOnlySourceFsPath}" disappeared after planning.`,
-                        staleUris: [dest.uri]
-                    }
+                    return stalePlan('rename_destination_changed', [dest.uri])
                 }
             }
         }
@@ -1341,24 +1264,15 @@ export default class MutationPlanManager {
             this.deps.pathSynchronizer.getPathEpoch() !== preScanPathEpoch ||
             this.deps.pathResolver.getCacheEpoch() !== preScanResolverEpoch
         ) {
-            return {
-                fresh: false,
-                reason: 'Concurrent workspace or editor mutation occurred during plan freshness verification.'
-            }
+            return stalePlan('workspace_changed')
         }
 
         // The disk scan can outlive the plan or overlap a disconnect, sync or eviction.
         if (this.getActivePlan(plan.planId) !== plan) {
-            return {
-                fresh: false,
-                reason: 'Mutation plan expired or was invalidated during verification.'
-            }
+            return stalePlan('plan_inactive')
         }
 
-        return {
-            fresh: true,
-            sealedPlanId: plan.planId
-        }
+        return { outcome: 'fresh', sealedPlanId: plan.planId }
     }
 
     /**
@@ -1368,7 +1282,7 @@ export default class MutationPlanManager {
      * `changedUris` directly against disk, runs serialized MATLAB `rehash` (advancing
      * `pathEpoch`), invalidates resolver/external-class caches and stored mutation plans,
      * awaits `ensureWorkspaceIndexed()` convergence, and inspects terminal index status
-     * so `{ synced: true }` is returned ONLY when indexing settled cleanly.
+     * so only a stable, complete index yields the new epochs.
      */
     async syncAfterWorkspaceMutation (
         params: SyncAfterWorkspaceMutationParams
@@ -1376,25 +1290,18 @@ export default class MutationPlanManager {
         if (
             params == null ||
             typeof params !== 'object' ||
-            !Array.isArray(params.changedUris) ||
-            params.changedUris.some(u => typeof u !== 'string' || u.trim().length === 0)
+            Array.isArray(params) ||
+            Object.keys(params).length !== 1 ||
+            !Array.isArray(params.changedUris)
         ) {
             throw new ResponseError(
                 ErrorCodes.InvalidParams,
-                'Invalid matlab/syncAfterWorkspaceMutation parameters: changedUris must be an array of non-empty URI strings.'
+                'Expected only a changedUris array for matlab/syncAfterWorkspaceMutation.'
             )
         }
-        const changedUris: string[] = []
-        for (const rawUri of params.changedUris) {
-            const canonicalUri = toCanonicalFileUri(rawUri)
-            if (tryGetNormalizedFsPath(canonicalUri) == null) {
-                throw new ResponseError(
-                    ErrorCodes.InvalidParams,
-                    `Invalid matlab/syncAfterWorkspaceMutation parameter: "${String(rawUri)}" is not a valid local file URI.`
-                )
-            }
-            changedUris.push(canonicalUri)
-        }
+        const changedUris = params.changedUris.map((uri, i) =>
+            parseNonEmptyCanonicalFileUri(uri, 'matlab/syncAfterWorkspaceMutation', `changedUris[${i}]`)
+        )
 
         // Any workspace mutation invalidates all pre-existing mutation plans.
         this.clearAllPlans()
@@ -1411,7 +1318,7 @@ export default class MutationPlanManager {
             await this.deps.workspaceIndexer.awaitPendingMutations()
 
             // 3. Execute MATLAB `rehash` via serialized MVM path op.
-            const pathEpoch = await this.deps.pathSynchronizer.runRehash()
+            await this.deps.pathSynchronizer.runRehash()
             this.deps.pathResolver.invalidateCache()
             this.deps.externalMetadataProvider?.invalidateCache?.()
 
@@ -1420,18 +1327,12 @@ export default class MutationPlanManager {
             const wsState = await this.deps.workspaceIndexer.ensureWorkspaceIndexed(timeoutMs)
 
             if (wsState.state !== 'complete') {
-                const failedUris = Array.from(new Set([...wsState.failedFiles, ...wsState.skippedFiles]))
-                return {
-                    synced: false,
-                    workspaceEpoch: wsState.epoch,
-                    pathEpoch,
-                    failedUris: failedUris.length > 0 ? failedUris : changedUris,
-                    reason: wsState.error ?? `Workspace indexing settled in non-complete state "${wsState.state}".`
-                }
+                const incomplete = [...wsState.failedFiles, ...wsState.skippedFiles]
+                return failedSync('index_incomplete', incomplete.length > 0 ? incomplete : changedUris)
             }
 
             // 5. Capture stability-barrier epochs BEFORE async terminal inspection so any
-            //    concurrent watcher/index/path change during Step 5 cannot produce false `synced: true`.
+            //    concurrent watcher/index/path change during Step 5 cannot produce a successful result.
             const preVerifyWorkspaceEpoch = wsState.epoch
             const preVerifyMutationEpoch = this.deps.workspaceIndexer.getMutationEpoch()
             const preVerifyContentRevision = this.deps.fileInfoIndex.getContentRevision()
@@ -1617,13 +1518,7 @@ export default class MutationPlanManager {
             }
 
             if (failedUris.length > 0) {
-                return {
-                    synced: false,
-                    workspaceEpoch: wsState.epoch,
-                    pathEpoch,
-                    failedUris,
-                    reason: `Post-mutation index state did not converge cleanly for ${failedUris.length} URI(s).`
-                }
+                return failedSync('index_mismatch', failedUris)
             }
 
             // 6. Final stability barrier: drain pending mutations and verify zero workspace,
@@ -1639,30 +1534,19 @@ export default class MutationPlanManager {
                 postVerifyPathEpoch !== preVerifyPathEpoch ||
                 this.deps.pathResolver.getCacheEpoch() !== preVerifyResolverEpoch
             ) {
-                return {
-                    synced: false,
-                    workspaceEpoch: postVerifyWsState.epoch,
-                    pathEpoch: postVerifyPathEpoch,
-                    failedUris: changedUris,
-                    reason: 'Concurrent workspace or index mutation occurred during post-mutation terminal verification.'
-                }
+                return failedSync('workspace_changed', changedUris)
             }
 
             return {
-                synced: true,
+                outcome: 'synced',
                 workspaceEpoch: postVerifyWsState.epoch,
                 pathEpoch: postVerifyPathEpoch
             }
         } catch (err: unknown) {
             if (err instanceof ResponseError) {
-                throw err
+                throw new ResponseError(err.code, 'Unable to synchronize the workspace after the mutation.')
             }
-            const msg = err instanceof Error ? err.message : String(err)
-            return {
-                synced: false,
-                failedUris: changedUris,
-                reason: `Post-mutation synchronization failed: ${msg}`
-            }
+            return failedSync('sync_failed', changedUris)
         } finally {
             // Always invalidate resolver, external-metadata, & rename-collision caches even when steps before runRehash fail!
             this.deps.pathResolver.invalidateCache()

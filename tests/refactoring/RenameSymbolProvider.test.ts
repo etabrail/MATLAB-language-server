@@ -598,7 +598,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 planId: result.planToken.planId,
                 editDigest: result.planToken.editDigest
             })
-            assert.strictEqual(seal.fresh, true, seal.reason)
+            assert.strictEqual(seal.outcome, 'fresh')
         } finally {
             await h.cleanup()
         }
@@ -947,8 +947,9 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 planId: res.planToken.planId,
                 editDigest: res.planToken.editDigest
             })
-            assert.strictEqual(stale.fresh, false)
-            assert.match(stale.reason ?? '', /destination/i)
+            assert.deepStrictEqual(stale, {
+                outcome: 'stale', reasonCode: 'rename_destination_changed', affectedUris: [renameOps[1].newUri]
+            })
         } finally {
             await h.cleanup()
         }
@@ -2597,7 +2598,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 planId: planRes.planToken.planId,
                 editDigest: planRes.planToken.editDigest
             })
-            assert.strictEqual(freshBefore.fresh, true, freshBefore.reason)
+            assert.deepStrictEqual(freshBefore, { outcome: 'fresh', sealedPlanId: planRes.planToken.planId })
 
             // Externally rename `foo.m` -> `Foo.m` on disk (two-step via temp name so Windows updates exact directory entry)
             const oldFs = tryGetNormalizedFsPath(fooUri)!
@@ -2610,7 +2611,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 planId: planRes.planToken.planId,
                 editDigest: planRes.planToken.editDigest
             })
-            assert.strictEqual(freshAfter.fresh, false)
+            assert.strictEqual(freshAfter.outcome, 'stale')
         } finally {
             await h.cleanup()
         }

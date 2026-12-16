@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v31
+# MATLAB Analysis Protocol v32
 
 ## Overview
 
@@ -8,7 +8,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 31
+      "version": 32
     }
   }
 }
@@ -16,7 +16,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 
 Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
-Install both repositories as a matched v31 pair. Neither side accepts v30. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v32 pair. Both sides reject v31. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -465,17 +465,38 @@ Serena renders the explanation from the codes and admitted evidence. Each catego
 
 Selection failures, cancellation and stale sources use their existing JSON-RPC errors.
 
+### Project rules for planned edits
+
+The server must retain every reference required for a correct rename or safe delete, including those in additional workspace folders. Serena decides which paths the project permits it to modify. An excluded reference can block a deletion even when Serena withholds its location.
+
+Serena copies the plan and checks all affected paths before reserving them or requesting a seal. The check covers text edits, deletes, original files in `touchedFileHashes`, rename sources and destinations, and all entries moved with a directory. Apply renames in order. For an inner class file rename followed by its folder rename, check both the intermediate and final names. Apply the containing workspace folder's project rules even when a destination does not exist yet. An unignored file can move with a folder regardless of its extension.
+
+If any required path is excluded, reject the entire plan. Report the number of hidden paths without their names. Leave the files unchanged. Never remove an operation or rewrite the plan to fit project rules.
+
 ### Plan validation and synchronization
 
-Serena copies the plan before it parses the edit. It computes `editDigest` from the same copy it will apply. The digest is the lowercase SHA-256 of the UTF-8 JSON representation of `workspaceEdit`. Sort object keys recursively, preserve array order, and omit whitespace between tokens. Encode Unicode characters directly except where JSON requires escaping. A digest mismatch stops the transaction before the validation request.
+Serena computes `editDigest` from the same copy it will apply. The digest is the lowercase SHA-256 of the UTF-8 JSON representation of `workspaceEdit`. Sort object keys recursively, preserve array order, and omit whitespace between tokens. Encode Unicode characters directly except where JSON requires escaping. A digest mismatch stops the transaction before the validation request.
 
-Before writing, Serena reserves the affected paths and rejects conflicts with open buffers. It sends `matlab/validatePlanFreshness` with exactly `planId` and `editDigest`. The server checks that the plan remains active after the disk scan. It rejects expired or revoked plans. A fresh result identifies the same plan in `sealedPlanId`. A stale result stops the transaction. Serena checks touched file hashes before writing and reports the resulting changes through `matlab/syncAfterWorkspaceMutation`.
+Before writing, Serena reserves the affected paths and rejects conflicts with open buffers. It sends `matlab/validatePlanFreshness` with exactly `planId` and `editDigest`. The server checks that the plan remains active after the disk scan. Serena verifies touched file hashes before writing. It sends `matlab/syncAfterWorkspaceMutation` with exactly `changedUris`, an array of file URIs for the final state after commit or rollback.
+
+Each response contains exactly the keys listed for its outcome.
+
+| Method | Outcome | Keys in addition to `outcome` |
+| --- | --- | --- |
+| `matlab/validatePlanFreshness` | `fresh` | `sealedPlanId` must equal the submitted plan ID. |
+| `matlab/validatePlanFreshness` | `stale` | `reasonCode` from [StalePlanReasonCode](../src/refactoring/MutationPlanManager.ts) and `affectedUris`. |
+| `matlab/syncAfterWorkspaceMutation` | `synced` | `workspaceEpoch` and `pathEpoch`, both integers. |
+| `matlab/syncAfterWorkspaceMutation` | `failed` | `reasonCode` from [SyncFailureReasonCode](../src/refactoring/MutationPlanManager.ts) and `affectedUris`. |
+
+The server sends distinct canonical file URIs in lexical order in `affectedUris`. An empty array is valid for a failure without a specific file. The server keeps raw error text and filesystem paths out of the explanation. Serena validates all identities, then applies project rules before formatting a message. Show admitted paths and the count of excluded files. Retain only admitted URIs for retry, even when all are excluded.
+
+A stale result stops the transaction before any write. A synchronization failure after commit reports that the files changed on disk. It does not trigger a second edit or a rollback.
 
 ## Paired Release Verification
 
 Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in both `tests/fixtures/matlab-source-revision.json` and `tests/fixtures/matlab-navigation.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 148 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
+The gate requires all 155 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
 
 | Cases | Checks |
 | ---: | --- |
@@ -496,5 +517,6 @@ The gate requires all 148 cases to pass with zero skips. Each struct shape scena
 | 129-132 | Rename and safe-delete refusals with direct and literal calls, with and without a conditional import |
 | 133-136 | Symbol search with excluded failures, excluded skips, mixed diagnostics and discovery alone. Each case retains a verified match. |
 | 137-148 | Rename and safe delete with an admitted caller, mixed visibility, only a hidden blocker, an ignored conditional import, a skipped file or five hidden conflicts before an admitted example |
+| 149-155 | Admitted and excluded direct callers, an excluded rename destination, and admitted or excluded files during freshness and post-commit synchronization checks |
 
 Release or roll back the two builds together.

@@ -443,7 +443,7 @@ function assertAllowedKeys (
     }
 }
 
-function parseNonEmptyCanonicalFileUri (value: unknown, method: string, context: string): string {
+export function parseNonEmptyCanonicalFileUri (value: unknown, method: string, context: string): string {
     if (typeof value !== 'string' || !/^file:\/\/[^/?#]*\/(?!\/)[^?#]+$/i.test(value)) {
         invalidParams(method, `${context} must be an absolute file URI without a query or fragment.`)
     }

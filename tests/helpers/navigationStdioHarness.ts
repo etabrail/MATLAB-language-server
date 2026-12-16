@@ -3,7 +3,8 @@
 /**
  * Test-only framed JSON-RPC stdio peer for paired cross-repository MATLAB navigation and mutation planning
  * (`matlab/definitionWithStatus`, `matlab/referencesWithStatus`, `matlab/resolveImplementations`,
- * `matlab/resolveOutgoingCalls`, `matlab/planMutation` and `matlab/validatePlanFreshness`) verification.
+ * `matlab/resolveOutgoingCalls`, `matlab/planMutation`, `matlab/validatePlanFreshness`
+ * and `matlab/syncAfterWorkspaceMutation`) verification.
  *
  * Uses standard LSP stdio framing, real `MatlabAnalysisProtocolSession`, real
  * `FileInfoIndex`, real `NavigationSupportProvider`, real `DefinitionProvider`,
@@ -32,7 +33,7 @@ import ClientConnection from '../../src/ClientConnection'
 import ClientCapabilitiesManager from '../../src/lifecycle/ClientCapabilitiesManager'
 import SafeDeleteProvider from '../../src/providers/refactoring/SafeDeleteProvider'
 import RenameSymbolProvider from '../../src/providers/rename/RenameSymbolProvider'
-import MutationPlanManager, { ValidatePlanFreshnessParams } from '../../src/refactoring/MutationPlanManager'
+import MutationPlanManager, { SyncAfterWorkspaceMutationParams, ValidatePlanFreshnessParams } from '../../src/refactoring/MutationPlanManager'
 import MutationPlanningSession from '../../src/refactoring/MutationPlanningSession'
 import DocumentIndexer from '../../src/indexing/DocumentIndexer'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
@@ -76,7 +77,7 @@ export interface NavigationStdioFileSpec {
     readonly includeInEligible?: boolean
 }
 
-export type NavigationMutationTrigger = 'ensurePathReady' | 'resolvePath' | 'indexFile' | 'getMetadata' | 'planMutation'
+export type NavigationMutationTrigger = 'ensurePathReady' | 'resolvePath' | 'indexFile' | 'getMetadata' | 'planMutation' | 'validatePlanFreshness'
 
 export type NavigationScriptedMutation = { readonly onRequest?: number } & NavigationMutation
 
@@ -174,6 +175,7 @@ export interface NavigationStdioFixture {
     readonly pathMap?: Readonly<Record<string, string>>
     readonly externalMetadata?: Readonly<Record<string, ExternalClassMetadataResult>>
     readonly mutations?: readonly NavigationScriptedMutation[]
+    readonly syncFailedUris?: readonly string[]
     readonly envInfo?: RenameEnvironmentInfo | null
 }
 
@@ -506,6 +508,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
     } as unknown as Indexer
 
     const documentIndexer = {
+        awaitCloseReindexForUris: async () => {},
         ensureDocumentParsed: async (doc: TextDocument) => {
             const canonicalUri = toCanonicalFileUri(doc.uri)
             const key = canonicalFileKey(canonicalUri)
@@ -589,6 +592,24 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
             mutationEpoch: workspaceMutationEpoch
         }),
         awaitPendingMutations: async () => {},
+        syncChangedUrisFromDisk: async (uris: readonly string[]) => {
+            for (const uri of uris) {
+                const key = canonicalFileKey(uri)
+                const path = tryGetNormalizedFsPath(uri)
+                if (path != null && fs.existsSync(path)) {
+                    await indexClosedFromDisk(uri)
+                    eligibleFileKeys.add(key)
+                } else {
+                    fileInfoIndex.deleteFile(uri)
+                    eligibleFileKeys.delete(key)
+                }
+            }
+            workspaceMutationEpoch += 1
+            if (fixture.syncFailedUris != null && fixture.syncFailedUris.length > 0) {
+                wsState.state = 'partial'
+                wsState.failedFiles = [...fixture.syncFailedUris]
+            }
+        },
         indexClassFolderSiblings: async (classFolderUri: string) => {
             const canonicalFolder = toCanonicalFileUri(classFolderUri)
             for (const [key, spec] of fileSpecsByKey.entries()) {
@@ -621,6 +642,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
             applyMatchingMutations('ensurePathReady', ensurePathReadyCalls)
             return pathEpoch
         },
+        runRehash: async () => ++pathEpoch,
         getPathEpoch: () => pathEpoch,
         getSynchronizedWorkingDirectory: async () => currentWorkingDirectory
     } as unknown as PathSynchronizer
@@ -839,7 +861,13 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
 
     connection.onRequest('matlab/validatePlanFreshness', async (params: ValidatePlanFreshnessParams) => {
         recordRequest('matlab/validatePlanFreshness')
+        applyMatchingMutations('validatePlanFreshness', stats.rpcCounts['matlab/validatePlanFreshness'])
         return await mutationPlanManager.validatePlanFreshness(params)
+    })
+
+    connection.onRequest('matlab/syncAfterWorkspaceMutation', async (params: SyncAfterWorkspaceMutationParams) => {
+        recordRequest('matlab/syncAfterWorkspaceMutation')
+        return await mutationPlanManager.syncAfterWorkspaceMutation(params)
     })
 
     connection.onRequest('matlab/definitionWithStatus', async (rawParams: unknown) => {

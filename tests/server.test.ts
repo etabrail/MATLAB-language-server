@@ -57,7 +57,7 @@ import PathSynchronizer from '../src/lifecycle/PathSynchronizer'
 import PathResolver from '../src/providers/navigation/PathResolver'
 import { startServer } from '../src/server'
 
-const MATLAB_ANALYSIS_PROTOCOL_VERSION = 31
+const MATLAB_ANALYSIS_PROTOCOL_VERSION = 32
 const analysisCapabilities = { matlabAnalysisProtocol: { version: MATLAB_ANALYSIS_PROTOCOL_VERSION } } as const
 
 interface MockLspConnection {
@@ -1131,11 +1131,14 @@ describe('server lifecycle and diagnostics orchestration', () => {
             ...((params as { operation: string }).operation === 'rename' ? { collisions: [] } : { blockingReferences: [] })
         }))
         const freshnessStub = sinon.stub(MutationPlanManager.prototype, 'validatePlanFreshness').resolves({
-            fresh: false,
-            reason: 'Unknown plan'
+            outcome: 'stale',
+            reasonCode: 'plan_inactive',
+            affectedUris: []
         })
         const syncStub = sinon.stub(MutationPlanManager.prototype, 'syncAfterWorkspaceMutation').resolves({
-            synced: true
+            outcome: 'synced',
+            workspaceEpoch: 1,
+            pathEpoch: 1
         })
         const stdRenameStub = sinon.stub(RenameSymbolProvider.prototype, 'handleRenameRequest').resolves(null)
         const stdDefStub = sinon.stub(NavigationSupportProvider.prototype, 'handleDefinitionRequest').resolves([])

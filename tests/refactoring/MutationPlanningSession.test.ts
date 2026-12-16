@@ -26,6 +26,21 @@ describe('Mutation plan validation', () => {
         await assert.rejects(manager.validatePlanFreshness(request),
             (error: unknown) => error instanceof ResponseError && error.code === ErrorCodes.InvalidParams)
     })
+
+    it('rejects extra sync fields and non-file paths before revoking plans', async () => {
+        const manager = new MutationPlanManager({} as MutationPlanManagerDependencies)
+        const clear = sinon.spy(manager, 'clearAllPlans')
+        for (const request of [
+            { changedUris: [], force: true },
+            { changedUris: ['/workspace/example.m'] },
+            { changedUris: ['file:///workspace/example.m#part'] },
+            { changedUris: ['file:///workspace/../example.m'] }
+        ]) {
+            await assert.rejects(manager.syncAfterWorkspaceMutation(request),
+                (error: unknown) => error instanceof ResponseError && error.code === ErrorCodes.InvalidParams)
+        }
+        assert.strictEqual(clear.callCount, 0)
+    })
 })
 
 describe('Source-bound mutation planning', () => {
