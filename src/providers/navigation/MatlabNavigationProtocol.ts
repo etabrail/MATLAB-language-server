@@ -174,8 +174,7 @@ export interface AnalyzedCalls {
     readonly callerKind: OutgoingCallerKind
     readonly prototypeId?: string
     readonly sites: readonly CallSite[]
-    readonly entities: readonly NavigationEntity[]
-    readonly sources: readonly NavigationSourceRecord[]
+    readonly files: readonly NavigationFile[]
 }
 
 export type OutgoingResult =
@@ -207,9 +206,7 @@ export interface ImplementationsParams {
 
 export type NavigationDeclarationRole = 'definition' | 'prototype' | 'implementation'
 
-interface NavigationEntityBase {
-    readonly id: string
-    readonly uri: string
+interface NavigationEntityFields {
     readonly name: string
     readonly namePath: string
     readonly containerName: string
@@ -218,25 +215,63 @@ interface NavigationEntityBase {
     readonly selectionRange: Range
 }
 
-export interface SymbolNavigationEntity extends NavigationEntityBase {
+interface SymbolNavigationEntityFields extends NavigationEntityFields {
     readonly entityKind: 'symbol'
     readonly qualifiedName?: string
     readonly overloadIndex?: number
     readonly declarationRole?: NavigationDeclarationRole
 }
 
-export interface BindingNavigationEntity extends NavigationEntityBase {
+interface BindingNavigationEntityFields extends NavigationEntityFields {
     readonly entityKind: 'binding'
 }
 
-export interface FileNavigationEntity extends NavigationEntityBase {
+interface FileNavigationEntityFields extends NavigationEntityFields {
     readonly entityKind: 'file'
     readonly qualifiedName?: string
 }
 
-export interface SectionNavigationEntity extends NavigationEntityBase {
+interface SectionNavigationEntityFields extends NavigationEntityFields {
     readonly entityKind: 'section'
     readonly overloadIndex?: number
+}
+
+export interface SymbolNavigationEntitySpec extends SymbolNavigationEntityFields {
+    readonly uri: string
+}
+
+export interface BindingNavigationEntitySpec extends BindingNavigationEntityFields {
+    readonly uri: string
+}
+
+export interface FileNavigationEntitySpec extends FileNavigationEntityFields {
+    readonly uri: string
+}
+
+export interface SectionNavigationEntitySpec extends SectionNavigationEntityFields {
+    readonly uri: string
+}
+
+export type NavigationEntitySpec =
+    | SymbolNavigationEntitySpec
+    | BindingNavigationEntitySpec
+    | FileNavigationEntitySpec
+    | SectionNavigationEntitySpec
+
+export interface SymbolNavigationEntity extends SymbolNavigationEntityFields {
+    readonly id: string
+}
+
+export interface BindingNavigationEntity extends BindingNavigationEntityFields {
+    readonly id: string
+}
+
+export interface FileNavigationEntity extends FileNavigationEntityFields {
+    readonly id: string
+}
+
+export interface SectionNavigationEntity extends SectionNavigationEntityFields {
+    readonly id: string
 }
 
 export type NavigationEntity =
@@ -244,6 +279,11 @@ export type NavigationEntity =
     | BindingNavigationEntity
     | FileNavigationEntity
     | SectionNavigationEntity
+
+export interface NavigationFile {
+    readonly revision: NavigationSourceRecord
+    readonly entities: readonly NavigationEntity[]
+}
 
 export type DefinitionCandidateV6 =
     | {
@@ -265,34 +305,29 @@ export type DefinitionV6Result =
     | {
         readonly status: 'resolved'
         readonly declarationIds: readonly string[]
-        readonly entities: readonly NavigationEntity[]
-        readonly sources: readonly NavigationSourceRecord[]
+        readonly files: readonly NavigationFile[]
     }
     | {
         readonly status: 'external'
         readonly externalTarget: ExternalTarget
         readonly reason: string
-        readonly entities: readonly []
-        readonly sources: readonly []
+        readonly files: readonly []
     }
     | {
         readonly status: 'ambiguous'
         readonly ambiguityCodes: readonly AmbiguityCode[]
         readonly candidates: readonly DefinitionCandidateV6[]
-        readonly entities: readonly NavigationEntity[]
-        readonly sources: readonly NavigationSourceRecord[]
+        readonly files: readonly NavigationFile[]
     }
     | {
         readonly status: 'unsupported'
         readonly reason: string
-        readonly entities: readonly []
-        readonly sources: readonly []
+        readonly files: readonly []
     }
     | {
         readonly status: 'not_found'
         readonly reason?: string
-        readonly entities: readonly []
-        readonly sources: readonly []
+        readonly files: readonly []
     }
 
 export type ReferenceOwner =
@@ -312,8 +347,7 @@ export interface ReferenceSite {
     readonly owner: ReferenceOwner
 }
 
-export interface ReferenceFile {
-    readonly revision: NavigationSourceRecord
+export interface ReferenceFile extends NavigationFile {
     readonly sites: readonly ReferenceSite[]
 }
 
@@ -335,13 +369,11 @@ export type ReferencesResult = ReferenceDiagnostics & (
         readonly limitations: readonly WorkspaceLimitation[]
         readonly targetEntityId: string
         readonly symbolScope: ReferenceSymbolScope
-        readonly entities: readonly NavigationEntity[]
         readonly files: readonly ReferenceFile[]
     }
     | {
         readonly outcome: 'unsupported'
         readonly reason: string
-        readonly entities: readonly []
         readonly files: readonly []
     }
     | {
@@ -349,8 +381,7 @@ export type ReferencesResult = ReferenceDiagnostics & (
         readonly reason: string
         readonly targetEntityId: string
         readonly symbolScope?: ReferenceSymbolScope
-        readonly entities: readonly NavigationEntity[]
-        readonly files: readonly [{ readonly revision: NavigationSourceRecord, readonly sites: readonly [] }]
+        readonly files: readonly ReferenceFile[]
     }
 )
 
@@ -370,30 +401,26 @@ export type ImplementationsResult = ImplementationDiagnostics & (
         readonly limitations: readonly ImplementationLimitation[]
         readonly target: ImplementationTarget
         readonly implementationIds: readonly string[]
-        readonly entities: readonly NavigationEntity[]
-        readonly sources: readonly NavigationSourceRecord[]
+        readonly files: readonly NavigationFile[]
     }
     | {
         readonly outcome: 'analyzed'
         readonly limitations: readonly ImplementationLimitation[]
         readonly implementationIds: readonly []
-        readonly entities: readonly []
-        readonly sources: readonly []
+        readonly files: readonly []
     }
     | {
         readonly outcome: 'unsupported'
         readonly reason: string
         readonly implementationIds: readonly []
-        readonly entities: readonly []
-        readonly sources: readonly []
+        readonly files: readonly []
     }
     | {
         readonly outcome: 'unsupported'
         readonly reason: string
         readonly target: ImplementationTarget
         readonly implementationIds: readonly []
-        readonly entities: readonly NavigationEntity[]
-        readonly sources: readonly NavigationSourceRecord[]
+        readonly files: readonly NavigationFile[]
     }
 )
 

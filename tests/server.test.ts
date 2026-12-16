@@ -57,7 +57,7 @@ import PathSynchronizer from '../src/lifecycle/PathSynchronizer'
 import PathResolver from '../src/providers/navigation/PathResolver'
 import { startServer } from '../src/server'
 
-const MATLAB_ANALYSIS_PROTOCOL_VERSION = 36
+const MATLAB_ANALYSIS_PROTOCOL_VERSION = 37
 const analysisCapabilities = { matlabAnalysisProtocol: { version: MATLAB_ANALYSIS_PROTOCOL_VERSION } } as const
 
 interface MockLspConnection {
@@ -676,7 +676,6 @@ describe('server lifecycle and diagnostics orchestration', () => {
         const mockReferencesResult = {
             outcome: 'unsupported',
             reason: 'Workspace indexing disabled.',
-            entities: [],
             files: [],
             failedFiles: [],
             skippedFiles: [],
@@ -745,8 +744,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
             outcome: 'unsupported' as const,
             reason: 'Unsupported target',
             implementationIds: [] as const,
-            entities: [] as const,
-            sources: [] as const,
+            files: [] as const,
             failedFiles: [] as const,
             skippedFiles: [] as const,
             unresolvedSuperclasses: [] as const,
@@ -814,8 +812,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
         const mockDefResult = {
             status: 'not_found' as const,
             reason: 'Not found',
-            entities: [] as const,
-            sources: [] as const
+            files: [] as const
         }
         const defWithStatusStub = sinon.stub(
             NavigationSupportProvider.prototype,
@@ -967,8 +964,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
             callerId: 'e1',
             callerKind: 'function' as const,
             sites: [],
-            entities: [],
-            sources: []
+            files: []
         }
         const outgoingStub = sinon.stub(
             NavigationSupportProvider.prototype,

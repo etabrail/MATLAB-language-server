@@ -32,10 +32,9 @@ import {
 } from './DynamicDispatchAnalyzer'
 import {
     encodeDefinitionCandidates,
-    materializeExactSymbolEntityForLocation,
-    NavigationEntityTableBuilder,
-    NavigationEntityWithoutId
+    materializeExactSymbolEntityForLocation
 } from './MatlabDefinitionResolver'
+import { NavigationFileBuilder } from './NavigationFileBuilder'
 import MatlabRunResolver, {
     BARE_SCRIPT_NAME_RE,
     isScriptEntry
@@ -68,6 +67,7 @@ import type {
     AnalyzedCalls,
     CallEdge,
     DefinitionCandidateV6,
+    NavigationEntitySpec,
     OutgoingCallEdgeKind,
     OutgoingCallerKind,
     OutgoingCallTargetKind,
@@ -80,7 +80,7 @@ export type {
     OutgoingCallerKind,
     OutgoingCallTargetKind,
     OutgoingCallUnresolvedKind
-}
+} from '../providers/navigation/MatlabNavigationProtocol'
 
 // ============================================================================
 // Public Engine Types
@@ -92,9 +92,9 @@ export interface PreparedOutgoingCaller {
     readonly parentFunctionScopes: readonly MatlabFunctionScopeInfo[]
     readonly callerKind: OutgoingCallerKind
     readonly callerLabel: string
-    readonly callerEntity: NavigationEntityWithoutId
+    readonly callerEntity: NavigationEntitySpec
     readonly callerEntry: Readonly<FileIndexEntry>
-    readonly prototypeEntity?: NavigationEntityWithoutId
+    readonly prototypeEntity?: NavigationEntitySpec
     readonly prototypeEntry?: Readonly<FileIndexEntry>
 }
 
@@ -1194,15 +1194,15 @@ export async function analyzeOutgoingCalls (
     const canonicalUri = session.canonicalUri
     const callerScope = caller.scope
 
-    const table = new NavigationEntityTableBuilder()
+    const builder = new NavigationFileBuilder()
     const entityLabelById = new Map<string, string>()
 
     const registerEntity = (
-        spec: NavigationEntityWithoutId,
+        spec: NavigationEntitySpec,
         entry: Readonly<FileIndexEntry> | undefined,
         label?: string
     ): string | null => {
-        const id = table.addEntity(spec, entry)
+        const id = builder.addEntity(spec, entry)
         if (id != null && !entityLabelById.has(id)) {
             entityLabelById.set(id, label ?? ('qualifiedName' in spec && spec.qualifiedName != null ? spec.qualifiedName : spec.namePath))
         }
@@ -1327,7 +1327,7 @@ export async function analyzeOutgoingCalls (
             const candUri = toCanonicalFileUri(cand.uri)
             const candEntry = trackedView.getEntry(candUri)
             const file = trackedView.getPhysicalFile(candUri)
-            let spec: NavigationEntityWithoutId | null = null
+            let spec: NavigationEntitySpec | null = null
             if (candEntry != null && isScriptEntry(candEntry) && isZeroEmptyRange(cand.range)) {
                 spec = file?.fileEntity ?? null
             } else {
@@ -1391,7 +1391,7 @@ export async function analyzeOutgoingCalls (
                     continue
                 }
                 const targetEntry = trackedView.getEntry(classified.uri)
-                let spec: NavigationEntityWithoutId | null = null
+                let spec: NavigationEntitySpec | null = null
                 if (classified.kind === 'script') {
                     spec = trackedView.getPhysicalFile(classified.uri)?.fileEntity ?? null
                 } else if (classified.kind !== 'unknown') {
@@ -2044,7 +2044,6 @@ export async function analyzeOutgoingCalls (
         callerKind: caller.callerKind,
         ...(prototypeId != null ? { prototypeId } : {}),
         sites: sitesCollector.finish(),
-        entities: table.buildEntities(),
-        sources: table.buildSources()
+        files: builder.buildFiles()
     }
 }

@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v36
+# MATLAB Analysis Protocol v37
 
 ## Overview
 
@@ -8,7 +8,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 36
+      "version": 37
     }
   }
 }
@@ -16,7 +16,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 
 Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
-Install both repositories as a matched v36 pair. Both sides reject v35. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v37 pair. Both sides reject v36. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -59,7 +59,7 @@ Ambiguous definition results and ambiguous outgoing-call sites replace free-text
 | `inherited_member` | More than one superclass defines the member. |
 | `inherited_property_type` | Superclasses specify different types for the property. |
 
-An ambiguous definition has exactly `status`, `ambiguityCodes`, `candidates`, `entities` and `sources`. An ambiguous outgoing site has exactly `kind: "unresolved"`, `issue: "ambiguous"`, `range`, `expression`, `ambiguityCodes` and `candidates`. Other unresolved issues keep their own `reason`; release-dependent disagreement remains `release_ambiguous`, and named target selection failure remains `target_ambiguous`.
+An ambiguous definition has exactly `status`, `ambiguityCodes`, `candidates`, and `files`. An ambiguous outgoing site has exactly `kind: "unresolved"`, `issue: "ambiguous"`, `range`, `expression`, `ambiguityCodes` and `candidates`. Other unresolved issues keep their own `reason`; release-dependent disagreement remains `release_ambiguous`, and named target selection failure remains `target_ambiguous`.
 
 Serena validates the complete entity and source tables before applying project rules. Excluded local or file-backed external alternatives produce one path-free drop per candidate occurrence. Admitted candidates stay ambiguous even when only one remains, and excluded candidates are never converted to display labels. Serena generates the explanation from the codes after admission and shows at most five visible declaration labels plus the hidden count.
 
@@ -331,13 +331,21 @@ The server takes the revision, normalized text and parse data from the same comm
 
 Serena checks the source table against all returned locations before it filters paths. It reads only admitted sources. For each admitted source, it verifies the revision and checks the UTF-16 ranges against that text. Endpoints beyond a line or within a surrogate pair are invalid. Local source drift during verification raises `StaleSymbolSourceError`. Serena extracts requested snippets from the verified text. A later file change cannot substitute a different line in the result.
 
+### File-grouped navigation evidence
+
+`matlab/definitionWithStatus`, `matlab/referencesWithStatus`, `matlab/resolveImplementations`, and `matlab/resolveOutgoingCalls` group all local navigation entities by committed file revision in `files`. None of these methods accepts or emits top-level `entities` or `sources`.
+
+Each file group has `revision` (the open or closed source record described above) and `entities`. Reference groups also carry `sites`. Local wire entities omit `uri`; their URI is the enclosing group's `revision.uri`. Entity IDs are unique across the entire response, including entities in other files. File groups are ordered by indexed URI, and entities keep registration order within each group. Symbol queries, field analysis, struct shape analysis, and mutation planning keep their own flat `sources` contracts.
+
+Outside references, every emitted group contains at least one entity; empty outcomes use `files: []`. A diagnostic alone never creates a group. Serena validates all groups, revisions, and response-wide ID closure before applying project rules, then derives each public entity's URI from its admitted snapshot.
+
 ### `matlab/definitionWithStatus`
 
-The `entities` table contains exactly the local declarations or local ambiguity candidates. Each entity is a symbol, binding, file or section. The `sources` table identifies the revision of each distinct entity file. For a resolved definition, `declarationIds` lists all valid declarations in order. The primary entity comes first. A concrete `@Class/method.m` implementation takes precedence over its linked prototype. An ambiguous result uses `ambiguityCodes` and may have an empty `candidates`, `entities` and `sources` table when the conflict is known without candidate declarations.
+The `files` groups contain exactly the local declarations or local ambiguity candidates. Each entity is a symbol, binding, file or section. For a resolved definition, `declarationIds` lists all valid declarations in priority order, so the primary entity comes first even when its group is not first. A concrete `@Class/method.m` implementation takes precedence over its linked prototype. An ambiguous result uses `ambiguityCodes` and may have empty `candidates` and `files` when the conflict is known without candidate declarations. External, unsupported, and missing definitions return `files: []`.
 
 ### Coverage for references and implementations
 
-Both methods return a closed object with `outcome`, `entities`, `failedFiles`, `skippedFiles` and the method-specific fields below. The outcome determines one additional field.
+Both methods return a closed object with `outcome`, `files`, `failedFiles`, `skippedFiles` and the method-specific fields below. The outcome determines one additional field.
 
 | Outcome | Required field | Meaning |
 | --- | --- | --- |
@@ -377,13 +385,13 @@ The response also requires `files` and `unresolvedCandidates`. The target and sc
 | --- | --- | --- |
 | `analyzed` | Require `targetEntityId` and `symbolScope`. | Return all verified sites, including those with unresolved owners. |
 | `unsupported` with a verified target | Require `targetEntityId`. Include `symbolScope` only if known. | Return only the target entity and its file with empty `sites`. |
-| `unsupported` without a verified target | Omit `targetEntityId` and `symbolScope`. | Return empty `files` and `entities`. |
+| `unsupported` without a verified target | Omit `targetEntityId` and `symbolScope`. | Return empty `files`. |
 
-Each element of `files` has exactly two fields. `revision` is the open or closed source record described above. `sites` is an array of references in that revision. Include one group per canonical file, ordered by indexed URI. Include the target entity's file even when declaration filtering leaves it empty. Each other group must contain at least one site. Files mentioned only in diagnostics do not get a group.
+Each element of `files` has exactly three fields: `revision`, `entities`, and `sites`. `revision` is the open or closed source record described above. `entities` holds the target or resolved owners in that file. `sites` is an array of references in that revision. Include one group per canonical file, ordered by indexed URI. Include the target entity's file even when declaration filtering leaves `sites` empty. Each other group must contain at least one site and may have empty `entities` when all of its sites have unresolved owners. Files mentioned only in diagnostics do not get a group.
 
 A site has exactly `range`, `source`, `isDeclaration` and `owner`. It inherits its URI from `revision`. The range uses UTF-16 coordinates. The `source` field identifies the match type, such as `identifier` or `import`. The `isDeclaration` field is a boolean. Order sites by start position, end position and match type.
 
-- A resolved owner has the form `{ kind: "entity", entityId }`. The entity must have the exact URI of the group's revision. The entity table contains exactly the target and resolved owners, with one record per ID.
+- A resolved owner has the form `{ kind: "entity", entityId }`. The entity must be in the same file group's `entities`. The groups contain exactly the target and resolved owners, with one record per ID.
 - An unresolved owner has the form `{ kind: "unresolved", reason }`. Keep the site. Serena derives partial coverage from it. The reason must be nonempty.
 
 Serena shares one immutable `ReferenceCoverage` value across the location, symbol and filtered results. In Python, `result.coverage.unresolved_owners` holds confirmed occurrences with their source snapshots and owner explanations. These sites remain in location results. Only sites with resolved owners can produce referencing symbols. The separate `result.coverage.unresolved_candidates` tuple holds possible matches. The two categories share one display limit, with possible matches first and separate totals and omission counts. When a diagnostic check requires complete references, a partial lookup stops the check and reports the same coverage details.
@@ -396,20 +404,20 @@ Serena checks all revisions and owner links before workspace filtering. A reject
 
 Implementation lookup requires workspace indexing. Standard `textDocument/implementation` is independent of this method.
 
-The response also requires `implementationIds`, `sources`, `unresolvedSuperclasses` and `cycles`. A verified `target` is either `{ "kind": "entity", "entityId": string }` or `{ "kind": "external", "externalTarget": ExternalTarget }`. Omit the key when the target is unavailable. An explicit null is invalid.
+The response also requires `implementationIds`, `files`, `unresolvedSuperclasses` and `cycles`. A verified `target` is either `{ "kind": "entity", "entityId": string }` or `{ "kind": "external", "externalTarget": ExternalTarget }`. Omit the key when the target is unavailable. An explicit null is invalid.
 
 | Outcome | Target | Findings |
 | --- | --- | --- |
-| `analyzed` | Verified | Return the target and all verified implementation IDs. |
-| `analyzed` | Unresolved external superclass | Require at least one `unresolvedSuperclasses` diagnostic. Return empty `implementationIds`, `entities` and `sources`. |
-| `unsupported` | Verified | Return empty `implementationIds`. Include only the local target entity and its source. External targets require empty tables. |
-| `unsupported` | Unavailable | Return empty `implementationIds`, `entities` and `sources`. |
+| `analyzed` | Verified | Return the target and all verified implementation IDs in `files`. An external target can have local implementations. |
+| `analyzed` | Unresolved external superclass | Require at least one `unresolvedSuperclasses` diagnostic. Return empty `implementationIds` and `files`. |
+| `unsupported` | Verified | Return empty `implementationIds`. Include only the local target entity in `files`. External targets require `files: []`. |
+| `unsupported` | Unavailable | Return empty `implementationIds` and `files`. |
 
 - **Target provenance & closure invariants:**
   - Local vs. external target provenance is decided by configured workspace folder containment (`WorkspaceIndexer.getWorkspaceFolderUris()`) and metadata provenance. Any target inside configured workspace folders (even if ignored or excluded from `eligibleFileKeys`) retains `target.kind === "entity"` so the client admission gate refuses ignored/disallowed local targets with `ValueError`. Targets outside all configured workspace folders (e.g., external superclasses or on-path external files) emit `target.kind === "external"` while preserving admitted local workspace implementations.
-  - Every `implementationIds[i]` is unique, exists in `entities`, and has `entityKind === "symbol"` (unmatched or ambiguous sites are omitted and mark coverage `partial`; variable `binding` entities are never synthesized).
+  - Every `implementationIds[i]` is unique, exists in a file group's `entities`, and has `entityKind === "symbol"` (unmatched or ambiguous sites are omitted and mark coverage `partial`; variable `binding` entities are never synthesized).
   - Local `target` (`target.kind === "entity"`) has `entityKind === "symbol"` for `analyzed`, and `entityKind` in `{"symbol", "section", "file"}` for target-verified `unsupported`.
-  - `entities` matches referenced IDs (`implementationIds` ∪ `{target.entityId}`) 1-to-1; `sources` matches the distinct URIs of `entities` 1-to-1.
+  - Emitted entities match referenced IDs (`implementationIds` ∪ `{target.entityId}`) 1-to-1, and every emitted file group has at least one referenced entity.
   - `unresolvedSuperclasses[i]` has exact keys `["subclassUri", "subclassName", "superclassName", "reason"]`; `cycles[i]` has exact keys `["classes", "uris"]` (`uris.length` may be `< classes.length` when a cycle includes external classes).
 
 ### `matlab/resolveOutgoingCalls`
@@ -418,14 +426,14 @@ Outgoing calls work with either workspace indexing setting. The server checks th
 
 The response has one of two closed forms.
 
-- `outcome: "analyzed"` requires `callerId`, `callerKind`, `sites`, `entities` and `sources`. It permits an optional `prototypeId`. The sites can be resolved, unresolved or a mixture. Each unresolved site carries its own `issue` and `candidates`; non-ambiguous issues also carry `reason`, while ambiguous sites carry `ambiguityCodes`.
+- `outcome: "analyzed"` requires `callerId`, `callerKind`, `sites`, and `files`. It permits an optional `prototypeId`. The sites can be resolved, unresolved or a mixture. Each unresolved site carries its own `issue` and `candidates`; non-ambiguous issues also carry `reason`, while ambiguous sites carry `ambiguityCodes`.
 - `outcome: "unsupported"` has only `outcome` and a nonempty `reason`.
 
 `callerId` identifies the physical executable symbol or proven script file. Include `prototypeId` only for a distinct, linked `@Class` method prototype. All site ranges use the physical caller's zero-based UTF-16 coordinates.
 
 Each resolved site has at least one edge. Each local edge points to a verified callable symbol (`symbol`) or proven script (`file`). Order sites by range start, range end and expression. Keep the first occurrence of identical edges at one site. Preserve distinct edge kinds, targets and virtual flags. A resolved branch cannot erase a failed proof.
 
-The `entities` table contains exactly the caller, optional prototype, resolved local targets and local candidates. The `sources` table has one entry per distinct local entity URI.
+The `files` groups contain exactly the physical caller, optional linked prototype, resolved local targets, and local candidates, with one group per distinct local entity URI.
 
 Serena derives completeness after it applies project rules. If a site loses its last edge, its issue becomes `filtered_target`. If an edge remains, the site stays resolved. Any unresolved site or rejected edge or candidate makes the result `partial`. All other analyzed results are `complete`. Hiding external callees for display does not change completeness.
 

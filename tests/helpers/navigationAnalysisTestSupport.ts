@@ -16,7 +16,7 @@ export function assertCompleteNavigation<T extends ReferencesResult | Implementa
     assert.deepStrictEqual(result.limitations, [])
     assert.deepStrictEqual(result.failedFiles, [])
     assert.deepStrictEqual(result.skippedFiles, [])
-    if ('files' in result) {
+    if ('unresolvedCandidates' in result) {
         assert.deepStrictEqual(result.unresolvedCandidates, [])
         for (const file of result.files) {
             for (const site of file.sites) {

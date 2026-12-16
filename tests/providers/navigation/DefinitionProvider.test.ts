@@ -3815,7 +3815,7 @@ describe('DefinitionProvider (Wave 7)', () => {
                 0, 0, null
             )
 
-            // 1. Bare label + metadata candidate -> exact label record (no entities/sources) + full metadata target
+            // 1. Bare label + metadata candidate -> exact label record (no files) + full metadata target
             const bareAndMeta = buildDefinitionFromOutcome(
                 {
                     locations: [],
@@ -3836,8 +3836,7 @@ describe('DefinitionProvider (Wave 7)', () => {
             assert.ok('result' in bareAndMeta)
             assert.strictEqual(bareAndMeta.result.status, 'ambiguous')
             if (bareAndMeta.result.status === 'ambiguous') {
-                assert.deepStrictEqual(bareAndMeta.result.entities, [])
-                assert.deepStrictEqual(bareAndMeta.result.sources, [])
+                assert.deepStrictEqual(bareAndMeta.result.files, [])
                 assert.deepStrictEqual(JSON.parse(JSON.stringify(bareAndMeta.result.candidates)), [
                     { kind: 'label', label: 'pkgB.compute' },
                     {
@@ -3865,9 +3864,15 @@ describe('DefinitionProvider (Wave 7)', () => {
             assert.ok('result' in withLocal)
             assert.strictEqual(withLocal.result.status, 'ambiguous')
             if (withLocal.result.status === 'ambiguous') {
-                assert.strictEqual(withLocal.result.entities.length, 1)
-                assert.strictEqual(withLocal.result.sources.length, 1)
+                assert.strictEqual(withLocal.result.files.length, 1)
+                const [localFile] = withLocal.result.files
+                assert.strictEqual(localFile.revision.uri, localUri)
+                assert.strictEqual(localFile.entities.length, 1)
+                assert.ok(!('uri' in localFile.entities[0]))
                 assert.strictEqual(withLocal.result.candidates[0].kind, 'local')
+                if (withLocal.result.candidates[0].kind === 'local') {
+                    assert.strictEqual(withLocal.result.candidates[0].entityId, localFile.entities[0].id)
+                }
                 assert.deepStrictEqual(withLocal.result.candidates[1], { kind: 'label', label: 'pkgB.compute' })
             }
 
@@ -3901,8 +3906,7 @@ describe('DefinitionProvider (Wave 7)', () => {
                     status: 'ambiguous',
                     ambiguityCodes: ['import_scope'],
                     candidates: [],
-                    entities: [],
-                    sources: []
+                    files: []
                 }
             })
         })

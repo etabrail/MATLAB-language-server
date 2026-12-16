@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Bumped `experimental.matlabAnalysisProtocol` to version 37. Definition, references, implementations, and outgoing-calls responses now group local entities under revision-bearing `files` records instead of separate top-level `entities` and `sources` tables, and local wire entities omit `uri`. Only matched v37 clients are accepted; v36 is rejected.
 - Bumped `experimental.matlabAnalysisProtocol` to version 36. Ambiguous definition and outgoing-call results now use structured ambiguity codes and optional candidate evidence; empty candidate lists are valid. Only matched v36 clients are accepted; v35 is rejected.
 - Bumped `experimental.matlabAnalysisProtocol` to version 35. The mutation plan token now carries one
   server-owned `resources` inventory (`files` and `directories`) instead of the v34 `touchedFileHashes`

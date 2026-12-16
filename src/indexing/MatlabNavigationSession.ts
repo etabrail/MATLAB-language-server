@@ -47,14 +47,14 @@ import {
 } from './OutgoingCallsEngine'
 import MatlabRunResolver, { isScriptEntry } from './MatlabRunResolver'
 import {
+    addDeclarationEntities,
     buildDefinitionFromOutcome,
     buildEntityFromFlattenedNode,
     comparePositions,
     compareRanges,
-    materializeExactSymbolEntityForLocation,
-    NavigationEntityTableBuilder,
-    NavigationEntityWithoutId
+    materializeExactSymbolEntityForLocation
 } from './MatlabDefinitionResolver'
+import { NavigationFileBuilder } from './NavigationFileBuilder'
 import ConfigurationManager from '../lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
 import LifecycleNotificationHelper from '../lifecycle/LifecycleNotificationHelper'
@@ -78,15 +78,15 @@ import {
     ImplementationsResult,
     ImplementationTarget,
     NamedNavigationSelector,
+    NavigationEntitySpec,
     NavigationSourceRecord,
     OutgoingParams,
     OutgoingResult,
-    ReferenceFile,
     ReferenceOwner,
     ReferenceSite,
     ReferencesParams,
     ReferencesResult,
-    SymbolNavigationEntity,
+    SymbolNavigationEntitySpec,
     WorkspaceLimitation
 } from '../providers/navigation/MatlabNavigationProtocol'
 import { RequestType, reportTelemetry } from './SymbolSearchService'
@@ -913,7 +913,7 @@ export default class MatlabNavigationSession {
         selector: NamedNavigationSelector,
         entry: Readonly<FileIndexEntry> | undefined,
         tracker: NavigationReadTracker
-    ): { position: Position, entity: NavigationEntityWithoutId } {
+    ): { position: Position, entity: NavigationEntitySpec } {
         if (entry == null || entry.status !== 'ok' || entry.codeInfo == null || entry.normalizedSourceText == null) {
             const reason = entry?.status === 'skippedSizeLimit'
                 ? 'File skipped due to MATLAB.maxFileSizeForAnalysis.'
@@ -984,7 +984,7 @@ export default class MatlabNavigationSession {
         canonicalUri: string,
         entry: Readonly<FileIndexEntry>,
         analysis: PhysicalFileAnalysis | undefined,
-        table: NavigationEntityTableBuilder
+        builder: NavigationFileBuilder
     ): (range: Range) => ReferenceOwner | null {
         if (analysis == null) {
             return () => ({ kind: 'unresolved', reason: 'Committed source or AST unavailable for owner attribution.' })
@@ -1005,7 +1005,7 @@ export default class MatlabNavigationSession {
             if (existing != null) return existing
 
             const entity = node == null ? file : buildEntityFromFlattenedNode(canonicalUri, node)
-            const entityId = table.addEntity(entity, entry)
+            const entityId = builder.addEntity(entity, entry)
             if (entityId == null) return null
             const owner: ReferenceOwner = { kind: 'entity', entityId }
             owners.set(node, owner)
@@ -1175,20 +1175,20 @@ export default class MatlabNavigationSession {
         })
 
         // Bind a named selection directly, or use the declaration found at the requested position.
-        const table = new NavigationEntityTableBuilder()
+        const builder = new NavigationFileBuilder()
         let targetEntityId: string | undefined
 
         if (preselectedTargetEntity != null) {
             const targetEntry = tracker.getEntry(preselectedTargetEntity.uri)
-            const id = table.addEntity(preselectedTargetEntity, targetEntry)
+            const id = builder.addEntity(preselectedTargetEntity, targetEntry)
             if (id == null) {
                 throw new UnverifiedResultError(`Selected target "${preselectedTargetEntity.namePath}" lacks committed source evidence.`)
             }
             targetEntityId = id
         } else if (attemptOutcome.kind !== 'noPositionTarget' && attemptOutcome.targetDeclarations.length > 0) {
-            const ids = table.addDeclarations(attemptOutcome.targetDeclarations, tracker, { primaryOnly: true })
+            const ids = addDeclarationEntities(builder, attemptOutcome.targetDeclarations, tracker, { primaryOnly: true })
             if (ids == null) {
-                throw new UnverifiedResultError(`Reference target lacks committed source evidence for: ${table.getMissingSourceUris().join(', ')}.`)
+                throw new UnverifiedResultError(`Reference target lacks committed source evidence for: ${builder.getMissingSourceUris().join(', ')}.`)
             }
             targetEntityId = ids[0]
         }
@@ -1204,8 +1204,7 @@ export default class MatlabNavigationSession {
                 limitations: workspaceLimitations(undefined, missingReleaseEnv),
                 targetEntityId,
                 symbolScope: 'file',
-                entities: table.buildEntities(),
-                files: [{ revision: table.buildSources()[0], sites: [] }],
+                files: builder.buildReferenceFiles(),
                 failedFiles: [],
                 skippedFiles: [],
                 unresolvedCandidates: []
@@ -1220,15 +1219,14 @@ export default class MatlabNavigationSession {
                 unresolvedCandidates: []
             }
             if (targetEntityId == null) {
-                return { outcome: 'unsupported', ...diagnostics, entities: [], files: [] }
+                return { outcome: 'unsupported', ...diagnostics, files: [] }
             }
             return {
                 outcome: 'unsupported',
                 ...diagnostics,
                 targetEntityId,
                 symbolScope: attemptOutcome.target.symbolScope,
-                entities: table.buildEntities(),
-                files: [{ revision: table.buildSources()[0], sites: [] }]
+                files: builder.buildReferenceFiles()
             }
         }
 
@@ -1257,7 +1255,7 @@ export default class MatlabNavigationSession {
             let group = groups.get(key)
             if (group == null) {
                 const entry = tracker.getEntry(uri)
-                if (table.addSourceForUri(entry, uri) == null || entry == null) {
+                if (builder.pinSource(uri, entry) == null || entry == null) {
                     const missing = toCanonicalFileUri(uri)
                     failedFilesSet.add(missing)
                     continue
@@ -1268,15 +1266,15 @@ export default class MatlabNavigationSession {
             group.matches.push({ range, source: site.source, isDeclaration })
         }
 
-        // The table orders groups by indexed URI and includes the target even without sites.
-        const files: ReferenceFile[] = []
-        for (const revision of table.buildSources()) {
-            const sites: ReferenceSite[] = []
-            files.push({ revision, sites })
+        // The builder orders groups by indexed URI and includes the target even without sites.
+        const sitesByKey = new Map<string, ReferenceSite[]>()
+        for (const revision of builder.getPinnedSources()) {
             const group = groups.get(canonicalFileKey(revision.uri))
             if (group == null) continue
 
-            const resolveOwner = this.preparePhysicalOwners(revision.uri, group.entry, tracker.getPhysicalFile(revision.uri), table)
+            const sites: ReferenceSite[] = []
+            sitesByKey.set(canonicalFileKey(revision.uri), sites)
+            const resolveOwner = this.preparePhysicalOwners(revision.uri, group.entry, tracker.getPhysicalFile(revision.uri), builder)
             group.matches.sort((a, b) => {
                 const order = compareRanges(a.range, b.range)
                 if (order !== 0) return order
@@ -1299,8 +1297,7 @@ export default class MatlabNavigationSession {
             limitations: workspaceLimitations(analysis.discoveryError, missingReleaseEnv),
             targetEntityId,
             symbolScope: analysis.symbolScope,
-            entities: table.buildEntities(),
-            files,
+            files: builder.buildReferenceFiles(sitesByKey),
             failedFiles,
             skippedFiles,
             unresolvedCandidates: (analysis.unresolvedCandidates ?? []).map(referenceCandidateDiagnostic)
@@ -1339,8 +1336,7 @@ export default class MatlabNavigationSession {
                 outcome: 'unsupported',
                 reason: 'MATLAB find_implementations requires MATLAB.indexWorkspace to be enabled.',
                 implementationIds: [],
-                entities: [],
-                sources: [],
+                files: [],
                 ...EMPTY_IMPLEMENTATION_DIAGNOSTICS
             }
         }
@@ -1373,8 +1369,7 @@ export default class MatlabNavigationSession {
                 outcome: 'unsupported',
                 reason: 'Workspace indexing is disabled or unsupported by the client.',
                 implementationIds: [],
-                entities: [],
-                sources: [],
+                files: [],
                 ...EMPTY_IMPLEMENTATION_DIAGNOSTICS
             }
         }
@@ -1426,16 +1421,15 @@ export default class MatlabNavigationSession {
                 outcome: 'analyzed',
                 limitations: evalOutcome.limitations,
                 implementationIds: [],
-                entities: [],
-                sources: [],
+                files: [],
                 ...diagnostics
             }
         }
 
         // Materialize target identity
-        const table = new NavigationEntityTableBuilder()
+        const builder = new NavigationFileBuilder()
         let wireTarget: ImplementationTarget | undefined
-        let targetEntityKind: NavigationEntityWithoutId['entityKind'] | undefined
+        let targetEntityKind: NavigationEntitySpec['entityKind'] | undefined
 
         if (evalOutcome.target.kind === 'external') {
             wireTarget = {
@@ -1444,7 +1438,7 @@ export default class MatlabNavigationSession {
             }
         } else if (preselectedTargetEntity != null) {
             const targetEntry = tracker.getEntry(preselectedTargetEntity.uri)
-            const id = table.addEntity(preselectedTargetEntity, targetEntry)
+            const id = builder.addEntity(preselectedTargetEntity, targetEntry)
             if (id == null) {
                 throw new UnverifiedResultError(`Selected target "${preselectedTargetEntity.namePath}" lacks committed source evidence.`)
             }
@@ -1458,7 +1452,7 @@ export default class MatlabNavigationSession {
                 expectedKinds: evalOutcome.target.expectedKinds
             })
             if (materializedTarget != null) {
-                const id = table.addEntity(materializedTarget, declEntry)
+                const id = builder.addEntity(materializedTarget, declEntry)
                 if (id == null) {
                     throw new UnverifiedResultError(`Selected target at "${declUri}" lacks committed source evidence.`)
                 }
@@ -1473,7 +1467,7 @@ export default class MatlabNavigationSession {
             const { reason } = evalOutcome
             if (wireTarget == null) {
                 return {
-                    outcome: 'unsupported', reason, implementationIds: [], entities: [], sources: [], ...diagnostics
+                    outcome: 'unsupported', reason, implementationIds: [], files: [], ...diagnostics
                 }
             }
             return {
@@ -1481,8 +1475,7 @@ export default class MatlabNavigationSession {
                 target: wireTarget,
                 reason,
                 implementationIds: [],
-                entities: table.buildEntities(),
-                sources: table.buildSources(),
+                files: builder.buildFiles(),
                 ...diagnostics
             }
         }
@@ -1494,7 +1487,7 @@ export default class MatlabNavigationSession {
         const failedFilesSet = new Set(diagnostics.failedFiles)
         const limitations = new Set(evalOutcome.limitations)
         // Materialize unique physical implementation symbols (never creating variable bindings)
-        const matchedEntities: Array<{ readonly entity: Omit<SymbolNavigationEntity, 'id'>, readonly entry: Readonly<FileIndexEntry> }> = []
+        const matchedEntities: Array<{ readonly uri: string, readonly entity: SymbolNavigationEntitySpec, readonly entry: Readonly<FileIndexEntry> }> = []
 
         for (const site of evalOutcome.sites) {
             const siteUri = toCanonicalFileUri(site.location.uri)
@@ -1512,12 +1505,12 @@ export default class MatlabNavigationSession {
                 limitations.add('unverified_implementation')
                 continue
             }
-            matchedEntities.push({ entity, entry: siteEntry })
+            matchedEntities.push({ uri: siteUri, entity, entry: siteEntry })
         }
 
         matchedEntities.sort((a, b) => {
-            if (a.entity.uri !== b.entity.uri) {
-                return a.entity.uri < b.entity.uri ? -1 : 1
+            if (a.uri !== b.uri) {
+                return a.uri < b.uri ? -1 : 1
             }
             const selCmp = compareRanges(a.entity.selectionRange, b.entity.selectionRange)
             if (selCmp !== 0) {
@@ -1533,9 +1526,9 @@ export default class MatlabNavigationSession {
         const implementationIds: string[] = []
         const seenImplIds = new Set<string>()
         for (const item of matchedEntities) {
-            const id = table.addEntity(item.entity, item.entry)
+            const id = builder.addEntity(item.entity, item.entry)
             if (id == null) {
-                failedFilesSet.add(item.entity.uri)
+                failedFilesSet.add(item.uri)
                 limitations.add('unverified_implementation')
                 continue
             }
@@ -1550,8 +1543,7 @@ export default class MatlabNavigationSession {
             limitations: Array.from(limitations).sort(),
             target: wireTarget,
             implementationIds,
-            entities: table.buildEntities(),
-            sources: table.buildSources(),
+            files: builder.buildFiles(),
             ...diagnostics,
             failedFiles: Array.from(failedFilesSet).sort()
         }
@@ -1604,8 +1596,8 @@ export default class MatlabNavigationSession {
         let physicalUri = canonicalUri
         let physicalOpenDoc: TextDocument | null = initialOpenDoc
         let physicalEntry: Readonly<FileIndexEntry> | undefined
-        let physicalEntity: NavigationEntityWithoutId | undefined
-        let prototypeEntity: NavigationEntityWithoutId | undefined
+        let physicalEntity: NavigationEntitySpec | undefined
+        let prototypeEntity: NavigationEntitySpec | undefined
         let prototypeEntry: Readonly<FileIndexEntry> | undefined
         let targetFunctionDeclRange: Range | null = null
         const extraSyncedFolders = [...syncedClassFolders]

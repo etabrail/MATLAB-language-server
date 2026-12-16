@@ -15,14 +15,14 @@ import {
     StructuredQualifiedSegments,
     SymbolPathSegment
 } from './MatlabSymbolTree'
-import type { FileNavigationEntity, NavigationDeclarationRole } from '../providers/navigation/MatlabNavigationProtocol'
+import type { FileNavigationEntitySpec, NavigationDeclarationRole } from '../providers/navigation/MatlabNavigationProtocol'
 import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
 
 /** Physical declarations and UTF-16 offsets for one pinned parse in a navigation attempt. */
 export default class PhysicalFileAnalysis {
     private index?: SourceIndex
     private nodes?: readonly FlattenedPhysicalNode[]
-    private entity?: Omit<FileNavigationEntity, 'id'>
+    private entity?: FileNavigationEntitySpec
 
     constructor (
         readonly codeInfo: MatlabCodeInfo,
@@ -34,7 +34,7 @@ export default class PhysicalFileAnalysis {
         return this.index
     }
 
-    get fileEntity (): Omit<FileNavigationEntity, 'id'> {
+    get fileEntity (): FileNavigationEntitySpec {
         if (this.entity == null) {
             const uri = toCanonicalFileUri(this.codeInfo.uri)
             const { fileStem, isPrivate, packageParts } = parseMatlabPathContext(uri)

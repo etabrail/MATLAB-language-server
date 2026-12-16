@@ -1,7 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import { ErrorCodes, Location, Position, Range, ResponseError, SymbolKind } from 'vscode-languageserver'
-import { buildCommittedSource, sameSourceRevision } from './CommittedSource'
+import { buildCommittedSource } from './CommittedSource'
 import {
     FileIndexEntry,
     MatlabCodeInfo,
@@ -11,17 +11,17 @@ import {
 import { SourceIndex } from './MatlabSourceRecovery'
 import { parseMatlabPathContext } from './MatlabSymbolTree'
 import PhysicalFileAnalysis, { FlattenedPhysicalNode } from './PhysicalFileAnalysis'
+import { NavigationFileBuilder } from './NavigationFileBuilder'
 import {
-    BindingNavigationEntity,
+    BindingNavigationEntitySpec,
     DefinitionCandidateV6,
     DefinitionV6Result,
-    FileNavigationEntity,
     NavigationDeclarationRole,
-    NavigationEntity,
+    NavigationEntitySpec,
     NavigationSourceRecord,
     normalizeAmbiguityCodes,
-    SectionNavigationEntity,
-    SymbolNavigationEntity
+    SectionNavigationEntitySpec,
+    SymbolNavigationEntitySpec
 } from '../providers/navigation/MatlabNavigationProtocol'
 import {
     DefinitionCandidateInfo,
@@ -50,15 +50,9 @@ export interface SemanticDefinitionSite {
     readonly declarationRole?: NavigationDeclarationRole
 }
 
-export type NavigationEntityWithoutId =
-    | Omit<SymbolNavigationEntity, 'id'>
-    | Omit<BindingNavigationEntity, 'id'>
-    | Omit<FileNavigationEntity, 'id'>
-    | Omit<SectionNavigationEntity, 'id'>
-
 export interface MaterializedNavigationEntitySpec {
     readonly source: NavigationSourceRecord
-    readonly entity: NavigationEntityWithoutId
+    readonly entity: NavigationEntitySpec
     readonly branchRank: number
     readonly linkedMethodKey?: string
     readonly isPrototypeOfLinkedMethod?: boolean
@@ -92,7 +86,7 @@ export function compareRanges (a: Range, b: Range): number {
 export function buildEntityFromFlattenedNode (
     uri: string,
     flat: FlattenedPhysicalNode
-): Omit<SymbolNavigationEntity, 'id'> | Omit<SectionNavigationEntity, 'id'> {
+): SymbolNavigationEntitySpec | SectionNavigationEntitySpec {
     const canonicalUri = toCanonicalFileUri(uri)
     if (flat.leaf.symbol.kind === SymbolKind.Module) {
         const normalizedName = typeof flat.leaf.symbol.name === 'string' && flat.leaf.symbol.name.trim().length > 0
@@ -256,7 +250,7 @@ export function buildBindingNavigationEntity (
     codeInfo: MatlabCodeInfo,
     sourceIndex: SourceIndex,
     flattened: readonly FlattenedPhysicalNode[]
-): Omit<BindingNavigationEntity, 'id'> {
+): BindingNavigationEntitySpec {
     const canonicalUri = toCanonicalFileUri(uri)
     const { bindingKind, name } = inferBindingKindAndName(sourceIndex, range, codeInfo)
     const enclosing = findEnclosingPhysicalCallableOrClass(flattened, range)
@@ -359,7 +353,7 @@ export function materializeExactSymbolEntityForLocation (
     location: Location,
     file: PhysicalFileAnalysis | undefined,
     options: MaterializeExactSymbolOptions = {}
-): Omit<SymbolNavigationEntity, 'id'> | Omit<SectionNavigationEntity, 'id'> | null {
+): SymbolNavigationEntitySpec | SectionNavigationEntitySpec | null {
     if (file == null) return null
     const canonicalUri = toCanonicalFileUri(file.codeInfo.uri)
     if (canonicalFileKey(canonicalUri) !== canonicalFileKey(location.uri)) {
@@ -415,7 +409,7 @@ export function orderDeclarationEntitySpecs (
     const deduped: MaterializedNavigationEntitySpec[] = []
     for (const spec of specs) {
         const e = spec.entity
-        const key = `${e.entityKind}|${canonicalFileKey(e.uri)}|${e.range.start.line}:${e.range.start.character}-${e.range.end.line}:${e.range.end.character}|${e.selectionRange.start.line}:${e.selectionRange.start.character}-${e.selectionRange.end.line}:${e.selectionRange.end.character}|${e.namePath}`
+        const key = `${e.entityKind}|${canonicalFileKey(spec.source.uri)}|${e.range.start.line}:${e.range.start.character}-${e.range.end.line}:${e.range.end.character}|${e.selectionRange.start.line}:${e.selectionRange.start.character}-${e.selectionRange.end.line}:${e.selectionRange.end.character}|${e.namePath}`
         if (!seenKeys.has(key)) {
             seenKeys.add(key)
             deduped.push(spec)
@@ -444,7 +438,7 @@ export function orderDeclarationEntitySpecs (
         }
 
         // Rule 3: Canonical URI and source-range order among equally ranked sites
-        const uriCmp = compareStrings(a.entity.uri, b.entity.uri)
+        const uriCmp = compareStrings(a.source.uri, b.source.uri)
         if (uriCmp !== 0) {
             return uriCmp
         }
@@ -456,103 +450,38 @@ export function orderDeclarationEntitySpecs (
     })
 }
 
-export class NavigationEntityTableBuilder {
-    private readonly entities: NavigationEntity[] = []
-    private readonly idByKey = new Map<string, string>()
-    private readonly sourcesByKey = new Map<string, NavigationSourceRecord>()
-    private readonly retainedSources = new Set<NavigationSourceRecord>()
-    private readonly missingSourceUris = new Set<string>()
-    private nextId = 0
-
-    /** Validate all locations before ordering or merging declarations. Emit only the selected sources. */
-    addDeclarations (
-        locations: readonly Location[],
-        trackedView: TrackedFileInfoView,
-        options: { branchRanks?: readonly number[], primaryOnly?: boolean } = {}
-    ): string[] | null {
-        const specs: MaterializedNavigationEntitySpec[] = []
-        for (const [index, location] of locations.entries()) {
-            const uri = toCanonicalFileUri(location.uri)
-            const entry = trackedView.getEntry(uri)
-            const spec = entry != null
-                ? materializeEntityForResolvedLocation(location, entry, trackedView, options.branchRanks?.[index] ?? 0)
-                : null
-            const source = this.pinSource(uri, spec?.source ?? null)
-            if (spec != null && source != null) {
-                specs.push({ ...spec, source })
-            }
+/** Validate all locations before ordering or merging declarations. Emit only the selected entities. */
+export function addDeclarationEntities (
+    builder: NavigationFileBuilder,
+    locations: readonly Location[],
+    trackedView: TrackedFileInfoView,
+    options: { branchRanks?: readonly number[], primaryOnly?: boolean } = {}
+): string[] | null {
+    const specs: MaterializedNavigationEntitySpec[] = []
+    for (const [index, location] of locations.entries()) {
+        const uri = toCanonicalFileUri(location.uri)
+        const entry = trackedView.getEntry(uri)
+        const spec = entry != null
+            ? materializeEntityForResolvedLocation(location, entry, trackedView, options.branchRanks?.[index] ?? 0)
+            : null
+        const source = builder.pinSource(uri, spec != null ? entry : undefined)
+        if (spec != null && source != null) {
+            specs.push({ ...spec, source })
         }
-        if (this.missingSourceUris.size > 0) {
-            return null
-        }
-
-        const ordered = orderDeclarationEntitySpecs(specs)
-        const selected = options.primaryOnly === true ? ordered.slice(0, 1) : ordered
-        return selected.map(spec => this.storeEntity(spec.entity, spec.source))
+    }
+    if (builder.getMissingSourceUris().length > 0) {
+        return null
     }
 
-    addEntity (
-        entityWithoutId: NavigationEntityWithoutId,
-        entry: Readonly<FileIndexEntry> | undefined
-    ): string | null {
-        const uri = entityWithoutId.uri
-        const source = this.pinSource(uri, buildCommittedSource(entry, canonicalFileKey(uri)))
-        return source == null ? null : this.storeEntity(entityWithoutId, source)
+    const ordered = orderDeclarationEntitySpecs(specs)
+    const selected = options.primaryOnly === true ? ordered.slice(0, 1) : ordered
+    const ids: string[] = []
+    for (const spec of selected) {
+        const id = builder.addEntity(spec.entity, trackedView.getEntry(spec.source.uri))
+        if (id == null) return null
+        ids.push(id)
     }
-
-    private storeEntity (entityWithoutId: NavigationEntityWithoutId, source: NavigationSourceRecord): string {
-        this.retainedSources.add(source)
-        const key = `${entityWithoutId.entityKind}|${canonicalFileKey(entityWithoutId.uri)}|${entityWithoutId.range.start.line}:${entityWithoutId.range.start.character}-${entityWithoutId.range.end.line}:${entityWithoutId.range.end.character}|${entityWithoutId.selectionRange.start.line}:${entityWithoutId.selectionRange.start.character}-${entityWithoutId.selectionRange.end.line}:${entityWithoutId.selectionRange.end.character}|${entityWithoutId.namePath}|${entityWithoutId.symbolKind}`
-        const existingId = this.idByKey.get(key)
-        if (existingId != null) {
-            return existingId
-        }
-
-        const id = `e${this.nextId++}`
-        const fullEntity = {
-            id,
-            ...entityWithoutId,
-            uri: source.uri
-        } as NavigationEntity
-        this.entities.push(fullEntity)
-        this.idByKey.set(key, id)
-        return id
-    }
-
-    addSourceForUri (entry: Readonly<FileIndexEntry> | undefined, uri: string): NavigationSourceRecord | null {
-        const source = this.pinSource(uri, buildCommittedSource(entry, canonicalFileKey(uri)))
-        if (source != null) {
-            this.retainedSources.add(source)
-        }
-        return source
-    }
-
-    /** Keep one URI and one committed revision for every file in the response. */
-    private pinSource (uri: string, record: NavigationSourceRecord | null): NavigationSourceRecord | null {
-        const key = canonicalFileKey(uri)
-        const previous = this.sourcesByKey.get(key)
-        if (record == null || (previous != null && !sameSourceRevision(previous, record))) {
-            this.missingSourceUris.add(toCanonicalFileUri(uri))
-            return null
-        }
-        if (previous != null) {
-            return previous
-        }
-        this.sourcesByKey.set(key, record)
-        return record
-    }
-
-    getMissingSourceUris (): readonly string[] {
-        return Array.from(this.missingSourceUris).sort(compareStrings)
-    }
-
-    buildEntities (): NavigationEntity[] {
-        return [...this.entities]
-    }
-
-    buildSources (): NavigationSourceRecord[] {
-        return Array.from(this.retainedSources).sort((a, b) => compareStrings(a.uri, b.uri))
-    }
+    return ids
 }
 
 type LocalDefinitionCandidateInfo = Extract<DefinitionCandidateInfo, { kind: 'local' }>
@@ -606,8 +535,7 @@ export function buildDefinitionFromOutcome (
                 result: {
                     status: 'unsupported',
                     reason,
-                    entities: [],
-                    sources: []
+                    files: []
                 }
             }
         }
@@ -620,8 +548,7 @@ export function buildDefinitionFromOutcome (
                 status: 'external',
                 externalTarget,
                 reason,
-                entities: [],
-                sources: []
+                files: []
             }
         }
     }
@@ -634,8 +561,7 @@ export function buildDefinitionFromOutcome (
             result: {
                 status: 'unsupported',
                 reason,
-                entities: [],
-                sources: []
+                files: []
             }
         }
     }
@@ -646,14 +572,13 @@ export function buildDefinitionFromOutcome (
             result: {
                 status: 'not_found',
                 ...(reason != null ? { reason } : {}),
-                entities: [],
-                sources: []
+                files: []
             }
         }
     }
 
     if (outcome.status === 'ambiguous') {
-        const table = new NavigationEntityTableBuilder()
+        const builder = new NavigationFileBuilder()
         const candidates = encodeDefinitionCandidates(outcome.candidates, cand => {
             if (!isUriInWorkspace(cand.uri)) {
                 const label = cand.label.trim().length > 0 ? cand.label : cand.uri
@@ -662,10 +587,10 @@ export function buildDefinitionFromOutcome (
                     `Local ambiguity candidate "${label}" points outside the workspace (${cand.uri}).`
                 )
             }
-            const ids = table.addDeclarations([Location.create(cand.uri, cand.range)], trackedView)
+            const ids = addDeclarationEntities(builder, [Location.create(cand.uri, cand.range)], trackedView)
             return ids?.[0] ?? null
         })
-        const missingSourceUris = table.getMissingSourceUris()
+        const missingSourceUris = builder.getMissingSourceUris()
         if (missingSourceUris.length > 0) {
             return { missingSourceUris }
         }
@@ -674,25 +599,23 @@ export function buildDefinitionFromOutcome (
                 status: 'ambiguous',
                 ambiguityCodes: normalizeAmbiguityCodes(outcome.ambiguityCodes),
                 candidates,
-                entities: table.buildEntities(),
-                sources: table.buildSources()
+                files: builder.buildFiles()
             }
         }
     }
 
     // status === 'resolved'
-    const table = new NavigationEntityTableBuilder()
-    const declarationIds = table.addDeclarations(outcome.locations, trackedView, { branchRanks: outcome.locationBranchRanks })
+    const builder = new NavigationFileBuilder()
+    const declarationIds = addDeclarationEntities(builder, outcome.locations, trackedView, { branchRanks: outcome.locationBranchRanks })
     if (declarationIds == null) {
-        return { missingSourceUris: table.getMissingSourceUris() }
+        return { missingSourceUris: builder.getMissingSourceUris() }
     }
 
     if (declarationIds.length === 0) {
         return {
             result: {
                 status: 'not_found',
-                entities: [],
-                sources: []
+                files: []
             }
         }
     }
@@ -701,8 +624,7 @@ export function buildDefinitionFromOutcome (
         result: {
             status: 'resolved',
             declarationIds,
-            entities: table.buildEntities(),
-            sources: table.buildSources()
+            files: builder.buildFiles()
         }
     }
 }
