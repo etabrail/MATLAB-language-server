@@ -29,21 +29,26 @@ import * as FileNameUtils from '../utils/FileNameUtils'
 import {
     canonicalFileKey,
     isPathWithinFolder,
-    joinNormalizedPath,
     normalizeFileSystemPath,
     normalizeMatlabSourceText,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../utils/CanonicalUriUtils'
 import { BoundSymbolTarget, parseNonEmptyCanonicalFileUri } from '../providers/navigation/MatlabNavigationProtocol'
+import {
+    captureRenamedDirectoryTree,
+    ExpectedDirectoryTree,
+    MutationResourceInventory,
+    MutationResourceInventorySnapshot,
+    verifyExpectedDirectoryTree
+} from './MutationResourceInventory'
 
 export type MutationOperationKind = 'safe_delete' | 'rename'
 
 export interface MutationPlanToken {
     readonly planId: string
     readonly editDigest: string
-    readonly touchedFileHashes: Readonly<Record<string, string>>
-    readonly touchedDirectoryUris: readonly string[]
+    readonly resources: MutationResourceInventorySnapshot
 }
 
 export interface ValidatePlanFreshnessParams {
@@ -118,22 +123,6 @@ export interface MutationPlanManagerDependencies {
     readonly workspaceIndexTimeoutMs?: number
 }
 
-export interface ExpectedClassFolderTree {
-    readonly rootFsPath: string
-    readonly rootUri: string
-    readonly allowedFileFsPath: string
-    readonly expectedEmptySubdirUris: readonly string[]
-}
-
-export interface ExpectedRenamedDirTree {
-    readonly rootFsPath: string
-    readonly rootUri: string
-    readonly expectedFileHashesByKey: ReadonlyMap<string, string>
-    readonly expectedSubdirKeys: ReadonlySet<string>
-    /** Original on-disk URI spelling for every expected subdirectory (case preserved). */
-    readonly expectedSubdirUris: readonly string[]
-}
-
 export interface ExpectedAbsentDestination {
     readonly uri: string
     readonly fsPath: string
@@ -161,13 +150,12 @@ interface MutationPlanEvidence {
     readonly editDigest: string
     readonly allowedWorkspaceRoots: readonly string[]
     readonly allowedWorkspaceRootRealpaths: ReadonlyMap<string, string>
-    readonly touchedFileHashesByKey: ReadonlyMap<string, string>
+    readonly resourceInventory: MutationResourceInventory
     readonly scannedFileSetDigest: string
     readonly eligibleDiskKeys: ReadonlySet<string>
     readonly closedFileHashes: ReadonlyMap<string, string>
     readonly openFileRecords: ReadonlyMap<string, PlanOpenFileRecord>
-    readonly expectedClassFolderTrees: readonly ExpectedClassFolderTree[]
-    readonly expectedRenamedDirTrees: readonly ExpectedRenamedDirTree[]
+    readonly expectedDirectoryTrees: readonly ExpectedDirectoryTree[]
     readonly expectedAbsentDestinations: readonly ExpectedAbsentDestination[]
     readonly workspaceEpoch: number
     readonly mutationEpoch: number
@@ -181,8 +169,6 @@ export interface PreparedMutationPlan {
     readonly revision: symbol
     readonly snapshot: WorkspaceAnalysisSnapshot
     readonly evidence: MutationPlanEvidence
-    readonly touchedFileHashes: Readonly<Record<string, string>>
-    readonly touchedDirectoryUris: readonly string[]
 }
 
 interface StoredMutationPlan extends MutationPlanEvidence {
@@ -197,7 +183,7 @@ export type PrepareMutationPlanInput = {
     readonly eligibleWorkspaceKeys: ReadonlySet<string>
 } & (
     | { readonly operation: 'rename', readonly newName: string }
-    | { readonly operation: 'safe_delete', readonly expectedClassFolderTrees?: readonly ExpectedClassFolderTree[] }
+    | { readonly operation: 'safe_delete', readonly expectedDirectoryTrees?: readonly ExpectedDirectoryTree[] }
 )
 
 const MAX_STORED_PLANS = 64
@@ -329,101 +315,6 @@ async function readFileRawSha256Strict (fsPath: string): Promise<DiskHashReadRes
     }
 }
 
-const MAX_CLASS_TREE_SEAL_ENTRIES = 1000
-
-/**
- * Re-verifies the complete filesystem tree of an `@Class` folder bound into a mutation plan
- * (rejecting symlinks, non-`.m` additions, extra files, or directory tree drift).
- * Hard I/O errors throw `ResponseError(ErrorCodes.InternalError)`.
- */
-async function verifyExpectedClassFolderTree (
-    tree: ExpectedClassFolderTree
-): Promise<boolean> {
-    const normalizedRoot = normalizeFileSystemPath(tree.rootFsPath)
-    const normalizedAllowed = normalizeFileSystemPath(tree.allowedFileFsPath)
-    const compareKey = (p: string): string => process.platform === 'win32' ? p.toLowerCase() : p
-    const allowedKey = compareKey(normalizedAllowed)
-
-    let rootLstat
-    try {
-        rootLstat = await fs.lstat(normalizedRoot)
-    } catch (err: unknown) {
-        if (isMissingFsError(err)) {
-            return false
-        }
-        throw new ResponseError(
-            ErrorCodes.InternalError,
-            'Failed to inspect the class folder during freshness verification.'
-        )
-    }
-    if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
-        return false
-    }
-
-    const foundSubdirKeys = new Set<string>()
-    let foundAllowedFile = false
-    let entryCount = 0
-
-    const walk = async (dirFsPath: string): Promise<boolean> => {
-        let entries
-        try {
-            entries = await fs.readdir(dirFsPath, { withFileTypes: true })
-        } catch (err: unknown) {
-            if (isMissingFsError(err)) {
-                return false
-            }
-            throw new ResponseError(
-                ErrorCodes.InternalError,
-                'Failed to enumerate the class folder during freshness verification.'
-            )
-        }
-        for (const entry of entries) {
-            entryCount += 1
-            if (entryCount > MAX_CLASS_TREE_SEAL_ENTRIES) {
-                return false
-            }
-            if (entry.isSymbolicLink()) {
-                return false
-            }
-            const childPath = joinNormalizedPath(dirFsPath, entry.name)
-            if (entry.isDirectory()) {
-                foundSubdirKeys.add(canonicalFileKey(childPath))
-                if (!(await walk(childPath))) {
-                    return false
-                }
-            } else if (entry.isFile()) {
-                if (compareKey(normalizeFileSystemPath(childPath)) === allowedKey) {
-                    foundAllowedFile = true
-                } else {
-                    return false
-                }
-            } else {
-                return false
-            }
-        }
-        return true
-    }
-
-    if (!(await walk(normalizedRoot))) {
-        return false
-    }
-    if (!foundAllowedFile) {
-        return false
-    }
-
-    const expectedSubdirKeys = new Set(tree.expectedEmptySubdirUris.map(u => canonicalFileKey(u)))
-    if (foundSubdirKeys.size !== expectedSubdirKeys.size) {
-        return false
-    }
-    for (const k of expectedSubdirKeys) {
-        if (!foundSubdirKeys.has(k)) {
-            return false
-        }
-    }
-
-    return true
-}
-
 function isCaseOnlyRenamePair (oldFsPath: string, newFsPath: string): boolean {
     const normOld = normalizeFileSystemPath(oldFsPath)
     const normNew = normalizeFileSystemPath(newFsPath)
@@ -435,191 +326,6 @@ function isCaseOnlyRenamePair (oldFsPath: string, newFsPath: string): boolean {
         ? oldDir.toLowerCase() === newDir.toLowerCase()
         : oldDir === newDir
     return sameParent && oldBase !== newBase && oldBase.toLowerCase() === newBase.toLowerCase()
-}
-
-async function captureRenamedDirTreeSnapshot (
-    dirUri: string,
-    dirFsPath: string,
-    openFileRecords: ReadonlyMap<string, PlanOpenFileRecord>,
-    closedFileHashes: ReadonlyMap<string, string>
-): Promise<{ ok: true, tree: ExpectedRenamedDirTree, fileHashesByUri: Array<{ uri: string, sha256: string }> } | { ok: false }> {
-    const normalizedRoot = normalizeFileSystemPath(dirFsPath)
-    let rootLstat
-    try {
-        rootLstat = await fs.lstat(normalizedRoot)
-    } catch {
-        return { ok: false }
-    }
-    if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
-        return { ok: false }
-    }
-
-    const expectedFileHashesByKey = new Map<string, string>()
-    const expectedSubdirKeys = new Set<string>()
-    const expectedSubdirUris: string[] = []
-    const fileHashesByUri: Array<{ uri: string, sha256: string }> = []
-    let entryCount = 0
-
-    const walk = async (curDir: string): Promise<boolean> => {
-        let entries
-        try {
-            entries = await fs.readdir(curDir, { withFileTypes: true })
-        } catch {
-            return false
-        }
-        for (const entry of entries) {
-            entryCount += 1
-            if (entryCount > MAX_CLASS_TREE_SEAL_ENTRIES || entry.isSymbolicLink()) {
-                return false
-            }
-            const childPath = joinNormalizedPath(curDir, entry.name)
-            const childUri = toCanonicalFileUri(childPath)
-            const childKey = canonicalFileKey(childUri)
-            if (entry.isDirectory()) {
-                expectedSubdirKeys.add(childKey)
-                expectedSubdirUris.push(childUri)
-                if (!(await walk(childPath))) {
-                    return false
-                }
-            } else if (entry.isFile()) {
-                let sha256: string | undefined
-                const openRec = openFileRecords.get(childKey)
-                if (openRec != null) {
-                    sha256 = (openRec.planningDiskMatchesBuffer && openRec.planningDiskRawSha256 != null)
-                        ? openRec.planningDiskRawSha256
-                        : openRec.openRawSha256
-                } else {
-                    sha256 = closedFileHashes.get(childKey)
-                }
-                if (sha256 == null) {
-                    try {
-                        const diskInfo = await readFileRawSha256Strict(childPath)
-                        if (diskInfo.status !== 'ok') {
-                            return false
-                        }
-                        sha256 = diskInfo.rawSha256
-                    } catch {
-                        return false
-                    }
-                }
-                expectedFileHashesByKey.set(childKey, sha256)
-                fileHashesByUri.push({ uri: childUri, sha256 })
-            } else {
-                return false
-            }
-        }
-        return true
-    }
-
-    if (!(await walk(normalizedRoot))) {
-        return { ok: false }
-    }
-
-    return {
-        ok: true,
-        tree: {
-            rootFsPath: normalizedRoot,
-            rootUri: toCanonicalFileUri(dirUri),
-            expectedFileHashesByKey,
-            expectedSubdirKeys,
-            expectedSubdirUris
-        },
-        fileHashesByUri
-    }
-}
-
-async function verifyExpectedRenamedDirTree (
-    tree: ExpectedRenamedDirTree,
-    openKeys: ReadonlySet<string>
-): Promise<boolean> {
-    const normalizedRoot = normalizeFileSystemPath(tree.rootFsPath)
-    let rootLstat
-    try {
-        rootLstat = await fs.lstat(normalizedRoot)
-    } catch (err: unknown) {
-        if (isMissingFsError(err)) {
-            return false
-        }
-        throw new ResponseError(
-            ErrorCodes.InternalError,
-            'Failed to inspect the rename source directory during freshness verification.'
-        )
-    }
-    if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
-        return false
-    }
-
-    const foundFileKeys = new Set<string>()
-    const foundSubdirKeys = new Set<string>()
-    let entryCount = 0
-
-    const walk = async (curDir: string): Promise<boolean> => {
-        let entries
-        try {
-            entries = await fs.readdir(curDir, { withFileTypes: true })
-        } catch (err: unknown) {
-            if (isMissingFsError(err)) {
-                return false
-            }
-            throw new ResponseError(
-                ErrorCodes.InternalError,
-                'Failed to enumerate the rename source directory during freshness verification.'
-            )
-        }
-        for (const entry of entries) {
-            entryCount += 1
-            if (entryCount > MAX_CLASS_TREE_SEAL_ENTRIES) {
-                return false
-            }
-            if (entry.isSymbolicLink()) {
-                return false
-            }
-            const childPath = joinNormalizedPath(curDir, entry.name)
-            const childKey = canonicalFileKey(childPath)
-            if (entry.isDirectory()) {
-                foundSubdirKeys.add(childKey)
-                if (!(await walk(childPath))) {
-                    return false
-                }
-            } else if (entry.isFile()) {
-                foundFileKeys.add(childKey)
-                const expectedHash = tree.expectedFileHashesByKey.get(childKey)
-                if (expectedHash == null) {
-                    return false
-                }
-                if (!openKeys.has(childKey)) {
-                    const diskInfo = await readFileRawSha256Strict(childPath)
-                    if (diskInfo.status !== 'ok' || diskInfo.rawSha256 !== expectedHash) {
-                        return false
-                    }
-                }
-            } else {
-                return false
-            }
-        }
-        return true
-    }
-
-    if (!(await walk(normalizedRoot))) {
-        return false
-    }
-    if (foundFileKeys.size !== tree.expectedFileHashesByKey.size) {
-        return false
-    }
-    for (const k of tree.expectedFileHashesByKey.keys()) {
-        if (!foundFileKeys.has(k)) {
-            return false
-        }
-    }
-    if (foundSubdirKeys.size !== tree.expectedSubdirKeys.size) {
-        return false
-    }
-    for (const k of tree.expectedSubdirKeys) {
-        if (!foundSubdirKeys.has(k)) {
-            return false
-        }
-    }
-    return true
 }
 
 /**
@@ -750,14 +456,35 @@ export default class MutationPlanManager {
             closedFileHashes.set(key, hash)
         }
 
-        // Compute touchedFileHashes (exact expected raw-byte SHA-256 on disk for every existing touched file,
-        // including every regular file inside any renamed directory such as `@OldClass/`).
-        const touchedFileHashes: Record<string, string> = {}
-        const expectedRenamedDirTrees: ExpectedRenamedDirTree[] = []
+        // Bind every resource the edit touches into the single server-owned inventory:
+        // exact expected raw-byte SHA-256 for every existing touched file (including every
+        // regular file inside any renamed directory such as `@OldClass/`), plus every
+        // touched directory (renamed tree roots and subdirectories, sealed class folders).
+        const resourceInventory = new MutationResourceInventory()
+        const expectedDirectoryTrees: ExpectedDirectoryTree[] = []
         const expectedAbsentDestinations: ExpectedAbsentDestination[] = []
         const seenAbsentDestKeys = new Set<string>()
         const renameDirKeys = new Set<string>()
         const directorySourceUris: string[] = []
+
+        const resolveTreeFileSha256 = async (key: string, fsPath: string): Promise<string | null> => {
+            const openRec = openFileRecords.get(key)
+            if (openRec != null) {
+                return (openRec.planningDiskMatchesBuffer && openRec.planningDiskRawSha256 != null)
+                    ? openRec.planningDiskRawSha256
+                    : openRec.openRawSha256
+            }
+            const closedHash = closedFileHashes.get(key)
+            if (closedHash != null) {
+                return closedHash
+            }
+            try {
+                const diskInfo = await readFileRawSha256Strict(fsPath)
+                return diskInfo.status === 'ok' ? diskInfo.rawSha256 : null
+            } catch {
+                return null
+            }
+        }
 
         if (Array.isArray(workspaceEdit.documentChanges)) {
             for (const change of workspaceEdit.documentChanges) {
@@ -828,13 +555,13 @@ export default class MutationPlanManager {
                     const dirKey = canonicalFileKey(oldUri)
                     if (!renameDirKeys.has(dirKey)) {
                         renameDirKeys.add(dirKey)
-                        const snap = await captureRenamedDirTreeSnapshot(oldUri, oldFsPath, openFileRecords, closedFileHashes)
+                        const snap = await captureRenamedDirectoryTree(oldUri, oldFsPath, resolveTreeFileSha256)
                         if (!snap.ok) {
                             return null
                         }
-                        expectedRenamedDirTrees.push(snap.tree)
+                        expectedDirectoryTrees.push(snap.tree)
                         for (const item of snap.fileHashesByUri) {
-                            touchedFileHashes[item.uri] = item.sha256
+                            resourceInventory.recordFile(item.uri, item.sha256)
                         }
                     }
                 }
@@ -843,7 +570,7 @@ export default class MutationPlanManager {
 
         for (const uri of collectTouchedSourceFileUris(workspaceEdit)) {
             const key = canonicalFileKey(uri)
-            if (touchedFileHashes[uri] != null) {
+            if (resourceInventory.hasFile(key)) {
                 continue
             }
             const fsPath = tryGetNormalizedFsPath(uri)
@@ -868,15 +595,15 @@ export default class MutationPlanManager {
 
             const openRec = openFileRecords.get(key)
             if (openRec != null) {
-                touchedFileHashes[uri] = (openRec.planningDiskMatchesBuffer && openRec.planningDiskRawSha256 != null)
+                resourceInventory.recordFile(uri, (openRec.planningDiskMatchesBuffer && openRec.planningDiskRawSha256 != null)
                     ? openRec.planningDiskRawSha256
-                    : openRec.openRawSha256
+                    : openRec.openRawSha256)
                 continue
             }
 
             const closedHash = closedFileHashes.get(key)
             if (closedHash != null) {
-                touchedFileHashes[uri] = closedHash
+                resourceInventory.recordFile(uri, closedHash)
                 continue
             }
 
@@ -889,7 +616,7 @@ export default class MutationPlanManager {
                     return null
                 }
                 if (diskInfo.status === 'ok') {
-                    touchedFileHashes[uri] = diskInfo.rawSha256
+                    resourceInventory.recordFile(uri, diskInfo.rawSha256)
                     continue
                 }
             }
@@ -909,45 +636,31 @@ export default class MutationPlanManager {
             }
         }
 
-        const touchedFileHashesByKey = new Map<string, string>()
-        for (const [uri, hash] of Object.entries(touchedFileHashes)) {
-            touchedFileHashesByKey.set(canonicalFileKey(uri), hash)
-        }
-
-        // Compute touchedDirectoryUris: every original directory the edit touches, including
-        // empty subdirectories, in canonical order with original on-disk URI spelling preserved
-        // (matters for Windows case-only renames where the destination aliases the source).
-        const expectedClassFolderTrees = input.operation === 'safe_delete' ? input.expectedClassFolderTrees ?? [] : []
-        const touchedDirectoryUris: string[] = []
-        const seenTouchedDirectoryKeys = new Set<string>()
-        const addTouchedDirectory = (uri: string): void => {
-            const key = canonicalFileKey(uri)
-            if (!seenTouchedDirectoryKeys.has(key)) {
-                seenTouchedDirectoryKeys.add(key)
-                touchedDirectoryUris.push(toCanonicalFileUri(uri))
+        // Record every directory the edit touches, including empty subdirectories, in
+        // canonical order with original on-disk URI spelling preserved (matters for Windows
+        // case-only renames where the destination aliases the source).
+        if (input.operation === 'safe_delete') {
+            for (const classTree of input.expectedDirectoryTrees ?? []) {
+                expectedDirectoryTrees.push(classTree)
+                resourceInventory.recordDirectory(classTree.rootUri)
+                for (const subdirUri of classTree.kind === 'class_folder' ? classTree.expectedEmptySubdirUris : []) {
+                    resourceInventory.recordDirectory(subdirUri)
+                }
             }
         }
-        for (const tree of expectedRenamedDirTrees) {
-            addTouchedDirectory(tree.rootUri)
+        for (const tree of expectedDirectoryTrees) {
+            if (tree.kind !== 'renamed_dir') {
+                continue
+            }
+            resourceInventory.recordDirectory(tree.rootUri)
             for (const subdirUri of tree.expectedSubdirUris) {
-                addTouchedDirectory(subdirUri)
+                resourceInventory.recordDirectory(subdirUri)
             }
         }
-        for (const classTree of expectedClassFolderTrees) {
-            addTouchedDirectory(classTree.rootUri)
-            for (const subdirUri of classTree.expectedEmptySubdirUris) {
-                addTouchedDirectory(subdirUri)
-            }
-        }
-        touchedDirectoryUris.sort((a, b) => {
-            const keyA = canonicalFileKey(a)
-            const keyB = canonicalFileKey(b)
-            return keyA < keyB ? -1 : (keyA > keyB ? 1 : 0)
-        })
 
         // Fail closed if the edit references a directory the planner did not inventory.
         for (const uri of directorySourceUris) {
-            if (!seenTouchedDirectoryKeys.has(canonicalFileKey(uri))) {
+            if (!resourceInventory.hasDirectory(canonicalFileKey(uri))) {
                 return null
             }
         }
@@ -959,13 +672,12 @@ export default class MutationPlanManager {
             editDigest: computeWorkspaceEditDigest(workspaceEdit),
             allowedWorkspaceRoots: workspaceRoots,
             allowedWorkspaceRootRealpaths,
-            touchedFileHashesByKey,
+            resourceInventory,
             scannedFileSetDigest: snapshot.scannedFileSetDigest,
             eligibleDiskKeys,
             closedFileHashes,
             openFileRecords,
-            expectedClassFolderTrees,
-            expectedRenamedDirTrees,
+            expectedDirectoryTrees,
             expectedAbsentDestinations,
             workspaceEpoch: snapshot.workspaceEpoch,
             mutationEpoch: snapshot.mutationEpoch,
@@ -973,12 +685,12 @@ export default class MutationPlanManager {
             pathEpoch: snapshot.pathEpoch,
             resolverCacheEpoch: snapshot.resolverCacheEpoch
         }
-        return { revision, snapshot, evidence, touchedFileHashes, touchedDirectoryUris }
+        return { revision, snapshot, evidence }
     }
 
     /** Verify and publish synchronously so only a successful attempt can evict another plan. */
     publishPlan (prepared: PreparedMutationPlan): MutationPlanToken {
-        const { revision, snapshot, evidence, touchedFileHashes, touchedDirectoryUris } = prepared
+        const { revision, snapshot, evidence } = prepared
         if (revision !== this.revision || !isWorkspaceAnalysisSnapshotUnchanged(snapshot, this.deps)) {
             throw new ConsistencyInvalidatedError('Workspace state changed before plan publication.')
         }
@@ -987,7 +699,7 @@ export default class MutationPlanManager {
         const createdAtMs = Date.now()
         this.prunePlans(createdAtMs)
         this.plans.set(planId, { ...evidence, planId, createdAtMs })
-        return { planId, editDigest: evidence.editDigest, touchedFileHashes, touchedDirectoryUris }
+        return { planId, editDigest: evidence.editDigest, resources: evidence.resourceInventory.toTokenResources() }
     }
 
     private getActivePlan (planId: string): StoredMutationPlan | undefined {
@@ -1125,10 +837,10 @@ export default class MutationPlanManager {
                     } else if (diskInfo.status !== 'missing') {
                         return { ok: false, failure: stalePlan('disk_content_changed', [rec.uri]) }
                     }
-                    // Enforce touchedFileHashesByKey on disk even for documents left open!
+                    // Enforce the sealed resource inventory on disk even for documents left open!
                     // Prevents a dirty open touched file (e.g. unsaved `@Class/method.m`) from
-                    // sealing when disk bytes do not match immutable `planToken.touchedFileHashes`.
-                    const expectedTouchedHash = plan.touchedFileHashesByKey.get(key)
+                    // sealing when disk bytes do not match the inventory hash.
+                    const expectedTouchedHash = plan.resourceInventory.getFile(key)?.rawSha256
                     if (expectedTouchedHash != null && (diskInfo.status !== 'ok' || diskInfo.rawSha256 !== expectedTouchedHash)) {
                         return { ok: false, failure: stalePlan('touched_file_mismatch', [rec.uri]) }
                     }
@@ -1234,20 +946,13 @@ export default class MutationPlanManager {
             return stalePlan('disk_content_changed', changedFiles)
         }
 
-        // 6b. Re-verify complete filesystem tree for any `@Class` folder bound into this plan
-        //     (catches non-`.m` files, new empty subdirectories, or symlinks added after planning).
-        for (const classTree of plan.expectedClassFolderTrees) {
-            if (!(await verifyExpectedClassFolderTree(classTree))) {
-                return stalePlan('directory_changed', [classTree.rootUri])
-            }
-        }
-
-        // 6c. Re-verify complete filesystem tree for any renamed directory (e.g. `@OldClass`)
-        //     and verify non-case-only RenameFile destinations still do not exist on disk.
+        // 6b+6c. Re-verify every sealed directory tree (the `@Class` folder removed by a safe
+        //        delete and any directory tree moved by a rename) and verify non-case-only
+        //        RenameFile destinations still do not exist on disk.
         const openKeySet = new Set<string>(currentOpenByKey.keys())
-        for (const renamedTree of plan.expectedRenamedDirTrees) {
-            if (!(await verifyExpectedRenamedDirTree(renamedTree, openKeySet))) {
-                return stalePlan('directory_changed', [renamedTree.rootUri])
+        for (const directoryTree of plan.expectedDirectoryTrees) {
+            if (!(await verifyExpectedDirectoryTree(directoryTree, openKeySet))) {
+                return stalePlan('directory_changed', [directoryTree.rootUri])
             }
         }
         for (const dest of plan.expectedAbsentDestinations) {

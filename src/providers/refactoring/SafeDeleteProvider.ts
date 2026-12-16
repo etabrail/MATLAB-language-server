@@ -30,7 +30,7 @@ import {
     SourceIndex
 } from '../../indexing/MatlabSourceRecovery'
 import { evaluateMatlabContractGuards } from '../../refactoring/MatlabContractGuards'
-import type { ExpectedClassFolderTree } from '../../refactoring/MutationPlanManager'
+import type { ExpectedDirectoryTree } from '../../refactoring/MutationResourceInventory'
 import { MutationAnalysis, refuse, SafeDeleteDraft, SafeDeleteRefusal } from '../../refactoring/MutationAnalysis'
 import MutationPathPolicy from '../../refactoring/MutationPathPolicy'
 import {
@@ -595,7 +595,7 @@ export default class SafeDeleteProvider {
             outcome: 'draft',
             operation: 'safe_delete',
             workspaceEdit: editOutcome.workspaceEdit,
-            expectedClassFolderTrees: editOutcome.expectedClassFolderTrees,
+            expectedDirectoryTrees: editOutcome.expectedDirectoryTrees,
             summary: editOutcome.summary
         }
     }
@@ -611,7 +611,7 @@ export default class SafeDeleteProvider {
             readonly ok: true
             readonly workspaceEdit: WorkspaceEdit
             readonly summary: string
-            readonly expectedClassFolderTrees?: readonly ExpectedClassFolderTree[]
+            readonly expectedDirectoryTrees?: readonly ExpectedDirectoryTree[]
         }
         | {
             readonly ok: false
@@ -781,7 +781,8 @@ export default class SafeDeleteProvider {
                 ok: true,
                 workspaceEdit: { documentChanges },
                 summary: `Delete unreferenced class folder @${target.name}`,
-                expectedClassFolderTrees: [{
+                expectedDirectoryTrees: [{
+                    kind: 'class_folder',
                     rootFsPath: normalizeFileSystemPath(classFolderFsPath),
                     rootUri: classFolderUri,
                     allowedFileFsPath: normalizeFileSystemPath(defFsPath),

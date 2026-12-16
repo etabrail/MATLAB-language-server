@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Bumped `experimental.matlabAnalysisProtocol` to version 35. The mutation plan token now carries one
+  server-owned `resources` inventory (`files` and `directories`) instead of the v34 `touchedFileHashes`
+  and `touchedDirectoryUris` lists, and rename and safe delete share one sealed-directory traversal.
+  Only matched v35 clients are accepted; v34 is rejected.
+
 ### Fixed
 - Prevent stale document-symbol results and out-of-order cache updates while documents are being re-indexed (Addresses [mathworks/MATLAB-language-server#97](https://github.com/mathworks/MATLAB-language-server/issues/97))
 - Return hierarchical document symbols with declaration-name selection ranges when supported by the client (Addresses [mathworks/MATLAB-language-server#95](https://github.com/mathworks/MATLAB-language-server/issues/95))

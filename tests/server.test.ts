@@ -57,7 +57,7 @@ import PathSynchronizer from '../src/lifecycle/PathSynchronizer'
 import PathResolver from '../src/providers/navigation/PathResolver'
 import { startServer } from '../src/server'
 
-const MATLAB_ANALYSIS_PROTOCOL_VERSION = 34
+const MATLAB_ANALYSIS_PROTOCOL_VERSION = 35
 const analysisCapabilities = { matlabAnalysisProtocol: { version: MATLAB_ANALYSIS_PROTOCOL_VERSION } } as const
 
 interface MockLspConnection {

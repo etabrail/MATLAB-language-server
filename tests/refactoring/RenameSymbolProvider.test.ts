@@ -593,7 +593,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             assert.deepStrictEqual(edit.textDocument, { uri, version: null })
             assert.strictEqual(edit.edits[0].range.start.line, 3)
             assert.strictEqual(edit.edits[0].newText, 'newHelper')
-            assert.strictEqual(result.planToken.touchedFileHashes[uri], computeRawByteSha256(await fs.readFile(path.join(h.rootDir, 'main.m'))))
+            assert.strictEqual(result.planToken.resources.files[uri], computeRawByteSha256(await fs.readFile(path.join(h.rootDir, 'main.m'))))
             const seal = await h.mutationPlanManager.validatePlanFreshness({
                 planId: result.planToken.planId,
                 editDigest: result.planToken.editDigest
@@ -1010,10 +1010,10 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             const res = await h.planRename(clsUri, 'MyClass', 'RenamedClass')
             assertPlanned(res)
 
-            // Verify MutationPlanManager sealed BOTH MyClass.m AND external @MyClass/extStatic.m in touchedFileHashes!
-            assert.ok(extUri in res.planToken.touchedFileHashes, 'Expected @MyClass/extStatic.m to be hashed in planToken.touchedFileHashes')
-            assert.ok(clsUri in res.planToken.touchedFileHashes)
-            assert.ok(callerUri in res.planToken.touchedFileHashes)
+            // Verify MutationPlanManager sealed BOTH MyClass.m AND external @MyClass/extStatic.m in the resource inventory!
+            assert.ok(extUri in res.planToken.resources.files, 'Expected @MyClass/extStatic.m to be hashed in planToken.resources.files')
+            assert.ok(clsUri in res.planToken.resources.files)
+            assert.ok(callerUri in res.planToken.resources.files)
 
             // Verify exact documentChanges ordering:
             // 1. All TextDocumentEdits (MyClass.m classdef + ctor, useCls.m call + ?MyClass + fromName)

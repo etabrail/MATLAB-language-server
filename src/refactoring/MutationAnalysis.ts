@@ -25,7 +25,7 @@ import { isMFile } from '../utils/FileNameUtils'
 import type { ContractReasonCode } from './MatlabContractGuards'
 import { RenameEnvironmentInfo } from './MatlabRenameEnvironmentService'
 import { RenameCollisionInfo } from './MatlabRenameValidator'
-import type { ExpectedClassFolderTree } from './MutationPlanManager'
+import type { ExpectedDirectoryTree } from './MutationResourceInventory'
 
 type RequiredServices = 'workspaceIndexer' | 'pathSynchronizer' | 'renameEnvProvider'
 export type MutationDependencies = NavigationSessionDependencies & Required<Pick<NavigationSessionDependencies, RequiredServices>>
@@ -93,7 +93,7 @@ export interface RenameDraft extends EditDraft {
 
 export interface SafeDeleteDraft extends EditDraft {
     readonly operation: 'safe_delete'
-    readonly expectedClassFolderTrees?: readonly ExpectedClassFolderTree[]
+    readonly expectedDirectoryTrees?: readonly ExpectedDirectoryTree[]
 }
 
 interface BoundSelection {

@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v34
+# MATLAB Analysis Protocol v35
 
 ## Overview
 
@@ -8,7 +8,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 34
+      "version": 35
     }
   }
 }
@@ -16,7 +16,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 
 Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
-Install both repositories as a matched v34 pair. Both sides reject v33. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v35 pair. Both sides reject v34. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -434,14 +434,15 @@ The response has one of two closed forms.
 | `planned` | Require `outcome`, `workspaceEdit` and `planToken`. Permit an optional string `summary`. |
 | `refused` | Require `outcome`, `code`, `reasonCode`, `scan`, `failedFiles`, `skippedFiles`, `unresolvedCandidates` and the operation-specific array below. |
 
-Only a planned response authorizes an edit. The edit contains only a nonempty `documentChanges` array. The token contains exactly `planId`, `editDigest`, `touchedFileHashes` and `touchedDirectoryUris`. The server collects this evidence without registering the draft. After the final cancellation, source, dependency and revocation checks, the server publishes the plan synchronously. Only a successful publication may evict an older plan to make room. Standard LSP rename uses an unregistered edit.
+Only a planned response authorizes an edit. The edit contains only a nonempty `documentChanges` array. The token contains exactly `planId`, `editDigest` and `resources`. The server collects this evidence without registering the draft. After the final cancellation, source, dependency and revocation checks, the server publishes the plan synchronously. Only a successful publication may evict an older plan to make room. Standard LSP rename uses an unregistered edit.
 
-#### Directory inventory ownership
+#### Resource inventory ownership
 
-The server is the sole owner of the planned filesystem inventory. Its mutation planner already discovers the complete directory structure required for class renames and safe deletions, and its freshness manager re-verifies that structure before sealing. Serena owns project policy and transactional execution; it never re-discovers the planned tree.
+The server is the sole owner of the planned filesystem inventory. Its mutation planner records every bound resource exactly once while preparing the plan — in the v35 resource inventory, not in parallel touched-file and touched-directory lists — and its freshness manager re-verifies that inventory before sealing. Rename and safe delete share one directory-traversal rule set that seals and re-verifies `@Class` folder trees and renamed directory trees. Serena owns project policy and transactional execution; it never re-discovers the planned tree.
 
-- `touchedFileHashes` maps every existing touched file URI to its exact raw-byte SHA-256. This includes original files from text edits, deletes and rename sources, as well as every regular file inside a renamed directory.
-- `touchedDirectoryUris` lists every original directory the edit touches, including empty subdirectories, as distinct canonical file URIs in canonical order. It contains a class folder tree root and its empty subdirectories for a safe delete, and a renamed directory root plus all of its subdirectories for a class rename. The original URI spelling is preserved, which matters for Windows case-only renames where the destination aliases the source. The array is present on every successful plan and may be empty.
+- `resources` contains exactly `files` and `directories`.
+- `files` maps every existing touched file URI to its exact raw-byte SHA-256. This includes original files from text edits, deletes and rename sources, as well as every regular file inside a renamed directory.
+- `directories` lists every original directory the edit touches, including empty subdirectories, as distinct canonical file URIs in canonical order. It contains a class folder tree root and its empty subdirectories for a safe delete, and a renamed directory root plus all of its subdirectories for a class rename. The original URI spelling is preserved, which matters for Windows case-only renames where the destination aliases the source. The array is present on every successful plan and may be empty.
 - The server fails closed during preparation if the edit references a directory that the planner did not inventory.
 
 #### Workspace-root protection
@@ -483,9 +484,9 @@ Selection failures, cancellation and stale sources use their existing JSON-RPC e
 
 The server must retain every reference required for a correct rename or safe delete, including those in additional workspace folders. Serena decides which paths the project permits it to modify. An excluded reference can block a deletion even when Serena withholds its location.
 
-Serena copies the plan and checks all affected paths before reserving them or requesting a seal. The check covers the paths named by the token inventory (`touchedFileHashes` and `touchedDirectoryUris`) and every rename destination, projected through the ordered edits. Apply renames in order. For an inner class file rename followed by its folder rename, check both the intermediate and final names. Apply the containing workspace folder's project rules even when a destination does not exist yet. An unignored file can move with a folder regardless of its extension. Serena rejects an edit that references a path outside the token inventory. Admission performs no filesystem traversal; the live transactional preflight and freshness checks remain.
+Serena copies the plan and checks all affected paths before reserving them or requesting a seal. Serena decodes the ordered edit exactly once into an immutable execution plan; admission and execution consume that decoded plan instead of re-interpreting the wire edit. The check covers the paths named by the token inventory (`resources.files` and `resources.directories`) and every rename destination, projected through the ordered edits. Apply renames in order. For an inner class file rename followed by its folder rename, check both the intermediate and final names. Apply the containing workspace folder's project rules even when a destination does not exist yet. An unignored file can move with a folder regardless of its extension. Serena rejects an edit that references a path outside the token inventory. Admission performs no filesystem traversal; the live transactional preflight and freshness checks remain.
 
-Serena also compares every original `touchedDirectoryUris` entry against its configured workspace roots (including a local project root that was not advertised to the server). If any original touched directory equals a configured root, Serena refuses the entire edit before reservation. Because `touchedDirectoryUris` inventories every subdirectory moved with a renamed folder, an exact match also catches implicit moves of nested roots that the server could not see.
+Serena also compares every original `resources.directories` entry against its configured workspace roots (including a local project root that was not advertised to the server). If any original touched directory equals a configured root, Serena refuses the entire edit before reservation. Because `resources.directories` inventories every subdirectory moved with a renamed folder, an exact match also catches implicit moves of nested roots that the server could not see.
 
 If any required path is excluded, reject the entire plan. Report the number of hidden paths without their names. Leave the files unchanged. Never remove an operation or rewrite the plan to fit project rules.
 
@@ -493,7 +494,7 @@ If any required path is excluded, reject the entire plan. Report the number of h
 
 Serena computes `editDigest` from the same copy it will apply. The digest is the lowercase SHA-256 of the UTF-8 JSON representation of `workspaceEdit`. Sort object keys recursively, preserve array order, and omit whitespace between tokens. Encode Unicode characters directly except where JSON requires escaping. A digest mismatch stops the transaction before the validation request.
 
-Before writing, Serena reserves the affected paths and rejects conflicts with open buffers. It sends `matlab/validatePlanFreshness` with exactly `planId` and `editDigest`. The server checks that the plan remains active after the disk scan. Serena verifies touched file hashes before writing. It sends `matlab/syncAfterWorkspaceMutation` with exactly `changedUris`, an array of file URIs for the final state after commit or rollback.
+Before writing, Serena reserves the affected paths and rejects conflicts with open buffers. It sends `matlab/validatePlanFreshness` with exactly `planId` and `editDigest`. The server checks that the plan remains active after the disk scan. Serena verifies the resource inventory file hashes before writing. It sends `matlab/syncAfterWorkspaceMutation` with exactly `changedUris`, an array of file URIs for the final state after commit or rollback.
 
 Each response contains exactly the keys listed for its outcome.
 
@@ -512,7 +513,7 @@ A stale result stops the transaction before any write. A synchronization failure
 
 Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in both `tests/fixtures/matlab-source-revision.json` and `tests/fixtures/matlab-navigation.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 168 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
+The gate requires all 172 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
 
 | Cases | Checks |
 | ---: | --- |
@@ -538,5 +539,9 @@ The gate requires all 168 cases to pass with zero skips. Each struct shape scena
 | 160-163 | Rename and safe delete of `@Solo` when `P` and `P/@Solo` are workspace roots, in both root orders |
 | 164-167 | Rename and safe delete of `@Solo` when `P` and `P/@Solo/private` are workspace roots, in both root orders |
 | 168 | Rename of `@Solo` when `P` and sibling `P/@Solo2` are workspace roots, returning the inner file rename before the outer folder rename |
+| 169 | Rename exposing the single `resources` inventory, the decoded immutable execution plan, and a committed transaction over both |
+| 170 | Safe delete of `@Solo` exposing the single `resources` inventory with its class folder tree, and a committed deletion over both |
+| 171 | Rejection of a legacy v34-shaped token (`touchedFileHashes`/`touchedDirectoryUris`) and of edits decoded outside the plan inventory |
+| 172 | Decode-once execution: the immutable operations survive wire-edit tampering, while the digest still binds the submitted edit |
 
 Release or roll back the two builds together.

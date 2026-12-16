@@ -692,8 +692,8 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             assert.deepStrictEqual(edit.textDocument, { uri, version: null })
             assert.strictEqual(edit.edits[0].range.start.line, 3)
             assert.strictEqual(edit.edits[0].newText, '')
-            assert.strictEqual(result.planToken.touchedFileHashes[uri], computeRawByteSha256(await fs.readFile(path.join(h.rootDir, 'main.m'))))
-            assert.deepStrictEqual(result.planToken.touchedDirectoryUris, [])
+            assert.strictEqual(result.planToken.resources.files[uri], computeRawByteSha256(await fs.readFile(path.join(h.rootDir, 'main.m'))))
+            assert.deepStrictEqual(result.planToken.resources.directories, [])
             const seal = await h.mutationPlanManager.validatePlanFreshness({
                 planId: result.planToken.planId,
                 editDigest: result.planToken.editDigest
@@ -1047,9 +1047,9 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                     toCanonicalFileUri(path.join(h.rootDir, '@SoloClass'))
                 ]
             )
-            // The v34 token inventories the class folder tree, empty subdirectories included.
+            // The v35 token inventories the class folder tree, empty subdirectories included.
             assert.deepStrictEqual(
-                classRes.planToken.touchedDirectoryUris,
+                classRes.planToken.resources.directories,
                 [
                     toCanonicalFileUri(path.join(h.rootDir, '@SoloClass')),
                     toCanonicalFileUri(emptyPrivDir)
@@ -1444,9 +1444,9 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             const planRes = await h.planSafeDelete(targetUri, [0, 15])
             assertPlanned(planRes)
 
-            // touchedFileHashes MUST match exact raw bytes on disk (CRLF), NOT LF-normalized open text!
+            // resources.files MUST match exact raw bytes on disk (CRLF), NOT LF-normalized open text!
             const actualDiskHash = computeRawByteSha256(await fs.readFile(path.join(h.rootDir, 'crlfTarget.m')))
-            assert.strictEqual(planRes.planToken.touchedFileHashes[targetUri], actualDiskHash)
+            assert.strictEqual(planRes.planToken.resources.files[targetUri], actualDiskHash)
 
             // 1. Tampered editDigest -> rejected
             const badDigest = await h.mutationPlanManager.validatePlanFreshness({
