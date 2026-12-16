@@ -16,8 +16,8 @@ import type { MatlabConnection } from '../../../src/lifecycle/MatlabCommunicatio
 import MatlabLifecycleManager from '../../../src/lifecycle/MatlabLifecycleManager'
 import Logger from '../../../src/logging/Logger'
 import PathSynchronizer from '../../../src/lifecycle/PathSynchronizer'
-import PathResolver, { ResolvePathResult } from '../../../src/providers/navigation/PathResolver'
-import { canonicalFileKey, toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
+import PathResolver, { PathResolutionResult } from '../../../src/providers/navigation/PathResolver'
+import { canonicalFileKey, normalizeFileSystemPath, toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
 
 type RangeTuple = [number, number, number, number]
 
@@ -258,11 +258,11 @@ function createHarness (opts: HarnessOptions): {
     const pathMap = opts.pathMap ?? {}
     const pathResolver = {
         getCacheEpoch: () => 1,
-        resolvePathDetailed: async (name: string): Promise<ResolvePathResult> => {
+        resolvePathDetailed: async (name: string): Promise<PathResolutionResult> => {
             const target = pathMap[name]
             if (target != null) {
-                const canonical = toCanonicalFileUri(target)
-                return { status: 'resolved', uri: canonical, canonicalKey: canonicalFileKey(canonical) }
+                const fsPath = normalizeFileSystemPath(target)
+                return { status: 'resolved', uri: toCanonicalFileUri(fsPath), canonicalKey: canonicalFileKey(fsPath), fsPath }
             }
             return { status: 'not_found' }
         }
