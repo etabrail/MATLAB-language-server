@@ -1142,6 +1142,63 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         assert.deepStrictEqual(impl.implementationIds.map(id => impl.entities.find(e => e.id === id)?.uri), [child])
     })
 
+    for (const [label, position] of [
+        ['comment', Position.create(0, 4)],
+        ['whitespace', Position.create(1, 2)]
+    ] as const) {
+        it('reports target_not_found for a reference position in ' + label, async () => {
+            const h = createHarness()
+            const uri = toCanonicalFileUri('file:///ws/script.m')
+            h.seedClosed(uri, '% note\n    x = 1;\n')
+            await assert.rejects(h.session.resolveReferences({
+                target: { kind: 'position', source: sourceFor(h, uri), position },
+                includeDeclaration: false,
+                includeImports: false
+            }, h.documentManager), (error: unknown) => {
+                assert.ok(error instanceof ResponseError)
+                assert.strictEqual(error.code, LSPErrorCodes.RequestFailed)
+                assert.ok(error.message.trim().length > 0)
+                assert.deepStrictEqual(error.data, { reason: 'target_not_found', message: error.message })
+                return true
+            })
+        })
+    }
+
+    it('reports ContentModified before target_not_found when the reference source changes during selection', async () => {
+        const h = createHarness()
+        const uri = toCanonicalFileUri('file:///ws/script.m')
+        h.seedClosed(uri, '% note\n')
+
+        // Change only the disk bytes as the workspace snapshot is captured after target inspection.
+        const getRevision = h.fileInfoIndex.getContentRevision.bind(h.fileInfoIndex)
+        sinon.stub(h.fileInfoIndex, 'getContentRevision').callsFake(() => {
+            h.diskFiles.set(canonicalFileKey(uri), Buffer.from('  note = 1;\n'))
+            return getRevision()
+        })
+        await assert.rejects(h.session.resolveReferences({
+            target: { kind: 'position', source: sourceFor(h, uri), position: Position.create(0, 4) },
+            includeDeclaration: false,
+            includeImports: false
+        }, h.documentManager), (error: unknown) => error instanceof ResponseError && error.code === LSPErrorCodes.ContentModified)
+        assert.strictEqual(h.getEnsurePathReadyCalls(), 1)
+    })
+
+    it('returns complete reference evidence with no sites for an unused function', async () => {
+        const h = createHarness()
+        const uri = toCanonicalFileUri('file:///ws/unused.m')
+        h.seedClosed(uri, 'function unused()\nend\n')
+        const source = sourceFor(h, uri)
+        const result = await h.session.resolveReferences({
+            target: { kind: 'position', source, position: Position.create(0, 9) },
+            includeDeclaration: false,
+            includeImports: false
+        }, h.documentManager)
+
+        assertCompleteNavigation(result)
+        assert.deepStrictEqual(result.files, [{ revision: source, sites: [] }])
+        assert.strictEqual(result.entities.find(entity => entity.id === result.targetEntityId)?.name, 'unused')
+    })
+
     it('returns unsupported without a target for a reference to an unresolved function', async () => {
         const h = createHarness()
         const uri = toCanonicalFileUri('file:///ws/script.m')

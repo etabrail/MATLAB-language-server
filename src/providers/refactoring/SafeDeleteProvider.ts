@@ -41,7 +41,7 @@ import { ConsistencyInvalidatedError } from '../../indexing/MatlabNavigationSess
 import type { MutationAttemptContext } from '../../refactoring/MutationPlanningSession'
 import {
     CrossFileReferencesDependencies,
-    referenceFailureReason,
+    partialReferenceReason,
     runSingleCrossFileReferencesAttempt,
     findOpenDocumentByUri,
     TargetDescriptor,
@@ -796,8 +796,7 @@ export default class SafeDeleteProvider {
         if (attempt.kind === 'invalidated') {
             throw new ConsistencyInvalidatedError(attempt.reason)
         }
-        const { detailed } = attempt
-        const { target, result: refResult, snapshot } = detailed
+        const { snapshot } = attempt
 
         // Eligible files and source hashes must belong to the same workspace revision.
         if (
@@ -807,15 +806,18 @@ export default class SafeDeleteProvider {
             throw new ConsistencyInvalidatedError('Workspace changed between discovery and reference analysis.')
         }
 
-        if (target.kind === 'none') {
+        if (attempt.kind === 'noPositionTarget') {
             return refuse('unsupported', 'No deletable MATLAB symbol found at the specified position.')
         }
 
-        if (target.kind === 'unsupported') {
-            return refuse('unsupported', target.reason)
+        if (attempt.target.kind !== 'unsupported') {
+            context.verifySelection(attempt.targetDeclarations)
+        }
+        if (attempt.kind === 'unsupported') {
+            return refuse('unsupported', attempt.reason)
         }
 
-        context.verifySelection(attempt.targetDeclarations)
+        const { target, result: refResult } = attempt
 
         // Refuse local/persistent variables explicitly (supported for rename in Wave 6, not safe_delete_symbol)
         if (
@@ -829,10 +831,10 @@ export default class SafeDeleteProvider {
             )
         }
 
-        if (refResult.status !== 'complete') {
+        if (refResult.status === 'partial') {
             return refuse(
                 refResult.status,
-                referenceFailureReason(refResult) ?? `Reference analysis returned status "${refResult.status}".`,
+                partialReferenceReason(refResult),
                 {
                     failedFiles: refResult.failedFiles,
                     skippedFiles: refResult.skippedFiles,
@@ -842,7 +844,7 @@ export default class SafeDeleteProvider {
         }
 
         // 3. Build ClassHierarchyIndex for class-related targets if not already built on this snapshot
-        let hierarchy: ClassHierarchyIndex | undefined = detailed.hierarchy
+        let hierarchy: ClassHierarchyIndex | undefined = attempt.hierarchy
         const isClassRelated =
             target.kind === 'class' ||
             target.kind === 'static_method' ||
@@ -850,7 +852,7 @@ export default class SafeDeleteProvider {
             target.kind === 'local_class'
 
         if (isClassRelated && hierarchy == null) {
-            const candidateKeys = new Set<string>(detailed.effectiveEligibleKeys ?? wsState.eligibleFileKeys)
+            const candidateKeys = new Set<string>(attempt.effectiveEligibleKeys ?? wsState.eligibleFileKeys)
             for (const doc of documentManager.all()) {
                 if (FileNameUtils.isMFile(doc.uri)) {
                     candidateKeys.add(canonicalFileKey(doc.uri))

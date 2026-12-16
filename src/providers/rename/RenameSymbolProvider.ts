@@ -46,7 +46,7 @@ import { ConsistencyInvalidatedError } from '../../indexing/MatlabNavigationSess
 import type { MutationAttemptContext } from '../../refactoring/MutationPlanningSession'
 import {
     CrossFileReferencesDependencies,
-    referenceFailureReason,
+    partialReferenceReason,
     runSingleCrossFileReferencesAttempt,
     findOpenDocumentByUri,
     resolveTargetDescriptor,
@@ -736,8 +736,7 @@ class RenameSymbolProvider {
         if (attempt.kind === 'invalidated') {
             throw new ConsistencyInvalidatedError(attempt.reason)
         }
-        const { detailed } = attempt
-        const { target, result: refResult, snapshot } = detailed
+        const { snapshot } = attempt
 
         // Eligible files and source hashes must belong to the same workspace revision.
         if (
@@ -747,27 +746,30 @@ class RenameSymbolProvider {
             throw new ConsistencyInvalidatedError('Workspace changed between discovery and reference analysis.')
         }
 
-        if (target.kind === 'none') {
+        if (attempt.kind === 'noPositionTarget') {
             return {
                 outcome: refuse('unsupported', 'No renameable MATLAB symbol found at the specified position.'),
                 hasResourceOperations: false
             }
         }
 
-        if (target.kind === 'unsupported') {
+        if (attempt.target.kind !== 'unsupported') {
+            context?.verifySelection(attempt.targetDeclarations)
+        }
+        if (attempt.kind === 'unsupported') {
             return {
-                outcome: refuse('unsupported', target.reason),
+                outcome: refuse('unsupported', attempt.reason),
                 hasResourceOperations: false
             }
         }
 
-        context?.verifySelection(attempt.targetDeclarations)
+        const { target, result: refResult } = attempt
 
-        if (refResult.status !== 'complete') {
+        if (refResult.status === 'partial') {
             return {
                 outcome: refuse(
                     refResult.status,
-                    referenceFailureReason(refResult) ?? `Reference analysis returned status "${refResult.status}".`,
+                    partialReferenceReason(refResult),
                     {
                         failedFiles: refResult.failedFiles,
                         skippedFiles: refResult.skippedFiles,
@@ -779,7 +781,7 @@ class RenameSymbolProvider {
         }
 
         // Reject literal string-dispatch (`feval`/`str2func`/`runtests`) & `run(...)` matches fail-closed
-        const nonIdMatches = detailed.nonIdentifierMatches ?? []
+        const nonIdMatches = attempt.nonIdentifierMatches ?? []
         if (nonIdMatches.length > 0) {
             const collisions: RenameCollisionInfo[] = nonIdMatches.map(m => ({
                 uri: m.location.uri,
@@ -815,7 +817,7 @@ class RenameSymbolProvider {
         }
 
         // 3. Build ClassHierarchyIndex for class-related targets if not already built on this snapshot
-        let hierarchy: ClassHierarchyIndex | undefined = detailed.hierarchy
+        let hierarchy: ClassHierarchyIndex | undefined = attempt.hierarchy
         const isClassRelated =
             target.kind === 'class' ||
             target.kind === 'static_method' ||
@@ -823,7 +825,7 @@ class RenameSymbolProvider {
             target.kind === 'local_class'
 
         if (isClassRelated && hierarchy == null) {
-            const candidateKeys = new Set<string>(detailed.effectiveEligibleKeys ?? wsState.eligibleFileKeys)
+            const candidateKeys = new Set<string>(attempt.effectiveEligibleKeys ?? wsState.eligibleFileKeys)
             for (const doc of documentManager.all()) {
                 if (FileNameUtils.isMFile(doc.uri)) {
                     candidateKeys.add(canonicalFileKey(doc.uri))
@@ -922,11 +924,11 @@ class RenameSymbolProvider {
             newName,
             plannedRenames: layoutOutcome.plannedRenames,
             editedLocations: dedupLocations,
-            matchedSites: detailed.matchedSites ?? [],
+            matchedSites: attempt.matchedSites ?? [],
             fileInfoIndex: this.fileInfoIndex,
             documentManager,
             hierarchy,
-            eligibleWorkspaceKeys: detailed.effectiveEligibleKeys ?? wsState.eligibleFileKeys,
+            eligibleWorkspaceKeys: attempt.effectiveEligibleKeys ?? wsState.eligibleFileKeys,
             envInfo: renameEnvInfo,
             renameEnvProvider: deps.renameEnvProvider
         })

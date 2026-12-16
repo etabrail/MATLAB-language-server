@@ -142,12 +142,12 @@ class NavigationSupportProvider {
     }
 
     /**
-     * Resolves legacy location-based reference status for standard LSP `textDocument/references`.
+     * Return null when the editor position does not select a reference target.
      */
     async resolveReferencesStatusForStandardLsp (
         params: ReferenceParams,
         documentManager: TextDocuments<TextDocument>
-    ): Promise<ReferencesWithStatusResult> {
+    ): Promise<ReferencesWithStatusResult | null> {
         const matlabConnection = await this.matlabLifecycleManager.getMatlabConnection(true)
         if (matlabConnection == null) {
             LifecycleNotificationHelper.notifyMatlabRequirement()
@@ -191,7 +191,7 @@ class NavigationSupportProvider {
             }
         )
 
-        if (missingReleaseEnv && result.status === 'complete') {
+        if (missingReleaseEnv && result?.status === 'complete') {
             return {
                 ...result,
                 status: 'partial',
@@ -211,6 +211,7 @@ class NavigationSupportProvider {
         documentManager: TextDocuments<TextDocument>
     ): Promise<Location[]> {
         const result = await this.resolveReferencesStatusForStandardLsp(params, documentManager)
+        if (result == null) return []
         if (result.status === 'partial' || result.status === 'unsupported') {
             Logger.warn(
                 `textDocument/references returned ${result.status} results` +

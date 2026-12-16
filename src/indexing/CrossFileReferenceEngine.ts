@@ -112,6 +112,7 @@ export interface ReferencesWithStatusResult {
 }
 
 interface ReferenceAnalysisResult extends ReferencesWithStatusResult {
+    readonly status: 'complete' | 'partial'
     readonly discoveryError?: string
 }
 
@@ -155,12 +156,8 @@ export interface MatchedReferenceSiteMetadata {
     readonly rawExpression: string
 }
 
-export interface CrossFileReferencesDetailedResult {
+interface ReferenceFindings {
     readonly result: ReferenceAnalysisResult
-    readonly target: TargetDescriptor
-    readonly snapshot: WorkspaceAnalysisSnapshot
-    readonly effectiveEligibleKeys?: ReadonlySet<string>
-    readonly hierarchy?: ClassHierarchyIndex
     readonly nonIdentifierMatches?: readonly NonIdentifierReferenceMatch[]
     readonly matchedSites?: readonly MatchedReferenceSiteMetadata[]
 }
@@ -5771,8 +5768,7 @@ function analyzedReferences (
 }
 
 /** Format the reason for standard editor diagnostics and mutation refusals. */
-export function referenceFailureReason (result: ReferenceAnalysisResult): string | undefined {
-    if (result.status !== 'partial') return result.reason
+export function partialReferenceReason (result: ReferenceAnalysisResult): string {
     const { failedFiles = [], skippedFiles = [], unresolvedCandidates = [], discoveryError } = result
     const parts: string[] = []
     if (failedFiles.length > 0) {
@@ -6051,85 +6047,34 @@ interface LocalCallerWorkspaceCoverage {
     readonly discoveryError?: string
 }
 
-function finalizeTargetOnlyResultDetailed (
-    target: Exclude<TargetDescriptor, WorkspaceTargetDescriptor | StaticMethodTargetDescriptor>,
+function analyzeLocalReferences (
+    target: Extract<TargetDescriptor, { kind: 'local_file' | 'local_class' }>,
     includeDeclaration: boolean,
-    canonicalUri?: string,
-    position?: Position,
-    deps?: CrossFileReferencesDependencies,
+    canonicalUri: string,
+    position: Position,
+    deps: CrossFileReferencesDependencies,
     workspaceKeysToCheckCaller?: ReadonlySet<string>,
     callerWorkspaceCoverage?: LocalCallerWorkspaceCoverage
-): { result: ReferenceAnalysisResult, nonIdentifierMatches?: NonIdentifierReferenceMatch[] } {
-    if (target.kind === 'none') {
-        return {
-            result: {
-                locations: [],
-                status: 'complete',
-                symbolScope: 'file'
-            }
-        }
-    }
-    if (target.kind === 'local_file') {
-        let combinedLocations = [...target.localLocations]
-        const combinedUnresolved: UnresolvedCandidateInfo[] = [...(target.unresolvedLocalCandidates ?? [])]
-        let nonIdentifierMatches: NonIdentifierReferenceMatch[] = []
-        if (canonicalUri != null && position != null && deps != null) {
-            const dyn = collectLocalFileDynamicDispatch(canonicalUri, position, target, deps, workspaceKeysToCheckCaller)
-            combinedLocations = [...combinedLocations, ...dyn.extraLocations]
-            combinedUnresolved.push(...dyn.extraUnresolved)
-            nonIdentifierMatches = dyn.nonIdentifierMatches
-        }
-        const locations = filterDeclarationsIfExcluded(
-            combinedLocations,
-            target.localDeclarations,
-            includeDeclaration
+): ReferenceFindings {
+    const dynamic = target.kind === 'local_file'
+        ? collectLocalFileDynamicDispatch(canonicalUri, position, target, deps, workspaceKeysToCheckCaller)
+        : collectLocalClassDynamicDispatch(
+            new Set([target.canonicalClassDefKey, ...deps.fileInfoIndex.getClassContributionKeys(target.canonicalClassDefKey)]),
+            target.memberName, target.memberKind, deps
         )
-        const failedFiles = callerWorkspaceCoverage != null ? [...callerWorkspaceCoverage.failedFiles] : []
-        const skippedFiles = callerWorkspaceCoverage != null ? [...callerWorkspaceCoverage.skippedFiles] : []
-        return {
-            result: analyzedReferences(
-                locations, target.symbolScope, failedFiles, skippedFiles, combinedUnresolved, callerWorkspaceCoverage?.discoveryError
-            ),
-            nonIdentifierMatches: nonIdentifierMatches.length > 0 ? nonIdentifierMatches : undefined
-        }
-    }
-    if (target.kind === 'local_class') {
-        let combinedLocations = [...target.localLocations]
-        const combinedUnresolved: UnresolvedCandidateInfo[] = []
-        let nonIdentifierMatches: NonIdentifierReferenceMatch[] = []
-        if (deps != null) {
-            const classFileKeys = new Set<string>([
-                target.canonicalClassDefKey,
-                ...deps.fileInfoIndex.getClassContributionKeys(target.canonicalClassDefKey)
-            ])
-            const dyn = collectLocalClassDynamicDispatch(classFileKeys, target.memberName, target.memberKind, deps)
-            combinedLocations = [...combinedLocations, ...dyn.extraLocations]
-            combinedUnresolved.push(...dyn.extraUnresolved)
-            nonIdentifierMatches = dyn.nonIdentifierMatches
-        }
-        const locations = filterDeclarationsIfExcluded(
-            combinedLocations,
-            target.localDeclarations,
-            includeDeclaration
-        )
-        return {
-            result: analyzedReferences(locations, target.symbolScope, [], [], combinedUnresolved),
-            nonIdentifierMatches: nonIdentifierMatches.length > 0 ? nonIdentifierMatches : undefined
-        }
-    }
-    // unsupported
     const locations = filterDeclarationsIfExcluded(
-        target.localLocations,
-        target.localDeclarations,
-        includeDeclaration
+        [...target.localLocations, ...dynamic.extraLocations], target.localDeclarations, includeDeclaration
     )
+    const unresolved = target.kind === 'local_file' ? target.unresolvedLocalCandidates ?? [] : []
     return {
-        result: {
-            locations,
-            status: 'unsupported',
-            reason: target.reason,
-            symbolScope: target.symbolScope
-        }
+        result: analyzedReferences(
+            locations, target.symbolScope,
+            [...(callerWorkspaceCoverage?.failedFiles ?? [])],
+            [...(callerWorkspaceCoverage?.skippedFiles ?? [])],
+            [...unresolved, ...dynamic.extraUnresolved],
+            callerWorkspaceCoverage?.discoveryError
+        ),
+        nonIdentifierMatches: dynamic.nonIdentifierMatches.length > 0 ? dynamic.nonIdentifierMatches : undefined
     }
 }
 
@@ -6353,12 +6298,12 @@ function collectUnresolvedPrivateHelperCandidates (
     return unresolved
 }
 
-function buildLocalClassResultDetailed (
+function analyzeClassFolderReferences (
     target: Extract<TargetDescriptor, { kind: 'local_class' }>,
     includeDeclaration: boolean,
     deps: CrossFileReferencesDependencies,
     wsState: WorkspaceIndexState
-): { result: ReferenceAnalysisResult, nonIdentifierMatches?: NonIdentifierReferenceMatch[] } {
+): ReferenceFindings {
     const folderErrorState = resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, wsState)
     if (folderErrorState.status === 'indexing') {
         throw new ResponseError(
@@ -6410,16 +6355,12 @@ function buildLocalClassResultDetailed (
     }
 }
 
-async function executePrivateStaticMethodSearchDetailed (
+async function analyzePrivateStaticMethodReferences (
     target: Extract<TargetDescriptor, { kind: 'private_static_method' }>,
     includeDeclaration: boolean,
     deps: CrossFileReferencesDependencies,
     wsState: WorkspaceIndexState
-): Promise<{
-        result: ReferenceAnalysisResult
-        nonIdentifierMatches?: NonIdentifierReferenceMatch[]
-        matchedSites?: MatchedReferenceSiteMetadata[]
-    }> {
+): Promise<ReferenceFindings> {
     const folderErrorState = resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, wsState)
     if (folderErrorState.status === 'indexing') {
         throw new ResponseError(
@@ -6521,37 +6462,32 @@ export async function resolveTargetDescriptor (
     return await resolveExternalUsageToTarget(localInspection, uri, deps)
 }
 
-export type SingleReferenceAttemptOutcome =
-    | {
-        readonly kind: 'invalidated'
-        readonly reason: string
-    }
-    | {
-        readonly kind: 'completed'
-        readonly detailed: CrossFileReferencesDetailedResult
-        readonly targetDeclarations: readonly Location[]
-        readonly allMatchedSites: readonly MatchedReferenceSiteMetadata[]
-        readonly snapshot: WorkspaceAnalysisSnapshot
-    }
+type AnalyzedTarget = Exclude<TargetDescriptor, { kind: 'none' | 'unsupported' }>
 
-function extractTargetDeclarations (target: TargetDescriptor): readonly Location[] {
-    switch (target.kind) {
-        case 'none':
-            return []
-        case 'local_file':
-        case 'local_class':
-        case 'unsupported':
-            return target.localDeclarations
-        case 'private_static_method':
-        case 'public_function':
-        case 'class':
-        case 'static_method':
-            return target.declarations
-    }
+interface AnalyzedReferenceAttempt extends ReferenceFindings {
+    readonly kind: 'analyzed'
+    readonly target: AnalyzedTarget
+    readonly snapshot: WorkspaceAnalysisSnapshot
+    readonly effectiveEligibleKeys?: ReadonlySet<string>
+    readonly hierarchy?: ClassHierarchyIndex
+    readonly targetDeclarations: readonly Location[]
+    readonly allMatchedSites: readonly MatchedReferenceSiteMetadata[]
 }
 
-function buildMatchedSitesForDetailedResult (
-    detailed: CrossFileReferencesDetailedResult,
+export type SingleReferenceAttemptOutcome =
+    | { readonly kind: 'invalidated', readonly reason: string }
+    | { readonly kind: 'noPositionTarget', readonly snapshot: WorkspaceAnalysisSnapshot }
+    | {
+        readonly kind: 'unsupported'
+        readonly reason: string
+        readonly target: Extract<TargetDescriptor, { kind: 'unsupported' }> | WorkspaceTargetDescriptor
+        readonly targetDeclarations: readonly Location[]
+        readonly snapshot: WorkspaceAnalysisSnapshot
+    }
+    | AnalyzedReferenceAttempt
+
+function buildMatchedSites (
+    findings: ReferenceFindings,
     targetDeclarations: readonly Location[],
     includeDeclaration: boolean
 ): MatchedReferenceSiteMetadata[] {
@@ -6588,15 +6524,15 @@ function buildMatchedSitesForDetailedResult (
     }
 
     // 2. Add provenance-tagged sites from workspace / private-static scans
-    if (detailed.matchedSites != null) {
-        for (const s of detailed.matchedSites) {
+    if (findings.matchedSites != null) {
+        for (const s of findings.matchedSites) {
             addSite(s)
         }
     }
 
     // 3. Add non-identifier matches (string_dispatch / run_script)
-    if (detailed.nonIdentifierMatches != null) {
-        for (const nonId of detailed.nonIdentifierMatches) {
+    if (findings.nonIdentifierMatches != null) {
+        for (const nonId of findings.nonIdentifierMatches) {
             addSite({
                 location: nonId.location,
                 source: nonId.source,
@@ -6607,7 +6543,7 @@ function buildMatchedSitesForDetailedResult (
     }
 
     // 4. Add remaining locations from local-file / local-class branches with 'identifier' provenance
-    for (const loc of detailed.result.locations) {
+    for (const loc of findings.result.locations) {
         if (!taggedLocations.has(getLocationDedupKey(loc))) {
             addSite({
                 location: loc,
@@ -6631,17 +6567,40 @@ export async function runSingleCrossFileReferencesAttempt (
         includeContentHashes: false
     }
 ): Promise<SingleReferenceAttemptOutcome> {
-    function complete (detailed: CrossFileReferencesDetailedResult): SingleReferenceAttemptOutcome {
-        const targetDeclarations = extractTargetDeclarations(detailed.target)
+    function analyzed (
+        target: AnalyzedTarget,
+        snapshot: WorkspaceAnalysisSnapshot,
+        findings: ReferenceFindings,
+        effectiveEligibleKeys?: ReadonlySet<string>,
+        hierarchy?: ClassHierarchyIndex
+    ): AnalyzedReferenceAttempt {
+        const targetDeclarations = 'localDeclarations' in target ? target.localDeclarations : target.declarations
         return {
-            kind: 'completed',
-            detailed,
+            kind: 'analyzed',
+            target,
+            snapshot,
+            ...findings,
+            effectiveEligibleKeys,
+            hierarchy,
             targetDeclarations,
             get allMatchedSites () {
-                return buildMatchedSitesForDetailedResult(detailed, targetDeclarations, includeDeclaration)
-            },
-            snapshot: detailed.snapshot
+                return buildMatchedSites(findings, targetDeclarations, includeDeclaration)
+            }
         }
+    }
+
+    function localOutcome (
+        target: Extract<TargetDescriptor, { kind: 'none' | 'unsupported' | 'local_file' | 'local_class' }>,
+        snapshot: WorkspaceAnalysisSnapshot,
+        callerKeys?: ReadonlySet<string>,
+        coverage?: LocalCallerWorkspaceCoverage
+    ): SingleReferenceAttemptOutcome {
+        if (target.kind === 'none') return { kind: 'noPositionTarget', snapshot }
+        if (target.kind === 'unsupported') {
+            return { kind: 'unsupported', target, reason: target.reason, targetDeclarations: target.localDeclarations, snapshot }
+        }
+        const findings = analyzeLocalReferences(target, includeDeclaration, canonicalUri, position, deps, callerKeys, coverage)
+        return analyzed(target, snapshot, findings, callerKeys)
     }
 
     const canonicalUri = toCanonicalFileUri(uri)
@@ -6667,14 +6626,7 @@ export async function runSingleCrossFileReferencesAttempt (
 
     if (initialInspection.kind === 'none' || initialInspection.kind === 'unsupported') {
         const snapshot = captureWorkspaceAnalysisSnapshot(deps, { includeContentHashes })
-        const fin = finalizeTargetOnlyResultDetailed(initialInspection, includeDeclaration, canonicalUri, position, deps)
-        const detailed: CrossFileReferencesDetailedResult = {
-            result: fin.result,
-            target: initialInspection,
-            snapshot,
-            nonIdentifierMatches: fin.nonIdentifierMatches
-        }
-        return complete(detailed)
+        return localOutcome(initialInspection, snapshot)
     }
 
     if (initialInspection.kind === 'local_file') {
@@ -6729,42 +6681,21 @@ export async function runSingleCrossFileReferencesAttempt (
             workspaceState: wsState,
             scannedFileKeys: workspaceKeysForCallerCheck
         })
-        const fin = finalizeTargetOnlyResultDetailed(
-            initialInspection,
-            includeDeclaration,
-            canonicalUri,
-            position,
-            deps,
-            workspaceKeysForCallerCheck,
-            callerWorkspaceCoverage
-        )
+        const outcome = localOutcome(initialInspection, snapshot, workspaceKeysForCallerCheck, callerWorkspaceCoverage)
         if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
             return { kind: 'invalidated', reason: 'Index state changed during local-file reference analysis.' }
         }
-        const detailed: CrossFileReferencesDetailedResult = {
-            result: fin.result,
-            target: initialInspection,
-            snapshot,
-            effectiveEligibleKeys: workspaceKeysForCallerCheck,
-            nonIdentifierMatches: fin.nonIdentifierMatches
-        }
-        return complete(detailed)
+        return outcome
     }
 
     if (initialInspection.kind === 'local_class') {
         if (initialInspection.classDefFolder == null) {
             const snapshot = captureWorkspaceAnalysisSnapshot(deps, { includeContentHashes })
-            const fin = finalizeTargetOnlyResultDetailed(initialInspection, includeDeclaration, canonicalUri, position, deps)
+            const outcome = localOutcome(initialInspection, snapshot)
             if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
                 return { kind: 'invalidated', reason: 'Index state changed during single-file class reference analysis.' }
             }
-            const detailed: CrossFileReferencesDetailedResult = {
-                result: fin.result,
-                target: initialInspection,
-                snapshot,
-                nonIdentifierMatches: fin.nonIdentifierMatches
-            }
-            return complete(detailed)
+            return outcome
         }
 
         await deps.documentIndexer.ensureAllOpenDocumentsIndexed(deps.documentManager.all())
@@ -6795,24 +6726,10 @@ export async function runSingleCrossFileReferencesAttempt (
             return { kind: 'invalidated', reason: 'Class folder or open documents changed during local-class reference analysis.' }
         }
         if (refreshed.kind === 'local_class') {
-            const lc = buildLocalClassResultDetailed(refreshed, includeDeclaration, deps, wsState)
-            const detailed: CrossFileReferencesDetailedResult = {
-                result: lc.result,
-                target: refreshed,
-                snapshot,
-                nonIdentifierMatches: lc.nonIdentifierMatches
-            }
-            return complete(detailed)
+            return analyzed(refreshed, snapshot, analyzeClassFolderReferences(refreshed, includeDeclaration, deps, wsState))
         }
         if (refreshed.kind === 'none' || refreshed.kind === 'local_file' || refreshed.kind === 'unsupported') {
-            const fin = finalizeTargetOnlyResultDetailed(refreshed, includeDeclaration, canonicalUri, position, deps)
-            const detailed: CrossFileReferencesDetailedResult = {
-                result: fin.result,
-                target: refreshed,
-                snapshot,
-                nonIdentifierMatches: fin.nonIdentifierMatches
-            }
-            return complete(detailed)
+            return localOutcome(refreshed, snapshot)
         }
         // Scope transitioned from local_class to workspace/private_static_method -> consumes this attempt!
         return { kind: 'invalidated', reason: `Target scope transitioned from local_class to ${refreshed.kind} during attempt.` }
@@ -6850,21 +6767,14 @@ export async function runSingleCrossFileReferencesAttempt (
             // Scope transitioned from private_static_method -> consumes this attempt!
             return { kind: 'invalidated', reason: `Target scope transitioned from private_static_method to ${refreshed.kind} during attempt.` }
         }
-        const privateOutcome = await executePrivateStaticMethodSearchDetailed(refreshed, includeDeclaration, deps, wsState)
+        const privateOutcome = await analyzePrivateStaticMethodReferences(refreshed, includeDeclaration, deps, wsState)
         if (
             !isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps) ||
             resolveClassFolderErrorState(refreshed.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing'
         ) {
             return { kind: 'invalidated', reason: 'Class folder or open documents changed during private-static reference analysis.' }
         }
-        const detailed: CrossFileReferencesDetailedResult = {
-            result: privateOutcome.result,
-            target: refreshed,
-            snapshot,
-            nonIdentifierMatches: privateOutcome.nonIdentifierMatches,
-            matchedSites: privateOutcome.matchedSites
-        }
-        return complete(detailed)
+        return analyzed(refreshed, snapshot, privateOutcome)
     }
 
     // Workspace-scoped target or external usage site: single attempt!
@@ -6922,15 +6832,7 @@ export async function runSingleCrossFileReferencesAttempt (
         if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
             return { kind: 'invalidated', reason: 'Workspace changed while resolving target descriptor.' }
         }
-        const fin = finalizeTargetOnlyResultDetailed(target, includeDeclaration, canonicalUri, position, deps, effectiveEligibleKeys)
-        const detailed: CrossFileReferencesDetailedResult = {
-            result: fin.result,
-            target,
-            snapshot,
-            effectiveEligibleKeys,
-            nonIdentifierMatches: fin.nonIdentifierMatches
-        }
-        return complete(detailed)
+        return localOutcome(target, snapshot, effectiveEligibleKeys)
     }
 
     if (target.kind === 'local_class') {
@@ -6940,15 +6842,8 @@ export async function runSingleCrossFileReferencesAttempt (
         ) {
             return { kind: 'invalidated', reason: 'Class folder changed during workspace-resolved local-class reference analysis.' }
         }
-        const lc = buildLocalClassResultDetailed(target, includeDeclaration, deps, wsState)
-        const detailed: CrossFileReferencesDetailedResult = {
-            result: lc.result,
-            target,
-            snapshot,
-            effectiveEligibleKeys,
-            nonIdentifierMatches: lc.nonIdentifierMatches
-        }
-        return complete(detailed)
+        const lc = analyzeClassFolderReferences(target, includeDeclaration, deps, wsState)
+        return analyzed(target, snapshot, lc, effectiveEligibleKeys)
     }
 
     if (target.kind === 'private_static_method') {
@@ -6962,22 +6857,14 @@ export async function runSingleCrossFileReferencesAttempt (
             includeContentHashes,
             scannedFileKeys: effectiveEligibleKeys
         })
-        const privateOutcome = await executePrivateStaticMethodSearchDetailed(target, includeDeclaration, deps, wsState)
+        const privateOutcome = await analyzePrivateStaticMethodReferences(target, includeDeclaration, deps, wsState)
         if (
             !isWorkspaceAnalysisSnapshotUnchanged(classSnapshot, deps) ||
             resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing'
         ) {
             return { kind: 'invalidated', reason: 'Class folder changed during private-static reference analysis.' }
         }
-        const detailed: CrossFileReferencesDetailedResult = {
-            result: privateOutcome.result,
-            target,
-            snapshot: classSnapshot,
-            effectiveEligibleKeys,
-            nonIdentifierMatches: privateOutcome.nonIdentifierMatches,
-            matchedSites: privateOutcome.matchedSites
-        }
-        return complete(detailed)
+        return analyzed(target, classSnapshot, privateOutcome, effectiveEligibleKeys)
     }
 
     const targetFileKey = target.kind === 'static_method'
@@ -6988,22 +6875,11 @@ export async function runSingleCrossFileReferencesAttempt (
         if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
             return { kind: 'invalidated', reason: 'Workspace changed while checking target eligibility.' }
         }
-        const detailed: CrossFileReferencesDetailedResult = {
-            result: {
-                locations: [],
-                status: 'unsupported',
-                reason: 'Target declaration is outside the indexed workspace or excluded by workspace ignore rules.',
-                symbolScope: 'workspace'
-            },
-            target,
-            snapshot,
-            effectiveEligibleKeys
-        }
         return {
-            kind: 'completed',
-            detailed,
-            targetDeclarations: extractTargetDeclarations(target),
-            allMatchedSites: [],
+            kind: 'unsupported',
+            reason: 'Target declaration is outside the indexed workspace or excluded by workspace ignore rules.',
+            target,
+            targetDeclarations: target.declarations,
             snapshot
         }
     }
@@ -7051,30 +6927,25 @@ export async function runSingleCrossFileReferencesAttempt (
 
     const failedFiles = Array.from(mergedFailedByKey.values()).sort()
     const unresolvedCandidates = scan.unresolvedCandidates
-    const detailed: CrossFileReferencesDetailedResult = {
+    return analyzed(target, snapshot, {
         result: analyzedReferences(
             filterDeclarationsIfExcluded(
                 [...target.declarations, ...scan.matchedLocations], target.declarations, includeDeclaration
             ),
             'workspace', failedFiles, skippedFiles, unresolvedCandidates, eligible.discoveryError
         ),
-        target,
-        snapshot,
-        effectiveEligibleKeys,
-        hierarchy,
         nonIdentifierMatches: scan.nonIdentifierMatches.length > 0 ? scan.nonIdentifierMatches : undefined,
         matchedSites: scan.matchedSites.length > 0 ? scan.matchedSites : undefined
-    }
-    return complete(detailed)
+    }, effectiveEligibleKeys, hierarchy)
 }
 
-/** Standard editor references require an open document and own the retry budget. */
+/** Search an open editor document with one retry. A position without a target returns null. */
 export async function findCrossFileReferences (
     uri: string,
     position: Position,
     includeDeclaration: boolean,
     deps: CrossFileReferencesDependencies
-): Promise<ReferencesWithStatusResult> {
+): Promise<ReferencesWithStatusResult | null> {
     const textDocument = findOpenDocumentByUri(deps.documentManager, uri)
     if (textDocument == null) {
         reportTelemetry(deps.requestType, 'No document')
@@ -7101,17 +6972,25 @@ export async function findCrossFileReferences (
             continue
         }
         reportTelemetry(deps.requestType)
-        const { result, target, effectiveEligibleKeys } = outcome.detailed
-        if (result.status === 'unsupported' && effectiveEligibleKeys != null &&
-            (target.kind === 'public_function' || target.kind === 'static_method' || target.kind === 'class')) {
-            const local = findLocalReferencesAndDefinitions(
-                canonicalUri, position, deps.fileInfoIndex, deps.documentManager, deps.requestType
-            )
-            return { ...result, locations: filterDeclarationsIfExcluded(local.references, target.declarations, includeDeclaration) }
+        if (outcome.kind === 'noPositionTarget') return null
+        if (outcome.kind === 'unsupported') {
+            const { target, targetDeclarations, reason } = outcome
+            const local = target.kind === 'unsupported'
+                ? target.localLocations
+                : findLocalReferencesAndDefinitions(
+                    canonicalUri, position, deps.fileInfoIndex, deps.documentManager, deps.requestType
+                ).references
+            return {
+                status: 'unsupported',
+                reason,
+                symbolScope: target.symbolScope,
+                locations: filterDeclarationsIfExcluded(local, targetDeclarations, includeDeclaration)
+            }
         }
+        const { result } = outcome
         if (result.status === 'partial') {
             const { discoveryError, ...standard } = result
-            return { ...standard, reason: referenceFailureReason(result) }
+            return { ...standard, reason: partialReferenceReason(result) }
         }
         return result
     }

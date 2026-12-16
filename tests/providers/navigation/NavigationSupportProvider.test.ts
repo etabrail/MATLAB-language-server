@@ -382,6 +382,11 @@ describe('NavigationSupportProvider', () => {
             )
         }
 
+        it('returns no editor references when the position is in whitespace', async () => {
+            const params = { ...createReferenceParams(true), position: Position.create(1, 1) }
+            assert.deepStrictEqual(await provider.handleReferencesRequest(params, documentManager), [])
+        })
+
         it('includes the declaration by default', async () => {
             const references = await findReferences()
 

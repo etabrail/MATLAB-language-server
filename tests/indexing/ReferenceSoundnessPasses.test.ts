@@ -204,7 +204,9 @@ function createHarness (activePathDirs?: string[], matlabCwd?: string | null) {
     }
 
     const query = async (uri: string, line: number, character: number, includeDeclaration = false): Promise<ReferencesWithStatusResult> => {
-        return await findCrossFileReferences(uri, Position.create(line, character), includeDeclaration, deps)
+        const result = await findCrossFileReferences(uri, Position.create(line, character), includeDeclaration, deps)
+        assert.ok(result != null)
+        return result
     }
 
     return { addFile, resolved, resolveMap, query, deps, fileInfoIndex, wsState }

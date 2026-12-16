@@ -327,6 +327,8 @@ Serena counts rejected matches in `dropped_locations` and rejected diagnostics i
 
 ### `matlab/referencesWithStatus`
 
+If a position selects no symbol, for example in a comment or in whitespace, return `RequestFailed` with `data.reason` set to `target_not_found`. Recheck the bound source first. A change to that source takes precedence and returns `ContentModified`. A verified named selection such as a script section remains valid even if its heading has no selectable token. A verified target with no references can have complete coverage.
+
 The response also requires `files` and `unresolvedCandidates`. The target and scope depend on the outcome.
 
 | Outcome | Target and scope | Findings |

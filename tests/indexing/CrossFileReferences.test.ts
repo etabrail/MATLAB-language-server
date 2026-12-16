@@ -190,12 +190,9 @@ function createHarness (): Harness {
             return canonicalUri
         },
         query: async (uri, line, character, includeDeclaration = true) => {
-            return await findCrossFileReferences(
-                uri,
-                Position.create(line, character),
-                includeDeclaration,
-                harness.deps
-            )
+            const result = await findCrossFileReferences(uri, Position.create(line, character), includeDeclaration, harness.deps)
+            assert.ok(result != null)
+            return result
         }
     }
 
@@ -314,13 +311,13 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                     includeDeclaration,
                     includeContentHashes: true
                 })
-                assert.ok(attempt.kind === 'completed')
-                assert.strictEqual(attempt.detailed.result.status, 'complete')
+                assert.ok(attempt.kind === 'analyzed')
+                assert.strictEqual(attempt.result.status, 'complete')
                 assert.deepStrictEqual(attempt.targetDeclarations, [declaration])
-                assert.deepStrictEqual(attempt.detailed.result.locations, includeDeclaration ? [declaration] : [])
+                assert.deepStrictEqual(attempt.result.locations, includeDeclaration ? [declaration] : [])
                 assert.deepStrictEqual(attempt.allMatchedSites.map(site => site.location), includeDeclaration ? [declaration] : [])
-                assert.strictEqual(attempt.detailed.snapshot.closedFileHashes?.get(canonicalFileKey(uri)), computeRawByteSha256(Buffer.from(src)))
-                assert.match(attempt.detailed.snapshot.scannedFileSetDigest ?? '', /^[a-f0-9]{64}$/)
+                assert.strictEqual(attempt.snapshot.closedFileHashes?.get(canonicalFileKey(uri)), computeRawByteSha256(Buffer.from(src)))
+                assert.match(attempt.snapshot.scannedFileSetDigest ?? '', /^[a-f0-9]{64}$/)
             })
         }
     }
@@ -356,7 +353,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             const first = await runSingleCrossFileReferencesAttempt(uri, position, h.deps)
             assert.strictEqual(first.kind, 'invalidated')
             const second = await runSingleCrossFileReferencesAttempt(uri, position, h.deps)
-            assert.strictEqual(second.kind, 'completed')
+            assert.strictEqual(second.kind, 'analyzed')
         })
     }
 

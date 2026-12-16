@@ -554,6 +554,19 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
         })
     }
 
+    it('refuses to plan a rename on a blank line between functions', async () => {
+        const h = await createRenameHarness()
+        try {
+            const uri = await addLocalFunction(h)
+            const result = await h.planRename(uri, [2, 0], 'newHelper')
+            assert.strictEqual(result.status, 'unsupported')
+            assert.strictEqual(result.workspaceEdit, undefined)
+            assert.strictEqual(result.planToken, undefined)
+        } finally {
+            await h.cleanup()
+        }
+    })
+
     it('rejects repeated workspace changes between discovery and reference analysis', async () => {
         const h = await createRenameHarness()
         try {

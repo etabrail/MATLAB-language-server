@@ -1152,15 +1152,14 @@ export default class MatlabNavigationSession {
             throw new ConsistencyInvalidatedError(attemptOutcome.reason)
         }
 
-        const { detailed, targetDeclarations, allMatchedSites, snapshot } = attemptOutcome
+        const { snapshot } = attemptOutcome
         guard.onValidate(() => {
-            if (snapshot != null && !isWorkspaceAnalysisSnapshotUnchanged(snapshot, refDeps)) {
+            if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, refDeps)) {
                 throw new ConsistencyInvalidatedError('Workspace changed during reference analysis.')
             }
         })
-        const analysis = detailed.result
 
-        // Build target entity (from preselected named symbol, or materialized from targetDeclarations)
+        // Bind a named selection directly, or use the declaration found at the requested position.
         const table = new NavigationEntityTableBuilder()
         let targetEntityId: string | undefined
 
@@ -1171,54 +1170,61 @@ export default class MatlabNavigationSession {
                 throw new UnverifiedResultError(`Selected target "${preselectedTargetEntity.namePath}" lacks committed source evidence.`)
             }
             targetEntityId = id
-        } else if (targetDeclarations.length > 0) {
-            const ids = table.addDeclarations(targetDeclarations, tracker, { primaryOnly: true })
+        } else if (attemptOutcome.kind !== 'noPositionTarget' && attemptOutcome.targetDeclarations.length > 0) {
+            const ids = table.addDeclarations(attemptOutcome.targetDeclarations, tracker, { primaryOnly: true })
             if (ids == null) {
                 throw new UnverifiedResultError(`Reference target lacks committed source evidence for: ${table.getMissingSourceUris().join(', ')}.`)
             }
             targetEntityId = ids[0]
         }
 
-        const failedFilesSet = new Set<string>((analysis.failedFiles ?? []).map(u => toCanonicalFileUri(u)))
-        const skippedFilesSet = new Set<string>((analysis.skippedFiles ?? []).map(u => toCanonicalFileUri(u)))
-        const unresolvedCandidates: UnresolvedCandidateInfo[] = [...(analysis.unresolvedCandidates ?? [])]
-
-        // Handle unsupported target outcomes explicitly (closed targetless vs target-verified variants)
-        if (analysis.status === 'unsupported') {
-            const unsupReason = (analysis.reason != null && analysis.reason.trim().length > 0)
-                ? analysis.reason
-                : 'Reference search is not supported for this target.'
-
+        if (attemptOutcome.kind === 'noPositionTarget') {
             if (targetEntityId == null) {
-                return {
-                    outcome: 'unsupported',
-                    reason: unsupReason,
-                    entities: [],
-                    files: [],
-                    failedFiles: Array.from(failedFilesSet).sort(),
-                    skippedFiles: Array.from(skippedFilesSet).sort(),
-                    unresolvedCandidates
-                }
+                throw createTargetSelectionError('target_not_found', 'No reference target at this position.')
             }
 
-            // Prove symbolScope only when the reference engine actually classified a reference-search scope
-            const provedScope = detailed.target.kind !== 'none' ? analysis.symbolScope : undefined
+            // Named sections have a verified entity even when their heading has no selectable token.
             return {
-                outcome: 'unsupported',
+                outcome: 'analyzed',
+                limitations: workspaceLimitations(undefined, missingReleaseEnv),
                 targetEntityId,
-                ...(provedScope != null ? { symbolScope: provedScope } : {}),
-                reason: unsupReason,
+                symbolScope: 'file',
                 entities: table.buildEntities(),
                 files: [{ revision: table.buildSources()[0], sites: [] }],
-                failedFiles: Array.from(failedFilesSet).sort(),
-                skippedFiles: Array.from(skippedFilesSet).sort(),
-                unresolvedCandidates
+                failedFiles: [],
+                skippedFiles: [],
+                unresolvedCandidates: []
+            }
+        }
+
+        if (attemptOutcome.kind === 'unsupported') {
+            const diagnostics = {
+                reason: attemptOutcome.reason,
+                failedFiles: [],
+                skippedFiles: [],
+                unresolvedCandidates: []
+            }
+            if (targetEntityId == null) {
+                return { outcome: 'unsupported', ...diagnostics, entities: [], files: [] }
+            }
+            return {
+                outcome: 'unsupported',
+                ...diagnostics,
+                targetEntityId,
+                symbolScope: attemptOutcome.target.symbolScope,
+                entities: table.buildEntities(),
+                files: [{ revision: table.buildSources()[0], sites: [] }]
             }
         }
 
         if (targetEntityId == null) {
             throw new UnverifiedResultError('Selected reference target lacks verified declaration or committed source evidence.')
         }
+
+        const { result: analysis, targetDeclarations, allMatchedSites } = attemptOutcome
+        const failedFilesSet = new Set<string>((analysis.failedFiles ?? []).map(u => toCanonicalFileUri(u)))
+        const skippedFilesSet = new Set<string>((analysis.skippedFiles ?? []).map(u => toCanonicalFileUri(u)))
+        const unresolvedCandidates: UnresolvedCandidateInfo[] = [...(analysis.unresolvedCandidates ?? [])]
 
         // Pin each retained file once, including sites supplied through URI aliases.
         const groups = new Map<string, {

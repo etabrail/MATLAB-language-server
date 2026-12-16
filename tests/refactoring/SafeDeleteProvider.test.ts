@@ -512,6 +512,19 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
         ClientConnection._clearConnection()
     })
 
+    it('refuses to plan a deletion on a blank line between functions', async () => {
+        const h = await createDiskHarness()
+        try {
+            const uri = await addLocalFunction(h)
+            const result = await h.planSafeDelete(uri, [2, 0])
+            assert.strictEqual(result.status, 'unsupported')
+            assert.strictEqual(result.canDelete, false)
+            assertSafeDeleteResultInvariants(result)
+        } finally {
+            await h.cleanup()
+        }
+    })
+
     it('rejects repeated workspace changes between discovery and reference analysis', async () => {
         const h = await createDiskHarness()
         try {
