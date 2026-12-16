@@ -355,6 +355,7 @@ function sortAndValidateNonOverlappingEdits (sourceIndex: SourceIndex, edits: Te
 }
 
 interface ClassFolderInspection {
+    readonly reasonCode?: 'symbolic_link'
     readonly ok: boolean
     readonly reason?: string
     readonly emptySubdirUris: readonly string[]
@@ -368,7 +369,7 @@ async function validateDeletePathNotSymlinkAndContained (
     targetFsPath: string,
     workspaceRootUris: readonly string[],
     expectedKind: 'file' | 'directory'
-): Promise<{ ok: true } | { ok: false, reason: string }> {
+): Promise<{ ok: true } | { ok: false, reason: string, reasonCode?: 'symbolic_link' }> {
     const normalizedTarget = normalizeFileSystemPath(targetFsPath)
     let lstat
     try {
@@ -377,7 +378,7 @@ async function validateDeletePathNotSymlinkAndContained (
         return { ok: false, reason: `Cannot inspect deletion target "${normalizedTarget}": ${String(err)}` }
     }
     if (lstat.isSymbolicLink()) {
-        return { ok: false, reason: `Cannot safely delete symbolic link "${normalizedTarget}".` }
+        return { ok: false, reasonCode: 'symbolic_link', reason: `Cannot safely delete symbolic link "${normalizedTarget}".` }
     }
     if (expectedKind === 'directory' && !lstat.isDirectory()) {
         return { ok: false, reason: `Expected directory at "${normalizedTarget}", found non-directory.` }
@@ -444,11 +445,11 @@ async function inspectClassFolderForDeletion (
     const normalizedClassdef = normalizeFileSystemPath(classdefFsPath)
     const rootCheck = await validateDeletePathNotSymlinkAndContained(normalizedRoot, workspaceRootUris, 'directory')
     if (!rootCheck.ok) {
-        return { ok: false, reason: rootCheck.reason, emptySubdirUris: [] }
+        return { ok: false, reason: rootCheck.reason, reasonCode: rootCheck.reasonCode, emptySubdirUris: [] }
     }
     const classdefCheck = await validateDeletePathNotSymlinkAndContained(normalizedClassdef, workspaceRootUris, 'file')
     if (!classdefCheck.ok) {
-        return { ok: false, reason: classdefCheck.reason, emptySubdirUris: [] }
+        return { ok: false, reason: classdefCheck.reason, reasonCode: classdefCheck.reasonCode, emptySubdirUris: [] }
     }
     const compareKey = (p: string): string => process.platform === 'win32' ? p.toLowerCase() : p
     const classdefKey = compareKey(normalizedClassdef)
@@ -456,21 +457,21 @@ async function inspectClassFolderForDeletion (
     const emptyDirs: Array<{ fsPath: string, depth: number }> = []
     let entryCount = 0
 
-    const walk = async (dirFsPath: string, depth: number): Promise<string | null> => {
+    const walk = async (dirFsPath: string, depth: number): Promise<Pick<ClassFolderInspection, 'reason' | 'reasonCode'> | null> => {
         let entries
         try {
             entries = await fs.readdir(dirFsPath, { withFileTypes: true })
         } catch (err) {
-            return `Failed to enumerate @Class folder "${dirFsPath}": ${String(err)}`
+            return { reason: `Failed to enumerate @Class folder "${dirFsPath}": ${String(err)}` }
         }
 
         for (const entry of entries) {
             entryCount += 1
             if (entryCount > MAX_CLASS_FOLDER_ENTRIES) {
-                return `@Class folder "${normalizedRoot}" contains too many entries to verify safely.`
+                return { reason: `@Class folder "${normalizedRoot}" contains too many entries to verify safely.` }
             }
             if (entry.isSymbolicLink()) {
-                return `@Class folder "${normalizedRoot}" contains a symbolic link "${entry.name}" and cannot be safely deleted.`
+                return { reasonCode: 'symbolic_link', reason: `@Class folder "${normalizedRoot}" contains a symbolic link "${entry.name}" and cannot be safely deleted.` }
             }
             const childPath = joinNormalizedPath(dirFsPath, entry.name)
             if (entry.isDirectory()) {
@@ -481,10 +482,10 @@ async function inspectClassFolderForDeletion (
                 emptyDirs.push({ fsPath: childPath, depth: depth + 1 })
             } else if (entry.isFile()) {
                 if (compareKey(normalizeFileSystemPath(childPath)) !== classdefKey) {
-                    return `Cannot delete @Class folder "${path.basename(normalizedRoot)}" because it still contains "${path.relative(normalizedRoot, childPath)}".`
+                    return { reason: `Cannot delete @Class folder "${path.basename(normalizedRoot)}" because it still contains "${path.relative(normalizedRoot, childPath)}".` }
                 }
             } else {
-                return `@Class folder "${normalizedRoot}" contains non-regular entry "${entry.name}" and cannot be safely deleted.`
+                return { reason: `@Class folder "${normalizedRoot}" contains non-regular entry "${entry.name}" and cannot be safely deleted.` }
             }
         }
         return null
@@ -492,7 +493,7 @@ async function inspectClassFolderForDeletion (
 
     const err = await walk(normalizedRoot, 0)
     if (err != null) {
-        return { ok: false, reason: err, emptySubdirUris: [] }
+        return { ok: false, ...err, emptySubdirUris: [] }
     }
 
     // Deepest-first order so child directories are always deleted before parent directories
@@ -616,13 +617,13 @@ export default class SafeDeleteProvider {
 
         if (target.kind === 'local_file' && target.localSubtype !== 'local_function' && target.localSubtype !== 'nested_function') {
             return {
-                ...refuse('unsupported', `Deleting ${target.localSubtype} variables is not supported by safe_delete_symbol.`, refResult),
+                ...refuse('unsupported', 'variable_delete', `Deleting ${target.localSubtype} variables is not supported by safe_delete_symbol.`, refResult),
                 blockingReferences: blockingRefs
             }
         }
 
         if (refResult.status === 'partial') {
-            return { ...refuse('partial', partialReferenceReason(refResult), refResult), blockingReferences: blockingRefs }
+            return { ...refuse('partial', 'references_incomplete', partialReferenceReason(refResult), refResult), blockingReferences: blockingRefs }
         }
 
         const guard = evaluateMatlabContractGuards({
@@ -635,13 +636,13 @@ export default class SafeDeleteProvider {
         })
         if (guard.blocked) {
             return {
-                ...refuse(guard.status ?? 'unsupported', guard.reason ?? 'Symbol is protected by a MATLAB implicit contract.'),
+                ...refuse(guard.status, guard.reasonCode, guard.reason),
                 blockingReferences: blockingRefs
             }
         }
         if (blockingRefs.length > 0) {
             return {
-                ...refuse('rejected', `Cannot safely delete symbol because ${blockingRefs.length} active reference(s) remain.`),
+                ...refuse('rejected', 'blocking_references', `Cannot safely delete symbol because ${blockingRefs.length} active reference(s) remain.`),
                 blockingReferences: blockingRefs
             }
         }
@@ -654,7 +655,7 @@ export default class SafeDeleteProvider {
             hierarchy
         )
         if (!editOutcome.ok) {
-            return { ...refuse(editOutcome.status, editOutcome.reason), blockingReferences: [] }
+            return { ...refuse(editOutcome.status, editOutcome.reasonCode ?? 'unsupported_layout', editOutcome.reason), blockingReferences: [] }
         }
         return {
             outcome: 'draft',
@@ -678,7 +679,12 @@ export default class SafeDeleteProvider {
             readonly summary: string
             readonly expectedClassFolderTrees?: readonly ExpectedClassFolderTree[]
         }
-        | { readonly ok: false, readonly status: 'partial' | 'unsupported', readonly reason: string }
+        | {
+            readonly ok: false
+            readonly status: 'partial' | 'unsupported'
+            readonly reason: string
+            readonly reasonCode?: 'symbolic_link' | 'local_helpers'
+        }
         > {
         const workspaceRootUris = this.deps.workspaceIndexer.getWorkspaceFolderUris().map(u => toCanonicalFileUri(u))
 
@@ -712,6 +718,7 @@ export default class SafeDeleteProvider {
                 return {
                     ok: false,
                     status: 'unsupported',
+                    reasonCode: 'local_helpers',
                     reason: `Cannot delete primary function "${target.qualifiedName}" because the file also defines ${codeInfo.globalScopeInfo.functionScopes.size - 1} local helper function(s).`
                 }
             }
@@ -721,7 +728,7 @@ export default class SafeDeleteProvider {
             }
             const pathCheck = await validateDeletePathNotSymlinkAndContained(defFsPath, workspaceRootUris, 'file')
             if (!pathCheck.ok) {
-                return { ok: false, status: 'unsupported', reason: pathCheck.reason }
+                return { ok: false, status: 'unsupported', reason: pathCheck.reason, reasonCode: pathCheck.reasonCode }
             }
             const deleteOp: DeleteFile = {
                 kind: 'delete',
@@ -763,6 +770,7 @@ export default class SafeDeleteProvider {
                 return {
                     ok: false,
                     status: 'unsupported',
+                    reasonCode: 'local_helpers',
                     reason: `Cannot delete class "${target.qualifiedName}" because the file also contains ${codeInfo.globalScopeInfo.functionScopes.size} trailing local function(s) outside classdef.`
                 }
             }
@@ -776,7 +784,7 @@ export default class SafeDeleteProvider {
                 }
                 const pathCheck = await validateDeletePathNotSymlinkAndContained(defFsPath, workspaceRootUris, 'file')
                 if (!pathCheck.ok) {
-                    return { ok: false, status: 'unsupported', reason: pathCheck.reason }
+                    return { ok: false, status: 'unsupported', reason: pathCheck.reason, reasonCode: pathCheck.reasonCode }
                 }
                 const deleteOp: DeleteFile = {
                     kind: 'delete',
@@ -808,6 +816,7 @@ export default class SafeDeleteProvider {
                 return {
                     ok: false,
                     status: 'unsupported',
+                    reasonCode: folderInspection.reasonCode,
                     reason: folderInspection.reason ?? `Cannot safely delete @Class folder "@${target.name}".`
                 }
             }
@@ -1096,7 +1105,7 @@ export default class SafeDeleteProvider {
             }
             const methodPathCheck = await validateDeletePathNotSymlinkAndContained(methodFsPath, workspaceRootUris, 'file')
             if (!methodPathCheck.ok) {
-                return { ok: false, status: 'unsupported', reason: methodPathCheck.reason }
+                return { ok: false, status: 'unsupported', reason: methodPathCheck.reason, reasonCode: methodPathCheck.reasonCode }
             }
 
             const methodFileBase = getFileBasenameWithoutExt(methodUri)
@@ -1117,6 +1126,7 @@ export default class SafeDeleteProvider {
                 return {
                     ok: false,
                     status: 'unsupported',
+                    reasonCode: 'local_helpers',
                     reason: `Cannot delete external method file "${path.basename(tryGetNormalizedFsPath(methodUri) ?? methodUri)}" because it also defines ${methodCodeInfo.globalScopeInfo.functionScopes.size - 1} local helper function(s).`
                 }
             }

@@ -643,17 +643,17 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             const tooLong = 'a'.repeat(64)
             const lenRes = await h.planRename(uri, [0, 14], tooLong)
             assertRefused(lenRes, 'rejected')
-            assert.match(lenRes.reason ?? '', /namelengthmax/i)
+            assert.strictEqual(lenRes.reasonCode, 'name_too_long')
 
             // Dynamic MVM iskeyword
             const kwRes = await h.planRename(uri, [0, 14], 'parfor')
             assertRefused(kwRes, 'rejected')
-            assert.match(kwRes.reason ?? '', /keyword/i)
+            assert.strictEqual(kwRes.reasonCode, 'reserved_keyword')
 
             // Context-sensitive keyword
             const ctxKwRes = await h.planRename(uri, [0, 14], 'arguments')
             assertRefused(ctxKwRes, 'rejected')
-            assert.match(ctxKwRes.reason ?? '', /context-sensitive/i)
+            assert.strictEqual(ctxKwRes.reasonCode, 'context_keyword')
 
             // Apply the identifier limit from the same release that supplied import semantics.
             const release = h.envInfo.value
@@ -667,7 +667,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             })
             const tooLongForRelease = await h.planRename(uri, 'foo', 'validName')
             assertRefused(tooLongForRelease, 'rejected')
-            assert.match(tooLongForRelease.reason ?? '', /namelengthmax/i)
+            assert.strictEqual(tooLongForRelease.reasonCode, 'name_too_long')
         } finally {
             await h.cleanup()
         }
@@ -1022,7 +1022,12 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }))
             const dynReject = await h.planRename(fnUri, [0, 14], 'cleanRenamedFn')
             assertRefused(dynReject, 'rejected')
-            assert.ok(dynReject.collisions.some(c => c.kind === 'string_dispatch_reference'))
+            assert.strictEqual(dynReject.reasonCode, 'rename_collision')
+            assert.strictEqual(dynReject.scan, 'complete')
+            const literal = dynReject.collisions.find(c => c.kind === 'string_dispatch_reference')
+            assert.ok(literal != null)
+            assert.deepStrictEqual(Object.keys(literal).sort(), ['expression', 'kind', 'range', 'uri'])
+            assert.match(literal.expression ?? '', /feval/)
 
             // Static method: `+FooCls/clashStatic.m` namespace precedence AND bidirectional `loadobj` guard
             const clsSrc = [
@@ -1255,18 +1260,20 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             assertRefused(step6, 'rejected')
             assert.ok(step6.collisions.some(c => c.kind === 'step6_private_function_capture'))
 
-            // Step 7 object-method capture (`bareCaller` passes `obj` to `rootFn(obj)`)
+            // Preserve percent signs in the method path before the MATLAB annotation.
+            const methodPath = path.join(h.rootDir, '100%complete', '@Widget', 'objMethod.m')
             h.probeHandler.fn = (req) => ({
                 candidate: req.candidate,
                 contextDir: req.contextDir ?? '',
-                entries: req.candidate === 'objMethod' ? ['C:\\tbx\\@Widget\\objMethod.m  % Widget method'] : [],
+                entries: req.candidate === 'objMethod' ? [`${methodPath}  % Widget method`] : [],
                 isBuiltin: false,
                 existCode: 0,
                 hasLoadedSimulinkModel: false
             })
             const step7 = await h.planRename(rootFnUri, [0, 14], 'objMethod')
             assertRefused(step7, 'rejected')
-            assert.ok(step7.collisions.some(c => c.kind === 'step7_object_function_capture'))
+            const methodCapture = step7.collisions.find(c => c.kind === 'step7_object_function_capture')
+            assert.strictEqual(methodCapture?.relatedUri, toCanonicalFileUri(methodPath))
 
             // Step 8 loaded Simulink model capture
             h.probeHandler.fn = (req) => ({
@@ -2391,10 +2398,10 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
 
             const propHitsExtMethod = await h.planRename(subExtUri, [2, 10], 'extMethod')
             assertRefused(propHitsExtMethod, 'unsupported')
-            assert.match(propHitsExtMethod.reason ?? '', /external base-class method/i)
+            assert.strictEqual(propHitsExtMethod.reasonCode, 'external_base_method')
             const methodHitsExtProp = await h.planRename(subExtUri, [5, 20], 'ExtProp')
             assertRefused(methodHitsExtProp, 'unsupported')
-            assert.match(methodHitsExtProp.reason ?? '', /external base-class property/i)
+            assert.strictEqual(methodHitsExtProp.reasonCode, 'external_base_property')
 
             // 2. Multiple inheritance `ChildMI < ParentA & ParentB`: renaming ParentA.foo (Static) -> bar collides with ParentB.bar!
             const parentASrc = [
@@ -2518,7 +2525,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
 
             const miCollision = await h.planRename(parentAUri, [2, 18], 'bar')
             assertRefused(miCollision, 'unsupported')
-            assert.match(miCollision.reason ?? '', /multiple-inheritance/i)
+            assert.strictEqual(miCollision.reasonCode, 'multiple_inheritance_collision')
 
             // 3. Strictly-private base method `ParentA.privA` renamed to `childOwn` (independent subclass method) is LEGAL!
             const privRenameOk = await h.planRename(parentAUri, [7, 19], 'childOwn')
@@ -4747,7 +4754,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             await h.openDoc(outerGlobalFUri)
             const r19aGlobalUsageRes = await h.planRename(outerGlobalFUri, [5, 12], 'g')
             assertRefused(r19aGlobalUsageRes, 'unsupported')
-            assert.match(r19aGlobalUsageRes.reason ?? '', /global variable/i)
+            assert.strictEqual(r19aGlobalUsageRes.reasonCode, 'global_variable')
             await h.closeDoc(outerGlobalFUri)
             h.fileInfoIndex.deleteFile(outerGlobalFUri)
             h.eligibleFileKeys.delete(canonicalFileKey(outerGlobalFUri))

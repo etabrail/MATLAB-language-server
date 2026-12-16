@@ -44,10 +44,49 @@ import {
 } from '../utils/CanonicalUriUtils'
 import { isPositionWithinRange } from '../utils/PositionUtils'
 
+export type RenameCollisionKind =
+    | 'accessor_collision'
+    | 'builtin_shadowing'
+    | 'class_member_collision'
+    | 'constructor_name_collision'
+    | 'destination_exists'
+    | 'filesystem_shadowing'
+    | 'import_collision'
+    | 'local_function_collision'
+    | 'local_scope_collision'
+    | 'namespace_or_path_shadowing'
+    | 'namespace_precedence_shadowing'
+    | 'nested_function_collision'
+    | 'path_shadowing'
+    | 'pre_r2026a_class_precedence'
+    | 'primary_function_collision'
+    | 'run_script_reference'
+    | 'shadows_bare_reference'
+    | 'simulink_model_shadowing'
+    | 'step1_variable_capture'
+    | 'step2_exact_import_capture'
+    | 'step2_exact_import_conflict'
+    | 'step2_exact_import_nested_fn_conflict'
+    | 'step2_exact_import_variable_conflict'
+    | 'step2_import_hijack'
+    | 'step3_nested_function_capture'
+    | 'step4_local_function_capture'
+    | 'step5_wildcard_import_capture'
+    | 'step5_wildcard_reverse_capture'
+    | 'step6_private_function_capture'
+    | 'step7_object_function_capture'
+    | 'step8_simulink_model_capture'
+    | 'step9_current_folder_capture'
+    | 'step10_builtin_capture'
+    | 'step10_path_capture'
+    | 'string_dispatch_reference'
+
 export interface RenameCollisionInfo {
     readonly uri: string
     readonly range?: Range
-    readonly kind: string
+    readonly kind: RenameCollisionKind
+    readonly expression?: string
+    readonly relatedUri?: string
     readonly message: string
 }
 
@@ -81,6 +120,7 @@ export type RenameValidationOutcome =
     | {
         readonly ok: false
         readonly status: 'rejected' | 'partial' | 'unsupported'
+        readonly reasonCode?: 'same_name' | 'invalid_identifier' | 'name_too_long' | 'reserved_keyword' | 'context_keyword' | 'symbolic_link'
         readonly reason: string
         readonly collisions?: RenameCollisionInfo[]
     }
@@ -294,7 +334,7 @@ function parseWhichEntry (raw: string): {
         }
     }
     const isBuiltin = /^built-in\s*\(/i.test(trimmed) || /\bis a built-in\b/i.test(trimmed)
-    const commentIdx = trimmed.indexOf('%')
+    const commentIdx = trimmed.search(/\s%\s/)
     const annotationPart = commentIdx >= 0 ? trimmed.slice(commentIdx) : ''
     const methodMatch = /%\s*([A-Za-z][A-Za-z0-9_.]*)\s+(static\s+)?method\b/i.exec(annotationPart)
     const isMethod = methodMatch != null
@@ -334,6 +374,15 @@ function parseWhichEntry (raw: string): {
         fsPath,
         methodClassName: methodMatch != null ? methodMatch[1] : null
     }
+}
+
+type CollisionLocation = Pick<RenameCollisionInfo, 'relatedUri'>
+
+function probeLocation (entry: ReturnType<typeof parseWhichEntry>): CollisionLocation {
+    if (entry.isBuiltin || entry.fsPath == null || !path.isAbsolute(entry.fsPath)) {
+        return {}
+    }
+    return { relatedUri: toCanonicalFileUri(entry.fsPath) }
 }
 
 function isSamePathOrDescendant (candidatePath: string, rootPath: string): boolean {
@@ -741,6 +790,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         return {
             ok: false,
             status: 'rejected',
+            reasonCode: 'same_name',
             reason: `New name "${newName}" is identical to the current symbol name.`
         }
     }
@@ -749,6 +799,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         return {
             ok: false,
             status: 'rejected',
+            reasonCode: 'invalid_identifier',
             reason: `"${newName}" is not a valid MATLAB identifier (must match ^[A-Za-z][A-Za-z0-9_]*$).`
         }
     }
@@ -757,6 +808,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         return {
             ok: false,
             status: 'rejected',
+            reasonCode: 'name_too_long',
             reason: `"${newName}" exceeds MATLAB namelengthmax (${newName.length} > ${envInfo.namelengthmax}).`
         }
     }
@@ -766,6 +818,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         return {
             ok: false,
             status: 'rejected',
+            reasonCode: 'reserved_keyword',
             reason: `"${newName}" is a reserved MATLAB keyword in ${releaseLabel}.`
         }
     }
@@ -774,6 +827,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         return {
             ok: false,
             status: 'rejected',
+            reasonCode: 'context_keyword',
             reason: `"${newName}" is a context-sensitive MATLAB declaration keyword and is rejected to prevent ambiguous parsing.`
         }
     }
@@ -1049,6 +1103,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             return {
                 ok: false,
                 status: 'unsupported',
+                reasonCode: 'symbolic_link',
                 reason: `Refusing to rename symbolic link "${rOp.oldUri}".`
             }
         }
@@ -1129,9 +1184,9 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
 
     // Shared workspace symbol lookup and release-aware ordered wildcard evaluator used across
     // `private_static_method`, `local_class` private methods, and workspace-scoped symbols.
-    const workspaceHasQualifiedSymbol = (qualified: string): boolean => {
+    const workspaceSymbolUri = (qualified: string): string | undefined => {
         if (eligibleWorkspaceKeys == null) {
-            return false
+            return undefined
         }
         for (const wsKey of eligibleWorkspaceKeys) {
             const e = fileInfoIndex.getEntryByCanonicalKey(wsKey)
@@ -1143,12 +1198,12 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             if (clsName != null) {
                 const qCls = pkg.length > 0 ? `${pkg}.${clsName}` : clsName
                 if (qCls === qualified) {
-                    return true
+                    return e.uri
                 }
                 if (qualified.startsWith(`${qCls}.`)) {
                     const member = qualified.slice(qCls.length + 1)
                     if (e.codeInfo.globalScopeInfo.classScope?.functionScopes.has(member) === true) {
-                        return true
+                        return e.uri
                     }
                 }
             }
@@ -1156,12 +1211,39 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 if (fnInfo.isPublic) {
                     const qFn = pkg.length > 0 ? `${pkg}.${fnName}` : fnName
                     if (qFn === qualified) {
-                        return true
+                        return e.uri
                     }
                 }
             }
         }
-        return false
+        return undefined
+    }
+
+    const findWildcardCandidate = (
+        qualified: string,
+        indices: ReadonlyMap<string, number>,
+        probes: readonly SymbolCollisionProbeResult[],
+        excludeSelf?: (fsPath: string | null) => boolean
+    ): CollisionLocation | undefined => {
+        const uri = workspaceSymbolUri(qualified)
+        if (uri != null) {
+            return { relatedUri: uri }
+        }
+        const idx = indices.get(qualified)
+        if (idx == null) {
+            return undefined
+        }
+        const probe = probes[idx]
+        if (probe.isBuiltin || probe.hasLoadedSimulinkModel) {
+            return {}
+        }
+        for (const rawEntry of probe.entries) {
+            const entry = parseWhichEntry(rawEntry)
+            if (!entry.isNotFound && excludeSelf?.(entry.fsPath) !== true) {
+                return probeLocation(entry)
+            }
+        }
+        return undefined
     }
 
     const evaluateOrderedWildcardImportStep = (
@@ -1170,7 +1252,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         callerUri: string,
         callerBaseName: string,
         targetQualifiedOrNull: string | null,
-        isWildcardPresent: (wcQualified: string) => boolean
+        findCandidate: (wcQualified: string) => CollisionLocation | undefined
     ): 'resolved' | 'captured' | 'none' => {
         const scopeImports = ctx.importTable.getScopeImports()
         for (const wPrefix of scopeImports.wildcardPrefixes) {
@@ -1178,10 +1260,12 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             if (targetQualifiedOrNull != null && wcQualified === targetQualifiedOrNull) {
                 return 'resolved'
             }
-            if (isWildcardPresent(wcQualified)) {
+            const candidate = findCandidate(wcQualified)
+            if (candidate != null) {
                 collisions.push({
                     uri: callerUri,
                     range: loc.range,
+                    ...candidate,
                     kind: 'step5_wildcard_import_capture',
                     message: `At ${callerBaseName}:${loc.range.start.line + 1}, wildcard import "${wPrefix}.*" would capture "${newName}" (${envInfo.isR2019bOrLater ? 'Step 5' : 'Step 2'}).`
                 })
@@ -1258,7 +1342,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                         const wcQualified = `${wPrefix}.${newName}`
                         if (
                             wcQualified === skipSelfWildcardQualified ||
-                            workspaceHasQualifiedSymbol(wcQualified) ||
+                            workspaceSymbolUri(wcQualified) != null ||
                             classWildcardProbeIdxByQualified.has(wcQualified)
                         ) {
                             continue
@@ -1292,20 +1376,8 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             classWildcardProbeResults = probed
         }
 
-        const isClassWildcardCandidatePresent = (wcQualified: string): boolean => {
-            if (workspaceHasQualifiedSymbol(wcQualified)) {
-                return true
-            }
-            const idx = classWildcardProbeIdxByQualified.get(wcQualified)
-            if (idx == null) {
-                return false
-            }
-            const pr = classWildcardProbeResults[idx]
-            if (pr.isBuiltin || pr.hasLoadedSimulinkModel) {
-                return true
-            }
-            return pr.entries.some(e => !parseWhichEntry(e).isNotFound)
-        }
+        const findClassWildcard = (qualified: string): CollisionLocation | undefined =>
+            findWildcardCandidate(qualified, classWildcardProbeIdxByQualified, classWildcardProbeResults)
 
         if (target.kind === 'private_static_method') {
             const oldQualifiedStatic = `${target.qualifiedClassName}.${oldName}`
@@ -1329,6 +1401,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                         if (fn?.isPublic === true || cls?.classdefInfo?.declarationNameId.name === newName) {
                             collisions.push({
                                 uri: e.uri,
+                                relatedUri: target.classDefUri,
                                 kind: 'namespace_precedence_shadowing',
                                 message: `Private static method "${postQualifiedStatic}" would be shadowed by namespace member in "${e.uri}".`
                             })
@@ -1434,7 +1507,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     if (targetWcIdx >= 0) {
                         const earlierWildcardWins = snap.wildcardPrefixes
                             .slice(0, targetWcIdx)
-                            .some(earlierPrefix => isClassWildcardCandidatePresent(`${earlierPrefix}.${newName}`))
+                            .some(earlierPrefix => findClassWildcard(`${earlierPrefix}.${newName}`) != null)
                         const shadowedByHigher =
                             ownVars.has(newName) ||
                             postEffExact.has(newName) ||
@@ -1504,7 +1577,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     // Pre-R2019b: ordered wildcard import resolution runs BEFORE nested & local functions!
                     if (!envInfo.isR2019bOrLater) {
                         const wcPre = evaluateOrderedWildcardImportStep(
-                            ctx, loc, cEntry.uri, cBaseName, postQualifiedStatic, isClassWildcardCandidatePresent
+                            ctx, loc, cEntry.uri, cBaseName, postQualifiedStatic, findClassWildcard
                         )
                         if (wcPre === 'resolved' || wcPre === 'captured') {
                             continue
@@ -1530,7 +1603,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     }
                     if (envInfo.isR2019bOrLater) {
                         const wcPost = evaluateOrderedWildcardImportStep(
-                            ctx, loc, cEntry.uri, cBaseName, postQualifiedStatic, isClassWildcardCandidatePresent
+                            ctx, loc, cEntry.uri, cBaseName, postQualifiedStatic, findClassWildcard
                         )
                         if (wcPost === 'resolved' || wcPost === 'captured') {
                             continue
@@ -1545,6 +1618,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                             collisions.push({
                                 uri: loc.uri,
                                 range: loc.range,
+                                relatedUri: toCanonicalFileUri(privHit),
                                 kind: 'step6_private_function_capture',
                                 message: `At ${cBaseName}:${loc.range.start.line + 1}, private helper "${path.basename(privHit)}" would capture "${newName}" (Step 6).`
                             })
@@ -1602,7 +1676,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     }
                     if (!envInfo.isR2019bOrLater) {
                         const wcPre = evaluateOrderedWildcardImportStep(
-                            ctx, loc, cEntry.uri, cBaseName, null, isClassWildcardCandidatePresent
+                            ctx, loc, cEntry.uri, cBaseName, null, findClassWildcard
                         )
                         if (wcPre === 'captured') {
                             continue
@@ -1628,7 +1702,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     }
                     if (envInfo.isR2019bOrLater) {
                         const wcPost = evaluateOrderedWildcardImportStep(
-                            ctx, loc, cEntry.uri, cBaseName, null, isClassWildcardCandidatePresent
+                            ctx, loc, cEntry.uri, cBaseName, null, findClassWildcard
                         )
                         if (wcPost === 'captured') {
                             continue
@@ -1638,6 +1712,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                         collisions.push({
                             uri: loc.uri,
                             range: loc.range,
+                            relatedUri: toCanonicalFileUri(privateDirHit),
                             kind: 'step6_private_function_capture',
                             message: `At ${cBaseName}:${loc.range.start.line + 1}, private function "${path.basename(privateDirHit)}" would capture "${newName}" (Step 6) ahead of object method dispatch (Step 7).`
                         })
@@ -1652,7 +1727,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     }
                     const scopeImports = ctx.importTable.getScopeImports()
                     const shadowedByWildcard = scopeImports.wildcardPrefixes.some(
-                        wPrefix => isClassWildcardCandidatePresent(`${wPrefix}.${newName}`)
+                        wPrefix => findClassWildcard(`${wPrefix}.${newName}`) != null
                     )
                     if (
                         shadowedByWildcard ||
@@ -1769,7 +1844,8 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         return true
     }
 
-    const workspaceClassesWithMethodNewName = new Set<string>()
+    interface DispatchMethod { detail: string, location: CollisionLocation }
+    let firstDispatchClass: DispatchMethod | undefined
     const workspaceClassKeysByQualifiedName = new Map<string, string[]>()
     if (eligibleWorkspaceKeys != null) {
         for (const key of eligibleWorkspaceKeys) {
@@ -1789,8 +1865,11 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 }
                 list.push(key)
             }
-            if (isWorkspaceClassEntryMethodDispatchEligible(key) === true) {
-                workspaceClassesWithMethodNewName.add(clsName ?? key)
+            if (firstDispatchClass == null && isWorkspaceClassEntryMethodDispatchEligible(key) === true) {
+                firstDispatchClass = {
+                    detail: `workspace class method "${clsName ?? key}.${newName}"`,
+                    location: { relatedUri: e.uri }
+                }
             }
         }
     }
@@ -1988,6 +2067,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             if (parsed.isSimulink) {
                 collisions.push({
                     uri: targetDefUri,
+                    ...probeLocation(parsed),
                     kind: 'simulink_model_shadowing',
                     message: `Target name "${label}" collides with Simulink model (${rawEntry}).`
                 })
@@ -1997,6 +2077,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 // Any non-self entry for `Class.newName` or `Sub.newName` (e.g. `+Class/newName.m` namespace precedence!)
                 collisions.push({
                     uri: targetDefUri,
+                    ...probeLocation(parsed),
                     kind: 'namespace_or_path_shadowing',
                     message: `Static method destination "${label}" collides with or is shadowed by "${rawEntry}".`
                 })
@@ -2010,6 +2091,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             if (!envInfo.isR2026aOrLater && isClassConstructorMatch) {
                 collisions.push({
                     uri: targetDefUri,
+                    ...probeLocation(parsed),
                     kind: 'pre_r2026a_class_precedence',
                     message: `Destination "${label}" is shadowed by @Class folder "${rawEntry}" under pre-R2026a MATLAB precedence.`
                 })
@@ -2018,6 +2100,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             if (!parsed.isMethod || isClassConstructorMatch) {
                 collisions.push({
                     uri: targetDefUri,
+                    ...probeLocation(parsed),
                     kind: 'path_shadowing',
                     message: `Destination "${label}" collides with existing MATLAB symbol on path: "${rawEntry}".`
                 })
@@ -2053,6 +2136,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 if ((fn?.isPublic === true) || (cls?.classdefInfo?.declarationNameId.name === newName)) {
                     collisions.push({
                         uri: e.uri,
+                        relatedUri: target.classDefUri,
                         kind: 'namespace_precedence_shadowing',
                         message: `Static method "${e.codeInfo.package}.${newName}" would be shadowed by namespace member in "${e.uri}".`
                     })
@@ -2123,27 +2207,11 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         return hit
     }
 
-    const isWildcardCandidatePresent = (wcQualified: string): boolean => {
-        if (workspaceHasQualifiedSymbol(wcQualified)) {
-            return true
-        }
-        const pIdx = wildcardProbeMap.get(wcQualified)
-        if (pIdx == null) {
-            return false
-        }
-        const pr = probeResults[pIdx]
-        if (pr.isBuiltin || pr.hasLoadedSimulinkModel) {
-            return true
-        }
-        return pr.entries.some(e => {
-            const parsed = parseWhichEntry(e)
-            return !parsed.isNotFound && !isCaseOnlySelfPath(parsed.fsPath)
-        })
-    }
+    const findWorkspaceWildcard = (qualified: string): CollisionLocation | undefined =>
+        findWildcardCandidate(qualified, wildcardProbeMap, probeResults, isCaseOnlySelfPath)
 
     // Helper to exclude static and known strictly-private workspace class methods from MVM Step 7 entries
-    const isWhichEntryDispatchEligibleMethod = (rawEntry: string): boolean => {
-        const p = parseWhichEntry(rawEntry)
+    const isWhichEntryDispatchEligibleMethod = (p: ReturnType<typeof parseWhichEntry>): boolean => {
         if (!p.isMethod || p.isStaticMethod || isCaseOnlySelfPath(p.fsPath)) {
             return false
         }
@@ -2175,6 +2243,20 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             }
         }
         return true
+    }
+
+    const findDispatchMethod = (entries: readonly string[], primitiveOnly: boolean): DispatchMethod | undefined => {
+        for (const raw of entries) {
+            const entry = parseWhichEntry(raw)
+            if (!isWhichEntryDispatchEligibleMethod(entry)) {
+                continue
+            }
+            if (primitiveOnly && !/%\s*(?:double|single|char|string|logical|cell|struct)\s+method\b/i.test(raw)) {
+                continue
+            }
+            return { detail: raw, location: probeLocation(entry) }
+        }
+        return undefined
     }
 
     for (const caller of callerPreps) {
@@ -2314,7 +2396,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             // Pre-R2019b: Wildcard imports outrank nested functions (Step 3) and local functions (Step 4)!
             if (!envInfo.isR2019bOrLater) {
                 const wcPre = evaluateOrderedWildcardImportStep(
-                    ctx, loc, caller.uri, callerBaseName, postRenameQualified, isWildcardCandidatePresent
+                    ctx, loc, caller.uri, callerBaseName, postRenameQualified, findWorkspaceWildcard
                 )
                 if (wcPre === 'resolved' || wcPre === 'captured') {
                     continue
@@ -2347,7 +2429,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             // STEP 5 (R2019b+): Wildcard `import` statements (`import pkg.*`)
             if (envInfo.isR2019bOrLater) {
                 const wcPost = evaluateOrderedWildcardImportStep(
-                    ctx, loc, caller.uri, callerBaseName, postRenameQualified, isWildcardCandidatePresent
+                    ctx, loc, caller.uri, callerBaseName, postRenameQualified, findWorkspaceWildcard
                 )
                 if (wcPost === 'resolved' || wcPost === 'captured') {
                     continue
@@ -2360,6 +2442,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 collisions.push({
                     uri: caller.uri,
                     range: loc.range,
+                    relatedUri: toCanonicalFileUri(privateHit),
                     kind: 'step6_private_function_capture',
                     message: `At ${callerBaseName}:${loc.range.start.line + 1}, private function "${path.basename(privateHit)}" would capture "${newName}" (Step 6).`
                 })
@@ -2371,29 +2454,27 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             const callerProbeIdx = callerDirProbeMap.get(caller.fileKey)
             const callerProbe = callerProbeIdx != null ? probeResults[callerProbeIdx] : undefined
             if (argClass === 'may_pass_object') {
-                const whichMethodHit = callerProbe?.entries.find(e => isWhichEntryDispatchEligibleMethod(e))
-                if (workspaceClassesWithMethodNewName.size > 0 || whichMethodHit != null) {
-                    const detail = whichMethodHit ?? `workspace class method "${Array.from(workspaceClassesWithMethodNewName)[0]}.${newName}"`
+                const method = findDispatchMethod(callerProbe?.entries ?? [], false) ?? firstDispatchClass
+                if (method != null) {
                     collisions.push({
                         uri: caller.uri,
                         range: loc.range,
+                        ...method.location,
                         kind: 'step7_object_function_capture',
-                        message: `At ${callerBaseName}:${loc.range.start.line + 1}, bare call with arguments could dispatch to object method (${detail}) instead of "${postRenameQualified}" (Step 7).`
+                        message: `At ${callerBaseName}:${loc.range.start.line + 1}, bare call with arguments could dispatch to object method (${method.detail}) instead of "${postRenameQualified}" (Step 7).`
                     })
                     continue
                 }
             } else if (argClass === 'primitive_only') {
                 // Primitive literals (double/char/string/logical/cell) can still dispatch to @double/@char/@string/@logical methods
-                const primitiveMethodHit = callerProbe?.entries.find(e =>
-                    isWhichEntryDispatchEligibleMethod(e) &&
-                    /%\s*(?:double|single|char|string|logical|cell|struct)\s+method\b/i.test(e)
-                )
-                if (primitiveMethodHit != null) {
+                const method = findDispatchMethod(callerProbe?.entries ?? [], true)
+                if (method != null) {
                     collisions.push({
                         uri: caller.uri,
                         range: loc.range,
+                        ...method.location,
                         kind: 'step7_object_function_capture',
-                        message: `At ${callerBaseName}:${loc.range.start.line + 1}, bare call with literal arguments could dispatch to primitive method (${primitiveMethodHit}) instead of "${postRenameQualified}" (Step 7).`
+                        message: `At ${callerBaseName}:${loc.range.start.line + 1}, bare call with literal arguments could dispatch to primitive method (${method.detail}) instead of "${postRenameQualified}" (Step 7).`
                     })
                     continue
                 }
@@ -2416,6 +2497,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 collisions.push({
                     uri: caller.uri,
                     range: loc.range,
+                    relatedUri: toCanonicalFileUri(curDirHit),
                     kind: 'step9_current_folder_capture',
                     message: `At ${callerBaseName}:${loc.range.start.line + 1}, same-folder entry "${path.basename(curDirHit)}" would capture "${newName}" (Step 9).`
                 })
@@ -2453,6 +2535,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                         collisions.push({
                             uri: caller.uri,
                             range: loc.range,
+                            ...probeLocation(parsed),
                             kind: 'pre_r2026a_class_precedence',
                             message: `At ${callerBaseName}:${loc.range.start.line + 1}, @Class folder "${rawEntry}" would capture "${newName}" under pre-R2026a precedence (Step 10).`
                         })
@@ -2462,6 +2545,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                         collisions.push({
                             uri: caller.uri,
                             range: loc.range,
+                            ...probeLocation(parsed),
                             kind: 'step10_path_capture',
                             message: `At ${callerBaseName}:${loc.range.start.line + 1}, MATLAB path entry "${rawEntry}" would capture "${newName}" (Step 10).`
                         })
@@ -2487,7 +2571,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             }
             const earlierWildcardWins = snap.wildcardPrefixes
                 .slice(0, targetWcIdx)
-                .some(earlierPrefix => isWildcardCandidatePresent(`${earlierPrefix}.${newName}`))
+                .some(earlierPrefix => findWorkspaceWildcard(`${earlierPrefix}.${newName}`) != null)
             // Check if higher precedence steps (or an earlier winning wildcard import) already shadow `newName` in this scope.
             // Uses own/shared scope variables (NOT unshared outer variables!) so nested `newName()`
             // calls with `import pkg.*` are never skipped; pre-R2019b wildcards outrank nested/local fns.

@@ -17,9 +17,9 @@ import type { StructShapeSiteMode } from '../../indexing/FieldPathEngine'
 import type { SymbolMatchMode, SymbolQueryParams, SymbolQueryScope, SymbolSelector } from '../../indexing/MatlabSymbolCatalog'
 import { SymbolPathSegment } from '../../indexing/MatlabSymbolTree'
 import {
+    ReferenceCandidateDiagnostic,
     ReferenceMatchSource,
-    ReferenceSymbolScope,
-    UnresolvedCandidateInfo
+    ReferenceSymbolScope
 } from '../../indexing/CrossFileReferenceEngine'
 import type { ImplementationDiagnostics, ImplementationLimitation } from '../../indexing/ImplementationEngine'
 import { ExternalTarget } from './ExternalTarget'
@@ -298,7 +298,7 @@ interface WorkspaceDiagnostics {
 }
 
 interface ReferenceDiagnostics extends WorkspaceDiagnostics {
-    readonly unresolvedCandidates: readonly UnresolvedCandidateInfo[]
+    readonly unresolvedCandidates: readonly ReferenceCandidateDiagnostic[]
 }
 
 export type ReferencesResult = ReferenceDiagnostics & (

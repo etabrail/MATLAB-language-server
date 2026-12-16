@@ -45,6 +45,7 @@ import { ConsistencyInvalidatedError } from '../../indexing/MatlabNavigationSess
 import {
     analyzeMutation,
     MutationAnalysis,
+    MutationReasonCode,
     refuse,
     RefusalCode,
     RenameDraft,
@@ -93,8 +94,13 @@ export interface RenameCrossFileDependencies {
 const DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS = 60_000
 const MAX_SNAPSHOT_ATTEMPTS = 2
 
-function rejectRename (code: RefusalCode, reason: string, collisions: readonly RenameCollisionInfo[] = []): RenameRefusal {
-    return { ...refuse(code, reason), collisions }
+function rejectRename (
+    code: RefusalCode,
+    reasonCode: MutationReasonCode,
+    reason: string,
+    collisions: readonly RenameCollisionInfo[] = []
+): RenameRefusal {
+    return { ...refuse(code, reasonCode, reason), collisions }
 }
 
 function getSourceIndexForEntry (
@@ -160,7 +166,7 @@ async function validateRenamePathNotSymlinkAndContained (
     targetFsPath: string,
     workspaceRootUris: readonly string[],
     expectedKind: 'file' | 'directory'
-): Promise<{ ok: true } | { ok: false, reason: string }> {
+): Promise<{ ok: true } | { ok: false, reason: string, reasonCode?: 'symbolic_link' }> {
     const normalizedTarget = normalizeFileSystemPath(targetFsPath)
     let lstat
     try {
@@ -169,7 +175,7 @@ async function validateRenamePathNotSymlinkAndContained (
         return { ok: false, reason: `Cannot inspect rename source "${normalizedTarget}": ${String(err)}` }
     }
     if (lstat.isSymbolicLink()) {
-        return { ok: false, reason: `Cannot safely rename symbolic link "${normalizedTarget}".` }
+        return { ok: false, reasonCode: 'symbolic_link', reason: `Cannot safely rename symbolic link "${normalizedTarget}".` }
     }
     if (expectedKind === 'directory' && !lstat.isDirectory()) {
         return { ok: false, reason: `Expected directory at "${normalizedTarget}", found non-directory.` }
@@ -502,25 +508,26 @@ class RenameSymbolProvider {
         const collisions: RenameCollisionInfo[] = (attempt.nonIdentifierMatches ?? []).map(m => ({
             uri: m.location.uri,
             range: m.location.range,
+            expression: m.expression,
             kind: m.source === 'string_dispatch' ? 'string_dispatch_reference' : 'run_script_reference',
             message: m.source === 'string_dispatch'
                 ? `Literal string-dispatch reference (${m.expression}) cannot be safely renamed automatically.`
                 : `Resolved script execution (${m.expression}) references this file by path and cannot be safely renamed automatically.`
         }))
         if (refResult.status === 'partial') {
-            return { ...refuse('partial', partialReferenceReason(refResult), refResult), collisions }
+            return { ...refuse('partial', 'references_incomplete', partialReferenceReason(refResult), refResult), collisions }
         }
         if (collisions.length > 0) {
-            return rejectRename('rejected', collisions[0].message, collisions)
+            return rejectRename('rejected', 'rename_collision', collisions[0].message, collisions)
         }
 
         const oldName = extractTargetOldName(target)
         if (oldName == null) {
-            return rejectRename('unsupported', 'Could not determine the current identifier name for the selected symbol.')
+            return rejectRename('unsupported', 'unsupported_target', 'Could not determine the current identifier name for the selected symbol.')
         }
 
         if (newName === oldName) {
-            return rejectRename('rejected', `New name "${newName}" is identical to the current symbol name.`)
+            return rejectRename('rejected', 'same_name', `New name "${newName}" is identical to the current symbol name.`)
         }
 
         // Evaluate shared bidirectional MatlabContractGuards (oldName & newName)
@@ -534,10 +541,7 @@ class RenameSymbolProvider {
             hierarchy
         })
         if (guard.blocked) {
-            return rejectRename(
-                guard.status ?? 'unsupported',
-                guard.reason ?? 'Symbol rename is blocked by a MATLAB implicit contract.'
-            )
+            return rejectRename(guard.status, guard.reasonCode, guard.reason)
         }
 
         // Validate layout, physical file/@Class names, containment, accessor suffixes, & planned RenameFile ops
@@ -550,7 +554,7 @@ class RenameSymbolProvider {
         )
         analysis.checkCurrent()
         if (!layoutOutcome.ok) {
-            return rejectRename(layoutOutcome.status, layoutOutcome.reason)
+            return rejectRename(layoutOutcome.status, layoutOutcome.reasonCode ?? 'unsupported_layout', layoutOutcome.reason)
         }
 
         // Combine, deduplicate, and verify EVERY edited location's source text verbatim against `oldName`
@@ -571,12 +575,12 @@ class RenameSymbolProvider {
         }
 
         if (dedupLocations.length === 0) {
-            return rejectRename('unsupported', `No editable occurrences found for symbol "${oldName}".`)
+            return rejectRename('unsupported', 'no_occurrences', `No editable occurrences found for symbol "${oldName}".`)
         }
 
         const editsBuild = this.buildVerifiedTextDocumentEdits(dedupLocations, oldName, newName, documentManager)
         if (!editsBuild.ok) {
-            return rejectRename(editsBuild.status, editsBuild.reason)
+            return rejectRename(editsBuild.status, 'edit_unverified', editsBuild.reason)
         }
 
         // Run strict pre-rename validator (dynamic MVM namelengthmax/iskeyword, filesystem/sibling
@@ -599,7 +603,9 @@ class RenameSymbolProvider {
             renameEnvProvider: this.crossFileDeps.renameEnvProvider
         })
         if (!validation.ok) {
-            return rejectRename(validation.status, validation.reason, validation.collisions)
+            const reasonCode = validation.reasonCode ??
+                ((validation.collisions?.length ?? 0) > 0 ? 'rename_collision' : 'validation_incomplete')
+            return rejectRename(validation.status, reasonCode, validation.reason, validation.collisions)
         }
 
         // Assemble deterministic `WorkspaceEdit.documentChanges`:
@@ -655,6 +661,7 @@ class RenameSymbolProvider {
             readonly ok: false
             readonly status: RefusalCode
             readonly reason: string
+            readonly reasonCode?: 'symbolic_link'
         }
         > {
         const deps = this.crossFileDeps
@@ -697,7 +704,7 @@ class RenameSymbolProvider {
             }
             const pathCheck = await validateRenamePathNotSymlinkAndContained(defFsPath, workspaceRootUris, 'file')
             if (!pathCheck.ok) {
-                return { ok: false, status: 'unsupported', reason: pathCheck.reason }
+                return { ok: false, status: 'unsupported', reason: pathCheck.reason, reasonCode: pathCheck.reasonCode }
             }
             const newFsPath = joinNormalizedPath(path.dirname(defFsPath), `${newName}.m`)
             return {
@@ -743,7 +750,7 @@ class RenameSymbolProvider {
             }
             const fileCheck = await validateRenamePathNotSymlinkAndContained(defFsPath, workspaceRootUris, 'file')
             if (!fileCheck.ok) {
-                return { ok: false, status: 'unsupported', reason: fileCheck.reason }
+                return { ok: false, status: 'unsupported', reason: fileCheck.reason, reasonCode: fileCheck.reasonCode }
             }
 
             // Ensure any constructor lives inside the classdef file (standard new-style MATLAB classdef)
@@ -793,7 +800,7 @@ class RenameSymbolProvider {
             const classFolderFsPath = path.dirname(defFsPath)
             const folderCheck = await validateRenamePathNotSymlinkAndContained(classFolderFsPath, workspaceRootUris, 'directory')
             if (!folderCheck.ok) {
-                return { ok: false, status: 'unsupported', reason: folderCheck.reason }
+                return { ok: false, status: 'unsupported', reason: folderCheck.reason, reasonCode: folderCheck.reasonCode }
             }
 
             const innerNewFsPath = joinNormalizedPath(classFolderFsPath, `${newName}.m`)
@@ -972,7 +979,7 @@ class RenameSymbolProvider {
             }
             const methodCheck = await validateRenamePathNotSymlinkAndContained(methodFsPath, workspaceRootUris, 'file')
             if (!methodCheck.ok) {
-                return { ok: false, status: 'unsupported', reason: methodCheck.reason }
+                return { ok: false, status: 'unsupported', reason: methodCheck.reason, reasonCode: methodCheck.reasonCode }
             }
 
             const newMethodFsPath = joinNormalizedPath(path.dirname(methodFsPath), `${newName}.m`)

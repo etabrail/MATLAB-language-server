@@ -23,11 +23,46 @@ import { canonicalFileKey, normalizeMatlabSourceText, tryGetNormalizedFsPath } f
 
 export type ContractGuardOperation = 'delete' | 'rename'
 
-export interface ContractGuardResult {
-    readonly blocked: boolean
-    readonly status?: 'unsupported' | 'partial'
-    readonly reason?: string
-    readonly rule?: string
+export type ContractReasonCode =
+    | 'abstract_member'
+    | 'abstract_superclass_contract'
+    | 'class_based_unit_test_class'
+    | 'class_based_unit_test_method'
+    | 'class_based_unit_test_property'
+    | 'class_has_subclasses'
+    | 'constructor_only_delete'
+    | 'external_base_method'
+    | 'external_base_property'
+    | 'function_based_unit_test'
+    | 'function_based_unit_test_hook'
+    | 'hierarchy_cycle'
+    | 'matlab_special_method'
+    | 'missing_class_hierarchy'
+    | 'missing_external_metadata'
+    | 'missing_workspace_class_node'
+    | 'multiple_inheritance_collision'
+    | 'overridden_in_subclass'
+    | 'overrides_superclass_method'
+    | 'property_accessor'
+    | 'subclass_member_collision'
+    | 'superclass_member_collision'
+    | 'unknown_hierarchy_legality'
+    | 'unknown_method_attributes'
+    | 'unknown_override_legality'
+    | 'unknown_property_attributes'
+    | 'unknown_superclass_method_attributes'
+    | 'unknown_superclass_property_attributes'
+    | 'unknown_test_method_attribute'
+    | 'unknown_test_property_attribute'
+    | 'unresolved_function_test_dispatch'
+    | 'unresolved_superclass'
+    | 'unsupported_target'
+
+export type ContractGuardResult = { readonly blocked: false } | {
+    readonly blocked: true
+    readonly status: 'unsupported' | 'partial'
+    readonly reasonCode: ContractReasonCode
+    readonly reason: string
 }
 
 export interface ContractGuardInput {
@@ -154,10 +189,10 @@ export const MATLAB_SPECIAL_METHOD_NAMES: ReadonlySet<string> = new Set([
 
 function block (
     status: 'unsupported' | 'partial',
-    rule: string,
+    reasonCode: ContractReasonCode,
     reason: string
 ): ContractGuardResult {
-    return { blocked: true, status, rule, reason }
+    return { blocked: true, status, reasonCode, reason }
 }
 
 function getSourceIndexForGuard (
@@ -759,14 +794,14 @@ function evaluateMethodGuards (
             if (meta.methods.some(m => m.name === checkName && !isExternalMethodStrictlyPrivate(m))) {
                 return block(
                     'unsupported',
-                    'external_base_contract',
+                    'external_base_method',
                     `Method "${checkName}" overlaps with external base-class method "${extAnc.qualifiedName}.${checkName}".`
                 )
             }
             if (meta.properties.some(p => p.name === checkName && !isExternalPropertyStrictlyPrivate(p))) {
                 return block(
                     'unsupported',
-                    'external_base_contract',
+                    'external_base_property',
                     `Method "${checkName}" collides with external base-class property "${extAnc.qualifiedName}.${checkName}".`
                 )
             }
@@ -1064,14 +1099,14 @@ function evaluatePropertyGuards (
             if (meta.properties.some(p => p.name === checkName && !isExternalPropertyStrictlyPrivate(p))) {
                 return block(
                     'unsupported',
-                    'external_base_contract',
+                    'external_base_property',
                     `Property "${checkName}" overlaps with external base-class property "${extAnc.qualifiedName}.${checkName}".`
                 )
             }
             if (meta.methods.some(m => m.name === checkName && !isExternalMethodStrictlyPrivate(m))) {
                 return block(
                     'unsupported',
-                    'external_base_contract',
+                    'external_base_method',
                     `Property "${checkName}" collides with external base-class method "${extAnc.qualifiedName}.${checkName}".`
                 )
             }

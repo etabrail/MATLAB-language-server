@@ -27,8 +27,8 @@ import FileInfoIndex, {
 import {
     CrossFileReferencesDependencies,
     findOpenDocumentByUri,
-    runSingleCrossFileReferencesAttempt,
-    UnresolvedCandidateInfo
+    referenceCandidateDiagnostic,
+    runSingleCrossFileReferencesAttempt
 } from './CrossFileReferenceEngine'
 import {
     captureWorkspaceAnalysisSnapshot,
@@ -1239,7 +1239,6 @@ export default class MatlabNavigationSession {
         const { result: analysis, targetDeclarations, allMatchedSites } = attemptOutcome
         const failedFilesSet = new Set<string>((analysis.failedFiles ?? []).map(u => toCanonicalFileUri(u)))
         const skippedFilesSet = new Set<string>((analysis.skippedFiles ?? []).map(u => toCanonicalFileUri(u)))
-        const unresolvedCandidates: UnresolvedCandidateInfo[] = [...(analysis.unresolvedCandidates ?? [])]
 
         // Pin each retained file once, including sites supplied through URI aliases.
         const groups = new Map<string, {
@@ -1304,7 +1303,7 @@ export default class MatlabNavigationSession {
             files,
             failedFiles,
             skippedFiles,
-            unresolvedCandidates
+            unresolvedCandidates: (analysis.unresolvedCandidates ?? []).map(referenceCandidateDiagnostic)
         }
     }
 

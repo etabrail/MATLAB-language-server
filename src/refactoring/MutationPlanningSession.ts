@@ -21,14 +21,32 @@ import {
     refuse,
     Refusal,
     RenameDraft,
-    RenameRefusal,
+    RenameRefusal as InternalRenameRefusal,
     SafeDeleteDraft,
-    SafeDeleteRefusal
+    SafeDeleteRefusal as InternalSafeDeleteRefusal
 } from './MutationAnalysis'
 import type MutationPlanManager from './MutationPlanManager'
 import type { MutationPlanToken, PreparedMutationPlan } from './MutationPlanManager'
 
-export type { RenameRefusal, SafeDeleteRefusal }
+type ScanStatus = 'not_run' | 'partial' | 'complete'
+
+interface MutationRefusal {
+    readonly outcome: 'refused'
+    readonly code: Refusal['code']
+    readonly reasonCode: Refusal['reasonCode']
+    readonly scan: ScanStatus
+    readonly failedFiles: readonly string[]
+    readonly skippedFiles: readonly string[]
+    readonly unresolvedCandidates: ReadonlyArray<Pick<Refusal['unresolvedCandidates'][number], 'uri' | 'range' | 'expression' | 'cause'>>
+}
+
+export interface RenameRefusal extends MutationRefusal {
+    readonly collisions: ReadonlyArray<Pick<InternalRenameRefusal['collisions'][number], 'uri' | 'range' | 'kind' | 'expression' | 'relatedUri'>>
+}
+
+export interface SafeDeleteRefusal extends MutationRefusal {
+    readonly blockingReferences: InternalSafeDeleteRefusal['blockingReferences']
+}
 
 export interface PublishedMutation {
     readonly outcome: 'planned'
@@ -44,10 +62,42 @@ type StagedResult = RenameRefusal | SafeDeleteRefusal | {
     readonly plan: PreparedMutationPlan
 }
 
-function refuseOperation (params: PlanMutationParams, failure: Refusal): RenameRefusal | SafeDeleteRefusal {
-    return params.operation === 'rename'
+// Project only structured evidence. Standard LSP error text can include other files.
+function encodeRefusal (
+    failure: InternalRenameRefusal | InternalSafeDeleteRefusal,
+    scan: ScanStatus
+): RenameRefusal | SafeDeleteRefusal {
+    const result: MutationRefusal = {
+        outcome: 'refused',
+        code: failure.code,
+        reasonCode: failure.reasonCode,
+        scan,
+        failedFiles: failure.failedFiles,
+        skippedFiles: failure.skippedFiles,
+        unresolvedCandidates: failure.unresolvedCandidates.map(({ uri, range, expression, cause }) =>
+            ({ uri, range, expression, cause }))
+    }
+    if ('blockingReferences' in failure) {
+        return { ...result, blockingReferences: failure.blockingReferences.map(({ uri, range }) => ({ uri, range })) }
+    }
+    const collisions = failure.collisions.map(({ uri, range, kind, expression, relatedUri }) => ({
+        uri,
+        kind,
+        ...(range != null ? { range } : {}),
+        ...(expression != null ? { expression } : {}),
+        ...(relatedUri != null ? { relatedUri } : {})
+    }))
+    return { ...result, collisions }
+}
+
+function refuseOperation (
+    params: PlanMutationParams,
+    failure: Refusal,
+    scan: ScanStatus
+): RenameRefusal | SafeDeleteRefusal {
+    return encodeRefusal(params.operation === 'rename'
         ? { ...failure, collisions: [] }
-        : { ...failure, blockingReferences: [] }
+        : { ...failure, blockingReferences: [] }, scan)
 }
 
 /** Bind one selection across retries. Only the final successful attempt can publish a token. */
@@ -87,7 +137,8 @@ export default class MutationPlanningSession {
         const lifecycle = this.deps.matlabLifecycleManager
         if (lifecycle.getEstablishedSessionRevision?.() === null) {
             if (await lifecycle.getMatlabConnection(true) == null) {
-                return refuseOperation(params, refuse('unsupported', 'MATLAB connection is required for mutation planning.'))
+                return refuseOperation(params,
+                    refuse('unsupported', 'matlab_unavailable', 'MATLAB connection is required for mutation planning.'), 'not_run')
             }
             guard.beginSession()
         }
@@ -117,13 +168,13 @@ export default class MutationPlanningSession {
                 }
             }
         })
-        if (analysis.outcome === 'refused') return refuseOperation(params, analysis)
+        if (analysis.outcome === 'refused') return refuseOperation(params, analysis, 'not_run')
         const draft = params.operation === 'rename'
             ? await this.rename.planRename(analysis, params.newName)
             : await this.safeDelete.planSafeDelete(analysis)
         if (draft.outcome === 'refused') {
             guard.onValidate(analysis.checkCurrent)
-            return draft
+            return encodeRefusal(draft, analysis.attempt.result.status)
         }
         analysis.checkCurrent()
         if ((draft.workspaceEdit.documentChanges?.length ?? 0) === 0) {
@@ -140,7 +191,8 @@ export default class MutationPlanningSession {
         })
         if (plan == null) {
             guard.onValidate(analysis.checkCurrent)
-            return refuseOperation(params, refuse('partial', 'Could not verify the files required by the mutation plan.'))
+            return refuseOperation(params,
+                refuse('partial', 'plan_unverified', 'Could not verify the files required by the mutation plan.'), analysis.attempt.result.status)
         }
         return { outcome: 'prepared', draft, plan }
     }

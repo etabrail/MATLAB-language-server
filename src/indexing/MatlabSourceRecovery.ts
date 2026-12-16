@@ -1270,6 +1270,7 @@ export type ScopeImportEvent =
         readonly kind: 'ambiguous'
         readonly position: Position
         readonly reason: string
+        readonly specialForm?: 'conditional_import' | 'clear_import'
         readonly isInherited?: boolean
         /**
          * When set, this ambiguity applies specifically to references starting with `alias`
@@ -1991,6 +1992,7 @@ export function parseScopeImports (
             if (inConditional) {
                 events.push({
                     kind: 'ambiguous',
+                    specialForm: 'conditional_import',
                     position: ref.range.start,
                     reason: 'Conditional or loop-scoped import statement cannot be statically verified as complete.'
                 })
@@ -2075,6 +2077,7 @@ export function parseScopeImports (
         if (inConditional) {
             events.push({
                 kind: 'ambiguous',
+                specialForm: 'conditional_import',
                 position: ref.range.start,
                 reason: 'Conditional or loop-scoped import statement cannot be statically verified as complete.'
             })
@@ -2141,6 +2144,7 @@ export function parseScopeImports (
             if (closeOffset < 0) {
                 events.push({
                     kind: 'ambiguous',
+                    specialForm: 'clear_import',
                     position: ref.range.start,
                     reason: 'Unbalanced functional clear(...) cannot be statically verified.'
                 })
@@ -2158,12 +2162,14 @@ export function parseScopeImports (
             if (hasNonLiteral) {
                 events.push({
                     kind: 'ambiguous',
+                    specialForm: 'clear_import',
                     position: ref.range.start,
                     reason: 'Dynamic functional clear(...) cannot be statically verified.'
                 })
             } else if (hasImportLiteral) {
                 events.push({
                     kind: 'ambiguous',
+                    specialForm: 'clear_import',
                     position: ref.range.start,
                     reason: 'clear("import") inside a function or script is invalid/unsupported under MATLAB import scoping rules.'
                 })
@@ -2174,6 +2180,7 @@ export function parseScopeImports (
         if (parsed.unterminatedContinuation) {
             events.push({
                 kind: 'ambiguous',
+                specialForm: 'clear_import',
                 position: ref.range.start,
                 reason: 'Unterminated continuation in clear statement cannot be statically verified.'
             })
@@ -2188,6 +2195,7 @@ export function parseScopeImports (
         if (normalizedTokens.includes('import')) {
             events.push({
                 kind: 'ambiguous',
+                specialForm: 'clear_import',
                 position: ref.range.start,
                 reason: 'clear import inside a function or script is invalid/unsupported under MATLAB import scoping rules.'
             })

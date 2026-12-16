@@ -94,11 +94,19 @@ import {
 export type ReferenceCompletenessStatus = 'complete' | 'partial' | 'unsupported'
 export type ReferenceSymbolScope = 'file' | 'class' | 'workspace'
 
-export interface UnresolvedCandidateInfo {
+export interface ReferenceCandidateDiagnostic {
     readonly uri: string
     readonly range: Range
     readonly expression: string
     readonly reason: string
+}
+
+export interface UnresolvedCandidateInfo extends ReferenceCandidateDiagnostic {
+    readonly cause: 'conditional_import' | 'dynamic_dispatch' | 'inheritance' | 'unverified_reference' | 'ambiguous_reference' | 'script_execution'
+}
+
+export function referenceCandidateDiagnostic ({ uri, range, expression, reason }: UnresolvedCandidateInfo): ReferenceCandidateDiagnostic {
+    return { uri, range, expression, reason }
 }
 
 export interface ReferencesWithStatusResult {
@@ -107,11 +115,12 @@ export interface ReferencesWithStatusResult {
     readonly reason?: string
     readonly failedFiles?: string[]
     readonly skippedFiles?: string[]
-    readonly unresolvedCandidates?: UnresolvedCandidateInfo[]
+    readonly unresolvedCandidates?: ReferenceCandidateDiagnostic[]
     readonly symbolScope: ReferenceSymbolScope
 }
 
 interface ReferenceAnalysisResult extends ReferencesWithStatusResult {
+    readonly unresolvedCandidates?: UnresolvedCandidateInfo[]
     readonly status: 'complete' | 'partial'
     readonly discoveryError?: string
 }
@@ -1452,6 +1461,7 @@ function collectAmbiguousLocalFunctionCandidates (
             const binding = findLocalFunctionOrMethodBinding(fnName, ref.firstArgIdName, ctx, codeInfo, inheritNestedImports)
             if (binding?.kind === 'ambiguous_import') {
                 unresolved.push({
+                    cause: 'ambiguous_reference',
                     uri: codeInfo.uri,
                     range: ref.components[0].range,
                     expression: fnName,
@@ -3516,6 +3526,7 @@ function computeStaticInheritanceContext (
             const baseAttrs = getWorkspaceMethodAttributes(baseNode, baseMethod)
             if (baseAttrs.accessLevel === 'unknown') {
                 hierarchyIssues.push({
+                    cause: 'inheritance',
                     uri: target.classDefUri,
                     range: baseDeclRange,
                     expression: `${target.qualifiedClassName}.${target.memberName}`,
@@ -3529,6 +3540,7 @@ function computeStaticInheritanceContext (
     const reachableKeys = new Set<string>(subRes.subclasses.map(s => s.canonicalKey))
     if (subRes.cycles.length > 0) {
         hierarchyIssues.push({
+            cause: 'inheritance',
             uri: target.classDefUri,
             range: baseDeclRange,
             expression: target.qualifiedClassName,
@@ -3538,6 +3550,7 @@ function computeStaticInheritanceContext (
     if (subRes.hasUnknownEdgeLegality) {
         for (const reason of subRes.unknownReasons) {
             hierarchyIssues.push({
+                cause: 'inheritance',
                 uri: target.classDefUri,
                 range: baseDeclRange,
                 expression: target.qualifiedClassName,
@@ -3548,6 +3561,7 @@ function computeStaticInheritanceContext (
     const dependentUnresolved = hierarchy.getDependentUnresolvedSuperclasses(target.canonicalClassDefKey, reachableKeys)
     for (const u of dependentUnresolved) {
         hierarchyIssues.push({
+            cause: 'inheritance',
             uri: u.subclassUri,
             range: Range.create(0, 0, 0, 0),
             expression: u.superclassName,
@@ -3628,6 +3642,7 @@ function computeStaticInheritanceContext (
                 const subAttrs = getWorkspaceMethodAttributes(childNode, subMethod)
                 if (subAttrs.isStrictlyPrivateAccess === 'unknown') {
                     hierarchyIssues.push({
+                        cause: 'inheritance',
                         uri: childNode.defUri,
                         range: subMethod.functionScopeInfo?.declarationNameId.range ??
                             subMethod.prototypeDeclaration?.declarationNameId.range ??
@@ -3787,6 +3802,7 @@ function collectCandidatesForFile (
                 (rawExpr === expectedQualifiedName || isSuffixOfQualifiedName(names, expectedQualifiedName))
             ) {
                 unresolved.push({
+                    cause: 'ambiguous_reference',
                     uri: codeInfo.uri,
                     range: matchRange,
                     expression: rawExpr,
@@ -3825,6 +3841,7 @@ function collectCandidatesForFile (
                 // Conservative import gate: conditional/functional/nested import in scope
                 // could have imported this suffix -> record unresolved candidate (downgrade to partial)!
                 unresolved.push({
+                    cause: 'ambiguous_reference',
                     uri: codeInfo.uri,
                     range: matchRange,
                     expression: rawExpr,
@@ -3981,6 +3998,7 @@ function collectCandidatesForFile (
                         recovered.parseAmbiguous
                     ) {
                         unresolved.push({
+                            cause: 'inheritance',
                             uri: codeInfo.uri,
                             range: recovered.trailingComponents[0]?.range ?? classRef.range,
                             expression: `${classRef.name}.${recovered.trailingComponents[0]?.name ?? target.memberName}`,
@@ -4128,6 +4146,7 @@ function collectCandidatesForFile (
                             }
                             matchedQualified = true
                             unresolved.push({
+                                cause: 'inheritance',
                                 uri: codeInfo.uri,
                                 range: comps[k].range,
                                 expression: comps.slice(0, k + 1).map(c => c.name).join('.'),
@@ -4166,6 +4185,7 @@ function collectCandidatesForFile (
                                 continue
                             }
                             unresolved.push({
+                                cause: 'inheritance',
                                 uri: codeInfo.uri,
                                 range: lastComp.range,
                                 expression: comps.map(c => c.name).join('.'),
@@ -4210,6 +4230,7 @@ function collectCandidatesForFile (
                             if (exactImp === fullExtStatic || (exactImp == null && activeImports.wildcardPrefixes.includes(extDesc.qualifiedClassName))) {
                                 matchedAnyClass = true
                                 unresolved.push({
+                                    cause: 'inheritance',
                                     uri: codeInfo.uri,
                                     range: comps[0].range,
                                     expression: comps[0].name,
@@ -4219,6 +4240,7 @@ function collectCandidatesForFile (
                         }
                         if (!matchedAnyClass && activeImports.isAmbiguous) {
                             unresolved.push({
+                                cause: 'ambiguous_reference',
                                 uri: codeInfo.uri,
                                 range: comps[0].range,
                                 expression: comps[0].name,
@@ -4249,9 +4271,10 @@ function collectCandidatesForFile (
                     if (!seenAmbiguousImportPos.has(posKey)) {
                         seenAmbiguousImportPos.add(posKey)
                         unresolved.push({
+                            cause: ev.specialForm === 'conditional_import' ? 'conditional_import' : 'ambiguous_reference',
                             uri: codeInfo.uri,
                             range: Range.create(ev.position, ev.position),
-                            expression: ev.reason.includes('clear') ? 'clear import' : 'import',
+                            expression: ev.specialForm === 'clear_import' ? 'clear import' : 'import',
                             reason: ev.reason
                         })
                     }
@@ -4329,6 +4352,7 @@ function collectCandidatesForFile (
                         if (item.qualifiedName === `${extDesc.qualifiedClassName}.${target.memberName}`) {
                             const memberComp = item.components[item.components.length - 1]
                             unresolved.push({
+                                cause: 'inheritance',
                                 uri: codeInfo.uri,
                                 range: memberComp.range,
                                 expression: item.qualifiedName,
@@ -4365,6 +4389,7 @@ function collectCandidatesForFile (
         }
         for (const amb of metaAnalysis.ambiguous) {
             unresolved.push({
+                cause: 'ambiguous_reference',
                 uri: codeInfo.uri,
                 range: amb.range,
                 expression: amb.expression,
@@ -4408,6 +4433,7 @@ function collectCandidatesForFile (
             }
             seenReceiverUnresolved.add(k)
             unresolved.push({
+                cause: 'dynamic_dispatch',
                 uri: codeInfo.uri,
                 range,
                 expression,
@@ -4798,6 +4824,7 @@ function buildStringDispatchCandidates (
 ): void {
     if (call.isUnresolved) {
         unresolved.push({
+            cause: 'dynamic_dispatch',
             uri: fileUri,
             range: call.range,
             expression: call.expression,
@@ -4838,6 +4865,7 @@ function buildStringDispatchCandidates (
                 })
             } else if (useImports && activeImports.isAmbiguous && isSuffixOfQualifiedName(names, target.qualifiedName)) {
                 unresolved.push({
+                    cause: 'ambiguous_reference',
                     uri: fileUri,
                     range: litTarget.fullRange,
                     expression: rawExpr,
@@ -4869,6 +4897,7 @@ function buildStringDispatchCandidates (
                     })
                 } else if (useImports && activeImports.isAmbiguous && isSuffixOfQualifiedName(prefixNames, target.qualifiedName)) {
                     unresolved.push({
+                        cause: 'ambiguous_reference',
                         uri: fileUri,
                         range: comps[k].range,
                         expression: prefixNames.join('.'),
@@ -4914,6 +4943,7 @@ function buildStringDispatchCandidates (
                     })
                 } else if (useImports && activeImports.isAmbiguous && isSuffixOfQualifiedName(names, fullStatic)) {
                     unresolved.push({
+                        cause: 'ambiguous_reference',
                         uri: fileUri,
                         range: litTarget.fullRange,
                         expression: rawExpr,
@@ -4927,6 +4957,7 @@ function buildStringDispatchCandidates (
                 if (call.kind === 'runtests' && litTarget.testMethodName === target.memberName && litTarget.testMethodRange != null) {
                     if (rawExpr === extDesc.qualifiedClassName) {
                         unresolved.push({
+                            cause: 'inheritance',
                             uri: fileUri,
                             range: litTarget.testMethodRange,
                             expression: call.expression,
@@ -4943,6 +4974,7 @@ function buildStringDispatchCandidates (
                     (useImports && activeImports.isAmbiguous && isSuffixOfQualifiedName(names, fullExtStatic))
                 ) {
                     unresolved.push({
+                        cause: 'inheritance',
                         uri: fileUri,
                         range: litTarget.fullRange,
                         expression: call.expression,
@@ -5383,6 +5415,7 @@ async function verifyAndScanEntries (
             addUnresolvedRunOrEvalAfter(evalScopeId, evalInsideLoop ? Position.create(0, 0) : evalCall.range.end)
             propagateUnresolvedTaintToParents(evalCall.scopeKey)
             unresolvedCandidates.push({
+                cause: 'dynamic_dispatch',
                 uri: fileUri,
                 range: evalCall.range,
                 expression: evalCall.expression,
@@ -5393,6 +5426,7 @@ async function verifyAndScanEntries (
         // 5a2. Mutating `cd(...)` / `cd ...` -> process-global working-directory change invalidates resolution
         for (const cdCall of prep.dynamic.cdCalls) {
             unresolvedCandidates.push({
+                cause: 'unverified_reference',
                 uri: fileUri,
                 range: cdCall.range,
                 expression: cdCall.expression,
@@ -5433,6 +5467,7 @@ async function verifyAndScanEntries (
                 addUnresolvedRunOrEvalAfter(scopeId, effectiveAfterPos)
                 propagateUnresolvedTaintToParents(runCall.scopeKey)
                 unresolvedCandidates.push({
+                    cause: 'script_execution',
                     uri: fileUri,
                     range: runCall.range,
                     expression: runCall.expression,
@@ -5454,6 +5489,7 @@ async function verifyAndScanEntries (
                 addUnresolvedRunOrEvalAfter(scopeId, effectiveAfterPos)
                 propagateUnresolvedTaintToParents(runCall.scopeKey)
                 unresolvedCandidates.push({
+                    cause: 'script_execution',
                     uri: fileUri,
                     range: runCall.range,
                     expression: runCall.expression,
@@ -5488,6 +5524,7 @@ async function verifyAndScanEntries (
                 addUnresolvedRunOrEvalAfter(scopeId, effectiveAfterPos)
                 propagateUnresolvedTaintToParents(runCall.scopeKey)
                 unresolvedCandidates.push({
+                    cause: 'script_execution',
                     uri: fileUri,
                     range: runCall.range,
                     expression: runCall.expression,
@@ -5515,6 +5552,7 @@ async function verifyAndScanEntries (
                 scopeInjections.push({ varName: vName, afterPos: effectiveAfterPos })
                 if (callerTargetLeadingNames.has(vName)) {
                     unresolvedCandidates.push({
+                        cause: 'script_execution',
                         uri: fileUri,
                         range: runCall.range,
                         expression: runCall.expression,
@@ -5548,6 +5586,7 @@ async function verifyAndScanEntries (
                         (scriptImports.isAmbiguous || executedScript.referencedLeadingNames.has(cVar))
                     ) {
                         unresolvedCandidates.push({
+                            cause: 'script_execution',
                             uri: fileUri,
                             range: runCall.range,
                             expression: runCall.expression,
@@ -5562,6 +5601,7 @@ async function verifyAndScanEntries (
         for (const pm of prep.dynamic.pathMutations) {
             if (pm.kind !== 'addpath') {
                 unresolvedCandidates.push({
+                    cause: 'unverified_reference',
                     uri: fileUri,
                     range: pm.range,
                     expression: pm.expression,
@@ -5571,6 +5611,7 @@ async function verifyAndScanEntries (
             }
             if (!pm.resolved) {
                 unresolvedCandidates.push({
+                    cause: 'unverified_reference',
                     uri: fileUri,
                     range: pm.range,
                     expression: pm.expression,
@@ -5598,6 +5639,7 @@ async function verifyAndScanEntries (
             }
             if (tainted) {
                 unresolvedCandidates.push({
+                    cause: 'unverified_reference',
                     uri: fileUri,
                     range: pm.range,
                     expression: pm.expression,
@@ -5609,6 +5651,7 @@ async function verifyAndScanEntries (
             const verification = await verifyAddpathMutation(pm.dirs, pm.mode, activePathDirs, folderInventoryCache)
             if (!verification.safe) {
                 unresolvedCandidates.push({
+                    cause: 'unverified_reference',
                     uri: fileUri,
                     range: pm.range,
                     expression: pm.expression,
@@ -5682,6 +5725,7 @@ async function verifyAndScanEntries (
                     recordMatchedCandidate(candidate)
                 }
                 unresolvedCandidates.push({
+                    cause: 'ambiguous_reference',
                     uri: candidate.uri,
                     range: candidate.range,
                     expression: candidate.rawExpression,
@@ -5721,6 +5765,7 @@ async function verifyAndScanEntries (
                     recordMatchedCandidate(candidate)
                 }
                 unresolvedCandidates.push({
+                    cause: 'ambiguous_reference',
                     uri: candidate.uri,
                     range: candidate.range,
                     expression: candidate.rawExpression,
@@ -5733,6 +5778,7 @@ async function verifyAndScanEntries (
             // Structurally plausible candidate failed to resolve via PathResolver (not proven shadowed
             // or resolved to another target) -> downgrade completeness to 'partial'
             unresolvedCandidates.push({
+                cause: candidate.ambiguousReason != null ? 'ambiguous_reference' : 'unverified_reference',
                 uri: candidate.uri,
                 range: candidate.range,
                 expression: candidate.rawExpression,
@@ -5872,6 +5918,7 @@ function collectLocalFileDynamicDispatch (
     for (const evalCall of dynamic.evalCalls) {
         if (relevantScopeKeys.has(evalCall.scopeKey)) {
             extraUnresolved.push({
+                cause: 'dynamic_dispatch',
                 uri: entry.uri,
                 range: evalCall.range,
                 expression: evalCall.expression,
@@ -5888,6 +5935,7 @@ function collectLocalFileDynamicDispatch (
         if (isVariableTarget) {
             // Conservatively downgrade all local variables in a calling function that invokes run(...)
             extraUnresolved.push({
+                cause: 'script_execution',
                 uri: entry.uri,
                 range: runCall.range,
                 expression: runCall.expression,
@@ -5896,6 +5944,7 @@ function collectLocalFileDynamicDispatch (
         } else {
             // For local/nested functions: script executed inside this function can call local/nested functions
             extraUnresolved.push({
+                cause: 'script_execution',
                 uri: entry.uri,
                 range: runCall.range,
                 expression: runCall.expression,
@@ -5912,6 +5961,7 @@ function collectLocalFileDynamicDispatch (
             }
             if (call.isUnresolved) {
                 extraUnresolved.push({
+                    cause: 'dynamic_dispatch',
                     uri: entry.uri,
                     range: call.range,
                     expression: call.expression,
@@ -5959,6 +6009,7 @@ function collectLocalFileDynamicDispatch (
                     continue
                 }
                 extraUnresolved.push({
+                    cause: 'dynamic_dispatch',
                     uri: otherEntry.uri,
                     range: evalCall.range,
                     expression: evalCall.expression,
@@ -5997,6 +6048,7 @@ function collectLocalClassDynamicDispatch (
 
         for (const evalCall of dynamic.evalCalls) {
             extraUnresolved.push({
+                cause: 'dynamic_dispatch',
                 uri: entry.uri,
                 range: evalCall.range,
                 expression: evalCall.expression,
@@ -6005,6 +6057,7 @@ function collectLocalClassDynamicDispatch (
         }
         for (const runCall of dynamic.runCalls) {
             extraUnresolved.push({
+                cause: 'script_execution',
                 uri: entry.uri,
                 range: runCall.range,
                 expression: runCall.expression,
@@ -6018,6 +6071,7 @@ function collectLocalClassDynamicDispatch (
                 }
                 if (call.isUnresolved) {
                     extraUnresolved.push({
+                        cause: 'dynamic_dispatch',
                         uri: entry.uri,
                         range: call.range,
                         expression: call.expression,
@@ -6257,6 +6311,7 @@ function collectUnresolvedPrivateHelperCandidates (
                     for (let k = 1; k < varRef.components.length; k++) {
                         if (varRef.components[k].name === memberName) {
                             unresolved.push({
+                                cause: 'dynamic_dispatch',
                                 uri: codeInfo.uri,
                                 range: varRef.components[k].range,
                                 expression: varRef.components.slice(0, k + 1).map(c => c.name).join('.'),
@@ -6274,6 +6329,7 @@ function collectUnresolvedPrivateHelperCandidates (
                             const localBinding = findLocalFunctionOrMethodBinding(memberName, ref.firstArgIdName, ctx, codeInfo, inheritNestedImports)
                             if (localBinding == null || localBinding.kind === 'ambiguous_import') {
                                 unresolved.push({
+                                    cause: 'unverified_reference',
                                     uri: codeInfo.uri,
                                     range: ref.components[0].range,
                                     expression: memberName,
@@ -6284,6 +6340,7 @@ function collectUnresolvedPrivateHelperCandidates (
                             for (let k = 1; k < ref.components.length; k++) {
                                 if (ref.components[k].name === memberName) {
                                     unresolved.push({
+                                        cause: 'dynamic_dispatch',
                                         uri: codeInfo.uri,
                                         range: ref.components[k].range,
                                         expression: ref.components.slice(0, k + 1).map(c => c.name).join('.'),
@@ -6991,8 +7048,12 @@ export async function findCrossFileReferences (
         }
         const { result } = outcome
         if (result.status === 'partial') {
-            const { discoveryError, ...standard } = result
-            return { ...standard, reason: partialReferenceReason(result) }
+            const { discoveryError, unresolvedCandidates, ...standard } = result
+            return {
+                ...standard,
+                ...(unresolvedCandidates != null ? { unresolvedCandidates: unresolvedCandidates.map(referenceCandidateDiagnostic) } : {}),
+                reason: partialReferenceReason(result)
+            }
         }
         return result
     }

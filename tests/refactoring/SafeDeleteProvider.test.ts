@@ -698,6 +698,9 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             )
             const result = await h.planSafeDelete(uri, [1, 4])
             assertRefused(result, 'unsupported')
+            assert.strictEqual(result.reasonCode, 'variable_delete')
+            assert.strictEqual(result.scan, 'partial')
+            assert.deepStrictEqual(result.unresolvedCandidates.map(candidate => candidate.cause), ['dynamic_dispatch'])
             assert.deepStrictEqual(result.blockingReferences.map(loc => loc.range.start.line), [2])
             assert.deepStrictEqual(result.unresolvedCandidates.map(candidate => candidate.range.start.line), [3])
         } finally {
@@ -821,7 +824,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
 
             const primaryWithHelperRes = await h.planSafeDelete(withHelperUri, [0, 15])
             assertRefused(primaryWithHelperRes, 'unsupported')
-            assert.ok(primaryWithHelperRes.reason?.includes('local helper'))
+            assert.strictEqual(primaryWithHelperRes.reasonCode, 'local_helpers')
 
             const deadHelperRes = await h.planSafeDelete(withHelperUri, [4, 15])
             assertPlanned(deadHelperRes)
@@ -861,11 +864,11 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
 
             const fnTestPrimaryRes = await h.planSafeDelete(fnTestUri, [0, 20])
             assertRefused(fnTestPrimaryRes, 'unsupported')
-            assert.ok(fnTestPrimaryRes.reason?.includes('function-based test'))
+            assert.strictEqual(fnTestPrimaryRes.reasonCode, 'function_based_unit_test')
 
             const fnTestLocalRes = await h.planSafeDelete(fnTestUri, [5, 11])
             assertRefused(fnTestLocalRes, 'unsupported')
-            assert.ok(fnTestLocalRes.reason?.includes('function-based test'))
+            assert.strictEqual(fnTestLocalRes.reasonCode, 'function_based_unit_test')
 
             // 5. Missing DeleteFile client capability -> refused cleanly
             ClientCapabilitiesManager.initialize({ workspace: { workspaceEdit: { documentChanges: true } } })
@@ -923,7 +926,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             // Constructor-only deletion is REFUSED
             const ctorRes = await h.planSafeDelete(soloClassUri, [2, 25])
             assertRefused(ctorRes, 'unsupported')
-            assert.ok(ctorRes.reason?.toLowerCase().includes('constructor'))
+            assert.strictEqual(ctorRes.reasonCode, 'constructor_only_delete')
 
             // Whole classdef deletion succeeds with child-before-parent DeleteFile order!
             const classRes = await h.planSafeDelete(soloClassUri, 'SoloClass')
@@ -1036,7 +1039,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             // Special static lifecycle method `loadobj` -> REFUSED by MatlabContractGuards!
             const loadobjRes = await h.planSafeDelete(propClassUri, [14, 25])
             assertRefused(loadobjRes, 'unsupported')
-            assert.ok(loadobjRes.reason?.includes('loadobj'))
+            assert.strictEqual(loadobjRes.reasonCode, 'matlab_special_method')
             await h.closeDoc(propClassUri)
 
             // 3. Class inheriting from matlab.unittest.TestCase -> REFUSED by MatlabContractGuards!
@@ -1102,7 +1105,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             await h.openDoc(testClassUri)
             const testClassRes = await h.planSafeDelete(testClassUri, [0, 12])
             assertRefused(testClassRes, 'unsupported')
-            assert.ok(testClassRes.reason?.includes('matlab.unittest.TestCase'))
+            assert.strictEqual(testClassRes.reasonCode, 'class_based_unit_test_class')
             await h.closeDoc(testClassUri)
 
             // 4. External @ExtCls/staticExt.m (prototyped Static) -> TextDocumentEdit on ExtCls.m + DeleteFile!
@@ -1285,13 +1288,13 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
 
             const overriddenBaseRes = await h.planSafeDelete(baseOopUri, [5, 19])
             assertRefused(overriddenBaseRes, 'unsupported')
-            assert.ok(overriddenBaseRes.reason?.includes('SubOop'))
+            assert.strictEqual(overriddenBaseRes.reasonCode, 'overridden_in_subclass')
             await h.closeDoc(baseOopUri)
 
             await h.openDoc(subOopUri)
             const implAbsRes = await h.planSafeDelete(subOopUri, [2, 19])
             assertRefused(implAbsRes, 'unsupported')
-            assert.ok(implAbsRes.reason?.includes('Abstract'))
+            assert.strictEqual(implAbsRes.reasonCode, 'abstract_superclass_contract')
             await h.closeDoc(subOopUri)
         } finally {
             await h.cleanup()
@@ -1700,7 +1703,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                     })
                     const symlinkDelRes = await hSym.planSafeDelete(linkedClsUri, [0, 11])
                     assertRefused(symlinkDelRes, 'unsupported')
-                    assert.ok(symlinkDelRes.reason?.toLowerCase().includes('symbolic link'))
+                    assert.strictEqual(symlinkDelRes.reasonCode, 'symbolic_link')
                 } finally {
                     await hSym.cleanup()
                 }
@@ -2421,7 +2424,8 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             h.envInfo.value = null
             const missingEnvRes = await h.planSafeDelete(pkgFUri, [0, 13])
             assertRefused(missingEnvRes, 'partial')
-            assert.match(missingEnvRes.reason ?? '', /release/i)
+            assert.strictEqual(missingEnvRes.reasonCode, 'release_unavailable')
+            assert.strictEqual(missingEnvRes.scan, 'not_run')
         } finally {
             await h.cleanup()
         }

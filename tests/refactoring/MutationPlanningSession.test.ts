@@ -97,6 +97,7 @@ describe('Source-bound mutation planning', () => {
                 const result = await session.plan({ ...params, target: { ...target, source: closed } }, documents,
                     { onAttempt: () => { attempts++ } })
                 assertRefused(result, initial === 'partial' ? 'unsupported' : 'partial')
+                assert.strictEqual(result.scan, 'not_run')
                 assert.deepStrictEqual(result.failedFiles, current.failedFiles)
                 assert.strictEqual(attempts, 2)
             } finally {

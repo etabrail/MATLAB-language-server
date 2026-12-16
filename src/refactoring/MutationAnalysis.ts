@@ -16,12 +16,13 @@ import {
 } from '../indexing/MatlabNavigationSession'
 import { RequestType } from '../indexing/SymbolSearchService'
 import { isWorkspaceAnalysisSnapshotUnchanged } from '../indexing/WorkspaceAnalysisSnapshot'
-import { WorkspaceIndexState } from '../indexing/WorkspaceIndexer'
+import { WorkspaceIndexState, WorkspaceIndexTimeoutError } from '../indexing/WorkspaceIndexer'
 import ClientCapabilitiesManager from '../lifecycle/ClientCapabilitiesManager'
 import ConfigurationManager from '../lifecycle/ConfigurationManager'
 import { PlanMutationParams } from '../providers/navigation/MatlabNavigationProtocol'
 import { canonicalFileKey } from '../utils/CanonicalUriUtils'
 import { isMFile } from '../utils/FileNameUtils'
+import type { ContractReasonCode } from './MatlabContractGuards'
 import { RenameEnvironmentInfo } from './MatlabRenameEnvironmentService'
 import { RenameCollisionInfo } from './MatlabRenameValidator'
 import type { ExpectedClassFolderTree } from './MutationPlanManager'
@@ -30,6 +31,15 @@ type RequiredServices = 'workspaceIndexer' | 'pathSynchronizer' | 'renameEnvProv
 export type MutationDependencies = NavigationSessionDependencies & Required<Pick<NavigationSessionDependencies, RequiredServices>>
 
 export type RefusalCode = 'partial' | 'unsupported' | 'rejected'
+
+export type MutationReasonCode =
+    | ContractReasonCode
+    | 'matlab_unavailable' | 'indexing_disabled' | 'edit_unsupported' | 'release_unavailable'
+    | 'indexing_failed' | 'indexing_timeout' | 'workspace_incomplete'
+    | 'global_variable' | 'references_incomplete' | 'rename_collision' | 'same_name'
+    | 'invalid_identifier' | 'name_too_long' | 'reserved_keyword' | 'context_keyword'
+    | 'unsupported_layout' | 'no_occurrences' | 'edit_unverified' | 'validation_incomplete'
+    | 'variable_delete' | 'blocking_references' | 'local_helpers' | 'symbolic_link' | 'plan_unverified'
 
 interface Diagnostics {
     readonly failedFiles: readonly string[]
@@ -40,6 +50,7 @@ interface Diagnostics {
 export interface Refusal extends Diagnostics {
     readonly outcome: 'refused'
     readonly code: RefusalCode
+    readonly reasonCode: MutationReasonCode
     readonly reason: string
 }
 
@@ -51,10 +62,16 @@ export interface SafeDeleteRefusal extends Refusal {
     readonly blockingReferences: readonly Location[]
 }
 
-export function refuse (code: RefusalCode, reason: string, evidence: Partial<Diagnostics> = {}): Refusal {
+export function refuse (
+    code: RefusalCode,
+    reasonCode: MutationReasonCode,
+    reason: string,
+    evidence: Partial<Diagnostics> = {}
+): Refusal {
     return {
         outcome: 'refused',
         code,
+        reasonCode,
         reason,
         failedFiles: evidence.failedFiles ?? [],
         skippedFiles: evidence.skippedFiles ?? [],
@@ -110,20 +127,20 @@ export async function analyzeMutation (
     const rename = operation === 'rename'
     const resource = rename ? 'rename' : 'delete'
     if (selection != null && !deps.matlabLifecycleManager.isMatlabConnected()) {
-        return refuse('unsupported', 'MATLAB connection is required for mutation planning.')
+        return refuse('unsupported', 'matlab_unavailable', 'MATLAB connection is required for mutation planning.')
     }
     if (!(await ConfigurationManager.getConfiguration()).indexWorkspace) {
-        return refuse('unsupported', 'MATLAB.indexWorkspace must be enabled for mutation planning.')
+        return refuse('unsupported', 'indexing_disabled', 'MATLAB.indexWorkspace must be enabled for mutation planning.')
     }
     if (selection != null && (!ClientCapabilitiesManager.hasWorkspaceEditDocumentChanges() ||
         !ClientCapabilitiesManager.hasWorkspaceEditResourceOperation(resource))) {
-        return refuse('unsupported', `Mutation planning requires workspace.workspaceEdit.documentChanges and resourceOperations: ["${resource}"].`)
+        return refuse('unsupported', 'edit_unsupported', `Mutation planning requires workspace.workspaceEdit.documentChanges and resourceOperations: ["${resource}"].`)
     }
 
     selection?.guard.throwIfCancelled()
     const environment = await deps.renameEnvProvider.getEnvironmentInfo()
     if (environment == null) {
-        return refuse('partial', 'Cannot verify import precedence without MATLAB release information.')
+        return refuse('partial', 'release_unavailable', 'Cannot verify import precedence without MATLAB release information.')
     }
 
     selection?.guard.throwIfCancelled()
@@ -133,7 +150,8 @@ export async function analyzeMutation (
     try {
         workspace = await workspaceIndexer.ensureWorkspaceIndexed(deps.workspaceIndexTimeoutMs ?? 60_000)
     } catch (error) {
-        return refuse('partial', `Workspace indexing failed: ${error instanceof Error ? error.message : String(error)}`)
+        return refuse('partial', error instanceof WorkspaceIndexTimeoutError ? 'indexing_timeout' : 'indexing_failed',
+            `Workspace indexing failed: ${error instanceof Error ? error.message : String(error)}`)
     }
     selection?.guard.throwIfCancelled()
     if (workspace.state !== 'complete') {
@@ -145,6 +163,7 @@ export async function analyzeMutation (
             }
         })
         return refuse(workspace.state === 'idle' ? 'unsupported' : 'partial',
+            workspace.state === 'failed' ? 'indexing_failed' : 'workspace_incomplete',
             workspace.error ?? `Workspace indexing is ${workspace.state}.`, workspace)
     }
 
@@ -174,10 +193,13 @@ export async function analyzeMutation (
     }
     if (attempt.kind !== 'analyzed') selection?.guard.onValidate(checkCurrent)
     if (attempt.kind === 'noPositionTarget') {
-        return refuse('unsupported', `No ${rename ? 'renameable' : 'deletable'} MATLAB symbol found at the specified position.`)
+        return refuse('unsupported', 'unsupported_target', `No ${rename ? 'renameable' : 'deletable'} MATLAB symbol found at the specified position.`)
     }
     if (attempt.target.kind !== 'unsupported') selection?.verifySelection(attempt.targetDeclarations)
-    if (attempt.kind === 'unsupported') return refuse('unsupported', attempt.reason)
+    if (attempt.kind === 'unsupported') {
+        const globalVariable = attempt.target.kind === 'unsupported' && attempt.target.selectedDeclarationKind === 'global_var'
+        return refuse('unsupported', globalVariable ? 'global_variable' : 'unsupported_target', attempt.reason)
+    }
 
     const kind = attempt.target.kind
     const classRelated = kind === 'class' || kind === 'static_method' || kind === 'private_static_method' || kind === 'local_class'
