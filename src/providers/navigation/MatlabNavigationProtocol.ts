@@ -21,10 +21,7 @@ import {
     ReferenceSymbolScope,
     UnresolvedCandidateInfo
 } from '../../indexing/CrossFileReferenceEngine'
-import {
-    HierarchyCycleInfo,
-    UnresolvedSuperclassInfo
-} from '../../indexing/ClassHierarchyIndex'
+import type { ImplementationDiagnostics, ImplementationLimitation } from '../../indexing/ImplementationEngine'
 import { ExternalTarget } from './ExternalTarget'
 import { toCanonicalFileUri } from '../../utils/CanonicalUriUtils'
 
@@ -294,7 +291,6 @@ export interface ReferenceFile {
 
 // Limitations describe gaps that cannot be inferred from the returned diagnostics or sites.
 export type WorkspaceLimitation = 'release_unavailable' | 'workspace_discovery'
-export type ImplementationLimitation = WorkspaceLimitation | 'unverified_implementation'
 
 interface WorkspaceDiagnostics {
     readonly failedFiles: readonly string[]
@@ -339,11 +335,6 @@ export type ImplementationTarget =
         readonly kind: 'external'
         readonly externalTarget: ExternalTarget
     }
-
-interface ImplementationDiagnostics extends WorkspaceDiagnostics {
-    readonly unresolvedSuperclasses: readonly UnresolvedSuperclassInfo[]
-    readonly cycles: readonly HierarchyCycleInfo[]
-}
 
 export type ImplementationsResult = ImplementationDiagnostics & (
     | {

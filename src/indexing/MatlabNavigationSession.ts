@@ -61,9 +61,11 @@ import LifecycleNotificationHelper from '../lifecycle/LifecycleNotificationHelpe
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
 import DefinitionProvider, { DefinitionDependencies } from '../providers/navigation/DefinitionProvider'
 import {
-    evaluateImplementationsSingleAttempt,
-    ImplementationDependencies
-} from '../providers/navigation/ImplementationProvider'
+    EMPTY_IMPLEMENTATION_DIAGNOSTICS,
+    evaluateImplementations,
+    ImplementationDependencies,
+    implementationImportPolicy
+} from './ImplementationEngine'
 import PathResolver from '../providers/navigation/PathResolver'
 import {
     BoundPositionTarget,
@@ -72,7 +74,6 @@ import {
     createTargetSelectionError,
     DefinitionV6Params,
     DefinitionV6Result,
-    ImplementationLimitation,
     ImplementationsParams,
     ImplementationsResult,
     ImplementationTarget,
@@ -1341,26 +1342,13 @@ export default class MatlabNavigationSession {
                 implementationIds: [],
                 entities: [],
                 sources: [],
-                failedFiles: [],
-                skippedFiles: [],
-                unresolvedSuperclasses: [],
-                cycles: []
+                ...EMPTY_IMPLEMENTATION_DIAGNOSTICS
             }
         }
 
         options?.onAttempt?.()
 
-        // Resolve release environment BEFORE preparing and pinning target state
-        let inheritNestedImports = true
-        let missingReleaseEnv = false
-        if (this.deps.renameEnvProvider != null) {
-            const envInfo = await this.deps.renameEnvProvider.getEnvironmentInfo()
-            if (envInfo != null) {
-                inheritNestedImports = envInfo.isR2019bOrLater
-            } else {
-                missingReleaseEnv = true
-            }
-        }
+        const inheritNestedImports = await implementationImportPolicy(this.deps.renameEnvProvider)
 
         const { canonicalUri } = await guard.prepare()
 
@@ -1388,19 +1376,11 @@ export default class MatlabNavigationSession {
                 implementationIds: [],
                 entities: [],
                 sources: [],
-                failedFiles: [],
-                skippedFiles: [],
-                unresolvedSuperclasses: [],
-                cycles: []
+                ...EMPTY_IMPLEMENTATION_DIAGNOSTICS
             }
         }
 
-        // Flush open documents so live buffers are reflected in the workspace snapshot
-        if (typeof this.deps.documentIndexer.ensureAllOpenDocumentsParsed === 'function') {
-            await this.deps.documentIndexer.ensureAllOpenDocumentsParsed(documentManager.all())
-        } else if (typeof this.deps.documentIndexer.ensureAllOpenDocumentsIndexed === 'function') {
-            await this.deps.documentIndexer.ensureAllOpenDocumentsIndexed(documentManager.all())
-        }
+        await this.deps.documentIndexer.ensureAllOpenDocumentsParsed(documentManager.all())
 
         const { tracker, entry, pathEpoch } = await guard.track()
         const implDeps: ImplementationDependencies = {
@@ -1431,7 +1411,7 @@ export default class MatlabNavigationSession {
             ? this.selectNamedNavigationTarget(canonicalUri, params.target.selector, entry, tracker)
             : { position: params.target.position, entity: undefined }
 
-        const evalOutcome = await evaluateImplementationsSingleAttempt(
+        const evalOutcome = await evaluateImplementations(
             canonicalUri,
             selectedPosition,
             wsState,
@@ -1441,25 +1421,15 @@ export default class MatlabNavigationSession {
             implDeps
         )
 
-        const failedFilesSet = new Set<string>(evalOutcome.failedFiles.map(u => toCanonicalFileUri(u)))
-        const skippedFilesSet = new Set<string>(evalOutcome.skippedFiles.map(u => toCanonicalFileUri(u)))
-        const unresolvedSuperclasses = [...evalOutcome.unresolvedSuperclasses]
-        const cycles = [...evalOutcome.cycles]
-
-        const limitations = new Set<ImplementationLimitation>(workspaceLimitations(evalOutcome.discoveryError, missingReleaseEnv))
-        if ((evalOutcome.unverifiedReasons?.length ?? 0) > 0) limitations.add('unverified_implementation')
-
-        if (evalOutcome.target.kind === 'unresolved_external_class') {
+        const { diagnostics } = evalOutcome
+        if (evalOutcome.outcome === 'analyzed' && evalOutcome.target.kind === 'unresolved_external_class') {
             return {
                 outcome: 'analyzed',
-                limitations: Array.from(limitations).sort(),
+                limitations: evalOutcome.limitations,
                 implementationIds: [],
                 entities: [],
                 sources: [],
-                failedFiles: Array.from(failedFilesSet).sort(),
-                skippedFiles: Array.from(skippedFilesSet).sort(),
-                unresolvedSuperclasses,
-                cycles
+                ...diagnostics
             }
         }
 
@@ -1495,45 +1465,26 @@ export default class MatlabNavigationSession {
                 }
                 wireTarget = { kind: 'entity', entityId: id }
                 targetEntityKind = materializedTarget.entityKind
-            } else if (evalOutcome.status !== 'unsupported') {
+            } else if (evalOutcome.outcome !== 'unsupported') {
                 throw new UnverifiedResultError(`Selected target at "${declUri}" could not be aligned with a unique physical symbol.`)
             }
         }
 
-        // Unsupported exit path (targetless or target-verified)
-        if (evalOutcome.status === 'unsupported') {
-            const unsupReason = (evalOutcome.reason != null && evalOutcome.reason.trim().length > 0)
-                ? evalOutcome.reason
-                : 'Implementation lookup is not supported for this target.'
-
-            const failedFiles = Array.from(failedFilesSet).sort()
-            const skippedFiles = Array.from(skippedFilesSet).sort()
-
+        if (evalOutcome.outcome === 'unsupported') {
+            const { reason } = evalOutcome
             if (wireTarget == null) {
                 return {
-                    outcome: 'unsupported',
-                    reason: unsupReason,
-                    implementationIds: [],
-                    entities: [],
-                    sources: [],
-                    failedFiles,
-                    skippedFiles,
-                    unresolvedSuperclasses,
-                    cycles
+                    outcome: 'unsupported', reason, implementationIds: [], entities: [], sources: [], ...diagnostics
                 }
             }
-
             return {
                 outcome: 'unsupported',
                 target: wireTarget,
-                reason: unsupReason,
+                reason,
                 implementationIds: [],
                 entities: table.buildEntities(),
                 sources: table.buildSources(),
-                failedFiles,
-                skippedFiles,
-                unresolvedSuperclasses,
-                cycles
+                ...diagnostics
             }
         }
 
@@ -1541,6 +1492,8 @@ export default class MatlabNavigationSession {
             throw new UnverifiedResultError('Selected implementation target lacks a verified physical symbol or committed source evidence.')
         }
 
+        const failedFilesSet = new Set(diagnostics.failedFiles)
+        const limitations = new Set(evalOutcome.limitations)
         // Materialize unique physical implementation symbols (never creating variable bindings)
         const matchedEntities: Array<{ readonly entity: Omit<SymbolNavigationEntity, 'id'>, readonly entry: Readonly<FileIndexEntry> }> = []
 
@@ -1593,8 +1546,6 @@ export default class MatlabNavigationSession {
             }
         }
 
-        const failedFiles = Array.from(failedFilesSet).sort()
-        const skippedFiles = Array.from(skippedFilesSet).sort()
         return {
             outcome: 'analyzed',
             limitations: Array.from(limitations).sort(),
@@ -1602,10 +1553,8 @@ export default class MatlabNavigationSession {
             implementationIds,
             entities: table.buildEntities(),
             sources: table.buildSources(),
-            failedFiles,
-            skippedFiles,
-            unresolvedSuperclasses,
-            cycles
+            ...diagnostics,
+            failedFiles: Array.from(failedFilesSet).sort()
         }
     }
 

@@ -6,11 +6,15 @@ import { LSPErrorCodes, Position, ResponseError, TextDocuments } from 'vscode-la
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex, { CodeInfo } from '../../../src/indexing/FileInfoIndex'
 import { ExternalClassMetadataProvider, ExternalClassMetadataResult } from '../../../src/indexing/ClassHierarchyIndex'
-import { findImplementations, ImplementationDependencies } from '../../../src/providers/navigation/ImplementationProvider'
+import type { ImplementationDependencies } from '../../../src/indexing/ImplementationEngine'
+import ImplementationProvider, { findImplementations } from '../../../src/providers/navigation/ImplementationProvider'
 import DocumentIndexer from '../../../src/indexing/DocumentIndexer'
 import Indexer from '../../../src/indexing/Indexer'
 import WorkspaceIndexer, { WorkspaceIndexState } from '../../../src/indexing/WorkspaceIndexer'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../../../src/lifecycle/ConfigurationManager'
+import type { MatlabConnection } from '../../../src/lifecycle/MatlabCommunicationManager'
+import MatlabLifecycleManager from '../../../src/lifecycle/MatlabLifecycleManager'
+import Logger from '../../../src/logging/Logger'
 import PathSynchronizer from '../../../src/lifecycle/PathSynchronizer'
 import PathResolver, { ResolvePathResult } from '../../../src/providers/navigation/PathResolver'
 import { canonicalFileKey, toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
@@ -237,6 +241,7 @@ function createHarness (opts: HarnessOptions): {
         getState: () => ({ ...wsState, epoch: wsEpoch, mutationEpoch }),
         getEpoch: () => wsEpoch,
         getMutationEpoch: () => mutationEpoch,
+        getWorkspaceFolderUris: () => [],
         isUriEligibleForWorkspace: () => true
     } as unknown as WorkspaceIndexer
 
@@ -271,6 +276,7 @@ function createHarness (opts: HarnessOptions): {
         pathSynchronizer,
         pathResolver,
         indexer: {} as unknown as Indexer,
+        inheritNestedImports: true,
         externalMetadataProvider: opts.externalMetadataProvider
     }
 
@@ -291,6 +297,91 @@ describe('ImplementationProvider (Wave 4)', () => {
 
     afterEach(() => {
         sinon.restore()
+    })
+
+    it('returns a subclass reached through both parents once in canonical file order', async () => {
+        const baseUri = 'file:///C:/repo/Base.m'
+        const leftUri = 'file:///C:/repo/Left.m'
+        const rightUri = 'file:///C:/repo/Right.m'
+        const leafUri = 'file:///C:/repo/Leaf.m'
+        const base = 'classdef Base\nend'
+        const left = 'classdef Left < Base\nend'
+        const right = 'classdef Right < Base\nend'
+        const leaf = 'classdef Leaf < Left & Right\nend'
+        const { deps } = createHarness({
+            files: {
+                [baseUri]: { src: base, open: true, codeInfo: makeClassCodeInfo('Base', base) },
+                [rightUri]: {
+                    src: right,
+                    codeInfo: makeClassCodeInfo('Right', right, { baseClasses: [{ name: 'Base', range: [0, 17, 0, 21] }] })
+                },
+                [leftUri]: {
+                    src: left,
+                    codeInfo: makeClassCodeInfo('Left', left, { baseClasses: [{ name: 'Base', range: [0, 16, 0, 20] }] })
+                },
+                [leafUri]: {
+                    src: leaf,
+                    codeInfo: makeClassCodeInfo('Leaf', leaf, {
+                        baseClasses: [{ name: 'Left', range: [0, 16, 0, 20] }, { name: 'Right', range: [0, 23, 0, 28] }]
+                    })
+                }
+            },
+            pathMap: { Base: baseUri, Left: leftUri, Right: rightUri }
+        })
+
+        const result = await findImplementations(baseUri, Position.create(0, 9), deps)
+        assert.strictEqual(result.status, 'complete')
+        assert.deepStrictEqual(result.locations.map(l => l.uri), [leafUri, leftUri, rightUri].map(uri => toCanonicalFileUri(uri)))
+    })
+
+    it('keeps verified implementations and warns about both skipped files and unavailable release information', async () => {
+        const baseUri = 'file:///C:/repo/Base.m'
+        const childUri = 'file:///C:/repo/Child.m'
+        const largeUri = 'file:///C:/repo/Large.m'
+        const base = 'classdef Base\nend'
+        const child = 'classdef Child < Base\nend'
+        const { deps } = createHarness({
+            files: {
+                [baseUri]: { src: base, open: true, codeInfo: makeClassCodeInfo('Base', base) },
+                [childUri]: {
+                    src: child,
+                    codeInfo: makeClassCodeInfo('Child', child, { baseClasses: [{ name: 'Base', range: [0, 17, 0, 21] }] })
+                }
+            },
+            pathMap: { Base: baseUri },
+            wsStateOverrides: {
+                state: 'partial',
+                eligibleFileKeys: new Set([baseUri, childUri, largeUri].map(uri => canonicalFileKey(uri))),
+                skippedFiles: [largeUri]
+            }
+        })
+        ;(ConfigurationManager.getConfiguration as sinon.SinonStub).resolves(createSettings({ maxFileSizeForAnalysis: 200 }))
+        deps.fileInfoIndex.markFileSkipped(largeUri, 'File exceeds maxFileSizeForAnalysis.')
+        const lifecycle = new MatlabLifecycleManager()
+        sinon.stub(lifecycle, 'getMatlabConnection').resolves({} as MatlabConnection)
+        const warn = sinon.stub(Logger, 'warn')
+        const provider = new ImplementationProvider(
+            lifecycle,
+            deps.fileInfoIndex,
+            deps.indexer,
+            deps.documentIndexer,
+            deps.pathResolver,
+            deps.workspaceIndexer,
+            deps.pathSynchronizer,
+            deps.externalMetadataProvider,
+            { getEnvironmentInfo: async () => null, probeSymbolCollisions: async () => [] }
+        )
+
+        const locations = await provider.handleImplementationRequest(
+            { textDocument: { uri: baseUri }, position: Position.create(0, 9) },
+            deps.documentManager
+        )
+        assert.deepStrictEqual(locations.map(l => l.uri), [toCanonicalFileUri(childUri)])
+        sinon.assert.calledOnce(warn)
+        const warning = warn.firstCall.args[0]
+        assert.match(warning, /partial/i)
+        assert.match(warning, /1 .*skipped/i)
+        assert.match(warning, /release/i)
     })
 
     it('finds Abstract method implementations, excludes intermediate Abstract re-declarations, and respects Access = {?Friend}', async () => {
@@ -948,7 +1039,7 @@ describe('ImplementationProvider (Wave 4)', () => {
         // #7: Sealed self-cycle returns 'partial' with cycles
         const sealedSelfRes = await findImplementations(sealedSelfUri, Position.create(0, 20), h1.deps)
         assert.strictEqual(sealedSelfRes.status, 'partial')
-        assert.strictEqual(sealedSelfRes.cycles?.length, 1)
+        assert.strictEqual(sealedSelfRes.cycles.length, 1)
 
         // #10: private/@Hidden/Hidden.m returns 'unsupported'
         const privRes = await findImplementations(privFolderUri, Position.create(0, 10), h1.deps)
@@ -978,8 +1069,8 @@ describe('ImplementationProvider (Wave 4)', () => {
         })
         const flakyRes = await findImplementations(extErrSubUri, Position.create(0, 23), h2.deps)
         assert.strictEqual(flakyRes.status, 'partial')
-        assert.strictEqual(flakyRes.unresolvedSuperclasses?.length, 1)
-        assert.strictEqual(flakyRes.unresolvedSuperclasses?.[0].superclassName, 'FlakyExt')
+        assert.strictEqual(flakyRes.unresolvedSuperclasses.length, 1)
+        assert.strictEqual(flakyRes.unresolvedSuperclasses[0].superclassName, 'FlakyExt')
     })
 
     it('enforces external @Class prototypes, intermediate abstract Access lists, Access={?DefiningClass}, Static compatibility, and sealed-method cycle reporting (Review R2 #2, #3, #4, #5, #6)', async () => {
@@ -1196,7 +1287,7 @@ describe('ImplementationProvider (Wave 4)', () => {
         // R2 #6: Sealed method inside Sealed self-cycle STILL reports cycle (`partial`)!
         const lockedRes = await findImplementations(sealedSelfUri, Position.create(2, 19), h.deps)
         assert.strictEqual(lockedRes.status, 'partial')
-        assert.strictEqual(lockedRes.cycles?.length, 1)
+        assert.strictEqual(lockedRes.cycles.length, 1)
 
         // R2 #2: External @ExtProto prototype returns @ExtProto/compute.m when present, partial when missing!
         const extComputeRes = await findImplementations(extProtoUri, Position.create(2, 14), h.deps)
