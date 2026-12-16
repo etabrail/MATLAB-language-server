@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v33
+# MATLAB Analysis Protocol v34
 
 ## Overview
 
@@ -8,7 +8,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 33
+      "version": 34
     }
   }
 }
@@ -16,7 +16,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 
 Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
-Install both repositories as a matched v33 pair. Both sides reject v32. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v34 pair. Both sides reject v33. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -444,9 +444,15 @@ The server is the sole owner of the planned filesystem inventory. Its mutation p
 - `touchedDirectoryUris` lists every original directory the edit touches, including empty subdirectories, as distinct canonical file URIs in canonical order. It contains a class folder tree root and its empty subdirectories for a safe delete, and a renamed directory root plus all of its subdirectories for a class rename. The original URI spelling is preserved, which matters for Windows case-only renames where the destination aliases the source. The array is present on every successful plan and may be empty.
 - The server fails closed during preparation if the edit references a directory that the planner did not inventory.
 
+#### Workspace-root protection
+
+Both rename and safe delete validate every source resource against the configured workspace roots once per layout attempt, independently of root order. Ordinary file edits and moves inside a root remain eligible. The server refuses to move or delete a directory `D` when any resolved root `R` satisfies `isPathWithinFolder(R, D)` — that is, when `D` is itself a configured root or contains a nested root (for example, renaming `@Solo` when `@Solo/private` is a workspace root). Standard LSP rename shares this check and rejects the request with `InvalidRequest`.
+
 #### Refusal decision and reference scan
 
 The server decides whether the operation can proceed. The `code` is `unsupported` for an unavailable operation, `partial` for an incomplete check or `rejected` for a confirmed conflict or invalid name. The `reasonCode` identifies the cause. Use exactly the [MutationReasonCode](../src/refactoring/MutationAnalysis.ts) values, including [ContractReasonCode](../src/refactoring/MatlabContractGuards.ts).
+
+When a directory move or deletion would move or delete a configured workspace root after an otherwise eligible layout and complete reference scan, the server returns `code: "unsupported"`, `reasonCode: "workspace_root_conflict"` and `scan: "complete"`, with empty `failedFiles`, `skippedFiles`, `unresolvedCandidates` and `collisions` (rename) or `blockingReferences` (safe delete). Serena renders this refusal as "The operation would move or delete a workspace root." without exposing filesystem paths. Keep `unsupported_layout` for unrelated layout refusals; there is no alias or translation between the two codes.
 
 The `scan` field describes reference analysis independently of the decision.
 
@@ -479,6 +485,8 @@ The server must retain every reference required for a correct rename or safe del
 
 Serena copies the plan and checks all affected paths before reserving them or requesting a seal. The check covers the paths named by the token inventory (`touchedFileHashes` and `touchedDirectoryUris`) and every rename destination, projected through the ordered edits. Apply renames in order. For an inner class file rename followed by its folder rename, check both the intermediate and final names. Apply the containing workspace folder's project rules even when a destination does not exist yet. An unignored file can move with a folder regardless of its extension. Serena rejects an edit that references a path outside the token inventory. Admission performs no filesystem traversal; the live transactional preflight and freshness checks remain.
 
+Serena also compares every original `touchedDirectoryUris` entry against its configured workspace roots (including a local project root that was not advertised to the server). If any original touched directory equals a configured root, Serena refuses the entire edit before reservation. Because `touchedDirectoryUris` inventories every subdirectory moved with a renamed folder, an exact match also catches implicit moves of nested roots that the server could not see.
+
 If any required path is excluded, reject the entire plan. Report the number of hidden paths without their names. Leave the files unchanged. Never remove an operation or rewrite the plan to fit project rules.
 
 ### Plan validation and synchronization
@@ -504,7 +512,7 @@ A stale result stops the transaction before any write. A synchronization failure
 
 Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in both `tests/fixtures/matlab-source-revision.json` and `tests/fixtures/matlab-navigation.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 159 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
+The gate requires all 168 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
 
 | Cases | Checks |
 | ---: | --- |
@@ -527,5 +535,8 @@ The gate requires all 159 cases to pass with zero skips. Each struct shape scena
 | 137-148 | Rename and safe delete with an admitted caller, mixed visibility, only a hidden blocker, an ignored conditional import, a skipped file or five hidden conflicts before an admitted example |
 | 149-155 | Admitted and excluded direct callers, an excluded rename destination, and admitted or excluded files during freshness and post-commit synchronization checks |
 | 156-159 | Nested class-folder deletion with empty subdirectories, an ignored empty directory in a renamed class folder, intermediate rename destinations of a class rename, and directory changes detected after planning |
+| 160-163 | Rename and safe delete of `@Solo` when `P` and `P/@Solo` are workspace roots, in both root orders |
+| 164-167 | Rename and safe delete of `@Solo` when `P` and `P/@Solo/private` are workspace roots, in both root orders |
+| 168 | Rename of `@Solo` when `P` and sibling `P/@Solo2` are workspace roots, returning the inner file rename before the outer folder rename |
 
 Release or roll back the two builds together.

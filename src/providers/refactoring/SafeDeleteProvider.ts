@@ -32,9 +32,9 @@ import {
 import { evaluateMatlabContractGuards } from '../../refactoring/MatlabContractGuards'
 import type { ExpectedClassFolderTree } from '../../refactoring/MutationPlanManager'
 import { MutationAnalysis, refuse, SafeDeleteDraft, SafeDeleteRefusal } from '../../refactoring/MutationAnalysis'
+import MutationPathPolicy from '../../refactoring/MutationPathPolicy'
 import {
     canonicalFileKey,
-    isPathWithinFolder,
     joinNormalizedPath,
     normalizeFileSystemPath,
     normalizeMatlabSourceText,
@@ -355,78 +355,10 @@ function sortAndValidateNonOverlappingEdits (sourceIndex: SourceIndex, edits: Te
 }
 
 interface ClassFolderInspection {
-    readonly reasonCode?: 'symbolic_link'
+    readonly reasonCode?: 'symbolic_link' | 'workspace_root_conflict'
     readonly ok: boolean
     readonly reason?: string
     readonly emptySubdirUris: readonly string[]
-}
-
-/**
- * Verifies that `targetFsPath` is NOT a symbolic link, matches `expectedKind` (`'file'` or `'directory'`),
- * and its resolved `realpath` is strictly contained within at least one active workspace root's `realpath`.
- */
-async function validateDeletePathNotSymlinkAndContained (
-    targetFsPath: string,
-    workspaceRootUris: readonly string[],
-    expectedKind: 'file' | 'directory'
-): Promise<{ ok: true } | { ok: false, reason: string, reasonCode?: 'symbolic_link' }> {
-    const normalizedTarget = normalizeFileSystemPath(targetFsPath)
-    let lstat
-    try {
-        lstat = await fs.lstat(normalizedTarget)
-    } catch (err: unknown) {
-        return { ok: false, reason: `Cannot inspect deletion target "${normalizedTarget}": ${String(err)}` }
-    }
-    if (lstat.isSymbolicLink()) {
-        return { ok: false, reasonCode: 'symbolic_link', reason: `Cannot safely delete symbolic link "${normalizedTarget}".` }
-    }
-    if (expectedKind === 'directory' && !lstat.isDirectory()) {
-        return { ok: false, reason: `Expected directory at "${normalizedTarget}", found non-directory.` }
-    }
-    if (expectedKind === 'file' && !lstat.isFile()) {
-        return { ok: false, reason: `Expected regular file at "${normalizedTarget}", found non-file.` }
-    }
-
-    let realTarget: string
-    try {
-        realTarget = normalizeFileSystemPath(await fs.realpath(normalizedTarget))
-    } catch (err: unknown) {
-        return { ok: false, reason: `Cannot resolve real path for "${normalizedTarget}": ${String(err)}` }
-    }
-    const realTargetUri = toCanonicalFileUri(realTarget)
-    const realTargetKey = canonicalFileKey(realTargetUri)
-
-    if (workspaceRootUris.length === 0) {
-        return { ok: false, reason: 'No active workspace roots are available to validate deletion containment.' }
-    }
-
-    let contained = false
-    for (const rootUri of workspaceRootUris) {
-        const rootFsPath = tryGetNormalizedFsPath(rootUri)
-        if (rootFsPath == null) {
-            continue
-        }
-        let realRoot: string
-        try {
-            realRoot = normalizeFileSystemPath(await fs.realpath(rootFsPath))
-        } catch {
-            continue
-        }
-        const realRootUri = toCanonicalFileUri(realRoot)
-        if (canonicalFileKey(realRootUri) === realTargetKey) {
-            return { ok: false, reason: `Refusing to delete workspace root "${normalizedTarget}".` }
-        }
-        if (isPathWithinFolder(realTargetUri, realRootUri)) {
-            contained = true
-            break
-        }
-    }
-
-    if (!contained) {
-        return { ok: false, reason: `Deletion target "${normalizedTarget}" resolves outside configured workspace roots.` }
-    }
-
-    return { ok: true }
 }
 
 /**
@@ -439,15 +371,15 @@ async function validateDeletePathNotSymlinkAndContained (
 async function inspectClassFolderForDeletion (
     classFolderFsPath: string,
     classdefFsPath: string,
-    workspaceRootUris: readonly string[]
+    pathPolicy: MutationPathPolicy
 ): Promise<ClassFolderInspection> {
     const normalizedRoot = normalizeFileSystemPath(classFolderFsPath)
     const normalizedClassdef = normalizeFileSystemPath(classdefFsPath)
-    const rootCheck = await validateDeletePathNotSymlinkAndContained(normalizedRoot, workspaceRootUris, 'directory')
+    const rootCheck = await pathPolicy.checkPath(normalizedRoot, 'directory')
     if (!rootCheck.ok) {
         return { ok: false, reason: rootCheck.reason, reasonCode: rootCheck.reasonCode, emptySubdirUris: [] }
     }
-    const classdefCheck = await validateDeletePathNotSymlinkAndContained(normalizedClassdef, workspaceRootUris, 'file')
+    const classdefCheck = await pathPolicy.checkPath(normalizedClassdef, 'file')
     if (!classdefCheck.ok) {
         return { ok: false, reason: classdefCheck.reason, reasonCode: classdefCheck.reasonCode, emptySubdirUris: [] }
     }
@@ -683,10 +615,10 @@ export default class SafeDeleteProvider {
             readonly ok: false
             readonly status: 'partial' | 'unsupported'
             readonly reason: string
-            readonly reasonCode?: 'symbolic_link' | 'local_helpers'
+            readonly reasonCode?: 'symbolic_link' | 'local_helpers' | 'workspace_root_conflict'
         }
         > {
-        const workspaceRootUris = this.deps.workspaceIndexer.getWorkspaceFolderUris().map(u => toCanonicalFileUri(u))
+        const pathPolicy = new MutationPathPolicy(this.deps.workspaceIndexer.getWorkspaceFolderUris(), 'delete')
 
         // ---- Case 1: Sole primary function (`public_function`) ----
         if (target.kind === 'public_function') {
@@ -726,7 +658,7 @@ export default class SafeDeleteProvider {
             if (defFsPath == null) {
                 return { ok: false, status: 'partial', reason: `Cannot resolve filesystem path for ${defUri}` }
             }
-            const pathCheck = await validateDeletePathNotSymlinkAndContained(defFsPath, workspaceRootUris, 'file')
+            const pathCheck = await pathPolicy.checkPath(defFsPath, 'file')
             if (!pathCheck.ok) {
                 return { ok: false, status: 'unsupported', reason: pathCheck.reason, reasonCode: pathCheck.reasonCode }
             }
@@ -782,7 +714,7 @@ export default class SafeDeleteProvider {
                 if (defFsPath == null) {
                     return { ok: false, status: 'partial', reason: `Cannot resolve filesystem path for ${defUri}` }
                 }
-                const pathCheck = await validateDeletePathNotSymlinkAndContained(defFsPath, workspaceRootUris, 'file')
+                const pathCheck = await pathPolicy.checkPath(defFsPath, 'file')
                 if (!pathCheck.ok) {
                     return { ok: false, status: 'unsupported', reason: pathCheck.reason, reasonCode: pathCheck.reasonCode }
                 }
@@ -811,7 +743,7 @@ export default class SafeDeleteProvider {
                 return { ok: false, status: 'partial', reason: `Cannot resolve filesystem path for ${defUri}` }
             }
             const classFolderFsPath = path.dirname(defFsPath)
-            const folderInspection = await inspectClassFolderForDeletion(classFolderFsPath, defFsPath, workspaceRootUris)
+            const folderInspection = await inspectClassFolderForDeletion(classFolderFsPath, defFsPath, pathPolicy)
             if (!folderInspection.ok) {
                 return {
                     ok: false,
@@ -1103,7 +1035,7 @@ export default class SafeDeleteProvider {
             if (methodFsPath == null) {
                 return { ok: false, status: 'partial', reason: `Cannot resolve filesystem path for ${methodUri}` }
             }
-            const methodPathCheck = await validateDeletePathNotSymlinkAndContained(methodFsPath, workspaceRootUris, 'file')
+            const methodPathCheck = await pathPolicy.checkPath(methodFsPath, 'file')
             if (!methodPathCheck.ok) {
                 return { ok: false, status: 'unsupported', reason: methodPathCheck.reason, reasonCode: methodPathCheck.reasonCode }
             }

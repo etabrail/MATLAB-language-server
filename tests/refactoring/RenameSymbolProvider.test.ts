@@ -811,6 +811,99 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
         }
     })
 
+    it('refuses @Class rename when the class folder is or contains a workspace root regardless of folder order', async () => {
+        const h = await createRenameHarness()
+        try {
+            const clsDir = path.join(h.rootDir, '@Solo')
+            const privDir = path.join(clsDir, 'private')
+            await fs.mkdir(privDir, { recursive: true })
+            const makeClassInfo = (name: string, folder: string): CodeInfo => makeCodeInfo({
+                hasClassInfo: true,
+                classDefFolder: folder,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name, range: [0, 9, 0, 9 + name.length] },
+                        range: [0, 0, 1, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks: [],
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: []
+                    }
+                }
+            })
+            const clsUri = await h.addDiskFile('@Solo/Solo.m', 'classdef Solo\nend\n', makeClassInfo('Solo', clsDir))
+            const siblingDir = path.join(h.rootDir, '@Solo2')
+            await h.addDiskFile('@Solo2/Solo2.m', 'classdef Solo2\nend\n', makeClassInfo('Solo2', siblingDir))
+            const fnUri = await h.addDiskFile('standaloneFn.m', 'function y = standaloneFn()\n    y = 1;\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('standaloneFn', [0, 13, 0, 25], [0, 0, 2, 3], { outputArgs: ['y'] })]
+                }
+            }))
+            h.resolveMap.set('Solo', { status: 'resolved', uri: clsUri, canonicalKey: canonicalFileKey(clsUri), fsPath: tryGetNormalizedFsPath(clsUri)! })
+            h.resolveMap.set('standaloneFn', { status: 'resolved', uri: fnUri, canonicalKey: canonicalFileKey(fnUri), fsPath: tryGetNormalizedFsPath(fnUri)! })
+
+            const clsDirUri = toCanonicalFileUri(clsDir)
+            const privDirUri = toCanonicalFileUri(privDir)
+            const siblingDirUri = toCanonicalFileUri(siblingDir)
+            const setRoots = (folders: string[]): void => {
+                ;(h.workspaceIndexer as any).getWorkspaceFolderUris = () => folders
+            }
+
+            for (const protectedDir of [clsDirUri, privDirUri]) {
+                for (const folders of [[h.rootUri, protectedDir], [protectedDir, h.rootUri]]) {
+                    setRoots(folders)
+                    const res = await h.planRename(clsUri, 'Solo', 'New')
+                    assertRefused(res, 'unsupported')
+                    assert.strictEqual(res.reasonCode, 'workspace_root_conflict')
+                    assert.strictEqual(res.scan, 'complete')
+                    assert.deepStrictEqual(res.collisions, [])
+                    assert.deepStrictEqual(res.failedFiles, [])
+                    assert.deepStrictEqual(res.skippedFiles, [])
+                    assert.deepStrictEqual(res.unresolvedCandidates, [])
+
+                    await h.openDoc(clsUri)
+                    await assert.rejects(
+                        async () => await h.renameProvider.handleRenameRequest(
+                            { textDocument: { uri: clsUri }, position: Position.create(0, 10), newName: 'New' },
+                            h.documentManager
+                        ),
+                        (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InvalidRequest
+                    )
+                    await h.closeDoc(clsUri)
+                }
+            }
+
+            setRoots([h.rootUri, clsDirUri])
+            const fileRename = await h.planRename(fnUri, 'standaloneFn', 'renamedFn')
+            assertPlanned(fileRename)
+
+            setRoots([h.rootUri, siblingDirUri])
+            const siblingRename = await h.planRename(clsUri, 'Solo', 'New')
+            assertPlanned(siblingRename)
+            const renames = (siblingRename.workspaceEdit.documentChanges ?? []).filter((c): c is RenameFile => 'kind' in c && c.kind === 'rename')
+            assert.deepStrictEqual(renames.map(r => [r.oldUri, r.newUri]), [
+                [clsUri, toCanonicalFileUri(path.join(clsDir, 'New.m'))],
+                [clsDirUri, toCanonicalFileUri(path.join(h.rootDir, '@New'))]
+            ])
+        } finally {
+            await h.cleanup()
+        }
+    })
+
     it('renames @Class folder in strict deterministic order (TextDocumentEdits -> inner Class.m -> @Class dir) and seals @Class descendants in MutationPlanManager', async () => {
         const h = await createRenameHarness()
         try {

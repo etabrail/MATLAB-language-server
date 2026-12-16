@@ -901,6 +901,91 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
         }
     })
 
+    it('refuses @Class safe delete when the class folder is or contains a workspace root regardless of folder order', async () => {
+        const h = await createDiskHarness()
+        try {
+            const clsDir = path.join(h.rootDir, '@Solo')
+            const privDir = path.join(clsDir, 'private')
+            await fs.mkdir(privDir, { recursive: true })
+            const clsUri = await h.addDiskFile('@Solo/Solo.m', 'classdef Solo\nend\n', makeCodeInfo({
+                hasClassInfo: true,
+                classDefFolder: toCanonicalFileUri(clsDir),
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'Solo', range: [0, 9, 0, 13] },
+                        range: [0, 0, 1, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: []
+                    }
+                }
+            }))
+            const unusedUri = await h.addDiskFile('unusedFn.m', 'function unusedFn()\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('unusedFn', [0, 9, 0, 17], [0, 0, 1, 3])]
+                }
+            }))
+            h.resolveMap.set('Solo', {
+                status: 'resolved',
+                uri: clsUri,
+                canonicalKey: canonicalFileKey(clsUri),
+                fsPath: path.join(clsDir, 'Solo.m')
+            })
+
+            const clsDirUri = toCanonicalFileUri(clsDir)
+            const privDirUri = toCanonicalFileUri(privDir)
+            const siblingDir = path.join(h.rootDir, '@Solo2')
+            await fs.mkdir(siblingDir, { recursive: true })
+            const siblingDirUri = toCanonicalFileUri(siblingDir)
+            const setRoots = (folders: string[]): void => {
+                ;(h.workspaceIndexer as any).getWorkspaceFolderUris = () => folders
+            }
+
+            for (const protectedDir of [clsDirUri, privDirUri]) {
+                for (const folders of [[h.rootUri, protectedDir], [protectedDir, h.rootUri]]) {
+                    setRoots(folders)
+                    const res = await h.planSafeDelete(clsUri, 'Solo')
+                    assertRefused(res, 'unsupported')
+                    assert.strictEqual(res.reasonCode, 'workspace_root_conflict')
+                    assert.strictEqual(res.scan, 'complete')
+                    assert.deepStrictEqual(res.blockingReferences, [])
+                    assert.deepStrictEqual(res.failedFiles, [])
+                    assert.deepStrictEqual(res.skippedFiles, [])
+                    assert.deepStrictEqual(res.unresolvedCandidates, [])
+                }
+            }
+
+            setRoots([h.rootUri, clsDirUri])
+            const fileDelete = await h.planSafeDelete(unusedUri, 'unusedFn')
+            assertPlanned(fileDelete)
+
+            setRoots([h.rootUri, siblingDirUri])
+            const siblingDelete = await h.planSafeDelete(clsUri, 'Solo')
+            assertPlanned(siblingDelete)
+            assert.deepStrictEqual(
+                (siblingDelete.workspaceEdit.documentChanges ?? []).map(op => (op as DeleteFile).uri),
+                [clsUri, privDirUri, clsDirUri]
+            )
+        } finally {
+            await h.cleanup()
+        }
+    })
+
     it('enforces @Class folder child-before-parent deletion, external method prototype removal, private property+accessor co-deletion, and OOP/TestCase/special-method guards', async () => {
         const h = await createDiskHarness()
         try {
@@ -962,7 +1047,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                     toCanonicalFileUri(path.join(h.rootDir, '@SoloClass'))
                 ]
             )
-            // The v33 token inventories the class folder tree, empty subdirectories included.
+            // The v34 token inventories the class folder tree, empty subdirectories included.
             assert.deepStrictEqual(
                 classRes.planToken.touchedDirectoryUris,
                 [

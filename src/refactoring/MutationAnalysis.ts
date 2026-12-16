@@ -39,7 +39,7 @@ export type MutationReasonCode =
     | 'global_variable' | 'references_incomplete' | 'rename_collision' | 'same_name'
     | 'invalid_identifier' | 'name_too_long' | 'reserved_keyword' | 'context_keyword'
     | 'unsupported_layout' | 'no_occurrences' | 'edit_unverified' | 'validation_incomplete'
-    | 'variable_delete' | 'blocking_references' | 'local_helpers' | 'symbolic_link' | 'plan_unverified'
+    | 'variable_delete' | 'blocking_references' | 'local_helpers' | 'symbolic_link' | 'workspace_root_conflict' | 'plan_unverified'
 
 interface Diagnostics {
     readonly failedFiles: readonly string[]

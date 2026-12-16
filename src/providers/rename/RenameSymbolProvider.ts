@@ -1,6 +1,5 @@
 // Copyright 2025 - 2026 The MathWorks, Inc.
 
-import * as fs from 'fs/promises'
 import * as path from 'path'
 import {
     ErrorCodes,
@@ -72,13 +71,12 @@ import {
 } from '../../refactoring/MatlabRenameValidator'
 import {
     canonicalFileKey,
-    isPathWithinFolder,
     joinNormalizedPath,
-    normalizeFileSystemPath,
     normalizeMatlabSourceText,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../../utils/CanonicalUriUtils'
+import MutationPathPolicy from '../../refactoring/MutationPathPolicy'
 import * as FileNameUtils from '../../utils/FileNameUtils'
 
 export interface RenameCrossFileDependencies {
@@ -156,74 +154,6 @@ function getFunctionScopeUri (fnScope: MatlabFunctionScopeInfo): string {
 
 function locationKey (uri: string, range: Range): string {
     return `${canonicalFileKey(uri)}:${range.start.line}:${range.start.character}-${range.end.line}:${range.end.character}`
-}
-
-/**
- * Verifies that `targetFsPath` is NOT a symbolic link, matches `expectedKind` (`'file'` or `'directory'`),
- * and its resolved `realpath` is strictly contained within at least one active workspace root's `realpath`.
- */
-async function validateRenamePathNotSymlinkAndContained (
-    targetFsPath: string,
-    workspaceRootUris: readonly string[],
-    expectedKind: 'file' | 'directory'
-): Promise<{ ok: true } | { ok: false, reason: string, reasonCode?: 'symbolic_link' }> {
-    const normalizedTarget = normalizeFileSystemPath(targetFsPath)
-    let lstat
-    try {
-        lstat = await fs.lstat(normalizedTarget)
-    } catch (err: unknown) {
-        return { ok: false, reason: `Cannot inspect rename source "${normalizedTarget}": ${String(err)}` }
-    }
-    if (lstat.isSymbolicLink()) {
-        return { ok: false, reasonCode: 'symbolic_link', reason: `Cannot safely rename symbolic link "${normalizedTarget}".` }
-    }
-    if (expectedKind === 'directory' && !lstat.isDirectory()) {
-        return { ok: false, reason: `Expected directory at "${normalizedTarget}", found non-directory.` }
-    }
-    if (expectedKind === 'file' && !lstat.isFile()) {
-        return { ok: false, reason: `Expected regular file at "${normalizedTarget}", found non-file.` }
-    }
-
-    let realTarget: string
-    try {
-        realTarget = normalizeFileSystemPath(await fs.realpath(normalizedTarget))
-    } catch (err: unknown) {
-        return { ok: false, reason: `Cannot resolve real path for "${normalizedTarget}": ${String(err)}` }
-    }
-    const realTargetUri = toCanonicalFileUri(realTarget)
-    const realTargetKey = canonicalFileKey(realTargetUri)
-
-    if (workspaceRootUris.length === 0) {
-        return { ok: false, reason: 'No active workspace roots are available to validate rename containment.' }
-    }
-
-    let contained = false
-    for (const rootUri of workspaceRootUris) {
-        const rootFsPath = tryGetNormalizedFsPath(rootUri)
-        if (rootFsPath == null) {
-            continue
-        }
-        let realRoot: string
-        try {
-            realRoot = normalizeFileSystemPath(await fs.realpath(rootFsPath))
-        } catch {
-            continue
-        }
-        const realRootUri = toCanonicalFileUri(realRoot)
-        if (canonicalFileKey(realRootUri) === realTargetKey) {
-            return { ok: false, reason: `Refusing to rename workspace root "${normalizedTarget}".` }
-        }
-        if (isPathWithinFolder(realTargetUri, realRootUri)) {
-            contained = true
-            break
-        }
-    }
-
-    if (!contained) {
-        return { ok: false, reason: `Rename target "${normalizedTarget}" resolves outside configured workspace roots.` }
-    }
-
-    return { ok: true }
 }
 
 /**
@@ -661,11 +591,11 @@ class RenameSymbolProvider {
             readonly ok: false
             readonly status: RefusalCode
             readonly reason: string
-            readonly reasonCode?: 'symbolic_link'
+            readonly reasonCode?: 'symbolic_link' | 'workspace_root_conflict'
         }
         > {
         const deps = this.crossFileDeps
-        const workspaceRootUris = deps.workspaceIndexer.getWorkspaceFolderUris().map(u => toCanonicalFileUri(u))
+        const pathPolicy = new MutationPathPolicy(deps.workspaceIndexer.getWorkspaceFolderUris(), 'rename')
 
         // ---- Case 1: File-local targets (`local_file`) ----
         if (target.kind === 'local_file') {
@@ -702,7 +632,7 @@ class RenameSymbolProvider {
             if (defFsPath == null) {
                 return { ok: false, status: 'partial', reason: `Cannot resolve filesystem path for ${defUri}` }
             }
-            const pathCheck = await validateRenamePathNotSymlinkAndContained(defFsPath, workspaceRootUris, 'file')
+            const pathCheck = await pathPolicy.checkPath(defFsPath, 'file')
             if (!pathCheck.ok) {
                 return { ok: false, status: 'unsupported', reason: pathCheck.reason, reasonCode: pathCheck.reasonCode }
             }
@@ -748,7 +678,7 @@ class RenameSymbolProvider {
             if (defFsPath == null) {
                 return { ok: false, status: 'partial', reason: `Cannot resolve filesystem path for ${defUri}` }
             }
-            const fileCheck = await validateRenamePathNotSymlinkAndContained(defFsPath, workspaceRootUris, 'file')
+            const fileCheck = await pathPolicy.checkPath(defFsPath, 'file')
             if (!fileCheck.ok) {
                 return { ok: false, status: 'unsupported', reason: fileCheck.reason, reasonCode: fileCheck.reasonCode }
             }
@@ -798,7 +728,7 @@ class RenameSymbolProvider {
                 }
             }
             const classFolderFsPath = path.dirname(defFsPath)
-            const folderCheck = await validateRenamePathNotSymlinkAndContained(classFolderFsPath, workspaceRootUris, 'directory')
+            const folderCheck = await pathPolicy.checkPath(classFolderFsPath, 'directory')
             if (!folderCheck.ok) {
                 return { ok: false, status: 'unsupported', reason: folderCheck.reason, reasonCode: folderCheck.reasonCode }
             }
@@ -977,7 +907,7 @@ class RenameSymbolProvider {
             if (methodFsPath == null) {
                 return { ok: false, status: 'partial', reason: `Cannot resolve filesystem path for ${methodUri}` }
             }
-            const methodCheck = await validateRenamePathNotSymlinkAndContained(methodFsPath, workspaceRootUris, 'file')
+            const methodCheck = await pathPolicy.checkPath(methodFsPath, 'file')
             if (!methodCheck.ok) {
                 return { ok: false, status: 'unsupported', reason: methodCheck.reason, reasonCode: methodCheck.reasonCode }
             }
