@@ -463,7 +463,6 @@ class BoundSourceGuard {
     private readonly readDiskBytes: (fsPath: string) => Promise<Buffer>
     private initialSessionRevision: string | null = null
     private readonly validators: Array<() => void> = []
-    private readonly cleanup: Array<() => void> = []
     private tracker?: NavigationReadTracker
 
     constructor (
@@ -488,7 +487,7 @@ class BoundSourceGuard {
         this.initialSessionRevision = this.deps.matlabLifecycleManager.getEstablishedSessionRevision?.() ?? null
     }
 
-    private throwIfCancelled (): void {
+    throwIfCancelled (): void {
         if (this.cancellationToken?.isCancellationRequested === true) {
             throw new ResponseError(LSPErrorCodes.RequestCancelled, 'MATLAB analysis cancelled.')
         }
@@ -508,21 +507,15 @@ class BoundSourceGuard {
         this.validators.push(validate)
     }
 
-    onDiscard (discard: () => void): void {
-        this.cleanup.push(discard)
-    }
-
-    async run<T> (execute: (guard: BoundAnalysisAttempt) => Promise<T>): Promise<T> {
+    async run<T, R> (execute: BoundAnalysis<T>, finalize: (value: T) => R): Promise<R> {
         for (let attempt = 1; ; attempt++) {
             this.validators.length = 0
-            this.cleanup.length = 0
             this.tracker = undefined
             try {
                 this.assertCurrent()
                 this.beginSession()
-                return await this.executeAttempt(execute)
+                return await this.executeAttempt(execute, finalize)
             } catch (error) {
-                for (const discard of this.cleanup) discard()
                 if (error instanceof ConsistencyInvalidatedError && attempt < MAX_CONSISTENCY_ATTEMPTS) continue
                 if (error instanceof BoundInputStaleError || error instanceof ConsistencyInvalidatedError) {
                     throw new ResponseError(LSPErrorCodes.ContentModified, error.message)
@@ -534,7 +527,7 @@ class BoundSourceGuard {
         }
     }
 
-    private async executeAttempt<T> (execute: (guard: BoundAnalysisAttempt) => Promise<T>): Promise<T> {
+    private async executeAttempt<T, R> (execute: BoundAnalysis<T>, finalize: (value: T) => R): Promise<R> {
         let outcome: { result: T } | { error: unknown }
         try {
             outcome = { result: await execute(this) }
@@ -561,7 +554,8 @@ class BoundSourceGuard {
         if (check != null && !check.consistent) throw new ConsistencyInvalidatedError(check.reason)
         for (const validate of this.validators) validate()
         if ('error' in outcome) throw outcome.error
-        return outcome.result
+        this.throwIfCancelled()
+        return finalize(outcome.result)
     }
 
     async prepare (): Promise<PreparedSource> {
@@ -802,7 +796,9 @@ export interface BoundAnalysisOptions {
     readonly onAttempt?: () => void
 }
 
-export type BoundAnalysisAttempt = Pick<BoundSourceGuard, 'beginSession' | 'prepare' | 'track' | 'onValidate' | 'onDiscard'>
+export type BoundAnalysisAttempt = Pick<BoundSourceGuard, 'beginSession' | 'prepare' | 'track' | 'onValidate' | 'throwIfCancelled'>
+
+type BoundAnalysis<T> = (attempt: BoundAnalysisAttempt) => Promise<T>
 
 export default class MatlabNavigationSession {
     constructor (
@@ -811,13 +807,31 @@ export default class MatlabNavigationSession {
     ) {}
 
     /** Keep one target revision while retrying changes to its dependencies. */
-    async runBoundAnalysis<T> (
+    runBoundAnalysis<T> (
         target: BoundSymbolTarget | BoundScriptTarget,
-        documents: TextDocuments<TextDocument>,
+        documentManager: TextDocuments<TextDocument>,
         options: BoundAnalysisOptions | undefined,
-        execute: (attempt: BoundAnalysisAttempt) => Promise<T>
-    ): Promise<T> {
-        return await new BoundSourceGuard(this.deps, target, documents, options?.cancellationToken).run(execute)
+        execute: BoundAnalysis<T>
+    ): Promise<T>
+
+    /** Publish synchronously after validating the successful attempt, within the same retry boundary. */
+    runBoundAnalysis<T, R> (
+        target: BoundSymbolTarget | BoundScriptTarget,
+        documentManager: TextDocuments<TextDocument>,
+        options: BoundAnalysisOptions | undefined,
+        execute: BoundAnalysis<T>,
+        finalize: (value: T) => R
+    ): Promise<R>
+
+    async runBoundAnalysis<T, R> (
+        target: BoundSymbolTarget | BoundScriptTarget,
+        documentManager: TextDocuments<TextDocument>,
+        options: BoundAnalysisOptions | undefined,
+        execute: BoundAnalysis<T>,
+        finalize?: (value: T) => R
+    ): Promise<T | R> {
+        const guard = new BoundSourceGuard(this.deps, target, documentManager, options?.cancellationToken)
+        return await guard.run<T, T | R>(execute, finalize ?? (value => value))
     }
 
     private async connect (guard: BoundAnalysisAttempt, requestType: RequestType): Promise<void> {

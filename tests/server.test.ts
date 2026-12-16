@@ -57,7 +57,7 @@ import PathSynchronizer from '../src/lifecycle/PathSynchronizer'
 import PathResolver from '../src/providers/navigation/PathResolver'
 import { startServer } from '../src/server'
 
-const MATLAB_ANALYSIS_PROTOCOL_VERSION = 28
+const MATLAB_ANALYSIS_PROTOCOL_VERSION = 29
 const analysisCapabilities = { matlabAnalysisProtocol: { version: MATLAB_ANALYSIS_PROTOCOL_VERSION } } as const
 
 interface MockLspConnection {
@@ -1119,10 +1119,15 @@ describe('server lifecycle and diagnostics orchestration', () => {
         const lsp = createMockLspConnection()
         ClientConnection._setConnection(lsp.connection)
 
-        const planStub = sinon.stub(MutationPlanningSession.prototype, 'plan').resolves({
-            status: 'unsupported',
-            reason: 'Unsupported target'
-        })
+        const planStub = sinon.stub(MutationPlanningSession.prototype, 'plan').callsFake(async params => ({
+            outcome: 'refused' as const,
+            code: 'unsupported' as const,
+            reason: 'Unsupported target',
+            failedFiles: [],
+            skippedFiles: [],
+            unresolvedCandidates: [],
+            ...((params as { operation: string }).operation === 'rename' ? { collisions: [] } : { blockingReferences: [] })
+        }))
         const freshnessStub = sinon.stub(MutationPlanManager.prototype, 'validatePlanFreshness').resolves({
             fresh: false,
             reason: 'Unknown plan'

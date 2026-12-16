@@ -1,0 +1,196 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import { Location, Position, TextDocuments, WorkspaceEdit } from 'vscode-languageserver'
+import { TextDocument } from 'vscode-languageserver-textdocument'
+import { buildClassHierarchyIndex, ClassHierarchyIndex } from '../indexing/ClassHierarchyIndex'
+import {
+    AnalyzedReferenceAttempt,
+    runSingleCrossFileReferencesAttempt,
+    UnresolvedCandidateInfo
+} from '../indexing/CrossFileReferenceEngine'
+import {
+    BoundAnalysisAttempt,
+    ConsistencyInvalidatedError,
+    NavigationReadTracker,
+    NavigationSessionDependencies
+} from '../indexing/MatlabNavigationSession'
+import { RequestType } from '../indexing/SymbolSearchService'
+import { isWorkspaceAnalysisSnapshotUnchanged } from '../indexing/WorkspaceAnalysisSnapshot'
+import { WorkspaceIndexState } from '../indexing/WorkspaceIndexer'
+import ClientCapabilitiesManager from '../lifecycle/ClientCapabilitiesManager'
+import ConfigurationManager from '../lifecycle/ConfigurationManager'
+import { PlanMutationParams } from '../providers/navigation/MatlabNavigationProtocol'
+import { canonicalFileKey } from '../utils/CanonicalUriUtils'
+import { isMFile } from '../utils/FileNameUtils'
+import { RenameEnvironmentInfo } from './MatlabRenameEnvironmentService'
+import { RenameCollisionInfo } from './MatlabRenameValidator'
+import type { ExpectedClassFolderTree } from './MutationPlanManager'
+
+type RequiredServices = 'workspaceIndexer' | 'pathSynchronizer' | 'renameEnvProvider'
+export type MutationDependencies = NavigationSessionDependencies & Required<Pick<NavigationSessionDependencies, RequiredServices>>
+
+export type RefusalCode = 'partial' | 'unsupported' | 'rejected'
+
+interface Diagnostics {
+    readonly failedFiles: readonly string[]
+    readonly skippedFiles: readonly string[]
+    readonly unresolvedCandidates: readonly UnresolvedCandidateInfo[]
+}
+
+export interface Refusal extends Diagnostics {
+    readonly outcome: 'refused'
+    readonly code: RefusalCode
+    readonly reason: string
+}
+
+export interface RenameRefusal extends Refusal {
+    readonly collisions: readonly RenameCollisionInfo[]
+}
+
+export interface SafeDeleteRefusal extends Refusal {
+    readonly blockingReferences: readonly Location[]
+}
+
+export function refuse (code: RefusalCode, reason: string, evidence: Partial<Diagnostics> = {}): Refusal {
+    return {
+        outcome: 'refused',
+        code,
+        reason,
+        failedFiles: evidence.failedFiles ?? [],
+        skippedFiles: evidence.skippedFiles ?? [],
+        unresolvedCandidates: evidence.unresolvedCandidates ?? []
+    }
+}
+
+interface EditDraft {
+    readonly outcome: 'draft'
+    readonly workspaceEdit: WorkspaceEdit
+    readonly summary: string
+}
+
+export interface RenameDraft extends EditDraft {
+    readonly operation: 'rename'
+    readonly newName: string
+    readonly hasResourceOperations: boolean
+}
+
+export interface SafeDeleteDraft extends EditDraft {
+    readonly operation: 'safe_delete'
+    readonly expectedClassFolderTrees?: readonly ExpectedClassFolderTree[]
+}
+
+interface BoundSelection {
+    readonly guard: BoundAnalysisAttempt
+    readonly tracker: NavigationReadTracker
+    verifySelection: (declarations: readonly Location[]) => void
+}
+
+export interface MutationAnalysis {
+    readonly outcome: 'analyzed'
+    readonly canonicalUri: string
+    readonly position: Position
+    readonly documentManager: TextDocuments<TextDocument>
+    readonly attempt: AnalyzedReferenceAttempt
+    readonly eligibleWorkspaceKeys: ReadonlySet<string>
+    readonly hierarchy?: ClassHierarchyIndex
+    readonly environment: RenameEnvironmentInfo
+    checkCurrent: () => void
+}
+
+/** Analyze one workspace snapshot. An incomplete scan still supplies confirmed matches. */
+export async function analyzeMutation (
+    deps: MutationDependencies,
+    documentManager: TextDocuments<TextDocument>,
+    canonicalUri: string,
+    position: Position,
+    operation: PlanMutationParams['operation'],
+    selection?: BoundSelection
+): Promise<MutationAnalysis | Refusal> {
+    const { documentIndexer, workspaceIndexer } = deps
+    const rename = operation === 'rename'
+    const resource = rename ? 'rename' : 'delete'
+    if (selection != null && !deps.matlabLifecycleManager.isMatlabConnected()) {
+        return refuse('unsupported', 'MATLAB connection is required for mutation planning.')
+    }
+    if (!(await ConfigurationManager.getConfiguration()).indexWorkspace) {
+        return refuse('unsupported', 'MATLAB.indexWorkspace must be enabled for mutation planning.')
+    }
+    if (selection != null && (!ClientCapabilitiesManager.hasWorkspaceEditDocumentChanges() ||
+        !ClientCapabilitiesManager.hasWorkspaceEditResourceOperation(resource))) {
+        return refuse('unsupported', `Mutation planning requires workspace.workspaceEdit.documentChanges and resourceOperations: ["${resource}"].`)
+    }
+
+    selection?.guard.throwIfCancelled()
+    const environment = await deps.renameEnvProvider.getEnvironmentInfo()
+    if (environment == null) {
+        return refuse('partial', 'Cannot verify import precedence without MATLAB release information.')
+    }
+
+    selection?.guard.throwIfCancelled()
+    await documentIndexer.ensureAllOpenDocumentsIndexed(documentManager.all())
+    selection?.guard.throwIfCancelled()
+    let workspace: WorkspaceIndexState
+    try {
+        workspace = await workspaceIndexer.ensureWorkspaceIndexed(deps.workspaceIndexTimeoutMs ?? 60_000)
+    } catch (error) {
+        return refuse('partial', `Workspace indexing failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    selection?.guard.throwIfCancelled()
+    if (workspace.state !== 'complete') {
+        return refuse(workspace.state === 'idle' ? 'unsupported' : 'partial',
+            workspace.error ?? `Workspace indexing is ${workspace.state}.`, workspace)
+    }
+
+    const view = { ...deps, documentManager, trackedView: selection?.tracker }
+    const attempt = await runSingleCrossFileReferencesAttempt(canonicalUri, position, {
+        ...view,
+        requestType: rename ? RequestType.RenameSymbol : RequestType.References,
+        inheritNestedImports: environment.isR2019bOrLater
+    }, {
+        includeDeclaration: rename,
+        includeContentHashes: selection != null,
+        preparedWorkspace: workspace
+    })
+    selection?.guard.throwIfCancelled()
+    if (attempt.kind === 'invalidated') throw new ConsistencyInvalidatedError(attempt.reason)
+
+    const { snapshot } = attempt
+    if (snapshot.workspaceEpoch !== workspace.epoch ||
+        (workspace.mutationEpoch != null && snapshot.mutationEpoch !== workspace.mutationEpoch)) {
+        throw new ConsistencyInvalidatedError('Workspace changed between discovery and reference analysis.')
+    }
+    const checkCurrent = (): void => {
+        selection?.guard.throwIfCancelled()
+        if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, view)) {
+            throw new ConsistencyInvalidatedError('Workspace changed during mutation planning.')
+        }
+    }
+    if (attempt.kind === 'noPositionTarget') {
+        return refuse('unsupported', `No ${rename ? 'renameable' : 'deletable'} MATLAB symbol found at the specified position.`)
+    }
+    if (attempt.target.kind !== 'unsupported') selection?.verifySelection(attempt.targetDeclarations)
+    if (attempt.kind === 'unsupported') return refuse('unsupported', attempt.reason)
+
+    const kind = attempt.target.kind
+    const classRelated = kind === 'class' || kind === 'static_method' || kind === 'private_static_method' || kind === 'local_class'
+    let hierarchy = attempt.hierarchy
+    if (classRelated && hierarchy == null && attempt.result.status === 'complete') {
+        const candidates = new Set(attempt.effectiveEligibleKeys ?? workspace.eligibleFileKeys)
+        for (const doc of documentManager.all()) {
+            if (isMFile(doc.uri)) candidates.add(canonicalFileKey(doc.uri))
+        }
+        hierarchy = await buildClassHierarchyIndex(view, snapshot, candidates)
+        checkCurrent()
+    }
+    return {
+        outcome: 'analyzed',
+        canonicalUri,
+        position,
+        documentManager,
+        attempt,
+        eligibleWorkspaceKeys: workspace.eligibleFileKeys,
+        hierarchy,
+        environment,
+        checkCurrent
+    }
+}

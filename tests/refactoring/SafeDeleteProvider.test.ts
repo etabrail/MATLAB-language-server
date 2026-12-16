@@ -6,6 +6,8 @@ import * as os from 'os'
 import * as path from 'path'
 import sinon from 'sinon'
 import {
+    CancellationToken,
+    CancellationTokenSource,
     DeleteFile,
     ErrorCodes,
     LSPErrorCodes,
@@ -15,7 +17,8 @@ import {
     TextDocuments
 } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import MutationPlanningSession from '../../src/refactoring/MutationPlanningSession'
+import { assertPlanned, assertRefused } from '../helpers/mutationTestSupport'
+import MutationPlanningSession, { PublishedMutation, SafeDeleteRefusal } from '../../src/refactoring/MutationPlanningSession'
 import { buildCommittedSource } from '../../src/indexing/CommittedSource'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import Indexer, { computeRawByteSha256 } from '../../src/indexing/Indexer'
@@ -30,7 +33,7 @@ import ClientCapabilitiesManager from '../../src/lifecycle/ClientCapabilitiesMan
 import { ExternalClassMetadataProvider } from '../../src/indexing/ClassHierarchyIndex'
 import MutationPlanManager, { computeWorkspaceEditDigest } from '../../src/refactoring/MutationPlanManager'
 import { RenameEnvironmentInfo, RenameEnvironmentProvider } from '../../src/refactoring/MatlabRenameEnvironmentService'
-import SafeDeleteProvider, { SafeDeleteResult } from '../../src/providers/refactoring/SafeDeleteProvider'
+import SafeDeleteProvider from '../../src/providers/refactoring/SafeDeleteProvider'
 import { captureWorkspaceAnalysisSnapshot } from '../../src/indexing/WorkspaceAnalysisSnapshot'
 import {
     canonicalFileKey,
@@ -124,7 +127,7 @@ interface DiskTestHarness {
     readonly resolveMap: Map<string, PathResolutionResult>
     readonly externalMetaMap: Map<string, any>
     readonly mutationPlanManager: MutationPlanManager
-    readonly planSafeDelete: (uri: string, selection: string | [number, number]) => Promise<SafeDeleteResult>
+    readonly planSafeDelete: (uri: string, selection: string | [number, number], cancellationToken?: CancellationToken) => Promise<PublishedMutation | SafeDeleteRefusal>
     readonly envInfo: { value: RenameEnvironmentInfo | null }
     readonly pathSynchronizer: PathSynchronizer
     readonly workspaceIndexer: WorkspaceIndexer
@@ -321,18 +324,7 @@ async function createDiskHarness (): Promise<DiskTestHarness> {
         renameEnvProvider
     })
 
-    const safeDeleteProvider = new SafeDeleteProvider({
-        matlabLifecycleManager,
-        fileInfoIndex,
-        indexer,
-        documentIndexer,
-        pathResolver,
-        workspaceIndexer,
-        pathSynchronizer,
-        mutationPlanManager,
-        externalMetadataProvider,
-        renameEnvProvider
-    })
+    const safeDeleteProvider = new SafeDeleteProvider({ fileInfoIndex, workspaceIndexer })
 
     const addDiskFile = async (relPath: string, rawContent: string, codeInfo: CodeInfo): Promise<string> => {
         const absPath = path.join(rootDir, relPath)
@@ -406,8 +398,9 @@ async function createDiskHarness (): Promise<DiskTestHarness> {
 
     const planSafeDelete = async (
         uri: string,
-        selection: string | [number, number]
-    ): Promise<SafeDeleteResult> => {
+        selection: string | [number, number],
+        cancellationToken?: CancellationToken
+    ): Promise<PublishedMutation | SafeDeleteRefusal> => {
         const source = buildCommittedSource(fileInfoIndex.getEntry(uri), canonicalFileKey(uri))
         assert.ok(source != null)
         const target = typeof selection === 'string'
@@ -421,8 +414,8 @@ async function createDiskHarness (): Promise<DiskTestHarness> {
                 }
             }
             : { kind: 'position', source, position: Position.create(...selection) }
-        const result = await session.plan({ operation: 'safeDelete', target }, documentManager)
-        assert.ok('canDelete' in result)
+        const result = await session.plan({ operation: 'safeDelete', target }, documentManager, { cancellationToken })
+        assert.ok(result.outcome === 'planned' || 'blockingReferences' in result)
         return result
     }
 
@@ -451,20 +444,6 @@ async function createDiskHarness (): Promise<DiskTestHarness> {
         cleanup: async () => {
             await fs.rm(rootDir, { recursive: true, force: true })
         }
-    }
-}
-
-function assertSafeDeleteResultInvariants (res: SafeDeleteResult): void {
-    if (res.canDelete) {
-        assert.strictEqual(res.status, 'complete')
-        assert.ok(res.workspaceEdit != null, 'canDelete=true must provide workspaceEdit')
-        assert.ok(res.planToken != null, 'canDelete=true must provide planToken')
-        assert.strictEqual(res.blockingReferences, undefined)
-    } else {
-        assert.notStrictEqual(res.status, 'complete', 'canDelete=false must carry non-complete status')
-        assert.strictEqual(res.workspaceEdit, undefined)
-        assert.strictEqual(res.planToken, undefined)
-        assert.ok(res.reason != null && res.reason.length > 0, 'canDelete=false must provide reason')
     }
 }
 
@@ -512,14 +491,63 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
         ClientConnection._clearConnection()
     })
 
+    it('counts an independent property read but excludes reads in the getter removed with it', async () => {
+        const h = await createDiskHarness()
+        try {
+            const src = [
+                'classdef Reading',
+                '    properties (Access = private)',
+                '        Val',
+                '    end',
+                '    methods',
+                '        function v = get.Val(obj)',
+                '            v = obj.Val;',
+                '        end',
+                '        function v = read(obj)',
+                '            v = obj.Val;',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const method = (name: string, line: number): CodeInfo['globalScope']['functionScopes'][number] => makeFn(
+                name, [line, 21, line, 21 + name.length], [line, 8, line + 2, 11], {
+                    inputArgs: ['obj'],
+                    outputArgs: ['v'],
+                    variableDefinitions: [makeRef(line, 17, 'v'), makeRef(line, 22 + name.length, 'obj')],
+                    variableReferences: [makeRef(line + 1, 12, 'v'), makeRef(line + 1, 16, 'obj.Val')]
+                })
+            const raw = makeCodeInfo({ hasClassInfo: true })
+            raw.globalScope.classScope = {
+                declarationNameId: { name: 'Reading', range: [0, 9, 0, 16] },
+                range: [0, 0, 12, 3],
+                isPublic: true,
+                baseClasses: [],
+                propertiesBlocks: [{ name: 'properties (Access = private)', range: [1, 4, 3, 7] }],
+                methodsBlocks: [{ name: 'methods', range: [4, 4, 11, 7] }],
+                enumerationsBlocks: [],
+                eventsBlocks: [],
+                properties: [{ name: 'Val', range: [2, 8, 2, 11], isPublic: false }],
+                enumerations: [],
+                nestedScopes: [method('get.Val', 5), method('read', 8)]
+            }
+            const uri = await h.addDiskFile('Reading.m', src, raw)
+            h.resolveMap.set('Reading', {
+                status: 'resolved', uri, canonicalKey: canonicalFileKey(uri), fsPath: path.join(h.rootDir, 'Reading.m')
+            })
+            const result = await h.planSafeDelete(uri, 'Val')
+            assertRefused(result, 'rejected')
+            assert.deepStrictEqual(result.blockingReferences.map(loc => loc.range.start.line), [9])
+        } finally {
+            await h.cleanup()
+        }
+    })
+
     it('refuses to plan a deletion on a blank line between functions', async () => {
         const h = await createDiskHarness()
         try {
             const uri = await addLocalFunction(h)
             const result = await h.planSafeDelete(uri, [2, 0])
-            assert.strictEqual(result.status, 'unsupported')
-            assert.strictEqual(result.canDelete, false)
-            assertSafeDeleteResultInvariants(result)
+            assertRefused(result, 'unsupported')
         } finally {
             await h.cleanup()
         }
@@ -543,13 +571,77 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
         }
     })
 
+    for (const stage of ['workspace indexing', 'plan preparation']) {
+        it('preserves published plans when cancelled during ' + stage, async function () {
+            this.timeout(15_000)
+            const h = await createDiskHarness()
+            try {
+                const uri = await addLocalFunction(h)
+                const manager = h.mutationPlanManager
+                const tokens: Array<{ planId: string, editDigest: string }> = []
+                const publishNext = async (): Promise<void> => {
+                    const result = await h.planSafeDelete(uri, 'helper')
+                    assertPlanned(result)
+                    const { planId, editDigest } = result.planToken
+                    tokens.push({ planId, editDigest })
+                }
+                const checkActive = async (): Promise<void> => {
+                    for (const token of tokens) {
+                        const seal = await manager.validatePlanFreshness(token)
+                        assert.strictEqual(seal.fresh, true, seal.reason)
+                    }
+                }
+
+                for (const count of [63, 64]) {
+                    while (tokens.length < count) await publishNext()
+                    await checkActive()
+
+                    const cancellation = new CancellationTokenSource()
+                    const index = h.workspaceIndexer.ensureWorkspaceIndexed.bind(h.workspaceIndexer)
+                    const prepare = manager.preparePlan.bind(manager)
+                    const stub = stage === 'workspace indexing'
+                        ? sinon.stub(h.workspaceIndexer, 'ensureWorkspaceIndexed').callsFake(async timeout => {
+                            const pending = index(timeout)
+                            cancellation.cancel()
+                            return await pending
+                        })
+                        : sinon.stub(manager, 'preparePlan').callsFake(async input => {
+                            const pending = prepare(input)
+                            cancellation.cancel()
+                            return await pending
+                        })
+                    try {
+                        await assert.rejects(
+                            h.planSafeDelete(uri, 'helper', cancellation.token),
+                            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.RequestCancelled
+                        )
+                    } finally {
+                        stub.restore()
+                        cancellation.dispose()
+                    }
+                    await checkActive()
+                }
+
+                // A successful 65th publication evicts exactly the oldest token.
+                await publishNext()
+                const oldest = tokens.shift()
+                assert.ok(oldest != null)
+                assert.strictEqual((await manager.validatePlanFreshness(oldest)).fresh, false)
+                await checkActive()
+            } finally {
+                await h.cleanup()
+            }
+        })
+    }
+
     for (const reason of ['revoked', 'expired']) {
         it('does not seal a plan ' + reason + ' during validation', async () => {
             const h = await createDiskHarness()
             try {
                 const uri = await addLocalFunction(h)
-                const { planToken } = await h.planSafeDelete(uri, 'helper')
-                assert.ok(planToken != null)
+                const plan = await h.planSafeDelete(uri, 'helper')
+                assertPlanned(plan)
+                const { planToken } = plan
                 const pending = h.mutationPlanManager.validatePlanFreshness({
                     planId: planToken.planId,
                     editDigest: planToken.editDigest
@@ -574,8 +666,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
         try {
             const uri = await addLocalFunction(h)
             const result = await h.planSafeDelete(uri, 'helper')
-            assert.strictEqual(result.status, 'complete', result.reason)
-            assert.ok(result.workspaceEdit != null && result.planToken != null)
+            assertPlanned(result)
             const [edit] = result.workspaceEdit.documentChanges as TextDocumentEdit[]
             assert.deepStrictEqual(edit.textDocument, { uri, version: null })
             assert.strictEqual(edit.edits[0].range.start.line, 3)
@@ -624,12 +715,8 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
 
             // 1. Clean sole primary function deletion
             const okRes = await h.planSafeDelete(unusedUri, [0, 15])
-            assertSafeDeleteResultInvariants(okRes)
-            assert.strictEqual(okRes.canDelete, true)
-            assert.strictEqual(okRes.status, 'complete')
-            assert.strictEqual(okRes.blockingReferences, undefined)
-            assert.ok(okRes.planToken != null)
-            assert.deepStrictEqual(okRes.workspaceEdit?.documentChanges, [
+            assertPlanned(okRes)
+            assert.deepStrictEqual(okRes.workspaceEdit.documentChanges, [
                 {
                     kind: 'delete',
                     uri: unusedUri,
@@ -675,20 +762,14 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             )
             await h.openDoc(usedUri)
             const referencedRes = await h.planSafeDelete(usedUri, [0, 15])
-            assertSafeDeleteResultInvariants(referencedRes)
-            assert.strictEqual(referencedRes.canDelete, false)
-            assert.strictEqual(referencedRes.status, 'unsupported')
-            assert.strictEqual(referencedRes.blockingReferences?.length, 1)
+            assertRefused(referencedRes, 'rejected')
+            assert.strictEqual(referencedRes.blockingReferences.length, 1)
             assert.strictEqual(canonicalFileKey(referencedRes.blockingReferences[0].uri), canonicalFileKey(callerUri))
             await h.closeDoc(usedUri)
 
             // 2. Local variable inside unusedFn -> refused ('unsupported')
             const localVarRes = await h.planSafeDelete(unusedUri, [1, 4])
-            assertSafeDeleteResultInvariants(localVarRes)
-            assert.strictEqual(localVarRes.canDelete, false)
-            assert.strictEqual(localVarRes.status, 'unsupported')
-            assert.strictEqual(localVarRes.workspaceEdit, undefined)
-            assert.strictEqual(localVarRes.planToken, undefined)
+            assertRefused(localVarRes, 'unsupported')
 
             // 3. Primary function WITH local helper -> refused; unreferenced local helper -> allowed!
             const withHelperUri = await h.addDiskFile(
@@ -716,14 +797,12 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             await h.openDoc(withHelperUri)
 
             const primaryWithHelperRes = await h.planSafeDelete(withHelperUri, [0, 15])
-            assert.strictEqual(primaryWithHelperRes.canDelete, false)
-            assert.strictEqual(primaryWithHelperRes.status, 'unsupported')
+            assertRefused(primaryWithHelperRes, 'unsupported')
             assert.ok(primaryWithHelperRes.reason?.includes('local helper'))
 
             const deadHelperRes = await h.planSafeDelete(withHelperUri, [4, 15])
-            assert.strictEqual(deadHelperRes.canDelete, true)
-            assert.strictEqual(deadHelperRes.status, 'complete')
-            const docEdit = deadHelperRes.workspaceEdit?.documentChanges?.[0] as TextDocumentEdit
+            assertPlanned(deadHelperRes)
+            const docEdit = deadHelperRes.workspaceEdit.documentChanges?.[0] as TextDocumentEdit
             assert.strictEqual(docEdit.textDocument.uri, withHelperUri)
             assert.strictEqual(docEdit.edits.length, 1)
 
@@ -758,22 +837,17 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             await h.openDoc(fnTestUri)
 
             const fnTestPrimaryRes = await h.planSafeDelete(fnTestUri, [0, 20])
-            assertSafeDeleteResultInvariants(fnTestPrimaryRes)
-            assert.strictEqual(fnTestPrimaryRes.canDelete, false)
-            assert.strictEqual(fnTestPrimaryRes.status, 'unsupported')
+            assertRefused(fnTestPrimaryRes, 'unsupported')
             assert.ok(fnTestPrimaryRes.reason?.includes('function-based test'))
 
             const fnTestLocalRes = await h.planSafeDelete(fnTestUri, [5, 11])
-            assertSafeDeleteResultInvariants(fnTestLocalRes)
-            assert.strictEqual(fnTestLocalRes.canDelete, false)
-            assert.strictEqual(fnTestLocalRes.status, 'unsupported')
+            assertRefused(fnTestLocalRes, 'unsupported')
             assert.ok(fnTestLocalRes.reason?.includes('function-based test'))
 
             // 5. Missing DeleteFile client capability -> refused cleanly
             ClientCapabilitiesManager.initialize({ workspace: { workspaceEdit: { documentChanges: true } } })
             const noCapRes = await h.planSafeDelete(unusedUri, [0, 15])
-            assert.strictEqual(noCapRes.canDelete, false)
-            assert.strictEqual(noCapRes.status, 'unsupported')
+            assertRefused(noCapRes, 'unsupported')
         } finally {
             await h.cleanup()
         }
@@ -825,15 +899,13 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
 
             // Constructor-only deletion is REFUSED
             const ctorRes = await h.planSafeDelete(soloClassUri, [2, 25])
-            assert.strictEqual(ctorRes.canDelete, false)
-            assert.strictEqual(ctorRes.status, 'unsupported')
+            assertRefused(ctorRes, 'unsupported')
             assert.ok(ctorRes.reason?.toLowerCase().includes('constructor'))
 
             // Whole classdef deletion succeeds with child-before-parent DeleteFile order!
             const classRes = await h.planSafeDelete(soloClassUri, 'SoloClass')
-            assert.strictEqual(classRes.canDelete, true)
-            assert.strictEqual(classRes.status, 'complete')
-            const delOps = (classRes.workspaceEdit?.documentChanges ?? []) as DeleteFile[]
+            assertPlanned(classRes)
+            const delOps = (classRes.workspaceEdit.documentChanges ?? []) as DeleteFile[]
             assert.deepStrictEqual(
                 delOps.map(op => op.uri),
                 [
@@ -847,8 +919,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             const strayFile = path.join(emptyPrivDir, 'README.txt')
             await fs.writeFile(strayFile, 'notes', 'utf8')
             const blockedByStray = await h.planSafeDelete(soloClassUri, 'SoloClass')
-            assert.strictEqual(blockedByStray.canDelete, false)
-            assert.strictEqual(blockedByStray.status, 'unsupported')
+            assertRefused(blockedByStray, 'unsupported')
             await fs.unlink(strayFile)
             await h.closeDoc(soloClassUri)
 
@@ -931,19 +1002,17 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
 
             // Deleting `Val` co-deletes `Val`, `get.Val`, and `set.Val` atomically (3 non-overlapping edits)!
             const propRes = await h.planSafeDelete(propClassUri, 'Val')
-            assert.strictEqual(propRes.canDelete, true)
-            const propDocEdit = propRes.workspaceEdit?.documentChanges?.[0] as TextDocumentEdit
+            assertPlanned(propRes)
+            const propDocEdit = propRes.workspaceEdit.documentChanges?.[0] as TextDocumentEdit
             assert.strictEqual(propDocEdit.edits.length, 3)
 
             // Multi-property line `A = 1; B = 2` -> REFUSED fail-closed!
             const multiPropRes = await h.planSafeDelete(propClassUri, [3, 8])
-            assert.strictEqual(multiPropRes.canDelete, false)
-            assert.strictEqual(multiPropRes.status, 'unsupported')
+            assertRefused(multiPropRes, 'unsupported')
 
             // Special static lifecycle method `loadobj` -> REFUSED by MatlabContractGuards!
             const loadobjRes = await h.planSafeDelete(propClassUri, [14, 25])
-            assert.strictEqual(loadobjRes.canDelete, false)
-            assert.strictEqual(loadobjRes.status, 'unsupported')
+            assertRefused(loadobjRes, 'unsupported')
             assert.ok(loadobjRes.reason?.includes('loadobj'))
             await h.closeDoc(propClassUri)
 
@@ -1009,8 +1078,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             })
             await h.openDoc(testClassUri)
             const testClassRes = await h.planSafeDelete(testClassUri, [0, 12])
-            assert.strictEqual(testClassRes.canDelete, false)
-            assert.strictEqual(testClassRes.status, 'unsupported')
+            assertRefused(testClassRes, 'unsupported')
             assert.ok(testClassRes.reason?.includes('matlab.unittest.TestCase'))
             await h.closeDoc(testClassUri)
 
@@ -1100,16 +1168,15 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
 
             await h.openDoc(staticExtUri)
             const staticExtRes = await h.planSafeDelete(staticExtUri, 'staticExt')
-            assert.strictEqual(staticExtRes.canDelete, true)
-            assert.strictEqual(staticExtRes.workspaceEdit?.documentChanges?.length, 2)
-            assert.strictEqual((staticExtRes.workspaceEdit?.documentChanges?.[0] as TextDocumentEdit).textDocument.uri, extClsUri)
-            assert.strictEqual((staticExtRes.workspaceEdit?.documentChanges?.[1] as DeleteFile).uri, staticExtUri)
+            assertPlanned(staticExtRes)
+            assert.strictEqual(staticExtRes.workspaceEdit.documentChanges?.length, 2)
+            assert.strictEqual((staticExtRes.workspaceEdit.documentChanges?.[0] as TextDocumentEdit).textDocument.uri, extClsUri)
+            assert.strictEqual((staticExtRes.workspaceEdit.documentChanges?.[1] as DeleteFile).uri, staticExtUri)
             await h.closeDoc(staticExtUri)
 
             await h.openDoc(unprotoUri)
             const unprotoRes = await h.planSafeDelete(unprotoUri, [0, 15])
-            assert.strictEqual(unprotoRes.canDelete, false)
-            assert.strictEqual(unprotoRes.status, 'unsupported')
+            assertRefused(unprotoRes, 'unsupported')
             await h.closeDoc(unprotoUri)
 
             // 5. OOP inheritance contracts: Abstract method, overridden superclass static method, and subclass implementing Abstract method -> REFUSED!
@@ -1191,19 +1258,16 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
 
             await h.openDoc(baseOopUri)
             const absMethodRes = await h.planSafeDelete(baseOopUri, [2, 10])
-            assert.strictEqual(absMethodRes.canDelete, false)
-            assert.strictEqual(absMethodRes.status, 'unsupported')
+            assertRefused(absMethodRes, 'unsupported')
 
             const overriddenBaseRes = await h.planSafeDelete(baseOopUri, [5, 19])
-            assert.strictEqual(overriddenBaseRes.canDelete, false)
-            assert.strictEqual(overriddenBaseRes.status, 'unsupported')
+            assertRefused(overriddenBaseRes, 'unsupported')
             assert.ok(overriddenBaseRes.reason?.includes('SubOop'))
             await h.closeDoc(baseOopUri)
 
             await h.openDoc(subOopUri)
             const implAbsRes = await h.planSafeDelete(subOopUri, [2, 19])
-            assert.strictEqual(implAbsRes.canDelete, false)
-            assert.strictEqual(implAbsRes.status, 'unsupported')
+            assertRefused(implAbsRes, 'unsupported')
             assert.ok(implAbsRes.reason?.includes('Abstract'))
             await h.closeDoc(subOopUri)
         } finally {
@@ -1237,9 +1301,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             })
 
             const planRes = await h.planSafeDelete(targetUri, [0, 15])
-            assert.strictEqual(planRes.canDelete, true)
-            assert.ok(planRes.planToken != null)
-            assert.ok(planRes.workspaceEdit != null)
+            assertPlanned(planRes)
 
             // touchedFileHashes MUST match exact raw bytes on disk (CRLF), NOT LF-normalized open text!
             const actualDiskHash = computeRawByteSha256(await fs.readFile(path.join(h.rootDir, 'crlfTarget.m')))
@@ -1338,13 +1400,9 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             })
             await h.openDoc(fevalTestUri)
             const fevalPrimary = await h.planSafeDelete(fevalTestUri, [0, 20])
-            assertSafeDeleteResultInvariants(fevalPrimary)
-            assert.strictEqual(fevalPrimary.canDelete, false)
-            assert.strictEqual(fevalPrimary.status, 'unsupported')
+            assertRefused(fevalPrimary, 'unsupported')
             const fevalLocal = await h.planSafeDelete(fevalTestUri, [5, 11])
-            assertSafeDeleteResultInvariants(fevalLocal)
-            assert.strictEqual(fevalLocal.canDelete, false)
-            assert.strictEqual(fevalLocal.status, 'unsupported')
+            assertRefused(fevalLocal, 'unsupported')
             await h.closeDoc(fevalTestUri)
 
             // --- #8: Unresolved indirect external superclass (`ExtA` -> missing `ExtB`) degrades class deletion to `partial` ---
@@ -1395,9 +1453,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             })
             await h.openDoc(indirectExtClsUri)
             const indirectExtRes = await h.planSafeDelete(indirectExtClsUri, [0, 11])
-            assertSafeDeleteResultInvariants(indirectExtRes)
-            assert.strictEqual(indirectExtRes.canDelete, false)
-            assert.strictEqual(indirectExtRes.status, 'partial')
+            assertRefused(indirectExtRes, 'partial')
             await h.closeDoc(indirectExtClsUri)
 
             // --- #21: Unknown `Static` attribute degrades method deletion to `partial` ---
@@ -1438,9 +1494,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             })
             await h.openDoc(unkStaticUri)
             const unkStaticRes = await h.planSafeDelete(unkStaticUri, [2, 17])
-            assertSafeDeleteResultInvariants(unkStaticRes)
-            assert.strictEqual(unkStaticRes.canDelete, false)
-            assert.strictEqual(unkStaticRes.status, 'partial')
+            assertRefused(unkStaticRes, 'partial')
             await h.closeDoc(unkStaticUri)
 
             // --- #3, #18, #20, #23: Disk drift behind open doc,
@@ -1497,9 +1551,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             await h.openDoc(stayOpenUri)
 
             const sealPlan = await h.planSafeDelete(sealClsUri, [0, 11])
-            assertSafeDeleteResultInvariants(sealPlan)
-            assert.strictEqual(sealPlan.canDelete, true)
-            assert.ok(sealPlan.planToken != null)
+            assertPlanned(sealPlan)
 
             // Reject malformed changed URIs.
             await assert.rejects(
@@ -1548,8 +1600,8 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             })
             await assert.rejects(
                 async () => await h.mutationPlanManager.validatePlanFreshness({
-                    planId: sealPlan.planToken!.planId,
-                    editDigest: sealPlan.planToken!.editDigest
+                    planId: sealPlan.planToken.planId,
+                    editDigest: sealPlan.planToken.editDigest
                 }),
                 (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InternalError
             )
@@ -1624,9 +1676,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                         fsPath: path.join(symAtCls, 'LinkedCls.m')
                     })
                     const symlinkDelRes = await hSym.planSafeDelete(linkedClsUri, [0, 11])
-                    assertSafeDeleteResultInvariants(symlinkDelRes)
-                    assert.strictEqual(symlinkDelRes.canDelete, false)
-                    assert.strictEqual(symlinkDelRes.status, 'unsupported')
+                    assertRefused(symlinkDelRes, 'unsupported')
                     assert.ok(symlinkDelRes.reason?.toLowerCase().includes('symbolic link'))
                 } finally {
                     await hSym.cleanup()
@@ -1696,9 +1746,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             const btUri = await hGuard.addDiskFile('builtinFnTest.m', builtinTestSrc, builtinTestCode)
             await hGuard.openDoc(btUri, builtinTestSrc, 1)
             const btRes = await hGuard.planSafeDelete(btUri, [3, 11])
-            assertSafeDeleteResultInvariants(btRes)
-            assert.strictEqual(btRes.canDelete, false)
-            assert.strictEqual(btRes.status, 'unsupported')
+            assertRefused(btRes, 'unsupported')
         } finally {
             await hGuard.cleanup()
         }
@@ -1749,8 +1797,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             await h.openDoc(openCallerUri, openCallerSrc, 1)
 
             const planRes = await h.planSafeDelete(tgtUri, [0, 10])
-            assert.strictEqual(planRes.canDelete, true)
-            assert.ok(planRes.planToken != null)
+            assertPlanned(planRes)
 
             // Intercept discoverMFiles to silently mutate r2Open.m on disk MID-SCAN!
             const origDiscover = (h.mutationPlanManager as any).deps.indexer.discoverMFiles.bind((h.mutationPlanManager as any).deps.indexer)
@@ -1788,8 +1835,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             await h.closeDoc(openCallerUri)
             await h.openDoc(crlfCallerUri, crlfCallerSrc.replace(/\r\n/g, '\n'), 1)
             const planM6 = await h.planSafeDelete(tgtUri, [0, 10])
-            assert.strictEqual(planM6.canDelete, true)
-            assert.ok(planM6.planToken != null)
+            assertPlanned(planM6)
             // Save crlfCaller.m in LF and close it.
             await fs.writeFile(path.join(h.rootDir, 'crlfCaller.m'), crlfCallerSrc.replace(/\r\n/g, '\n'), 'utf8')
             await h.closeDoc(crlfCallerUri)
@@ -1821,11 +1867,10 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 unsavedText,
                 computeRawByteSha256(Buffer.from(unsavedText, 'utf8'))
             )
-            // Force unsaved key into eligibleFileKeys to prove createPlan strips absent open files from eligibleDiskKeys!
+            // Force unsaved key into eligibleFileKeys to prove planning excludes absent open files from eligibleDiskKeys!
             h.eligibleFileKeys.add(canonicalFileKey(unsavedUri))
             const planM7 = await h.planSafeDelete(tgtUri, [0, 10])
-            assert.strictEqual(planM7.canDelete, true)
-            assert.ok(planM7.planToken != null)
+            assertPlanned(planM7)
             const sealM7 = await h.mutationPlanManager.validatePlanFreshness({
                 planId: planM7.planToken.planId,
                 editDigest: planM7.planToken.editDigest
@@ -1934,8 +1979,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                     fsPath: path.join(rootLink, 'identicalFn.m')
                 })
                 const rootPlan = await hRoot.planSafeDelete(fnUri, [0, 11])
-                assert.strictEqual(rootPlan.canDelete, true)
-                assert.ok(rootPlan.planToken != null)
+                assertPlanned(rootPlan)
                 // Retarget workspace root junction from treeA -> byte-identical treeB!
                 await fs.rm(rootLink, { recursive: true, force: true })
                 await fs.symlink(treeB, rootLink, 'junction')
@@ -2047,8 +2091,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 fsPath: path.join(hDir2File.rootDir, 'crlfOnly.m')
             })
             const planR3_9 = await hDir2File.planSafeDelete(crlfTargetUri, [0, 11])
-            assert.strictEqual(planR3_9.canDelete, true)
-            assert.ok(planR3_9.planToken != null)
+            assertPlanned(planR3_9)
             const cleanR3_9 = await hDir2File.mutationPlanManager.validatePlanFreshness({
                 planId: planR3_9.planToken.planId,
                 editDigest: planR3_9.planToken.editDigest
@@ -2113,8 +2156,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 computeRawByteSha256(Buffer.from(dCallerCleanBuf, 'utf8'))
             )
             const dirtyPlan = await hDir2File.planSafeDelete(dTgtUri, [0, 10])
-            assert.strictEqual(dirtyPlan.canDelete, true)
-            assert.ok(dirtyPlan.planToken != null)
+            assertPlanned(dirtyPlan)
             // The caller no longer matches its planned revision after a dirty close.
             await hDir2File.closeDoc(dCallerUri)
             const dirtySeal = await hDir2File.mutationPlanManager.validatePlanFreshness({
@@ -2192,7 +2234,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                     scannedFileKeys: hDir2File.eligibleFileKeys
                 }
             )
-            const doToken = await hDir2File.mutationPlanManager.createPlan({
+            const prepared = await hDir2File.mutationPlanManager.preparePlan({
                 operation: 'safe_delete',
                 target: {
                     kind: 'position',
@@ -2208,7 +2250,8 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 snapshot: snapDo,
                 eligibleWorkspaceKeys: hDir2File.eligibleFileKeys
             })
-            assert.ok(doToken != null)
+            assert.ok(prepared != null)
+            const doToken = hDir2File.mutationPlanManager.publishPlan(prepared)
             const doSeal = await hDir2File.mutationPlanManager.validatePlanFreshness({
                 planId: doToken.planId,
                 editDigest: doToken.editDigest
@@ -2345,19 +2388,16 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 isR2026aOrLater: false
             }
             const r19aRes = await h.planSafeDelete(pkgFUri, [0, 13])
-            assertSafeDeleteResultInvariants(r19aRes)
-            assert.strictEqual(r19aRes.canDelete, false)
+            assertRefused(r19aRes, 'rejected')
             assert.ok(
-                r19aRes.blockingReferences?.some(loc => canonicalFileKey(loc.uri) === canonicalFileKey(callerUri) && loc.range.start.line === 2),
+                r19aRes.blockingReferences.some(loc => canonicalFileKey(loc.uri) === canonicalFileKey(callerUri) && loc.range.start.line === 2),
                 `Expected blocking reference at caller.m:2 on R2019a, got ${JSON.stringify(r19aRes)}`
             )
 
             // 2. When MATLAB release metadata is unavailable, safe delete MUST fail closed with `partial`!
             h.envInfo.value = null
             const missingEnvRes = await h.planSafeDelete(pkgFUri, [0, 13])
-            assertSafeDeleteResultInvariants(missingEnvRes)
-            assert.strictEqual(missingEnvRes.canDelete, false)
-            assert.strictEqual(missingEnvRes.status, 'partial')
+            assertRefused(missingEnvRes, 'partial')
             assert.match(missingEnvRes.reason ?? '', /release/i)
         } finally {
             await h.cleanup()

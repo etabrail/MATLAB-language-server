@@ -29,9 +29,8 @@ import { ActionErrorConditions } from '../../logging/TelemetryUtils'
 import { RequestType, findSelectedIdentifierComponent, reportTelemetry } from '../../indexing/SymbolSearchService'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import DocumentIndexer from '../../indexing/DocumentIndexer'
-import * as SymbolSearchService from '../../indexing/SymbolSearchService'
 import Indexer from '../../indexing/Indexer'
-import WorkspaceIndexer, { WorkspaceIndexState } from '../../indexing/WorkspaceIndexer'
+import WorkspaceIndexer from '../../indexing/WorkspaceIndexer'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import PathResolver from '../navigation/PathResolver'
 import ConfigurationManager from '../../lifecycle/ConfigurationManager'
@@ -43,27 +42,27 @@ import {
     getWorkspaceMethodAttributes
 } from '../../indexing/ClassHierarchyIndex'
 import { ConsistencyInvalidatedError } from '../../indexing/MatlabNavigationSession'
-import type { MutationAttemptContext } from '../../refactoring/MutationPlanningSession'
+import {
+    analyzeMutation,
+    MutationAnalysis,
+    refuse,
+    RefusalCode,
+    RenameDraft,
+    RenameRefusal
+} from '../../refactoring/MutationAnalysis'
 import {
     CrossFileReferencesDependencies,
     partialReferenceReason,
-    runSingleCrossFileReferencesAttempt,
     findOpenDocumentByUri,
     resolveTargetDescriptor,
-    TargetDescriptor,
-    UnresolvedCandidateInfo
+    TargetDescriptor
 } from '../../indexing/CrossFileReferenceEngine'
-import {
-    captureWorkspaceAnalysisSnapshot,
-    isWorkspaceAnalysisSnapshotUnchanged,
-    WorkspaceAnalysisSnapshotDependencies
-} from '../../indexing/WorkspaceAnalysisSnapshot'
+import { captureWorkspaceAnalysisSnapshot } from '../../indexing/WorkspaceAnalysisSnapshot'
 import {
     classifyPropertyAttributes,
     SourceIndex
 } from '../../indexing/MatlabSourceRecovery'
 import { evaluateMatlabContractGuards } from '../../refactoring/MatlabContractGuards'
-import MutationPlanManager, { MutationPlanToken } from '../../refactoring/MutationPlanManager'
 import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
 import {
     PlannedResourceRename,
@@ -81,34 +80,11 @@ import {
 } from '../../utils/CanonicalUriUtils'
 import * as FileNameUtils from '../../utils/FileNameUtils'
 
-export type RenameWithStatus = 'complete' | 'partial' | 'unsupported' | 'rejected'
-
-/**
- * Cross-field response invariants:
- * - `status === 'complete'` MUST carry a valid non-empty `workspaceEdit.documentChanges` and
- *   `planToken`, and MUST omit `reason`, `collisions`, `failedFiles`, `skippedFiles`, and
- *   `unresolvedCandidates`.
- * - `status !== 'complete'` (`'partial' | 'unsupported' | 'rejected'`) MUST omit `workspaceEdit`
- *   and `planToken`, and MUST provide a descriptive `reason`.
- */
-export interface RenameWithStatusResult {
-    readonly status: RenameWithStatus
-    readonly reason?: string
-    readonly collisions?: RenameCollisionInfo[]
-    readonly failedFiles?: string[]
-    readonly skippedFiles?: string[]
-    readonly unresolvedCandidates?: UnresolvedCandidateInfo[]
-    readonly workspaceEdit?: WorkspaceEdit
-    readonly planToken?: MutationPlanToken
-    readonly summary?: string
-}
-
 export interface RenameCrossFileDependencies {
     readonly indexer: Indexer
     readonly pathResolver: PathResolver
     readonly workspaceIndexer: WorkspaceIndexer
     readonly pathSynchronizer: PathSynchronizer
-    readonly mutationPlanManager: MutationPlanManager
     readonly renameEnvProvider: RenameEnvironmentProvider
     readonly externalMetadataProvider?: ExternalClassMetadataProvider
     readonly workspaceIndexTimeoutMs?: number
@@ -117,40 +93,8 @@ export interface RenameCrossFileDependencies {
 const DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS = 60_000
 const MAX_SNAPSHOT_ATTEMPTS = 2
 
-function refuse (
-    status: Exclude<RenameWithStatus, 'complete'>,
-    reason: string,
-    extras?: {
-        collisions?: RenameCollisionInfo[]
-        failedFiles?: string[]
-        skippedFiles?: string[]
-        unresolvedCandidates?: UnresolvedCandidateInfo[]
-    }
-): RenameWithStatusResult {
-    const result: {
-        status: Exclude<RenameWithStatus, 'complete'>
-        reason: string
-        collisions?: RenameCollisionInfo[]
-        failedFiles?: string[]
-        skippedFiles?: string[]
-        unresolvedCandidates?: UnresolvedCandidateInfo[]
-    } = {
-        status,
-        reason
-    }
-    if (extras?.collisions != null && extras.collisions.length > 0) {
-        result.collisions = extras.collisions
-    }
-    if (extras?.failedFiles != null && extras.failedFiles.length > 0) {
-        result.failedFiles = extras.failedFiles
-    }
-    if (extras?.skippedFiles != null && extras.skippedFiles.length > 0) {
-        result.skippedFiles = extras.skippedFiles
-    }
-    if (extras?.unresolvedCandidates != null && extras.unresolvedCandidates.length > 0) {
-        result.unresolvedCandidates = extras.unresolvedCandidates
-    }
-    return result
+function rejectRename (code: RefusalCode, reason: string, collisions: readonly RenameCollisionInfo[] = []): RenameRefusal {
+    return { ...refuse(code, reason), collisions }
 }
 
 function getSourceIndexForEntry (
@@ -337,17 +281,12 @@ function extractTargetOldName (target: TargetDescriptor): string | null {
     }
 }
 
-interface InternalPlanResult {
-    readonly outcome: RenameWithStatusResult
-    readonly hasResourceOperations: boolean
-}
-
 class RenameSymbolProvider {
     constructor (
         protected matlabLifecycleManager: MatlabLifecycleManager,
         protected documentIndexer: DocumentIndexer,
         protected fileInfoIndex: FileInfoIndex,
-        protected crossFileDeps?: RenameCrossFileDependencies
+        protected crossFileDeps: RenameCrossFileDependencies
     ) {}
 
     /**
@@ -385,10 +324,6 @@ class RenameSymbolProvider {
         }
 
         const deps = this.crossFileDeps
-        if (deps == null) {
-            return { range: selectedIdentifierComponent.range, placeholder: selectedIdentifierComponent.name }
-        }
-
         const canonicalUri = toCanonicalFileUri(textDocument.uri)
         const config = await ConfigurationManager.getConfiguration()
         if (!config.indexWorkspace) {
@@ -480,29 +415,7 @@ class RenameSymbolProvider {
         return { range: selectedIdentifierComponent.range, placeholder: selectedIdentifierComponent.name }
     }
 
-    /** Plan one mutation against the prepared, source-bound selection. */
-    async planRename (
-        params: RenameParams,
-        documentManager: TextDocuments<TextDocument>,
-        context: MutationAttemptContext
-    ): Promise<RenameWithStatusResult> {
-        if (!this.matlabLifecycleManager.isMatlabConnected()) {
-            return refuse('unsupported', 'MATLAB connection is required for cross-file rename.')
-        }
-
-        const planned = await this.planCrossFileRename(params, documentManager, context)
-        return planned.outcome
-    }
-
-    /**
-     * Handles standard LSP `textDocument/rename` requests.
-     *
-     * When cross-file services are configured, delegates to the full Wave 6 rename planner,
-     * rejecting incomplete/unsafe renames with `ResponseError(ErrorCodes.InvalidRequest, ...)`
-     * and refusing resource-renaming edits when the client does not advertise
-     * `workspace.workspaceEdit.documentChanges` and `resourceOperations: ["rename"]`
-     * (never falling back to broken text-only public renames).
-     */
+    /** Standard editor rename returns an edit without registering a mutation plan. */
     async handleRenameRequest (
         params: RenameParams,
         documentManager: TextDocuments<TextDocument>
@@ -532,33 +445,28 @@ class RenameSymbolProvider {
         }
 
         verifyTarget()
-        if (this.crossFileDeps == null) {
-            // Legacy file-local mode (used only by isolated unit tests constructed with 3 args)
-            await this.documentIndexer.ensureDocumentIndexIsUpdated(textDocument)
-            verifyTarget()
-            const refs: Location[] = SymbolSearchService.findLocalReferences(
-                textDocument.uri, params.position, this.fileInfoIndex, documentManager, RequestType.RenameSymbol
-            )
-            const changes = new Map<string, TextEdit[]>()
-            refs.forEach(location => {
-                const newEdit = TextEdit.replace(location.range, params.newName)
-                const existing = changes.get(location.uri)
-                if (existing != null) {
-                    existing.push(newEdit)
-                } else {
-                    changes.set(location.uri, [newEdit])
-                }
-            })
-            return { changes: Object.fromEntries(changes) }
-        }
 
-        let planned: InternalPlanResult | undefined
+        if (params.newName.trim().length === 0) {
+            throw new ResponseError(ErrorCodes.InvalidRequest, 'New symbol name must be a non-empty string.')
+        }
+        let planned: RenameDraft | RenameRefusal | undefined
         for (let attempt = 0; attempt < MAX_SNAPSHOT_ATTEMPTS; attempt++) {
             const indexed = await this.documentIndexer.ensureDocumentIndexIsUpdated(textDocument)
             verifyTarget()
             if (!indexed) continue
             try {
-                planned = await this.planCrossFileRename(params, documentManager)
+                const analysis = await analyzeMutation({
+                    ...this.crossFileDeps,
+                    fileInfoIndex: this.fileInfoIndex,
+                    documentIndexer: this.documentIndexer,
+                    matlabLifecycleManager: this.matlabLifecycleManager
+                }, documentManager, toCanonicalFileUri(textDocument.uri), params.position, 'rename')
+                if (analysis.outcome === 'refused') {
+                    throw new ResponseError(ErrorCodes.InvalidRequest, analysis.reason)
+                }
+                const draft = await this.planRename(analysis, params.newName)
+                analysis.checkCurrent()
+                planned = draft
                 break
             } catch (err) {
                 if (!(err instanceof ConsistencyInvalidatedError)) throw err
@@ -570,11 +478,8 @@ class RenameSymbolProvider {
             throw new ResponseError(LSPErrorCodes.ContentModified, 'Workspace or document changed repeatedly during rename.')
         }
 
-        if (planned.outcome.status !== 'complete' || planned.outcome.workspaceEdit == null) {
-            throw new ResponseError(
-                ErrorCodes.InvalidRequest,
-                planned.outcome.reason ?? `MATLAB rename refused with status "${planned.outcome.status}".`
-            )
+        if (planned.outcome === 'refused') {
+            throw new ResponseError(ErrorCodes.InvalidRequest, planned.reason)
         }
 
         const supportsDocChanges = ClientCapabilitiesManager.hasWorkspaceEditDocumentChanges()
@@ -588,9 +493,9 @@ class RenameSymbolProvider {
         }
 
         if (!planned.hasResourceOperations && !supportsDocChanges) {
-            // Convert pure text-edit `documentChanges` to legacy `changes` map for older LSP clients
+            // Use the text-only representation negotiated by the standard LSP client.
             const changes: Record<string, TextEdit[]> = {}
-            for (const change of planned.outcome.workspaceEdit.documentChanges ?? []) {
+            for (const change of planned.workspaceEdit.documentChanges ?? []) {
                 if ('textDocument' in change) {
                     const uri = change.textDocument.uri
                     const existing = changes[uri]
@@ -604,249 +509,39 @@ class RenameSymbolProvider {
             return { changes }
         }
 
-        return planned.outcome.workspaceEdit
+        return planned.workspaceEdit
     }
 
-    private async planCrossFileRename (
-        params: RenameParams,
-        documentManager: TextDocuments<TextDocument>,
-        context?: MutationAttemptContext
-    ): Promise<InternalPlanResult> {
-        const deps = this.crossFileDeps
-        if (deps == null) {
-            return {
-                outcome: refuse('unsupported', 'Cross-file rename services are not configured.'),
-                hasResourceOperations: false
-            }
-        }
-
-        const config = await ConfigurationManager.getConfiguration()
-        if (!config.indexWorkspace) {
-            return {
-                outcome: refuse('unsupported', 'MATLAB.indexWorkspace must be enabled for cross-file rename.'),
-                hasResourceOperations: false
-            }
-        }
-
-        if (
-            context != null &&
-            (
-                !ClientCapabilitiesManager.hasWorkspaceEditDocumentChanges() ||
-                !ClientCapabilitiesManager.hasWorkspaceEditResourceOperation('rename')
-            )
-        ) {
-            return {
-                outcome: refuse(
-                    'unsupported',
-                    'Client does not advertise workspace.workspaceEdit.documentChanges and resourceOperations: ["rename"].'
-                ),
-                hasResourceOperations: false
-            }
-        }
-
-        const canonicalUri = toCanonicalFileUri(params.textDocument.uri)
-
-        if (typeof params.newName !== 'string' || params.newName.length === 0) {
-            return {
-                outcome: refuse('rejected', 'New symbol name must be a non-empty string.'),
-                hasResourceOperations: false
-            }
-        }
-        const newName = params.newName
-
-        const timeoutMs = deps.workspaceIndexTimeoutMs ?? DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS
-        const snapshotDeps: WorkspaceAnalysisSnapshotDependencies = {
-            workspaceIndexer: deps.workspaceIndexer,
-            pathSynchronizer: deps.pathSynchronizer,
-            pathResolver: deps.pathResolver,
-            fileInfoIndex: this.fileInfoIndex,
-            documentManager
-        }
-
-        // 1. Flush open docs & ensure workspace indexing settled completely
-        await this.documentIndexer.ensureAllOpenDocumentsIndexed(documentManager.all())
-
-        let wsState: WorkspaceIndexState
-        try {
-            wsState = await deps.workspaceIndexer.ensureWorkspaceIndexed(timeoutMs)
-        } catch (err: unknown) {
-            const msg = err instanceof Error ? err.message : String(err)
-            return {
-                outcome: refuse('partial', `Workspace indexing failed: ${msg}`),
-                hasResourceOperations: false
-            }
-        }
-
-        if (wsState.state === 'idle') {
-            return {
-                outcome: refuse('unsupported', 'Workspace indexing is idle; cross-file rename requires an indexed workspace.'),
-                hasResourceOperations: false
-            }
-        }
-        if (wsState.state === 'failed') {
-            return {
-                outcome: refuse('partial', wsState.error ?? 'Workspace indexing failed.'),
-                hasResourceOperations: false
-            }
-        }
-        if (wsState.state !== 'complete') {
-            return {
-                outcome: refuse(
-                    'partial',
-                    wsState.error ?? 'Workspace indexing is partial (some files failed or were skipped).',
-                    {
-                        failedFiles: wsState.failedFiles,
-                        skippedFiles: wsState.skippedFiles
-                    }
-                ),
-                hasResourceOperations: false
-            }
-        }
-
-        // 1b. Fetch session MATLAB release/environment info (cached per session) so reference
-        //     matching honors R2019a vs R2019b+ nested-function import inheritance semantics.
-        const renameEnvInfo = await deps.renameEnvProvider.getEnvironmentInfo()
-        if (renameEnvInfo == null) {
-            return {
-                outcome: refuse('partial', 'Unable to query MATLAB rename environment constraints from MVM.'),
-                hasResourceOperations: false
-            }
-        }
-
-        // 2. Collect references and declarations, binding file hashes for mutation plans.
-        const refDeps: CrossFileReferencesDependencies = {
-            fileInfoIndex: this.fileInfoIndex,
-            documentManager,
-            documentIndexer: this.documentIndexer,
-            workspaceIndexer: deps.workspaceIndexer,
-            pathSynchronizer: deps.pathSynchronizer,
-            pathResolver: deps.pathResolver,
-            indexer: deps.indexer,
-            requestType: RequestType.RenameSymbol,
-            externalMetadataProvider: deps.externalMetadataProvider,
-            workspaceIndexTimeoutMs: timeoutMs,
-            inheritNestedImports: renameEnvInfo.isR2019bOrLater,
-            trackedView: context?.tracker
-        }
-
-        const attempt = await runSingleCrossFileReferencesAttempt(canonicalUri, params.position, refDeps, {
-            includeDeclaration: true,
-            includeContentHashes: context != null
-        })
-        if (attempt.kind === 'invalidated') {
-            throw new ConsistencyInvalidatedError(attempt.reason)
-        }
-        const { snapshot } = attempt
-
-        // Eligible files and source hashes must belong to the same workspace revision.
-        if (
-            snapshot.workspaceEpoch !== wsState.epoch ||
-            (wsState.mutationEpoch != null && snapshot.mutationEpoch !== wsState.mutationEpoch)
-        ) {
-            throw new ConsistencyInvalidatedError('Workspace changed between discovery and reference analysis.')
-        }
-
-        if (attempt.kind === 'noPositionTarget') {
-            return {
-                outcome: refuse('unsupported', 'No renameable MATLAB symbol found at the specified position.'),
-                hasResourceOperations: false
-            }
-        }
-
-        if (attempt.target.kind !== 'unsupported') {
-            context?.verifySelection(attempt.targetDeclarations)
-        }
-        if (attempt.kind === 'unsupported') {
-            return {
-                outcome: refuse('unsupported', attempt.reason),
-                hasResourceOperations: false
-            }
-        }
-
+    async planRename (analysis: MutationAnalysis, newName: string): Promise<RenameDraft | RenameRefusal> {
+        const { canonicalUri, position, documentManager, attempt, hierarchy, environment, eligibleWorkspaceKeys } = analysis
         const { target, result: refResult } = attempt
 
+        // Classify confirmed string dispatch even when other sites remain unresolved.
+        const collisions: RenameCollisionInfo[] = (attempt.nonIdentifierMatches ?? []).map(m => ({
+            uri: m.location.uri,
+            range: m.location.range,
+            kind: m.source === 'string_dispatch' ? 'string_dispatch_reference' : 'run_script_reference',
+            message: m.source === 'string_dispatch'
+                ? `Literal string-dispatch reference (${m.expression}) cannot be safely renamed automatically.`
+                : `Resolved script execution (${m.expression}) references this file by path and cannot be safely renamed automatically.`
+        }))
         if (refResult.status === 'partial') {
-            return {
-                outcome: refuse(
-                    refResult.status,
-                    partialReferenceReason(refResult),
-                    {
-                        failedFiles: refResult.failedFiles,
-                        skippedFiles: refResult.skippedFiles,
-                        unresolvedCandidates: refResult.unresolvedCandidates
-                    }
-                ),
-                hasResourceOperations: false
-            }
+            return { ...refuse('partial', partialReferenceReason(refResult), refResult), collisions }
         }
-
-        // Reject literal string-dispatch (`feval`/`str2func`/`runtests`) & `run(...)` matches fail-closed
-        const nonIdMatches = attempt.nonIdentifierMatches ?? []
-        if (nonIdMatches.length > 0) {
-            const collisions: RenameCollisionInfo[] = nonIdMatches.map(m => ({
-                uri: m.location.uri,
-                range: m.location.range,
-                kind: m.source === 'string_dispatch' ? 'string_dispatch_reference' : 'run_script_reference',
-                message: m.source === 'string_dispatch'
-                    ? `Literal string-dispatch reference (${m.expression}) cannot be safely renamed automatically.`
-                    : `Resolved script execution (${m.expression}) references this file by path and cannot be safely renamed automatically.`
-            }))
-            return {
-                outcome: refuse(
-                    'rejected',
-                    `Cannot safely rename symbol because of dynamic string/script reference: ${collisions[0].message}`,
-                    { collisions }
-                ),
-                hasResourceOperations: false
-            }
+        if (collisions.length > 0) {
+            return rejectRename('rejected', `Cannot safely rename symbol because of dynamic string/script reference: ${collisions[0].message}`, collisions)
         }
 
         const oldName = extractTargetOldName(target)
         if (oldName == null) {
-            return {
-                outcome: refuse('unsupported', 'Could not determine the current identifier name for the selected symbol.'),
-                hasResourceOperations: false
-            }
+            return rejectRename('unsupported', 'Could not determine the current identifier name for the selected symbol.')
         }
 
         if (newName === oldName) {
-            return {
-                outcome: refuse('rejected', `New name "${newName}" is identical to the current symbol name.`),
-                hasResourceOperations: false
-            }
+            return rejectRename('rejected', `New name "${newName}" is identical to the current symbol name.`)
         }
 
-        // 3. Build ClassHierarchyIndex for class-related targets if not already built on this snapshot
-        let hierarchy: ClassHierarchyIndex | undefined = attempt.hierarchy
-        const isClassRelated =
-            target.kind === 'class' ||
-            target.kind === 'static_method' ||
-            target.kind === 'private_static_method' ||
-            target.kind === 'local_class'
-
-        if (isClassRelated && hierarchy == null) {
-            const candidateKeys = new Set<string>(attempt.effectiveEligibleKeys ?? wsState.eligibleFileKeys)
-            for (const doc of documentManager.all()) {
-                if (FileNameUtils.isMFile(doc.uri)) {
-                    candidateKeys.add(canonicalFileKey(doc.uri))
-                }
-            }
-            hierarchy = await buildClassHierarchyIndex(
-                {
-                    fileInfoIndex: this.fileInfoIndex,
-                    documentManager,
-                    pathResolver: deps.pathResolver,
-                    externalMetadataProvider: deps.externalMetadataProvider
-                },
-                snapshot,
-                candidateKeys
-            )
-            if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, snapshotDeps)) {
-                throw new ConsistencyInvalidatedError('Workspace changed during class hierarchy analysis.')
-            }
-        }
-
-        // 4. Evaluate shared bidirectional MatlabContractGuards (oldName & newName)
+        // Evaluate shared bidirectional MatlabContractGuards (oldName & newName)
         const guard = evaluateMatlabContractGuards({
             operation: 'rename',
             target,
@@ -857,16 +552,13 @@ class RenameSymbolProvider {
             hierarchy
         })
         if (guard.blocked) {
-            return {
-                outcome: refuse(
-                    guard.status ?? 'unsupported',
-                    guard.reason ?? 'Symbol rename is blocked by a MATLAB implicit contract.'
-                ),
-                hasResourceOperations: false
-            }
+            return rejectRename(
+                guard.status ?? 'unsupported',
+                guard.reason ?? 'Symbol rename is blocked by a MATLAB implicit contract.'
+            )
         }
 
-        // 5. Validate layout, physical file/@Class names, containment, accessor suffixes, & planned RenameFile ops
+        // Validate layout, physical file/@Class names, containment, accessor suffixes, & planned RenameFile ops
         const layoutOutcome = await this.planLayoutAndResourceRenames(
             target,
             oldName,
@@ -874,14 +566,12 @@ class RenameSymbolProvider {
             documentManager,
             hierarchy
         )
+        analysis.checkCurrent()
         if (!layoutOutcome.ok) {
-            return {
-                outcome: refuse(layoutOutcome.status, layoutOutcome.reason),
-                hasResourceOperations: false
-            }
+            return rejectRename(layoutOutcome.status, layoutOutcome.reason)
         }
 
-        // 6. Combine, deduplicate, and verify EVERY edited location's source text verbatim against `oldName`
+        // Combine, deduplicate, and verify EVERY edited location's source text verbatim against `oldName`
         const rawLocations: Location[] = [
             ...refResult.locations,
             ...layoutOutcome.extraEditLocations
@@ -899,27 +589,21 @@ class RenameSymbolProvider {
         }
 
         if (dedupLocations.length === 0) {
-            return {
-                outcome: refuse('unsupported', `No editable occurrences found for symbol "${oldName}".`),
-                hasResourceOperations: false
-            }
+            return rejectRename('unsupported', `No editable occurrences found for symbol "${oldName}".`)
         }
 
         const editsBuild = this.buildVerifiedTextDocumentEdits(dedupLocations, oldName, newName, documentManager)
         if (!editsBuild.ok) {
-            return {
-                outcome: refuse(editsBuild.status, editsBuild.reason),
-                hasResourceOperations: false
-            }
+            return rejectRename(editsBuild.status, editsBuild.reason)
         }
 
-        // 7. Run strict pre-rename validator (dynamic MVM namelengthmax/iskeyword, filesystem/sibling
+        // Run strict pre-rename validator (dynamic MVM namelengthmax/iskeyword, filesystem/sibling
         //    collisions, class-member collisions, serialized `which -all`/builtin/Simulink probes,
         //    and exact MathWorks 10-step caller-relative precedence simulation)
         const validation = await validateMatlabRename({
             target,
             targetUri: canonicalUri,
-            targetPosition: params.position,
+            targetPosition: position,
             oldName,
             newName,
             plannedRenames: layoutOutcome.plannedRenames,
@@ -928,18 +612,15 @@ class RenameSymbolProvider {
             fileInfoIndex: this.fileInfoIndex,
             documentManager,
             hierarchy,
-            eligibleWorkspaceKeys: attempt.effectiveEligibleKeys ?? wsState.eligibleFileKeys,
-            envInfo: renameEnvInfo,
-            renameEnvProvider: deps.renameEnvProvider
+            eligibleWorkspaceKeys: attempt.effectiveEligibleKeys ?? eligibleWorkspaceKeys,
+            envInfo: environment,
+            renameEnvProvider: this.crossFileDeps.renameEnvProvider
         })
         if (!validation.ok) {
-            return {
-                outcome: refuse(validation.status, validation.reason, { collisions: validation.collisions }),
-                hasResourceOperations: false
-            }
+            return rejectRename(validation.status, validation.reason, validation.collisions)
         }
 
-        // 8. Assemble deterministic `WorkspaceEdit.documentChanges`:
+        // Assemble deterministic `WorkspaceEdit.documentChanges`:
         //    (1) TextDocumentEdits (pre-rename URIs, reverse-offset sorted within each file)
         //    (2) Inner file RenameFiles (`@OldClass/OldClass.m -> @OldClass/NewClass.m`, `oldFn.m -> newFn.m`)
         //    (3) Enclosing directory RenameFiles (`@OldClass -> @NewClass`)
@@ -968,51 +649,12 @@ class RenameSymbolProvider {
         const workspaceEdit: WorkspaceEdit = { documentChanges }
         const hasResourceOperations = fileRenameOps.length > 0 || dirRenameOps.length > 0
 
-        // 9. Re-validate snapshot before sealing/returning
-        if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, snapshotDeps)) {
-            throw new ConsistencyInvalidatedError('Workspace changed during rename planning.')
-        }
-
-        let planToken: MutationPlanToken | undefined
-        if (context != null) {
-            const created = await deps.mutationPlanManager.createPlan({
-                operation: 'rename',
-                target: context.target,
-                newName,
-                workspaceEdit,
-                snapshot,
-                eligibleWorkspaceKeys: wsState.eligibleFileKeys
-            })
-            if (created == null) {
-                return {
-                    outcome: refuse(
-                        'partial',
-                        'Could not bind raw-byte content hashes for all scanned/touched files in the rename plan.'
-                    ),
-                    hasResourceOperations: false
-                }
-            }
-            if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, snapshotDeps)) {
-                deps.mutationPlanManager.discardPlan(created.planId)
-                throw new ConsistencyInvalidatedError('Workspace changed while registering rename plan.')
-            }
-            planToken = created
-        }
-
         const fileCount = editsBuild.textDocumentEdits.length
         const renameCount = fileRenameOps.length + dirRenameOps.length
         const renameSuffix = renameCount > 0 ? ` and ${renameCount} file/folder rename(s)` : ''
         const summary = `Rename ${oldName} to ${newName} (${dedupLocations.length} edit(s) across ${fileCount} file(s)${renameSuffix})`
 
-        return {
-            outcome: {
-                status: 'complete',
-                workspaceEdit,
-                ...(planToken != null ? { planToken } : {}),
-                summary
-            },
-            hasResourceOperations
-        }
+        return { outcome: 'draft', operation: 'rename', newName, workspaceEdit, summary, hasResourceOperations }
     }
 
     private async planLayoutAndResourceRenames (
@@ -1029,14 +671,11 @@ class RenameSymbolProvider {
         }
         | {
             readonly ok: false
-            readonly status: Exclude<RenameWithStatus, 'complete'>
+            readonly status: RefusalCode
             readonly reason: string
         }
         > {
         const deps = this.crossFileDeps
-        if (deps == null) {
-            return { ok: false, status: 'unsupported', reason: 'Cross-file rename services are not configured.' }
-        }
         const workspaceRootUris = deps.workspaceIndexer.getWorkspaceFolderUris().map(u => toCanonicalFileUri(u))
 
         // ---- Case 1: File-local targets (`local_file`) ----
@@ -1392,7 +1031,7 @@ class RenameSymbolProvider {
         documentManager: TextDocuments<TextDocument>
     ):
         | { readonly ok: true, readonly textDocumentEdits: readonly TextDocumentEdit[] }
-        | { readonly ok: false, readonly status: Exclude<RenameWithStatus, 'complete'>, readonly reason: string } {
+        | { readonly ok: false, readonly status: RefusalCode, readonly reason: string } {
         const grouped = new Map<string, { uri: string, ranges: Range[] }>()
         for (const loc of locations) {
             const canonUri = toCanonicalFileUri(loc.uri)

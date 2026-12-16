@@ -4,9 +4,8 @@ import assert from 'assert'
 import { CancellationTokenSource, ErrorCodes, LSPErrorCodes, ResponseError, TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex from '../../src/indexing/FileInfoIndex'
-import { NavigationSessionDependencies } from '../../src/indexing/MatlabNavigationSession'
+import MatlabNavigationSession, { NavigationSessionDependencies } from '../../src/indexing/MatlabNavigationSession'
 import { parsePlanMutationParams } from '../../src/providers/navigation/MatlabNavigationProtocol'
-import MutationPlanningSession from '../../src/refactoring/MutationPlanningSession'
 import { buildNavigationCodeInfo, commitNavigationFixtureSource, sha256Hex } from '../helpers/navigationAnalysisTestSupport'
 import MutationPlanManager, { MutationPlanManagerDependencies } from '../../src/refactoring/MutationPlanManager'
 
@@ -22,8 +21,8 @@ describe('Mutation plan validation', () => {
 describe('Source-bound mutation planning', () => {
     const uri = 'file:///workspace/main.m'
     const text = 'function main()\nend\n'
-    const source = { uri, lifecycleState: 'open', openVersion: 0, textUtf8Sha256: sha256Hex(text) }
-    const target = { kind: 'position', source, position: { line: 0, character: 9 } }
+    const source = { uri, lifecycleState: 'open', openVersion: 0, textUtf8Sha256: sha256Hex(text) } as const
+    const target = { kind: 'position', source, position: { line: 0, character: 9 } } as const
     const params = { operation: 'rename', target, newName: 'updated' }
 
     it('rejects unsupported combinations before preparing the target', () => {
@@ -40,43 +39,6 @@ describe('Source-bound mutation planning', () => {
                 (error: unknown) => error instanceof ResponseError && error.code === ErrorCodes.InvalidParams,
                 JSON.stringify(malformed))
         }
-    })
-
-    it('never publishes a tokenless edit or retains a token for a refused mutation', async () => {
-        const fileInfoIndex = new FileInfoIndex()
-        const doc = TextDocument.create(uri, 'matlab', 0, text)
-        const documents = { all: () => [doc], get: () => doc } as unknown as TextDocuments<TextDocument>
-        commitNavigationFixtureSource(fileInfoIndex, {
-            uri, lifecycleState: 'open', openVersion: 0, rawSource: text, codeInfo: buildNavigationCodeInfo(text)
-        })
-        const deps = {
-            fileInfoIndex,
-            pathResolver: { getCacheEpoch: () => 0 },
-            matlabLifecycleManager: {},
-            documentIndexer: { ensureDocumentParsed: async () => true }
-        } as unknown as NavigationSessionDependencies
-        const discarded: string[] = []
-        const session = new MutationPlanningSession(
-            deps,
-            {
-                planRename: async () => ({
-                    status: 'complete',
-                    workspaceEdit: { documentChanges: [{ kind: 'rename', oldUri: uri, newUri: 'file:///workspace/updated.m' }] }
-                })
-            },
-            {
-                planSafeDelete: async () => ({
-                    status: 'unsupported', canDelete: false, reason: 'Not supported.',
-                    planToken: { planId: 'unexpected', editDigest: 'a'.repeat(64), touchedFileHashes: {} }
-                })
-            },
-            { discardPlan: id => { discarded.push(id) }, isPlanCurrent: () => true }
-        )
-        for (const request of [params, { operation: 'safeDelete', target }]) {
-            await assert.rejects(session.plan(request, documents),
-                (error: unknown) => error instanceof ResponseError && error.code === ErrorCodes.InternalError)
-        }
-        assert.deepStrictEqual(discarded, ['unexpected'])
     })
 
     for (const event of ['startup', 'restart']) {
@@ -108,22 +70,21 @@ describe('Source-bound mutation planning', () => {
                 pathResolver: { getCacheEpoch: () => 0 }
             } as unknown as NavigationSessionDependencies
             let attempts = 0
-            const discarded: string[] = []
-            const session = new MutationPlanningSession(
-                deps,
-                {
-                    planRename: async () => ({
-                        status: 'complete',
-                        workspaceEdit: { documentChanges: [{ kind: 'rename', oldUri: uri, newUri: 'file:///workspace/updated.m' }] },
-                        planToken: { planId: String(++attempts), editDigest: 'a'.repeat(64), touchedFileHashes: {} }
-                    })
-                },
-                { planSafeDelete: async () => assert.fail('unexpected delete') },
-                { discardPlan: id => { discarded.push(id) }, isPlanCurrent: () => true }
-            )
-            const result = await session.plan(params, documents)
-            assert.strictEqual(result.planToken?.planId, event === 'startup' ? '1' : '2')
-            assert.deepStrictEqual(discarded, event === 'startup' ? [] : ['1'])
+            const published: number[] = []
+            const result = await new MatlabNavigationSession(deps).runBoundAnalysis(target, documents, undefined, async guard => {
+                if (revision == null) {
+                    await deps.matlabLifecycleManager.getMatlabConnection(true)
+                    guard.beginSession()
+                }
+                await guard.prepare()
+                await guard.track()
+                return ++attempts
+            }, attempt => {
+                published.push(attempt)
+                return attempt
+            })
+            assert.strictEqual(result, event === 'startup' ? 1 : 2)
+            assert.deepStrictEqual(published, [result])
         })
     }
 
@@ -147,43 +108,35 @@ describe('Source-bound mutation planning', () => {
             } as unknown as NavigationSessionDependencies
             const cancellation = new CancellationTokenSource()
             const failure = new ResponseError(LSPErrorCodes.RequestFailed, 'Planning refused by MATLAB.')
-            const discarded: string[] = []
             let attempts = 0
-            const session = new MutationPlanningSession(
-                deps,
-                {
-                    planRename: async () => {
-                        if (++attempts === 1) {
-                            if (event !== 'cancellation') epoch++
-                            if (event.startsWith('cancellation')) cancellation.cancel()
-                            if (event === 'failure') throw failure
-                            if (event === 'source') {
-                                fileInfoIndex.markDocumentClosed(uri)
-                                seed()
-                            }
-                        }
-                        return {
-                            status: 'complete',
-                            workspaceEdit: { documentChanges: [{ kind: 'rename', oldUri: uri, newUri: 'file:///workspace/updated.m' }] },
-                            planToken: { planId: String(attempts), editDigest: 'a'.repeat(64), touchedFileHashes: {} }
+            const published: number[] = []
+            const result = new MatlabNavigationSession(deps).runBoundAnalysis(
+                target, documents, { cancellationToken: cancellation.token },
+                async guard => {
+                    await guard.prepare()
+                    await guard.track()
+                    if (++attempts === 1) {
+                        if (event !== 'cancellation') epoch++
+                        if (event.startsWith('cancellation')) cancellation.cancel()
+                        if (event === 'failure') throw failure
+                        if (event === 'source') {
+                            fileInfoIndex.markDocumentClosed(uri)
+                            seed()
                         }
                     }
+                    return attempts
                 },
-                { planSafeDelete: async () => assert.fail('unexpected delete') },
-                { discardPlan: id => { discarded.push(id) }, isPlanCurrent: () => true }
+                attempt => { published.push(attempt) }
             )
-            const result = session.plan(params, documents, { cancellationToken: cancellation.token })
             if (event === 'failure') {
                 await assert.rejects(result, (error: unknown) => error === failure)
+            } else if (event === 'source' || event.startsWith('cancellation')) {
+                const code = event === 'source' ? LSPErrorCodes.ContentModified : LSPErrorCodes.RequestCancelled
+                await assert.rejects(result, (error: unknown) => error instanceof ResponseError && error.code === code)
             } else {
-                if (event === 'source' || event.startsWith('cancellation')) {
-                    const code = event === 'source' ? LSPErrorCodes.ContentModified : LSPErrorCodes.RequestCancelled
-                    await assert.rejects(result, (error: unknown) => error instanceof ResponseError && error.code === code)
-                } else {
-                    assert.strictEqual((await result).planToken?.planId, '2')
-                }
-                assert.deepStrictEqual(discarded, ['1'])
+                await result
             }
+            assert.deepStrictEqual(published, event === 'dependency' ? [2] : [])
             assert.strictEqual(attempts, event === 'dependency' ? 2 : 1)
         })
     }
@@ -230,21 +183,16 @@ describe('Source-bound mutation planning', () => {
                 }
             } as unknown as NavigationSessionDependencies
             let calls = 0
-            const session = new MutationPlanningSession(
-                deps,
-                { planRename: async () => assert.fail('unexpected rename') },
-                {
-                    planSafeDelete: async () => {
-                        calls++
-                        return { status: 'unsupported', canDelete: false, reason: 'No editable target.' }
-                    }
-                },
-                { discardPlan: () => {}, isPlanCurrent: () => true }
+            const closed = { uri, lifecycleState: 'closed', rawByteSha256: sha256Hex(text) } as const
+            const plan = new MatlabNavigationSession(deps).runBoundAnalysis(
+                { ...target, source: closed }, documents, undefined, async guard => {
+                    await guard.prepare()
+                    await guard.track()
+                    calls++
+                }
             )
-            const closed = { uri, lifecycleState: 'closed', rawByteSha256: sha256Hex(text) }
-            const plan = session.plan({ operation: 'safeDelete', target: { ...target, source: closed } }, documents)
             if (scenario === 'ordinary refresh') {
-                assert.strictEqual((await plan).status, 'unsupported')
+                await plan
                 assert.strictEqual(calls, 1)
             } else {
                 await assert.rejects(plan, (error: unknown) => error instanceof ResponseError && error.code === LSPErrorCodes.ContentModified)
@@ -291,18 +239,12 @@ describe('Source-bound mutation planning', () => {
                     }
                 }
             } as unknown as NavigationSessionDependencies
-            const session = new MutationPlanningSession(
-                deps,
-                {
-                    planRename: async () => {
-                        if (scenario === 'closed while planning') doc = undefined
-                        return { status: 'unsupported', reason: 'No editable target.' }
-                    }
-                },
-                { planSafeDelete: async () => assert.fail('unexpected delete') },
-                { discardPlan: () => {}, isPlanCurrent: () => true }
-            )
-            await assert.rejects(session.plan(params, documents),
+            const plan = new MatlabNavigationSession(deps).runBoundAnalysis(target, documents, undefined, async guard => {
+                await guard.prepare()
+                await guard.track()
+                if (scenario === 'closed while planning') doc = undefined
+            })
+            await assert.rejects(plan,
                 (error: unknown) => error instanceof ResponseError && error.code === LSPErrorCodes.ContentModified)
         })
     }

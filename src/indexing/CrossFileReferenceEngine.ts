@@ -139,6 +139,8 @@ export interface CrossFileReferencesDependencies {
 export interface SingleReferenceAttemptOptions {
     readonly includeDeclaration: boolean
     readonly includeContentHashes: boolean
+    /** A settled workspace captured after flushing open documents in this attempt. */
+    readonly preparedWorkspace?: WorkspaceIndexState
 }
 
 export type ReferenceMatchSource = 'identifier' | 'import' | 'metaclass' | 'string_dispatch' | 'run_script'
@@ -6464,7 +6466,7 @@ export async function resolveTargetDescriptor (
 
 type AnalyzedTarget = Exclude<TargetDescriptor, { kind: 'none' | 'unsupported' }>
 
-interface AnalyzedReferenceAttempt extends ReferenceFindings {
+export interface AnalyzedReferenceAttempt extends ReferenceFindings {
     readonly kind: 'analyzed'
     readonly target: AnalyzedTarget
     readonly snapshot: WorkspaceAnalysisSnapshot
@@ -6562,7 +6564,7 @@ export async function runSingleCrossFileReferencesAttempt (
     uri: string,
     position: Position,
     deps: CrossFileReferencesDependencies,
-    { includeDeclaration, includeContentHashes }: SingleReferenceAttemptOptions = {
+    { includeDeclaration, includeContentHashes, preparedWorkspace }: SingleReferenceAttemptOptions = {
         includeDeclaration: true,
         includeContentHashes: false
     }
@@ -6641,7 +6643,7 @@ export async function runSingleCrossFileReferencesAttempt (
         if (isVarLocal) {
             const inspectedCodeInfo = targetEntry.codeInfo
             const inspectedGeneration = targetEntry.generation
-            await deps.documentIndexer.ensureAllOpenDocumentsIndexed(deps.documentManager.all())
+            if (preparedWorkspace == null) await deps.documentIndexer.ensureAllOpenDocumentsIndexed(deps.documentManager.all())
             const cfg = await ConfigurationManager.getConfiguration()
             if (!cfg.indexWorkspace || typeof deps.workspaceIndexer.ensureWorkspaceIndexed !== 'function') {
                 callerWorkspaceCoverage = {
@@ -6652,7 +6654,7 @@ export async function runSingleCrossFileReferencesAttempt (
             } else {
                 let wsEnsureError: string | undefined
                 try {
-                    wsState = await deps.workspaceIndexer.ensureWorkspaceIndexed(
+                    wsState = preparedWorkspace ?? await deps.workspaceIndexer.ensureWorkspaceIndexed(
                         deps.workspaceIndexTimeoutMs ?? DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS
                     )
                 } catch (err: unknown) {
@@ -6698,7 +6700,7 @@ export async function runSingleCrossFileReferencesAttempt (
             return outcome
         }
 
-        await deps.documentIndexer.ensureAllOpenDocumentsIndexed(deps.documentManager.all())
+        if (preparedWorkspace == null) await deps.documentIndexer.ensureAllOpenDocumentsIndexed(deps.documentManager.all())
         const wsState = await awaitActiveClassFolderIndexing(initialInspection.classDefFolder, deps)
         if (resolveClassFolderErrorState(initialInspection.classDefFolder, deps.workspaceIndexer, wsState).status === 'indexing') {
             return { kind: 'invalidated', reason: 'Class folder indexing was in progress during local-class reference analysis.' }
@@ -6736,7 +6738,7 @@ export async function runSingleCrossFileReferencesAttempt (
     }
 
     if (initialInspection.kind === 'private_static_method') {
-        await deps.documentIndexer.ensureAllOpenDocumentsIndexed(deps.documentManager.all())
+        if (preparedWorkspace == null) await deps.documentIndexer.ensureAllOpenDocumentsIndexed(deps.documentManager.all())
         const wsState = await awaitActiveClassFolderIndexing(initialInspection.classDefFolder, deps)
         if (resolveClassFolderErrorState(initialInspection.classDefFolder, deps.workspaceIndexer, wsState).status === 'indexing') {
             return { kind: 'invalidated', reason: 'Class folder indexing was in progress during private-static reference analysis.' }
@@ -6787,7 +6789,7 @@ export async function runSingleCrossFileReferencesAttempt (
     }
 
     const timeoutMs = deps.workspaceIndexTimeoutMs ?? DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS
-    await deps.documentIndexer.ensureAllOpenDocumentsIndexed(deps.documentManager.all())
+    if (preparedWorkspace == null) await deps.documentIndexer.ensureAllOpenDocumentsIndexed(deps.documentManager.all())
 
     const refreshedTargetEntry = deps.fileInfoIndex.getEntry(canonicalUri)
     if (refreshedTargetEntry == null || refreshedTargetEntry.status !== 'ok' || refreshedTargetEntry.codeInfo == null) {
@@ -6797,7 +6799,7 @@ export async function runSingleCrossFileReferencesAttempt (
 
     let wsState: WorkspaceIndexState
     try {
-        wsState = await deps.workspaceIndexer.ensureWorkspaceIndexed(timeoutMs)
+        wsState = preparedWorkspace ?? await deps.workspaceIndexer.ensureWorkspaceIndexed(timeoutMs)
     } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err)
         throw new ResponseError(ErrorCodes.InternalError, msg)

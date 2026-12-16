@@ -28,6 +28,7 @@ import {
     CrossFileReferencesDependencies,
     findCrossFileReferences,
     findLocalReferencesAndDefinitions,
+    findLocalReferences,
     ReferencesWithStatusResult,
     RequestType
 } from '../../src/indexing/SymbolSearchService'
@@ -1190,7 +1191,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         assert.strictEqual(privMethodRes.locations.length, 2)
     })
 
-    it('flushes all open documents, retries once on mid-query snapshot mutation, throws ContentModified on repeated mutation, and keeps RenameSymbolProvider file-scoped', async () => {
+    it('flushes all open documents, retries once on mid-query snapshot mutation, throws ContentModified on repeated mutation, and keeps local references file-scoped', async () => {
         const h = createHarness()
 
         const fnUri = h.addFile(
@@ -1253,21 +1254,9 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         assert.match(outsideRes.reason ?? '', /outside the indexed workspace/i)
         h.wsState.eligibleFileKeys.add(canonicalFileKey(fnUri))
 
-        // 4. RenameSymbolProvider stays strictly file/@Class-scoped (does NOT edit otherOpen.m!)
-        const lifecycleManager = new MatlabLifecycleManager()
-        sinon.stub(lifecycleManager, 'getMatlabConnection').resolves({} as MatlabConnection)
-        const renameProvider = new RenameSymbolProvider(lifecycleManager, h.documentIndexer, h.fileInfoIndex)
-        const edit = await renameProvider.handleRenameRequest(
-            {
-                textDocument: { uri: fnUri },
-                position: Position.create(0, 11),
-                newName: 'renamedFn'
-            },
-            h.documentManager
-        )
-        assert.ok(edit?.changes != null)
-        assert.deepStrictEqual(Object.keys(edit.changes), [fnUri])
-        assert.ok(!(otherOpenUri in edit.changes))
+        const local = findLocalReferences(fnUri, Position.create(0, 11), h.fileInfoIndex, h.documentManager, RequestType.References)
+        assert.deepStrictEqual(local.map(loc => loc.uri), [fnUri])
+        assert.ok(retryOk.locations.some(loc => loc.uri === otherOpenUri))
     })
 
     it('downgrades chained/dynamic member access and nested-function imports to partial, supports imported & private static methods', async () => {
@@ -2562,13 +2551,13 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             )
         })
 
-        it('renames @Class method prototypes + implementations and resolves canonical Windows URIs in RenameSymbolProvider (#11, #13)', async () => {
+        it('links @Class prototypes and implementations for rename across Windows URI spellings', async () => {
             const h = createHarness()
 
             const clsFolderUri = toCanonicalFileUri('file:///C:/repo/@RenCls')
             const clsSrc = [
                 'classdef RenCls',
-                '    methods',
+                '    methods (Access = private)',
                 '        y = myMethod(obj, x)',
                 '    end',
                 'end'
@@ -2592,12 +2581,12 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                             baseClasses: [],
                             propertiesBlocks: [],
                             enumerationsBlocks: [],
-                            methodsBlocks: [{ name: 'methods', range: [1, 4, 3, 7] }],
+                            methodsBlocks: [{ name: 'methods (Access = private)', range: [1, 4, 3, 7] }],
                             eventsBlocks: [],
                             properties: [],
                             enumerations: [],
                             nestedScopes: [
-                                makeFn('myMethod', [2, 12, 2, 20], [2, 8, 2, 28], { isPrototype: true })
+                                makeFn('myMethod', [2, 12, 2, 20], [2, 8, 2, 28], { isPrototype: true, isPublic: false })
                             ]
                         }
                     }
@@ -2622,6 +2611,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                         globals: [],
                         functionScopes: [
                             makeFn('myMethod', [0, 13, 0, 21], [0, 0, 2, 3], {
+                                isPublic: false,
                                 inputArgs: ['obj', 'x'],
                                 outputArgs: ['y'],
                                 variableReferences: [makeVar(1, 8, 'obj.myMethod')]
@@ -2635,7 +2625,22 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             const mockLifecycle = {
                 getMatlabConnection: sinon.stub().resolves({} as MatlabConnection)
             } as unknown as MatlabLifecycleManager
-            const renameProvider = new RenameSymbolProvider(mockLifecycle, h.documentIndexer, h.fileInfoIndex)
+            const renameProvider = new RenameSymbolProvider(mockLifecycle, h.documentIndexer, h.fileInfoIndex, {
+                indexer: h.indexer,
+                workspaceIndexer: h.workspaceIndexer,
+                pathSynchronizer: h.pathSynchronizer,
+                pathResolver: h.pathResolver,
+                renameEnvProvider: {
+                    getEnvironmentInfo: async () => ({
+                        namelengthmax: 63,
+                        keywords: new Set<string>(),
+                        matlabRelease: 'R2026b',
+                        isR2019bOrLater: true,
+                        isR2026aOrLater: true
+                    }),
+                    probeSymbolCollisions: async () => []
+                }
+            })
 
             // Use alternate Windows URI casing (`file:///C:/...` vs canonical `file:///c%3A/...`) to verify #13
             const altClsUri = 'file:///C:/repo/@RenCls/RenCls.m'
@@ -2661,33 +2666,12 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                 placeholder: 'myMethod'
             })
 
-            // 2. handleRenameRequest from prototype updates prototype, implementation, AND call site
-            const editFromProto = await renameProvider.handleRenameRequest(
-                { textDocument: { uri: altClsUri }, position: Position.create(2, 14), newName: 'renamedMethod' },
-                strictDocManager
-            )
-            assert.ok(editFromProto?.changes != null)
-            assert.deepStrictEqual(editFromProto.changes[clsUri], [
-                { range: r([2, 12, 2, 20]), newText: 'renamedMethod' }
-            ])
-            assert.strictEqual(editFromProto.changes[methodUri]?.length, 2)
-            assert.ok(editFromProto.changes[methodUri].some(e =>
-                e.range.start.line === 0 && e.range.start.character === 13 && e.range.end.character === 21
-            ))
-            assert.ok(editFromProto.changes[methodUri].some(e =>
-                e.range.start.line === 1 && e.range.start.character === 12 && e.range.end.character === 20
-            ))
-
-            // 3. handleRenameRequest from implementation using alternate URI casing ALSO updates prototype + impl + call site
-            const editFromImpl = await renameProvider.handleRenameRequest(
-                { textDocument: { uri: altMethodUri }, position: Position.create(0, 15), newName: 'renamedMethod' },
-                strictDocManager
-            )
-            assert.ok(editFromImpl?.changes != null)
-            assert.deepStrictEqual(editFromImpl.changes[clsUri], [
-                { range: r([2, 12, 2, 20]), newText: 'renamedMethod' }
-            ])
-            assert.strictEqual(editFromImpl.changes[methodUri]?.length, 2)
+            for (const [uri, pos] of [[altClsUri, Position.create(2, 14)], [altMethodUri, Position.create(0, 15)]] as const) {
+                const refs = findLocalReferences(toCanonicalFileUri(uri), pos, h.fileInfoIndex, strictDocManager, RequestType.RenameSymbol)
+                assert.strictEqual(refs.length, 3)
+                assert.deepStrictEqual(refs.filter(loc => loc.uri === clsUri).map(loc => loc.range), [r([2, 12, 2, 20])])
+                assert.deepStrictEqual(refs.filter(loc => loc.uri === methodUri).map(loc => loc.range.start.line).sort(), [0, 1])
+            }
         })
 
         it('includes legal @Class/private helpers, excludes unrelated @Class/nested descendants, and flags dynamic private-helper accesses', async () => {
@@ -4223,7 +4207,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             ])
         })
 
-        it('isolates nested persistent shadowing from enclosing variables in references, definitions, and RenameSymbolProvider', async () => {
+        it('isolates nested persistent shadowing from enclosing variables in references and definitions', async () => {
             const h = createHarness()
             const src = [
                 'function outer()',
@@ -4295,34 +4279,13 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             assert.ok(innerLocal.definitions.some(d => d.range.start.line === 4 && d.range.start.character === 19))
             assert.ok(innerLocal.definitions.every(d => d.range.start.line >= 4))
 
-            // 4. RenameSymbolProvider edits outer `x` and inner `persistent x` independently
-            const doc = TextDocument.create(fileUri, 'matlab', 1, src)
-            h.openDocs.set(fileUri, doc)
-            const renameProvider = new RenameSymbolProvider(
-                { getMatlabConnection: sinon.stub().resolves({}) } as unknown as MatlabLifecycleManager,
-                { ensureDocumentIndexIsUpdated: sinon.stub().resolves(true) } as unknown as DocumentIndexer,
-                h.fileInfoIndex
-            )
+            // Rename must select the same locations as reference search.
+            const local = (u: string, line: number, column: number): Location[] =>
+                findLocalReferences(u, Position.create(line, column), h.fileInfoIndex, h.documentManager, RequestType.RenameSymbol)
+            assert.deepStrictEqual(local(fileUri, 1, 4), outerRes.locations)
+            assert.deepStrictEqual(local(fileUri, 4, 19), innerRes.locations)
 
-            const outerRename = await renameProvider.handleRenameRequest(
-                { textDocument: { uri: fileUri }, position: Position.create(1, 4), newName: 'outerX' },
-                h.documentManager
-            )
-            assert.ok(outerRename?.changes != null)
-            const outerEdits = outerRename.changes[fileUri] ?? []
-            assert.strictEqual(outerEdits.length, 2)
-            assert.ok(outerEdits.every(e => e.range.start.line <= 2))
-
-            const innerRename = await renameProvider.handleRenameRequest(
-                { textDocument: { uri: fileUri }, position: Position.create(4, 19), newName: 'innerPersistX' },
-                h.documentManager
-            )
-            assert.ok(innerRename?.changes != null)
-            const innerEdits = innerRename.changes[fileUri] ?? []
-            assert.strictEqual(innerEdits.length, 3)
-            assert.ok(innerEdits.every(e => e.range.start.line >= 4))
-
-            // 5. Outer `global x` vs nested `persistent x` MUST also stay disjoint in SymbolSearchService and RenameSymbolProvider
+            // Outer global and nested persistent variables belong to different scopes.
             const globalPersistSrc = [
                 'function outer()',
                 '    global x',
@@ -4374,23 +4337,8 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             assert.strictEqual(innerPersistLocal.references.length, 2)
             assert.ok(innerPersistLocal.references.every(loc => loc.range.start.line >= 4))
 
-            const gpDoc = TextDocument.create(globalPersistUri, 'matlab', 1, globalPersistSrc)
-            h.openDocs.set(globalPersistUri, gpDoc)
-            const outerGlobalRename = await renameProvider.handleRenameRequest(
-                { textDocument: { uri: globalPersistUri }, position: Position.create(2, 4), newName: 'gRenamed' },
-                h.documentManager
-            )
-            const outerGlobalEdits = outerGlobalRename?.changes?.[globalPersistUri] ?? []
-            assert.strictEqual(outerGlobalEdits.length, 2)
-            assert.ok(outerGlobalEdits.every(e => e.range.start.line <= 2))
-
-            const innerPersistRename = await renameProvider.handleRenameRequest(
-                { textDocument: { uri: globalPersistUri }, position: Position.create(5, 8), newName: 'pRenamed' },
-                h.documentManager
-            )
-            const innerPersistEdits = innerPersistRename?.changes?.[globalPersistUri] ?? []
-            assert.strictEqual(innerPersistEdits.length, 2)
-            assert.ok(innerPersistEdits.every(e => e.range.start.line >= 4))
+            assert.deepStrictEqual(local(globalPersistUri, 2, 4), outerGlobalLocal.references)
+            assert.deepStrictEqual(local(globalPersistUri, 5, 8), innerPersistLocal.references)
         })
 
         it('fails closed across dynamic/conditional ambiguous imports for file-local, outer-nested, script-local, and same-scope nested functions', async () => {
@@ -4591,26 +4539,10 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             assert.ok(wsRes.unresolvedCandidates?.some(c => c.uri === scriptLocalAmbUri && c.range.start.line === 3))
             assert.ok(wsRes.unresolvedCandidates?.some(c => c.uri === sameScopeAmbUri && c.range.start.line === 2))
 
-            // RenameSymbolProvider MUST NOT classify ambiguous-import occurrences as local references/edits
-            const renameProvider = new RenameSymbolProvider(
-                { getMatlabConnection: sinon.stub().resolves({}) } as unknown as MatlabLifecycleManager,
-                { ensureDocumentIndexIsUpdated: sinon.stub().resolves(true) } as unknown as DocumentIndexer,
-                h.fileInfoIndex
-            )
-            h.openDocs.set(fileLocalAmbUri, TextDocument.create(fileLocalAmbUri, 'matlab', 1, fileLocalAmbSrc))
-            const declRename = await renameProvider.handleRenameRequest(
-                { textDocument: { uri: fileLocalAmbUri }, position: Position.create(7, 10), newName: 'localFoo2' },
-                h.documentManager
-            )
-            assert.deepStrictEqual(
-                (declRename?.changes?.[fileLocalAmbUri] ?? []).map(e => e.range.start.line),
-                [7]
-            )
-            const ambCallRename = await renameProvider.handleRenameRequest(
-                { textDocument: { uri: fileLocalAmbUri }, position: Position.create(4, 9), newName: 'localFoo2' },
-                h.documentManager
-            )
-            assert.strictEqual((ambCallRename?.changes?.[fileLocalAmbUri] ?? []).length, 0)
+            const local = (line: number, column: number): Location[] =>
+                findLocalReferences(fileLocalAmbUri, Position.create(line, column), h.fileInfoIndex, h.documentManager, RequestType.RenameSymbol)
+            assert.deepStrictEqual(local(7, 10).map(loc => loc.range.start.line), [7])
+            assert.deepStrictEqual(local(4, 9), [])
         })
     })
 })

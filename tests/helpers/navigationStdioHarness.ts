@@ -814,9 +814,8 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         renameEnvProvider
     }
     const mutationPlanManager = new MutationPlanManager({ ...deps, documentManager: liveDocumentManager })
-    const plannerDeps = { ...deps, mutationPlanManager }
-    const rename = new RenameSymbolProvider(matlabLifecycleManager, documentIndexer, fileInfoIndex, plannerDeps)
-    const safeDelete = new SafeDeleteProvider(plannerDeps)
+    const rename = new RenameSymbolProvider(matlabLifecycleManager, documentIndexer, fileInfoIndex, deps)
+    const safeDelete = new SafeDeleteProvider(deps)
     const recordRequest = (method: string): void => {
         analysisProtocol.requireAccepted(method)
         stats.rpcCounts[method] = (stats.rpcCounts[method] ?? 0) + 1
@@ -824,32 +823,18 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         writeStats()
     }
 
-    connection.onRequest('matlab/planMutation', async (params: unknown) => {
+    const mutations = new MutationPlanningSession(deps, rename, safeDelete, mutationPlanManager)
+    connection.onRequest('matlab/planMutation', async (params: unknown, cancellationToken) => {
         recordRequest('matlab/planMutation')
         const request = stats.planningAttempts.push(0)
-        const recordAttempt = (): void => {
-            stats.planningAttempts[request - 1] += 1
-            applyMatchingMutations('planMutation', stats.planningAttempts[request - 1], request)
-            writeStats()
-        }
-        // Count only provider invocations after target preparation and selection.
-        const mutations = new MutationPlanningSession(
-            deps,
-            {
-                planRename: (...args) => {
-                    recordAttempt()
-                    return rename.planRename(...args)
-                }
-            },
-            {
-                planSafeDelete: (...args) => {
-                    recordAttempt()
-                    return safeDelete.planSafeDelete(...args)
-                }
-            },
-            mutationPlanManager
-        )
-        return await mutations.plan(params, liveDocumentManager)
+        return await mutations.plan(params, liveDocumentManager, {
+            cancellationToken,
+            onAttempt: () => {
+                stats.planningAttempts[request - 1] += 1
+                applyMatchingMutations('planMutation', stats.planningAttempts[request - 1], request)
+                writeStats()
+            }
+        })
     })
 
     connection.onRequest('matlab/validatePlanFreshness', async (params: ValidatePlanFreshnessParams) => {

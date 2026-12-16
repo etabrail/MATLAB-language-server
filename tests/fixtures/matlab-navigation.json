@@ -1,5 +1,5 @@
 {
-  "protocolVersion": 28,
+  "protocolVersion": 29,
   "fixtures": {
     "basic_function": {
       "callee": {

@@ -190,8 +190,7 @@ export async function startServer (): Promise<void> {
         ...analysisDeps,
         navigation: new MatlabNavigationSession(analysisDeps)
     })
-    const mutationDeps = { ...analysisDeps, mutationPlanManager }
-    const safeDeleteProvider = new SafeDeleteProvider(mutationDeps)
+    const safeDeleteProvider = new SafeDeleteProvider(analysisDeps)
     let supportsHierarchicalDocumentSymbols = false
     let supportsPullDiagnostics = false
     const analysisProtocol = new MatlabAnalysisProtocolSession()
@@ -206,15 +205,7 @@ export async function startServer (): Promise<void> {
         matlabLifecycleManager,
         documentIndexer,
         fileInfoIndex,
-        {
-            indexer,
-            pathResolver,
-            workspaceIndexer,
-            pathSynchronizer,
-            mutationPlanManager,
-            renameEnvProvider: renameEnvironmentService,
-            externalMetadataProvider: externalClassMetadataProvider
-        }
+        analysisDeps
     )
     const highlightSymbolProvider = new HighlightSymbolProvider(matlabLifecycleManager, documentIndexer, indexer, fileInfoIndex)
     const semanticTokensProvider = new SemanticTokensProvider(matlabLifecycleManager, documentIndexer, fileInfoIndex)
@@ -662,7 +653,7 @@ export async function startServer (): Promise<void> {
     })
 
     const mutationSession = new MutationPlanningSession(
-        mutationDeps, renameSymbolProvider, safeDeleteProvider, mutationPlanManager
+        analysisDeps, renameSymbolProvider, safeDeleteProvider, mutationPlanManager
     )
     registerAnalysisRequest('matlab/planMutation', async (params: unknown, options) => {
         return await mutationSession.plan(params, documentManager, options)

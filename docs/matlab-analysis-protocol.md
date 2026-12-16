@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v28
+# MATLAB Analysis Protocol v29
 
 ## Overview
 
@@ -8,7 +8,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 28
+      "version": 29
     }
   }
 }
@@ -146,7 +146,7 @@ The server retains the original source and document lifecycle across both attemp
 
 - A target change ends the request with `ContentModified` (`-32801`). This includes an observed close and reopen with identical text and version. The target check takes priority over a simultaneous dependency change.
 - A dependency change permits one new server attempt with fresh tracking. A second invalidation ends the request with `ContentModified`. Cancellation and unrelated failures retain their original errors.
-- The server checks for client cancellation before MATLAB startup, between analysis stages and before it returns a result. An active MATLAB operation can finish first. The server discards any unpublished plan and returns `RequestCancelled` (`-32800`) without a retry.
+- The server checks for client cancellation before MATLAB startup, between analysis stages and before it returns a result. An active MATLAB operation can finish first. The server discards the attempt without changing the plan registry and returns `RequestCancelled` (`-32800`) without a retry.
 - Serena sends one request for an admitted target. It excludes these methods from `retryOnContentModified` and propagates `ContentModified`. A new request requires a new selection.
 
 ### Field usages and struct shape
@@ -398,9 +398,24 @@ Serena emits one warning for a partial or unsupported result. It counts unresolv
 | `rename` | `operation`, `target`, `newName` | A non-blank string specifies the new name. Reference analysis includes declarations. |
 | `safeDelete` | `operation`, `target` | Reference analysis excludes declarations from the set of blocking references. |
 
-The resolved declarations must match the selected symbol in the specified physical file. The server discards unpublished plans when an attempt fails, including when it retries after a dependency change.
+The resolved declarations must match the selected symbol in the specified physical file. Each attempt binds one selection, prepares the workspace and MATLAB release information, and analyzes references for the requested operation. Retain confirmed evidence even if other candidates remain unresolved. A refusal does not require another reference search.
 
-Only `status: "complete"` authorizes a plan. It requires a nonempty `workspaceEdit.documentChanges` and a `planToken` containing exactly `planId`, `editDigest` and `touchedFileHashes`. A safe-delete result also reports `canDelete`, which is true only for a complete plan. A refusal gives a `reason` and omits the edit and token. The result can give rename collisions or blocking references for a deletion.
+The response has one of two closed forms.
+
+| Outcome | Fields |
+| --- | --- |
+| `planned` | Require `outcome`, `workspaceEdit` and `planToken`. Permit an optional string `summary`. |
+| `refused` | Require `outcome`, `code`, `reason`, `failedFiles`, `skippedFiles`, `unresolvedCandidates` and the operation-specific array below. |
+
+Only a planned response authorizes an edit. The edit contains only a nonempty `documentChanges` array. The token contains exactly `planId`, `editDigest` and `touchedFileHashes`. The server collects this evidence without registering the draft. After the final cancellation, source, dependency and revocation checks, the server publishes the plan synchronously. Only a successful publication may evict an older plan to make room. Standard LSP rename uses an unregistered edit.
+
+A refusal requires a nonblank reason. The code is `unsupported` for an unavailable operation, `partial` for an incomplete check or `rejected` for a confirmed conflict. All evidence arrays are required, including empty arrays. A partial result can include confirmed conflicts. If preparation stopped before the scan, an empty array records that no evidence was collected.
+
+- For rename, `collisions` contains records with `uri`, `kind`, `message` and optional `range`. Include confirmed literal dispatch and script execution conflicts.
+- For safe delete, `blockingReferences` contains locations with `uri` and `range`. Exclude declarations and self-references inside property accessors removed with the property.
+- Each unresolved candidate has `uri`, `range`, `expression` and `reason`. Failed and skipped files are URI strings.
+
+For example, a direct call and a literal `feval` call both block deletion. If a third caller uses a conditional import, return both confirmed locations alongside the unresolved candidates. Serena reports the confirmed conflicts and the incomplete analysis together. Selection failures, cancellation and stale sources use their existing JSON-RPC errors.
 
 ### Plan validation and synchronization
 
@@ -412,7 +427,7 @@ Before writing, Serena reserves the affected paths and rejects conflicts with op
 
 Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in both `tests/fixtures/matlab-source-revision.json` and `tests/fixtures/matlab-navigation.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 128 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
+The gate requires all 132 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
 
 | Cases | Checks |
 | ---: | --- |
@@ -430,5 +445,6 @@ The gate requires all 128 cases to pass with zero skips. Each struct shape scena
 | 119-122 | References and implementations with unavailable release information and a rejected match or skipped-file diagnostic |
 | 123-126 | Outgoing calls with and without a missing call, an admitted or ignored helper in a second workspace, and a 60-character answer limit |
 | 127-128 | Ambiguous wildcard imports with both candidates admitted or one ignored in a second workspace |
+| 129-132 | Rename and safe-delete refusals with direct and literal calls, with and without a conditional import |
 
 Release or roll back the two builds together. There is no compatibility mode.

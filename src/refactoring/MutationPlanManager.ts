@@ -22,7 +22,8 @@ import PathSynchronizer from '../lifecycle/PathSynchronizer'
 import PathResolver from '../providers/navigation/PathResolver'
 import { ExternalClassMetadataProvider } from '../indexing/ClassHierarchyIndex'
 import ConfigurationManager from '../lifecycle/ConfigurationManager'
-import { WorkspaceAnalysisSnapshot } from '../indexing/WorkspaceAnalysisSnapshot'
+import { isWorkspaceAnalysisSnapshotUnchanged, WorkspaceAnalysisSnapshot } from '../indexing/WorkspaceAnalysisSnapshot'
+import { ConsistencyInvalidatedError } from '../indexing/MatlabNavigationSession'
 import WorkspaceIgnoreMatcher from '../utils/WorkspaceIgnoreMatcher'
 import * as FileNameUtils from '../utils/FileNameUtils'
 import {
@@ -115,8 +116,7 @@ interface PlanOpenFileRecord {
     readonly isEligibleInWorkspace: boolean
 }
 
-interface StoredMutationPlan {
-    readonly planId: string
+interface MutationPlanEvidence {
     readonly operation: MutationOperationKind
     readonly target: BoundSymbolTarget
     readonly newName?: string
@@ -136,18 +136,30 @@ interface StoredMutationPlan {
     readonly indexContentRevision: number
     readonly pathEpoch: number
     readonly resolverCacheEpoch: number
+}
+
+/** Evidence for one attempt, valid only until the workspace changes or plans are revoked. */
+export interface PreparedMutationPlan {
+    readonly revision: symbol
+    readonly snapshot: WorkspaceAnalysisSnapshot
+    readonly evidence: MutationPlanEvidence
+    readonly touchedFileHashes: Readonly<Record<string, string>>
+}
+
+interface StoredMutationPlan extends MutationPlanEvidence {
+    readonly planId: string
     readonly createdAtMs: number
 }
 
-export interface CreateMutationPlanInput {
-    readonly operation: MutationOperationKind
+export type PrepareMutationPlanInput = {
     readonly target: BoundSymbolTarget
-    readonly newName?: string
     readonly workspaceEdit: WorkspaceEdit
     readonly snapshot: WorkspaceAnalysisSnapshot
     readonly eligibleWorkspaceKeys: ReadonlySet<string>
-    readonly expectedClassFolderTrees?: readonly ExpectedClassFolderTree[]
-}
+} & (
+    | { readonly operation: 'rename', readonly newName: string }
+    | { readonly operation: 'safe_delete', readonly expectedClassFolderTrees?: readonly ExpectedClassFolderTree[] }
+)
 
 const MAX_STORED_PLANS = 64
 const PLAN_TTL_MS = 5 * 60 * 1000 // 5 minutes
@@ -577,6 +589,7 @@ async function verifyExpectedRenamedDirTree (
  */
 export default class MutationPlanManager {
     private readonly plans = new Map<string, StoredMutationPlan>()
+    private revision = Symbol('mutation plan revision')
 
     constructor (private readonly deps: MutationPlanManagerDependencies) {}
 
@@ -584,11 +597,12 @@ export default class MutationPlanManager {
      * Clears all stored mutation plans (e.g. on MATLAB disconnect or after workspace mutation).
      */
     clearAllPlans (): void {
+        this.revision = Symbol('mutation plan revision')
         this.plans.clear()
     }
 
     /**
-     * Evicts expired plans and enforces bounded store capacity (LRU by insertion order).
+     * Evicts expired plans and makes room for one new plan in insertion order.
      */
     private prunePlans (nowMs: number): void {
         for (const [id, plan] of Array.from(this.plans.entries())) {
@@ -605,14 +619,9 @@ export default class MutationPlanManager {
         }
     }
 
-    /**
-     * Creates and stores an immutable mutation plan bound to the planning snapshot's
-     * scanned file hashes, open buffer states, workspace roots, and epochs.
-     *
-     * Returns `null` (fail closed) if any closed scanned file or touched file lacks a
-     * verifiable raw-byte SHA-256 hash.
-     */
-    async createPlan (input: CreateMutationPlanInput): Promise<MutationPlanToken | null> {
+    /** Collect evidence without consuming a plan slot. Return null if a required hash is unavailable. */
+    async preparePlan (input: PrepareMutationPlanInput): Promise<PreparedMutationPlan | null> {
+        const revision = this.revision
         const { snapshot, workspaceEdit, eligibleWorkspaceKeys } = input
         if (snapshot.scannedFileSetDigest == null || snapshot.closedFileHashes == null) {
             return null
@@ -863,17 +872,11 @@ export default class MutationPlanManager {
             touchedFileHashesByKey.set(canonicalFileKey(uri), hash)
         }
 
-        const editDigest = computeWorkspaceEditDigest(workspaceEdit)
-        const planId = crypto.randomBytes(16).toString('hex')
-        const nowMs = Date.now()
-        this.prunePlans(nowMs)
-
-        const stored: StoredMutationPlan = {
-            planId,
+        const evidence: MutationPlanEvidence = {
             operation: input.operation,
             target: input.target,
             ...(input.operation === 'rename' ? { newName: input.newName } : {}),
-            editDigest,
+            editDigest: computeWorkspaceEditDigest(workspaceEdit),
             allowedWorkspaceRoots: workspaceRoots,
             allowedWorkspaceRootRealpaths,
             touchedFileHashesByKey,
@@ -881,28 +884,30 @@ export default class MutationPlanManager {
             eligibleDiskKeys,
             closedFileHashes,
             openFileRecords,
-            expectedClassFolderTrees: input.expectedClassFolderTrees ?? [],
+            expectedClassFolderTrees: input.operation === 'safe_delete' ? input.expectedClassFolderTrees ?? [] : [],
             expectedRenamedDirTrees,
             expectedAbsentDestinations,
             workspaceEpoch: snapshot.workspaceEpoch,
             mutationEpoch: snapshot.mutationEpoch,
             indexContentRevision: snapshot.indexContentRevision,
             pathEpoch: snapshot.pathEpoch,
-            resolverCacheEpoch: snapshot.resolverCacheEpoch,
-            createdAtMs: nowMs
+            resolverCacheEpoch: snapshot.resolverCacheEpoch
         }
-
-        this.plans.set(planId, stored)
-
-        return {
-            planId,
-            editDigest,
-            touchedFileHashes
-        }
+        return { revision, snapshot, evidence, touchedFileHashes }
     }
 
-    discardPlan (planId: string): void {
-        this.plans.delete(planId)
+    /** Verify and publish synchronously so only a successful attempt can evict another plan. */
+    publishPlan (prepared: PreparedMutationPlan): MutationPlanToken {
+        const { revision, snapshot, evidence, touchedFileHashes } = prepared
+        if (revision !== this.revision || !isWorkspaceAnalysisSnapshotUnchanged(snapshot, this.deps)) {
+            throw new ConsistencyInvalidatedError('Workspace state changed before plan publication.')
+        }
+
+        const planId = crypto.randomBytes(16).toString('hex')
+        const createdAtMs = Date.now()
+        this.prunePlans(createdAtMs)
+        this.plans.set(planId, { ...evidence, planId, createdAtMs })
+        return { planId, editDigest: evidence.editDigest, touchedFileHashes }
     }
 
     private getActivePlan (planId: string): StoredMutationPlan | undefined {
@@ -912,20 +917,6 @@ export default class MutationPlanManager {
             return undefined
         }
         return plan
-    }
-
-    isPlanCurrent (planId: string): boolean {
-        const plan = this.getActivePlan(planId)
-        if (plan == null) return false
-        const { workspaceIndexer, fileInfoIndex, pathSynchronizer, pathResolver, documentManager } = this.deps
-        const docs = documentManager.all()
-        return workspaceIndexer.getState().epoch === plan.workspaceEpoch &&
-            workspaceIndexer.getMutationEpoch() === plan.mutationEpoch &&
-            fileInfoIndex.getContentRevision() === plan.indexContentRevision &&
-            pathSynchronizer.getPathEpoch() === plan.pathEpoch &&
-            pathResolver.getCacheEpoch() === plan.resolverCacheEpoch &&
-            docs.length === plan.openFileRecords.size &&
-            docs.every(doc => plan.openFileRecords.get(canonicalFileKey(doc.uri))?.version === doc.version)
     }
 
     /** Verify unchanged buffers, workspace membership, root identities and exact disk bytes. */
