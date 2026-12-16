@@ -22,7 +22,7 @@ import NavigationSupportProvider from '../../../src/providers/navigation/Navigat
 import PathResolver from '../../../src/providers/navigation/PathResolver'
 import { RenameEnvironmentInfo, RenameEnvironmentProvider } from '../../../src/refactoring/MatlabRenameEnvironmentService'
 import { canonicalFileKey, toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
-import { commitNavigationFixtureSource, sha256Hex } from '../../helpers/navigationAnalysisTestSupport'
+import { assertCompleteNavigation, commitNavigationFixtureSource, sha256Hex } from '../../helpers/navigationAnalysisTestSupport'
 import { assertDeepStrictEqualIgnoringOrder } from '../../TestUtils'
 import { ErrorCodes, LSPErrorCodes, ResponseError } from 'vscode-languageserver'
 
@@ -411,8 +411,7 @@ describe('NavigationSupportProvider', () => {
                 createBoundReferenceParams(URI, OPEN_DOC_TEXT, 1, Position.create(0, 10), true),
                 documentManager
             )
-            assert.ok(withStatus.outcome === 'analyzed')
-            assert.deepStrictEqual(withStatus.limitations, [])
+            assertCompleteNavigation(withStatus)
             assert.strictEqual(withStatus.symbolScope, 'workspace')
             assert.deepStrictEqual(withStatus.files.map(file => file.sites.length), [2])
 
@@ -608,8 +607,7 @@ describe('NavigationSupportProvider', () => {
                 createBoundReferenceParams(pkgFUri, pkgFSrc, 1, Position.create(0, 13), false, false),
                 documentManager
             )
-            assert.ok(r19aRefs.outcome === 'analyzed')
-            assert.deepStrictEqual(r19aRefs.limitations, [])
+            assertCompleteNavigation(r19aRefs)
             assert.deepStrictEqual(r19aRefs.files.filter(file => file.sites.length > 0).map(file => [
                 canonicalFileKey(file.revision.uri), file.sites.map(site => site.range.start.line)
             ]), [[canonicalFileKey(callerUri), [2]]])

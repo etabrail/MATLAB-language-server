@@ -41,6 +41,7 @@ import { RenameEnvironmentProvider } from '../../src/refactoring/MatlabRenameEnv
 import { canonicalFileKey, isPathWithinFolder, toCanonicalFileUri, tryGetNormalizedFsPath } from '../../src/utils/CanonicalUriUtils'
 import { loadMatlabFixture } from '../helpers/matlabAnalysisFixtures'
 import {
+    assertCompleteNavigation,
     buildNavigationCodeInfo,
     commitNavigationFixtureSource,
     makeRawIdentifier,
@@ -577,7 +578,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             includeDeclaration: true,
             includeImports: false
         }, h.documentManager)
-        assert.ok(result.outcome === 'analyzed')
+        assertCompleteNavigation(result)
         assert.deepStrictEqual(result.files.map(file => file.revision), [sourceFor(h, uri)])
         assert.deepStrictEqual(result.entities.map(entity => entity.uri), [uri])
         assert.deepStrictEqual(result.files[0].sites.map(site => site.isDeclaration), [true])
@@ -1184,8 +1185,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             includeImports: false
         }, h.documentManager)
 
-        assert.ok(result.outcome === 'analyzed')
-        assert.deepStrictEqual(result.limitations, [])
+        assertCompleteNavigation(result)
         assert.deepStrictEqual(result.files.map(file => file.revision), [caller, script, target].map(uri => sourceFor(h, uri)))
         const owners = new Map(result.entities.map(entity => [entity.id, entity]))
         const [callerFile, scriptFile, targetFile] = result.files
@@ -1233,7 +1233,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         }
 
         const res = await h.session.resolveReferences(params, h.documentManager)
-        assert.strictEqual(res.outcome, 'analyzed')
+        assertCompleteNavigation(res)
         assert.deepStrictEqual(res.files.map(file => file.sites.length), [1, 0])
         assert.strictEqual(h.getResolveCalls(), 1, 'Cold-start ensurePathReady 0 -> 1 must not self-invalidate attempt 1')
     })
@@ -1430,7 +1430,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             includeImports: false
         }
         const secRes = await h.session.resolveReferences(dupParamsWithIdx, h.documentManager)
-        assert.ok(secRes.outcome === 'analyzed')
+        assertCompleteNavigation(secRes)
         assert.ok(secRes.targetEntityId != null)
         const secEnt = secRes.entities.find(e => e.id === secRes.targetEntityId)!
         assert.ok(secEnt.entityKind === 'section')
@@ -1643,7 +1643,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             const result = await h.session.resolveImplementations({
                 target: { kind: 'position', source: sourceFor(h, uri), position: Position.create(0, 10) }
             }, h.documentManager, { onAttempt: () => { attempts++ } })
-            assert.strictEqual(result.outcome, 'analyzed')
+            assertCompleteNavigation(result)
             assert.strictEqual(attempts, 2)
         })
 
@@ -1678,7 +1678,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 { onAttempt: () => { attempts += 1 } }
             )
             assert.strictEqual(attempts, 2)
-            assert.strictEqual(res.outcome, 'analyzed')
+            assertCompleteNavigation(res)
             assert.strictEqual(res.implementationIds.length, 1)
             assert.strictEqual(h.openDocs.size, 0, 'Closed files must remain closed')
 
@@ -1728,7 +1728,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 { onAttempt: () => { selAttempts += 1 } }
             )
             assert.strictEqual(selAttempts, 2)
-            assert.strictEqual(namedRes.outcome, 'analyzed')
+            assertCompleteNavigation(namedRes)
             assert.strictEqual(namedRes.implementationIds.length, 1)
         })
 
@@ -1785,8 +1785,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     position: Position.create(11, 23)
                 }
             }, h.documentManager)
-            assert.ok(ctorRes.outcome === 'analyzed')
-            assert.deepStrictEqual(ctorRes.limitations, [])
+            assertCompleteNavigation(ctorRes)
             assert.deepStrictEqual(ctorRes.implementationIds, [])
             assert.ok('target' in ctorRes && ctorRes.target.kind === 'entity')
             const ctorId = ctorRes.target.entityId
@@ -1802,7 +1801,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     position: Position.create(2, 12)
                 }
             }, h.documentManager)
-            assert.ok(protoRes.outcome === 'analyzed')
+            assertCompleteNavigation(protoRes)
             assert.ok('target' in protoRes && protoRes.target.kind === 'entity')
             const protoId = protoRes.target.entityId
             const protoTargetEnt = protoRes.entities.find(e => e.id === protoId)!
@@ -1826,7 +1825,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     position: Position.create(2, 8)
                 }
             }, h.documentManager)
-            assert.strictEqual(absPropRes.outcome, 'analyzed')
+            assertCompleteNavigation(absPropRes)
             assert.strictEqual(absPropRes.implementationIds.length, 1)
             const implProp = absPropRes.entities.find(e => e.id === absPropRes.implementationIds[0])!
             assert.strictEqual(implProp.uri, subUri)
@@ -1938,7 +1937,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     position: Position.create(0, 20)
                 }
             }, h.documentManager)
-            assert.ok(extRes.outcome === 'analyzed')
+            assertCompleteNavigation(extRes)
             assert.ok('target' in extRes && extRes.target.kind === 'external')
             assert.strictEqual(extRes.target.externalTarget.qualifiedName, 'CustomTestBase')
             assert.strictEqual(extRes.implementationIds.length, 1)
@@ -1953,7 +1952,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     position: Position.create(0, 9)
                 }
             }, h.documentManager)
-            assert.ok(directExtRes.outcome === 'analyzed')
+            assertCompleteNavigation(directExtRes)
             assert.ok('target' in directExtRes && directExtRes.target.kind === 'external')
             assert.strictEqual(directExtRes.target.externalTarget.qualifiedName, 'CustomExtBase')
             assert.strictEqual(directExtRes.implementationIds.length, 1)
@@ -2080,7 +2079,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     position: Position.create(0, 24)
                 }
             }, h2.documentManager)
-            assert.ok(outsideRes.outcome === 'analyzed')
+            assertCompleteNavigation(outsideRes)
             assert.ok('target' in outsideRes && outsideRes.target.kind === 'external')
             assert.strictEqual(outsideRes.target.externalTarget.qualifiedName, 'OutsideUnindexedBase')
             assert.ok(outsideRes.target.externalTarget.origin === 'file')

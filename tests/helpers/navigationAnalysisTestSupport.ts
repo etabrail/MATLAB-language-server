@@ -1,11 +1,34 @@
 // Copyright 2026 The MathWorks, Inc.
 
+import assert from 'assert'
 import * as crypto from 'crypto'
 import FileInfoIndex, { CodeInfo, FileIndexEntry } from '../../src/indexing/FileInfoIndex'
+import type { ImplementationsResult, ReferencesResult } from '../../src/providers/navigation/MatlabNavigationProtocol'
 import {
     normalizeMatlabSourceText,
     toCanonicalFileUri
 } from '../../src/utils/CanonicalUriUtils'
+
+export function assertCompleteNavigation<T extends ReferencesResult | ImplementationsResult> (
+    result: T
+): asserts result is T & { outcome: 'analyzed' } {
+    assert.ok(result.outcome === 'analyzed')
+    assert.deepStrictEqual(result.limitations, [])
+    assert.deepStrictEqual(result.failedFiles, [])
+    assert.deepStrictEqual(result.skippedFiles, [])
+    if ('files' in result) {
+        assert.deepStrictEqual(result.unresolvedCandidates, [])
+        for (const file of result.files) {
+            for (const site of file.sites) {
+                assert.strictEqual(site.owner.kind, 'entity', file.revision.uri)
+            }
+        }
+    } else {
+        assert.ok('target' in result)
+        assert.deepStrictEqual(result.unresolvedSuperclasses, [])
+        assert.deepStrictEqual(result.cycles, [])
+    }
+}
 
 export interface CommittedSourceSeedOptions {
     readonly uri: string
