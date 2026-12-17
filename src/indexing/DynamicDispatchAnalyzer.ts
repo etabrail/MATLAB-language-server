@@ -2666,6 +2666,8 @@ export function parseArgumentsBlockTypes (
     return result
 }
 
+const typedPropertiesCache = new WeakMap<SourceIndex, WeakMap<MatlabClassInfo, ReadonlyMap<string, string>>>()
+
 /**
  * Extracts explicit class type annotations from `properties` blocks on `classInfo`.
  */
@@ -2674,8 +2676,22 @@ export function parseTypedProperties (
     classInfo: MatlabClassInfo | undefined
 ): ReadonlyMap<string, string> {
     const result = new Map<string, string>()
-    const classdefInfo = classInfo?.classdefInfo
-    if (classInfo == null || classdefInfo == null) {
+    if (classInfo == null) {
+        return result
+    }
+    let sourceCache = typedPropertiesCache.get(sourceIndex)
+    if (sourceCache == null) {
+        sourceCache = new WeakMap<MatlabClassInfo, ReadonlyMap<string, string>>()
+        typedPropertiesCache.set(sourceIndex, sourceCache)
+    }
+    const cached = sourceCache.get(classInfo)
+    if (cached != null) {
+        return cached
+    }
+
+    const classdefInfo = classInfo.classdefInfo
+    if (classdefInfo == null) {
+        sourceCache.set(classInfo, result)
         return result
     }
     const text = sourceIndex.text
@@ -2691,6 +2707,7 @@ export function parseTypedProperties (
             result.set(prop.name, parsed.typeName)
         }
     }
+    sourceCache.set(classInfo, result)
     return result
 }
 
