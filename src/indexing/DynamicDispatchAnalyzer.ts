@@ -2575,6 +2575,8 @@ function parseTypedEntryLine (line: string): { name: string, typeName: string } 
     return { name: varName, typeName: typeMatch[1] }
 }
 
+const argumentsBlockTypesCache = new WeakMap<SourceIndex, WeakMap<MatlabFunctionScopeInfo, ReadonlyMap<string, string>>>()
+
 /**
  * Extracts explicit non-reassigned `arguments`-block type annotations for variables in `fnScope`.
  * Only accepts variables that are NOT reassigned in the function body or nested functions.
@@ -2583,8 +2585,19 @@ export function parseArgumentsBlockTypes (
     sourceIndex: SourceIndex,
     fnScope: MatlabFunctionScopeInfo
 ): ReadonlyMap<string, string> {
+    let sourceCache = argumentsBlockTypesCache.get(sourceIndex)
+    if (sourceCache == null) {
+        sourceCache = new WeakMap<MatlabFunctionScopeInfo, ReadonlyMap<string, string>>()
+        argumentsBlockTypesCache.set(sourceIndex, sourceCache)
+    }
+    const cached = sourceCache.get(fnScope)
+    if (cached != null) {
+        return cached
+    }
+
     const result = new Map<string, string>()
     if (fnScope.argumentsBlocks.length === 0) {
+        sourceCache.set(fnScope, result)
         return result
     }
     const text = sourceIndex.text
@@ -2649,6 +2662,7 @@ export function parseArgumentsBlockTypes (
             }
         }
     }
+    sourceCache.set(fnScope, result)
     return result
 }
 
