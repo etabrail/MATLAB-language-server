@@ -27,7 +27,7 @@ export default class ProjectEventNotifier {
         matlabLifecycleManager.eventEmitter.on('disconnected', this.removeListeners.bind(this))
     }
 
-    private async setupListeners () {
+    private async setupListeners (): Promise<void> {
         const matlabConnection = await this.matlabLifecycleManager.getMatlabConnection()
 
         if (matlabConnection == null) {
@@ -52,7 +52,7 @@ export default class ProjectEventNotifier {
         })
     }
 
-    private removeListeners () {
+    private removeListeners (): void {
         this.eventSubscription?.unsubscribe()
     }
 }

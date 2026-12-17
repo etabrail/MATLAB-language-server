@@ -1,7 +1,28 @@
 // Copyright 2022 - 2025 The MathWorks, Inc.
 
-import { execFile, ExecFileException } from 'child_process'
-import { CodeAction, CodeActionKind, CodeActionParams, Command, Diagnostic, DiagnosticSeverity, Position, Range, TextDocumentEdit, TextEdit, VersionedTextDocumentIdentifier, WorkspaceEdit } from 'vscode-languageserver'
+import * as childProcess from 'child_process'
+import { URI } from 'vscode-uri'
+import {
+    CodeAction,
+    CodeActionKind,
+    CodeActionParams,
+    Command,
+    Diagnostic,
+    DiagnosticSeverity,
+    DocumentDiagnosticParams,
+    DocumentDiagnosticReport,
+    DocumentDiagnosticReportKind,
+    ErrorCodes,
+    LSPErrorCodes,
+    Position,
+    Range,
+    ResponseError,
+    TextDocumentEdit,
+    TextDocuments,
+    TextEdit,
+    VersionedTextDocumentIdentifier,
+    WorkspaceEdit
+} from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import ConfigurationManager from '../../lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
@@ -16,6 +37,23 @@ import parse from '../../mvm/MdaParser'
 import * as FileNameUtils from '../../utils/FileNameUtils'
 
 type mlintSeverity = '0' | '1' | '2' | '3' | '4'
+
+type RawLintResult =
+    | { status: 'ok', lintData: string[] }
+    | { status: 'unavailable', message: string, retriggerRequest: boolean }
+    | { status: 'error', message: string }
+
+type LintComputationResult =
+    | { status: 'ok', diagnostics: Diagnostic[], codeActions: CodeAction[] }
+    | { status: 'skipped_size_limit', analysisLimit: number }
+    | { status: 'unavailable', message: string, retriggerRequest: boolean }
+    | { status: 'error', message: string }
+
+interface DiagnosticSnapshot {
+    version: number
+    changeGeneration: number
+    diagnostics: Diagnostic[]
+}
 
 const LINT_DELAY = 500 // Delay (in ms) after keystroke before attempting to lint the document
 
@@ -44,78 +82,212 @@ class LintingSupportProvider {
 
     private readonly _pendingFilesToLint = new Map<string, NodeJS.Timeout>()
     private readonly _availableCodeActions = new Map<string, CodeAction[]>()
+    private readonly _latestDiagnosticSnapshots = new Map<string, DiagnosticSnapshot>()
+    private readonly _lintTasks = new Map<string, Promise<void>>()
+    private readonly _changeGenerations = new Map<string, number>()
+    private readonly _pushGenerations = new Map<string, number>()
 
     constructor (private readonly matlabLifecycleManager: MatlabLifecycleManager, private readonly mvm: MVM) {}
+
+    /**
+     * Records that a document's content changed, invalidating any in-flight lint results
+     * and stale code actions for the previous content.
+     */
+    notifyDocumentChanged (textDocument: TextDocument): void {
+        const uri = textDocument.uri
+        this.clearTimerForDocumentUri(uri)
+        this.bumpChangeGeneration(uri)
+        this.clearCodeActionsForDocumentUri(uri)
+        this._latestDiagnosticSnapshots.delete(uri)
+    }
 
     /**
      * Queues a document to be linted. This handles debouncing so
      * that linting is not performed on every keystroke.
      *
      * @param textDocument The document to be linted
-     * @param connection The language server connection
      */
     queueLintingForDocument (textDocument: TextDocument): void {
         const uri = textDocument.uri
         this.clearTimerForDocumentUri(uri)
+        this.bumpChangeGeneration(uri)
+        this.clearCodeActionsForDocumentUri(uri)
+        this._latestDiagnosticSnapshots.delete(uri)
         this._pendingFilesToLint.set(
             uri,
             setTimeout(() => {
+                this._pendingFilesToLint.delete(uri)
                 void this.lintDocument(textDocument)
             }, LINT_DELAY) // Specify timeout for debouncing, to avoid re-linting every keystroke while a user types
         )
     }
 
     /**
-     * Lints the document and displays diagnostics.
+     * Lints the document and publishes diagnostics (push mode).
+     * Per-URI execution is serialized and checked against document version/generation so
+     * older async runs or close-time events cannot overwrite newer diagnostics.
      *
      * @param textDocument The document being linted
-     * @param connection The language server connection
      */
     async lintDocument (textDocument: TextDocument): Promise<void> {
         const uri = textDocument.uri
-        this.clearTimerForDocumentUri(uri)
-        this.clearCodeActionsForDocumentUri(uri)
-
-        const matlabConnection = await this.matlabLifecycleManager.getMatlabConnection()
-        const isMatlabAvailable = matlabConnection != null
-
-        const fileName = FileNameUtils.getFilePathFromUri(uri, true)
-
-        let lintData: string[] = []
+        const expectedVersion = textDocument.version
         const code = textDocument.getText()
+        this.clearTimerForDocumentUri(uri)
+        const startChangeGeneration = this.getChangeGeneration(uri)
+        const pushGeneration = this.bumpPushGeneration(uri)
 
-        const analysisLimit = (await ConfigurationManager.getConfiguration()).maxFileSizeForAnalysis
-        if (analysisLimit > 0 && code.length > analysisLimit) {
-            this.clearDiagnosticsForDocument(textDocument) // Clear document to handle setting changing value
-            return
-        }
+        const isStillCurrent = (): boolean => (
+            this.getChangeGeneration(uri) === startChangeGeneration &&
+            this.getPushGeneration(uri) === pushGeneration &&
+            textDocument.version === expectedVersion
+        )
 
-        if (isMatlabAvailable) {
-            // Use MATLAB-based linting for better results and fixes
-            lintData = await this.getLintResultsFromMatlab(code, fileName)
-        } else if (FileNameUtils.isMFile(uri)) {
-            // Try to use mlint executable for basic linting
-            lintData = await this.getLintResultsFromExecutable(fileName)
-        }
+        await this.enqueueLintTask(uri, async () => {
+            if (!isStillCurrent()) {
+                return
+            }
 
-        const lintResults = this.processLintResults(uri, lintData)
-        const diagnostics = lintResults.diagnostics
+            const result = await this.computeLintResults(uri, code, expectedVersion)
 
-        // Store code actions
-        this._availableCodeActions.set(uri, lintResults.codeActions)
+            if (!isStillCurrent()) {
+                return
+            }
 
-        // Report diagnostics
-        void ClientConnection.getConnection().sendDiagnostics({
-            uri,
-            diagnostics
+            if (result.status === 'skipped_size_limit') {
+                this.clearCodeActionsForDocumentUri(uri)
+                this._latestDiagnosticSnapshots.delete(uri)
+                void ClientConnection.getConnection().sendDiagnostics({
+                    uri,
+                    version: expectedVersion,
+                    diagnostics: []
+                })
+                return
+            }
+
+            if (result.status !== 'ok') {
+                this.clearCodeActionsForDocumentUri(uri)
+                this._latestDiagnosticSnapshots.delete(uri)
+                return
+            }
+
+            this._availableCodeActions.set(uri, result.codeActions)
+            this._latestDiagnosticSnapshots.set(uri, {
+                version: expectedVersion,
+                changeGeneration: startChangeGeneration,
+                diagnostics: result.diagnostics
+            })
+
+            void ClientConnection.getConnection().sendDiagnostics({
+                uri,
+                version: expectedVersion,
+                diagnostics: result.diagnostics
+            })
         })
     }
 
-    clearDiagnosticsForDocument (textDocument: TextDocument): void {
-        void ClientConnection.getConnection().sendDiagnostics({
-            uri: textDocument.uri,
-            diagnostics: []
+    /**
+     * Handles LSP 3.17 pull diagnostic requests (`textDocument/diagnostic`).
+     * Returns an authoritative `Full` diagnostic report on success, or throws an LSP
+     * `ResponseError` when diagnostics cannot be computed or the document changed mid-flight.
+     *
+     * @param params Parameters for the document diagnostic request
+     * @param documentManager The text document manager
+     */
+    async handleDocumentDiagnosticRequest (
+        params: DocumentDiagnosticParams,
+        documentManager: TextDocuments<TextDocument>
+    ): Promise<DocumentDiagnosticReport> {
+        const uri = params.textDocument.uri
+        const textDocument = documentManager.get(uri)
+        if (textDocument == null) {
+            throw new ResponseError(ErrorCodes.InvalidParams, `Document is not open: ${uri}`)
+        }
+
+        const expectedVersion = textDocument.version
+        const code = textDocument.getText()
+        const startChangeGeneration = this.getChangeGeneration(uri)
+        this.clearTimerForDocumentUri(uri)
+
+        const assertDocumentFresh = (): void => {
+            const currentDocument = documentManager.get(uri)
+            if (
+                currentDocument == null ||
+                currentDocument.version !== expectedVersion ||
+                this.getChangeGeneration(uri) !== startChangeGeneration
+            ) {
+                throw new ResponseError(
+                    LSPErrorCodes.ContentModified,
+                    `Document changed or closed while computing diagnostics: ${uri}`
+                )
+            }
+        }
+
+        return await this.enqueueLintTask(uri, async (): Promise<DocumentDiagnosticReport> => {
+            assertDocumentFresh()
+
+            const result = await this.computeLintResults(uri, code, expectedVersion)
+
+            assertDocumentFresh()
+
+            switch (result.status) {
+                case 'ok':
+                    this._availableCodeActions.set(uri, result.codeActions)
+                    this._latestDiagnosticSnapshots.set(uri, {
+                        version: expectedVersion,
+                        changeGeneration: startChangeGeneration,
+                        diagnostics: result.diagnostics
+                    })
+                    return {
+                        kind: DocumentDiagnosticReportKind.Full,
+                        items: result.diagnostics
+                    }
+                case 'skipped_size_limit':
+                    this.clearCodeActionsForDocumentUri(uri)
+                    this._latestDiagnosticSnapshots.delete(uri)
+                    throw new ResponseError(
+                        LSPErrorCodes.ServerCancelled,
+                        `Diagnostics skipped because document exceeds maxFileSizeForAnalysis (${result.analysisLimit}).`,
+                        { retriggerRequest: false }
+                    )
+                case 'unavailable':
+                    this.clearCodeActionsForDocumentUri(uri)
+                    this._latestDiagnosticSnapshots.delete(uri)
+                    throw new ResponseError(
+                        LSPErrorCodes.ServerCancelled,
+                        result.message,
+                        { retriggerRequest: result.retriggerRequest }
+                    )
+                case 'error':
+                    this.clearCodeActionsForDocumentUri(uri)
+                    this._latestDiagnosticSnapshots.delete(uri)
+                    throw new ResponseError(ErrorCodes.InternalError, result.message)
+            }
         })
+    }
+
+    /**
+     * Cancels pending lint timers, invalidates in-flight lint work, clears cached code actions,
+     * and optionally publishes an empty diagnostic list for a closed document.
+     */
+    handleDocumentClosed (textDocument: TextDocument, clearPublishedDiagnostics = true): void {
+        const uri = textDocument.uri
+        this.clearTimerForDocumentUri(uri)
+        this.bumpChangeGeneration(uri)
+        this._availableCodeActions.delete(uri)
+        this._latestDiagnosticSnapshots.delete(uri)
+
+        if (clearPublishedDiagnostics) {
+            void ClientConnection.getConnection().sendDiagnostics({
+                uri,
+                version: textDocument.version,
+                diagnostics: []
+            })
+        }
+    }
+
+    clearDiagnosticsForDocument (textDocument: TextDocument): void {
+        this.handleDocumentClosed(textDocument, true)
     }
 
     /**
@@ -125,6 +297,11 @@ class LintingSupportProvider {
      */
     handleCodeActionRequest (params: CodeActionParams): CodeAction[] {
         const uri = params.textDocument.uri
+        const snapshot = this._latestDiagnosticSnapshots.get(uri)
+        if (snapshot == null || snapshot.changeGeneration !== this.getChangeGeneration(uri)) {
+            return []
+        }
+
         const actions = this._availableCodeActions.get(uri) ?? []
 
         let codeActions = [...actions]
@@ -152,7 +329,15 @@ class LintingSupportProvider {
                 return
             }
 
-            const diagnosticCode = diagnostic.code as string
+            if (typeof diagnostic.code !== 'string' || diagnostic.code.length === 0) {
+                return
+            }
+
+            if (!snapshot.diagnostics.some(current => this.isSameDiagnostic(current, diagnostic))) {
+                return
+            }
+
+            const diagnosticCode = diagnostic.code
 
             // Add suppress-on-line option
             commands.push(Command.create(
@@ -161,7 +346,9 @@ class LintingSupportProvider {
                 {
                     id: diagnosticCode,
                     range: diagnostic.range,
-                    uri
+                    uri,
+                    version: snapshot.version,
+                    changeGeneration: snapshot.changeGeneration
                 }
             ))
 
@@ -172,7 +359,9 @@ class LintingSupportProvider {
                 {
                     id: diagnosticCode,
                     range: diagnostic.range,
-                    uri
+                    uri,
+                    version: snapshot.version,
+                    changeGeneration: snapshot.changeGeneration
                 }
             ))
         })
@@ -192,8 +381,25 @@ class LintingSupportProvider {
      * @param range The range of the diagnostic being suppress
      * @param id The diagnostic's ID
      * @param shouldSuppressThroughoutFile Whether or not to suppress the diagnostic throughout the entire file
+     * @param expectedVersion Optional document version from the issued code action command
+     * @param expectedChangeGeneration Optional change generation from the issued code action command
      */
-    async suppressDiagnostic (textDocument: TextDocument, range: Range, id: string, shouldSuppressThroughoutFile: boolean): Promise<void> {
+    async suppressDiagnostic (
+        textDocument: TextDocument,
+        range: Range,
+        id: string,
+        shouldSuppressThroughoutFile: boolean,
+        expectedVersion?: number,
+        expectedChangeGeneration?: number
+    ): Promise<void> {
+        const uri = textDocument.uri
+        const targetVersion = expectedVersion ?? textDocument.version
+        const targetChangeGeneration = expectedChangeGeneration ?? this.getChangeGeneration(uri)
+
+        if (!this.isSuppressionTargetFresh(uri, textDocument.version, targetVersion, targetChangeGeneration, range, id)) {
+            return
+        }
+
         if (!this.mvm.isReady()) {
             // MVM not yet ready
             return
@@ -206,6 +412,10 @@ class LintingSupportProvider {
                 [textDocument.getText(), id, range.start.line + 1, shouldSuppressThroughoutFile]
             )
 
+            if (!this.isSuppressionTargetFresh(uri, textDocument.version, targetVersion, targetChangeGeneration, range, id)) {
+                return
+            }
+
             if ('error' in response) {
                 // Handle MVMError
                 Logger.error('Error received while retrieving diagnostic suppression edits:')
@@ -217,21 +427,52 @@ class LintingSupportProvider {
 
             const wsEdit: WorkspaceEdit = {
                 changes: {
-                    [textDocument.uri]: edits
+                    [uri]: edits
                 },
                 documentChanges: [
                     TextDocumentEdit.create(
-                        VersionedTextDocumentIdentifier.create(textDocument.uri, textDocument.version),
+                        VersionedTextDocumentIdentifier.create(uri, targetVersion),
                         edits
                     )
                 ]
             }
 
-            void ClientConnection.getConnection().workspace.applyEdit(wsEdit)
+            await ClientConnection.getConnection().workspace.applyEdit(wsEdit)
         } catch (err) {
             Logger.error('Error caught while retrieving diagnostic suppression edits:')
             Logger.error(err as string)
         }
+    }
+
+    private isSuppressionTargetFresh (
+        uri: string,
+        currentDocVersion: number,
+        targetVersion: number,
+        targetChangeGeneration: number,
+        range: Range,
+        id: string
+    ): boolean {
+        const snapshot = this._latestDiagnosticSnapshots.get(uri)
+        if (snapshot == null) {
+            return false
+        }
+
+        if (currentDocVersion !== snapshot.version || targetVersion !== snapshot.version) {
+            return false
+        }
+
+        if (this.getChangeGeneration(uri) !== snapshot.changeGeneration || targetChangeGeneration !== snapshot.changeGeneration) {
+            return false
+        }
+
+        return snapshot.diagnostics.some(d =>
+            d.code === id &&
+            d.severity !== DiagnosticSeverity.Error &&
+            d.range.start.line === range.start.line &&
+            d.range.start.character === range.start.character &&
+            d.range.end.line === range.end.line &&
+            d.range.end.character === range.end.character
+        )
     }
 
     /**
@@ -256,19 +497,100 @@ class LintingSupportProvider {
         this._availableCodeActions.set(uri, [])
     }
 
+    private getChangeGeneration (uri: string): number {
+        return this._changeGenerations.get(uri) ?? 0
+    }
+
+    private bumpChangeGeneration (uri: string): number {
+        const nextGeneration = this.getChangeGeneration(uri) + 1
+        this._changeGenerations.set(uri, nextGeneration)
+        return nextGeneration
+    }
+
+    private getPushGeneration (uri: string): number {
+        return this._pushGenerations.get(uri) ?? 0
+    }
+
+    private bumpPushGeneration (uri: string): number {
+        const nextGeneration = this.getPushGeneration(uri) + 1
+        this._pushGenerations.set(uri, nextGeneration)
+        return nextGeneration
+    }
+
+    private enqueueLintTask<T> (uri: string, task: () => Promise<T>): Promise<T> {
+        const previousTask = this._lintTasks.get(uri)
+        const currentTask = previousTask == null
+            ? task()
+            : previousTask.then(task, task)
+
+        const settledTask = currentTask.then(() => undefined, () => undefined)
+        this._lintTasks.set(uri, settledTask)
+
+        const clearTask = (): void => {
+            if (this._lintTasks.get(uri) === settledTask) {
+                this._lintTasks.delete(uri)
+            }
+        }
+        void settledTask.then(clearTask)
+
+        return currentTask
+    }
+
+    private async computeLintResults (uri: string, code: string, documentVersion: number): Promise<LintComputationResult> {
+        const analysisLimit = (await ConfigurationManager.getConfiguration()).maxFileSizeForAnalysis
+        if (analysisLimit > 0 && code.length > analysisLimit) {
+            return { status: 'skipped_size_limit', analysisLimit }
+        }
+
+        const matlabConnection = await this.matlabLifecycleManager.getMatlabConnection()
+        const isMatlabAvailable = matlabConnection != null
+        const fileName = FileNameUtils.getFilePathFromUri(uri, true)
+
+        let rawResult: RawLintResult
+        if (isMatlabAvailable) {
+            // Use MATLAB-based linting for unsaved-buffer support, richer results, and fixes
+            rawResult = await this.getLintResultsFromMatlab(code, fileName)
+        } else if (FileNameUtils.isMFile(uri)) {
+            // Disconnected fallback: mlint executable analyzes the saved file on disk
+            rawResult = await this.getLintResultsFromExecutable(uri, fileName, code)
+        } else {
+            rawResult = {
+                status: 'unavailable',
+                message: 'MATLAB is not connected and fallback linting only supports .m files.',
+                retriggerRequest: false
+            }
+        }
+
+        if (rawResult.status !== 'ok') {
+            return rawResult
+        }
+
+        const lintResults = this.processLintResults(uri, rawResult.lintData, documentVersion)
+        return {
+            status: 'ok',
+            diagnostics: lintResults.diagnostics,
+            codeActions: lintResults.codeActions
+        }
+    }
+
     /**
      * Gets raw linting data from MATLAB.
      *
      * @param code The code to be linted
      * @param fileName The file's name
-     * @param matlabConnection The connection to MATLAB
-     * @returns Raw lint data for the code
+     * @returns Structured raw lint result distinguishing clean files from unavailable/failed analysis
      */
-    private async getLintResultsFromMatlab (code: string, fileName: string): Promise<string[]> {
-        if (code.length === 0 || !this.mvm.isReady()) {
-            // If no code in document or the MVM is not yet ready,
-            // return early with an empty lint result
-            return []
+    private async getLintResultsFromMatlab (code: string, fileName: string): Promise<RawLintResult> {
+        if (!this.mvm.isReady()) {
+            return {
+                status: 'unavailable',
+                message: 'MATLAB MVM is not ready to compute diagnostics.',
+                retriggerRequest: true
+            }
+        }
+
+        if (code.length === 0) {
+            return { status: 'ok', lintData: [] }
         }
 
         try {
@@ -282,29 +604,101 @@ class LintingSupportProvider {
                 // Handle MVMError
                 Logger.error('Error received while linting document:')
                 Logger.error(response.error.msg)
-                return []
+                return {
+                    status: 'error',
+                    message: `MATLAB linting failed: ${String(response.error.msg)}`
+                }
             }
 
-            return parse(response.result[0]) as string[]
+            return {
+                status: 'ok',
+                lintData: parse(response.result[0]) as string[]
+            }
         } catch (err) {
             Logger.error('Error caught while linting document:')
             Logger.error(err as string)
-            return []
+            return {
+                status: 'error',
+                message: `MATLAB linting failed: ${String(err)}`
+            }
         }
+    }
+
+    private normalizeComparableText (text: string): string {
+        const withoutBom = text.startsWith('\uFEFF') ? text.slice(1) : text
+        return withoutBom.replace(/\r\n|\r/g, '\n')
+    }
+
+    private async verifyDiskMatchesBuffer (
+        fileName: string,
+        normalizedCode: string,
+        phase: 'preflight' | 'postflight'
+    ): Promise<RawLintResult | null> {
+        let diskContent: string
+        try {
+            diskContent = await fs.readFile(fileName, 'utf8')
+        } catch (err) {
+            const nodeErr = err as NodeJS.ErrnoException
+            if (nodeErr.code === 'ENOENT') {
+                return {
+                    status: 'unavailable',
+                    message: phase === 'postflight'
+                        ? 'MATLAB is not connected and the file on disk was removed during mlint analysis.'
+                        : 'MATLAB is not connected and the document has not been saved to disk.',
+                    retriggerRequest: phase === 'postflight'
+                }
+            }
+            return {
+                status: 'error',
+                message: `Unable to read file from disk for mlint analysis: ${nodeErr.message}`
+            }
+        }
+
+        if (this.normalizeComparableText(diskContent) !== normalizedCode) {
+            return {
+                status: 'unavailable',
+                message: phase === 'postflight'
+                    ? 'MATLAB is not connected and the file on disk changed during mlint analysis.'
+                    : 'MATLAB is not connected and document has unsaved changes that differ from disk.',
+                retriggerRequest: phase === 'postflight'
+            }
+        }
+
+        return null
     }
 
     /**
      * Gets raw linting data using the mlint executable.
      *
+     * @param uri The document's URI
      * @param fileName The file's name
-     * @returns Raw lint data for the file
+     * @param code The in-memory document content
+     * @returns Structured raw lint result for the file
      */
-    private async getLintResultsFromExecutable (fileName: string): Promise<string[]> {
+    private async getLintResultsFromExecutable (uri: string, fileName: string, code: string): Promise<RawLintResult> {
+        if (URI.parse(uri).scheme !== 'file') {
+            return {
+                status: 'unavailable',
+                message: 'MATLAB is not connected and fallback linting only supports files saved on disk.',
+                retriggerRequest: false
+            }
+        }
+
         const mlintExecutable = await this.getMlintExecutable()
 
         if (mlintExecutable == null) {
             // Unable to locate executable
-            return []
+            return {
+                status: 'unavailable',
+                message: 'MATLAB is not connected and mlint executable was not found.',
+                retriggerRequest: false
+            }
+        }
+
+        const normalizedCode = this.normalizeComparableText(code)
+        const preflightIssue = await this.verifyDiskMatchesBuffer(fileName, normalizedCode, 'preflight')
+        if (preflightIssue != null) {
+            return preflightIssue
         }
 
         const mlintArgs = [
@@ -314,23 +708,45 @@ class LintingSupportProvider {
             '-fix'
         ]
 
-        return await new Promise<string[]>(resolve => {
+        const execResult = await new Promise<RawLintResult>(resolve => {
             try {
-                execFile(
+                childProcess.execFile(
                     mlintExecutable,
                     mlintArgs,
-                    (error: ExecFileException | null, stdout: string, stderr: string) => {
+                    (error: childProcess.ExecFileException | null, stdout: string, stderr: string) => {
                         if (error != null) {
                             Logger.error(`Error from mlint executable: ${error.message}\n${error.stack ?? ''}`)
-                            resolve([])
+                            resolve({
+                                status: 'error',
+                                message: `mlint executable failed: ${error.message}`
+                            })
+                            return
                         }
-                        resolve(stderr.split('\n')) // For some reason, mlint appears to output on stderr instead of stdout
+                        resolve({
+                            status: 'ok',
+                            lintData: stderr.split(/\r?\n/) // For some reason, mlint appears to output on stderr instead of stdout
+                        })
                     }
                 )
             } catch (e) {
                 Logger.error(`Error executing mlint executable at ${mlintExecutable}`)
+                resolve({
+                    status: 'error',
+                    message: `Error executing mlint executable at ${mlintExecutable}: ${String(e)}`
+                })
             }
         })
+
+        if (execResult.status !== 'ok') {
+            return execResult
+        }
+
+        const postflightIssue = await this.verifyDiskMatchesBuffer(fileName, normalizedCode, 'postflight')
+        if (postflightIssue != null) {
+            return postflightIssue
+        }
+
+        return execResult
     }
 
     /**
@@ -412,7 +828,7 @@ class LintingSupportProvider {
      * @param lintData The lint data for the document
      * @returns Parsed diagnostics and code actions
      */
-    private processLintResults (uri: string, lintData: string[]): { diagnostics: Diagnostic[], codeActions: CodeAction[] } {
+    private processLintResults (uri: string, lintData: string[], documentVersion: number): { diagnostics: Diagnostic[], codeActions: CodeAction[] } {
         const diagnostics: Diagnostic[] = []
         const codeActions: CodeAction[] = []
 
@@ -466,13 +882,8 @@ class LintingSupportProvider {
             }
             const fixMsg = fixMsgMatch[1]
 
-            // Gather fixes
-            const changes = {
-                [uri]: [] as TextEdit[]
-            }
-            const wsEdit: WorkspaceEdit = {
-                changes
-            }
+            // Gather fixes with versioned TextDocumentEdit so stale quick fixes cannot apply after edits
+            const edits: TextEdit[] = []
 
             while (dataIndex < lintData.length) {
                 const actionMsg = lintData[dataIndex]
@@ -502,11 +913,19 @@ class LintingSupportProvider {
                     // 3. Replace
                     edit = TextEdit.replace(Range.create(startLine, startColumn, endLine, endColumn), replaceText)
                 }
-                changes[uri].push(edit)
+                edits.push(edit)
             }
 
             // If a fix has been processed, create a code action
-            if (changes[uri].length > 0) {
+            if (edits.length > 0) {
+                const wsEdit: WorkspaceEdit = {
+                    documentChanges: [
+                        TextDocumentEdit.create(
+                            VersionedTextDocumentIdentifier.create(uri, documentVersion),
+                            edits
+                        )
+                    ]
+                }
                 const action = CodeAction.create(fixMsg, wsEdit, CodeActionKind.QuickFix)
                 action.diagnostics = [diagnostics[diagnostics.length - 1]]
                 codeActions.push(action)

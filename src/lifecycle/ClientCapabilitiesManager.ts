@@ -47,6 +47,32 @@ class ClientCapabilitiesManager {
         return this.getCapabilities()?.workspace?.semanticTokens?.refreshSupport === true
     }
 
+    /** Whether the client supports LSP 3.17 pull diagnostics (`textDocument/diagnostic`). */
+    hasPullDiagnostics (): boolean {
+        return this.getCapabilities()?.textDocument?.diagnostic != null
+    }
+
+    /** Whether the client supports dynamic registration of `workspace/didChangeWatchedFiles`. */
+    hasDidChangeWatchedFilesDynamicRegistration (): boolean {
+        return this.getCapabilities()?.workspace?.didChangeWatchedFiles?.dynamicRegistration === true
+    }
+
+    /** Whether the client supports server-initiated `workspace/diagnostic/refresh` requests. */
+    hasDiagnosticRefresh (): boolean {
+        return this.getCapabilities()?.workspace?.diagnostics?.refreshSupport === true
+    }
+
+    /** Whether the client supports versioned `WorkspaceEdit.documentChanges`. */
+    hasWorkspaceEditDocumentChanges (): boolean {
+        return this.getCapabilities()?.workspace?.workspaceEdit?.documentChanges === true
+    }
+
+    /** Whether the client supports a specific `WorkspaceEdit` resource operation (`create`, `rename`, `delete`). */
+    hasWorkspaceEditResourceOperation (operation: 'create' | 'rename' | 'delete'): boolean {
+        const ops = this.getCapabilities()?.workspace?.workspaceEdit?.resourceOperations
+        return Array.isArray(ops) && ops.includes(operation)
+    }
+
     /** Private getter which allows for logging a warning if not yet initialized. */
     private getCapabilities (): ClientCapabilities | null {
         if (this.clientCapabilities == null) {

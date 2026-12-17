@@ -1,0 +1,1117 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import * as fs from 'fs/promises'
+import * as path from 'path'
+import {
+    DeleteFile,
+    Location,
+    Position,
+    Range,
+    TextDocumentEdit,
+    TextDocuments,
+    TextEdit,
+    WorkspaceEdit
+} from 'vscode-languageserver'
+import { TextDocument } from 'vscode-languageserver-textdocument'
+import FileInfoIndex, {
+    FileIndexEntry,
+    MatlabClassdefInfo,
+    MatlabClassInfo,
+    MatlabCodeInfo,
+    MatlabFunctionInfo,
+    MatlabFunctionScopeInfo,
+    ScopedNamedRange
+} from '../../indexing/FileInfoIndex'
+import WorkspaceIndexer from '../../indexing/WorkspaceIndexer'
+import { ClassHierarchyIndex, getWorkspaceMethodAttributes } from '../../indexing/ClassHierarchyIndex'
+import { findOpenDocumentByUri, partialReferenceReason, TargetDescriptor } from '../../indexing/CrossFileReferenceEngine'
+import { RecordedReferenceOccurrence } from '../../indexing/ReferenceOccurrences'
+import {
+    classifyPropertyAttributes,
+    SourceIndex
+} from '../../indexing/MatlabSourceRecovery'
+import { evaluateMatlabContractGuards } from '../../refactoring/MatlabContractGuards'
+import type { ExpectedDirectoryTree } from '../../refactoring/MutationResourceInventory'
+import { MutationAnalysis, refuse, SafeDeleteDraft, SafeDeleteRefusal } from '../../refactoring/MutationAnalysis'
+import MutationPathPolicy from '../../refactoring/MutationPathPolicy'
+import {
+    canonicalFileKey,
+    joinNormalizedPath,
+    normalizeFileSystemPath,
+    normalizeMatlabSourceText,
+    toCanonicalFileUri,
+    tryGetNormalizedFsPath
+} from '../../utils/CanonicalUriUtils'
+import { isPositionWithinRange } from '../../utils/PositionUtils'
+import { rangeContains } from '../../utils/RangeUtils'
+
+const MAX_CLASS_FOLDER_ENTRIES = 1000
+
+function getSourceIndexForEntry (
+    entry: Readonly<FileIndexEntry> | undefined,
+    documentManager: TextDocuments<TextDocument>
+): SourceIndex | null {
+    if (entry == null) {
+        return null
+    }
+    const openDoc = findOpenDocumentByUri(documentManager, entry.uri)
+    if (openDoc != null) {
+        return new SourceIndex(normalizeMatlabSourceText(openDoc.getText()))
+    }
+    if (entry.normalizedSourceText != null) {
+        return new SourceIndex(entry.normalizedSourceText)
+    }
+    return null
+}
+
+function getLineText (sourceIndex: SourceIndex, line: number): string {
+    if (line < 0 || line >= sourceIndex.lineStarts.length) {
+        return ''
+    }
+    const start = sourceIndex.lineStarts[line]
+    const end = line + 1 < sourceIndex.lineStarts.length
+        ? sourceIndex.lineStarts[line + 1] - 1
+        : sourceIndex.text.length
+    return sourceIndex.text.slice(start, end)
+}
+
+function isTrailingCommentOrWhitespace (segment: string): boolean {
+    const trimmed = segment.trimStart()
+    return trimmed.length === 0 || trimmed.startsWith('%')
+}
+
+function isInPrivateFolder (uri: string): boolean {
+    const normalized = uri.replace(/\\/g, '/')
+    return /(?:^|\/)private\//i.test(normalized)
+}
+
+function getFileBasenameWithoutExt (uri: string): string | null {
+    const fsPath = tryGetNormalizedFsPath(uri)
+    if (fsPath == null) {
+        return null
+    }
+    const base = path.basename(fsPath)
+    const ext = path.extname(base)
+    if (ext.toLowerCase() !== '.m') {
+        return null
+    }
+    return base.slice(0, base.length - ext.length)
+}
+
+function getParentFolderName (uri: string): string | null {
+    const fsPath = tryGetNormalizedFsPath(uri)
+    if (fsPath == null) {
+        return null
+    }
+    return path.basename(path.dirname(fsPath))
+}
+
+/**
+ * Computes a clean, line-oriented deletion `TextEdit` for a standalone construct
+ * spanning `[startPos, endPos]`.
+ *
+ * Fails closed (`null`) if non-whitespace code shares `startPos.line` before `startPos`
+ * or shares `endPos.line` after `endPos` (except optional trailing `%` comments / `;`).
+ */
+function computeSafeFullLinesDeletionEdit (
+    sourceIndex: SourceIndex,
+    range: Range,
+    allowTrailingSemicolon: boolean = false
+): TextEdit | null {
+    const totalLines = sourceIndex.lineStarts.length
+    if (range.start.line < 0 || range.end.line >= totalLines || range.start.line > range.end.line) {
+        return null
+    }
+
+    const firstLine = getLineText(sourceIndex, range.start.line)
+    const beforeStart = firstLine.slice(0, range.start.character)
+    if (beforeStart.trim().length > 0) {
+        return null
+    }
+
+    const lastLine = getLineText(sourceIndex, range.end.line)
+    let afterEnd = lastLine.slice(range.end.character)
+    if (allowTrailingSemicolon) {
+        const trimmedAfter = afterEnd.trimStart()
+        if (trimmedAfter.startsWith(';')) {
+            afterEnd = trimmedAfter.slice(1)
+        }
+    }
+    if (!isTrailingCommentOrWhitespace(afterEnd)) {
+        return null
+    }
+
+    const startLine = range.start.line
+    const endLine = range.end.line
+
+    if (endLine + 1 < totalLines) {
+        let deleteUntilLine = endLine + 1
+        // Collapse one redundant blank line directly following the deleted construct
+        // if the preceding line is also blank (or start of file).
+        if (
+            getLineText(sourceIndex, endLine + 1).trim().length === 0 &&
+            (startLine === 0 || getLineText(sourceIndex, startLine - 1).trim().length === 0) &&
+            endLine + 2 < totalLines
+        ) {
+            deleteUntilLine = endLine + 2
+        }
+        return TextEdit.del(Range.create(Position.create(startLine, 0), Position.create(deleteUntilLine, 0)))
+    }
+
+    // Deleting through the final line of the file
+    if (startLine > 0) {
+        let prevLine = startLine - 1
+        // Collapse a single blank separator line immediately preceding a deleted trailing construct
+        if (prevLine > 0 && getLineText(sourceIndex, prevLine).trim().length === 0) {
+            prevLine -= 1
+        }
+        const prevLen = getLineText(sourceIndex, prevLine).length
+        const endLen = lastLine.length
+        return TextEdit.del(Range.create(Position.create(prevLine, prevLen), Position.create(endLine, endLen)))
+    }
+
+    return TextEdit.del(Range.create(Position.create(0, 0), Position.create(endLine, lastLine.length)))
+}
+
+/**
+ * Computes the exact statement range of a single inline property declaration inside a
+ * `properties (...) ... end` block, following `...` continuations while rejecting
+ * multi-property lines (e.g. `A = 1; B = 2`) and ambiguous spans.
+ */
+function computeSafePropertyDeclarationRange (
+    sourceIndex: SourceIndex,
+    classInfo: MatlabClassInfo,
+    classdefInfo: MatlabClassdefInfo,
+    prop: ScopedNamedRange
+): Range | null {
+    const startLine = prop.range.start.line
+    const totalLines = sourceIndex.lineStarts.length
+    if (startLine < 0 || startLine >= totalLines) {
+        return null
+    }
+
+    // Verify property is inside an enclosing `properties` block (and not on the header/end lines)
+    let enclosingBlock: Range | null = null
+    for (const blk of classdefInfo.propertiesBlocks) {
+        if (isPositionWithinRange(prop.range.start, blk.range)) {
+            enclosingBlock = blk.range
+            break
+        }
+    }
+    if (
+        enclosingBlock == null ||
+        startLine <= enclosingBlock.start.line ||
+        startLine >= enclosingBlock.end.line
+    ) {
+        return null
+    }
+
+    // Reject if ANY other property in the class lies on the same starting line
+    for (const [otherName, otherProp] of classInfo.properties.entries()) {
+        if (otherName !== prop.name && otherProp.range.start.line === startLine) {
+            return null
+        }
+    }
+
+    const firstLine = getLineText(sourceIndex, startLine)
+    if (firstLine.slice(0, prop.range.start.character).trim().length > 0) {
+        return null
+    }
+
+    // Scan forward across `...` continuations to find end of this single property declaration.
+    // Fail closed if a top-level `;` or `,` is followed by any non-comment code on the same line.
+    let line = startLine
+    let col = prop.range.end.character
+    let parenDepth = 0
+    let bracketDepth = 0
+    let braceDepth = 0
+    let sawTerminator = false
+
+    while (line < enclosingBlock.end.line && line < totalLines) {
+        const lineText = getLineText(sourceIndex, line)
+        let continued = false
+        let i = col
+        while (i < lineText.length) {
+            const ch = lineText[i]
+            if (ch === '%') {
+                break
+            }
+            if (ch === '.' && lineText.slice(i, i + 3) === '...') {
+                continued = true
+                break
+            }
+            if (ch === '"') {
+                i += 1
+                while (i < lineText.length) {
+                    if (lineText[i] === '"') {
+                        if (lineText[i + 1] === '"') {
+                            i += 2
+                            continue
+                        }
+                        i += 1
+                        break
+                    }
+                    i += 1
+                }
+                continue
+            }
+            if (ch === '\'') {
+                const prev = i > 0 ? lineText[i - 1] : ''
+                const isTranspose = /[A-Za-z0-9_)\]}."'']/.test(prev)
+                if (!isTranspose) {
+                    i += 1
+                    while (i < lineText.length) {
+                        if (lineText[i] === '\'') {
+                            if (lineText[i + 1] === '\'') {
+                                i += 2
+                                continue
+                            }
+                            i += 1
+                            break
+                        }
+                        i += 1
+                    }
+                    continue
+                }
+            }
+
+            if (ch === '(') {
+                parenDepth += 1
+            } else if (ch === ')') {
+                parenDepth = Math.max(0, parenDepth - 1)
+            } else if (ch === '[') {
+                bracketDepth += 1
+            } else if (ch === ']') {
+                bracketDepth = Math.max(0, bracketDepth - 1)
+            } else if (ch === '{') {
+                braceDepth += 1
+            } else if (ch === '}') {
+                braceDepth = Math.max(0, braceDepth - 1)
+            } else if ((ch === ';' || ch === ',') && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+                sawTerminator = true
+                const rest = lineText.slice(i + 1)
+                if (!isTrailingCommentOrWhitespace(rest)) {
+                    // Multi-property or multi-statement line -> fail closed!
+                    return null
+                }
+                break
+            }
+            i += 1
+        }
+
+        if (continued) {
+            line += 1
+            col = 0
+            // Verify no other property starts on this continuation line
+            for (const [otherName, otherProp] of classInfo.properties.entries()) {
+                if (otherName !== prop.name && otherProp.range.start.line === line) {
+                    return null
+                }
+            }
+            continue
+        }
+
+        if (parenDepth !== 0 || bracketDepth !== 0 || braceDepth !== 0) {
+            // Unclosed delimiters without explicit `...` continuation (e.g. multiline array literal)
+            line += 1
+            col = 0
+            continue
+        }
+
+        break
+    }
+
+    if (line >= enclosingBlock.end.line || parenDepth !== 0 || bracketDepth !== 0 || braceDepth !== 0) {
+        return null
+    }
+
+    // If sawTerminator was false, still make sure we reached valid end of `line`
+    void sawTerminator
+    const endLineText = getLineText(sourceIndex, line)
+    return Range.create(
+        Position.create(startLine, prop.range.start.character),
+        Position.create(line, endLineText.length)
+    )
+}
+
+function sortAndValidateNonOverlappingEdits (sourceIndex: SourceIndex, edits: TextEdit[]): TextEdit[] | null {
+    const withOffsets = edits.map(edit => ({
+        edit,
+        startOffset: sourceIndex.positionToOffset(edit.range.start),
+        endOffset: sourceIndex.positionToOffset(edit.range.end)
+    }))
+    withOffsets.sort((a, b) => {
+        if (b.startOffset !== a.startOffset) {
+            return b.startOffset - a.startOffset
+        }
+        return b.endOffset - a.endOffset
+    })
+    for (let i = 0; i < withOffsets.length - 1; i++) {
+        // Since sorted descending, withOffsets[i] is AFTER withOffsets[i + 1]
+        if (withOffsets[i].startOffset < withOffsets[i + 1].endOffset) {
+            return null
+        }
+    }
+    return withOffsets.map(w => w.edit)
+}
+
+interface ClassFolderInspection {
+    readonly reasonCode?: 'symbolic_link' | 'workspace_root_conflict'
+    readonly ok: boolean
+    readonly reason?: string
+    readonly emptySubdirUris: readonly string[]
+}
+
+/**
+ * Recursively enumerates all files and subdirectories inside an `@Class` folder.
+ * Rejects symbolic-link or non-directory `@Class` roots, verifies realpath containment inside
+ * configured workspace roots, refuses `@Class` roots that equal or contain a configured workspace
+ * root (`workspace_root_conflict`) before walking children, refuses if ANY file other than
+ * `Class.m` exists anywhere inside `@Class/` (including `@Class/private/` or non-`.m` files) or
+ * if any symlink/unreadable dir is found, and returns empty subdirectories in deepest-first
+ * (child-before-parent) order.
+ */
+async function inspectClassFolderForDeletion (
+    classFolderFsPath: string,
+    classdefFsPath: string,
+    pathPolicy: MutationPathPolicy
+): Promise<ClassFolderInspection> {
+    const normalizedRoot = normalizeFileSystemPath(classFolderFsPath)
+    const normalizedClassdef = normalizeFileSystemPath(classdefFsPath)
+    const rootCheck = await pathPolicy.checkPath(normalizedRoot, 'directory')
+    if (!rootCheck.ok) {
+        return { ok: false, reason: rootCheck.reason, reasonCode: rootCheck.reasonCode, emptySubdirUris: [] }
+    }
+    const classdefCheck = await pathPolicy.checkPath(normalizedClassdef, 'file')
+    if (!classdefCheck.ok) {
+        return { ok: false, reason: classdefCheck.reason, reasonCode: classdefCheck.reasonCode, emptySubdirUris: [] }
+    }
+    const compareKey = (p: string): string => process.platform === 'win32' ? p.toLowerCase() : p
+    const classdefKey = compareKey(normalizedClassdef)
+
+    const emptyDirs: Array<{ fsPath: string, depth: number }> = []
+    let entryCount = 0
+
+    const walk = async (dirFsPath: string, depth: number): Promise<Pick<ClassFolderInspection, 'reason' | 'reasonCode'> | null> => {
+        let entries
+        try {
+            entries = await fs.readdir(dirFsPath, { withFileTypes: true })
+        } catch (err) {
+            return { reason: `Failed to enumerate @Class folder "${dirFsPath}": ${String(err)}` }
+        }
+
+        for (const entry of entries) {
+            entryCount += 1
+            if (entryCount > MAX_CLASS_FOLDER_ENTRIES) {
+                return { reason: `@Class folder "${normalizedRoot}" contains too many entries to verify safely.` }
+            }
+            if (entry.isSymbolicLink()) {
+                return { reasonCode: 'symbolic_link', reason: `@Class folder "${normalizedRoot}" contains a symbolic link "${entry.name}" and cannot be safely deleted.` }
+            }
+            const childPath = joinNormalizedPath(dirFsPath, entry.name)
+            if (entry.isDirectory()) {
+                const subErr = await walk(childPath, depth + 1)
+                if (subErr != null) {
+                    return subErr
+                }
+                emptyDirs.push({ fsPath: childPath, depth: depth + 1 })
+            } else if (entry.isFile()) {
+                if (compareKey(normalizeFileSystemPath(childPath)) !== classdefKey) {
+                    return { reason: `Cannot delete @Class folder "${path.basename(normalizedRoot)}" because it still contains "${path.relative(normalizedRoot, childPath)}".` }
+                }
+            } else {
+                return { reason: `@Class folder "${normalizedRoot}" contains non-regular entry "${entry.name}" and cannot be safely deleted.` }
+            }
+        }
+        return null
+    }
+
+    const err = await walk(normalizedRoot, 0)
+    if (err != null) {
+        return { ok: false, ...err, emptySubdirUris: [] }
+    }
+
+    // Deepest-first order so child directories are always deleted before parent directories
+    emptyDirs.sort((a, b) => {
+        if (b.depth !== a.depth) {
+            return b.depth - a.depth
+        }
+        return a.fsPath.localeCompare(b.fsPath)
+    })
+
+    return {
+        ok: true,
+        emptySubdirUris: emptyDirs.map(d => toCanonicalFileUri(d.fsPath))
+    }
+}
+
+function getFunctionScopeUri (fnScope: MatlabFunctionScopeInfo): string {
+    let parent = fnScope.parentScope
+    while ('parentScope' in parent) {
+        parent = parent.parentScope
+    }
+    return toCanonicalFileUri(parent.codeInfo.uri)
+}
+
+function findEnclosingFunctionScopeByDeclLocation (
+    codeInfo: MatlabCodeInfo,
+    declLoc: Location
+): MatlabFunctionScopeInfo | null {
+    const targetLine = declLoc.range.start.line
+    const targetChar = declLoc.range.start.character
+
+    const searchFn = (fn: MatlabFunctionInfo): MatlabFunctionScopeInfo | null => {
+        const s = fn.functionScopeInfo
+        if (s == null) {
+            return null
+        }
+        if (
+            s.declarationNameId.range.start.line === targetLine &&
+            s.declarationNameId.range.start.character === targetChar
+        ) {
+            return s
+        }
+        for (const nested of s.functionScopes.values()) {
+            const found = searchFn(nested)
+            if (found != null) {
+                return found
+            }
+        }
+        return null
+    }
+
+    for (const fn of codeInfo.globalScopeInfo.functionScopes.values()) {
+        const found = searchFn(fn)
+        if (found != null) {
+            return found
+        }
+    }
+
+    const classScope = codeInfo.globalScopeInfo.classScope
+    if (classScope != null) {
+        for (const method of classScope.functionScopes.values()) {
+            const found = searchFn(method)
+            if (found != null) {
+                return found
+            }
+        }
+    }
+
+    return null
+}
+
+function findPropertyAccessors (
+    classInfo: MatlabClassInfo,
+    propName: string
+): MatlabFunctionInfo[] {
+    const accessors: MatlabFunctionInfo[] = []
+    for (const prefix of ['get.', 'set.']) {
+        const acc = classInfo.functionScopes.get(`${prefix}${propName}`)
+        if (acc != null) {
+            accessors.push(acc)
+        }
+    }
+    return accessors
+}
+
+interface SafeDeleteProviderDependencies {
+    readonly fileInfoIndex: FileInfoIndex
+    readonly workspaceIndexer: WorkspaceIndexer
+}
+
+/** Classify blocking sites and construct a deletion only when every required check succeeds. */
+export default class SafeDeleteProvider {
+    constructor (private readonly deps: SafeDeleteProviderDependencies) {}
+
+    async planSafeDelete (analysis: MutationAnalysis): Promise<SafeDeleteDraft | SafeDeleteRefusal> {
+        const { canonicalUri, documentManager, hierarchy, attempt } = analysis
+        const { target, occurrences, coverage } = attempt
+        // Declarations never block deletion; exclude only self-references inside accessors removed with the selected property.
+        let blockingSites: RecordedReferenceOccurrence[] = [...occurrences.toBlockingOccurrences()]
+        let coDeletedPropertyAccessors: MatlabFunctionInfo[] = []
+        if (target.kind === 'local_class' && target.memberKind === 'property') {
+            const classEntry = this.deps.fileInfoIndex.getEntryByCanonicalKey(target.canonicalClassDefKey)
+            const classInfo = classEntry?.status === 'ok' ? classEntry.codeInfo?.globalScopeInfo.classScope : undefined
+            if (classEntry != null && classInfo != null) {
+                coDeletedPropertyAccessors = findPropertyAccessors(classInfo, target.memberName)
+                if (coDeletedPropertyAccessors.length > 0 && blockingSites.length > 0) {
+                    const classDefKey = canonicalFileKey(classEntry.uri)
+                    blockingSites = blockingSites.filter(site => {
+                        if (canonicalFileKey(site.location.uri) !== classDefKey) {
+                            return true
+                        }
+                        return !coDeletedPropertyAccessors.some(acc =>
+                            acc.functionScopeInfo != null &&
+                            canonicalFileKey(getFunctionScopeUri(acc.functionScopeInfo)) === classDefKey &&
+                            rangeContains(acc.functionScopeInfo.range, site.location.range)
+                        )
+                    })
+                }
+            }
+        }
+
+        if (target.kind === 'local_file' && target.localSubtype !== 'local_function' && target.localSubtype !== 'nested_function') {
+            return {
+                ...refuse('unsupported', 'variable_delete', `Deleting ${target.localSubtype} variables is not supported by safe_delete_symbol.`, coverage),
+                blockingSites
+            }
+        }
+
+        if (coverage.status === 'partial') {
+            return { ...refuse('partial', 'references_incomplete', partialReferenceReason(coverage), coverage), blockingSites }
+        }
+
+        const guard = evaluateMatlabContractGuards({
+            operation: 'delete',
+            target,
+            targetUri: canonicalUri,
+            fileInfoIndex: this.deps.fileInfoIndex,
+            documentManager,
+            hierarchy
+        })
+        if (guard.blocked) {
+            return {
+                ...refuse(guard.status, guard.reasonCode, guard.reason),
+                blockingSites
+            }
+        }
+        if (blockingSites.length > 0) {
+            return {
+                ...refuse('rejected', 'blocking_references', `Cannot safely delete symbol because ${blockingSites.length} active reference(s) remain.`),
+                blockingSites
+            }
+        }
+
+        const editOutcome = await this.buildDeleteWorkspaceEdit(
+            target,
+            canonicalUri,
+            documentManager,
+            coDeletedPropertyAccessors,
+            hierarchy
+        )
+        if (!editOutcome.ok) {
+            return { ...refuse(editOutcome.status, editOutcome.reasonCode ?? 'unsupported_layout', editOutcome.reason), blockingSites: [] }
+        }
+        return {
+            outcome: 'draft',
+            operation: 'safe_delete',
+            workspaceEdit: editOutcome.workspaceEdit,
+            expectedDirectoryTrees: editOutcome.expectedDirectoryTrees,
+            summary: editOutcome.summary
+        }
+    }
+
+    private async buildDeleteWorkspaceEdit (
+        target: TargetDescriptor,
+        canonicalTargetUri: string,
+        documentManager: TextDocuments<TextDocument>,
+        coDeletedPropertyAccessors: readonly MatlabFunctionInfo[],
+        hierarchy?: ClassHierarchyIndex
+    ): Promise<
+        | {
+            readonly ok: true
+            readonly workspaceEdit: WorkspaceEdit
+            readonly summary: string
+            readonly expectedDirectoryTrees?: readonly ExpectedDirectoryTree[]
+        }
+        | {
+            readonly ok: false
+            readonly status: 'partial' | 'unsupported'
+            readonly reason: string
+            readonly reasonCode?: 'symbolic_link' | 'local_helpers' | 'workspace_root_conflict'
+        }
+        > {
+        const pathPolicy = new MutationPathPolicy(this.deps.workspaceIndexer.getWorkspaceFolderUris(), 'delete')
+
+        // ---- Case 1: Sole primary function (`public_function`) ----
+        if (target.kind === 'public_function') {
+            const defUri = toCanonicalFileUri(target.defUri)
+            if (isInPrivateFolder(defUri)) {
+                return { ok: false, status: 'unsupported', reason: 'Deleting private/ folder functions is not supported.' }
+            }
+            const entry = this.deps.fileInfoIndex.getEntry(defUri)
+            const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
+            if (entry == null || codeInfo == null) {
+                return { ok: false, status: 'partial', reason: `Primary function file is not indexed: ${defUri}` }
+            }
+            if (codeInfo.globalScopeInfo.classScope != null || codeInfo.associatedClassInfo != null) {
+                return { ok: false, status: 'unsupported', reason: 'Target file is a class or @Class member, not a standalone primary function.' }
+            }
+            const parentFolder = getParentFolderName(defUri)
+            if (parentFolder?.startsWith('@') === true) {
+                return { ok: false, status: 'unsupported', reason: 'Target file resides inside an @Class folder.' }
+            }
+            const fileBase = getFileBasenameWithoutExt(defUri)
+            if (fileBase == null || fileBase !== target.name) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reason: `Function name "${target.name}" does not match physical file basename "${fileBase ?? '<unknown>'}".`
+                }
+            }
+            if (codeInfo.globalScopeInfo.functionScopes.size > 1) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reasonCode: 'local_helpers',
+                    reason: `Cannot delete primary function "${target.qualifiedName}" because the file also defines ${codeInfo.globalScopeInfo.functionScopes.size - 1} local helper function(s).`
+                }
+            }
+            const defFsPath = tryGetNormalizedFsPath(defUri)
+            if (defFsPath == null) {
+                return { ok: false, status: 'partial', reason: `Cannot resolve filesystem path for ${defUri}` }
+            }
+            const pathCheck = await pathPolicy.checkPath(defFsPath, 'file')
+            if (!pathCheck.ok) {
+                return { ok: false, status: 'unsupported', reason: pathCheck.reason, reasonCode: pathCheck.reasonCode }
+            }
+            const deleteOp: DeleteFile = {
+                kind: 'delete',
+                uri: defUri,
+                options: { recursive: false, ignoreIfNotExists: false }
+            }
+            return {
+                ok: true,
+                workspaceEdit: { documentChanges: [deleteOp] },
+                summary: `Delete unreferenced function file ${path.basename(defFsPath)}`
+            }
+        }
+
+        // ---- Case 2: Whole class (`class`, single-file classdef OR `@Class/Class.m`) ----
+        if (target.kind === 'class') {
+            const defUri = toCanonicalFileUri(target.defUri)
+            if (isInPrivateFolder(defUri)) {
+                return { ok: false, status: 'unsupported', reason: 'Deleting classes inside private/ folders is not supported.' }
+            }
+            const entry = this.deps.fileInfoIndex.getEntry(defUri)
+            const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
+            const classInfo = codeInfo?.globalScopeInfo.classScope
+            const classdefInfo = classInfo?.classdefInfo
+            if (entry == null || codeInfo == null || classInfo == null) {
+                return { ok: false, status: 'partial', reason: `Class definition file is not indexed: ${defUri}` }
+            }
+            if (classdefInfo == null) {
+                return { ok: false, status: 'unsupported', reason: 'Legacy non-classdef @Class folders are not supported for safe delete.' }
+            }
+            const fileBase = getFileBasenameWithoutExt(defUri)
+            if (fileBase == null || fileBase !== target.name) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reason: `Class name "${target.name}" does not match physical file basename "${fileBase ?? '<unknown>'}".`
+                }
+            }
+            if (codeInfo.globalScopeInfo.functionScopes.size > 0) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reasonCode: 'local_helpers',
+                    reason: `Cannot delete class "${target.qualifiedName}" because the file also contains ${codeInfo.globalScopeInfo.functionScopes.size} trailing local function(s) outside classdef.`
+                }
+            }
+
+            const parentFolder = getParentFolderName(defUri)
+            const isClassFolder = codeInfo.classDefFolder != null || parentFolder?.startsWith('@') === true
+            if (!isClassFolder) {
+                const defFsPath = tryGetNormalizedFsPath(defUri)
+                if (defFsPath == null) {
+                    return { ok: false, status: 'partial', reason: `Cannot resolve filesystem path for ${defUri}` }
+                }
+                const pathCheck = await pathPolicy.checkPath(defFsPath, 'file')
+                if (!pathCheck.ok) {
+                    return { ok: false, status: 'unsupported', reason: pathCheck.reason, reasonCode: pathCheck.reasonCode }
+                }
+                const deleteOp: DeleteFile = {
+                    kind: 'delete',
+                    uri: defUri,
+                    options: { recursive: false, ignoreIfNotExists: false }
+                }
+                return {
+                    ok: true,
+                    workspaceEdit: { documentChanges: [deleteOp] },
+                    summary: `Delete unreferenced class file ${path.basename(defFsPath)}`
+                }
+            }
+
+            // `@Class/Class.m`: validate `@Class` folder name matches class name & inspect contents recursively
+            if (parentFolder !== `@${target.name}`) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reason: `Class name "${target.name}" does not match enclosing @Class folder "${parentFolder ?? '<unknown>'}".`
+                }
+            }
+            const defFsPath = tryGetNormalizedFsPath(defUri)
+            if (defFsPath == null) {
+                return { ok: false, status: 'partial', reason: `Cannot resolve filesystem path for ${defUri}` }
+            }
+            const classFolderFsPath = path.dirname(defFsPath)
+            const folderInspection = await inspectClassFolderForDeletion(classFolderFsPath, defFsPath, pathPolicy)
+            if (!folderInspection.ok) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reasonCode: folderInspection.reasonCode,
+                    reason: folderInspection.reason ?? `Cannot safely delete @Class folder "@${target.name}".`
+                }
+            }
+
+            const classFolderUri = toCanonicalFileUri(classFolderFsPath)
+            // Emit DeleteFile ops in strict child-before-parent order:
+            // 1. `@Class/Class.m`
+            // 2. Empty subdirectories deepest-first (e.g., empty `@Class/private/`)
+            // 3. `@Class/` folder itself
+            const documentChanges: DeleteFile[] = [
+                {
+                    kind: 'delete',
+                    uri: defUri,
+                    options: { recursive: false, ignoreIfNotExists: false }
+                },
+                ...folderInspection.emptySubdirUris.map((subdirUri): DeleteFile => ({
+                    kind: 'delete',
+                    uri: subdirUri,
+                    options: { recursive: false, ignoreIfNotExists: false }
+                })),
+                {
+                    kind: 'delete',
+                    uri: classFolderUri,
+                    options: { recursive: false, ignoreIfNotExists: false }
+                }
+            ]
+            return {
+                ok: true,
+                workspaceEdit: { documentChanges },
+                summary: `Delete unreferenced class folder @${target.name}`,
+                expectedDirectoryTrees: [{
+                    kind: 'class_folder',
+                    rootFsPath: normalizeFileSystemPath(classFolderFsPath),
+                    rootUri: classFolderUri,
+                    allowedFileFsPath: normalizeFileSystemPath(defFsPath),
+                    expectedEmptySubdirUris: folderInspection.emptySubdirUris
+                }]
+            }
+        }
+
+        // ---- Case 3: Local or nested function (`local_file`) ----
+        if (target.kind === 'local_file') {
+            if (target.localSubtype !== 'local_function' && target.localSubtype !== 'nested_function') {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reason: `Deleting ${target.localSubtype} symbols is not supported.`
+                }
+            }
+            const entry = this.deps.fileInfoIndex.getEntry(canonicalTargetUri)
+            const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
+            const sourceIndex = getSourceIndexForEntry(entry, documentManager)
+            if (entry == null || codeInfo == null || sourceIndex == null) {
+                return { ok: false, status: 'partial', reason: `Target file source is unavailable: ${canonicalTargetUri}` }
+            }
+            const declLoc = target.localDeclarations[0]
+            if (declLoc == null) {
+                return { ok: false, status: 'unsupported', reason: 'Could not determine declaration location for local function.' }
+            }
+            const fnScope = findEnclosingFunctionScopeByDeclLocation(codeInfo, declLoc)
+            if (fnScope == null) {
+                return { ok: false, status: 'unsupported', reason: 'Could not locate AST scope for local/nested function.' }
+            }
+            const edit = computeSafeFullLinesDeletionEdit(sourceIndex, fnScope.range)
+            if (edit == null) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reason: `Function "${target.symbolName ?? fnScope.declarationNameId.name}" shares a line with other code and cannot be safely deleted.`
+                }
+            }
+            const openDoc = findOpenDocumentByUri(documentManager, canonicalTargetUri)
+            const docEdit: TextDocumentEdit = {
+                textDocument: {
+                    uri: canonicalTargetUri,
+                    version: openDoc?.version ?? null
+                },
+                edits: [edit]
+            }
+            return {
+                ok: true,
+                workspaceEdit: { documentChanges: [docEdit] },
+                summary: `Delete unreferenced ${target.localSubtype === 'nested_function' ? 'nested' : 'local'} function ${fnScope.declarationNameId.name}`
+            }
+        }
+
+        // ---- Case 4: Strictly-private inline property (`local_class` property) ----
+        if (target.kind === 'local_class' && target.memberKind === 'property') {
+            const classEntry = this.deps.fileInfoIndex.getEntryByCanonicalKey(target.canonicalClassDefKey)
+            const classCodeInfo = classEntry?.status === 'ok' ? classEntry.codeInfo : undefined
+            const classInfo = classCodeInfo?.globalScopeInfo.classScope
+            const classdefInfo = classInfo?.classdefInfo
+            const sourceIndex = getSourceIndexForEntry(classEntry, documentManager)
+            if (classEntry == null || classCodeInfo == null || classInfo == null || classdefInfo == null || sourceIndex == null) {
+                return { ok: false, status: 'partial', reason: 'Owning classdef source is unavailable.' }
+            }
+
+            const prop = classInfo.properties.get(target.memberName)
+            if (prop == null) {
+                return { ok: false, status: 'unsupported', reason: `Property "${target.memberName}" was not found on classdef.` }
+            }
+            const propAttrs = classifyPropertyAttributes(sourceIndex, classdefInfo, prop)
+            if (propAttrs.isStrictlyPrivateAccess !== true || propAttrs.isConstant !== false || propAttrs.isAbstract !== false) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reason: 'Only strictly private, non-Constant, non-Abstract inline properties can be safely deleted.'
+                }
+            }
+
+            const propRange = computeSafePropertyDeclarationRange(sourceIndex, classInfo, classdefInfo, prop)
+            if (propRange == null) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reason: `Property "${target.memberName}" is declared on a multi-property or ambiguous line and cannot be safely deleted.`
+                }
+            }
+            const propEdit = computeSafeFullLinesDeletionEdit(sourceIndex, propRange, true)
+            if (propEdit == null) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reason: `Property "${target.memberName}" shares a line with other code and cannot be safely deleted.`
+                }
+            }
+
+            const classDefUri = toCanonicalFileUri(classEntry.uri)
+            const edits: TextEdit[] = [propEdit]
+            for (const accessor of coDeletedPropertyAccessors) {
+                const accName = accessor.functionScopeInfo?.declarationNameId.name ??
+                    accessor.prototypeDeclaration?.declarationNameId.name ??
+                    '<accessor>'
+                if (
+                    accessor.functionScopeInfo == null ||
+                    canonicalFileKey(getFunctionScopeUri(accessor.functionScopeInfo)) !== canonicalFileKey(classDefUri)
+                ) {
+                    return {
+                        ok: false,
+                        status: 'unsupported',
+                        reason: `Accessor "${accName}" for property "${target.memberName}" does not have an exact inline declaration range.`
+                    }
+                }
+                const accEdit = computeSafeFullLinesDeletionEdit(sourceIndex, accessor.functionScopeInfo.range)
+                if (accEdit == null) {
+                    return {
+                        ok: false,
+                        status: 'unsupported',
+                        reason: `Accessor "${accName}" shares a line with other code and cannot be safely deleted atomically.`
+                    }
+                }
+                edits.push(accEdit)
+            }
+
+            const orderedEdits = sortAndValidateNonOverlappingEdits(sourceIndex, edits)
+            if (orderedEdits == null) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reason: `Overlapping edit ranges detected when removing property "${target.memberName}" and its accessors.`
+                }
+            }
+
+            const openDoc = findOpenDocumentByUri(documentManager, classDefUri)
+            const docEdit: TextDocumentEdit = {
+                textDocument: {
+                    uri: classDefUri,
+                    version: openDoc?.version ?? null
+                },
+                edits: orderedEdits
+            }
+            const accSuffix = coDeletedPropertyAccessors.length > 0
+                ? ` and ${coDeletedPropertyAccessors.length} accessor(s)`
+                : ''
+            return {
+                ok: true,
+                workspaceEdit: { documentChanges: [docEdit] },
+                summary: `Delete unreferenced private property ${target.memberName}${accSuffix}`
+            }
+        }
+
+        // ---- Case 5: Supported class method (`static_method`, `private_static_method`, or strictly-private `local_class` method) ----
+        if (
+            target.kind === 'static_method' ||
+            target.kind === 'private_static_method' ||
+            (target.kind === 'local_class' && target.memberKind === 'method')
+        ) {
+            const classEntry = this.deps.fileInfoIndex.getEntryByCanonicalKey(target.canonicalClassDefKey)
+            const classCodeInfo = classEntry?.status === 'ok' ? classEntry.codeInfo : undefined
+            const classInfo = classCodeInfo?.globalScopeInfo.classScope
+            const classdefInfo = classInfo?.classdefInfo
+            if (classEntry == null || classCodeInfo == null || classInfo == null || classdefInfo == null) {
+                return { ok: false, status: 'partial', reason: 'Owning classdef file is not indexed.' }
+            }
+
+            const classDefUri = toCanonicalFileUri(classEntry.uri)
+            const className = classdefInfo.declarationNameId.name
+            const methodInfo = classInfo.functionScopes.get(target.memberName)
+            if (methodInfo == null || methodInfo.functionScopeInfo == null) {
+                return { ok: false, status: 'unsupported', reason: `Method "${target.memberName}" implementation was not found on class "${className}".` }
+            }
+
+            const methodUri = getFunctionScopeUri(methodInfo.functionScopeInfo)
+            if (methodUri.length === 0) {
+                return { ok: false, status: 'partial', reason: `Could not resolve defining file URI for method "${target.memberName}".` }
+            }
+            const isExternalMethodFile = canonicalFileKey(methodUri) !== canonicalFileKey(classDefUri)
+
+            if (!isExternalMethodFile) {
+                // Inline class method
+                const sourceIndex = getSourceIndexForEntry(classEntry, documentManager)
+                if (sourceIndex == null) {
+                    return { ok: false, status: 'partial', reason: `Inline method "${target.memberName}" source is unavailable.` }
+                }
+                const edit = computeSafeFullLinesDeletionEdit(sourceIndex, methodInfo.functionScopeInfo.range)
+                if (edit == null) {
+                    return {
+                        ok: false,
+                        status: 'unsupported',
+                        reason: `Method "${target.memberName}" shares a line with other code and cannot be safely deleted.`
+                    }
+                }
+                const openDoc = findOpenDocumentByUri(documentManager, classDefUri)
+                const docEdit: TextDocumentEdit = {
+                    textDocument: {
+                        uri: classDefUri,
+                        version: openDoc?.version ?? null
+                    },
+                    edits: [edit]
+                }
+                return {
+                    ok: true,
+                    workspaceEdit: { documentChanges: [docEdit] },
+                    summary: `Delete unreferenced method ${className}.${target.memberName}`
+                }
+            }
+
+            // External `@Class/method.m`:
+            // External `@Class/method.m` without a prototype in `Class.m` is ALWAYS
+            // default-public non-static in MATLAB — it can NEVER be Static or strictly-private!
+            if (methodInfo.prototypeDeclaration == null) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reason: `External @Class method "${target.memberName}" has no prototype declaration in ${className}.m (default-public instance method).`
+                }
+            }
+
+            // Require authoritative Static === true for static external methods (or strictly-private Access === true for local_class)
+            const classNode = hierarchy?.getWorkspaceClass(target.canonicalClassDefKey)
+            if (classNode == null) {
+                return {
+                    ok: false,
+                    status: 'partial',
+                    reason: `Could not verify authoritative method attributes for external method "${className}.${target.memberName}".`
+                }
+            }
+            const methodAttrs = getWorkspaceMethodAttributes(classNode, methodInfo)
+            if (methodAttrs.isStatic === 'unknown' || methodAttrs.isStrictlyPrivateAccess === 'unknown') {
+                return {
+                    ok: false,
+                    status: 'partial',
+                    reason: `External @Class method "${className}.${target.memberName}" has undetermined Static/Access attributes.`
+                }
+            }
+            if (
+                (target.kind === 'static_method' || target.kind === 'private_static_method') &&
+                !methodAttrs.isStatic
+            ) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reason: `External @Class method "${className}.${target.memberName}" is not authoritatively Static.`
+                }
+            }
+            if (target.kind === 'local_class' && !methodAttrs.isStrictlyPrivateAccess) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reason: `External @Class method "${className}.${target.memberName}" is not strictly private.`
+                }
+            }
+
+            const methodFsPath = tryGetNormalizedFsPath(methodUri)
+            if (methodFsPath == null) {
+                return { ok: false, status: 'partial', reason: `Cannot resolve filesystem path for ${methodUri}` }
+            }
+            const methodPathCheck = await pathPolicy.checkPath(methodFsPath, 'file')
+            if (!methodPathCheck.ok) {
+                return { ok: false, status: 'unsupported', reason: methodPathCheck.reason, reasonCode: methodPathCheck.reasonCode }
+            }
+
+            const methodFileBase = getFileBasenameWithoutExt(methodUri)
+            if (methodFileBase == null || methodFileBase !== target.memberName) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reason: `External method name "${target.memberName}" does not match file basename "${methodFileBase ?? '<unknown>'}".`
+                }
+            }
+
+            const methodEntry = this.deps.fileInfoIndex.getEntry(methodUri)
+            const methodCodeInfo = methodEntry?.status === 'ok' ? methodEntry.codeInfo : undefined
+            if (methodEntry == null || methodCodeInfo == null) {
+                return { ok: false, status: 'partial', reason: `External method file is not indexed: ${methodUri}` }
+            }
+            if (methodCodeInfo.globalScopeInfo.functionScopes.size > 1) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reasonCode: 'local_helpers',
+                    reason: `Cannot delete external method file "${path.basename(tryGetNormalizedFsPath(methodUri) ?? methodUri)}" because it also defines ${methodCodeInfo.globalScopeInfo.functionScopes.size - 1} local helper function(s).`
+                }
+            }
+
+            const documentChanges: Array<TextDocumentEdit | DeleteFile> = []
+
+            // Remove prototype declaration in `@Class/Class.m`
+            const classSourceIndex = getSourceIndexForEntry(classEntry, documentManager)
+            if (classSourceIndex == null) {
+                return { ok: false, status: 'partial', reason: `Classdef source is unavailable for prototype removal: ${classDefUri}` }
+            }
+            const protoEdit = computeSafeFullLinesDeletionEdit(
+                classSourceIndex,
+                methodInfo.prototypeDeclaration.range,
+                true
+            )
+            if (protoEdit == null) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reason: `Prototype declaration for "${target.memberName}" in ${className}.m shares a line with other code and cannot be safely removed.`
+                }
+            }
+            const openClassDoc = findOpenDocumentByUri(documentManager, classDefUri)
+            documentChanges.push({
+                textDocument: {
+                    uri: classDefUri,
+                    version: openClassDoc?.version ?? null
+                },
+                edits: [protoEdit]
+            })
+
+            documentChanges.push({
+                kind: 'delete',
+                uri: methodUri,
+                options: { recursive: false, ignoreIfNotExists: false }
+            })
+
+            return {
+                ok: true,
+                workspaceEdit: { documentChanges },
+                summary: `Delete unreferenced external method ${className}.${target.memberName} and its prototype`
+            }
+        }
+
+        return {
+            ok: false,
+            status: 'unsupported',
+            reason: `Target kind "${target.kind}" is not supported for safe delete.`
+        }
+    }
+}

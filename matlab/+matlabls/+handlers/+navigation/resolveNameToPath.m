@@ -1,17 +1,21 @@
 function resolvedPath = resolveNameToPath(name, contextFile)
     % RESOLVENAMETOPATH Resolves a name (e.g. "plot") to the respective file path which
     % corresponds to the definition of that name.
+    %
+    % Preserves MATLAB's current working directory on both success and thrown errors
+    % via onCleanup when falling back to contextFile's package root directory.
 
-    % Copyright 2025 The MathWorks, Inc.
+    % Copyright 2025 - 2026 The MathWorks, Inc.
 
     resolvedPath = resolvePath(name, contextFile);
 
-    % If the name is not found, try CDing to the context file's
-    % directory and searching again
-    if strlength(resolvedPath) == 0
+    % If the name is not found and a contextFile was provided, try CDing to
+    % the context file's package-root directory and searching again.
+    if strlength(resolvedPath) == 0 && nargin >= 2 && strlength(string(contextFile)) > 0
         returnDir = cdToPackageRoot(contextFile);
+        cleanupObj = onCleanup(@() cd(returnDir));
         resolvedPath = resolvePath(name, contextFile);
-        cd(returnDir);
+        clear cleanupObj;
     end
 end
 
@@ -42,7 +46,8 @@ function returnDir = cdToPackageRoot (filePath)
     % file's package structure. If the file is not within a package,
     % this CDs to the file's directory.
 
-    splitDirs = strsplit(fileparts(filePath), filesep);
+    parentDir = fileparts(char(string(filePath)));
+    splitDirs = strsplit(parentDir, filesep);
 
     % Determine how far up the path we need to CD
     lastInd = numel(splitDirs);
@@ -53,5 +58,12 @@ function returnDir = cdToPackageRoot (filePath)
         lastInd = lastInd - 1;
     end
 
-    returnDir = cd(strjoin(splitDirs(1:lastInd), filesep));
+    targetDir = strjoin(splitDirs(1:lastInd), filesep);
+    if ispc && endsWith(targetDir, ':')
+        targetDir = [targetDir filesep];
+    elseif ~ispc && isempty(targetDir) && startsWith(parentDir, filesep)
+        targetDir = filesep;
+    end
+
+    returnDir = cd(targetDir);
 end

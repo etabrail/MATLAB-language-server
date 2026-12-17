@@ -154,7 +154,7 @@ describe('DocumentIndexer', () => {
         indexingRequests[1].completion.resolve()
         await ensureUpdatedPromise
 
-        const cachedFunctions = fileInfoIndex.codeInfoCache.get(uri)?.globalScopeInfo.functionScopes
+        const cachedFunctions = fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes
         assert.strictEqual(cachedFunctions?.has('newFunction'), true)
         assert.strictEqual(cachedFunctions?.has('oldFunction'), false)
     })
@@ -174,5 +174,231 @@ describe('DocumentIndexer', () => {
         await Promise.all([firstUpdate, secondUpdate])
 
         assert.strictEqual(indexDocumentStub.callCount, 1)
+    })
+
+    it('canonicalizes Windows URI casing into a single DocumentIndexer queue', async () => {
+        if (process.platform !== 'win32') {
+            return
+        }
+
+        const upperUri = 'file:///C:/workspace/SameFile.m'
+        const lowerUri = 'file:///c%3A/workspace/samefile.m'
+        const firstDeferred = createDeferred()
+        const indexStub = sinon.stub(indexer, 'indexDocument').callsFake(async (doc, token) => {
+            await firstDeferred.promise
+            fileInfoIndex.commitCodeInfo(doc.uri, createRawCodeInfo('sameFn', 0), token)
+        })
+
+        const docUpper = TextDocument.create(upperUri, 'matlab', 1, 'function sameFn()\nend')
+        const docLower = TextDocument.create(lowerUri, 'matlab', 1, 'function sameFn()\nend')
+
+        documentIndexer.handleDocumentOpened(docUpper)
+        const ensureLower = documentIndexer.ensureDocumentIndexIsUpdated(docLower)
+
+        firstDeferred.resolve()
+        await ensureLower
+
+        assert.strictEqual(indexStub.callCount, 1)
+        assert.strictEqual(fileInfoIndex.hasCodeInfo(lowerUri), true)
+    })
+
+    it('rejects stale close-triggered disk re-index when file is immediately reopened', async () => {
+        const diskDeferred = createDeferred()
+        sinon.stub(indexer, 'indexDocument').callsFake(async (doc, token) => {
+            const fnName = doc.getText()
+            fileInfoIndex.commitCodeInfo(doc.uri, createRawCodeInfo(fnName, 0), token)
+        })
+        sinon.stub(indexer, 'indexFileFromDisk').callsFake(async (targetUri, token) => {
+            await diskDeferred.promise
+            const committed = fileInfoIndex.commitCodeInfo(targetUri, createRawCodeInfo('staleFromDisk', 0), token)
+            return committed != null ? { status: 'ok' } : { status: 'stale' }
+        })
+
+        const doc1 = TextDocument.create(uri, 'matlab', 1, 'openBeforeClose')
+        documentIndexer.handleDocumentOpened(doc1)
+        await documentIndexer.ensureDocumentIndexIsUpdated(doc1)
+        assert.strictEqual(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has('openBeforeClose'), true)
+
+        // Close starts disk re-index, then file immediately reopens before disk re-index resolves
+        const closePromise = documentIndexer.handleDocumentClosed(uri)
+        const docReopen = TextDocument.create(uri, 'matlab', 1, 'reopenedFresh')
+        documentIndexer.handleDocumentOpened(docReopen)
+
+        diskDeferred.resolve()
+        const closeResult = await closePromise
+        await documentIndexer.ensureDocumentIndexIsUpdated(docReopen)
+
+        assert.strictEqual(closeResult.status, 'stale')
+        assert.strictEqual(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has('reopenedFresh'), true)
+        assert.strictEqual(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has('staleFromDisk'), false)
+    })
+
+    it('flushes all open MATLAB documents via ensureAllOpenDocumentsIndexed', async () => {
+        const uriA = 'file:///C:/workspace/a.m'
+        const uriB = 'file:///C:/workspace/b.m'
+        const uriTxt = 'file:///C:/workspace/notes.txt'
+
+        sinon.stub(indexer, 'indexDocument').callsFake(async (doc, token) => {
+            fileInfoIndex.commitCodeInfo(doc.uri, createRawCodeInfo(doc.getText(), 0), token)
+        })
+
+        const docA = TextDocument.create(uriA, 'matlab', 1, 'fnA')
+        const docB = TextDocument.create(uriB, 'matlab', 1, 'fnB')
+        const docTxt = TextDocument.create(uriTxt, 'plaintext', 1, 'hello')
+
+        documentIndexer.handleDocumentChanged(docA, true)
+        documentIndexer.handleDocumentChanged(docB, true)
+
+        await documentIndexer.ensureAllOpenDocumentsIndexed([docA, docB, docTxt])
+
+        assert.strictEqual(fileInfoIndex.getCodeInfo(uriA)?.globalScopeInfo.functionScopes.has('fnA'), true)
+        assert.strictEqual(fileInfoIndex.getCodeInfo(uriB)?.globalScopeInfo.functionScopes.has('fnB'), true)
+        assert.strictEqual(fileInfoIndex.hasCodeInfo(uriTxt), false)
+    })
+
+    it('parses v2 TextDocument (never stale v1 text) when v2 arrives during ensureDocumentIndexIsUpdated(v1) (#1)', async () => {
+        const v1Deferred = createDeferred()
+        const parsedHistory: Array<{ text: string, version: number, tokenVersion?: number }> = []
+
+        sinon.stub(indexer, 'indexDocument').callsFake(async (doc, token) => {
+            parsedHistory.push({ text: doc.getText(), version: doc.version, tokenVersion: token?.version })
+            if (doc.version === 1) {
+                await v1Deferred.promise
+            }
+            fileInfoIndex.commitCodeInfo(doc.uri, createRawCodeInfo(doc.getText(), doc.version), token)
+        })
+
+        const docV1 = TextDocument.create(uri, 'matlab', 1, 'funcV1')
+        const docV2 = TextDocument.create(uri, 'matlab', 2, 'funcV2')
+
+        documentIndexer.handleDocumentOpened(docV1)
+        const flushV1Promise = documentIndexer.ensureDocumentIndexIsUpdated(docV1)
+        await nextEventLoopTurn()
+
+        // v2 arrives while v1 parse is still in flight
+        documentIndexer.handleDocumentChanged(docV2, true)
+        v1Deferred.resolve()
+
+        const flushed = await flushV1Promise
+        assert.strictEqual(flushed, true)
+
+        // Exact token-document pairing: v2's token MUST parse docV2 ('funcV2'), never docV1 ('funcV1')
+        assert.strictEqual(parsedHistory.length, 2)
+        assert.strictEqual(parsedHistory[1].text, 'funcV2')
+        assert.strictEqual(parsedHistory[1].version, 2)
+        assert.strictEqual(parsedHistory[1].tokenVersion, 2)
+
+        const entry = fileInfoIndex.getEntry(uri)
+        assert.strictEqual(entry?.indexedOpenVersion, 2)
+        assert.strictEqual(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has('funcV2'), true)
+        assert.strictEqual(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has('funcV1'), false)
+    })
+
+    it('returns false from ensureDocumentIndexIsUpdated when MVM is unavailable instead of claiming completion (#1/#3)', async () => {
+        sinon.stub(indexer, 'indexDocument').resolves()
+        const doc = TextDocument.create(uri, 'matlab', 1, 'unindexedFn')
+        documentIndexer.handleDocumentOpened(doc)
+
+        const ok = await documentIndexer.ensureDocumentIndexIsUpdated(doc)
+        assert.strictEqual(ok, false)
+        assert.strictEqual(fileInfoIndex.getEntry(uri)?.indexedOpenVersion, undefined)
+    })
+
+    it('preserves reopened lower-version document when close+reopen occurs during ensureDocumentIndexIsUpdated(v5) and ensureDocumentParsed(v5) (R3 #1)', async () => {
+        for (const parseOnly of [false, true]) {
+            sinon.restore()
+            fileInfoIndex = new FileInfoIndex()
+            indexer = new Indexer(matlabLifecycleManager, getMockMvm(), fileInfoIndex)
+            documentIndexer = new DocumentIndexer(indexer, fileInfoIndex)
+
+            const v5Deferred = createDeferred()
+            const parsedHistory: Array<{ text: string, version: number, tokenGeneration?: number }> = []
+
+            sinon.stub(indexer, 'indexDocument').callsFake(async (doc, token) => {
+                parsedHistory.push({ text: doc.getText(), version: doc.version, tokenGeneration: token?.generation })
+                if (doc.getText() === 'stalePreCloseV5') {
+                    await v5Deferred.promise
+                }
+                fileInfoIndex.commitCodeInfo(doc.uri, createRawCodeInfo(doc.getText(), doc.version), token)
+            })
+            sinon.stub(indexer, 'indexFileFromDisk').callsFake(async (targetUri, token) => {
+                const committed = fileInfoIndex.commitCodeInfo(targetUri, createRawCodeInfo('diskSnapshot', 0), token)
+                return committed != null ? { status: 'ok' } : { status: 'stale' }
+            })
+
+            const docV5 = TextDocument.create(uri, 'matlab', 5, 'stalePreCloseV5')
+            documentIndexer.handleDocumentOpened(docV5)
+
+            const flushPromise = parseOnly
+                ? documentIndexer.ensureDocumentParsed(docV5)
+                : documentIndexer.ensureDocumentIndexIsUpdated(docV5)
+            await nextEventLoopTurn()
+
+            // Close at v5 and immediately reopen at lower version v1 while v5 parse is still in flight
+            void documentIndexer.handleDocumentClosed(uri)
+            const docReopenV1 = TextDocument.create(uri, 'matlab', 1, 'reopenedFreshV1')
+            documentIndexer.handleDocumentOpened(docReopenV1)
+
+            v5Deferred.resolve()
+            const flushed = await flushPromise
+            assert.strictEqual(flushed, true)
+
+            // Reopened v1 MUST remain authoritative; stale v5 MUST NEVER be re-parsed or overwrite v1
+            assert.strictEqual(parsedHistory.filter(h => h.text === 'stalePreCloseV5').length, 1)
+            assert.strictEqual(fileInfoIndex.getEntry(uri)?.lifecycleState, 'open')
+            assert.strictEqual(fileInfoIndex.getEntry(uri)?.indexedOpenVersion, 1)
+            assert.strictEqual(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has('reopenedFreshV1'), true)
+            assert.strictEqual(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has('stalePreCloseV5'), false)
+        }
+    })
+
+    it('returns false and never resurrects a closed document during flush (R3 #1)', async () => {
+        for (const parseOnly of [false, true]) {
+            sinon.restore()
+            fileInfoIndex = new FileInfoIndex()
+            indexer = new Indexer(matlabLifecycleManager, getMockMvm(), fileInfoIndex)
+            documentIndexer = new DocumentIndexer(indexer, fileInfoIndex)
+
+            const v3Deferred = createDeferred()
+            const parsedTexts: string[] = []
+            sinon.stub(indexer, 'indexDocument').callsFake(async (doc, token) => {
+                parsedTexts.push(doc.getText())
+                if (doc.getText() === 'closingV3') {
+                    await v3Deferred.promise
+                }
+                fileInfoIndex.commitCodeInfo(doc.uri, createRawCodeInfo(doc.getText(), doc.version), token)
+            })
+            sinon.stub(indexer, 'indexFileFromDisk').callsFake(async (targetUri, token) => {
+                const committed = fileInfoIndex.commitCodeInfo(targetUri, createRawCodeInfo('diskAfterClose', 0), token)
+                return committed != null ? { status: 'ok' } : { status: 'stale' }
+            })
+
+            const docV3 = TextDocument.create(uri, 'matlab', 3, 'closingV3')
+            documentIndexer.handleDocumentOpened(docV3)
+
+            const flushPromise = parseOnly
+                ? documentIndexer.ensureDocumentParsed(docV3)
+                : documentIndexer.ensureDocumentIndexIsUpdated(docV3)
+            await nextEventLoopTurn()
+
+            // Close without reopening while v3 parse is still in flight
+            const closePromise = documentIndexer.handleDocumentClosed(uri)
+            v3Deferred.resolve()
+
+            const [flushed] = await Promise.all([flushPromise, closePromise])
+            assert.strictEqual(flushed, false)
+            assert.strictEqual(parsedTexts.length, 1)
+            assert.strictEqual(fileInfoIndex.getEntry(uri)?.lifecycleState, 'closed')
+            assert.strictEqual(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has('diskAfterClose'), true)
+            assert.strictEqual(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has('closingV3'), false)
+
+            // A subsequent flush attempt on the stale closed TextDocument MUST ALSO return false without resurrection
+            const postCloseFlush = parseOnly
+                ? await documentIndexer.ensureDocumentParsed(docV3)
+                : await documentIndexer.ensureDocumentIndexIsUpdated(docV3)
+            assert.strictEqual(postCloseFlush, false)
+            assert.strictEqual(fileInfoIndex.getEntry(uri)?.lifecycleState, 'closed')
+            assert.strictEqual(parsedTexts.length, 1)
+        }
     })
 })

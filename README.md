@@ -3,7 +3,7 @@
 
 MATLAB&reg; language server implements the Microsoft&reg; [Language Server Protocol](https://github.com/Microsoft/language-server-protocol) for the MATLAB language.
 
-MATLAB language server requires MATLAB version R2021b or later. Run the language server only in trusted workspaces.
+MATLAB language server requires MATLAB version R2021b or later and Node.js version 26.0.0 or later (`node >= 26.0.0`). Older Node.js releases are not supported and the server exits at startup when run on them. Run the language server only in trusted workspaces.
 
 ## Features Implemented
 MATLAB language server implements several Language Server Protocol features and their related services:

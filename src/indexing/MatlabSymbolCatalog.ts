@@ -1,0 +1,702 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import { Range, SymbolInformation, SymbolKind } from 'vscode-languageserver'
+import { buildCommittedSource, matchesIndexedFile, SymbolSourceRecord } from './CommittedSource'
+import FileInfoIndex from './FileInfoIndex'
+import { SourceIndex } from './MatlabSourceRecovery'
+import {
+    buildPhysicalFileSymbolTree,
+    CALLABLE_KINDS,
+    computeContainerNameFromChain,
+    computeQualifiedSegmentsFromChain,
+    formatNamePathSegments,
+    formatQualifiedSegments,
+    MatlabPathContext,
+    nodeToSegment,
+    parseMatlabPathContext,
+    PhysicalSymbolNode,
+    StructuredQualifiedSegments,
+    SymbolPathSegment
+} from './MatlabSymbolTree'
+import { canonicalFileKey, dirnameNormalizedPath, toCanonicalFileUri, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
+
+export type SymbolQueryLimitation = 'workspace_discovery' | 'indexing_failed' | 'indexing_timeout'
+export type SymbolQueryUnsupportedCode = 'matlab_unavailable' | 'indexing_disabled' | 'outside_workspace' | 'not_indexed'
+export type SymbolQueryScopeKind = 'workspace' | 'directory' | 'file'
+export type SymbolQueryView = 'physical' | 'logical'
+export type SymbolMatchMode = 'exact' | 'suffix' | 'substring' | 'anchoredSubstring'
+type SymbolDeclarationRole = 'definition' | 'prototype' | 'implementation'
+
+export type SymbolQueryScope =
+    | { readonly kind: 'workspace' }
+    | { readonly kind: 'directory', readonly uri: string }
+    | { readonly kind: 'file', readonly uri: string }
+
+export type SymbolSelector =
+    | { readonly kind: 'all', readonly topLevelOnly?: boolean }
+    | {
+        readonly kind: 'namePath'
+        readonly segments: readonly SymbolPathSegment[]
+        readonly matchMode: SymbolMatchMode
+    }
+    | {
+        readonly kind: 'qualifiedName'
+        readonly qualifiedPath: string
+        readonly overloadIndex?: number
+        readonly localSegments?: readonly SymbolPathSegment[]
+        readonly matchMode: SymbolMatchMode
+    }
+
+export interface SymbolQueryParams {
+    readonly scope: SymbolQueryScope
+    readonly selector: SymbolSelector
+    readonly view: SymbolQueryView
+    readonly includeKinds?: readonly SymbolKind[]
+    readonly excludeKinds?: readonly SymbolKind[]
+    readonly depth: number
+}
+
+export interface CatalogSymbolRecord {
+    readonly id: string
+    readonly name: string
+    readonly overloadIndex?: number
+    readonly kind: SymbolKind
+    readonly namePath: string
+    readonly qualifiedName?: string
+    readonly containerName: string
+    readonly range: Range
+    readonly selectionRange: Range
+    readonly childIds?: readonly string[]
+}
+
+export interface SymbolQueryFile {
+    readonly revision: SymbolSourceRecord
+    readonly symbols: readonly CatalogSymbolRecord[]
+}
+
+export interface UnsupportedSymbolQueryResult {
+    readonly outcome: 'unsupported'
+    readonly scopeKind: SymbolQueryScopeKind
+    readonly view: SymbolQueryView
+    readonly code: SymbolQueryUnsupportedCode
+}
+
+export type SymbolQueryResult = AnalyzedSymbolQueryResult | UnsupportedSymbolQueryResult
+
+export interface AnalyzedSymbolQueryResult {
+    readonly outcome: 'analyzed'
+    readonly limitations: readonly SymbolQueryLimitation[]
+    readonly scopeKind: SymbolQueryScopeKind
+    readonly view: SymbolQueryView
+    readonly matchedRootIds: readonly string[]
+    readonly files: readonly SymbolQueryFile[]
+    readonly failedFiles: readonly string[]
+    readonly skippedFiles: readonly string[]
+}
+
+export interface BuildMatlabSymbolCatalogInput {
+    readonly eligibleKeys: ReadonlySet<string>
+    readonly failedFiles: readonly string[]
+    readonly skippedFiles: readonly string[]
+    readonly fileInfoIndex: FileInfoIndex
+}
+
+export interface ExecuteSymbolCatalogQueryOptions {
+    readonly limitations?: ReadonlySet<SymbolQueryLimitation>
+    readonly scopeKind: SymbolQueryScopeKind
+    readonly view: SymbolQueryView
+    readonly selector: SymbolSelector
+    readonly includeKinds?: readonly SymbolKind[]
+    readonly excludeKinds?: readonly SymbolKind[]
+    readonly depth: number
+    /** When set (e.g. file-scoped logical class query), only declarations physically in this canonical key may match as roots. */
+    readonly rootFileKey?: string
+}
+
+interface InternalCatalogRecord {
+    id: string
+    readonly canonicalKey: string
+    readonly source: SymbolSourceRecord
+    readonly dirKey: string | null
+    readonly pathContext: MatlabPathContext
+    readonly name: string
+    readonly overloadIndex?: number
+    readonly kind: SymbolKind
+    readonly namePathSegments: readonly SymbolPathSegment[]
+    readonly namePath: string
+    readonly structuredQualifiedSegments?: StructuredQualifiedSegments
+    readonly qualifiedName?: string
+    readonly containerName: string
+    readonly range: Range
+    readonly selectionRange: Range
+    role: SymbolDeclarationRole
+    readonly isPrivateFolder: boolean
+    lexicalParentId?: string
+    readonly allLexicalChildIds: string[]
+    allLogicalMemberIds?: string[]
+    implementationId?: string
+}
+
+interface BfsQueueEntry {
+    readonly id: string
+    readonly remainingDepth: number
+}
+
+function compareStrings (a: string, b: string): number {
+    if (a < b) {
+        return -1
+    }
+    if (a > b) {
+        return 1
+    }
+    return 0
+}
+
+function normalizeDirKey (dirPath: string): string {
+    return process.platform === 'win32' ? dirPath.toLowerCase() : dirPath
+}
+
+function compareRecords (a: InternalCatalogRecord, b: InternalCatalogRecord): number {
+    if (a.source.uri !== b.source.uri) {
+        return compareStrings(a.source.uri, b.source.uri)
+    }
+    if (a.range.start.line !== b.range.start.line) {
+        return a.range.start.line - b.range.start.line
+    }
+    if (a.range.start.character !== b.range.start.character) {
+        return a.range.start.character - b.range.start.character
+    }
+    if (a.namePath !== b.namePath) {
+        return compareStrings(a.namePath, b.namePath)
+    }
+    return a.kind - b.kind
+}
+
+function isAnchoredMode (mode: SymbolMatchMode): boolean {
+    return mode === 'exact' || mode === 'anchoredSubstring'
+}
+
+function isSubstringMode (mode: SymbolMatchMode): boolean {
+    return mode === 'substring' || mode === 'anchoredSubstring'
+}
+
+function segmentMatches (
+    pattern: SymbolPathSegment,
+    candidate: SymbolPathSegment,
+    substring: boolean
+): boolean {
+    if (substring) {
+        if (!candidate.name.includes(pattern.name)) {
+            return false
+        }
+    } else if (candidate.name !== pattern.name) {
+        return false
+    }
+    if (pattern.overloadIndex != null && pattern.overloadIndex !== candidate.overloadIndex) {
+        return false
+    }
+    return true
+}
+
+function matchesNamePathSelector (
+    segments: readonly SymbolPathSegment[],
+    patternSegments: readonly SymbolPathSegment[],
+    matchMode: SymbolMatchMode
+): boolean {
+    if (patternSegments.length === 0 || segments.length < patternSegments.length) {
+        return false
+    }
+    const anchored = isAnchoredMode(matchMode)
+    if (anchored && segments.length !== patternSegments.length) {
+        return false
+    }
+    const substring = isSubstringMode(matchMode)
+    const offset = segments.length - patternSegments.length
+    for (let i = 0; i < patternSegments.length; i++) {
+        const useSub = substring && i === patternSegments.length - 1
+        if (!segmentMatches(patternSegments[i], segments[offset + i], useSub)) {
+            return false
+        }
+    }
+    return true
+}
+
+function matchesDotComponents (
+    dotQuery: string,
+    dotOverloadIndex: number | undefined,
+    dotComponents: readonly SymbolPathSegment[],
+    anchored: boolean,
+    substring: boolean
+): boolean {
+    if (dotComponents.length === 0 || dotQuery.length === 0) {
+        return false
+    }
+    const lastComp = dotComponents[dotComponents.length - 1]
+    if (dotOverloadIndex != null && dotOverloadIndex !== lastComp.overloadIndex) {
+        return false
+    }
+
+    const numComps = dotComponents.length
+    const startLimit = anchored ? 1 : numComps
+
+    for (let start = 0; start < startLimit; start++) {
+        if (!substring) {
+            const candidate = dotComponents.slice(start).map(c => c.name).join('.')
+            if (dotQuery === candidate) {
+                return true
+            }
+        } else if (start === numComps - 1) {
+            if (lastComp.name.includes(dotQuery)) {
+                return true
+            }
+        } else {
+            const prefix = `${dotComponents.slice(start, numComps - 1).map(c => c.name).join('.')}.`
+            if (dotQuery.startsWith(prefix)) {
+                const remainder = dotQuery.slice(prefix.length)
+                if (remainder.length > 0 && lastComp.name.includes(remainder)) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+function matchesQualifiedSelector (
+    structured: StructuredQualifiedSegments | undefined,
+    selector: Extract<SymbolSelector, { kind: 'qualifiedName' }>
+): boolean {
+    if (structured == null) {
+        return false
+    }
+    const anchored = isAnchoredMode(selector.matchMode)
+    const substring = isSubstringMode(selector.matchMode)
+    const localSegments = selector.localSegments ?? []
+
+    if (localSegments.length === 0) {
+        if (structured.slashComponents.length !== 0) {
+            return false
+        }
+        return matchesDotComponents(
+            selector.qualifiedPath,
+            selector.overloadIndex,
+            structured.dotComponents,
+            anchored,
+            substring
+        )
+    }
+
+    // Strict `/` boundary: qualified selector with localSegments matches only symbols with matching slashComponents.
+    if (structured.slashComponents.length !== localSegments.length) {
+        return false
+    }
+
+    for (let i = 0; i < localSegments.length; i++) {
+        const useSub = substring && i === localSegments.length - 1
+        if (!segmentMatches(localSegments[i], structured.slashComponents[i], useSub)) {
+            return false
+        }
+    }
+
+    return matchesDotComponents(
+        selector.qualifiedPath,
+        selector.overloadIndex,
+        structured.dotComponents,
+        anchored,
+        false
+    )
+}
+
+/** Apply the same structured selector to catalog records and physical declarations. */
+export function matchesNamedSelector (
+    rec: Pick<InternalCatalogRecord, 'namePathSegments' | 'structuredQualifiedSegments' | 'isPrivateFolder'>,
+    selector: Exclude<SymbolSelector, { kind: 'all' }>
+): boolean {
+    switch (selector.kind) {
+        case 'namePath':
+            return matchesNamePathSelector(rec.namePathSegments, selector.segments, selector.matchMode)
+        case 'qualifiedName': {
+            if (matchesQualifiedSelector(rec.structuredQualifiedSegments, selector)) {
+                return true
+            }
+            // Bare opaque dotted names (e.g. `get.Prop`) inside `private/` classes have no
+            // qualifiedSegments, so allow unanchored single-component matching against leaf name only.
+            if (
+                rec.structuredQualifiedSegments == null &&
+                rec.isPrivateFolder &&
+                !isAnchoredMode(selector.matchMode) &&
+                (selector.localSegments == null || selector.localSegments.length === 0) &&
+                rec.namePathSegments.length > 0
+            ) {
+                const leafSeg = rec.namePathSegments[rec.namePathSegments.length - 1]
+                const patternSeg: SymbolPathSegment = selector.overloadIndex != null
+                    ? { name: selector.qualifiedPath, overloadIndex: selector.overloadIndex }
+                    : { name: selector.qualifiedPath }
+                return segmentMatches(patternSeg, leafSeg, isSubstringMode(selector.matchMode))
+            }
+            return false
+        }
+    }
+}
+
+/**
+ * Computed, snapshot-scoped MATLAB symbol catalog built over `FileInfoIndex` and
+ * `MatlabSymbolTree`. Owns MATLAB qualification, logical `@Class` ownership,
+ * prototype-to-implementation linking, exact selector matching, and file diagnostics.
+ */
+export default class MatlabSymbolCatalog {
+    private readonly records: readonly InternalCatalogRecord[]
+    private readonly recordById: ReadonlyMap<string, InternalCatalogRecord>
+    private readonly failedFiles: readonly string[]
+    private readonly skippedFiles: readonly string[]
+
+    private constructor (
+        records: readonly InternalCatalogRecord[],
+        recordById: ReadonlyMap<string, InternalCatalogRecord>,
+        failedFiles: readonly string[],
+        skippedFiles: readonly string[]
+    ) {
+        this.records = records
+        this.recordById = recordById
+        this.failedFiles = failedFiles
+        this.skippedFiles = skippedFiles
+    }
+
+    static build (input: BuildMatlabSymbolCatalogInput): MatlabSymbolCatalog {
+        const failed = new Map(input.failedFiles.map(uri => [canonicalFileKey(uri), toCanonicalFileUri(uri)]))
+        const skipped = new Map(input.skippedFiles.map(uri => [canonicalFileKey(uri), toCanonicalFileUri(uri)]))
+        const rawRecords: InternalCatalogRecord[] = []
+        const parentRecordByChild = new Map<InternalCatalogRecord, InternalCatalogRecord>()
+
+        const sortedKeys = Array.from(input.eligibleKeys).sort(compareStrings)
+        for (const key of sortedKeys) {
+            // Workspace diagnostics account for open edits newer than the last indexed version.
+            if (failed.has(key) || skipped.has(key)) {
+                continue
+            }
+            const entry = input.fileInfoIndex.getEntryByCanonicalKey(key)
+            if (entry == null || !matchesIndexedFile(entry, key)) {
+                failed.set(key, toCanonicalFileUri(key.slice('file:'.length)))
+                continue
+            }
+            if (entry.status === 'skippedSizeLimit') {
+                skipped.set(key, entry.uri)
+                continue
+            }
+            const codeInfo = entry.codeInfo
+            const sourceRecord = buildCommittedSource(entry, key)
+            if (sourceRecord == null || codeInfo == null) {
+                failed.set(key, entry.uri)
+                continue
+            }
+
+            const committedText = entry.normalizedSourceText
+            const classdef = codeInfo.globalScopeInfo.classScope?.classdefInfo
+            const needsSourceIndex =
+                classdef != null &&
+                classdef.eventsBlocks.length > 0 &&
+                committedText != null &&
+                committedText.length > 0
+            const sourceIndex = needsSourceIndex && committedText != null
+                ? new SourceIndex(committedText)
+                : null
+
+            const tree = buildPhysicalFileSymbolTree(codeInfo, sourceIndex)
+            const ctx = parseMatlabPathContext(sourceRecord.uri)
+            const fsPath = tryGetNormalizedFsPath(sourceRecord.uri)
+            const dirKey = fsPath != null ? normalizeDirKey(dirnameNormalizedPath(fsPath)) : null
+
+            const visit = (
+                node: PhysicalSymbolNode,
+                ancestors: readonly PhysicalSymbolNode[],
+                parentRecord: InternalCatalogRecord | undefined
+            ): void => {
+                const chain = [...ancestors, node]
+                const namePathSegments = chain.map(nodeToSegment)
+                const namePath = formatNamePathSegments(namePathSegments)
+                const structuredQualifiedSegments = computeQualifiedSegmentsFromChain(ctx, chain)
+                const qualifiedName = structuredQualifiedSegments != null
+                    ? formatQualifiedSegments(structuredQualifiedSegments)
+                    : undefined
+                const containerName = computeContainerNameFromChain(ctx, chain)
+
+                const record: InternalCatalogRecord = {
+                    id: '',
+                    canonicalKey: entry.canonicalKey,
+                    source: sourceRecord,
+                    dirKey,
+                    pathContext: ctx,
+                    name: node.symbol.name,
+                    ...(node.overloadIndex != null ? { overloadIndex: node.overloadIndex } : {}),
+                    kind: node.symbol.kind,
+                    namePathSegments,
+                    namePath,
+                    ...(structuredQualifiedSegments != null ? { structuredQualifiedSegments } : {}),
+                    ...(qualifiedName != null ? { qualifiedName } : {}),
+                    containerName,
+                    range: node.symbol.range,
+                    selectionRange: node.symbol.selectionRange,
+                    role: node.isPrototype ? 'prototype' : 'definition',
+                    isPrivateFolder: ctx.isPrivate,
+                    allLexicalChildIds: []
+                }
+                rawRecords.push(record)
+                if (parentRecord != null) {
+                    parentRecordByChild.set(record, parentRecord)
+                }
+
+                for (const child of node.children) {
+                    visit(child, chain, record)
+                }
+            }
+
+            for (const root of tree) {
+                visit(root, [], undefined)
+            }
+        }
+
+        // Assign deterministic response-local IDs in canonical sorted order.
+        rawRecords.sort(compareRecords)
+        const recordById = new Map<string, InternalCatalogRecord>()
+        for (let i = 0; i < rawRecords.length; i++) {
+            rawRecords[i].id = `s${i}`
+            recordById.set(rawRecords[i].id, rawRecords[i])
+        }
+
+        // Wire lexical parent/child links using assigned IDs.
+        for (const rec of rawRecords) {
+            const parentRec = parentRecordByChild.get(rec)
+            if (parentRec != null) {
+                rec.lexicalParentId = parentRec.id
+                parentRec.allLexicalChildIds.push(rec.id)
+            }
+        }
+
+        // Wire logical class ownership and prototype -> implementation links strictly within eligible files.
+        const atClassClassdefsByDir = new Map<string, InternalCatalogRecord>()
+        const allClassdefs: InternalCatalogRecord[] = []
+        for (const rec of rawRecords) {
+            if (rec.kind === SymbolKind.Class && rec.lexicalParentId == null) {
+                allClassdefs.push(rec)
+                if (
+                    !rec.isPrivateFolder &&
+                    rec.pathContext.isClassdefFile &&
+                    rec.pathContext.classFolder === rec.name &&
+                    rec.dirKey != null &&
+                    !atClassClassdefsByDir.has(rec.dirKey)
+                ) {
+                    atClassClassdefsByDir.set(rec.dirKey, rec)
+                }
+            }
+        }
+
+        // External concrete `@Class/method.m` implementations (strictly case-sensitive name === fileStem).
+        const externalImplsByClassId = new Map<string, InternalCatalogRecord[]>()
+        for (const rec of rawRecords) {
+            if (
+                rec.lexicalParentId == null &&
+                !rec.isPrivateFolder &&
+                rec.pathContext.classFolder != null &&
+                !rec.pathContext.isClassdefFile &&
+                rec.name === rec.pathContext.fileStem &&
+                CALLABLE_KINDS.has(rec.kind)
+            ) {
+                rec.role = 'implementation'
+                if (rec.dirKey != null) {
+                    const ownerClass = atClassClassdefsByDir.get(rec.dirKey)
+                    if (ownerClass != null) {
+                        let impls = externalImplsByClassId.get(ownerClass.id)
+                        if (impls == null) {
+                            impls = []
+                            externalImplsByClassId.set(ownerClass.id, impls)
+                        }
+                        impls.push(rec)
+
+                        // Link to exact case-sensitive prototype declaration in the same `@Class` classdef, if present.
+                        for (const inlineId of ownerClass.allLexicalChildIds) {
+                            const inlineRec = recordById.get(inlineId)
+                            if (
+                                inlineRec != null &&
+                                inlineRec.role === 'prototype' &&
+                                inlineRec.name === rec.name &&
+                                inlineRec.implementationId == null
+                            ) {
+                                inlineRec.implementationId = rec.id
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Assemble deterministic `allLogicalMemberIds` on every classdef (inline non-superseded + sorted external impls).
+        for (const cls of allClassdefs) {
+            const logicalMembers: string[] = []
+            for (const inlineId of cls.allLexicalChildIds) {
+                const inlineRec = recordById.get(inlineId)
+                if (inlineRec == null) {
+                    continue
+                }
+                if (inlineRec.role === 'prototype' && inlineRec.implementationId != null) {
+                    continue
+                }
+                logicalMembers.push(inlineId)
+            }
+            const extImpls = externalImplsByClassId.get(cls.id)
+            if (extImpls != null) {
+                extImpls.sort(compareRecords)
+                for (const impl of extImpls) {
+                    logicalMembers.push(impl.id)
+                }
+            }
+            cls.allLogicalMemberIds = logicalMembers
+        }
+
+        return new MatlabSymbolCatalog(
+            rawRecords,
+            recordById,
+            Array.from(failed.values()).sort(compareStrings),
+            Array.from(skipped.values()).sort(compareStrings)
+        )
+    }
+
+    query (options: ExecuteSymbolCatalogQueryOptions): AnalyzedSymbolQueryResult {
+        const includeSet = options.includeKinds != null ? new Set<SymbolKind>(options.includeKinds) : null
+        const excludeSet = options.excludeKinds != null ? new Set<SymbolKind>(options.excludeKinds) : null
+        const depth = Math.max(0, options.depth)
+
+        const matchedRootIds: string[] = []
+        for (const rec of this.records) {
+            if (options.rootFileKey != null && rec.canonicalKey !== options.rootFileKey) {
+                continue
+            }
+            if (
+                options.view === 'logical' &&
+                options.rootFileKey == null &&
+                rec.role === 'prototype' &&
+                rec.implementationId != null
+            ) {
+                continue
+            }
+            if (excludeSet?.has(rec.kind) === true) {
+                continue
+            }
+            if (includeSet != null && !includeSet.has(rec.kind)) {
+                continue
+            }
+            const matches = options.selector.kind === 'all'
+                ? options.selector.topLevelOnly !== true || rec.lexicalParentId == null
+                : matchesNamedSelector(rec, options.selector)
+            if (!matches) {
+                continue
+            }
+            matchedRootIds.push(rec.id)
+        }
+
+        // Expand matched roots up to `depth` hops along the single view-selected child relation via multi-source BFS.
+        const maxRemainingDepth = new Map<string, number>()
+        const bfsQueue: BfsQueueEntry[] = []
+        for (const rootId of matchedRootIds) {
+            if (this.recordById.has(rootId) && !maxRemainingDepth.has(rootId)) {
+                maxRemainingDepth.set(rootId, depth)
+                bfsQueue.push({ id: rootId, remainingDepth: depth })
+            }
+        }
+        for (let qIdx = 0; qIdx < bfsQueue.length; qIdx++) {
+            const { id, remainingDepth } = bfsQueue[qIdx]
+            if (remainingDepth <= 0) {
+                continue
+            }
+            const rec = this.recordById.get(id)
+            if (rec == null) {
+                continue
+            }
+            const nextDepth = remainingDepth - 1
+            for (const childId of this.selectedChildIds(rec, options.view)) {
+                if (!maxRemainingDepth.has(childId) && this.recordById.has(childId)) {
+                    maxRemainingDepth.set(childId, nextDepth)
+                    bfsQueue.push({ id: childId, remainingDepth: nextDepth })
+                }
+            }
+        }
+
+        const emittedFiles: Array<{ revision: SymbolSourceRecord, symbols: CatalogSymbolRecord[] }> = []
+        const groupIndexByKey = new Map<string, number>()
+
+        for (const rec of this.records) {
+            const remDepth = maxRemainingDepth.get(rec.id)
+            if (remDepth === undefined) {
+                continue
+            }
+            let groupIndex = groupIndexByKey.get(rec.canonicalKey)
+            if (groupIndex === undefined) {
+                groupIndex = emittedFiles.length
+                groupIndexByKey.set(rec.canonicalKey, groupIndex)
+                emittedFiles.push({ revision: rec.source, symbols: [] })
+            }
+            emittedFiles[groupIndex].symbols.push({
+                id: rec.id,
+                name: rec.name,
+                ...(rec.overloadIndex != null ? { overloadIndex: rec.overloadIndex } : {}),
+                kind: rec.kind,
+                namePath: rec.namePath,
+                ...(rec.qualifiedName != null ? { qualifiedName: rec.qualifiedName } : {}),
+                containerName: rec.containerName,
+                range: rec.range,
+                selectionRange: rec.selectionRange,
+                ...(remDepth > 0 ? { childIds: [...this.selectedChildIds(rec, options.view)] } : {})
+            })
+        }
+
+        return {
+            outcome: 'analyzed',
+            limitations: Array.from(options.limitations ?? []),
+            scopeKind: options.scopeKind,
+            view: options.view,
+            matchedRootIds,
+            files: emittedFiles,
+            failedFiles: [...this.failedFiles],
+            skippedFiles: [...this.skippedFiles]
+        }
+    }
+
+    /**
+     * Case-insensitive substring search backing standard LSP `workspace/symbol` (e.g. VS Code Ctrl+T).
+     */
+    queryForStandardWorkspaceSymbol (rawQuery: string): SymbolInformation[] {
+        const needle = rawQuery.trim().toLowerCase()
+        const results: SymbolInformation[] = []
+
+        for (const rec of this.records) {
+            if (rec.role === 'prototype' && rec.implementationId != null) {
+                continue
+            }
+            if (needle.length > 0) {
+                const matches =
+                    rec.name.toLowerCase().includes(needle) ||
+                    rec.namePath.toLowerCase().includes(needle) ||
+                    (rec.qualifiedName?.toLowerCase().includes(needle) ?? false)
+                if (!matches) {
+                    continue
+                }
+            }
+            results.push(
+                SymbolInformation.create(
+                    rec.qualifiedName ?? rec.name,
+                    rec.kind,
+                    rec.range,
+                    rec.source.uri,
+                    rec.containerName
+                )
+            )
+        }
+        return results
+    }
+
+    private selectedChildIds (rec: InternalCatalogRecord, view: SymbolQueryView): readonly string[] {
+        return (view === 'logical' && rec.allLogicalMemberIds != null)
+            ? rec.allLogicalMemberIds
+            : rec.allLexicalChildIds
+    }
+}

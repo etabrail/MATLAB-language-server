@@ -8,6 +8,8 @@ interface LintSuppressionArgs {
     id: string
     range: Range
     uri: string
+    version?: number
+    changeGeneration?: number
 }
 
 export const MatlabLSCommands = {
@@ -32,7 +34,7 @@ class ExecuteCommandProvider {
         switch (params.command) {
             case MatlabLSCommands.MLINT_SUPPRESS_ON_LINE:
             case MatlabLSCommands.MLINT_SUPPRESS_IN_FILE:
-                void this.handleLintingSuppression(params, documentManager)
+                await this.handleLintingSuppression(params, documentManager)
         }
     }
 
@@ -41,20 +43,46 @@ class ExecuteCommandProvider {
      *
      * @param params Parameters from the onExecuteCommand request
      * @param documentManager The text document manager
-     * @param connection The language server connection
      */
     private async handleLintingSuppression (params: ExecuteCommandParams, documentManager: TextDocuments<TextDocument>): Promise<void> {
-        const args = params.arguments?.[0] as LintSuppressionArgs
-        const range = args.range
-        const uri = args.uri
-        const doc = documentManager.get(uri)
+        const rawArgs = params.arguments?.[0]
+        if (rawArgs == null || typeof rawArgs !== 'object') {
+            return
+        }
+
+        const args = rawArgs as Partial<LintSuppressionArgs>
+        if (
+            typeof args.uri !== 'string' ||
+            typeof args.id !== 'string' ||
+            args.range == null ||
+            args.range.start == null ||
+            args.range.end == null ||
+            typeof args.range.start.line !== 'number' ||
+            typeof args.range.start.character !== 'number' ||
+            typeof args.range.end.line !== 'number' ||
+            typeof args.range.end.character !== 'number'
+        ) {
+            return
+        }
+
+        const doc = documentManager.get(args.uri)
 
         if (doc == null) {
             return
         }
 
         const shouldSuppressThroughoutFile = params.command === MatlabLSCommands.MLINT_SUPPRESS_IN_FILE
-        void this.lintingSupportProvider.suppressDiagnostic(doc, range, args.id, shouldSuppressThroughoutFile)
+        const expectedVersion = typeof args.version === 'number' ? args.version : undefined
+        const expectedChangeGeneration = typeof args.changeGeneration === 'number' ? args.changeGeneration : undefined
+
+        await this.lintingSupportProvider.suppressDiagnostic(
+            doc,
+            args.range,
+            args.id,
+            shouldSuppressThroughoutFile,
+            expectedVersion,
+            expectedChangeGeneration
+        )
     }
 }
 

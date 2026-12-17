@@ -10,6 +10,7 @@
             "DOM"
         ],
         "strict": true,
+        "skipLibCheck": true,
         "composite": true,
         "esModuleInterop": true
     },

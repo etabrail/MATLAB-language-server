@@ -1,0 +1,2605 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import assert from 'assert'
+import { createHash } from 'crypto'
+import { Position } from 'vscode-languageserver'
+import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
+import { ExternalClassMetadataProvider } from '../../src/indexing/ClassHierarchyIndex'
+import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
+import {
+    describeStructShape,
+    FieldPathEngineDependencies,
+    findFieldPathUsages,
+    StructShapeAnalysis
+} from '../../src/indexing/FieldPathEngine'
+import { canonicalFileKey, toCanonicalFileUri } from '../../src/utils/CanonicalUriUtils'
+
+type RangeTuple = [number, number, number, number]
+type RawFunctionInfo = CodeInfo['globalScope']['functionScopes'][number]
+
+function makeRawFunction (
+    name: string,
+    nameRange: RangeTuple,
+    fnRange: RangeTuple,
+    overrides: Partial<RawFunctionInfo> = {}
+): RawFunctionInfo {
+    return {
+        declarationNameId: { name, range: nameRange },
+        range: fnRange,
+        isPublic: true,
+        isPrototype: false,
+        isConstructor: false,
+        isStaticMethod: false,
+        variableDefinitions: [],
+        variableReferences: [],
+        functionOrUnboundReferences: [],
+        globals: [],
+        nestedScopes: [],
+        inputArgs: [],
+        outputArgs: [],
+        argumentsBlocks: [],
+        ...overrides
+    }
+}
+
+function makeCodeInfo (overrides: Partial<CodeInfo> = {}): CodeInfo {
+    return {
+        package: '',
+        sections: [],
+        classReferences: [],
+        conditionalBlocks: [],
+        hasClassInfo: false,
+        globalScope: {
+            variableDefinitions: [],
+            variableReferences: [],
+            functionOrUnboundReferences: [],
+            globals: [],
+            functionScopes: []
+        },
+        ...overrides
+    }
+}
+
+/**
+ * Helper to find the Position of a substring in source text (targeting a specific occurrence).
+ */
+function findPos (source: string, needle: string, occurrence = 0): Position {
+    let idx = -1
+    let from = 0
+    for (let k = 0; k <= occurrence; k++) {
+        idx = source.indexOf(needle, from)
+        assert.ok(idx >= 0, `Could not find "${needle}" (occurrence ${occurrence}) in source`)
+        from = idx + 1
+    }
+    const before = source.slice(0, idx)
+    const lines = before.split('\n')
+    return Position.create(lines.length - 1, lines[lines.length - 1].length)
+}
+
+/**
+ * Automatically builds minimal CodeInfo for simple function-only MATLAB test fixtures by scanning
+ * `function ...` headers and local variable assignments (mirroring MATLAB's MTree scope boundaries).
+ */
+function autoCodeInfoForFunctions (source: string, pkg = '', extra: Partial<CodeInfo> = {}): CodeInfo {
+    const lines = source.split('\n')
+    const fnStarts: Array<{ line: number, name: string, nameCol: number, inputs: string[], outputs: string[] }> = []
+
+    for (let li = 0; li < lines.length; li++) {
+        const m = /^\s*function\s+(?:(?:\[([^\]]*)\]|([A-Za-z]\w*))\s*=\s*)?([A-Za-z]\w*)(?:\s*\(([^)]*)\))?/.exec(lines[li])
+        if (m != null) {
+            const name = m[3]
+            const nameCol = lines[li].indexOf(name, lines[li].indexOf('function') + 8)
+            const outRaw = m[1] ?? m[2] ?? ''
+            const outputs = outRaw.split(/[\s,]+/).filter(x => /^[A-Za-z]\w*$/.test(x))
+            const inRaw = m[4] ?? ''
+            const inputs = inRaw.split(/[\s,]+/).filter(x => /^[A-Za-z]\w*$/.test(x))
+            fnStarts.push({ line: li, name, nameCol, inputs, outputs })
+        }
+    }
+
+    const functionScopes: RawFunctionInfo[] = []
+    for (let i = 0; i < fnStarts.length; i++) {
+        const cur = fnStarts[i]
+        const endLine = i + 1 < fnStarts.length ? fnStarts[i + 1].line - 1 : lines.length - 1
+        const varDefs: RawFunctionInfo['variableDefinitions'] = []
+        const unboundRefs: RawFunctionInfo['functionOrUnboundReferences'] = []
+
+        for (let li = cur.line + 1; li <= endLine; li++) {
+            const assignMatch = /^\s*([A-Za-z]\w*)\s*=(?!=)/.exec(lines[li])
+            if (assignMatch != null) {
+                const vName = assignMatch[1]
+                const col = lines[li].indexOf(vName)
+                varDefs.push({
+                    name: vName,
+                    range: [li, col, li, col + vName.length],
+                    components: [{ name: vName, range: [li, col, li, col + vName.length] }]
+                })
+            }
+            for (const builtin of ['eval', 'evalc', 'evalin', 'assignin', 'run', 'import']) {
+                const re = new RegExp(`\\b${builtin}\\b`, 'g')
+                let bm = re.exec(lines[li])
+                while (bm != null) {
+                    unboundRefs.push({
+                        name: builtin,
+                        range: [li, bm.index, li, bm.index + builtin.length],
+                        components: [{ name: builtin, range: [li, bm.index, li, bm.index + builtin.length] }]
+                    })
+                    bm = re.exec(lines[li])
+                }
+            }
+        }
+
+        functionScopes.push(makeRawFunction(
+            cur.name,
+            [cur.line, cur.nameCol, cur.line, cur.nameCol + cur.name.length],
+            [cur.line, 0, endLine, lines[endLine].length],
+            {
+                inputArgs: cur.inputs,
+                outputArgs: cur.outputs,
+                variableDefinitions: varDefs,
+                functionOrUnboundReferences: unboundRefs
+            }
+        ))
+    }
+
+    return makeCodeInfo({
+        package: pkg,
+        globalScope: {
+            variableDefinitions: [],
+            variableReferences: [],
+            functionOrUnboundReferences: [],
+            globals: [],
+            functionScopes
+        },
+        ...extra
+    })
+}
+
+function makeWorkspace (options: {
+    pathMap?: Record<string, string>
+    externalMetadata?: Record<string, { name: string, isSealed?: boolean, transitiveSuperclasses?: string[] }>
+} = {}) {
+    const fileInfoIndex = new FileInfoIndex()
+    const eligibleKeys = new Set<string>()
+    const pathMap = options.pathMap ?? {}
+    const workspaceUris = new Set<string>()
+
+    const addFile = (fsPath: string, source: string, pkg = '', customCodeInfo?: CodeInfo): string => {
+        const uri = toCanonicalFileUri(fsPath)
+        const ci = customCodeInfo ?? autoCodeInfoForFunctions(source, pkg)
+        const digest = createHash('sha256').update(source, 'utf8').digest('hex')
+        fileInfoIndex.parseAndStoreCodeInfo(uri, ci, source, digest)
+        const key = canonicalFileKey(uri)
+        eligibleKeys.add(key)
+        workspaceUris.add(key)
+        return uri
+    }
+
+    const pathResolver = {
+        getCacheEpoch: () => 1,
+        resolvePathDetailed: async (expr: string): Promise<PathResolutionResult> => {
+            const target = pathMap[expr]
+            if (target == null) {
+                return { status: 'not_found' }
+            }
+            const uri = toCanonicalFileUri(target)
+            return {
+                status: 'resolved',
+                uri,
+                canonicalKey: canonicalFileKey(uri),
+                fsPath: target
+            }
+        }
+    } as unknown as PathResolver
+
+    const externalMetadataProvider: ExternalClassMetadataProvider = {
+        getMetadata: async (className: string) => {
+            const meta = options.externalMetadata?.[className]
+            if (meta != null) {
+                return {
+                    status: 'ok',
+                    metadata: {
+                        name: meta.name,
+                        isAbstract: false,
+                        isSealed: meta.isSealed ?? false,
+                        restrictsSubclassing: false,
+                        directSuperclasses: [],
+                        transitiveSuperclasses: meta.transitiveSuperclasses ?? [],
+                        abstractMethods: [],
+                        abstractProperties: [],
+                        methods: [],
+                        properties: []
+                    }
+                }
+            }
+            return { status: 'not_found', className }
+        }
+    }
+
+    const deps: FieldPathEngineDependencies = {
+        fileInfoIndex,
+        pathResolver,
+        externalMetadataProvider,
+        pathEpoch: 1,
+        isUriInWorkspace: (uri: string) => workspaceUris.has(canonicalFileKey(uri)),
+        inheritNestedImports: true
+    }
+
+    const tryQuery = async (uri: string, pos: Position) => await findFieldPathUsages({
+        targetUri: uri,
+        position: pos,
+        eligibleKeys,
+        failedFiles: [],
+        skippedFiles: [],
+        workspaceDiscoveryIncomplete: false,
+        missingReleaseEnv: false,
+        deps
+    })
+
+    const tryQueryShape = async (uri: string, pos: Position, maxDepth = 4) => await describeStructShape({
+        targetUri: uri,
+        position: pos,
+        maxDepth,
+        siteMode: 'sampled',
+        eligibleKeys,
+        failedFiles: [],
+        skippedFiles: [],
+        workspaceDiscoveryIncomplete: false,
+        missingReleaseEnv: false,
+        deps
+    })
+
+    const query = async (uri: string, pos: Position) => {
+        const result = await tryQuery(uri, pos)
+        assert.ok(result.outcome === 'analyzed')
+        return result
+    }
+
+    const queryShape = async (uri: string, pos: Position, maxDepth = 4) => {
+        const result = await tryQueryShape(uri, pos, maxDepth)
+        assert.ok(result.outcome === 'analyzed')
+        return result
+    }
+
+    return { addFile, query, queryShape, tryQuery, tryQueryShape, deps, eligibleKeys }
+}
+
+describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
+    it('reports every affected category when a producer makes field presence uncertain', async () => {
+        const ws = makeWorkspace()
+        const source = 'function out = main()\ncfg = struct();\ncfg.value = 3;\ncfg = maybe(cfg);\nout = cfg.value;\nend'
+        const uri = ws.addFile('/repo/main.m', source)
+        const result = await ws.query(uri, findPos(source, 'value', 1))
+
+        assert.strictEqual(result.unresolvedCandidateCount, 1)
+        assert.deepStrictEqual(result.unresolvedCandidates.map(c => c.category), ['producer'])
+        assert.deepStrictEqual(result.coverageCauses, [
+            { kind: 'unresolved_candidates', affects: ['producer', 'reader', 'existence_check'] }
+        ])
+    })
+
+    it('resolves literal and dynamic reads after a long sequence of unrelated writes', async () => {
+        const ws = makeWorkspace()
+        const source = 'function out = main()\ns = struct(\'value\', 1);\nout = s.value;\nend'
+        const uri = ws.addFile('/repo/main.m', source)
+        const writes = Array.from({ length: 5000 }, (_, i) => `cfg.option${i} = ${i};`)
+        ws.addFile('/repo/other.m', [
+            'function out = other(x, key)',
+            'cfg = struct(\'value\', 2, \'other\', x);',
+            ...writes,
+            'a = cfg.value;',
+            'b = cfg.(key);',
+            'out = [a b];',
+            'end'
+        ].join('\n'))
+
+        const result = await ws.query(uri, findPos(source, 'value', 1))
+        assert.deepStrictEqual(result.readers.map(r => r.expression), ['s.value'])
+        assert.deepStrictEqual(result.unresolvedCandidates.map(c => c.expression), ['cfg.(key)'])
+        assert.deepStrictEqual(result.coverageCauses, [{ kind: 'unresolved_candidates', affects: ['reader'] }])
+    })
+
+    it('keeps overlapping unlinked field reads when querying a nested path', async () => {
+        const ws = makeWorkspace()
+        const source = [
+            'function out = main()',
+            'cfg = struct();',
+            'cfg.radio.value = 1;',
+            'out = cfg.radio.value;',
+            'end'
+        ].join('\n')
+        const uri = ws.addFile('/repo/main.m', source)
+        ws.addFile('/repo/other.m', [
+            'function out = other(x, key)',
+            'a = x.misc;',
+            'b = x.(key);',
+            'c = x.value;',
+            'out = x.radio;',
+            'end'
+        ].join('\n'))
+
+        const result = await ws.query(uri, findPos(source, 'value', 1))
+        assert.deepStrictEqual(result.readers.map(r => r.expression), ['cfg.radio.value'])
+        assert.deepStrictEqual(result.unresolvedCandidates.map(c => c.expression), ['x.(key)', 'x.value', 'x.radio'])
+        assert.deepStrictEqual(result.coverageCauses, [{ kind: 'unresolved_candidates', affects: ['reader'] }])
+    })
+
+    it('distinguishes possible consumers and producers on either side of an unresolved call', async () => {
+        const ws = makeWorkspace()
+        const source = [
+            'function out = main()',
+            'cfg = struct(\'value\', 1);',
+            'cfg = externalIdentity(cfg);',
+            'out = cfg;',
+            'end'
+        ].join('\n')
+        const uri = ws.addFile('/repo/main.m', source)
+        const other = ws.addFile('/repo/other.m', [
+            'function y = other(x)',
+            'fixed = struct(\'value\', 3);',
+            'a = fixed.value;',
+            't = struct(\'sub\', x);',
+            'b = t.sub.value;',
+            'c = isfield(x, \'value\');',
+            'x.value = 2;',
+            'y = x;',
+            'end'
+        ].join('\n'))
+
+        const input = await ws.queryShape(uri, findPos(source, 'cfg', 0))
+        assert.deepStrictEqual(input.coverageCauses, [{ kind: 'unresolved_candidates', affects: ['consumed'] }])
+        assert.deepStrictEqual(input.unresolvedCandidates.filter(c => c.uri === other).map(c => [c.category, c.expression]), [
+            ['reader', 't.sub.value'],
+            ['existence_check', 'isfield(x, \'value\')']
+        ])
+
+        const output = await ws.queryShape(uri, findPos(source, 'cfg', 3))
+        assert.deepStrictEqual(output.coverageCauses, [{ kind: 'unresolved_candidates', affects: ['produced'] }])
+        assert.deepStrictEqual(output.unresolvedCandidates.filter(c => c.uri === other).map(c => [c.category, c.expression]), [
+            ['producer', 'x.value = 2']
+        ])
+    })
+
+    it('attributes a misdirected lookup to the requested file in both field queries', async () => {
+        const ws = makeWorkspace()
+        const text = 'function cfg = config()\ncfg = struct();\ncfg.value = 1;\nend'
+        const uri = ws.addFile('/repo/config.m', text)
+        const otherKey = canonicalFileKey(ws.addFile('/repo/other.m', 'function other()\nend'))
+        const entry = ws.deps.fileInfoIndex.getEntryByCanonicalKey(canonicalFileKey(uri))!
+        for (const status of ['ok', 'skippedSizeLimit'] as const) {
+            ws.deps.fileInfoIndex.getEntryByCanonicalKey = key => key === otherKey ? { ...entry, status } : entry
+            const usages = await ws.query(uri, findPos(text, 'value'))
+            const shape = await ws.queryShape(uri, findPos(text, 'cfg'))
+            for (const result of [usages, shape]) {
+                assert.deepStrictEqual(result.failedFiles.map(path => canonicalFileKey(path)), [otherKey])
+                assert.deepStrictEqual(result.skippedFiles, [])
+                assert.ok(result.coverageCauses.some(cause => cause.kind === 'failed_files'))
+            }
+        }
+    })
+
+    it('resolves clean cross-file CFO producer/reader/existenceChecks as complete while isolating disjoint meta.channel', async () => {
+        const cfgSrc = [
+            'function cfg = iqScenarioConfig()',
+            'cfg = struct();',
+            'cfg.channel = struct();',
+            'cfg.channel.cfoMaxCyclesPerSample = 0.025;',
+            'end'
+        ].join('\n')
+        const genSrc = [
+            'function [y, meta] = generateGroupBatch(cfg)',
+            'if ~isfield(cfg.channel, \'cfoMaxCyclesPerSample\')',
+            '    fail(\'missing cfo\');',
+            'end',
+            'cfoMax = cfg.channel.cfoMaxCyclesPerSample;',
+            'meta = struct();',
+            'meta.channel = struct(\'cfoMaxCyclesPerSample\', 99);',
+            'y = cfoMax + meta.channel.cfoMaxCyclesPerSample;',
+            'end',
+            'function fail(msg)',
+            'error(\'aa:Err\', msg);',
+            'end'
+        ].join('\n')
+        const callerSrc = [
+            'function runIt()',
+            'cfg = iqScenarioConfig();',
+            '[~, ~] = aa.generateGroupBatch(cfg);',
+            'end'
+        ].join('\n')
+
+        const ws = makeWorkspace({
+            pathMap: {
+                iqScenarioConfig: '/repo/config/iqScenarioConfig.m',
+                'aa.generateGroupBatch': '/repo/src/+aa/generateGroupBatch.m'
+            }
+        })
+        const cfgUri = ws.addFile('/repo/config/iqScenarioConfig.m', cfgSrc)
+        const genUri = ws.addFile('/repo/src/+aa/generateGroupBatch.m', genSrc, 'aa')
+        ws.addFile('/repo/runIt.m', callerSrc)
+
+        const res = await ws.query(genUri, findPos(genSrc, 'cfoMaxCyclesPerSample', 1))
+        assert.deepStrictEqual(res.coverageCauses, [])
+        assert.strictEqual(res.unresolvedCandidateCount, 0)
+
+        // Single producer from iqScenarioConfig.m (disjoint meta.channel is NOT included!)
+        assert.strictEqual(res.producers.length, 1)
+        assert.strictEqual(res.producers[0].uri, cfgUri)
+        assert.strictEqual(res.producers[0].range.start.line, 3)
+
+        // Single reader at line 4 (disjoint meta.channel read at line 7 is NOT included!)
+        assert.strictEqual(res.readers.length, 1)
+        assert.strictEqual(res.readers[0].uri, genUri)
+        assert.strictEqual(res.readers[0].range.start.line, 4)
+
+        // Single existence check at line 1
+        assert.strictEqual(res.existenceChecks.length, 1)
+        assert.strictEqual(res.existenceChecks[0].range.start.line, 1)
+    })
+
+    it('isolates value-copy mutations (cfgNoGuard = cfg) and linear intermediate versions (x = s; s.b = 2; y = s)', async () => {
+        const src = [
+            'function testCopies()',
+            'cfg = struct();',
+            'cfg.waveform.guardSymbols = 16;',
+            'v1 = cfg.waveform.guardSymbols;',
+            'cfgNoGuard = cfg;',
+            'cfgNoGuard.waveform.guardSymbols = 0;',
+            'v2 = cfgNoGuard.waveform.guardSymbols;',
+            'end'
+        ].join('\n')
+        const linearSrc = [
+            'function testLinear()',
+            's = struct();',
+            's.a = 1;',
+            'x = s;',
+            'r1 = x.a;',
+            's.b = 2;',
+            'y = s;',
+            'r2 = y.a;',
+            'end'
+        ].join('\n')
+
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/testCopies.m', src)
+        const linUri = ws.addFile('/repo/testLinear.m', linearSrc)
+
+        // Querying v1 = cfg.waveform.guardSymbols must NOT include cfgNoGuard write (line 5) as producer
+        // and must NOT include v2 = cfgNoGuard.waveform.guardSymbols (line 6) as reader!
+        const rCfg = await ws.query(uri, findPos(src, 'guardSymbols', 1))
+        assert.deepStrictEqual(rCfg.coverageCauses, [])
+        assert.deepStrictEqual(rCfg.producers.map(p => p.range.start.line), [2])
+        assert.deepStrictEqual(rCfg.readers.map(r => r.range.start.line), [3])
+
+        // Querying v2 = cfgNoGuard.waveform.guardSymbols sees ONLY line 5 as producer and line 6 as reader
+        const rNoGuard = await ws.query(uri, findPos(src, 'guardSymbols', 3))
+        assert.deepStrictEqual(rNoGuard.coverageCauses, [])
+        assert.deepStrictEqual(rNoGuard.producers.map(p => p.range.start.line), [5])
+        assert.deepStrictEqual(rNoGuard.readers.map(r => r.range.start.line), [6])
+
+        // Linear intermediate version counterexample: querying `s` after `s.b = 2` (at `y = s` / `y.a`)
+        // must NOT pull earlier `x = s` reads into `y`'s version-preserving slice!
+        // Note: querying `y.a` is a leaf query (s.b is disjoint from `a`), whereas querying intermediate `s.b` vs `s` stops at overlapping `s.b = 2`.
+        const rY = await ws.query(linUri, findPos(linearSrc, 'b', 0))
+        assert.deepStrictEqual(rY.coverageCauses, [])
+        assert.deepStrictEqual(rY.producers.map(p => p.range.start.line), [5])
+        assert.strictEqual(rY.readers.some(r => r.range.start.line === 4), false)
+    })
+
+    it('enforces prefix overwrite kill (TestGroupGenerator.m:122-130) and subvalue prefix drop (follower = cfg.jammer.follower)', async () => {
+        const genSrc = [
+            'function out = generateGroupBatch(cfg)',
+            'out = 0;',
+            'if isfield(cfg.jammer, \'follower\')',
+            '    follower = cfg.jammer.follower;',
+            '    if isfield(follower, \'onsetDelaySymbols\')',
+            '        out = follower.onsetDelaySymbols;',
+            '    end',
+            'end',
+            'end'
+        ].join('\n')
+        const testSrc = [
+            'function testFollower()',
+            'cfg = struct();',
+            'cfg.jammer = struct(\'type\', "nb");',
+            'cfg.jammer.follower = struct(\'onsetDelaySymbols\', [10 30]);',
+            'a = generateGroupBatch(cfg);',
+            'cfg.jammer = struct(\'type\', "full");',
+            'b = generateGroupBatch(cfg);',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace({
+            pathMap: { generateGroupBatch: '/repo/generateGroupBatch.m' }
+        })
+        const genUri = ws.addFile('/repo/generateGroupBatch.m', genSrc)
+        const testUri = ws.addFile('/repo/testFollower.m', testSrc)
+
+        // Querying follower.onsetDelaySymbols traces back across prefix drop to testFollower line 3!
+        const res = await ws.query(genUri, findPos(genSrc, 'onsetDelaySymbols', 1))
+        assert.deepStrictEqual(res.coverageCauses, [])
+        assert.strictEqual(res.producers.length, 1)
+        assert.strictEqual(res.producers[0].uri, testUri)
+        assert.strictEqual(res.producers[0].range.start.line, 3)
+
+        // Querying cfg.jammer.follower directly AFTER the overwrite at line 5:
+        const test2Src = [
+            'function testOverwriteKill()',
+            'cfg = struct();',
+            'cfg.jammer.follower = struct(\'onsetDelaySymbols\', 10);',
+            'cfg.jammer = struct(\'type\', "full");',
+            'v = cfg.jammer.follower;',
+            'end'
+        ].join('\n')
+        const ws2 = makeWorkspace()
+        const u2 = ws2.addFile('/repo/testOverwriteKill.m', test2Src)
+        const resKill = await ws2.query(u2, findPos(test2Src, 'follower', 1))
+        // Overwriting cfg.jammer at line 3 KILLED line 2!
+        assert.strictEqual(resKill.producers.some(p => p.range.start.line === 2), false)
+    })
+
+    it('isolates validateModel return replacement via shared persistent init group without leaking input writes', async () => {
+        const modelSrc = [
+            'function model = iqScenarioModel()',
+            'model = struct();',
+            'model.name = "aa.iq.scenario-model";',
+            'model.version = "2.0.0";',
+            'end'
+        ].join('\n')
+        const valSrc = [
+            'function model = validateModel(model)',
+            'persistent expected expectedNames',
+            'if isempty(expected)',
+            '    expected = iqScenarioModel();',
+            '    expectedNames = fieldnames(expected);',
+            'end',
+            'if isstring(model.name)',
+            '    model = expected;',
+            '    return',
+            'end',
+            'model = expected;',
+            'end'
+        ].join('\n')
+        const callerSrc = [
+            'function useValidated()',
+            'inputModel = struct();',
+            'inputModel.name = "untrusted";',
+            'validated = validateModel(inputModel);',
+            'n = validated.name;',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace({
+            pathMap: {
+                iqScenarioModel: '/repo/iqScenarioModel.m',
+                validateModel: '/repo/validateModel.m'
+            }
+        })
+        const modelUri = ws.addFile('/repo/iqScenarioModel.m', modelSrc)
+        ws.addFile('/repo/validateModel.m', valSrc)
+        const callerUri = ws.addFile('/repo/useValidated.m', callerSrc)
+
+        const res = await ws.query(callerUri, findPos(callerSrc, 'name', 1))
+        // Producer of validated.name MUST be iqScenarioModel.m line 2 ONLY — NOT inputModel.name!
+        assert.strictEqual(res.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        assert.strictEqual(res.producers.length, 1)
+        assert.strictEqual(res.producers[0].uri, modelUri)
+        assert.strictEqual(res.producers[0].range.start.line, 2)
+        // existenceChecks is partial because validateModel calls fieldnames(expected)
+        assert.strictEqual(res.coverageCauses.some(cause => cause.affects.includes('existence_check')), true)
+    })
+
+    it('distinguishes match roles for usages and conditional reads for shapes at one helper call', async () => {
+        const ws = makeWorkspace()
+        const src = [
+            'function cfg = demo(flag)',
+            'cfg = struct(\'value\', struct(\'part\', 1));',
+            'y = readKey(cfg, \'value\', flag);',
+            'end',
+            'function y = readKey(s, key, flag)',
+            'y = s.(key);',
+            'if flag',
+            '    y = s.(key);',
+            'end',
+            'z = s.value.part;',
+            'end'
+        ].join('\n')
+        const uri = ws.addFile('/repo/demo.m', src)
+
+        const usage = await ws.query(uri, findPos(src, 'value', 1))
+        const reads = usage.readers.filter(site => site.syntaxKind === 'helper_read')
+        assert.deepStrictEqual(reads.map(site => [site.matchRole, site.conditional]), [
+            ['exact', false],
+            ['descendant_access', false]
+        ])
+
+        const shape = await ws.queryShape(uri, findPos(src, 'cfg', 0))
+        const sites = shape.fields.value.readers
+        assert.deepStrictEqual(sites.map(site => site.conditional), [false, true])
+        assert.deepStrictEqual(sites.map(site => site.range), reads.map(site => site.range))
+    })
+
+    it('specializes 1-level literal-key helpers (getField & copyConfiguredKnobs -> copyKnobs)', async () => {
+        const jammerSrc = [
+            'function y = generateJammerBatch(jammerCfg)',
+            'ov = getField(jammerCfg, \'overlapFraction\', 0.5);',
+            'y = ov;',
+            'end',
+            'function value = getField(source, fieldName, defaultValue)',
+            'if isfield(source, fieldName)',
+            '    value = source.(fieldName);',
+            'else',
+            '    value = defaultValue;',
+            'end',
+            'end'
+        ].join('\n')
+        const normSrc = [
+            'function jammer = normalizeSpec(cfg)',
+            'jammer = struct(\'type\', "nb");',
+            'jammer = copyConfiguredKnobs(jammer, cfg.jammer, \'tone\');',
+            'end',
+            'function dst = copyConfiguredKnobs(dst, cfgJammer, fieldName)',
+            'if isfield(cfgJammer, fieldName)',
+            '    src = cfgJammer.(fieldName);',
+            '    dst = copyKnobs(dst, src);',
+            'end',
+            'end',
+            'function dst = copyKnobs(dst, src)',
+            'fn = fieldnames(src);',
+            'for fi = 1:numel(fn)',
+            '    dst.(fn{fi}) = src.(fn{fi});',
+            'end',
+            'end'
+        ].join('\n')
+        const mainSrc = [
+            'function main()',
+            'cfg = struct();',
+            'cfg.jammer.tone = struct(\'overlapFraction\', 0.25);',
+            'j = normalizeSpec(cfg);',
+            'y = generateJammerBatch(cfg.jammer.tone);',
+            'end'
+        ].join('\n')
+
+        const ws = makeWorkspace({
+            pathMap: {
+                generateJammerBatch: '/repo/generateJammerBatch.m',
+                normalizeSpec: '/repo/normalizeSpec.m'
+            }
+        })
+        const jUri = ws.addFile('/repo/generateJammerBatch.m', jammerSrc)
+        const nUri = ws.addFile('/repo/normalizeSpec.m', normSrc)
+        const mUri = ws.addFile('/repo/main.m', mainSrc)
+
+        const helper = await ws.queryShape(jUri, findPos(jammerSrc, 'source'))
+        assert.deepStrictEqual(helper.coverageCauses.find(c => c.kind === 'analysis_incomplete'), {
+            kind: 'analysis_incomplete', affects: ['consumed']
+        })
+
+        // Querying 'overlapFraction' at getField call site resolves producer in main.m + helper_read + helper_existence_check!
+        const resGet = await ws.query(jUri, findPos(jammerSrc, 'overlapFraction', 0))
+        assert.strictEqual(resGet.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        assert.strictEqual(resGet.producers.length, 1)
+        assert.strictEqual(resGet.producers[0].uri, mUri)
+        assert.ok(resGet.readers.some(r => r.syntaxKind === 'helper_read' && r.viaHelper === 'generateJammerBatch/getField'))
+        assert.ok(resGet.existenceChecks.some(e => e.syntaxKind === 'helper_existence_check' && e.viaHelper === 'generateJammerBatch/getField'))
+
+        // Querying cfg.jammer.tone at copyConfiguredKnobs resolves cleanly across canonical copyKnobs struct_merge!
+        const resKnobs = await ws.query(nUri, findPos(normSrc, 'tone', 0))
+        assert.ok(resKnobs.readers.some(r => r.syntaxKind === 'helper_read' && r.viaHelper === 'normalizeSpec/copyConfiguredKnobs'))
+        assert.ok(resKnobs.existenceChecks.some(e => e.syntaxKind === 'helper_existence_check' && e.viaHelper === 'normalizeSpec/copyConfiguredKnobs'))
+        assert.strictEqual(resKnobs.coverageCauses.some(cause => cause.affects.includes('reader')), false)
+        assert.strictEqual(resKnobs.coverageCauses.some(cause => cause.affects.includes('existence_check')), false)
+
+        // Non-canonical copyKnobs (e.g., `2:numel(fn)` or escaped `fn`) must STILL fail closed to partial!
+        const nonCanonNormSrc = normSrc.replace('1:numel(fn)', '2:numel(fn)')
+        const wsNonCanon = makeWorkspace({
+            pathMap: {
+                generateJammerBatch: '/repo/generateJammerBatch.m',
+                normalizeSpec: '/repo/normalizeSpec.m'
+            }
+        })
+        wsNonCanon.addFile('/repo/generateJammerBatch.m', jammerSrc)
+        const nUriBad = wsNonCanon.addFile('/repo/normalizeSpec.m', nonCanonNormSrc)
+        wsNonCanon.addFile('/repo/main.m', mainSrc)
+        const resKnobsBad = await wsNonCanon.query(nUriBad, findPos(nonCanonNormSrc, 'tone', 0))
+        assert.strictEqual(resKnobsBad.coverageCauses.some(cause => cause.affects.includes('reader')), true)
+        assert.strictEqual(resKnobsBad.coverageCauses.some(cause => cause.affects.includes('existence_check')), true)
+    })
+
+    it('keeps producers independent of downstream writes on iqScenarioModel while flagging forward dynamic writes, and separates independent jsondecode vs dependent externalIdentity', async () => {
+        const src = [
+            'function testDisjointAndDynamic()',
+            'schema = jsondecode(fileread(\'schema.json\'));',
+            'sName = schema.name;',
+            'model = struct();',
+            'model.name = "v2";',
+            'r = model.name;',
+            'mut = model;',
+            'fn = \'name\';',
+            'mut.(fn) = "changed";',
+            'end'
+        ].join('\n')
+        const depSrc = [
+            'function testDependentExternal()',
+            'cfg = struct();',
+            'cfg.alpha = 1;',
+            'cfg2 = externalIdentity(cfg);',
+            'v = cfg2.alpha;',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const u1 = ws.addFile('/repo/testDisjointAndDynamic.m', src)
+        const u2 = ws.addFile('/repo/testDependentExternal.m', depSrc)
+
+        // The downstream dynamic write on the copy affects readers of model.name.
+        const r1 = await ws.query(u1, findPos(src, 'name', 2))
+        assert.strictEqual(r1.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        assert.strictEqual(r1.producers.length, 1)
+        assert.strictEqual(r1.coverageCauses.some(cause => cause.affects.includes('reader')), true)
+        assert.strictEqual(r1.unresolvedCandidates.some(c => c.expression.includes('schema.name')), false)
+
+        // Dependent external API `externalIdentity(cfg)` must NOT be treated as disjoint!
+        const r2 = await ws.query(u2, findPos(depSrc, 'alpha', 1))
+        assert.strictEqual(r2.coverageCauses.some(cause => cause.affects.includes('producer')), true)
+        assert.ok(r2.unresolvedCandidates.some(c => c.kind === 'unresolved_call_edge'))
+    })
+
+    it('handles badCfgs aggregate escape, rmfield kill + pre-kill cursor, orderfields, conditional writes, and per-call-site isolation', async () => {
+        const src = [
+            'function testBadCfgs()',
+            'baseCfg = struct();',
+            'baseCfg.channel.cfo = 0.025;',
+            'badCfgs = {};',
+            'c = baseCfg; c.channel.cfo = -0.01; badCfgs{end + 1} = c;',
+            'consume(badCfgs{1});',
+            'end',
+            'function consume(cfg)',
+            'v = cfg.channel.cfo;',
+            'end'
+        ].join('\n')
+        const rmAndOrderSrc = [
+            'function testRmAndOrder(flag)',
+            'base = struct(\'cfoPolicy\', "sep", \'version\', "2");',
+            'if flag',
+            '    base.version = "3";',
+            'end',
+            'ord = orderfields(base);',
+            'v = ord.version;',
+            'stripped = rmfield(base, \'cfoPolicy\');',
+            'gone = stripped.cfoPolicy;',
+            'end'
+        ].join('\n')
+        const isoSrc = [
+            'function y = idStruct(x)',
+            'y = x;',
+            'end',
+            'function testIsolation()',
+            's1 = struct(\'k\', 1);',
+            's2 = struct(\'k\', 2);',
+            'r1 = idStruct(s1);',
+            'r2 = idStruct(s2);',
+            'a = r1.k;',
+            'b = r2.k;',
+            'end'
+        ].join('\n')
+
+        const ws1 = makeWorkspace()
+        const u1 = ws1.addFile('/repo/testBadCfgs.m', src)
+        const rBad = await ws1.query(u1, findPos(src, 'cfo', 2))
+        assert.strictEqual(rBad.coverageCauses.some(cause => cause.affects.includes('producer')), true)
+        assert.ok(rBad.unresolvedCandidates.some(c => c.kind === 'non_scalar_indexing'))
+
+        const ws2 = makeWorkspace()
+        const u2 = ws2.addFile('/repo/testRmAndOrder.m', rmAndOrderSrc)
+        // orderfields preserves provenance cleanly (complete!) with both unconditional & conditional producers
+        const rOrd = await ws2.query(u2, findPos(rmAndOrderSrc, 'version', 2))
+        assert.deepStrictEqual(rOrd.coverageCauses, [])
+        assert.strictEqual(rOrd.producers.length, 2)
+        assert.strictEqual(rOrd.producers.filter(p => p.conditional).length, 1)
+        // rmfield kills cfoPolicy for `gone = stripped.cfoPolicy`
+        const rGone = await ws2.query(u2, findPos(rmAndOrderSrc, 'cfoPolicy', 2))
+        assert.strictEqual(rGone.producers.length, 0)
+        // Cursor directly on rmfield key `'cfoPolicy'` selects pre-kill `(base, ['cfoPolicy'])` and finds the producer!
+        const rPreKill = await ws2.query(u2, findPos(rmAndOrderSrc, 'cfoPolicy', 1))
+        assert.strictEqual(rPreKill.producers.length, 1)
+
+        // Per-call-site relational summary isolation: r1.k sees ONLY s1 (line 4), NOT s2 (line 5)!
+        const ws3 = makeWorkspace()
+        const u3 = ws3.addFile('/repo/testIsolation.m', isoSrc)
+        const rIso = await ws3.query(u3, findPos(isoSrc, 'k', 2))
+        assert.strictEqual(rIso.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        assert.deepStrictEqual(rIso.producers.map(p => p.range.start.line), [4])
+    })
+
+    it('rejects known object properties (RandStream / classdef) as unsupported and handles caller eval, mutated persistent, and recursive cycles', async () => {
+        const objSrc = [
+            'function testObj()',
+            'sCompile = RandStream(\'mt19937ar\', \'Seed\', 1);',
+            'st = sCompile.State;',
+            'end'
+        ].join('\n')
+        const evalSrc = [
+            'function caller()',
+            'cfg = struct(\'x\', 1);',
+            'evilCallee();',
+            'v = cfg.x;',
+            'end',
+            'function evilCallee()',
+            'assignin(\'caller\', \'cfg\', struct(\'x\', 99));',
+            'end'
+        ].join('\n')
+        const recSrc = [
+            'function y = rec(x)',
+            'y = rec(x);',
+            'v = y.a;',
+            'end'
+        ].join('\n')
+        const cacheSrc = [
+            'function v = cacheStore(k)',
+            'persistent store',
+            'if isempty(store)',
+            '    store = struct();',
+            'end',
+            'store.alpha = 1;',
+            'v = store.alpha;',
+            'end'
+        ].join('\n')
+
+        const wsObj = makeWorkspace({
+            externalMetadata: { RandStream: { name: 'RandStream' } }
+        })
+        const uObj = wsObj.addFile('/repo/testObj.m', objSrc)
+        const rObj = await wsObj.tryQuery(uObj, findPos(objSrc, 'State', 0))
+        assert.ok(rObj.outcome === 'unsupported')
+        assert.ok(rObj.reason.includes('RandStream'))
+
+        const wsEval = makeWorkspace()
+        const uEval = wsEval.addFile('/repo/evalCaller.m', evalSrc)
+        const rEval = await wsEval.query(uEval, findPos(evalSrc, 'x', 1))
+        assert.ok(rEval.coverageCauses.some(cause => cause.kind === 'unresolved_candidates'))
+        assert.ok(rEval.unresolvedCandidates.some(c => c.kind === 'eval_or_assignin_taint'))
+
+        // Recursive cycle terminates cleanly via memoization and reports partial
+        const wsRec = makeWorkspace()
+        const uRec = wsRec.addFile('/repo/rec.m', recSrc)
+        const rRec = await wsRec.query(uRec, findPos(recSrc, 'a', 0))
+        assert.ok(rRec.coverageCauses.some(cause => cause.kind === 'unresolved_candidates'))
+
+        // Mutated persistent store reports mutated_persistent_storage
+        const wsCache = makeWorkspace()
+        const uCache = wsCache.addFile('/repo/cacheStore.m', cacheSrc)
+        const rCache = await wsCache.query(uCache, findPos(cacheSrc, 'alpha', 1))
+        assert.ok(rCache.coverageCauses.some(cause => cause.kind === 'unresolved_candidates'))
+        assert.ok(rCache.unresolvedCandidates.some(c => c.kind === 'mutated_persistent_storage'))
+    })
+
+    it('enforces loop fixed-point taint, nested break/continue isolation, and try/catch throw-point versions (#1, #2, #3)', async () => {
+        // #1: Loop-carried growing nesting attaches loop_carried_taint (never false-complete)
+        const loopSrc = [
+            'function v = growLoop(n)',
+            's = struct(\'b\', 1);',
+            'for i = 1:n',
+            '    s.a = s;',
+            'end',
+            'v = s.a.a.a.b;',
+            'end'
+        ].join('\n')
+        const wsLoop = makeWorkspace()
+        const uLoop = wsLoop.addFile('/repo/growLoop.m', loopSrc)
+        const rLoop = await wsLoop.query(uLoop, findPos(loopSrc, 'b', 1))
+        assert.strictEqual(rLoop.coverageCauses.some(cause => cause.affects.includes('producer')), true)
+        assert.ok(rLoop.unresolvedCandidates.some(c => c.kind === 'loop_carried_taint'))
+
+        // #2: Nested break in both branches stops post-break overwrite `s.a = 2`, retaining real producer `s.a = 1`
+        const breakSrc = [
+            'function v = breakTest(flag)',
+            's = struct(\'a\', 0);',
+            'while true',
+            '    s.a = 1;',
+            '    if flag',
+            '        break;',
+            '    else',
+            '        break;',
+            '    end',
+            '    s.a = 2;',
+            'end',
+            'v = s.a;',
+            'end'
+        ].join('\n')
+        const wsBreak = makeWorkspace()
+        const uBreak = wsBreak.addFile('/repo/breakTest.m', breakSrc)
+        const rBreak = await wsBreak.query(uBreak, findPos(breakSrc, 'a', 3))
+        assert.strictEqual(rBreak.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        const breakProdLines = rBreak.producers.map(p => p.range.start.line)
+        assert.ok(breakProdLines.includes(3), `Expected line 3 (s.a = 1) in producers: ${JSON.stringify(breakProdLines)}`)
+        assert.ok(!breakProdLines.includes(9), `Dead post-break write at line 9 must NOT be a producer: ${JSON.stringify(breakProdLines)}`)
+
+        // #3: Conditional throw point inside try retains `s.a = 1` entering catch
+        const trySrc = [
+            'function v = tryTest(cond)',
+            's = struct(\'a\', 0);',
+            'try',
+            '    s.a = 1;',
+            '    if cond',
+            '        error(\'boom\');',
+            '    end',
+            '    s.a = 2;',
+            'catch',
+            '    v = s.a;',
+            'end',
+            'end'
+        ].join('\n')
+        const wsTry = makeWorkspace()
+        const uTry = wsTry.addFile('/repo/tryTest.m', trySrc)
+        const tryReadPos = findPos(trySrc, 'v = s.a;', 0)
+        const rTry = await wsTry.query(uTry, Position.create(tryReadPos.line, tryReadPos.character + 6))
+        const tryProdLines = rTry.producers.map(p => p.range.start.line)
+        assert.ok(tryProdLines.includes(3), `Expected conditional throw-point producer at line 3: ${JSON.stringify(tryProdLines)}`)
+    })
+
+    it('links mixed helpers, propagates base-workspace assignin, evaluates getfield/setfield keys, and flags unknown-origin/fresh-nested/script/operator cases (#5-#13, #16, #18)', async () => {
+        // #5a: Mixed helper `h(s, k)` links caller `cfg` into symbolic `s.a` query
+        const mixedSrc = [
+            'function v = callMixed()',
+            'cfg = struct(\'a\', 1, \'b\', 2);',
+            'v = h(cfg, \'b\');',
+            'end',
+            'function out = h(s, k)',
+            'out = s.a;',
+            'tmp = s.(k);',
+            'end'
+        ].join('\n')
+        const wsMixed = makeWorkspace()
+        const uMixed = wsMixed.addFile('/repo/mixedHelper.m', mixedSrc)
+        const rMixed = await wsMixed.query(uMixed, findPos(mixedSrc, 'a', 1))
+        assert.strictEqual(rMixed.producers.length, 1)
+        assert.strictEqual(rMixed.producers[0].range.start.line, 1)
+
+        // #6: `assignin('base', ...)` inside callee invoked from script downgrades post-call script reads
+        const baseScriptSrc = [
+            's = struct(\'a\', 1);',
+            'mutateBase();',
+            'v = s.a;'
+        ].join('\n')
+        const baseMutSrc = [
+            'function mutateBase()',
+            'assignin(\'base\', \'s\', struct(\'a\', 2));',
+            'end'
+        ].join('\n')
+        const wsBase = makeWorkspace({ pathMap: { mutateBase: '/repo/mutateBase.m' } })
+        const uBase = wsBase.addFile('/repo/baseScript.m', baseScriptSrc)
+        wsBase.addFile('/repo/mutateBase.m', baseMutSrc)
+        const baseReadPos = findPos(baseScriptSrc, 'v = s.a;', 0)
+        const rBase = await wsBase.query(uBase, Position.create(baseReadPos.line, baseReadPos.character + 6))
+        assert.strictEqual(rBase.coverageCauses.some(cause => cause.affects.includes('producer')), true)
+        assert.ok(rBase.unresolvedCandidates.some(c => c.kind === 'eval_or_assignin_taint'))
+
+        // #7a: Dynamic `getfield(s, k.a)` evaluates `k.a` so `k.a` is reported as a reader!
+        const gfSrc = [
+            'function v = readDynKey(s)',
+            'k = struct(\'a\', \'x\');',
+            'v = getfield(s, k.a);',
+            'end'
+        ].join('\n')
+        const wsGf = makeWorkspace()
+        const uGf = wsGf.addFile('/repo/gfKey.m', gfSrc)
+        const gfKeyPos = findPos(gfSrc, '\'a\'', 0)
+        const rGf = await wsGf.query(uGf, Position.create(gfKeyPos.line, gfKeyPos.character + 1))
+        assert.ok(rGf.readers.some(r => r.range.start.line === 2), `Expected k.a reader at line 2: ${JSON.stringify(rGf.readers)}`)
+
+        // #8 & #9: Unknown-origin setfield/rmfield/indexed-write and fresh-root holding unknown nested param downgrade to partial
+        const unlinkedSrc = [
+            'function main()',
+            't = struct();',
+            't.a = struct(\'b\', 1);',
+            'x = t.a.b;',
+            'end',
+            'function u(input)',
+            'fresh = struct();',
+            'fresh.a = input;',
+            'v = fresh.a.b;',
+            'end'
+        ].join('\n')
+        const wsNested = makeWorkspace()
+        const uNested = wsNested.addFile('/repo/freshNested.m', unlinkedSrc)
+        const rNested = await wsNested.query(uNested, findPos(unlinkedSrc, 'b', 1))
+        assert.strictEqual(
+            rNested.coverageCauses.some(cause => cause.affects.includes('reader')),
+            true,
+            'Fresh root holding unknown nested param must NOT be proven disjoint'
+        )
+
+        const sfUnknownSrc = [
+            'function main()',
+            't = struct(\'a\', 1);',
+            'x = t.a;',
+            'end',
+            'function u(s)',
+            's = setfield(s, \'a\', 2);',
+            'end'
+        ].join('\n')
+        const wsSfU = makeWorkspace()
+        const uSfU = wsSfU.addFile('/repo/sfUnknown.m', sfUnknownSrc)
+        const rSfU = await wsSfU.query(uSfU, findPos(sfUnknownSrc, 'a', 1))
+        assert.strictEqual(
+            rSfU.coverageCauses.some(cause => cause.affects.includes('producer')),
+            true,
+            'Unlinked setfield write must downgrade producers to partial'
+        )
+
+        // #10: Ancestor reader `t = s.a` and ancestor check `isfield(s, 'a')` emitted with matchRole='ancestor_access'
+        const ancSrc = [
+            'function testAnc()',
+            's = struct();',
+            's.a = struct(\'b\', 1);',
+            'ok = isfield(s, \'a\');',
+            't = s.a;',
+            'v = s.a.b;',
+            'end'
+        ].join('\n')
+        const wsAnc = makeWorkspace()
+        const uAnc = wsAnc.addFile('/repo/testAnc.m', ancSrc)
+        const rAnc = await wsAnc.query(uAnc, findPos(ancSrc, 'b', 1))
+        assert.deepStrictEqual(rAnc.coverageCauses, [])
+        assert.ok(rAnc.readers.some(r => r.range.start.line === 4 && r.matchRole === 'ancestor_access'))
+        assert.ok(rAnc.existenceChecks.some(e => e.range.start.line === 3 && e.matchRole === 'ancestor_access'))
+
+        // #11a: Argument-dependent persistent init is flagged as partial (mutated_persistent_storage)
+        const persArgSrc = [
+            'function r = firstVal(a)',
+            'persistent p',
+            'if isempty(p)',
+            '    p = a;',
+            'end',
+            'r = p;',
+            'end',
+            'function caller()',
+            'a = struct(\'x\', 1);',
+            'b = struct(\'x\', 2);',
+            'r1 = firstVal(a);',
+            'r2 = firstVal(b);',
+            'v = r2.x;',
+            'end'
+        ].join('\n')
+        const wsPersArg = makeWorkspace()
+        const uPersArg = wsPersArg.addFile('/repo/persArg.m', persArgSrc)
+        const rPersArg = await wsPersArg.query(uPersArg, findPos(persArgSrc, 'x', 2))
+        assert.strictEqual(rPersArg.coverageCauses.some(cause => cause.affects.includes('producer')), true)
+        assert.ok(rPersArg.unresolvedCandidates.some(c => c.kind === 'mutated_persistent_storage'))
+
+        // #12: Script dotted write is NOT treated as fresh local struct
+        const scrWriteSrc = [
+            'cfg.foo = 1;',
+            'x = cfg.bar;'
+        ].join('\n')
+        const wsScr = makeWorkspace()
+        const uScr = wsScr.addFile('/repo/scrWrite.m', scrWriteSrc)
+        const rScr = await wsScr.query(uScr, findPos(scrWriteSrc, 'bar', 0))
+        assert.strictEqual(rScr.coverageCauses.some(cause => cause.affects.includes('producer')), true)
+
+        // #16: Bare zero-arg function calls (`out = makeCfg;` and `abort;`)
+        const bareSrc = [
+            'function v = useBare(flag)',
+            'c = makeCfg;',
+            'if flag',
+            '    abort;',
+            '    c.x = 99;',
+            'end',
+            'v = c.x;',
+            'end',
+            'function c = makeCfg()',
+            'c = struct(\'x\', 1);',
+            'end',
+            'function abort()',
+            'error(\'stop\');',
+            'end'
+        ].join('\n')
+        const wsBare = makeWorkspace()
+        const uBare = wsBare.addFile('/repo/bareCalls.m', bareSrc)
+        const rBare = await wsBare.query(uBare, findPos(bareSrc, 'x', 1))
+        assert.strictEqual(rBare.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        assert.deepStrictEqual(rBare.producers.map(p => p.range.start.line), [9])
+
+        // #18: Non-retroactive eval keeps pre-eval producers complete while post-eval producers are partial
+        const nonRetroSrc = [
+            'function [v1, v2] = evalOrder()',
+            's = struct(\'a\', 1);',
+            'v1 = s.a;',
+            'eval(\'s.a = 2;\');',
+            'v2 = s.a;',
+            'end'
+        ].join('\n')
+        const wsEvalOrd = makeWorkspace()
+        const uEvalOrd = wsEvalOrd.addFile('/repo/evalOrder.m', nonRetroSrc)
+        const rBefore = await wsEvalOrd.query(uEvalOrd, findPos(nonRetroSrc, 'a', 1))
+        assert.strictEqual(rBefore.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        assert.strictEqual(rBefore.coverageCauses.some(cause => cause.affects.includes('reader')), true)
+        const afterPos = findPos(nonRetroSrc, 'v2 = s.a;', 0)
+        const rAfter = await wsEvalOrd.query(uEvalOrd, Position.create(afterPos.line, afterPos.character + 7))
+        assert.strictEqual(rAfter.coverageCauses.some(cause => cause.affects.includes('producer')), true)
+
+        // #13 & #24: Real classdef with operator overload `plus(a, b)` vs normal instance method `readMax(obj)`
+        const clsOpSrc = [
+            'classdef Box',
+            '    properties',
+            '        foo = 1',
+            '    end',
+            '    methods',
+            '        function y = plus(a, b)',
+            '            y = a.foo + b.foo;',
+            '        end',
+            '        function z = readMax(obj)',
+            '            z = obj.bar;',
+            '        end',
+            '    end',
+            'end'
+        ].join('\n')
+        const callerOpSrc = [
+            'function [v1, v2] = checkOp()',
+            's = struct(\'foo\', 10, \'bar\', 20);',
+            'v1 = s.foo;',
+            'v2 = s.bar;',
+            'end'
+        ].join('\n')
+        const boxCodeInfo = makeCodeInfo({
+            hasClassInfo: true,
+            globalScope: {
+                variableDefinitions: [],
+                variableReferences: [],
+                functionOrUnboundReferences: [],
+                globals: [],
+                functionScopes: [],
+                classScope: {
+                    declarationNameId: { name: 'Box', range: [0, 9, 0, 12] },
+                    range: [0, 0, 12, 3],
+                    isPublic: true,
+                    baseClasses: [],
+                    properties: [
+                        { name: 'foo', range: [2, 8, 2, 11] }
+                    ],
+                    enumerations: [],
+                    propertiesBlocks: [],
+                    enumerationsBlocks: [],
+                    methodsBlocks: [],
+                    eventsBlocks: [],
+                    nestedScopes: [
+                        makeRawFunction('plus', [5, 21, 5, 25], [5, 8, 7, 11], { inputArgs: ['a', 'b'], outputArgs: ['y'] }),
+                        makeRawFunction('readMax', [8, 21, 8, 28], [8, 8, 10, 11], { inputArgs: ['obj'], outputArgs: ['z'] })
+                    ]
+                }
+            }
+        } as unknown as Partial<CodeInfo>)
+        const wsOp = makeWorkspace()
+        const uBox = wsOp.addFile('/repo/Box.m', clsOpSrc, '', boxCodeInfo)
+        const uOp = wsOp.addFile('/repo/checkOp.m', callerOpSrc)
+        // Operator overload `plus(a, b)` reading `a.foo` must NOT be suppressed as disjoint -> partial readers
+        const rOpFoo = await wsOp.query(uOp, findPos(callerOpSrc, 'foo', 1))
+        assert.strictEqual(
+            rOpFoo.coverageCauses.some(cause => cause.affects.includes('reader')),
+            true,
+            'Operator overload plus(a, b) reading a.foo must NOT be suppressed as disjoint'
+        )
+        // Normal instance method `readMax(obj)` reading `obj.bar` IS proven non-struct -> `s.bar` stays complete!
+        const rOpBar = await wsOp.query(uOp, findPos(callerOpSrc, 'bar', 1))
+        assert.strictEqual(rOpBar.coverageCauses.some(cause => cause.affects.includes('reader')), false)
+        // Direct query on `obj.bar` inside classdef method returns unsupported
+        const rDirectObj = await wsOp.tryQuery(uBox, findPos(clsOpSrc, 'bar', 0))
+        assert.ok(rDirectObj.outcome === 'unsupported')
+    })
+
+    it('covers re-review regressions: specialized arg-dependent persistent, direct global assignin, dotted/multi-target helper keys, dynamic-first LHS tail, two-state catch ambiguity, literal-only getfield helper, 3-hop alwaysThrows, and xor overload', async () => {
+        // R1: Specialized argument-dependent persistent init stays partial (`mutated_persistent_storage`)
+        const specPersSrc = [
+            'function v = caller()',
+            'a = struct(\'x\', 1);',
+            'b = struct(\'x\', 2);',
+            'r1 = firstKeyed(a, \'other\');',
+            'r2 = firstKeyed(b, \'other\');',
+            'v = r2.x;',
+            'end',
+            'function r = firstKeyed(a, k)',
+            'persistent p',
+            'if isempty(p)',
+            '    p = a;',
+            'end',
+            'q = struct(\'other\', 0);',
+            'unused = q.(k);',
+            'r = p;',
+            'end'
+        ].join('\n')
+        const wsSpecPers = makeWorkspace()
+        const uSpecPers = wsSpecPers.addFile('/repo/specPers.m', specPersSrc)
+        const spPos = findPos(specPersSrc, 'v = r2.x;', 0)
+        const rSpecPers = await wsSpecPers.query(uSpecPers, Position.create(spPos.line, spPos.character + 7))
+        assert.strictEqual(rSpecPers.coverageCauses.some(cause => cause.affects.includes('producer')), true)
+        assert.ok(rSpecPers.unresolvedCandidates.some(c => c.kind === 'mutated_persistent_storage'))
+
+        // R2: Direct same-function `global cfg; cfg = ...; assignin('base', ...); v = cfg.a;`
+        const dirGlobSrc = [
+            'function v = f()',
+            'global cfg',
+            'cfg = struct(\'a\', 1);',
+            'assignin(\'base\', \'cfg\', struct(\'a\', 2));',
+            'v = cfg.a;',
+            'end'
+        ].join('\n')
+        const wsDirGlob = makeWorkspace()
+        const uDirGlob = wsDirGlob.addFile('/repo/dirGlob.m', dirGlobSrc)
+        const dgPos = findPos(dirGlobSrc, 'v = cfg.a;', 0)
+        const rDirGlob = await wsDirGlob.query(uDirGlob, Position.create(dgPos.line, dgPos.character + 8))
+        assert.strictEqual(rDirGlob.coverageCauses.some(cause => cause.affects.includes('producer')), true)
+        assert.ok(rDirGlob.unresolvedCandidates.some(c => c.kind === 'eval_or_assignin_taint'))
+
+        // R3: Dotted-base helper key `h(a, b, 'x')` with `b.inner.(k)` selects `b.inner.x` (NOT `a.x`!),
+        //     and multi-target helper key fails closed as `unsupported`
+        const dottedHelperSrc = [
+            'function caller()',
+            'a = struct(\'x\', 1);',
+            'b = struct();',
+            'b.inner = struct(\'x\', 2);',
+            'h(a, b, \'x\');',
+            'end',
+            'function v = h(a, b, k)',
+            'v = b.inner.(k);',
+            'end'
+        ].join('\n')
+        const wsDotH = makeWorkspace()
+        const uDotH = wsDotH.addFile('/repo/dottedHelper.m', dottedHelperSrc)
+        const dhPos = findPos(dottedHelperSrc, 'h(a, b, \'x\')', 0)
+        const rDotH = await wsDotH.query(uDotH, Position.create(dhPos.line, dhPos.character + 9))
+        assert.strictEqual(rDotH.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        assert.deepStrictEqual(rDotH.producers.map(p => p.range.start.line), [3])
+
+        const multiHelperSrc = [
+            'function caller()',
+            'a = struct(\'x\', 1);',
+            'b = struct(\'x\', 2);',
+            'h(a, b, \'x\');',
+            'end',
+            'function v = h(a, b, k)',
+            'v = a.(k) + b.(k);',
+            'end'
+        ].join('\n')
+        const wsMultiH = makeWorkspace()
+        const uMultiH = wsMultiH.addFile('/repo/multiHelper.m', multiHelperSrc)
+        const mhPos = findPos(multiHelperSrc, 'h(a, b, \'x\')', 0)
+        const rMultiH = await wsMultiH.tryQuery(uMultiH, Position.create(mhPos.line, mhPos.character + 9))
+        assert.ok(rMultiH.outcome === 'unsupported')
+
+        // R4: Dynamic-first LHS tail `s.(k).a(keys.b) = 0; v = keys.b;` reports LHS read of `keys.b`
+        const dynLhsSrc = [
+            'function v = f(s, k)',
+            'keys = struct(\'b\', 1);',
+            's.(k).a(keys.b) = 0;',
+            'v = keys.b;',
+            'end'
+        ].join('\n')
+        const wsDynLhs = makeWorkspace()
+        const uDynLhs = wsDynLhs.addFile('/repo/dynLhs.m', dynLhsSrc)
+        const dlPos = findPos(dynLhsSrc, 'v = keys.b;', 0)
+        const rDynLhs = await wsDynLhs.query(uDynLhs, Position.create(dlPos.line, dlPos.character + 9))
+        assert.ok(rDynLhs.readers.some(r => r.range.start.line === 2), `Expected keys.b reader at line 2: ${JSON.stringify(rDynLhs.readers)}`)
+
+        // R8: 3-hop transitive alwaysThrows (`main -> a -> b -> c -> error`) terminates unreachable write
+        const hopSrc = [
+            'function v = main(cond)',
+            's = struct(\'x\', 1);',
+            'if cond',
+            '    a();',
+            '    s.x = 99;',
+            'end',
+            'v = s.x;',
+            'end',
+            'function a()',
+            'b();',
+            'end',
+            'function b()',
+            'c();',
+            'end',
+            'function c()',
+            'error(\'boom\');',
+            'end'
+        ].join('\n')
+        const wsHop = makeWorkspace()
+        const uHop = wsHop.addFile('/repo/hopThrow.m', hopSrc)
+        const hopPos = findPos(hopSrc, 'v = s.x;', 0)
+        const rHop = await wsHop.query(uHop, Position.create(hopPos.line, hopPos.character + 6))
+        assert.strictEqual(rHop.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        assert.deepStrictEqual(rHop.producers.map(p => p.range.start.line), [1])
+
+        // R9: Two-state catch ambiguity (`s = struct('a', 0); try; s.a = 1; error('boom'); catch; v = s.a; end`) emits try_catch_ambiguous
+        const twoTrySrc = [
+            'function v = twoTry()',
+            's = struct(\'a\', 0);',
+            'try',
+            '    s.a = 1;',
+            '    error(\'boom\');',
+            'catch',
+            '    v = s.a;',
+            'end',
+            'end'
+        ].join('\n')
+        const wsTwoTry = makeWorkspace()
+        const uTwoTry = wsTwoTry.addFile('/repo/twoTry.m', twoTrySrc)
+        const ttPos = findPos(twoTrySrc, 'v = s.a;', 0)
+        const rTwoTry = await wsTwoTry.query(uTwoTry, Position.create(ttPos.line, ttPos.character + 6))
+        assert.strictEqual(rTwoTry.coverageCauses.some(cause => cause.affects.includes('producer')), true)
+        assert.ok(rTwoTry.unresolvedCandidates.some(c => c.kind === 'try_catch_ambiguous'))
+
+        // R10: Literal-only `getfield(s, k)` helper stays `complete`
+        const gfHelpSrc = [
+            'function v = main()',
+            's = struct(\'a\', 1);',
+            'v = h(s, \'a\');',
+            'end',
+            'function v = h(s, k)',
+            'v = getfield(s, k);',
+            'end'
+        ].join('\n')
+        const wsGfH = makeWorkspace()
+        const uGfH = wsGfH.addFile('/repo/gfHelper.m', gfHelpSrc)
+        const gfhPos = findPos(gfHelpSrc, '\'a\'', 0)
+        const rGfH = await wsGfH.query(uGfH, Position.create(gfhPos.line, gfhPos.character + 1))
+        assert.deepStrictEqual(rGfH.coverageCauses, [])
+        assert.ok(rGfH.readers.some(r => r.syntaxKind === 'helper_read'))
+
+        // R11: `xor(a, b)` classdef operator overload does NOT suppress `a.foo` as a class instance
+        const xorClsSrc = [
+            'classdef XorBox',
+            '    methods',
+            '        function y = xor(a, b)',
+            '            y = a.foo;',
+            '        end',
+            '    end',
+            'end'
+        ].join('\n')
+        const xorCallerSrc = [
+            'function v = checkXor()',
+            's = struct(\'foo\', 1);',
+            'v = s.foo;',
+            'end'
+        ].join('\n')
+        const xorCodeInfo = makeCodeInfo({
+            hasClassInfo: true,
+            globalScope: {
+                variableDefinitions: [],
+                variableReferences: [],
+                functionOrUnboundReferences: [],
+                globals: [],
+                functionScopes: [],
+                classScope: {
+                    declarationNameId: { name: 'XorBox', range: [0, 9, 0, 15] },
+                    range: [0, 0, 6, 3],
+                    isPublic: true,
+                    baseClasses: [],
+                    properties: [],
+                    enumerations: [],
+                    propertiesBlocks: [],
+                    enumerationsBlocks: [],
+                    methodsBlocks: [],
+                    eventsBlocks: [],
+                    nestedScopes: [
+                        makeRawFunction('xor', [2, 21, 2, 24], [2, 8, 4, 11], { inputArgs: ['a', 'b'], outputArgs: ['y'] })
+                    ]
+                }
+            }
+        } as unknown as Partial<CodeInfo>)
+        const wsXor = makeWorkspace()
+        wsXor.addFile('/repo/XorBox.m', xorClsSrc, '', xorCodeInfo)
+        const uXor = wsXor.addFile('/repo/checkXor.m', xorCallerSrc)
+        const rXor = await wsXor.query(uXor, findPos(xorCallerSrc, 'foo', 1))
+        assert.strictEqual(rXor.coverageCauses.some(cause => cause.affects.includes('reader')), true)
+
+        // Round 3 #1: Mixed supported var target + unsupported indexed target poisons helper key -> unsupported
+        const mixedTargetSrc = [
+            'function caller()',
+            'a = struct(\'x\', 1);',
+            'b = struct(\'x\', 2);',
+            'h(a, b, \'x\');',
+            'end',
+            'function v = h(a, b, k)',
+            'v = a.(k) + b(1).(k);',
+            'end'
+        ].join('\n')
+        const wsMixT = makeWorkspace()
+        const uMixT = wsMixT.addFile('/repo/mixedTarget.m', mixedTargetSrc)
+        const mixTPos = findPos(mixedTargetSrc, '\'x\'', 2)
+        const rMixT = await wsMixT.tryQuery(uMixT, Position.create(mixTPos.line, mixTPos.character + 1))
+        assert.ok(rMixT.outcome === 'unsupported')
+
+        // Round 3 #2: Conditional normal return before `error` in recursive helper does NOT drop later reader `v = s.y`
+        const condRetEngSrc = [
+            'function v = main()',
+            's = struct(\'x\', 1, \'y\', 2);',
+            'a(0);',
+            's.x = 99;',
+            'v = s.y;',
+            'end',
+            'function a(n)',
+            'if n == 0',
+            '    return;',
+            'end',
+            'a(n - 1);',
+            'error(\'boom\');',
+            'end'
+        ].join('\n')
+        const wsCondRet = makeWorkspace()
+        const uCondRet = wsCondRet.addFile('/repo/condRetEng.m', condRetEngSrc)
+        const yLitPos = findPos(condRetEngSrc, '\'y\'', 0)
+        const rCondRet = await wsCondRet.query(uCondRet, Position.create(yLitPos.line, yLitPos.character + 1))
+        assert.deepStrictEqual(rCondRet.coverageCauses, [])
+        assert.strictEqual(rCondRet.readers.length, 1)
+        assert.ok(rCondRet.readers[0].expression.includes('s.y'))
+
+        // Round 3 #3: Always-throwing assignment RHS (`x = abort()`) terminates execution before unreachable `s.a = 2`
+        const assignThrowSrc = [
+            'function v = main()',
+            's = struct(\'a\', 1);',
+            'x = abort();',
+            's.a = 2;',
+            'v = s.a;',
+            'end',
+            'function out = abort()',
+            'error(\'fatal\');',
+            'end'
+        ].join('\n')
+        const wsAssignThrow = makeWorkspace()
+        const uAssignThrow = wsAssignThrow.addFile('/repo/assignThrow.m', assignThrowSrc)
+        const aLitPos = findPos(assignThrowSrc, '\'a\'', 0)
+        const rAssignThrow = await wsAssignThrow.query(uAssignThrow, Position.create(aLitPos.line, aLitPos.character + 1))
+        assert.deepStrictEqual(rAssignThrow.coverageCauses, [])
+        assert.strictEqual(rAssignThrow.producers.length, 1)
+        assert.strictEqual(rAssignThrow.readers.length, 0)
+
+        // Round 3 #5: Multi-assignment target call pre-resolution (`[s.('x').a(indexOf(keys)), u] = deal(1, 2)`)
+        const multiCallTargetSrc = [
+            'function main()',
+            'keys = struct(\'b\', 1);',
+            's = struct(\'x\', struct(\'a\', [10, 20]));',
+            '[s.(\'x\').a(indexOf(keys)), u] = deal(1, 2);',
+            'end',
+            'function idx = indexOf(k)',
+            'idx = k.b;',
+            'end'
+        ].join('\n')
+        const wsMultiCall = makeWorkspace()
+        const uMultiCall = wsMultiCall.addFile('/repo/multiCallTarget.m', multiCallTargetSrc)
+        const rMultiCall = await wsMultiCall.query(uMultiCall, findPos(multiCallTargetSrc, 'b', 1))
+        assert.deepStrictEqual(rMultiCall.coverageCauses, [])
+        assert.strictEqual(rMultiCall.readers.length, 1)
+        assert.ok(rMultiCall.readers[0].expression.includes('k.b'))
+    })
+})
+
+describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
+    it('preserves absent branch state in joinEnvs and projectVersions without loop false-taint', async () => {
+        const src = [
+            'function cfg = build(flag)',
+            'cfg = struct();',
+            'cfg.alwaysField = 1;',
+            'if flag',
+            '    sub = struct(\'x\', 1);',
+            '    cfg.optSub = sub;',
+            'end',
+            'for k = 1:3',
+            '    if flag',
+            '        loopVar = struct(\'a\', 1);',
+            '    end',
+            'end',
+            'afterLoop = loopVar;',
+            'if isfield(cfg, \'optSub\')',
+            '    v = cfg.optSub.x;',
+            'end',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/build.m', src)
+        const res = await ws.queryShape(uri, findPos(src, 'cfg', 0))
+        assert.deepStrictEqual(res.coverageCauses, [])
+        assert.strictEqual(res.fields.alwaysField.produced, 'always')
+        assert.strictEqual(res.fields.optSub.produced, 'conditional')
+        assert.strictEqual(res.fields.optSub.children.x.produced, 'conditional')
+        assert.strictEqual(res.fields.optSub.children.x.consumed, 'optional')
+        assert.strictEqual(res.fields.optSub.hasExistenceCheck, true)
+
+        // Post-loop joined version `afterLoop = loopVar` carries absent branch from pre-loop -> conditional, not always!
+        const resLoop = await ws.queryShape(uri, findPos(src, 'afterLoop', 0))
+        assert.deepStrictEqual(resLoop.coverageCauses, [])
+        assert.strictEqual(resLoop.fields.a.produced, 'conditional')
+    })
+
+    it('tracks per-call-edge conditionality across function boundaries (outer optional vs inner required)', async () => {
+        const mainSrc = [
+            'function cfg = entry(L)',
+            'cfg = struct();',
+            'cfg.waveform = struct(\'nSymbols\', 200, \'rrcBeta\', 0.25, \'rrcSpan\', 20);',
+            'n = cfg.waveform.nSymbols;',
+            'if L ~= 1',
+            '    y = rrcChannel(cfg);',
+            'end',
+            'end'
+        ].join('\n')
+        const rrcSrc = [
+            'function y = rrcChannel(cfg)',
+            'y = cfg.waveform.rrcBeta + cfg.waveform.rrcSpan;',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace({ pathMap: { rrcChannel: '/repo/rrcChannel.m' } })
+        const mainUri = ws.addFile('/repo/entry.m', mainSrc)
+        const rrcUri = ws.addFile('/repo/rrcChannel.m', rrcSrc)
+
+        const outerRes = await ws.queryShape(mainUri, findPos(mainSrc, 'cfg', 0))
+        assert.deepStrictEqual(outerRes.coverageCauses, [])
+        assert.strictEqual(outerRes.fields.waveform.children.nSymbols.consumed, 'required')
+        assert.strictEqual(outerRes.fields.waveform.children.rrcBeta.consumed, 'optional')
+        assert.strictEqual(outerRes.fields.waveform.children.rrcSpan.consumed, 'optional')
+
+        const innerRes = await ws.queryShape(rrcUri, findPos(rrcSrc, 'cfg', 0))
+        assert.deepStrictEqual(innerRes.coverageCauses, [])
+        assert.strictEqual(innerRes.fields.waveform.children.rrcBeta.consumed, 'required')
+        assert.strictEqual(innerRes.fields.waveform.children.rrcSpan.consumed, 'required')
+    })
+
+    it('rebases consumerRelPrefix and killedMask across project nodes and converges branch_join masks in both orders', async () => {
+        const src = [
+            'function cfg = demo(c)',
+            'cfg = struct();',
+            'cfg.sub = struct(\'a\', 1, \'b\', 2, \'k\', 3);',
+            'cfg.sub.k = 99;',
+            's = cfg.sub;',
+            'x = s.a;',
+            'y = s.k;',
+            'if c',
+            '    cfg.sub.b = 20;',
+            'end',
+            'z = cfg.sub.b;',
+            'if c',
+            '    cfg.sub.a = 10;',
+            'else',
+            '    cfg.sub.a = 11;',
+            'end',
+            'w = cfg.sub.a;',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/demo.m', src)
+        // Query `cfg` right after `cfg.sub = struct(...)` (line 2) before `cfg.sub.k = 99`
+        const res = await ws.queryShape(uri, findPos(src, 'cfg', 2))
+        assert.deepStrictEqual(res.coverageCauses, [])
+        // `s = cfg.sub; x = s.a` reads `cfg.sub.a` via project node -> rebased under `sub.a`!
+        assert.strictEqual(res.fields.sub.children.a.consumed, 'required')
+        // `cfg.sub.k = 99` overwrote `k` before `s = cfg.sub; y = s.k` -> masked out for line-2 version!
+        assert.strictEqual(res.fields.sub.children.k.consumed, 'never')
+        // `cfg.sub.b = 20` is only in one branch -> fallthrough reaches `z = cfg.sub.b`!
+        assert.strictEqual(res.fields.sub.children.b.consumed, 'required')
+    })
+
+    it('detects single-key multi-operand || enforcesPresence and De Morgan ~(&&) while rejecting && and multi-key isfield, and preserves ~ / @() precedence', async () => {
+        const src = [
+            'function consume(spec, flag)',
+            'if ~isstruct(spec) || ~isfield(spec, \'reqA\') || ~isfield(spec, \'reqB\')',
+            '    error(\'missing\');',
+            'end',
+            'if ~(isfield(spec, \'reqC\') && isfield(spec, \'reqD\'))',
+            '    error(\'missingCD\');',
+            'end',
+            'if ~isfield(spec, {\'multi1\', \'multi2\'})',
+            '    error(\'multi\');',
+            'end',
+            'if ~isfield(spec, \'andOnly\') && flag',
+            '    error(\'andOnly\');',
+            'end',
+            'if isfield(spec, \'optGuard\') && spec.optGuard > 0',
+            '    v = spec.optGuard;',
+            'end',
+            'if ~flag == 0',
+            '    w = spec.eqBranch;',
+            'end',
+            'if ~helperPred(spec) || helperPred(spec)',
+            '    z = 1;',
+            'end',
+            'fn = @(x) x || isfield(spec, \'lambdaField\');',
+            'end',
+            'function ok = helperPred(s)',
+            'ok = isfield(s, \'fromPred\');',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/consume.m', src)
+        const res = await ws.queryShape(uri, findPos(src, 'spec', 0))
+        // `spec` is unbound param + lambda capture -> partial, but consumed flags are exact
+        assert.strictEqual(res.fields.reqA.consumed, 'required')
+        assert.strictEqual(res.fields.reqA.hasExistenceCheck, true)
+        assert.strictEqual(res.fields.reqB.consumed, 'required')
+        assert.strictEqual(res.fields.reqC.consumed, 'required')
+        assert.strictEqual(res.fields.reqD.consumed, 'required')
+        assert.strictEqual(res.fields.multi1.consumed, 'never')
+        assert.strictEqual(res.fields.multi2.consumed, 'never')
+        assert.strictEqual(res.fields.andOnly.consumed, 'never')
+        assert.strictEqual(res.fields.optGuard.consumed, 'optional')
+        assert.strictEqual(res.fields.eqBranch.consumed, 'optional')
+        // Pre-resolution of `helperPred` inside `~helperPred(spec) || ...`!
+        assert.strictEqual(res.fields.fromPred.hasExistenceCheck, true)
+        assert.strictEqual(res.fields.lambdaField.hasExistenceCheck, true)
+    })
+
+    it('unrolls non-empty row string-array for loops, specializes keyListParamIndices, rejects column/parfor, and tracks post-return conditionality', async () => {
+        const src = [
+            'function out = runAll(spec, flag)',
+            'for fn = ["alpha", "beta"]',
+            '    name = char(fn);',
+            '    if ~isfield(spec, name)',
+            '        error(\'missing\');',
+            '    end',
+            'end',
+            'x = pickAxis(spec, ["snrDb", "snr"]);',
+            'if ~isfield(spec, \'earlyOpt\')',
+            '    out = struct();',
+            '    out.v = x;',
+            '    return',
+            'end',
+            'y = spec.earlyOpt;',
+            'out = struct();',
+            'out.v = y;',
+            'end',
+            'function val = pickAxis(s, candidates)',
+            'val = [];',
+            'for cand = candidates',
+            '    f = char(cand);',
+            '    if isfield(s, f)',
+            '        val = s.(f);',
+            '        break',
+            '    end',
+            'end',
+            'end'
+        ].join('\n')
+        const callerSrc = [
+            'function main()',
+            'sp = struct(\'alpha\', 1, \'beta\', 2, \'snrDb\', 10, \'earlyOpt\', 5);',
+            'r = runAll(sp, true);',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace({ pathMap: { runAll: '/repo/runAll.m' } })
+        const rUri = ws.addFile('/repo/runAll.m', src)
+        ws.addFile('/repo/main.m', callerSrc)
+
+        const res = await ws.queryShape(rUri, findPos(src, 'spec', 0))
+        assert.deepStrictEqual(res.coverageCauses, [])
+        assert.strictEqual(res.fields.alpha.consumed, 'required')
+        assert.strictEqual(res.fields.beta.consumed, 'required')
+        assert.strictEqual(res.fields.snrDb.consumed, 'optional')
+        assert.strictEqual(res.fields.snrDb.hasExistenceCheck, true)
+        assert.strictEqual(res.fields.snr.consumed, 'optional')
+        assert.strictEqual(res.fields.snr.hasExistenceCheck, true)
+        // After conditional early return, `spec.earlyOpt` is optional!
+        assert.strictEqual(res.fields.earlyOpt.consumed, 'optional')
+
+        // Semicolon column `["a"; "b"]`, newline column `["a"\n"b"]`, and `parfor` MUST NOT unroll -> remain partial!
+        const colSrc = [
+            'function f(s)',
+            'for k = ["a"; "b"]',
+            '    v = s.(k);',
+            'end',
+            'end'
+        ].join('\n')
+        const wsCol = makeWorkspace()
+        const colUri = wsCol.addFile('/repo/col.m', colSrc)
+        const colRes = await wsCol.queryShape(colUri, findPos(colSrc, 's', 0))
+        assert.strictEqual(colRes.coverageCauses.some(cause => cause.affects.includes('consumed')), true)
+        assert.ok(colRes.unresolvedCandidates.some(u => u.kind === 'dynamic_field_access'))
+
+        const nlColSrc = [
+            'function f(s)',
+            'for k = ["a"',
+            '         "b"]',
+            '    if ~isfield(s, k)',
+            '        error(\'missing\');',
+            '    end',
+            'end',
+            'end'
+        ].join('\n')
+        const wsNl = makeWorkspace()
+        const nlUri = wsNl.addFile('/repo/nlCol.m', nlColSrc)
+        const nlRes = await wsNl.queryShape(nlUri, findPos(nlColSrc, 's', 0))
+        assert.strictEqual(nlRes.coverageCauses.some(cause => cause.affects.includes('consumed')), true)
+        assert.strictEqual(nlRes.fields.a, undefined)
+        assert.strictEqual(nlRes.fields.b, undefined)
+
+        const parforSrc = [
+            'function f(s)',
+            'parfor k = ["a", "b"]',
+            '    v = s.(k);',
+            'end',
+            'end'
+        ].join('\n')
+        const wsPar = makeWorkspace()
+        const parUri = wsPar.addFile('/repo/par.m', parforSrc)
+        const parRes = await wsPar.queryShape(parUri, findPos(parforSrc, 's', 0))
+        assert.strictEqual(parRes.coverageCauses.some(cause => cause.affects.includes('consumed')), true)
+        assert.ok(parRes.unresolvedCandidates.some(u => u.kind === 'dynamic_field_access'))
+    })
+
+    it('enforces shallow 1-level struct_merge semantics, merge-local consumption, and strict matcher rejections', async () => {
+        const src = [
+            'function out = testShallow()',
+            'dst = struct(\'shared\', struct(\'fromDst\', 1));',
+            'src = struct(\'shared\', struct(\'fromSrc\', 2), \'onlySrc\', 3);',
+            'out = fillMissing(dst, src);',
+            'end',
+            'function dst = fillMissing(dst, src)',
+            'fn = fieldnames(src);',
+            'for fi = 1:numel(fn)',
+            '    if ~isfield(dst, fn{fi})',
+            '        dst.(fn{fi}) = src.(fn{fi});',
+            '    end',
+            'end',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/testShallow.m', src)
+        const outRes = await ws.queryShape(uri, findPos(src, 'out', 0))
+        assert.deepStrictEqual(outRes.coverageCauses, [])
+        // Shallow 1-level: `dst.shared` wins whole-value; `src.shared.fromSrc` MUST NOT leak into `out.shared`!
+        assert.strictEqual(outRes.fields.shared.produced, 'always')
+        assert.ok(outRes.fields.shared.children.fromDst != null)
+        assert.strictEqual(outRes.fields.shared.children.fromSrc, undefined)
+        assert.strictEqual(outRes.fields.onlySrc.produced, 'always')
+
+        // Merge-local consumption on `src`: `onlySrc` is read optionally (guarded by `fieldnames(src)`), `shared` is NOT read from src (always in dst)!
+        const srcRes = await ws.queryShape(uri, findPos(src, 'src', 0))
+        assert.deepStrictEqual(srcRes.coverageCauses, [])
+        assert.strictEqual(srcRes.fields.onlySrc.consumed, 'optional')
+        assert.strictEqual(srcRes.fields.onlySrc.readers.length, 1)
+        assert.strictEqual(srcRes.fields.shared.consumed, 'never')
+
+        // Wildcard import disables struct_merge -> fails closed to partial!
+        const wcSrc = [
+            'function out = testWc()',
+            'import pkg.*',
+            'dst = struct(\'a\', 1);',
+            'src = struct(\'b\', 2);',
+            'fn = fieldnames(src);',
+            'for fi = 1:numel(fn)',
+            '    dst.(fn{fi}) = src.(fn{fi});',
+            'end',
+            'out = dst;',
+            'end'
+        ].join('\n')
+        const wsWc = makeWorkspace()
+        const wcUri = wsWc.addFile('/repo/testWc.m', wcSrc)
+        const wcRes = await wsWc.queryShape(wcUri, findPos(wcSrc, 'out', 0))
+        assert.strictEqual(wcRes.coverageCauses.some(cause => cause.affects.includes('produced')), true)
+    })
+
+    it('handles maxDepth rollup, empty struct(), projected scalar-leaf unsupported, cycle partial, and scoped anti-silent-exclusion', async () => {
+        const src = [
+            'function [cfg, emptyS] = shapes()',
+            'cfg = struct();',
+            'cfg.a = struct(\'b\', struct(\'c\', 1));',
+            'v = cfg.a.b.c;',
+            'ok = isfield(cfg.a.b, \'c\');',
+            'emptyS = struct();',
+            'end',
+            'function unrelated(other)',
+            'z = other.unrelatedField;',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/shapes.m', src)
+
+        // maxDepth = 1 rolls up `cfg.a.b.c` onto `cfg.a` with truncatedByDepth=true, consumed='required', hasExistenceCheck=true
+        const d1 = await ws.queryShape(uri, findPos(src, 'cfg', 0), 1)
+        assert.deepStrictEqual(d1.coverageCauses, [])
+        assert.strictEqual(d1.truncatedByDepth, true)
+        assert.strictEqual(d1.fields.a.truncatedByDepth, true)
+        assert.strictEqual(d1.fields.a.consumed, 'required')
+        assert.strictEqual(d1.fields.a.hasExistenceCheck, true)
+        assert.deepStrictEqual(Object.keys(d1.fields), ['a'])
+        assert.deepStrictEqual(d1.fields.a.children, {})
+        // Unrelated `other.unrelatedField` does NOT contaminate isolated `cfg`!
+        assert.strictEqual(d1.unresolvedCandidates.length, 0)
+
+        // Empty struct() -> complete with fields: {}
+        const emptyRes = await ws.queryShape(uri, findPos(src, 'emptyS', 0))
+        assert.deepStrictEqual(emptyRes.coverageCauses, [])
+        assert.deepStrictEqual(emptyRes.fields, {})
+
+        // Projected scalar leaf `cfg.a.b.c` -> unsupported!
+        const leafStart = findPos(src, 'cfg.a.b.c', 0)
+        const leafRes = await ws.tryQueryShape(uri, Position.create(leafStart.line, leafStart.character + 'cfg.a.b.'.length))
+        assert.ok(leafRes.outcome === 'unsupported')
+
+        // Recursive function cycle -> partial with recursive_cycle (no stack overflow!)
+        const cycSrc = [
+            'function s = rec(n)',
+            's = struct(\'leaf\', 1);',
+            'if n > 0',
+            '    s.next = rec(n - 1);',
+            'end',
+            'end'
+        ].join('\n')
+        const wsCyc = makeWorkspace()
+        const cycUri = wsCyc.addFile('/repo/rec.m', cycSrc)
+        const cycRes = await wsCyc.queryShape(cycUri, findPos(cycSrc, 's', 0))
+        assert.strictEqual(cycRes.coverageCauses.some(cause => cause.affects.includes('produced')), true)
+        assert.ok(cycRes.unresolvedCandidates.some(u => u.kind === 'recursive_cycle'))
+    })
+
+    it('reconstructs jam-da-shaped cross-file contract cleanly (iqScenarioConfig -> normalizeSpec -> generateJammerBatch)', async () => {
+        const cfgSrc = [
+            'function cfg = iqScenarioConfig(profile)',
+            'cfg = struct();',
+            'cfg.waveform = struct(\'nSymbols\', 200, \'rrcBeta\', 0.25);',
+            'cfg.analysis = struct(\'blocksPerGroup\', 64, \'jammedBlockFraction\', 0.5);',
+            'cfg.jammer = struct();',
+            'cfg.jammer.tone = struct(\'toneFreq\', 0.11);',
+            'if profile == "targeted"',
+            '    cfg.jammer.tone.toneFreqJitterCyclesPerSample = 0.0625;',
+            '    cfg.jammer.broadband = struct(\'bandShiftMax\', 0.0625);',
+            'end',
+            'end'
+        ].join('\n')
+        const normSrc = [
+            'function out = normalizeSpec(cfg, spec)',
+            'if ~isfield(cfg, \'analysis\') || ~isfield(cfg, \'jammer\')',
+            '    error(\'invalid\');',
+            'end',
+            'out = struct();',
+            'out.snrDb = resolveAxis(spec, ["snrDb", "snr"]);',
+            'out.isJammed = spec.isJammed;',
+            'jammer = struct(\'type\', "tone");',
+            'jammer = copyConfiguredKnobs(jammer, cfg.jammer, \'tone\');',
+            'out.jammer = jammer;',
+            'out.groupIndex = resolveGroupIndex(spec);',
+            'end',
+            'function v = resolveAxis(spec, candidates)',
+            'v = 0;',
+            'for cand = candidates',
+            '    f = char(cand);',
+            '    if isfield(spec, f)',
+            '        v = spec.(f);',
+            '        break',
+            '    end',
+            'end',
+            'end',
+            'function dst = copyConfiguredKnobs(dst, cfgJammer, fieldName)',
+            'if isfield(cfgJammer, fieldName)',
+            '    src = cfgJammer.(fieldName);',
+            '    dst = copyKnobs(dst, src);',
+            'end',
+            'end',
+            'function dst = copyKnobs(dst, src)',
+            'fn = fieldnames(src);',
+            'for fi = 1:numel(fn)',
+            '    if ~isfield(dst, fn{fi})',
+            '        dst.(fn{fi}) = src.(fn{fi});',
+            '    end',
+            'end',
+            'end',
+            'function g = resolveGroupIndex(spec)',
+            'if ~isfield(spec, \'groupIndex\')',
+            '    g = NaN;',
+            '    return',
+            'end',
+            'g = spec.groupIndex;',
+            'end'
+        ].join('\n')
+        const jammerSrc = [
+            'function y = generateJammerBatch(jammerCfg)',
+            'if isfield(jammerCfg, \'toneFreqJitterCyclesPerSample\')',
+            '    y = jammerCfg.toneFreqJitterCyclesPerSample;',
+            'else',
+            '    y = jammerCfg.toneFreq;',
+            'end',
+            'end'
+        ].join('\n')
+        const driverSrc = [
+            'function scenario = driver(profile)',
+            'cfg = iqScenarioConfig(profile);',
+            'spec = struct(\'snrDb\', 5, \'isJammed\', true);',
+            'norm = normalizeSpec(cfg, spec);',
+            'y = generateJammerBatch(norm.jammer);',
+            'scenario = struct();',
+            'scenario.y = y;',
+            'scenario.jammer = norm.jammer;',
+            'end'
+        ].join('\n')
+
+        const ws = makeWorkspace({
+            pathMap: {
+                iqScenarioConfig: '/repo/iqScenarioConfig.m',
+                normalizeSpec: '/repo/normalizeSpec.m',
+                generateJammerBatch: '/repo/generateJammerBatch.m'
+            }
+        })
+        const cfgUri = ws.addFile('/repo/iqScenarioConfig.m', cfgSrc)
+        const normUri = ws.addFile('/repo/normalizeSpec.m', normSrc)
+        const jammerUri = ws.addFile('/repo/generateJammerBatch.m', jammerSrc)
+        ws.addFile('/repo/driver.m', driverSrc)
+
+        // 1. Shape of `cfg` in iqScenarioConfig.m -> complete!
+        const cfgShape = await ws.queryShape(cfgUri, findPos(cfgSrc, 'cfg', 0))
+        assert.deepStrictEqual(cfgShape.coverageCauses, [])
+        assert.strictEqual(cfgShape.fields.waveform.produced, 'always')
+        assert.strictEqual(cfgShape.fields.jammer.children.tone.produced, 'always')
+        assert.strictEqual(cfgShape.fields.jammer.children.tone.children.toneFreqJitterCyclesPerSample.produced, 'conditional')
+        assert.strictEqual(cfgShape.fields.jammer.children.broadband.produced, 'conditional')
+        assert.strictEqual(cfgShape.fields.analysis.consumed, 'required')
+        assert.strictEqual(cfgShape.fields.jammer.consumed, 'required')
+
+        // 2. Shape of `spec` in normalizeSpec.m -> complete!
+        const specShape = await ws.queryShape(normUri, findPos(normSrc, 'spec', 0))
+        assert.deepStrictEqual(specShape.coverageCauses, [])
+        assert.strictEqual(specShape.fields.isJammed.consumed, 'required')
+        assert.strictEqual(specShape.fields.snrDb.consumed, 'optional')
+        assert.strictEqual(specShape.fields.snr.consumed, 'optional')
+        assert.strictEqual(specShape.fields.groupIndex.consumed, 'optional')
+
+        // 3. Wave 9a `findFieldPathUsages` on `toneFreqJitterCyclesPerSample` reaches generateJammerBatch cleanly!
+        const fieldRes = await ws.query(cfgUri, findPos(cfgSrc, 'toneFreqJitterCyclesPerSample', 0))
+        assert.deepStrictEqual(fieldRes.coverageCauses, [])
+        assert.ok(fieldRes.readers.some(r => r.uri === jammerUri))
+    })
+
+    it('primary key-list helper specialization does not leak unspecialized dynamic taint back to specialized callers', async () => {
+        const helperSrc = [
+            'function dst = copySelected(dst, src, keys)',
+            '    for k = keys',
+            '        key = char(k);',
+            '        if isfield(src, key)',
+            '            dst.(key) = src.(key);',
+            '        end',
+            '    end',
+            'end'
+        ].join('\n')
+        const mainSrc = [
+            'function out = main()',
+            '    s = struct(\'freq\', 0.1, \'jitter\', 0.02);',
+            '    d = struct();',
+            '    d = copySelected(d, s, ["freq", "jitter"]);',
+            '    out = d.freq;',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace({
+            pathMap: { copySelected: '/repo/copySelected.m' }
+        })
+        const helperUri = ws.addFile('/repo/copySelected.m', helperSrc)
+        const mainUri = ws.addFile('/repo/main.m', mainSrc)
+
+        // Specialized caller stays complete with zero dynamic leak
+        const sShape = await ws.queryShape(mainUri, findPos(mainSrc, 's', 0))
+        assert.deepStrictEqual(sShape.coverageCauses, [])
+        assert.strictEqual(sShape.fields.freq.consumed, 'optional')
+        assert.strictEqual(sShape.fields.freq.hasExistenceCheck, true)
+        assert.strictEqual(sShape.fields.jitter.consumed, 'optional')
+
+        // Querying directly inside the primary helper itself still fails closed to partial
+        const helperShape = await ws.queryShape(helperUri, findPos(helperSrc, 'src', 0))
+        assert.strictEqual(helperShape.coverageCauses.some(cause => cause.affects.includes('consumed')), true)
+    })
+
+    it('H1 & H2: bounds shared exponential DAG materialization and handles growing-prefix aggregate/persistent cycles without stack overflow', async () => {
+        // H1: 10-way branching depth-8 shared DAG (10^8 logical paths!) + branch join
+        const dagLines = ['function out = buildDag(flag)', 'q0 = struct();']
+        for (let d = 1; d <= 8; d++) {
+            const p = `q${d - 1}`
+            dagLines.push(
+                `q${d} = struct('a',{${p}},'b',{${p}},'c',{${p}},'d',{${p}},'e',{${p}},'f',{${p}},'g',{${p}},'h',{${p}},'i',{${p}},'j',{${p}});`
+            )
+        }
+        dagLines.push('if flag', '    out = q8;', 'else', '    out = q7;', 'end', 'end')
+        const dagSrc = dagLines.join('\n')
+        const wsDag = makeWorkspace()
+        const dagUri = wsDag.addFile('/repo/buildDag.m', dagSrc)
+        const t0 = Date.now()
+        const dagRes = await wsDag.queryShape(dagUri, findPos(dagSrc, 'out', 0), 8)
+        assert.ok(Date.now() - t0 < 5000, 'Bounded DAG materialization took unexpectedly long')
+        function countFields (fields: StructShapeAnalysis['fields']): number {
+            return Object.values(fields).reduce((count, field) => count + 1 + countFields(field.children), 0)
+        }
+        assert.strictEqual(countFields(dagRes.fields), 500)
+        assert.strictEqual(dagRes.unresolvedCandidateCount, 0)
+        assert.deepStrictEqual(new Set(dagRes.coverageCauses), new Set([
+            { kind: 'analysis_limit', affects: ['produced'] },
+            { kind: 'field_limit', affects: ['produced', 'consumed'] }
+        ]))
+
+        // H2a: growing-prefix aggregate cycle via wrap(x) -> c={x}; y=c{1}
+        const aggCycSrc = [
+            'function z = entry()',
+            'a = wrap(struct(\'child\', struct(\'foo\', 1)));',
+            'b = wrap(a.child);',
+            'z = b.foo;',
+            'end',
+            'function y = wrap(x)',
+            'c = {x};',
+            'y = c{1};',
+            'end'
+        ].join('\n')
+        const wsAgg = makeWorkspace()
+        const aggUri = wsAgg.addFile('/repo/aggCyc.m', aggCycSrc)
+        const aggRes = await wsAgg.queryShape(aggUri, findPos(aggCycSrc, 'b', 0))
+        assert.strictEqual(aggRes.coverageCauses.some(cause => cause.affects.includes('produced')), true)
+        assert.strictEqual(aggRes.fields.foo.consumed, 'required')
+
+        // H2b: mutated persistent arg-dependent growing-prefix merge cycle does not stack-overflow
+        const persCycSrc = [
+            'function out = entry()',
+            'a = cacheWrap(struct(\'child\', struct(\'leaf\', 1)));',
+            'b = cacheWrap(a.child);',
+            'dst = struct(\'k\', 1);',
+            'fn = fieldnames(b);',
+            'for fi = 1:numel(fn)',
+            '    dst.(fn{fi}) = b.(fn{fi});',
+            'end',
+            'out = dst;',
+            'end',
+            'function y = cacheWrap(x)',
+            'persistent p',
+            'if isempty(p)',
+            '    p = x;',
+            'end',
+            'y = p;',
+            'end'
+        ].join('\n')
+        const wsPers = makeWorkspace()
+        const persUri = wsPers.addFile('/repo/persCyc.m', persCycSrc)
+        const persRes = await wsPers.queryShape(persUri, findPos(persCycSrc, 'out', 0))
+        assert.strictEqual(persRes.coverageCauses.some(cause => cause.affects.includes('produced')), true)
+        assert.strictEqual(persRes.fields.k.produced, 'always')
+    })
+
+    it('H3: caps nested static string-array loop unrolling with an aggregate budget and falls back with loop_carried_taint', async () => {
+        const keys32 = Array.from({ length: 32 }, (_, i) => `"k${i}"`).join(', ')
+        const src = [
+            'function s = nestedUnroll()',
+            's = struct(\'seed\', 1);',
+            `for k1 = [${keys32}]`,
+            `    for k2 = [${keys32}]`,
+            `        for k3 = [${keys32}]`,
+            `            for k4 = [${keys32}]`,
+            `                for k5 = [${keys32}]`,
+            '                    s.(k5) = 1;',
+            '                end',
+            '            end',
+            '        end',
+            '    end',
+            'end',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/nestedUnroll.m', src)
+        const t0 = Date.now()
+        const res = await ws.queryShape(uri, findPos(src, 's', 0))
+        assert.ok(Date.now() - t0 < 5000, 'Nested unrolling budget exceeded expected runtime')
+        assert.ok(res.coverageCauses.some(cause => cause.kind === 'unresolved_candidates'))
+        assert.ok(res.unresolvedCandidates.some(u => u.kind === 'loop_carried_taint'))
+    })
+
+    it('H5 & H6: preserves nested branch_join identity/taints and correlates killedMask with unconditionalReach in both adjacency orders', async () => {
+        // H5a: nested-join identity (`tmp = s` at first join still reaches `y = s.a` after second `if`)
+        const joinIdSrc = [
+            'function y = joinId(c1, c2)',
+            's = struct(\'a\', 1);',
+            'if c1',
+            '    s.a = 2;',
+            'end',
+            'tmp = s;',
+            'if c2',
+            '    s = struct(\'a\', 3);',
+            'end',
+            'y = s.a;',
+            'end'
+        ].join('\n')
+        const wsJ = makeWorkspace()
+        const jUri = wsJ.addFile('/repo/joinId.m', joinIdSrc)
+        const jRes = await wsJ.queryShape(jUri, findPos(joinIdSrc, 's', 2))
+        assert.deepStrictEqual(jRes.coverageCauses, [])
+        assert.notStrictEqual(jRes.fields.a.consumed, 'never')
+
+        // H5b: try_catch_ambiguous attached to catchEntry join survives subsequent `if` join
+        const taintJoinSrc = [
+            'function out = tryJoin(flag)',
+            's = struct(\'a\', 1);',
+            'try',
+            '    s.a = 2;',
+            '    s.b = 3;',
+            'catch',
+            '    if flag',
+            '        s = struct(\'c\', 4);',
+            '    end',
+            '    out = s;',
+            '    return',
+            'end',
+            'out = s;',
+            'end'
+        ].join('\n')
+        const wsT = makeWorkspace()
+        const tUri = wsT.addFile('/repo/tryJoin.m', taintJoinSrc)
+        const tRes = await wsT.queryShape(tUri, findPos(taintJoinSrc, 'out', 0))
+        assert.strictEqual(tRes.coverageCauses.some(cause => cause.affects.includes('produced')), true)
+        assert.ok(tRes.unresolvedCandidates.some(u => u.kind === 'try_catch_ambiguous'))
+
+        // H6: correlated killedMask + uncondMask in BOTH call orders
+        const h6OrderA = [
+            'function demo(flag)',
+            's = struct(\'x\', 1);',
+            't = s;',
+            't.x = 2;',
+            'readIt(t);',
+            'if flag',
+            '    readIt(s);',
+            'end',
+            'end',
+            'function v = readIt(p)',
+            'v = p.x;',
+            'end'
+        ].join('\n')
+        const h6OrderB = [
+            'function demo(flag)',
+            's = struct(\'x\', 1);',
+            'if flag',
+            '    readIt(s);',
+            'end',
+            't = s;',
+            't.x = 2;',
+            'readIt(t);',
+            'end',
+            'function v = readIt(p)',
+            'v = p.x;',
+            'end'
+        ].join('\n')
+        for (const [label, code] of [['A', h6OrderA], ['B', h6OrderB]] as const) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile(`/repo/h6_${label}.m`, code)
+            const res = await ws.queryShape(uri, findPos(code, 's', 0))
+            assert.deepStrictEqual(res.coverageCauses, [])
+            assert.strictEqual(res.fields.x.consumed, 'optional', `H6 order ${label} falsely invented required read`)
+        }
+    })
+
+    it('H7, H8A/B/C, H9: preserves order-independent symbolic merge projections, formal/output bridges, and cloned producer taints', async () => {
+        // H7: caller order independence for symbolic merge projection
+        const pickHelper = [
+            'function out = pick(d)',
+            'defs = struct(\'x\', 0);',
+            'fn = fieldnames(defs);',
+            'for fi = 1:numel(fn)',
+            '    if ~isfield(d, fn{fi})',
+            '        d.(fn{fi}) = defs.(fn{fi});',
+            '    end',
+            'end',
+            'out = d.x;',
+            'end'
+        ].join('\n')
+        const callerAB = [
+            'function z = entry()',
+            'a = pick(struct());',
+            'b = pick(struct(\'x\', struct(\'leaf\', 1)));',
+            'z = b.leaf;',
+            'end'
+        ].join('\n')
+        const callerBA = [
+            'function z = entry()',
+            'b = pick(struct(\'x\', struct(\'leaf\', 1)));',
+            'a = pick(struct());',
+            'z = b.leaf;',
+            'end'
+        ].join('\n')
+        for (const [label, cSrc] of [['AB', callerAB], ['BA', callerBA]] as const) {
+            const ws = makeWorkspace({ pathMap: { pick: '/repo/pick.m' } })
+            ws.addFile('/repo/pick.m', pickHelper)
+            const cUri = ws.addFile(`/repo/entry_${label}.m`, cSrc)
+            const res = await ws.queryShape(cUri, findPos(cSrc, 'b', 0))
+            assert.deepStrictEqual(res.coverageCauses, [])
+            assert.strictEqual(res.fields.leaf.produced, 'always')
+            assert.strictEqual(res.fields.leaf.consumed, 'required')
+        }
+
+        // H8A: mixed specialized + ordinary calls on primary helper preserve formal producer completeness while isolating specialized caller
+        const pickPrimSrc = [
+            'function [v, f] = pickPrim(s, k)',
+            'f = s.fixed;',
+            'v = s.(k);',
+            'end'
+        ].join('\n')
+        const mixCallerSrc = [
+            'function out = mixEntry(dynK)',
+            's1 = struct(\'fixed\', 1, \'specOnly\', 2);',
+            's2 = struct(\'fixed\', 3, \'dynOnly\', 4);',
+            '[v1, f1] = pickPrim(s1, \'specOnly\');',
+            '[v2, f2] = pickPrim(s2, dynK);',
+            'out = v1 + f1 + v2 + f2;',
+            'end'
+        ].join('\n')
+        const ws8A = makeWorkspace({ pathMap: { pickPrim: '/repo/pickPrim.m' } })
+        const pUri = ws8A.addFile('/repo/pickPrim.m', pickPrimSrc)
+        const mUri = ws8A.addFile('/repo/mixEntry.m', mixCallerSrc)
+        const formalRes = await ws8A.queryShape(pUri, findPos(pickPrimSrc, 's', 0))
+        assert.strictEqual(formalRes.coverageCauses.some(cause => cause.affects.includes('produced')), false)
+        assert.strictEqual(formalRes.fields.fixed.produced, 'always')
+        assert.strictEqual(formalRes.fields.specOnly.produced, 'conditional')
+        assert.strictEqual(formalRes.fields.dynOnly.produced, 'conditional')
+        const specCallerRes = await ws8A.queryShape(mUri, findPos(mixCallerSrc, 's1', 0))
+        assert.deepStrictEqual(specCallerRes.coverageCauses, [])
+        assert.strictEqual(specCallerRes.fields.fixed.consumed, 'required')
+        assert.strictEqual(specCallerRes.fields.specOnly.consumed, 'required')
+        // Static Wave 9a query on `s.fixed` inside primary helper sees BOTH callers
+        const fixedFieldRes = await ws8A.query(pUri, findPos(pickPrimSrc, 'fixed', 0))
+        assert.strictEqual(fixedFieldRes.coverageCauses.some(cause => cause.affects.includes('producer')), false)
+        assert.strictEqual(fixedFieldRes.producers.length, 2)
+
+        // H8B: parameter-dependent output query inside `wrap` sees caller consumption while keeping distinct callers isolated
+        const wrapSrc = [
+            'function out = wrap(s)',
+            'out = struct();',
+            'out.cfg = s;',
+            'end'
+        ].join('\n')
+        const wrapSingleCaller = [
+            'function y = main()',
+            's = struct(\'a\', 1);',
+            'q = wrap(s);',
+            'y = q.cfg.a;',
+            'end'
+        ].join('\n')
+        const ws8B1 = makeWorkspace({ pathMap: { wrap: '/repo/wrap.m' } })
+        const wUri1 = ws8B1.addFile('/repo/wrap.m', wrapSrc)
+        ws8B1.addFile('/repo/main.m', wrapSingleCaller)
+        const outRes1 = await ws8B1.queryShape(wUri1, findPos(wrapSrc, 'out', 0))
+        assert.deepStrictEqual(outRes1.coverageCauses, [])
+        assert.strictEqual(outRes1.fields.cfg.children.a.consumed, 'required')
+
+        const wrapTwoCallers = [
+            'function y = main()',
+            's1 = struct(\'a\', 1);',
+            's2 = struct(\'a\', 2);',
+            'q1 = wrap(s1);',
+            'q2 = wrap(s2);',
+            'y = q2.cfg.a;',
+            'end'
+        ].join('\n')
+        const ws8B2 = makeWorkspace({ pathMap: { wrap: '/repo/wrap.m' } })
+        const wUri2 = ws8B2.addFile('/repo/wrap.m', wrapSrc)
+        const cUri2 = ws8B2.addFile('/repo/main.m', wrapTwoCallers)
+        const s1Res = await ws8B2.queryShape(cUri2, findPos(wrapTwoCallers, 's1', 0))
+        assert.deepStrictEqual(s1Res.coverageCauses, [])
+        assert.strictEqual(s1Res.fields.a.consumed, 'never', 'Caller 1 must stay isolated from Caller 2')
+        const outRes2 = await ws8B2.queryShape(wUri2, findPos(wrapSrc, 'out', 0))
+        assert.strictEqual(outRes2.fields.cfg.children.a.consumed, 'optional')
+
+        // H8C: formal `src` inside `fillMissing` observes merge-local optional read even when instantiated
+        const fillSrc = [
+            'function out = testShallow()',
+            'dst = struct(\'shared\', 1);',
+            'src = struct(\'shared\', 2, \'onlySrc\', 3);',
+            'out = fillMissing(dst, src);',
+            'end',
+            'function dst = fillMissing(dst, src)',
+            'fn = fieldnames(src);',
+            'for fi = 1:numel(fn)',
+            '    if ~isfield(dst, fn{fi})',
+            '        dst.(fn{fi}) = src.(fn{fi});',
+            '    end',
+            'end',
+            'end'
+        ].join('\n')
+        const ws8C = makeWorkspace()
+        const f8CUri = ws8C.addFile('/repo/fillFormal.m', fillSrc)
+        const formalSrcPos = findPos(fillSrc, 'src)', 0)
+        const formalSrcRes = await ws8C.queryShape(f8CUri, formalSrcPos)
+        assert.deepStrictEqual(formalSrcRes.coverageCauses, [])
+        assert.strictEqual(formalSrcRes.fields.onlySrc.consumed, 'optional')
+        assert.strictEqual(formalSrcRes.fields.onlySrc.readers.length, 1)
+
+        // H9: cloned struct literal preserves producer dynamic-key taint at caller
+        const dynLitSrc = [
+            'function out = wrapDyn(s)',
+            'key = \'extra\';',
+            'out = struct(\'payload\', {s}, key, 1);',
+            'end',
+            'function r = main()',
+            'r = wrapDyn(struct(\'x\', 1));',
+            'end'
+        ].join('\n')
+        const ws9 = makeWorkspace()
+        const w9Uri = ws9.addFile('/repo/wrapDyn.m', dynLitSrc)
+        const r9Res = await ws9.queryShape(w9Uri, findPos(dynLitSrc, 'r = wrapDyn', 0))
+        assert.strictEqual(r9Res.coverageCauses.some(cause => cause.affects.includes('produced')), true)
+        assert.ok(r9Res.unresolvedCandidates.some(u => u.kind === 'dynamic_field_access'))
+    })
+
+    it('H10, H11, H12: handles conditional break/continue, disjoint dynamic writes, and shallow merge fallback/ownership/shadowing', async () => {
+        // H10a: conditional continue & break inside unrolled loop keep subsequent read optional
+        const h10Src = [
+            'function out = loopExits(s, flag)',
+            'for k = ["a", "b"]',
+            '    if ~isfield(s, k)',
+            '        continue',
+            '    end',
+            '    v = s.(k);',
+            'end',
+            'for k2 = ["c", "d"]',
+            '    if flag',
+            '        break',
+            '    end',
+            '    w = s.(k2);',
+            'end',
+            'out = struct();',
+            'for i = 1:3',
+            '    out = struct(\'fromCont\', 1);',
+            '    continue',
+            'end',
+            'end'
+        ].join('\n')
+        const ws10 = makeWorkspace()
+        const u10 = ws10.addFile('/repo/loopExits.m', h10Src)
+        const s10Pos = findPos(h10Src, '(s, flag)', 0)
+        const s10Res = await ws10.queryShape(u10, Position.create(s10Pos.line, s10Pos.character + 1))
+        assert.strictEqual(s10Res.fields.a.consumed, 'optional')
+        assert.strictEqual(s10Res.fields.b.consumed, 'optional')
+        assert.strictEqual(s10Res.fields.c.consumed, 'optional')
+        assert.strictEqual(s10Res.fields.d.consumed, 'optional')
+        const out10Res = await ws10.queryShape(u10, findPos(h10Src, 'out', 0))
+        assert.deepStrictEqual(out10Res.coverageCauses, [])
+        assert.strictEqual(out10Res.fields.fromCont.produced, 'conditional')
+
+        // H11: disjoint dynamic write `s.other.(k) = 2` does not drop `y = s.good.x` or contaminate `s.good`
+        const h11Src = [
+            'function y = disjointDyn(k)',
+            's = struct(\'other\', struct());',
+            's.good = struct(\'x\', 1);',
+            's.other.(k) = 2;',
+            'y = s.good.x;',
+            'end'
+        ].join('\n')
+        const ws11 = makeWorkspace()
+        const u11 = ws11.addFile('/repo/disjointDyn.m', h11Src)
+        const goodShape = await ws11.queryShape(u11, findPos(h11Src, 'good', 0))
+        assert.deepStrictEqual(goodShape.coverageCauses, [])
+        assert.strictEqual(goodShape.fields.x.produced, 'always')
+        assert.strictEqual(goodShape.fields.x.consumed, 'required')
+        assert.strictEqual(goodShape.unresolvedCandidates.length, 0)
+        const goodField = await ws11.query(u11, findPos(h11Src, 'x', 0))
+        assert.deepStrictEqual(goodField.coverageCauses, [])
+        assert.strictEqual(goodField.readers.length, 1)
+
+        // H12a: unknown primary in overwrite merge preserves guaranteed fallback field `mustStay`
+        const h12aSrc = [
+            'function dst = overwriteUnknown(src)',
+            'dst = struct(\'mustStay\', 1);',
+            'fn = fieldnames(src);',
+            'for fi = 1:numel(fn)',
+            '    dst.(fn{fi}) = src.(fn{fi});',
+            'end',
+            'end'
+        ].join('\n')
+        const ws12a = makeWorkspace()
+        const u12a = ws12a.addFile('/repo/overwriteUnknown.m', h12aSrc)
+        const res12a = await ws12a.queryShape(u12a, findPos(h12aSrc, 'dst', 0))
+        assert.strictEqual(res12a.coverageCauses.some(cause => cause.affects.includes('produced')), true)
+        assert.ok(res12a.fields.mustStay != null, 'mustStay was dropped under unknown primary merge')
+        assert.strictEqual(res12a.fields.mustStay.produced, 'always')
+        assert.strictEqual(res12a.fields.mustStay.status, 'partial')
+
+        // H12b & H12c: overwrite key ownership (`src` does not inherit `dst.own`) + root conditional shadowing
+        const h12bcSrc = [
+            'function [y, z] = mergeOwnership(flag)',
+            'src = struct(\'new\', 2);',
+            'dst = struct(\'own\', 1);',
+            'fn = fieldnames(src);',
+            'for fi = 1:numel(fn)',
+            '    dst.(fn{fi}) = src.(fn{fi});',
+            'end',
+            'y = dst.own;',
+            'z = dst.new;',
+            'src2 = struct(\'k\', 1);',
+            'dst2 = struct();',
+            'if flag',
+            '    dst2.k = 9;',
+            'end',
+            'fn2 = fieldnames(src2);',
+            'for fi2 = 1:numel(fn2)',
+            '    if ~isfield(dst2, fn2{fi2})',
+            '        dst2.(fn2{fi2}) = src2.(fn2{fi2});',
+            '    end',
+            'end',
+            'w = dst2.k;',
+            'end'
+        ].join('\n')
+        const ws12bc = makeWorkspace()
+        const u12bc = ws12bc.addFile('/repo/mergeOwnership.m', h12bcSrc)
+        const srcShape = await ws12bc.queryShape(u12bc, findPos(h12bcSrc, 'src', 0))
+        assert.deepStrictEqual(srcShape.coverageCauses, [])
+        assert.strictEqual(srcShape.fields.own, undefined, 'dst.own must not leak onto src')
+        assert.strictEqual(srcShape.fields.new.consumed, 'required')
+        const src2Shape = await ws12bc.queryShape(u12bc, findPos(h12bcSrc, 'src2', 0))
+        assert.deepStrictEqual(src2Shape.coverageCauses, [])
+        assert.strictEqual(src2Shape.fields.k.consumed, 'optional', 'Conditionally shadowed key must be optional, not required')
+    })
+
+    it('M1, M2, M4, M5, M6, M7, M8, M12: validates invalid field probes, aliased memo contexts, builtin shadowing, direct/repeated cursors, dynamic rmfield/overwrite cleanup, single &/| and throwing loops, unknown merge anti-exclusion, and excluded targets', async () => {
+        // M1: keep constructor and toString when the source also probes empty and __proto__ names
+        const m1Src = [
+            'function s = probes()',
+            's = struct(\'a\', 1, \'constructor\', 2, \'toString\', 3);',
+            't1 = isfield(s, "");',
+            't2 = isfield(s, \'__proto__\');',
+            'end'
+        ].join('\n')
+        const wsM1 = makeWorkspace()
+        const uM1 = wsM1.addFile('/repo/probes.m', m1Src)
+        const rM1 = await wsM1.queryShape(uM1, findPos(m1Src, 's', 0))
+        assert.deepStrictEqual(rM1.coverageCauses, [])
+        const serializedM1 = JSON.parse(JSON.stringify(rM1))
+        assert.deepStrictEqual(Object.keys(serializedM1.fields), ['a', 'constructor', 'toString'])
+        assert.strictEqual(serializedM1.fields.constructor.produced, 'always')
+        assert.strictEqual(serializedM1.fields.toString.produced, 'always')
+
+        // M2: aliased out.a = t; out.b = t expands distinct descendant consumption contexts in BOTH orders
+        const makeM2 = (swap: boolean) => [
+            'function out = aliasCtx(p)',
+            't = struct();',
+            't.u = p;',
+            't.v = struct(\'x\', 1);',
+            'out = struct();',
+            swap ? 'out.b = t;' : 'out.a = t;',
+            swap ? 'out.a = t;' : 'out.b = t;',
+            'x = out.a.v.x;',
+            'y = out.b.u.y;',
+            'end'
+        ].join('\n')
+        for (const swap of [false, true]) {
+            const code = makeM2(swap)
+            const ws = makeWorkspace()
+            const uri = ws.addFile(`/repo/m2_${swap ? 'ba' : 'ab'}.m`, code)
+            const res = await ws.queryShape(uri, findPos(code, 'out', 0))
+            assert.strictEqual(
+                res.coverageCauses.some(cause => cause.affects.includes('produced')),
+                true,
+                `M2 swap=${swap} missed unbound p`
+            )
+            assert.strictEqual(res.fields.b.children.u.status, 'partial')
+            assert.ok(res.unresolvedCandidates.some(u => u.kind === 'unbound_param'))
+        }
+
+        // M4: workspace private/length.m shadowing prevents canonical struct_merge collapse
+        const m4Src = [
+            'function dst = mergeShadow()',
+            'dst = struct(\'a\', 1);',
+            'src = struct(\'b\', 2);',
+            'fn = fieldnames(src);',
+            'for fi = 1:length(fn)',
+            '    dst.(fn{fi}) = src.(fn{fi});',
+            'end',
+            'end'
+        ].join('\n')
+        const shadowLenSrc = 'function n = length(x)\nn = 0;\nend\n'
+        const wsM4 = makeWorkspace({ pathMap: { length: '/repo/private/length.m' } })
+        wsM4.addFile('/repo/private/length.m', shadowLenSrc)
+        const uM4 = wsM4.addFile('/repo/mergeShadow.m', m4Src)
+        const rM4 = await wsM4.queryShape(uM4, findPos(m4Src, 'dst', 0))
+        assert.strictEqual(
+            rM4.coverageCauses.some(cause => cause.affects.includes('produced')),
+            true,
+            'Shadowed length must prevent canonical merge collapse'
+        )
+
+        // M5: direct loop literal cursor (`generateGroupBatch` pattern), repeated lexical cursor union, and reassigned formal rejection
+        const m5Src = [
+            'function demo(cfg)',
+            'for fieldName = ["waveform", "analysis"]',
+            '    name = char(fieldName);',
+            '    if ~isfield(cfg, name)',
+            '        error(\'missing\');',
+            '    end',
+            'end',
+            's = struct();',
+            's.left = struct(\'a\', 1);',
+            's.right = struct(\'b\', 1);',
+            'for k = ["left", "right"]',
+            '    item = s.(k);',
+            'end',
+            'end'
+        ].join('\n')
+        const wsM5 = makeWorkspace()
+        const uM5 = wsM5.addFile('/repo/m5.m', m5Src)
+        const directLitRes = await wsM5.query(uM5, findPos(m5Src, 'waveform', 0))
+        assert.deepStrictEqual(directLitRes.query.segments, ['waveform'])
+        assert.ok(directLitRes.existenceChecks.length >= 1)
+        const itemShape = await wsM5.queryShape(uM5, findPos(m5Src, 'item', 0))
+        assert.deepStrictEqual(itemShape.coverageCauses, [])
+        assert.strictEqual(itemShape.fields.a.produced, 'conditional')
+        assert.strictEqual(itemShape.fields.b.produced, 'conditional')
+
+        const m5ReassignSrc = [
+            'function main()',
+            's = struct(\'x\', 1);',
+            'v = badHelper(s, \'x\');',
+            'end',
+            'function v = badHelper(s, k)',
+            's = struct(\'x\', 99);',
+            'v = s.(k);',
+            'end'
+        ].join('\n')
+        const wsM5r = makeWorkspace()
+        const uM5r = wsM5r.addFile('/repo/m5r.m', m5ReassignSrc)
+        const badKeyCursor = await wsM5r.tryQuery(uM5r, findPos(m5ReassignSrc, '\'x\'', 1))
+        assert.ok(badKeyCursor.outcome === 'unsupported')
+
+        // M6: dynamic rmfield downgrades always->conditional; exact overwrite clears stale truncatedByDepth and subtree uncertainty
+        const m6RmSrc = [
+            'function s = dynRm(k)',
+            's = struct(\'a\', 1, \'b\', 2);',
+            's = rmfield(s, k);',
+            'end'
+        ].join('\n')
+        const wsM6a = makeWorkspace()
+        const uM6a = wsM6a.addFile('/repo/dynRm.m', m6RmSrc)
+        const rM6a = await wsM6a.queryShape(uM6a, findPos(m6RmSrc, 's', 0))
+        assert.strictEqual(rM6a.coverageCauses.some(cause => cause.affects.includes('produced')), true)
+        assert.strictEqual(rM6a.fields.a.produced, 'conditional')
+        assert.strictEqual(rM6a.fields.a.status, 'partial')
+        assert.strictEqual(rM6a.fields.b.produced, 'conditional')
+
+        const m6OwSrc = [
+            'function s = overwriteClean(u)',
+            's = struct(\'a\', struct(\'b\', 1));',
+            's.c = u;',
+            's.a = 2;',
+            's.c = 3;',
+            'end'
+        ].join('\n')
+        const wsM6b = makeWorkspace()
+        const uM6b = wsM6b.addFile('/repo/overwriteClean.m', m6OwSrc)
+        const rM6b = await wsM6b.queryShape(uM6b, findPos(m6OwSrc, 's', 0), 1)
+        assert.deepStrictEqual(rM6b.coverageCauses, [])
+        assert.strictEqual(rM6b.truncatedByDepth, false)
+
+        // M7: single & / | short-circuiting in `if` + nonempty throwing literal-loop helper summary
+        const m7Src = [
+            'function checkGuard(s)',
+            'if isfield(s, \'optAnd\') & s.optAnd > 0',
+            '    v = s.optAnd;',
+            'end',
+            'if ~isfield(s, \'reqOr1\') | ~isfield(s, \'reqOr2\')',
+            '    alwaysFailLoop();',
+            'end',
+            'end',
+            'function alwaysFailLoop()',
+            'for k = ["a", "b"]',
+            '    error(\'boom\');',
+            'end',
+            'end'
+        ].join('\n')
+        const wsM7 = makeWorkspace()
+        const uM7 = wsM7.addFile('/repo/m7.m', m7Src)
+        const rM7 = await wsM7.queryShape(uM7, findPos(m7Src, 's', 0))
+        assert.strictEqual(rM7.fields.optAnd.consumed, 'optional')
+        assert.strictEqual(rM7.fields.reqOr1.consumed, 'required')
+        assert.strictEqual(rM7.fields.reqOr2.consumed, 'required')
+
+        // M8: unknown canonical merge in separate scope emits Wave 9a anti-exclusion unresolved candidate
+        const m8Src = [
+            'function y = main(x)',
+            'y = x.targetField;',
+            'end',
+            'function dst = unknownMerge(dst, src)',
+            'fn = fieldnames(src);',
+            'for fi = 1:numel(fn)',
+            '    dst.(fn{fi}) = src.(fn{fi});',
+            'end',
+            'end'
+        ].join('\n')
+        const wsM8 = makeWorkspace()
+        const uM8 = wsM8.addFile('/repo/m8.m', m8Src)
+        const rM8 = await wsM8.query(uM8, findPos(m8Src, 'targetField', 0))
+        assert.ok(rM8.coverageCauses.some(cause => cause.kind === 'unresolved_candidates'))
+        assert.ok(rM8.unresolvedCandidates.some(u => u.kind === 'fieldnames_introspection'))
+
+        // M12: excluded target file (absent from eligibleKeys) returns unsupported
+        const wsM12 = makeWorkspace()
+        const uM12 = wsM12.addFile('/repo/node_modules/excluded.m', 'function s = excluded()\ns = struct(\'a\', 1);\nend\n')
+        wsM12.eligibleKeys.delete(canonicalFileKey(uM12))
+        const rM12Shape = await wsM12.tryQueryShape(uM12, findPos('function s = excluded()\ns = struct(\'a\', 1);\nend\n', 's', 0))
+        assert.ok(rM12Shape.outcome === 'unsupported')
+        assert.ok(rM12Shape.reason.includes('excluded'))
+    })
+})

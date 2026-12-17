@@ -5,14 +5,34 @@ import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex, {
     FunctionContainer, FunctionOrUnboundIdentifier, FunctionParentScope,
     Identifier, IdentifierMap, MatlabClassdefInfo, MatlabClassInfo, MatlabCodeInfo, MatlabFunctionInfo,
-    MatlabFunctionScopeInfo, MatlabGlobalScopeInfo, MatlabVariableInfo, NamedRange, ReferenceInfo, ScopedNamedRange
+    MatlabFunctionScopeInfo, MatlabGlobalScopeInfo, MatlabVariableInfo, NamedRange, ReferenceInfo, ScopedNamedRange,
+    TrackedFileInfoView
 } from './FileInfoIndex'
 import { Actions, reportTelemetryAction } from '../logging/TelemetryUtils'
 import PathResolver from '../providers/navigation/PathResolver'
 import * as fs from 'fs/promises'
 import Indexer from './Indexer'
-import { URI } from 'vscode-uri'
 import { isPositionWithinRange } from '../utils/PositionUtils'
+import { canonicalFileKey } from '../utils/CanonicalUriUtils'
+import { areRangesEqual } from '../utils/RangeUtils'
+import {
+    EMPTY_SCOPE_IMPORT_TABLE,
+    parsePersistentDeclarations,
+    parseScopeImports,
+    ScopeImportTable,
+    SourceIndex
+} from './MatlabSourceRecovery'
+export {
+    CrossFileReferencesDependencies,
+    findCrossFileReferences,
+    findOpenDocumentByUri,
+    ReferenceCompletenessStatus,
+    ReferenceSymbolScope,
+    ReferencesWithStatusResult,
+    resolveTargetDescriptor,
+    TargetDescriptor,
+    UnresolvedCandidateInfo
+} from './CrossFileReferenceEngine'
 
 export enum RequestType {
     Definition,
@@ -44,23 +64,38 @@ export function reportTelemetry (type: RequestType, errorCondition = ''): void {
     reportTelemetryAction(action, errorCondition)
 }
 
-//////////////////////// Public API ///////////////////////////
+/// ///////////////////// Public API ///////////////////////////
 
 export interface RefsAndDefsResult {
     references: Location[]
     definitions: Location[]
 }
 
+function getScopeImportsForSearch (
+    sourceIndex: SourceIndex | null | undefined,
+    scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
+    parentImports?: ScopeImportTable
+): ScopeImportTable {
+    if (sourceIndex == null) {
+        return EMPTY_SCOPE_IMPORT_TABLE
+    }
+    if (!scope.functionOrUnboundReferences.has('import') && parentImports?.hasAnyImportOrAmbiguity !== true) {
+        return EMPTY_SCOPE_IMPORT_TABLE
+    }
+    const globalScope = getGlobalScope(scope)
+    return parseScopeImports(sourceIndex, scope, globalScope.codeInfo.conditionalBlocks, parentImports, globalScope.codeInfo.uri)
+}
+
 /**
  * Finds references of the identifier at a particular position in a document.
- * 
+ *
  * References are found throughout the file the identifier is in; additionally,
  * for class methods and properties, the files in an enclosing class folder are
  * searched. An empty array is returned if the operation fails or if there is
  * no (supported) identifier at the given position.
- * 
+ *
  * Ranges in returned locations should not be modified.
- * 
+ *
  * @param uri The URI of the document containing the position for which to find references
  * @param position The position in the document for which to find references
  * @param fileInfoIndex The file info index (which would contain the code data for the
@@ -69,7 +104,11 @@ export interface RefsAndDefsResult {
  * @param requestType The type of request being made (used for telemetry reporting)
  * @returns Locations of the references for the identifier at the given position
  */
-export function findReferences (
+/**
+ * Finds local (file / @Class-scoped) references of the identifier at a particular position.
+ * Used by file-local features (e.g. RenameSymbolProvider) that intentionally stay file/@Class-scoped.
+ */
+export function findLocalReferences (
     uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>,
     requestType: RequestType
 ): Location[] {
@@ -82,14 +121,26 @@ export function findReferences (
     }
 
     const [scopedId, codeInfo] = refsParams
+    const sourceIndex = SourceIndex.forUri(codeInfo.uri, fileInfoIndex, documentManager)
 
     reportTelemetry(requestType)
-    return findRefsOrDefs(scopedId, codeInfo, ResultType.References)
+    return findRefsOrDefs(scopedId, codeInfo, ResultType.References, sourceIndex)
+}
+
+/**
+ * Backward-compatible alias for {@link findLocalReferences}.
+ * Cross-file reference requests should use {@link findCrossFileReferences}.
+ */
+export function findReferences (
+    uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>,
+    requestType: RequestType
+): Location[] {
+    return findLocalReferences(uri, position, fileInfoIndex, documentManager, requestType)
 }
 
 /**
  * Finds definitions/write references of the identifier at a particular position in a document.
- * 
+ *
  * Definitions are found throughout the file the identifier is in; additionally,
  * for class methods and properties, the files in an enclosing class folder are
  * searched. If no definitions of a class, function, or presumably unbound
@@ -99,9 +150,9 @@ export function findReferences (
  * beyond the one selected will be considered until a declaration is found. An
  * empty array is returned if the operation fails or if there is no (supported)
  * identifier at the given position.
- * 
+ *
  * Ranges in returned locations should not be modified.
- * 
+ *
  * @param uri The URI of the document containing the position for which to find definitions
  * @param position The position in the document for which to find definitions
  * @param fileInfoIndex The file info index (which would contain the code data for the
@@ -114,10 +165,11 @@ export function findReferences (
  */
 export async function findDefinitions (
     uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>,
-    pathResolver: PathResolver, indexer: Indexer, requestType: RequestType
+    pathResolver: PathResolver, indexer: Indexer, requestType: RequestType,
+    trackedView?: TrackedFileInfoView
 ): Promise<Location[]> {
     const defsParams = getScopedIdAndCodeInfo(
-        uri, position, fileInfoIndex, documentManager, requestType
+        uri, position, fileInfoIndex, documentManager, requestType, trackedView
     )
 
     if (defsParams == null) {
@@ -125,46 +177,47 @@ export async function findDefinitions (
     }
 
     const [scopedId, codeInfo] = defsParams
-    
+    const sourceIndex = SourceIndex.forUri(codeInfo.uri, fileInfoIndex, documentManager, trackedView)
+
     reportTelemetry(requestType)
 
     // First check within the current file's (and
     // associated class info's) code data
-    const defsInCodeData: Location[] = findRefsOrDefs(scopedId, codeInfo, ResultType.Definitions)
-    
+    const defsInCodeData: Location[] = findRefsOrDefs(scopedId, codeInfo, ResultType.Definitions, sourceIndex)
+
     if (defsInCodeData.length > 0) {
         return defsInCodeData
     }
-    
+
     // If no definitions are found in the current file/
     // associated class and the identifier type is able to
     // be defined outside the file, look for definitions
     // on the path
     if (scopedId instanceof ClassReference || scopedId instanceof ScopedFunctionOrUnboundReference) {
-        return await findDefinitionsOnPathWithExpansion(scopedId, uri, pathResolver, indexer, fileInfoIndex)
+        return await findDefinitionsOnPathWithExpansion(scopedId, uri, pathResolver, indexer, fileInfoIndex, trackedView)
     }
-    
+
     return []
 }
 
 /**
  * Finds references and definitions of the identifier at a particular position in a document.
- * 
+ *
  * References and definitions are found throughout the file the identifier is
  * in; additionally, for class methods and properties, the files in an enclosing
  * class folder are searched. Empty arrays are returned if the operation fails
  * or if there is no (supported) identifier at the given position.
- * 
+ *
  * The definitions returned are a subset of the references returned, where
  * equality for two range objects is defined as whether they represent the same
  * range, even if the objects do not have the same identity.
- * 
+ *
  * Note that the path is not searched for definitions even if no definitions are
  * found; use {@link findReferences} and {@link findDefinitions} separately if
  * you want this definition finding behavior.
- * 
+ *
  * Ranges in returned locations should not be modified.
- * 
+ *
  * @param uri The URI of the document containing the position for which to find refs & defs
  * @param position The position in the document for which to find refs & defs
  * @param fileInfoIndex The file info index (which would contain the code data for the
@@ -173,12 +226,16 @@ export async function findDefinitions (
  * @param requestType The type of request being made (used for telemetry reporting)
  * @returns References and definitions for the identifier at the given position
  */
-export function findReferencesAndDefinitions (
+/**
+ * Finds local (file / @Class-scoped) references and definitions of the identifier at a position.
+ */
+export function findLocalReferencesAndDefinitions (
     uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>,
-    requestType: RequestType
+    requestType: RequestType,
+    trackedView?: TrackedFileInfoView
 ): RefsAndDefsResult {
     const refsAndDefsParams = getScopedIdAndCodeInfo(
-        uri, position, fileInfoIndex, documentManager, requestType
+        uri, position, fileInfoIndex, documentManager, requestType, trackedView
     )
 
     if (refsAndDefsParams == null) {
@@ -186,21 +243,29 @@ export function findReferencesAndDefinitions (
     }
 
     const [scopedId, codeInfo] = refsAndDefsParams
+    const sourceIndex = SourceIndex.forUri(codeInfo.uri, fileInfoIndex, documentManager, trackedView)
 
     reportTelemetry(requestType)
-    return findRefsOrDefs(scopedId, codeInfo, ResultType.All)
+    return findRefsOrDefs(scopedId, codeInfo, ResultType.All, sourceIndex)
+}
+
+export function findReferencesAndDefinitions (
+    uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>,
+    requestType: RequestType
+): RefsAndDefsResult {
+    return findLocalReferencesAndDefinitions(uri, position, fileInfoIndex, documentManager, requestType)
 }
 
 /**
  * Finds the selected identifier component at a particular position in a document.
- * 
+ *
  * If the identifier containing the given position has individual component
  * information (i.e., it is a variable, function, or presumably unbound reference),
  * the named range for the selected component is returned; otherwise, the named
  * range for the identifier as a whole is returned.
- * 
+ *
  * The returned objects should not be modified.
- * 
+ *
  * @param uri The URI of the document containing the position for which to find the selected identifier component
  * @param position The position in the document for which to find the selected identifier component
  * @param fileInfoIndex The file info index (which would contain the code data for the
@@ -229,7 +294,7 @@ export function findSelectedIdentifierComponent (
     }
 }
 
-//////////////////////// Finding identifier at cursor position /////////////////////////
+/// ///////////////////// Finding identifier at cursor position /////////////////////////
 
 /**
  * Represents an identifier presumed to be a class reference based on
@@ -282,6 +347,18 @@ class ScopedFunctionDeclarationId {
 }
 
 /**
+ * Represents a method prototype declaration identifier inside a classdef
+ * `methods` block (e.g., for `@Class` supplementary methods).
+ */
+class ScopedMethodPrototypeDeclarationId {
+    constructor (
+        readonly id: NamedRange,
+        readonly methodInfo: MatlabFunctionInfo,
+        readonly classdefInfo: MatlabClassdefInfo
+    ) {}
+}
+
+/**
  * Represents a property declaration identifier (in a properties
  * block of a class).
  */
@@ -296,6 +373,7 @@ type ScopedReference =
     | ScopedVariableReference
     | ScopedFunctionOrUnboundReference
     | ScopedFunctionDeclarationId
+    | ScopedMethodPrototypeDeclarationId
     | ScopedPropertyDeclarationId
 
 type IdentifierScope =
@@ -306,26 +384,26 @@ type IdentifierScope =
 
 /**
  * Recursively searches a scope to find the info for the identifier at a given position.
- * 
+ *
  * @param scope The scope to search for identifiers (recursively)
  * @param position The position to find an identifier at
  * @returns A scoped reference representing the identifier found, the scope the identifier
  *     is directly contained within (if it is not a class reference), and the selected
  *     component if applicable, or null if no identifier is found
  */
-function getIdentifierAtPosition (scope: IdentifierScope | undefined, position: Position): ScopedReference | null {
+function getIdentifierAtPosition (scope: IdentifierScope | undefined, position: Position, sourceIndex: SourceIndex | null = null): ScopedReference | null {
     if (scope === undefined) {
         return null
     }
 
     if (scope instanceof MatlabCodeInfo) {
-        const result = getIdentifierAtPosition(scope.globalScopeInfo, position)
-        if (result) return result
+        const result = getIdentifierAtPosition(scope.globalScopeInfo, position, sourceIndex)
+        if (result != null) return result
 
         // Class references are stored in the top-level
         // code info regardless of scope
         const classRef: NamedRange | null = searchIdentifierMap(scope.classReferences, position)
-        if (classRef) return new ClassReference(classRef)
+        if (classRef != null) return new ClassReference(classRef)
     } else if (scope instanceof MatlabClassdefInfo) {
         const classInfo: MatlabClassInfo = scope.classInfo
 
@@ -337,27 +415,39 @@ function getIdentifierAtPosition (scope: IdentifierScope | undefined, position: 
             // Note: only check methods whose parent scope is a classdef -
             // other methods are supplementary class methods defined in
             // a different file
-            if (functionScope?.parentScope instanceof MatlabClassdefInfo
-                && isPositionWithinRange(position, functionScope.range)
+            if (functionScope?.parentScope instanceof MatlabClassdefInfo &&
+                isPositionWithinRange(position, functionScope.range)
             ) {
-                return getIdentifierAtPosition(functionScope, position)
+                return getIdentifierAtPosition(functionScope, position, sourceIndex)
+            }
+
+            const proto = functionInfo.prototypeDeclaration
+            if (
+                proto != null &&
+                canonicalFileKey(proto.uri) === canonicalFileKey(scope.parentScope.codeInfo.uri) &&
+                isPositionWithinRange(position, proto.declarationNameId.range)
+            ) {
+                if (proto.declarationNameId.name.includes('.')) {
+                    return null
+                }
+                return new ScopedMethodPrototypeDeclarationId(proto.declarationNameId, functionInfo, scope)
             }
         }
 
         const prop: ScopedNamedRange | null = searchReferences([...classInfo.properties.values()], position)
-        if (prop) return new ScopedPropertyDeclarationId(prop, scope)
+        if (prop != null) return new ScopedPropertyDeclarationId(prop, scope)
     } else { // global or function scope
         if (scope instanceof MatlabGlobalScopeInfo) {
             const classdef = scope.classScope?.classdefInfo
-            if (classdef && isPositionWithinRange(position, classdef.range)) {
-                return getIdentifierAtPosition(classdef, position)
+            if ((classdef != null) && isPositionWithinRange(position, classdef.range)) {
+                return getIdentifierAtPosition(classdef, position, sourceIndex)
             }
         }
 
         for (const functionInfo of scope.functionScopes.values()) {
             const functionScope = functionInfo.functionScopeInfo
-            if (functionScope && isPositionWithinRange(position, functionScope.range)) {
-                return getIdentifierAtPosition(functionInfo.functionScopeInfo, position)
+            if ((functionScope != null) && isPositionWithinRange(position, functionScope.range)) {
+                return getIdentifierAtPosition(functionInfo.functionScopeInfo, position, sourceIndex)
             }
         }
 
@@ -375,7 +465,7 @@ function getIdentifierAtPosition (scope: IdentifierScope | undefined, position: 
         }
 
         const varRef: Identifier | null = searchIdentifierMap(scope.variables, position)
-        if (varRef) {
+        if (varRef != null) {
             const selectedComponentIndex: number | null = getSelectedComponentIndex(varRef, position)
             if (selectedComponentIndex != null) {
                 return new ScopedVariableReference(varRef, selectedComponentIndex, scope)
@@ -387,12 +477,29 @@ function getIdentifierAtPosition (scope: IdentifierScope | undefined, position: 
         const functionOrUnboundRef: FunctionOrUnboundIdentifier | null = searchIdentifierMap(
             scope.functionOrUnboundReferences, position
         )
-        if (functionOrUnboundRef) {
+        if (functionOrUnboundRef != null) {
             const selectedComponentIndex: number | null = getSelectedComponentIndex(functionOrUnboundRef, position)
             if (selectedComponentIndex != null) {
                 return new ScopedFunctionOrUnboundReference(functionOrUnboundRef, selectedComponentIndex, scope)
             } else {
                 return null
+            }
+        }
+
+        // Recover cursor placed directly on a `persistent x` declaration identifier
+        if (sourceIndex != null && scope instanceof MatlabFunctionScopeInfo) {
+            const persistentDecls = parsePersistentDeclarations(sourceIndex, scope)
+            for (const [pName, pRanges] of persistentDecls.entries()) {
+                for (const pRange of pRanges) {
+                    if (isPositionWithinRange(position, pRange)) {
+                        const syntheticId: Identifier = {
+                            name: pName,
+                            range: pRange,
+                            components: [{ name: pName, range: pRange }]
+                        }
+                        return new ScopedVariableReference(syntheticId, 0, scope)
+                    }
+                }
             }
         }
     }
@@ -402,7 +509,7 @@ function getIdentifierAtPosition (scope: IdentifierScope | undefined, position: 
 
 /**
  * Searches an identifier map for a reference whose range contains the given cursor position.
- * 
+ *
  * @param map The identifier map to search
  * @param position The position to search for
  * @returns The found reference or null if not found
@@ -412,7 +519,7 @@ function searchIdentifierMap<T extends NamedRange> (
 ): T | null {
     for (const refInfo of map.values()) {
         const searchResult = searchReferences(refInfo.references, position)
-        if (searchResult) return searchResult
+        if (searchResult != null) return searchResult
     }
 
     return null
@@ -420,7 +527,7 @@ function searchIdentifierMap<T extends NamedRange> (
 
 /**
  * Searches a list of references for a reference whose range contains the given cursor position.
- * 
+ *
  * @param refs The list of references to search
  * @param position The position to search for
  * @returns The found reference or null if not found
@@ -437,7 +544,7 @@ function searchReferences<T extends NamedRange> (refs: T[], position: Position):
 
 /**
  * Determines the index of the component of a given identifier that contains the given cursor position.
- * 
+ *
  * @param id The identifier containing the cursor position
  * @param position The cursor position to check against each component's range
  * @returns The index of the component that contains the position, or null if none do
@@ -451,7 +558,7 @@ function getSelectedComponentIndex (id: Identifier, position: Position): number 
     return null
 }
 
-/////////////////////// Finding refs & defs main function //////////////////
+/// //////////////////// Finding refs & defs main function //////////////////
 
 /** Designates whether the references, definitions, or both of the given scoped id should be returned */
 enum ResultType {
@@ -462,42 +569,44 @@ enum ResultType {
 
 /**
  * Finds references and/or definitions of an identifier.
- * 
+ *
  * Use {@link getIdentifierAtPosition} to get the {@link scopedId} at a cursor
  * position. References and definitions will only be found in the file whose code
  * info is provided, unless the identifier is a class method or property, in which
  * case references and definitions will be found in the associated class info.
- * 
+ *
  * @param scopedId The scoped reference to find references and/or definitions for
  * @param codeInfo The code info for the file containing the scoped reference
  * @param resultType Determines whether to return references, definitions, or both
  * @returns Locations of references, definitions, or both, depending on the {@link resultType}
  */
-function findRefsOrDefs (scopedId: ScopedReference, codeInfo: MatlabCodeInfo, resultType: ResultType.References | ResultType.Definitions): Location[]
-function findRefsOrDefs (scopedId: ScopedReference, codeInfo: MatlabCodeInfo, resultType: ResultType.All): RefsAndDefsResult
+function findRefsOrDefs (scopedId: ScopedReference, codeInfo: MatlabCodeInfo, resultType: ResultType.References | ResultType.Definitions, sourceIndex?: SourceIndex | null): Location[]
+function findRefsOrDefs (scopedId: ScopedReference, codeInfo: MatlabCodeInfo, resultType: ResultType.All, sourceIndex?: SourceIndex | null): RefsAndDefsResult
 function findRefsOrDefs (
-    scopedId: ScopedReference, codeInfo: MatlabCodeInfo, resultType: ResultType
+    scopedId: ScopedReference, codeInfo: MatlabCodeInfo, resultType: ResultType, sourceIndex: SourceIndex | null = null
 ): Location[] | RefsAndDefsResult {
     if (scopedId instanceof ClassReference) {
         return findClassRefsOrDefs(scopedId.id.name, codeInfo, resultType)
     } else if (scopedId instanceof ScopedVariableReference) {
-        return findVarSourcedRefsOrDefs(scopedId, codeInfo, resultType)
+        return findVarSourcedRefsOrDefs(scopedId, codeInfo, resultType, sourceIndex)
     } else if (scopedId instanceof ScopedFunctionOrUnboundReference) {
-        return findFunctionOrUnboundRefsOrDefs(scopedId, codeInfo, resultType)
+        return findFunctionOrUnboundRefsOrDefs(scopedId, codeInfo, resultType, sourceIndex)
     } else if (scopedId instanceof ScopedFunctionDeclarationId) {
-        return findFunctionDeclarationRefsOrDefs(scopedId, codeInfo, resultType)
+        return findFunctionDeclarationRefsOrDefs(scopedId, codeInfo, resultType, sourceIndex)
+    } else if (scopedId instanceof ScopedMethodPrototypeDeclarationId) {
+        return findMethodPrototypeDeclarationRefsOrDefs(scopedId, codeInfo, resultType)
     } else { // ScopedPropertyDeclarationId
         return findPropertyDeclarationRefsOrDefs(scopedId, codeInfo, resultType)
     }
 }
 
-///////////////// Finding class refs & defs //////////////////////
+/// ////////////// Finding class refs & defs //////////////////////
 
 /**
  * Finds references and/or definitions of a ClassReference throughout a single file.
- * 
+ *
  * The ClassReference is assumed to refer to a class.
- * 
+ *
  * @param idName The name of the class to find references and/or definitions for
  * @param codeInfo The code info for the file containing the class reference
  * @param resultType Determines whether to return references, definitions, or both
@@ -528,9 +637,17 @@ function findClassRefsOrDefs (
         // could not be defined
         const probableConstructor: MatlabFunctionInfo | undefined = classScope!.functionScopes.get(idName)
 
-        if (probableConstructor?.isConstructor) {
+        if (probableConstructor?.isConstructor === true) {
+            if (
+                probableConstructor.prototypeDeclaration != null &&
+                canonicalFileKey(probableConstructor.prototypeDeclaration.uri) === canonicalFileKey(codeInfo.uri)
+            ) {
+                const protoId = probableConstructor.prototypeDeclaration.declarationNameId
+                refs?.push(protoId)
+                defs?.push(protoId)
+            }
             const constructorDeclarationId: NamedRange | undefined = probableConstructor.functionScopeInfo?.declarationNameId
-            if (constructorDeclarationId) {
+            if (constructorDeclarationId != null) {
                 // Constructor declaration names are not recorded
                 // in the class references map
                 refs?.push(constructorDeclarationId)
@@ -548,13 +665,13 @@ function findClassRefsOrDefs (
     )
 }
 
-//////////////////// Finding property declaration refs & defs ////////////////////
+/// ///////////////// Finding property declaration refs & defs ////////////////////
 
 /**
  * Finds references and/or definitions of a ScopedPropertyDeclarationId throughout a class.
- * 
+ *
  * The ScopedPropertyDeclarationId always refers to a class property.
- * 
+ *
  * @param scopedId The property declaration id to find references and/or definitions for
  * @param codeInfo The code info for the file containing the property declaration id
  * @param resultType Determines whether to return references, definitions, or both
@@ -566,8 +683,8 @@ function findPropertyDeclarationRefsOrDefs (
     const needRefs = resultType !== ResultType.Definitions
     const needDefs = resultType !== ResultType.References
 
-    let fileScopedRefs: FileScopedIdentifier[] | undefined = needRefs ? [] : undefined
-    let fileScopedDefs: FileScopedIdentifier[] | undefined = needDefs ? [] : undefined
+    const fileScopedRefs: FileScopedIdentifier[] | undefined = needRefs ? [] : undefined
+    const fileScopedDefs: FileScopedIdentifier[] | undefined = needDefs ? [] : undefined
 
     sweepAndAccumulatePropertyRefsOrDefs(fileScopedRefs, fileScopedDefs, scopedId.scope.classInfo, scopedId.id.name)
 
@@ -576,23 +693,67 @@ function findPropertyDeclarationRefsOrDefs (
     )
 }
 
-//////////////////// Finding function declaration refs & defs ////////////////////
+/// ///////////////// Finding function declaration refs & defs ////////////////////
 
 /**
  * Finds references and/or definitions of a ScopedFunctionDeclarationId.
- * 
+ *
  * The ScopedFunctionDeclarationId may refer to a function or a method. If it refers to
  * a function, references and/or definitions will be found throughout the file. If it
  * refers to a method, references and/or definitions will be found throughout the
  * associated class.
- * 
+ *
  * @param scopedId The function declaration id to find references and/or definitions for
  * @param codeInfo The code info for the file containing the function declaration id
  * @param resultType Determines whether to return references, definitions, or both
  * @returns Locations of references, definitions, or both, depending on the {@link resultType}
  */
+function collectMethodDeclarationLocations (methodInfo: MatlabFunctionInfo): Location[] {
+    const defs: Location[] = []
+    const pushUnique = (loc: Location): void => {
+        const alreadyPresent = defs.some(existing =>
+            canonicalFileKey(existing.uri) === canonicalFileKey(loc.uri) &&
+            areRangesEqual(existing.range, loc.range)
+        )
+        if (!alreadyPresent) {
+            defs.push(loc)
+        }
+    }
+    const proto = methodInfo.prototypeDeclaration
+    if (proto != null) {
+        pushUnique(Location.create(proto.uri, proto.declarationNameId.range))
+    }
+    const methodScopeInfo = methodInfo.functionScopeInfo
+    if (methodScopeInfo != null) {
+        pushUnique(Location.create(getUri(methodScopeInfo), methodScopeInfo.declarationNameId.range))
+    }
+    return defs
+}
+
+function findMethodPrototypeDeclarationRefsOrDefs (
+    scopedId: ScopedMethodPrototypeDeclarationId, codeInfo: MatlabCodeInfo, resultType: ResultType
+): Location[] | RefsAndDefsResult {
+    if (scopedId.methodInfo.isConstructor) {
+        return findClassRefsOrDefs(scopedId.id.name, codeInfo, resultType)
+    }
+
+    const needRefs = resultType !== ResultType.Definitions
+    const fileScopedRefs: FileScopedIdentifier[] | undefined = needRefs ? [] : undefined
+    const defs: Location[] = collectMethodDeclarationLocations(scopedId.methodInfo)
+
+    if (fileScopedRefs != null) {
+        sweepAndAccumulateFunctionlikeReferencesEntry(
+            fileScopedRefs, scopedId.classdefInfo.classInfo, scopedId.id.name, FunctionlikeType.Method,
+            scopedId.methodInfo.isStaticMethod
+        )
+    }
+
+    return dottedFunctionlikeIdentifierNarrowCombineAndFormat(fileScopedRefs, defs, scopedId, true, resultType)
+}
+
 function findFunctionDeclarationRefsOrDefs (
-    scopedId: ScopedFunctionDeclarationId, codeInfo: MatlabCodeInfo, resultType: ResultType
+    scopedId: ScopedFunctionDeclarationId, codeInfo: MatlabCodeInfo, resultType: ResultType,
+    sourceIndex: SourceIndex | null = null
 ): Location[] | RefsAndDefsResult {
     if (scopedId.declaredFunctionScope.functionInfo.isConstructor) {
         return findClassRefsOrDefs(scopedId.id.name, codeInfo, resultType)
@@ -604,18 +765,20 @@ function findFunctionDeclarationRefsOrDefs (
 
     const fileScopedRefs: FileScopedIdentifier[] | undefined = needRefs ? [] : undefined
 
-    const defs: Location[] = [Location.create(codeInfo.uri, scopedId.id.range)]
+    const defs: Location[] = isMethod
+        ? collectMethodDeclarationLocations(scopedId.declaredFunctionScope.functionInfo)
+        : [Location.create(codeInfo.uri, scopedId.id.range)]
 
-    if (fileScopedRefs) {
+    if (fileScopedRefs != null) {
         if (isMethod) {
             sweepAndAccumulateFunctionlikeReferencesEntry(
                 fileScopedRefs, codeInfo.associatedClassInfo!, scopedId.id.name, FunctionlikeType.Method,
-                scopedId.declaredFunctionScope.functionInfo.isStaticMethod
+                scopedId.declaredFunctionScope.functionInfo.isStaticMethod, sourceIndex
             )
         } else {
             sweepAndAccumulateFunctionlikeReferencesEntry(
                 fileScopedRefs, functionParentScopeToFunctionContainer(scopedId.declaredFunctionScope.parentScope),
-                scopedId.id.name, FunctionlikeType.Function
+                scopedId.id.name, FunctionlikeType.Function, false, sourceIndex
             )
         }
     }
@@ -623,26 +786,27 @@ function findFunctionDeclarationRefsOrDefs (
     return dottedFunctionlikeIdentifierNarrowCombineAndFormat(fileScopedRefs, defs, scopedId, isMethod, resultType)
 }
 
-///////////////////// Finding function or unbound refs & defs /////////////////////
+/// ////////////////// Finding function or unbound refs & defs /////////////////////
 // (the first component of the selected identifier
 // is a function or unbound reference)
 
 /**
  * Finds references and/or definitions of a ScopedFunctionOrUnboundReference.
- * 
+ *
  * The ScopedFunctionOrUnboundReference may refer to a function, a presumably unbound
  * reference, or a method. If it refers to a function or a presumably unbound
  * reference, references and/or definitions will be found throughout the file. If it
  * refers to a method, references and/or definitions will be found throughout the
  * associated class.
- * 
+ *
  * @param scopedId The function or unbound reference to find references and/or definitions for
  * @param codeInfo The code info for the file containing the function or unbound reference
  * @param resultType Determines whether to return references, definitions, or both
  * @returns Locations of references, definitions, or both, depending on the {@link resultType}
  */
 function findFunctionOrUnboundRefsOrDefs (
-    scopedId: ScopedFunctionOrUnboundReference, codeInfo: MatlabCodeInfo, resultType: ResultType
+    scopedId: ScopedFunctionOrUnboundReference, codeInfo: MatlabCodeInfo, resultType: ResultType,
+    sourceIndex: SourceIndex | null = null
 ): Location[] | RefsAndDefsResult {
     const needRefs = resultType !== ResultType.Definitions
 
@@ -650,7 +814,7 @@ function findFunctionOrUnboundRefsOrDefs (
     const defs: Location[] = []
 
     const refsOrDefsType = accumulateFunctionOrUnboundRefsOrDefsNoDefFound(
-        fileScopedRefs, defs, scopedId.scope, scopedId.id, codeInfo, false, false
+        fileScopedRefs, defs, scopedId.scope, scopedId.id, codeInfo, false, false, sourceIndex
     )
 
     return dottedFunctionlikeIdentifierNarrowCombineAndFormat(
@@ -660,9 +824,9 @@ function findFunctionOrUnboundRefsOrDefs (
 
 /**
  * Accumulates the references and/or definitions of a function or unbound identifier.
- * 
+ *
  * This function does not take into account dotted identifier narrowing.
- * 
+ *
  * Important notes:
  *   - This function traverses the code info tree *upwards*. The initial call should have
  *     {@link scopedId} set to the scope containing the function or unbound identifier. The
@@ -672,7 +836,7 @@ function findFunctionOrUnboundRefsOrDefs (
  *   - The function/method declaration id is not accumulated into the references array. This
  *     identifier, accumulated into the definitions array, should be added as a reference by
  *     the caller if needed.
- * 
+ *
  * @param fileScopedRefs Array to accumulate references in, or undefined if references are not needed
  *     (see above)
  * @param defs Array to accumulate definitions in
@@ -690,27 +854,49 @@ function findFunctionOrUnboundRefsOrDefs (
 function accumulateFunctionOrUnboundRefsOrDefsNoDefFound (
     fileScopedRefs: FileScopedIdentifier[] | undefined, defs: Location[], currentScope: FunctionParentScope,
     id: FunctionOrUnboundIdentifier, codeInfo: MatlabCodeInfo, firstArgIdDeclarationFound: boolean,
-    presumedClassInstanceFound: boolean
+    presumedClassInstanceFound: boolean, sourceIndex: SourceIndex | null = null,
+    hasAmbiguousImport = false
 ): FunctionlikeType {
     if (currentScope instanceof MatlabGlobalScopeInfo) {
         return accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope(
-            fileScopedRefs, defs, currentScope, id, codeInfo, presumedClassInstanceFound
+            fileScopedRefs, defs, currentScope, id, codeInfo, presumedClassInstanceFound, sourceIndex, hasAmbiguousImport
         )
     } else if (currentScope instanceof MatlabClassdefInfo) {
         return accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope(
-            fileScopedRefs, defs, currentScope.parentScope, id, codeInfo, presumedClassInstanceFound
+            fileScopedRefs, defs, currentScope.parentScope, id, codeInfo, presumedClassInstanceFound, sourceIndex, hasAmbiguousImport
         )
     } else { // MatlabFunctionScopeInfo
+        // Explicit import or ambiguous import in this scope prevents binding to outer nested/local functions
+        const scopeImports = sourceIndex != null ? getScopeImportsForSearch(sourceIndex, currentScope) : EMPTY_SCOPE_IMPORT_TABLE
+        if (scopeImports.hasOwnAmbiguity) {
+            hasAmbiguousImport = true
+        }
+        if (scopeImports.getOwnExactByAlias().has(id.components[0].name)) {
+            if (hasAmbiguousImport) {
+                return FunctionlikeType.Unbound
+            }
+            if (fileScopedRefs != null) {
+                sweepAndAccumulateFunctionlikeReferencesEntry(
+                    fileScopedRefs, codeInfo.globalScopeInfo, id.components[0].name, FunctionlikeType.Unbound, false, sourceIndex
+                )
+            }
+            return FunctionlikeType.Unbound
+        }
+
         const declarationId: NamedRange | undefined =
             currentScope.functionScopes.get(id.components[0].name)?.functionScopeInfo?.declarationNameId
 
         // If the function is declared in the current scope
-        if (declarationId) {
+        if (declarationId != null) {
+            // Do not return a definite local/nested binding across an own or intervening ambiguous import
+            if (hasAmbiguousImport) {
+                return FunctionlikeType.Unbound
+            }
             defs.push(Location.create(codeInfo.uri, declarationId.range))
 
-            if (fileScopedRefs) {
+            if (fileScopedRefs != null) {
                 sweepAndAccumulateFunctionlikeReferencesEntry(
-                    fileScopedRefs, currentScope, id.components[0].name, FunctionlikeType.Function
+                    fileScopedRefs, currentScope, id.components[0].name, FunctionlikeType.Function, false, sourceIndex
                 )
             }
 
@@ -718,7 +904,7 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFound (
         } else {
             // If it is possible for the identifier to be a
             // function-syntax method call
-            if (id.firstArgIdName && !firstArgIdDeclarationFound) {
+            if (id.firstArgIdName != null && id.firstArgIdName.length > 0 && !firstArgIdDeclarationFound) {
                 if (isDirectPresumedClassInstance(id.firstArgIdName, currentScope)) {
                     // If we are in a method's top-level scope
                     // and the first argument of the identifier/call
@@ -746,7 +932,7 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFound (
             }
 
             return accumulateFunctionOrUnboundRefsOrDefsNoDefFound(
-                fileScopedRefs, defs, currentScope.parentScope, id, codeInfo, firstArgIdDeclarationFound, presumedClassInstanceFound
+                fileScopedRefs, defs, currentScope.parentScope, id, codeInfo, firstArgIdDeclarationFound, presumedClassInstanceFound, sourceIndex, hasAmbiguousImport
             )
         }
     }
@@ -758,16 +944,27 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFound (
  */
 function accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope (
     fileScopedRefs: FileScopedIdentifier[] | undefined, defs: Location[], currentScope: MatlabGlobalScopeInfo,
-    id: FunctionOrUnboundIdentifier, codeInfo: MatlabCodeInfo, presumedClassInstanceFound: boolean
+    id: FunctionOrUnboundIdentifier, codeInfo: MatlabCodeInfo, presumedClassInstanceFound: boolean,
+    sourceIndex: SourceIndex | null = null, hasAmbiguousImport = false
 ): FunctionlikeType {
-    const declarationId: NamedRange | undefined =
-        currentScope.functionScopes.get(id.components[0].name)?.functionScopeInfo?.declarationNameId
-    
+    const globalImports = sourceIndex != null ? getScopeImportsForSearch(sourceIndex, currentScope) : EMPTY_SCOPE_IMPORT_TABLE
+    if (globalImports.hasOwnAmbiguity) {
+        hasAmbiguousImport = true
+    }
+    if (hasAmbiguousImport) {
+        // Do not bind to file-local functions or treat as definite local references/rename edits across ambiguity
+        return FunctionlikeType.Unbound
+    }
+    const shadowedByGlobalExplicitImport = globalImports.getOwnExactByAlias().has(id.components[0].name)
+    const declarationId: NamedRange | undefined = shadowedByGlobalExplicitImport
+        ? undefined
+        : currentScope.functionScopes.get(id.components[0].name)?.functionScopeInfo?.declarationNameId
+
     let sweepFunctionlikeType: FunctionlikeType
-    
+
     // Note that local function calls take precedence
     // over function-syntax method calls
-    if (declarationId) {
+    if (declarationId != null) {
         defs.push(Location.create(codeInfo.uri, declarationId.range))
 
         sweepFunctionlikeType = FunctionlikeType.Function
@@ -782,51 +979,49 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope (
         // Constructor calls are considered class references when
         // in the classdef file, but should be treated as unbound
         // references if in a supplementary method file.
-        if (referencedMethod && !referencedMethod.isStaticMethod && !referencedMethod.isConstructor) {
-            const methodScopeInfo: MatlabFunctionScopeInfo | undefined = referencedMethod.functionScopeInfo
-            if (methodScopeInfo) {
-                defs.push(Location.create(getUri(methodScopeInfo), methodScopeInfo.declarationNameId.range))
-            }
-            
+        if ((referencedMethod != null) && !referencedMethod.isStaticMethod && !referencedMethod.isConstructor) {
+            defs.push(...collectMethodDeclarationLocations(referencedMethod))
+
             sweepFunctionlikeType = FunctionlikeType.Method
         } else {
             sweepFunctionlikeType = FunctionlikeType.Unbound
         }
     }
 
-    if (fileScopedRefs) {
+    if (fileScopedRefs != null) {
         sweepAndAccumulateFunctionlikeReferencesEntry(
             fileScopedRefs,
             sweepFunctionlikeType === FunctionlikeType.Method ? codeInfo.associatedClassInfo! : currentScope,
-            id.components[0].name, sweepFunctionlikeType, false
+            id.components[0].name, sweepFunctionlikeType, false, sourceIndex
         )
     }
 
     return sweepFunctionlikeType
 }
 
-////////////////// Finding var refs & defs /////////////////////
+/// /////////////// Finding var refs & defs /////////////////////
 // (the first component of the selected identifier is a
 // variable reference)
 
 /**
  * Finds references and/or definitions of a ScopedVariableReference.
- * 
+ *
  * The ScopedVariableReference may refer to a variable (including structs), a
  * method, or a class property. If it refers to a variable, references and/or
  * definitions will be found throughout the file. If it refers to a method or
  * class property, references and/or definitions will be found throughout the
  * associated class.
- * 
+ *
  * @param scopedId The variable reference to find references and/or definitions for
  * @param codeInfo The code info for the file containing the variable reference
  * @param resultType Determines whether to return references, definitions, or both
  * @returns Locations of references, definitions, or both, depending on the {@link resultType}
  */
 function findVarSourcedRefsOrDefs (
-    scopedId: ScopedVariableReference, codeInfo: MatlabCodeInfo, resultType: ResultType
+    scopedId: ScopedVariableReference, codeInfo: MatlabCodeInfo, resultType: ResultType,
+    sourceIndex: SourceIndex | null = null
 ): Location[] | RefsAndDefsResult {
-    const rawResult: VarSourcedRefsOrDefs = findVarSourcedRefsOrDefsHelper(scopedId, codeInfo, resultType)
+    const rawResult: VarSourcedRefsOrDefs = findVarSourcedRefsOrDefsHelper(scopedId, codeInfo, resultType, sourceIndex)
 
     switch (rawResult.type) {
         case VarSourcedReferenceType.Method:
@@ -837,7 +1032,7 @@ function findVarSourcedRefsOrDefs (
             return dottedPropertyIdentifierNarrowCombineAndFormat(
                 rawResult.refs, rawResult.defs, rawResult.declaration, scopedId, resultType
             )
-        case VarSourcedReferenceType.Variable:
+        case VarSourcedReferenceType.Variable: {
             const needRefs = resultType !== ResultType.Definitions
             const needDefs = resultType !== ResultType.References
 
@@ -857,6 +1052,7 @@ function findVarSourcedRefsOrDefs (
             }
 
             return formatRefsOrDefsResult(refs, defs, resultType)
+        }
     }
 }
 
@@ -892,7 +1088,7 @@ type VarSourcedRefsOrDefs =
 
 /**
  * Helper for {@link findVarSourcedRefsOrDefs} that returns a raw result.
- * 
+ *
  * Take note of the following for the raw result:
  *   - Dotted identifier narrowing is not taken into account.
  *   - If {@link scopedId} refers to a method, the method declaration id is not returned
@@ -903,7 +1099,8 @@ type VarSourcedRefsOrDefs =
  *     the declaration, should be added as a reference/definition by the caller if needed.
  */
 function findVarSourcedRefsOrDefsHelper (
-    scopedId: ScopedVariableReference, codeInfo: MatlabCodeInfo, resultType: ResultType
+    scopedId: ScopedVariableReference, codeInfo: MatlabCodeInfo, resultType: ResultType,
+    sourceIndex: SourceIndex | null = null
 ): VarSourcedRefsOrDefs {
     const needRefs = resultType !== ResultType.Definitions
 
@@ -919,7 +1116,7 @@ function findVarSourcedRefsOrDefsHelper (
 
     if (scopedId.scope instanceof MatlabGlobalScopeInfo) {
         if (scopedId.scope.globals.has(firstComponentName)) {
-            return getGlobalVarRefsOrDefs(codeInfo, firstComponentName, needRefs, needDefsVariableOrProperty)
+            return getGlobalVarRefsOrDefs(codeInfo, firstComponentName, needRefs, needDefsVariableOrProperty, sourceIndex)
         } else {
             return getScriptLevelVarRefsOrDefs(
                 scopedId.scope, firstComponentName, codeInfo.uri, needRefs, needDefsVariableOrProperty
@@ -938,8 +1135,7 @@ function findVarSourcedRefsOrDefsHelper (
 
         for (let currentScope: FunctionParentScope = scopedId.scope;
             currentScope instanceof MatlabFunctionScopeInfo;
-            currentScope = currentScope.parentScope)
-        {
+            currentScope = currentScope.parentScope) {
             if (functionScopeHasShadowingDeclaration(currentScope, firstComponentName, true)) {
                 if (isDirectPresumedClassInstance(firstComponentName, currentScope) && scopedId.selectedComponentIndex > 0) {
                     const potentialClassMemberName = scopedId.id.components[1].name
@@ -947,7 +1143,7 @@ function findVarSourcedRefsOrDefsHelper (
                     const referencedProperty: NamedRange | undefined =
                         codeInfo.associatedClassInfo?.properties.get(potentialClassMemberName)
 
-                    if (referencedProperty) {
+                    if (referencedProperty != null) {
                         return getVarSourcedPropertyRefsOrDefs(
                             Location.create(
                                 getUri(codeInfo.associatedClassInfo!.classdefInfo!),
@@ -959,15 +1155,15 @@ function findVarSourcedRefsOrDefsHelper (
                     const referencedMethod: MatlabFunctionInfo | undefined =
                         codeInfo.associatedClassInfo?.functionScopes.get(potentialClassMemberName)
 
-                    if (referencedMethod && !referencedMethod.isConstructor) {
+                    if ((referencedMethod != null) && !referencedMethod.isConstructor) {
                         return getVarSourcedMethodRefsOrDefs(
                             referencedMethod, potentialClassMemberName, codeInfo, needRefs
                         )
                     }
                 }
-                
+
                 if (currentScope.globals.has(firstComponentName)) {
-                    return getGlobalVarRefsOrDefs(codeInfo, firstComponentName, needRefs, needDefsVariableOrProperty)
+                    return getGlobalVarRefsOrDefs(codeInfo, firstComponentName, needRefs, needDefsVariableOrProperty, sourceIndex)
                 }
 
                 // If the variable is declared as a function parameter
@@ -980,23 +1176,32 @@ function findVarSourcedRefsOrDefsHelper (
                 break
             }
 
+            const isPersistentHere = sourceIndex != null &&
+                parsePersistentDeclarations(sourceIndex, currentScope).has(firstComponentName)
+            if (isPersistentHere) {
+                // Persistent variables are strictly owned by their declaring function
+                // (never binding to an outer function's same-named variable).
+                sweepSourceScope = currentScope
+                break
+            }
+
             if ((currentScope.variables.get(firstComponentName)?.definitions.length ?? 0) > 0) {
                 sweepSourceScope = currentScope
             }
         }
 
         return getVarRefsOrDefsFromFunctionSweep(
-            sweepSourceScope, firstComponentName, codeInfo.uri, needRefs, needDefsVariableOrProperty
+            sweepSourceScope, firstComponentName, codeInfo.uri, needRefs, needDefsVariableOrProperty, sourceIndex
         )
     }
 }
 
 /**
  * Finds the references and/or definitions of a variable reference referring to a class property.
- * 
+ *
  * The references and definitions will not include the property declaration, which will
  * be returned separately. Dotted identifier narrowing is not taken into account.
- * 
+ *
  * @param propertyDeclaration The location of the property's declaration
  * @param propertyName The name of the property to find references and/or definitions for
  * @param codeInfo The code info for the file containing the original variable reference
@@ -1009,7 +1214,7 @@ function getVarSourcedPropertyRefsOrDefs (
 ): VarSourcedPropertyRefsOrDefs {
     const fileScopedRefs: FileScopedIdentifier[] | undefined = needRefs ? [] : undefined
     const fileScopedDefs: FileScopedIdentifier[] | undefined = needDefs ? [] : undefined
-    
+
     sweepAndAccumulatePropertyRefsOrDefs(fileScopedRefs, fileScopedDefs, codeInfo.associatedClassInfo!, propertyName)
 
     return {
@@ -1022,10 +1227,10 @@ function getVarSourcedPropertyRefsOrDefs (
 
 /**
  * Finds the references and/or definitions of a variable reference referring to a method.
- * 
+ *
  * The references will not include the method declaration, which will be returned as a
  * definition. Dotted identifier narrowing is not taken into account.
- * 
+ *
  * @param methodInfo The method's function info
  * @param methodName The name of the method to find references and/or definitions for
  * @param codeInfo The code info for the file containing the original variable reference
@@ -1037,15 +1242,9 @@ function getVarSourcedMethodRefsOrDefs (
     needRefs: boolean
 ): VarSourcedMethodRefsOrDefs {
     const fileScopedRefs: FileScopedIdentifier[] | undefined = needRefs ? [] : undefined
-    const defs: Location[] = []
+    const defs: Location[] = collectMethodDeclarationLocations(methodInfo)
 
-    const methodScopeInfo = methodInfo.functionScopeInfo
-
-    if (methodScopeInfo) {
-        defs.push(Location.create(getUri(methodScopeInfo), methodScopeInfo.declarationNameId.range))
-    }
-
-    if (fileScopedRefs) {
+    if (fileScopedRefs != null) {
         sweepAndAccumulateFunctionlikeReferencesEntry(
             fileScopedRefs, codeInfo.associatedClassInfo!, methodName, FunctionlikeType.Method,
             methodInfo.isStaticMethod
@@ -1055,15 +1254,15 @@ function getVarSourcedMethodRefsOrDefs (
     return {
         type: VarSourcedReferenceType.Method,
         refs: fileScopedRefs,
-        defs: defs
+        defs
     }
 }
 
 /**
  * Finds the references and/or definitions of a variable reference referring to a non-global, script-level variable.
- * 
+ *
  * Dotted identifier narrowing is not taken into account.
- * 
+ *
  * @param scope The global scope containing the variable reference
  * @param firstComponentName The name of the first component of the variable reference to find
  *     references and/or definitions for
@@ -1084,15 +1283,15 @@ function getScriptLevelVarRefsOrDefs (
     if (needDefs) {
         res.defs = getFileScopedVariableDefinitionsForFirstComponentName(scope.variables, firstComponentName, uri)
     }
-    
+
     return res
 }
 
 /**
  * Finds the references and/or definitions of a variable reference referring to a non-global, function-scoped variable.
- * 
+ *
  * Dotted identifier narrowing is not taken into account.
- * 
+ *
  * @param sweepSourceScope The function scope for which all of its nested scopes in which the variable
  *     is not shadowed by a function parameter or global declaration can contain references to the
  *     variable, and no other scopes can contain references to the variable
@@ -1105,12 +1304,12 @@ function getScriptLevelVarRefsOrDefs (
  */
 function getVarRefsOrDefsFromFunctionSweep (
     sweepSourceScope: MatlabFunctionScopeInfo, firstComponentName: string, uri: string, needRefs: boolean,
-    needDefs: boolean
+    needDefs: boolean, sourceIndex: SourceIndex | null = null
 ): VarSourcedVariableRefsOrDefs {
     const fileScopedRefs: FileScopedIdentifier[] | undefined = needRefs ? [] : undefined
     const fileScopedDefs: FileScopedIdentifier[] | undefined = needDefs ? [] : undefined
 
-    sweepAndAccumulateVarRefsOrDefs(fileScopedRefs, fileScopedDefs, sweepSourceScope, firstComponentName, uri)
+    sweepAndAccumulateVarRefsOrDefs(fileScopedRefs, fileScopedDefs, sweepSourceScope, firstComponentName, uri, sourceIndex)
 
     return {
         type: VarSourcedReferenceType.Variable,
@@ -1121,9 +1320,9 @@ function getVarRefsOrDefsFromFunctionSweep (
 
 /**
  * Finds the references and/or definitions of a variable reference referring to a global variable.
- * 
+ *
  * Dotted identifier narrowing is not taken into account.
- * 
+ *
  * @param codeInfo The code info for the file containing the variable reference
  * @param firstComponentName The name of the first component of the variable reference to find
  *     references and/or definitions for
@@ -1132,13 +1331,14 @@ function getVarRefsOrDefsFromFunctionSweep (
  * @returns Information about the variable's references and/or definitions
  */
 function getGlobalVarRefsOrDefs (
-    codeInfo: MatlabCodeInfo, firstComponentName: string, needRefs: boolean, needDefs: boolean
+    codeInfo: MatlabCodeInfo, firstComponentName: string, needRefs: boolean, needDefs: boolean,
+    sourceIndex: SourceIndex | null = null
 ): VarSourcedVariableRefsOrDefs {
     const fileScopedRefs: FileScopedIdentifier[] | undefined = needRefs ? [] : undefined
     const fileScopedDefs: FileScopedIdentifier[] | undefined = needDefs ? [] : undefined
 
     sweepAndAccumulateGlobalVarRefsOrDefs(
-        fileScopedRefs, fileScopedDefs, codeInfo.globalScopeInfo, firstComponentName, codeInfo.uri, false
+        fileScopedRefs, fileScopedDefs, codeInfo.globalScopeInfo, firstComponentName, codeInfo.uri, false, sourceIndex
     )
 
     return {
@@ -1150,13 +1350,13 @@ function getGlobalVarRefsOrDefs (
 
 /**
  * Accumulates the references and/or definitions of a variable reference referring to a non-global, function-scoped variable.
- * 
+ *
  * This function "sweeps" down from the given scope, accumulating references and definitions from
  * that scope and any nested scopes in which the variable is not shadowed by a function parameter
  * or global declaration.
- * 
+ *
  * Dotted identifier narrowing is not taken into account.
- * 
+ *
  * @param refs Array to accumulate references in, or undefined if references are not needed
  * @param defs Array to accumulate definitions in, or undefined if definitions are not needed
  * @param scope The scope to sweep from
@@ -1166,28 +1366,57 @@ function getGlobalVarRefsOrDefs (
  */
 function sweepAndAccumulateVarRefsOrDefs (
     refs: FileScopedIdentifier[] | undefined, defs: FileScopedIdentifier[] | undefined, scope: MatlabFunctionScopeInfo,
-    firstComponentName: string, uri: string
+    firstComponentName: string, uri: string, sourceIndex: SourceIndex | null = null
 ): void {
     refs?.push(...getFileScopedReferencesForFirstComponentName(scope.variables, firstComponentName, uri))
     defs?.push(...getFileScopedVariableDefinitionsForFirstComponentName(scope.variables, firstComponentName, uri))
 
+    if (sourceIndex != null) {
+        const persistentRanges = parsePersistentDeclarations(sourceIndex, scope).get(firstComponentName)
+        if (persistentRanges != null) {
+            for (const pRange of persistentRanges) {
+                const persistentId: FileScopedIdentifier = {
+                    identifier: {
+                        name: firstComponentName,
+                        range: pRange,
+                        components: [{ name: firstComponentName, range: pRange }]
+                    },
+                    uri
+                }
+                if (defs != null && !defs.some(existing => existing.uri === uri && areRangesEqual(existing.identifier.range, pRange))) {
+                    defs.push(persistentId)
+                }
+                if (refs != null && !refs.some(existing => existing.uri === uri && areRangesEqual(existing.identifier.range, pRange))) {
+                    refs.push(persistentId)
+                }
+            }
+        }
+    }
+
     for (const nestedFunction of scope.functionScopes.values()) {
         const nestedFunctionScope = nestedFunction.functionScopeInfo
-        if (nestedFunctionScope && !functionScopeHasShadowingDeclaration(nestedFunctionScope, firstComponentName, true)) {
-            sweepAndAccumulateVarRefsOrDefs(refs, defs, nestedFunctionScope, firstComponentName, uri)
+        const nestedShadowsViaPersistent = nestedFunctionScope != null &&
+            sourceIndex != null &&
+            parsePersistentDeclarations(sourceIndex, nestedFunctionScope).has(firstComponentName)
+        if (
+            (nestedFunctionScope != null) &&
+            !functionScopeHasShadowingDeclaration(nestedFunctionScope, firstComponentName, true) &&
+            !nestedShadowsViaPersistent
+        ) {
+            sweepAndAccumulateVarRefsOrDefs(refs, defs, nestedFunctionScope, firstComponentName, uri, sourceIndex)
         }
     }
 }
 
 /**
  * Accumulates the references and/or definitions of a variable reference referring to a global variable.
- * 
+ *
  * This function "sweeps" down from the given scope (which should initially be the global
  * scope) and accumulates only those references/definitions in the current scope and nested
  * scopes where the first component name of the variable in question is considered global.
- * 
+ *
  * Dotted identifier narrowing is not taken into account.
- * 
+ *
  * @param refs Array to accumulate references in, or undefined if references are not needed
  * @param defs Array to accumulate definitions in, or undefined if definitions are not needed
  * @param scope The scope to sweep from (should initially be the global scope containing the
@@ -1200,7 +1429,8 @@ function sweepAndAccumulateVarRefsOrDefs (
  */
 function sweepAndAccumulateGlobalVarRefsOrDefs (
     refs: FileScopedIdentifier[] | undefined, defs: FileScopedIdentifier[] | undefined, scope: FunctionContainer,
-    firstComponentName: string, uri: string, declaredGlobalInFunction: boolean
+    firstComponentName: string, uri: string, declaredGlobalInFunction: boolean,
+    sourceIndex: SourceIndex | null = null
 ): void {
     if (scope instanceof MatlabGlobalScopeInfo) {
         if (scope.globals.has(firstComponentName)) {
@@ -1208,9 +1438,9 @@ function sweepAndAccumulateGlobalVarRefsOrDefs (
             defs?.push(...getFileScopedVariableDefinitionsForFirstComponentName(scope.variables, firstComponentName, uri))
         }
 
-        if (scope.classScope) {
+        if (scope.classScope != null) {
             sweepAndAccumulateGlobalVarRefsOrDefs(
-                refs, defs, scope.classScope, firstComponentName, uri, declaredGlobalInFunction
+                refs, defs, scope.classScope, firstComponentName, uri, declaredGlobalInFunction, sourceIndex
             )
         }
     } else if (scope instanceof MatlabFunctionScopeInfo) {
@@ -1219,13 +1449,12 @@ function sweepAndAccumulateGlobalVarRefsOrDefs (
                 declaredGlobalInFunction = true
             }
         } else {
-            // It is not possible to declare a variable global
-            // in a function, shadow it with a nested function
-            // parameter, and then declare it global again in
-            // a subsequent nested function
-            if (functionScopeHasShadowingDeclaration(scope, firstComponentName, false)
-                && !scope.globals.has(firstComponentName))
-            {
+            // Stop before collecting or descending if nested function shadows inherited global
+            // via function parameter OR a local `persistent` declaration without re-declaring it global here.
+            const shadowsViaPersistent = sourceIndex != null &&
+                parsePersistentDeclarations(sourceIndex, scope).has(firstComponentName)
+            if ((functionScopeHasShadowingDeclaration(scope, firstComponentName, false) || shadowsViaPersistent) &&
+                !scope.globals.has(firstComponentName)) {
                 return
             }
         }
@@ -1238,25 +1467,25 @@ function sweepAndAccumulateGlobalVarRefsOrDefs (
 
     // For MatlabGlobalScopeInfo, MatlabClassInfo, or MatlabFunctionScopeInfo
     for (const functionInfo of scope.functionScopes.values()) {
-        if (functionInfo.functionScopeInfo) {
+        if (functionInfo.functionScopeInfo != null) {
             sweepAndAccumulateGlobalVarRefsOrDefs(
-                refs, defs, functionInfo.functionScopeInfo, firstComponentName, uri, declaredGlobalInFunction
+                refs, defs, functionInfo.functionScopeInfo, firstComponentName, uri, declaredGlobalInFunction, sourceIndex
             )
         }
     }
 }
 
-//////////////////// Finding property references & definitions ////////////////////
+/// ///////////////// Finding property references & definitions ////////////////////
 // (can be called from var-sourced refs/defs (if the
 // selected identifier is a dot-syntax property reference)
 // or property declaration refs/defs)
 
 /**
  * Accumulates all references and/or definitions of a property in a given class.
- * 
+ *
  * The property declaration is not accumulated into the references or definitions.
  * Dotted identifier narrowing is not taken into account.
- * 
+ *
  * @param refs Array to accumulate references in, or undefined if references are not needed
  * @param defs Array to accumulate definitions in, or undefined if definitions are not needed
  * @param classInfo The class in which the property is defined
@@ -1268,11 +1497,11 @@ function sweepAndAccumulatePropertyRefsOrDefs (
 ): void {
     for (const method of classInfo.functionScopes.values()) {
         const methodFunctionScopeInfo: MatlabFunctionScopeInfo | undefined = method.functionScopeInfo
-        
-        if (methodFunctionScopeInfo) {
+
+        if (methodFunctionScopeInfo != null) {
             const presumedClassInstanceName: string | null = getDirectPresumedClassInstanceName(methodFunctionScopeInfo)
-            
-            if (presumedClassInstanceName) {
+
+            if (presumedClassInstanceName != null && presumedClassInstanceName.length > 0) {
                 sweepAndAccumulatePropertyRefsOrDefsFunctionScope(
                     refs, defs, methodFunctionScopeInfo, propertyName, presumedClassInstanceName
                 )
@@ -1283,12 +1512,12 @@ function sweepAndAccumulatePropertyRefsOrDefs (
 
 /**
  * Accumulates the references and/or definitions of a property in a given function scope and its nested scopes.
- * 
+ *
  * This function "sweeps" down from the given scope, accumulating all references and
  * definitions to the property from that scope and any nested scopes.
- * 
+ *
  * Dotted identifier narrowing is not taken into account.
- * 
+ *
  * @param refs Array to accumulate references in, or undefined if references are not needed
  * @param defs Array to accumulate definitions in, or undefined if definitions are not needed
  * @param scope The scope to sweep from; should have a method scope with a presumed class
@@ -1324,7 +1553,7 @@ function sweepAndAccumulatePropertyRefsOrDefsFunctionScope (
     )
 
     for (const nestedFunction of scope.functionScopes.values()) {
-        if (nestedFunction.functionScopeInfo) {
+        if (nestedFunction.functionScopeInfo != null) {
             sweepAndAccumulatePropertyRefsOrDefsFunctionScope(
                 refs, defs, nestedFunction.functionScopeInfo, propertyName, presumedClassInstanceName
             )
@@ -1332,7 +1561,7 @@ function sweepAndAccumulatePropertyRefsOrDefsFunctionScope (
     }
 }
 
-//////////////////// Finding function-like references //////////////////////
+/// ///////////////// Finding function-like references //////////////////////
 // (i.e., finding the references of an existing function,
 // an existing method, or an unbound identifier; can be
 // called from var-sourced refs (if the selected identifier
@@ -1381,9 +1610,9 @@ type FunctionlikeTypeParams =
 
 /**
  * Entry point for accumulating the references of a function, presumably unbound reference, or method.
- * 
+ *
  * Dotted identifier narrowing is not taken into account.
- * 
+ *
  * @param fileScopedRefs The array to accumulate references into
  * @param scope The scope to start the sweep at:
  *       - For {@link functionlikeType} = {@link FunctionlikeType.Function}, this should be the parent
@@ -1408,7 +1637,7 @@ type FunctionlikeTypeParams =
  */
 function sweepAndAccumulateFunctionlikeReferencesEntry (
     fileScopedRefs: FileScopedIdentifier[], scope: FunctionContainer, idFirstComponentName: string,
-    functionlikeType: FunctionlikeType, isStaticMethod?: boolean
+    functionlikeType: FunctionlikeType, isStaticMethod?: boolean, sourceIndex: SourceIndex | null = null
 ): void {
     let tp: FunctionlikeTypeParams
 
@@ -1429,25 +1658,25 @@ function sweepAndAccumulateFunctionlikeReferencesEntry (
         case FunctionlikeType.Method:
             tp = {
                 type: functionlikeType,
-                skipFunctionSyntaxReferences: !!isStaticMethod,
+                skipFunctionSyntaxReferences: isStaticMethod === true,
                 presumedClassInstanceName: undefined
             }
             break
     }
 
     if (scope instanceof MatlabGlobalScopeInfo) {
-        sweepAndAccumulateFunctionlikeReferencesGlobalScope(fileScopedRefs, scope, idFirstComponentName, tp)
+        sweepAndAccumulateFunctionlikeReferencesGlobalScope(fileScopedRefs, scope, idFirstComponentName, tp, sourceIndex)
     } else if (scope instanceof MatlabFunctionScopeInfo) {
-        sweepAndAccumulateFunctionlikeReferencesFunctionScope(fileScopedRefs, scope, idFirstComponentName, tp)
+        sweepAndAccumulateFunctionlikeReferencesFunctionScope(fileScopedRefs, scope, idFirstComponentName, tp, sourceIndex)
     } else { // MatlabClassInfo
-        sweepAndAccumulateFunctionlikeReferencesClass(fileScopedRefs, scope, idFirstComponentName, tp)
+        sweepAndAccumulateFunctionlikeReferencesClass(fileScopedRefs, scope, idFirstComponentName, tp, sourceIndex)
     }
 }
 
 /**
  * Helper for {@link sweepAndAccumulateFunctionlikeReferencesEntry} to handle the case
  * where {@link scope} is a global scope.
- * 
+ *
  * @param tp Holds different parameters needed by the algorithm depending on the
  *     {@link FunctionlikeType} of the entity referred to by the original identifier
  *     to find references for; see {@link FunctionlikeTypeParamsFunctionOption} and
@@ -1457,38 +1686,47 @@ function sweepAndAccumulateFunctionlikeReferencesEntry (
  */
 function sweepAndAccumulateFunctionlikeReferencesGlobalScope (
     fileScopedRefs: FileScopedIdentifier[], scope: MatlabGlobalScopeInfo, idFirstComponentName: string,
-    tp: FunctionlikeTypeParams
+    tp: FunctionlikeTypeParams, sourceIndex: SourceIndex | null = null
 ): void {
     if (tp.type === FunctionlikeType.Unbound) {
         const potentialShadowingMethod =
             scope.codeInfo.associatedClassInfo?.functionScopes.get(idFirstComponentName)
 
-        if (potentialShadowingMethod && !potentialShadowingMethod.isStaticMethod
-            && !potentialShadowingMethod.isConstructor)
-        {
+        if ((potentialShadowingMethod != null) && !potentialShadowingMethod.isStaticMethod &&
+            !potentialShadowingMethod.isConstructor) {
             tp.shadowingMethodFound = true
         }
     }
 
     const scopeUri = getUri(scope)
-    fileScopedRefs.push(
-        ...getFileScopedReferencesForFirstComponentName(
-            scope.functionOrUnboundReferences, idFirstComponentName, scopeUri
-        )
-    )
+    const globalImports = tp.type === FunctionlikeType.Function && sourceIndex != null
+        ? getScopeImportsForSearch(sourceIndex, scope)
+        : EMPTY_SCOPE_IMPORT_TABLE
+    const globalImportPreventsLocalMatch = globalImports.getOwnExactByAlias().has(idFirstComponentName) ||
+        globalImports.hasOwnAmbiguity
 
-    if (scope.classScope) {
+    if (!globalImportPreventsLocalMatch) {
+        fileScopedRefs.push(
+            ...getFileScopedReferencesForFirstComponentName(
+                scope.functionOrUnboundReferences, idFirstComponentName, scopeUri
+            )
+        )
+    }
+
+    if (scope.classScope != null) {
         sweepAndAccumulateFunctionlikeReferencesClass(
             fileScopedRefs, scope.classScope, idFirstComponentName,
-            tp.type === FunctionlikeType.Function ? {...tp, initialCall: false} : {...tp}
+            tp.type === FunctionlikeType.Function ? { ...tp, initialCall: false } : { ...tp },
+            sourceIndex
         )
     }
 
     for (const functionInfo of scope.functionScopes.values()) {
-        if (functionInfo.functionScopeInfo) {
+        if (functionInfo.functionScopeInfo != null) {
             sweepAndAccumulateFunctionlikeReferencesFunctionScope(
                 fileScopedRefs, functionInfo.functionScopeInfo, idFirstComponentName,
-                tp.type === FunctionlikeType.Function ? {...tp, initialCall: false} : {...tp}
+                tp.type === FunctionlikeType.Function ? { ...tp, initialCall: false } : { ...tp },
+                sourceIndex
             )
         }
     }
@@ -1497,7 +1735,7 @@ function sweepAndAccumulateFunctionlikeReferencesGlobalScope (
 /**
  * Helper for {@link sweepAndAccumulateFunctionlikeReferencesEntry} to handle the case
  * where {@link scope} is a function scope.
- * 
+ *
  * @param tp Holds different parameters needed by the algorithm depending on the
  *     {@link FunctionlikeType} of the entity referred to by the original identifier
  *     to find references for; see {@link FunctionlikeTypeParamsFunctionOption},
@@ -1506,7 +1744,7 @@ function sweepAndAccumulateFunctionlikeReferencesGlobalScope (
  */
 function sweepAndAccumulateFunctionlikeReferencesFunctionScope (
     fileScopedRefs: FileScopedIdentifier[], scope: MatlabFunctionScopeInfo, idFirstComponentName: string,
-    tp: FunctionlikeTypeParams
+    tp: FunctionlikeTypeParams, sourceIndex: SourceIndex | null = null, parentImports?: ScopeImportTable
 ): void {
     // Check shadowing
     if (scope.functionScopes.has(idFirstComponentName)) {
@@ -1518,9 +1756,21 @@ function sweepAndAccumulateFunctionlikeReferencesFunctionScope (
         }
     }
 
+    // Explicit `import` or ambiguous `import` prevents definite local/nested function matching
+    let scopeImports: ScopeImportTable | undefined
+    if (tp.type === FunctionlikeType.Function && sourceIndex != null) {
+        scopeImports = getScopeImportsForSearch(sourceIndex, scope, parentImports)
+        if (scopeImports.hasOwnAmbiguity) {
+            return
+        }
+        if (!tp.initialCall && scopeImports.getOwnExactByAlias().has(idFirstComponentName)) {
+            return
+        }
+    }
+
     // Update presumed class instance name
     if (tp.type === FunctionlikeType.Unbound || tp.type === FunctionlikeType.Method) {
-        if (!tp.presumedClassInstanceName) {
+        if (tp.presumedClassInstanceName == null || tp.presumedClassInstanceName.length === 0) {
             tp.presumedClassInstanceName = getDirectPresumedClassInstanceName(scope) ?? undefined
         } else {
             if (functionScopeHasShadowingDeclaration(scope, tp.presumedClassInstanceName, true)) {
@@ -1539,12 +1789,17 @@ function sweepAndAccumulateFunctionlikeReferencesFunctionScope (
             break
         case FunctionlikeType.Unbound:
             functionSyntaxCallFilterPredicate = (id) => (
-                !tp.shadowingMethodFound || !id.firstArgIdName || (id.firstArgIdName !== tp.presumedClassInstanceName)
+                !tp.shadowingMethodFound ||
+                id.firstArgIdName == null ||
+                id.firstArgIdName.length === 0 ||
+                (id.firstArgIdName !== tp.presumedClassInstanceName)
             )
             break
         case FunctionlikeType.Method:
             functionSyntaxCallFilterPredicate = (id) => (
-                !!id.firstArgIdName && (id.firstArgIdName === tp.presumedClassInstanceName)
+                id.firstArgIdName != null &&
+                id.firstArgIdName.length > 0 &&
+                (id.firstArgIdName === tp.presumedClassInstanceName)
             )
             break
     }
@@ -1561,7 +1816,7 @@ function sweepAndAccumulateFunctionlikeReferencesFunctionScope (
     }
 
     // Dot-syntax calls
-    if (tp.type === FunctionlikeType.Method && tp.presumedClassInstanceName) {
+    if (tp.type === FunctionlikeType.Method && tp.presumedClassInstanceName != null && tp.presumedClassInstanceName.length > 0) {
         fileScopedRefs.push(
             ...getFileScopedReferencesForFirstComponentName(
                 scope.variables, tp.presumedClassInstanceName, scopeUri, (id: Identifier) => (
@@ -1572,10 +1827,11 @@ function sweepAndAccumulateFunctionlikeReferencesFunctionScope (
     }
 
     for (const nestedFunction of scope.functionScopes.values()) {
-        if (nestedFunction.functionScopeInfo) {
+        if (nestedFunction.functionScopeInfo != null) {
             sweepAndAccumulateFunctionlikeReferencesFunctionScope(
                 fileScopedRefs, nestedFunction.functionScopeInfo, idFirstComponentName,
-                tp.type === FunctionlikeType.Function ? {...tp, initialCall: false} : {...tp}
+                tp.type === FunctionlikeType.Function ? { ...tp, initialCall: false } : { ...tp },
+                sourceIndex, scopeImports
             )
         }
     }
@@ -1584,7 +1840,7 @@ function sweepAndAccumulateFunctionlikeReferencesFunctionScope (
 /**
  * Helper for {@link sweepAndAccumulateFunctionlikeReferencesEntry} to handle the case
  * where {@link scope} is a class.
- * 
+ *
  * @param tp Holds different parameters needed by the algorithm depending on the
  *     {@link FunctionlikeType} of the entity referred to by the original identifier
  *     to find references for; see {@link FunctionlikeTypeParamsFunctionOption},
@@ -1593,11 +1849,11 @@ function sweepAndAccumulateFunctionlikeReferencesFunctionScope (
  */
 function sweepAndAccumulateFunctionlikeReferencesClass (
     fileScopedRefs: FileScopedIdentifier[], scope: MatlabClassInfo, idFirstComponentName: string,
-    tp: FunctionlikeTypeParams
+    tp: FunctionlikeTypeParams, sourceIndex: SourceIndex | null = null
 ): void {
     for (const method of scope.functionScopes.values()) {
         const methodFunctionScopeInfo: MatlabFunctionScopeInfo | undefined = method.functionScopeInfo
-        if (!methodFunctionScopeInfo) {
+        if (methodFunctionScopeInfo == null) {
             continue
         }
 
@@ -1613,24 +1869,24 @@ function sweepAndAccumulateFunctionlikeReferencesClass (
             if (tp.type === FunctionlikeType.Method) {
                 const potentialShadowingLocalFunction: MatlabFunctionInfo | undefined =
                     getGlobalScope(methodFunctionScopeInfo).functionScopes.get(idFirstComponentName)
-                
-                if (potentialShadowingLocalFunction && !potentialShadowingLocalFunction.isMethod) {
+
+                if ((potentialShadowingLocalFunction != null) && !potentialShadowingLocalFunction.isMethod) {
                     tp.skipFunctionSyntaxReferences = true
                 }
             }
 
             sweepAndAccumulateFunctionlikeReferencesFunctionScope(
-                fileScopedRefs, methodFunctionScopeInfo, idFirstComponentName, {...tp}
+                fileScopedRefs, methodFunctionScopeInfo, idFirstComponentName, { ...tp }, sourceIndex
             )
         }
     }
 }
 
-//////////////////// Dotted identifier narrowing /////////////////////
+/// ///////////////// Dotted identifier narrowing /////////////////////
 
 /**
  * Performs dotted identifier narrowing on a collection of identifiers.
- * 
+ *
  * @param unnarrowedIds The collection of identifiers representing the unnarrowed
  *     references or definitions of a source identifier
  * @param adjustedScopedIdComponents The components of the source identifier, with
@@ -1677,10 +1933,10 @@ function dottedIdentifierNarrow (
 
 /**
  * Finalizes the references and definitions of a function-like entity.
- * 
+ *
  * Performs dotted identifier narrowing, adds the declaration into the references list
  * if necessary, and formats the results.
- * 
+ *
  * @param refs The collection of identifiers representing the unnarrowed references
  *     of a source identifier, or undefined if references are not needed
  * @param defs The collection of identifiers representing the unnarrowed definitions
@@ -1695,7 +1951,7 @@ function dottedIdentifierNarrow (
  */
 function dottedFunctionlikeIdentifierNarrowCombineAndFormat (
     refs: FileScopedIdentifier[] | undefined, defs: Location[],
-    scopedId: ScopedVariableReference | ScopedFunctionOrUnboundReference | ScopedFunctionDeclarationId,
+    scopedId: ScopedVariableReference | ScopedFunctionOrUnboundReference | ScopedFunctionDeclarationId | ScopedMethodPrototypeDeclarationId,
     areForMethod: boolean, resultType: ResultType
 ): Location[] | RefsAndDefsResult {
     let finalRefs: Location[] | undefined
@@ -1704,7 +1960,7 @@ function dottedFunctionlikeIdentifierNarrowCombineAndFormat (
     let adjustedScopedIdComponents: NamedRange[]
     let adjustedSelectedComponentIndex: number
 
-    if (scopedId instanceof ScopedFunctionDeclarationId) {
+    if (scopedId instanceof ScopedFunctionDeclarationId || scopedId instanceof ScopedMethodPrototypeDeclarationId) {
         adjustedScopedIdComponents = [scopedId.id]
         adjustedSelectedComponentIndex = 0
     } else if (areForMethod && scopedId.id.components.length > 1) {
@@ -1721,7 +1977,7 @@ function dottedFunctionlikeIdentifierNarrowCombineAndFormat (
         finalDefs = []
     }
 
-    if (refs) {
+    if (refs != null) {
         finalRefs = dottedIdentifierNarrow(
             refs, adjustedScopedIdComponents, adjustedSelectedComponentIndex, areForMethod
         )
@@ -1734,10 +1990,10 @@ function dottedFunctionlikeIdentifierNarrowCombineAndFormat (
 
 /**
  * Finalizes the references and definitions of a class property.
- * 
+ *
  * Performs dotted identifier narrowing, adds the declaration into the references
  * and definitions lists if necessary, and formats the results.
- * 
+ *
  * @param refs The collection of identifiers representing the unnarrowed references
  *     of a source identifier, or undefined if references are not needed
  * @param defs The collection of identifiers representing the unnarrowed definitions
@@ -1772,7 +2028,7 @@ function dottedPropertyIdentifierNarrowCombineAndFormat (
         adjustedSelectedComponentIndex = scopedId.selectedComponentIndex - 1
     }
 
-    if (refs) {
+    if (refs != null) {
         finalRefs = dottedIdentifierNarrow(
             refs, adjustedScopedIdComponents, adjustedSelectedComponentIndex, true
         )
@@ -1782,7 +2038,7 @@ function dottedPropertyIdentifierNarrowCombineAndFormat (
         }
     }
 
-    if (defs) {
+    if (defs != null) {
         finalDefs = dottedIdentifierNarrow(
             defs, adjustedScopedIdComponents, adjustedSelectedComponentIndex, true
         )
@@ -1795,13 +2051,13 @@ function dottedPropertyIdentifierNarrowCombineAndFormat (
     return formatRefsOrDefsResult(finalRefs, finalDefs, resultType)
 }
 
-/////////////////////// Finding definitions on path using PathResolver ////////////////////
+/// //////////////////// Finding definitions on path using PathResolver ////////////////////
 
 type ScopedOutsideReference = ClassReference | ScopedFunctionOrUnboundReference
 
 async function findDefinitionsOnPathWithExpansion (
     scopedId: ScopedOutsideReference, sourceUri: string, pathResolver: PathResolver, indexer: Indexer,
-    fileInfoIndex: FileInfoIndex
+    fileInfoIndex: FileInfoIndex, trackedView?: TrackedFileInfoView
 ): Promise<Location[]> {
     let definitionUri: string | null = null
     let currentComponentIndex: number
@@ -1811,21 +2067,20 @@ async function findDefinitionsOnPathWithExpansion (
     } else { // ScopedFunctionOrUnboundReference
         for (currentComponentIndex = scopedId.selectedComponentIndex;
             currentComponentIndex < scopedId.id.components.length;
-            currentComponentIndex++)
-        {
+            currentComponentIndex++) {
             const expressionToResolve: string = scopedId.id.components.slice(0, currentComponentIndex + 1)
                 .map(component => component.name)
                 .join('.')
-            
+
             definitionUri = await findDefinitionUriOnPath(expressionToResolve, sourceUri, pathResolver)
 
-            if (definitionUri) {
+            if (definitionUri != null && definitionUri.length > 0) {
                 break
             }
         }
     }
 
-    if (!definitionUri) {
+    if (definitionUri == null || definitionUri.length === 0) {
         return []
     }
 
@@ -1838,10 +2093,10 @@ async function findDefinitionsOnPathWithExpansion (
     }
 
     const defLocations: Location[] | null = await findDefinitionsFromOutsideFile(
-        unqualifiedDefinitionsTarget, definitionUri, indexer, fileInfoIndex
+        unqualifiedDefinitionsTarget, definitionUri, indexer, fileInfoIndex, trackedView
     )
 
-    if (defLocations) {
+    if (defLocations != null) {
         return defLocations
     }
 
@@ -1855,13 +2110,13 @@ async function findDefinitionsOnPathWithExpansion (
 async function findDefinitionUriOnPath (
     expressionToResolve: string, sourceUri: string, pathResolver: PathResolver
 ): Promise<string | null> {
-    const resolvedUri: string | null = await pathResolver.resolvePath(expressionToResolve, sourceUri)
+    const resolved = await pathResolver.resolvePathDetailed(expressionToResolve, sourceUri)
 
-    if (resolvedUri) {
+    if (resolved.status === 'resolved') {
         // Ensure URI is not a directory. This can occur with some packages.
-        const fileStats = await fs.stat(URI.parse(resolvedUri).fsPath)
+        const fileStats = await fs.stat(resolved.fsPath)
         if (!fileStats.isDirectory()) {
-            return resolvedUri
+            return resolved.uri
         }
     }
 
@@ -1869,17 +2124,24 @@ async function findDefinitionUriOnPath (
 }
 
 async function findDefinitionsFromOutsideFile (
-    unqualifiedDefinitionsTarget: string, definitionUri: string, indexer: Indexer, fileInfoIndex: FileInfoIndex
+    unqualifiedDefinitionsTarget: string, definitionUri: string, indexer: Indexer, fileInfoIndex: FileInfoIndex,
+    trackedView?: TrackedFileInfoView
 ): Promise<Location[] | null> {
-    if (!fileInfoIndex.codeInfoCache.has(definitionUri)) {
+    if (!fileInfoIndex.hasCodeInfo(definitionUri)) {
         // Index target file, if necessary
-        await indexer.indexFile(definitionUri)
+        if (typeof indexer.indexFileFromDisk === 'function') {
+            await indexer.indexFileFromDisk(definitionUri)
+        } else {
+            await indexer.indexFile(definitionUri)
+        }
     }
 
-    const defFileCodeInfo = fileInfoIndex.codeInfoCache.get(definitionUri)
+    const defFileCodeInfo = trackedView != null
+        ? trackedView.getCodeInfo(definitionUri)
+        : fileInfoIndex.getCodeInfo(definitionUri)
 
     // Find definition location(s) within determined file
-    if (defFileCodeInfo) {
+    if (defFileCodeInfo != null) {
         const defLocations: Location[] =
             findClassRefsOrDefs(unqualifiedDefinitionsTarget, defFileCodeInfo, ResultType.Definitions)
 
@@ -1889,8 +2151,8 @@ async function findDefinitionsFromOutsideFile (
 
         const matchingFunction: MatlabFunctionInfo | undefined =
             defFileCodeInfo.globalScopeInfo.functionScopes.get(unqualifiedDefinitionsTarget)
-        
-        if (matchingFunction?.isPublic && matchingFunction.functionScopeInfo) {
+
+        if (matchingFunction?.isPublic === true && (matchingFunction.functionScopeInfo != null)) {
             return [Location.create(
                 definitionUri, matchingFunction.functionScopeInfo.declarationNameId.range
             )]
@@ -1900,24 +2162,31 @@ async function findDefinitionsFromOutsideFile (
     return null
 }
 
-///////////////////////////////// Helpers /////////////////////////////////
+/// ////////////////////////////// Helpers /////////////////////////////////
 
 function getScopedIdAndCodeInfo (
-    uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>, requestType: RequestType
+    uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>, requestType: RequestType,
+    trackedView?: TrackedFileInfoView
 ): [ScopedReference, MatlabCodeInfo] | null {
-    const codeInfo: MatlabCodeInfo | undefined = fileInfoIndex.codeInfoCache.get(uri)
+    const codeInfo: MatlabCodeInfo | undefined = trackedView != null
+        ? trackedView.getCodeInfo(uri)
+        : fileInfoIndex.getCodeInfo(uri)
     if (codeInfo == null) {
         reportTelemetry(requestType, 'File not indexed')
         return null
     }
 
-    const textDocument = documentManager.get(uri)
-    if (textDocument == null) {
-        reportTelemetry(requestType, 'No document')
-        return null
+    if (trackedView == null) {
+        const textDocument = documentManager.get(uri) ??
+            documentManager.all().find(doc => canonicalFileKey(doc.uri) === canonicalFileKey(uri))
+        if (textDocument == null) {
+            reportTelemetry(requestType, 'No document')
+            return null
+        }
     }
 
-    const scopedId: ScopedReference | null = getIdentifierAtPosition(codeInfo, position)
+    const sourceIndex = SourceIndex.forUri(codeInfo.uri, fileInfoIndex, documentManager, trackedView)
+    const scopedId: ScopedReference | null = getIdentifierAtPosition(codeInfo, position, sourceIndex)
     if (scopedId == null) {
         if (requestType !== RequestType.DocumentHighlight) {
             reportTelemetry(requestType, 'Target is not an identifier')
@@ -1943,9 +2212,9 @@ function getUri (scope: FunctionParentScope): string {
 function functionScopeHasShadowingDeclaration (
     scope: MatlabFunctionScopeInfo, firstComponentName: string, checkForGlobals: boolean
 ): boolean {
-    return scope.inputArgs.has(firstComponentName)
-        || scope.outputArgs.has(firstComponentName)
-        || (checkForGlobals && scope.globals.has(firstComponentName))
+    return scope.inputArgs.has(firstComponentName) ||
+        scope.outputArgs.has(firstComponentName) ||
+        (checkForGlobals && scope.globals.has(firstComponentName))
 }
 
 function isDirectPresumedClassInstance (firstComponentName: string, functionScope: MatlabFunctionScopeInfo): boolean {
@@ -1993,7 +2262,7 @@ function getFileScopedIdentifiersForFirstComponentName<IdentifierInfoT extends R
 ): FileScopedIdentifier[] {
     const identifierInfo: IdentifierInfoT | undefined = identifierMap.get(firstComponentName)
 
-    if (!identifierInfo) {
+    if (identifierInfo == null) {
         return []
     }
 

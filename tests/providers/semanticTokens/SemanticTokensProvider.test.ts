@@ -92,7 +92,7 @@ describe('SemanticTokenProvider', () => {
         })
 
         it('should return null if codeinfo is null', async () => {
-            fileInfoIndex.codeInfoCache.set(URI, null as any)
+            sinon.stub(fileInfoIndex, 'getCodeInfo').withArgs(URI).returns(undefined)
 
             const res = await semanticTokensProvider.handleSemanticTokensRequest(
                 { textDocument: { uri: URI } }, documentManager
@@ -109,8 +109,7 @@ describe('SemanticTokenProvider', () => {
                 end: { line: 0, character: 3 } // "foo"
             }
 
-            fileInfoIndex.codeInfoCache.set(
-                URI,
+            sinon.stub(fileInfoIndex, 'getCodeInfo').withArgs(URI).returns(
                 createCodeInfo({
                     functions: [
                         { name: 'foo', range: range }
@@ -139,8 +138,7 @@ describe('SemanticTokenProvider', () => {
                 end: { line: 0, character: 1 }
             }
 
-            fileInfoIndex.codeInfoCache.set(
-                URI,
+            sinon.stub(fileInfoIndex, 'getCodeInfo').withArgs(URI).returns(
                 createCodeInfo({
                     variables: [
                         { name: 'x', range: range }
@@ -174,8 +172,7 @@ describe('SemanticTokenProvider', () => {
                 end: { line: 0, character: 6 } // "y"
             } as unknown as Range
 
-            fileInfoIndex.codeInfoCache.set(
-                URI,
+            sinon.stub(fileInfoIndex, 'getCodeInfo').withArgs(URI).returns(
                 createCodeInfo({
                     variables: [
                         { name: 'x', range: range1 },
@@ -222,8 +219,7 @@ describe('SemanticTokenProvider', () => {
                 end: { line: 2, character: 8 } // "y"
             }
 
-            fileInfoIndex.codeInfoCache.set(
-                URI,
+            sinon.stub(fileInfoIndex, 'getCodeInfo').withArgs(URI).returns(
                 createCodeInfo({
                     variables: [ // Note: Variables are intentionally added in reverse order to test sorting of tokens
                         { name: 'y', range: range2 },

@@ -10,6 +10,7 @@ import { areRangesEqual } from '../../utils/RangeUtils'
 import * as SymbolSearchService from '../../indexing/SymbolSearchService'
 import FileInfoIndex from '../../indexing/FileInfoIndex'
 import BlockMatchingProvider from './BlockMatchingProvider'
+import { canonicalFileKey } from '../../utils/CanonicalUriUtils'
 
 /**
  * Handles requests for document highlights, given a position in a file.
@@ -45,7 +46,6 @@ class HighlightSymbolProvider {
      */
     async handleDocumentHighlightRequest (params: DocumentHighlightParams,
         documentManager: TextDocuments<TextDocument>): Promise<DocumentHighlight[] | null> {
-
         // Since this request handler is activated by clicking on any text in a
         // MATLAB file, we should not connect to MATLAB just because it was called
         const matlabConnection = await this.matlabLifecycleManager.getMatlabConnection(false)
@@ -79,8 +79,13 @@ class HighlightSymbolProvider {
             currentDocumentUri, params.position, this.fileInfoIndex, documentManager, RequestType.DocumentHighlight
         )
 
-        const currentFileRefRanges: Range[] = references.filter(ref => ref.uri === currentDocumentUri).map(ref => ref.range)
-        const currentFileDefRanges: Range[] = definitions.filter(def => def.uri === currentDocumentUri).map(def => def.range)
+        const currentFileKey = canonicalFileKey(currentDocumentUri)
+        const currentFileRefRanges: Range[] = references
+            .filter(ref => canonicalFileKey(ref.uri) === currentFileKey)
+            .map(ref => ref.range)
+        const currentFileDefRanges: Range[] = definitions
+            .filter(def => canonicalFileKey(def.uri) === currentFileKey)
+            .map(def => def.range)
 
         return currentFileRefRanges.map(refRange => {
             const isWriteReference = currentFileDefRanges.some(defRange => areRangesEqual(defRange, refRange))

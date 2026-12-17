@@ -1,10 +1,21 @@
 // Copyright 2022 - 2026 The MathWorks, Inc.
 
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import { InitializeParams, InitializeResult, TextDocuments, SemanticTokensRequest, SemanticTokensParams } from 'vscode-languageserver/node'
+import {
+    CancellationToken,
+    DidChangeWatchedFilesNotification,
+    DidChangeWatchedFilesRegistrationOptions,
+    InitializeParams,
+    InitializeResult,
+    TextDocuments,
+    SemanticTokensRequest,
+    SemanticTokensParams,
+    WatchKind
+} from 'vscode-languageserver/node'
 import DocumentIndexer from './indexing/DocumentIndexer'
 import WorkspaceIndexer from './indexing/WorkspaceIndexer'
 import ClientCapabilitiesManager from './lifecycle/ClientCapabilitiesManager'
+import { MATLAB_ANALYSIS_PROTOCOL_KEY, MatlabAnalysisProtocolSession } from './lifecycle/MatlabAnalysisProtocol'
 import ConfigurationManager, { ConnectionTiming } from './lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from './lifecycle/MatlabLifecycleManager'
 import Logger from './logging/Logger'
@@ -15,6 +26,18 @@ import FormatSupportProvider from './providers/formatting/FormatSupportProvider'
 import LintingSupportProvider from './providers/linting/LintingSupportProvider'
 import ExecuteCommandProvider, { MatlabLSCommands } from './providers/lspCommands/ExecuteCommandProvider'
 import NavigationSupportProvider from './providers/navigation/NavigationSupportProvider'
+import ImplementationProvider from './providers/navigation/ImplementationProvider'
+import MatlabNavigationSession, { BoundAnalysisOptions } from './indexing/MatlabNavigationSession'
+import FieldPathProvider from './providers/navigation/FieldPathProvider'
+import WorkspaceSymbolProvider from './providers/navigation/WorkspaceSymbolProvider'
+import MutationPlanningSession from './refactoring/MutationPlanningSession'
+import SafeDeleteProvider from './providers/refactoring/SafeDeleteProvider'
+import MutationPlanManager, {
+    SyncAfterWorkspaceMutationParams,
+    ValidatePlanFreshnessParams
+} from './refactoring/MutationPlanManager'
+import MatlabRenameEnvironmentService from './refactoring/MatlabRenameEnvironmentService'
+import { MvmExternalClassMetadataProvider } from './indexing/ClassHierarchyIndex'
 import LifecycleNotificationHelper from './lifecycle/LifecycleNotificationHelper'
 import MVM, { IMVM, MatlabMVMConnectionState } from './mvm/impl/MVM'
 import FoldingSupportProvider from './providers/folding/FoldingSupportProvider'
@@ -23,6 +46,8 @@ import PathResolver from './providers/navigation/PathResolver'
 import Indexer from './indexing/Indexer'
 import RenameSymbolProvider from './providers/rename/RenameSymbolProvider'
 import HighlightSymbolProvider from './providers/highlighting/HighlightSymbolProvider'
+import HoverProvider from './providers/hover/HoverProvider'
+import { MvmExternalHelpProvider } from './providers/hover/MvmExternalHelpProvider'
 import SemanticTokensProvider, { SEMANTIC_TOKEN_TYPES, SEMANTIC_TOKEN_MODIFIERS, setupSemanticTokensRefresh } from './providers/semanticTokens/SemanticTokensProvider'
 import { RequestType } from './indexing/SymbolSearchService'
 import { cacheAndClearProxyEnvironmentVariables } from './utils/ProxyUtils'
@@ -60,11 +85,23 @@ export async function startServer (): Promise<void> {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const matlabDebugAdaptor = new MatlabDebugAdaptorServer(mvm, new DebugServices(mvm));
 
-    const pathResolver = new PathResolver(mvm)
+    const pathSynchronizer = new PathSynchronizer(matlabLifecycleManager, mvm)
+    pathSynchronizer.initialize()
+
+    const pathResolver = new PathResolver(mvm, pathSynchronizer)
     const fileInfoIndex = new FileInfoIndex()
     const indexer = new Indexer(matlabLifecycleManager, mvm, fileInfoIndex)
-    const workspaceIndexer = new WorkspaceIndexer(indexer)
+    const workspaceIndexer = new WorkspaceIndexer(indexer, fileInfoIndex)
     const documentIndexer = new DocumentIndexer(indexer, fileInfoIndex)
+    documentIndexer.addCloseReindexListener(event => {
+        workspaceIndexer.trackCloseReindex(event)
+    })
+    documentIndexer.addOpenIndexedListener(event => {
+        workspaceIndexer.handleOpenDocumentIndexed(event)
+    })
+    documentIndexer.setClassSiblingCoordinator(async (classDefFolder, options) => {
+        await workspaceIndexer.indexClassFolderSiblings(classDefFolder, options)
+    })
 
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const graphicsPrewarmService = new GraphicsPrewarmService(mvm, ConfigurationManager)
@@ -77,18 +114,105 @@ export async function startServer (): Promise<void> {
     const lintingSupportProvider = new LintingSupportProvider(matlabLifecycleManager, mvm)
     const executeCommandProvider = new ExecuteCommandProvider(lintingSupportProvider)
     const completionSupportProvider = new CompletionSupportProvider(matlabLifecycleManager, mvm)
-    const navigationSupportProvider = new NavigationSupportProvider(matlabLifecycleManager, fileInfoIndex, indexer, documentIndexer, pathResolver)
+    const externalClassMetadataProvider = new MvmExternalClassMetadataProvider(
+        mvm,
+        pathSynchronizer,
+        pathResolver
+    )
+    const externalHelpProvider = new MvmExternalHelpProvider(
+        mvm,
+        pathSynchronizer,
+        pathResolver
+    )
+    const renameEnvironmentService = new MatlabRenameEnvironmentService(mvm, pathSynchronizer)
+    const navigationSupportProvider = new NavigationSupportProvider(
+        matlabLifecycleManager,
+        fileInfoIndex,
+        indexer,
+        documentIndexer,
+        pathResolver,
+        workspaceIndexer,
+        pathSynchronizer,
+        externalClassMetadataProvider,
+        renameEnvironmentService
+    )
+    const hoverProvider = new HoverProvider({
+        matlabLifecycleManager,
+        mvm,
+        fileInfoIndex,
+        navigationSupportProvider,
+        externalHelpProvider
+    })
+    const implementationProvider = new ImplementationProvider(
+        matlabLifecycleManager,
+        fileInfoIndex,
+        indexer,
+        documentIndexer,
+        pathResolver,
+        workspaceIndexer,
+        pathSynchronizer,
+        externalClassMetadataProvider,
+        renameEnvironmentService
+    )
+    const workspaceSymbolProvider = new WorkspaceSymbolProvider({
+        matlabLifecycleManager,
+        fileInfoIndex,
+        documentIndexer,
+        indexer,
+        workspaceIndexer,
+        pathSynchronizer,
+        pathResolver
+    })
+    const documentManager: TextDocuments<TextDocument> = new TextDocuments(TextDocument)
+    const mutationPlanManager = new MutationPlanManager({
+        fileInfoIndex,
+        documentManager,
+        documentIndexer,
+        workspaceIndexer,
+        indexer,
+        pathSynchronizer,
+        pathResolver,
+        externalMetadataProvider: externalClassMetadataProvider,
+        renameEnvProvider: renameEnvironmentService
+    })
+    const analysisDeps = {
+        matlabLifecycleManager,
+        fileInfoIndex,
+        indexer,
+        documentIndexer,
+        pathResolver,
+        workspaceIndexer,
+        pathSynchronizer,
+        externalMetadataProvider: externalClassMetadataProvider,
+        renameEnvProvider: renameEnvironmentService
+    }
+    const fieldPathProvider = new FieldPathProvider({
+        ...analysisDeps,
+        navigation: new MatlabNavigationSession(analysisDeps)
+    })
+    const safeDeleteProvider = new SafeDeleteProvider(analysisDeps)
     let supportsHierarchicalDocumentSymbols = false
-    const renameSymbolProvider = new RenameSymbolProvider(matlabLifecycleManager, documentIndexer, fileInfoIndex)
+    let supportsPullDiagnostics = false
+    const analysisProtocol = new MatlabAnalysisProtocolSession()
+
+    function registerAnalysisRequest<P, R> (method: string, handler: (params: P, options: BoundAnalysisOptions) => Promise<R> | R): void {
+        connection.onRequest(method, async (params: P, cancellationToken: CancellationToken): Promise<R> => {
+            analysisProtocol.requireAccepted(method)
+            return await handler(params, { cancellationToken })
+        })
+    }
+    const renameSymbolProvider = new RenameSymbolProvider(
+        matlabLifecycleManager,
+        documentIndexer,
+        fileInfoIndex,
+        analysisDeps
+    )
     const highlightSymbolProvider = new HighlightSymbolProvider(matlabLifecycleManager, documentIndexer, indexer, fileInfoIndex)
     const semanticTokensProvider = new SemanticTokensProvider(matlabLifecycleManager, documentIndexer, fileInfoIndex)
 
     const projectEventNotifier = new ProjectEventNotifier(matlabLifecycleManager)
 
-    let pathSynchronizer: PathSynchronizer | null
-
-    // Create basic text document manager
-    const documentManager: TextDocuments<TextDocument> = new TextDocuments(TextDocument)
+    const pendingSyntheticOpenChanges = new Map<string, { version: number, text: string }>()
 
     let hasMatlabBeenRequested: boolean = false
 
@@ -101,27 +225,44 @@ export async function startServer (): Promise<void> {
     mvm.on(IMVM.Events.stateChange, (state: MatlabMVMConnectionState) => {
         if (state === MatlabMVMConnectionState.CONNECTED) {
             // Handle when the MVM has connected
-            mvm.feval('matlabls.utils.startupHelper', 0, [])
+            void mvm.feval('matlabls.utils.startupHelper', 0, [])
 
             // Initiate workspace indexing
-            void workspaceIndexer.indexWorkspace()
+            void workspaceIndexer.indexWorkspace().catch(err => {
+                Logger.error(`Initial workspace indexing failed: ${String(err)}`)
+            })
+
+            if (supportsPullDiagnostics && ClientCapabilitiesManager.hasDiagnosticRefresh()) {
+                connection.languages.diagnostics.refresh()
+            }
 
             documentManager.all().forEach(textDocument => {
-                // Lint the open documents
-                void lintingSupportProvider.lintDocument(textDocument)
+                if (!supportsPullDiagnostics) {
+                    // Lint the open documents
+                    void lintingSupportProvider.lintDocument(textDocument)
+                }
 
                 // Index the open document
-                void documentIndexer.indexDocument(textDocument)
+                documentIndexer.indexDocument(textDocument)
 
                 void navigationSupportProvider.handleDocumentSymbol(textDocument.uri, documentManager, RequestType.DocumentSymbol)
             })
+        } else if (state === MatlabMVMConnectionState.DISCONNECTED) {
+            mutationPlanManager.clearAllPlans()
+            externalClassMetadataProvider.invalidateCache()
+            externalHelpProvider.invalidateCache()
+            renameEnvironmentService.invalidateSessionCache()
+            workspaceIndexer.handleMatlabDisconnected()
         }
     })
 
     // Handles an initialization request
     connection.onInitialize((params: InitializeParams) => {
-        supportsHierarchicalDocumentSymbols = params.capabilities.textDocument?.documentSymbol?.hierarchicalDocumentSymbolSupport === true
-        ClientCapabilitiesManager.initialize(params.capabilities)
+        const acceptedProtocol = analysisProtocol.negotiateFromInitialize(params?.capabilities)
+        const clientCapabilities = params?.capabilities ?? {}
+        supportsHierarchicalDocumentSymbols = clientCapabilities.textDocument?.documentSymbol?.hierarchicalDocumentSymbolSupport === true
+        ClientCapabilitiesManager.initialize(clientCapabilities)
+        supportsPullDiagnostics = ClientCapabilitiesManager.hasPullDiagnostics()
 
         // Defines the capabilities supported by this language server
         const initResult: InitializeResult = {
@@ -144,14 +285,15 @@ export async function startServer (): Promise<void> {
                     commands: Object.values(MatlabLSCommands)
                 },
                 foldingRangeProvider: true,
+                hoverProvider: true,
+                implementationProvider: true,
                 referencesProvider: true,
                 signatureHelpProvider: {
                     triggerCharacters: ['(', ',']
                 },
                 documentSymbolProvider: true,
-                renameProvider: {
-                    prepareProvider: true
-                },
+                workspaceSymbolProvider: true,
+                renameProvider: ClientCapabilitiesManager.hasWorkspaceEditDocumentChanges() ? { prepareProvider: true } : false,
                 documentHighlightProvider: true,
                 semanticTokensProvider: {
                     legend: {
@@ -160,6 +302,19 @@ export async function startServer (): Promise<void> {
                     },
                     full: true
                 }
+            }
+        }
+
+        if (acceptedProtocol != null) {
+            initResult.capabilities.experimental = {
+                [MATLAB_ANALYSIS_PROTOCOL_KEY]: acceptedProtocol
+            }
+        }
+
+        if (supportsPullDiagnostics) {
+            initResult.capabilities.diagnosticProvider = {
+                interFileDependencies: false,
+                workspaceDiagnostics: false
             }
         }
 
@@ -189,11 +344,27 @@ export async function startServer (): Promise<void> {
         }
 
         workspaceIndexer.setupCallbacks()
+        pathSynchronizer.setupWorkspaceListeners()
 
-        if (ClientCapabilitiesManager.hasWorkspaceFolders()) {
-            // If workspace folders are supported, try to synchronize the MATLAB path with the user's workspace.
-            pathSynchronizer = new PathSynchronizer(matlabLifecycleManager, mvm)
-            pathSynchronizer.initialize()
+        connection.onDidChangeWatchedFiles(params => {
+            pathResolver.invalidateCache()
+            externalClassMetadataProvider.invalidateCache()
+            externalHelpProvider.invalidateCache()
+            renameEnvironmentService.invalidatePathCache()
+            void workspaceIndexer.handleDidChangeWatchedFiles(params)
+        })
+
+        if (ClientCapabilitiesManager.hasDidChangeWatchedFilesDynamicRegistration()) {
+            const watcherOptions: DidChangeWatchedFilesRegistrationOptions = {
+                watchers: [
+                    { globPattern: '**/*.m' },
+                    { globPattern: '**/*.M' },
+                    { globPattern: '**', kind: WatchKind.Delete }
+                ]
+            }
+            await connection.client.register(DidChangeWatchedFilesNotification.type, watcherOptions).catch(err => {
+                Logger.warn(`Failed to register dynamic watched-file notifications: ${String(err)}`)
+            })
         }
 
         // Enable semantic token refresh if supported by client
@@ -203,7 +374,7 @@ export async function startServer (): Promise<void> {
 
         void startMatlabIfOnStartLaunch()
 
-        matlabLifecycleManager.eventEmitter.on('connected', async ()=> {
+        matlabLifecycleManager.eventEmitter.on('connected', async () => {
             const connection = await matlabLifecycleManager.getMatlabConnection();
             // Connect to Workspace Browser
             connection?.subscribe('/MobileWSB/ServerMsg', (data) => {
@@ -236,6 +407,8 @@ export async function startServer (): Promise<void> {
 
     // Handles a shutdown request
     connection.onShutdown(async () => {
+        analysisProtocol.reset()
+
         // Shut down MATLAB
         matlabLifecycleManager.disconnectFromMatlab()
 
@@ -302,40 +475,73 @@ export async function startServer (): Promise<void> {
 
     // Handles files opened
     documentManager.onDidOpen(params => {
+        pendingSyntheticOpenChanges.set(params.document.uri, {
+            version: params.document.version,
+            text: params.document.getText()
+        })
+        externalHelpProvider.invalidateCache()
         reportFileOpened(params.document)
-        void lintingSupportProvider.lintDocument(params.document)
-        void documentIndexer.indexDocument(params.document)
-        
+        if (!supportsPullDiagnostics) {
+            void lintingSupportProvider.lintDocument(params.document)
+        }
+        documentIndexer.handleDocumentOpened(params.document)
+
         void navigationSupportProvider.handleDocumentSymbol(params.document.uri, documentManager, RequestType.DocumentSymbol)
     })
 
     documentManager.onDidClose(params => {
-        lintingSupportProvider.clearDiagnosticsForDocument(params.document)
+        pendingSyntheticOpenChanges.delete(params.document.uri)
+        pathResolver.invalidateCache()
+        externalClassMetadataProvider.invalidateCache()
+        externalHelpProvider.invalidateCache()
+        renameEnvironmentService.invalidatePathCache()
+        lintingSupportProvider.handleDocumentClosed(params.document, !supportsPullDiagnostics)
+        void documentIndexer.handleDocumentClosed(params.document.uri)
     })
 
     // Handles files saved
     documentManager.onDidSave(params => {
+        pathResolver.invalidateCache()
+        externalClassMetadataProvider.invalidateCache()
+        externalHelpProvider.invalidateCache()
+        renameEnvironmentService.invalidatePathCache()
         // Trigger any post-save operations
         if (mvm.isReady()) {
             const filePath = URI.parse(params.document.uri).fsPath
             void mvm.feval('matlabls.utils.saveHelper', 0, [filePath])
         }
 
-        void lintingSupportProvider.lintDocument(params.document)
+        if (!supportsPullDiagnostics) {
+            void lintingSupportProvider.lintDocument(params.document)
+        }
     })
 
     // Handles changes to the text document
     documentManager.onDidChangeContent(params => {
-        if (matlabLifecycleManager.isMatlabConnected()) {
+        const pendingOpen = pendingSyntheticOpenChanges.get(params.document.uri)
+        if (pendingOpen != null) {
+            pendingSyntheticOpenChanges.delete(params.document.uri)
+            if (pendingOpen.version === params.document.version && pendingOpen.text === params.document.getText()) {
+                return
+            }
+        }
+
+        pathResolver.invalidateCache()
+        externalClassMetadataProvider.invalidateCache()
+        externalHelpProvider.invalidateCache()
+        renameEnvironmentService.invalidatePathCache()
+        lintingSupportProvider.notifyDocumentChanged(params.document)
+        const isConnected = matlabLifecycleManager.isMatlabConnected()
+        if (isConnected && !supportsPullDiagnostics) {
             // Only want to lint on content changes when linting is being backed by MATLAB
             lintingSupportProvider.queueLintingForDocument(params.document)
-            documentIndexer.queueIndexingForDocument(params.document)
         }
+        documentIndexer.handleDocumentChanged(params.document, isConnected)
     })
 
     // Handle execute command requests
-    connection.onExecuteCommand(params => {
-        void executeCommandProvider.handleExecuteCommand(params, documentManager)
+    connection.onExecuteCommand(async params => {
+        return await executeCommandProvider.handleExecuteCommand(params, documentManager)
     })
 
     /** -------------------- COMPLETION SUPPORT -------------------- **/
@@ -373,13 +579,49 @@ export async function startServer (): Promise<void> {
         return lintingSupportProvider.handleCodeActionRequest(params)
     })
 
+    connection.languages.diagnostics.on(async params => {
+        return await lintingSupportProvider.handleDocumentDiagnosticRequest(params, documentManager)
+    })
+
     /** --------------------  NAVIGATION SUPPORT   -------------------- **/
+    connection.onHover(async params => {
+        return await hoverProvider.handleHoverRequest(params, documentManager)
+    })
+
     connection.onDefinition(async params => {
-        return await navigationSupportProvider.handleDefOrRefRequest(params, documentManager, RequestType.Definition)
+        return await navigationSupportProvider.handleDefinitionRequest(params, documentManager)
+    })
+
+    registerAnalysisRequest('matlab/definitionWithStatus', async (params: unknown, options) => {
+        return await navigationSupportProvider.handleDefinitionWithStatusRequest(params, documentManager, options)
+    })
+
+    connection.onImplementation(async params => {
+        return await implementationProvider.handleImplementationRequest(params, documentManager)
+    })
+
+    registerAnalysisRequest('matlab/resolveImplementations', async (params: unknown, options) => {
+        return await implementationProvider.handleResolveImplementationsRequest(params, documentManager, options)
     })
 
     connection.onReferences(async params => {
-        return await navigationSupportProvider.handleDefOrRefRequest(params, documentManager, RequestType.References)
+        return await navigationSupportProvider.handleReferencesRequest(params, documentManager)
+    })
+
+    registerAnalysisRequest('matlab/referencesWithStatus', async (params: unknown, options) => {
+        return await navigationSupportProvider.handleReferencesWithStatusRequest(params, documentManager, options)
+    })
+
+    registerAnalysisRequest('matlab/fieldPathUsagesWithStatus', async (params: unknown, options) => {
+        return await fieldPathProvider.handleFieldPathUsagesWithStatusRequest(params, documentManager, options)
+    })
+
+    registerAnalysisRequest('matlab/structShapeWithStatus', async (params: unknown, options) => {
+        return await fieldPathProvider.handleStructShapeWithStatusRequest(params, documentManager, options)
+    })
+
+    registerAnalysisRequest('matlab/resolveOutgoingCalls', async (params: unknown, options) => {
+        return await navigationSupportProvider.handleResolveOutgoingCallsRequest(params, documentManager, options)
     })
 
     connection.onDocumentSymbol(async params => {
@@ -388,16 +630,40 @@ export async function startServer (): Promise<void> {
         )
     })
 
+    connection.onWorkspaceSymbol(async params => {
+        return await workspaceSymbolProvider.handleWorkspaceSymbolRequest(params, documentManager)
+    })
+
+    registerAnalysisRequest('matlab/querySymbols', async (params: unknown) => {
+        return await workspaceSymbolProvider.handleQuerySymbolsRequest(params, documentManager)
+    })
+
     // Start listening to open/change/close text document events
     documentManager.listen(connection)
 
-    /** --------------------  RENAME SUPPORT   -------------------- **/
+    /** --------------------  RENAME & SAFE DELETE SUPPORT   -------------------- **/
     connection.onPrepareRename(async params => {
+        if (!ClientCapabilitiesManager.hasWorkspaceEditDocumentChanges()) return null
         return await renameSymbolProvider.prepareRename(params, documentManager)
     })
 
     connection.onRenameRequest(async params => {
         return await renameSymbolProvider.handleRenameRequest(params, documentManager)
+    })
+
+    const mutationSession = new MutationPlanningSession(
+        analysisDeps, renameSymbolProvider, safeDeleteProvider, mutationPlanManager
+    )
+    registerAnalysisRequest('matlab/planMutation', async (params: unknown, options) => {
+        return await mutationSession.plan(params, documentManager, options)
+    })
+
+    registerAnalysisRequest('matlab/validatePlanFreshness', async (params: ValidatePlanFreshnessParams) => {
+        return await mutationPlanManager.validatePlanFreshness(params)
+    })
+
+    registerAnalysisRequest('matlab/syncAfterWorkspaceMutation', async (params: SyncAfterWorkspaceMutationParams) => {
+        return await mutationPlanManager.syncAfterWorkspaceMutation(params)
     })
 
     /** -------------- VARIABLE HIGHLIGHTING SUPPORT --------------- **/
@@ -416,4 +682,3 @@ function reportFileOpened (document: TextDocument): void {
     const roughSize = Math.ceil(document.getText().length / 1024) // in KB
     reportTelemetryAction(Actions.OpenFile, roughSize.toString())
 }
-

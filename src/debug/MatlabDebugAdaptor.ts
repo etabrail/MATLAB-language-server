@@ -427,12 +427,12 @@ export default class MatlabDebugAdaptor {
             return;
         }
 
-        let canonicalizedPath : string;
+        let canonicalizedPath: string;
         try {
             canonicalizedPath = await this._getCanonicalPath(source.path);
         } catch (e) {
             this.sendResponse(response);
-            return;            
+            return;
         }
 
         const pathToSetOrClear = this._mapToPFile(canonicalizedPath, true);

@@ -26,7 +26,7 @@ class BlockMatchingProvider {
      * or null if the cursor is not on a block keyword.
      */
     getBlockHighlights (document: TextDocument, position: Position): DocumentHighlight[] | null {
-        const codeInfo = this.fileInfoIndex.codeInfoCache.get(document.uri)
+        const codeInfo = this.fileInfoIndex.getCodeInfo(document.uri)
         if (codeInfo == null) {
             return null
         }
@@ -175,13 +175,13 @@ class BlockMatchingProvider {
 
     /** Recursively collects function scope ranges and arguments block ranges from nested scopes. */
     private collectFunctionScopes (scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo | MatlabClassInfo, blocks: Range[]): void {
-        if (scope instanceof MatlabGlobalScopeInfo && scope.classScope) {
+        if (scope instanceof MatlabGlobalScopeInfo && (scope.classScope != null)) {
             this.collectFunctionScopes(scope.classScope, blocks)
         }
 
         for (const functionInfo of scope.functionScopes.values()) {
             const functionScopeInfo = functionInfo.functionScopeInfo
-            if (functionScopeInfo) {
+            if (functionScopeInfo != null) {
                 blocks.push(functionScopeInfo.range)
                 functionScopeInfo.argumentsBlocks.forEach(range => blocks.push(range))
                 this.collectFunctionScopes(functionScopeInfo, blocks)

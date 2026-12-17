@@ -65,8 +65,7 @@ interface CompletionMapValue {
     extraData?: ExtraData
 }
 
-type CompletionMap = Map<string,  CompletionMapValue>
-
+type CompletionMap = Map<string, CompletionMapValue>
 
 // Maps the completion type, as returned by MATLAB®, to the corresponding CompletionItemKind
 const MatlabCompletionToKind: { [index: string]: CompletionItemKind } = {
@@ -251,7 +250,7 @@ class CompletionSupportProvider {
             // Preserve the sorting from MATLAB
             const sortText = String(index).padStart(10, '0')
 
-            const completionItem : AugmentedCompletionItem = CompletionItem.create(completionName)
+            const completionItem: AugmentedCompletionItem = CompletionItem.create(completionName)
             completionItem.kind = completionData.kind
             completionItem.detail = completionData.doc
             completionItem.data = index++
@@ -289,7 +288,7 @@ class CompletionSupportProvider {
 
         choices.forEach(choice => {
             let completion: string = choice.completion
-            let rawCompletion: string = choice.completion;
+            const rawCompletion: string = choice.completion;
             let isPath = false
 
             switch (choice.matchType) {
@@ -320,8 +319,8 @@ class CompletionSupportProvider {
                 doc: choice.purpose,
                 insertText: choice.completion ?? '',
                 extraData: {
-                    bounds: bounds,
-                    rawCompletion: rawCompletion
+                    bounds,
+                    rawCompletion
                 }
             })
         })

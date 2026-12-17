@@ -67,7 +67,7 @@ export default class GraphicsPrewarmService {
     /**
      * For MATLAB R2025a and later, prewarms the graphics by loading the MATLAB desktop in the background.
      * This boosts the rendering performance for the first figure window by doing this work early.
-     * 
+     *
      * For MATLAB releases earlier than R2025a, this is a no-op.
      */
     private prewarmGraphics (): void {
@@ -80,7 +80,7 @@ export default class GraphicsPrewarmService {
 
         if (matlabRelease >= 'R2025a') {
             // This is only needed in R2025a and later
-            this.mvm.feval('matlab.desktop.internal.webdesktop', 0, ['-hidden'])
+            void this.mvm.feval('matlab.desktop.internal.webdesktop', 0, ['-hidden'])
             Logger.log('Prewarming graphics')
         }
         this.hasPrewarmed = true

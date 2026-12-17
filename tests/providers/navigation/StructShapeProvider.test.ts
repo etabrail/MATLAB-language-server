@@ -1,0 +1,591 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import assert from 'assert'
+import sinon from 'sinon'
+import {
+    ErrorCodes,
+    LSPErrorCodes,
+    ResponseError
+} from 'vscode-languageserver'
+import {
+    buildFunctionCodeInfo,
+    computeSourceDigest,
+    createFieldAnalysisProviderHarness,
+    makeResolvedPathResult
+} from '../../helpers/fieldAnalysisTestSupport'
+
+describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
+    afterEach(() => {
+        sinon.restore()
+    })
+
+    it('does not substitute live helper text for missing committed analysis text', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const uri = h.addFile('/repo/consumer.m', 'function out = consumer()\ncfg = makeConfig();\nout = cfg.value;\nend')
+        const src = 'function cfg = makeConfig()\ncfg = struct();\ncfg.value = 10;\nend'
+        const helper = h.addFile('/repo/makeConfig.m', src)
+        h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+        const token = h.fileInfoIndex.markDocumentOpen(helper, 1)
+        h.fileInfoIndex.commitCodeInfo(helper, buildFunctionCodeInfo(src), token, undefined, computeSourceDigest(src))
+
+        const target = h.target(uri, 1, 0)
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
+        assert.ok(result.coverageCauses.some(cause => cause.kind === 'failed_files'))
+        assert.deepStrictEqual(result.failedFiles, [helper])
+        assert.deepStrictEqual(result.sources, [target.source])
+        assert.strictEqual(result.fields.value?.producers.length ?? 0, 0)
+    })
+
+    it('reports only committed sources of the query and visible nested shape sites', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const uri = h.addFile('/repo/consumer.m', 'function out = consumer()\ncfg = makeConfig();\nout = cfg.inner.value;\nend', { openVersion: 0 })
+        const src = 'function cfg = makeConfig()\ncfg = struct();\ncfg.inner.value = 10;\nend'
+        const helper = h.addFile('/repo/makeConfig.m', src, { openInEditor: false })
+        h.addFile('/repo/other.m', 'function other()\nend')
+        h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+        const target = h.target(uri, 1, 0)
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
+        const value = result.fields.inner.children.value
+        assert.deepStrictEqual(value.producers.map(site => result.siteContexts[site.contextId].sourceId), [1])
+        assert.deepStrictEqual(value.readers.map(site => result.siteContexts[site.contextId].sourceId), [0])
+        assert.deepStrictEqual(result.sources, [
+            target.source,
+            { uri: helper, lifecycleState: 'closed', rawByteSha256: computeSourceDigest(src) }
+        ])
+
+        const counts = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'counts' }, h.documentManager)
+        assert.ok(counts.outcome === 'analyzed')
+        assert.deepStrictEqual(counts.sources, result.sources)
+        assert.deepStrictEqual(counts.fields.inner.children.value.omittedBySource, [
+            { sourceId: 0, producers: 0, readers: 1, existenceChecks: 0 },
+            { sourceId: 1, producers: 1, readers: 0, existenceChecks: 0 }
+        ])
+    })
+
+    it('rejects repeated watched helper changes during path synchronization', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const uri = h.addFile('/repo/consumer.m', 'function out = consumer()\ncfg = makeConfig();\nout = cfg.value;\nend')
+        const helper = h.addFile('/repo/makeConfig.m', 'function cfg = makeConfig()\ncfg = struct();\ncfg.value = 10;\nend', { openInEditor: false })
+        h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+
+        // A watcher invalidates the old parse before its asynchronous disk read can finish.
+        h.setOnEnsurePathReady(attempt => {
+            h.fileInfoIndex.invalidateForDiskMutation(helper)
+            h.setWorkspaceState({ mutationEpoch: attempt + 1 })
+        })
+        h.setOnEnsureWorkspaceIndexed((attempt, state) => {
+            if (attempt === 2) h.commitClosedFile(helper, 'function cfg = makeConfig()\ncfg = struct();\ncfg.value = 20;\nend')
+            return state
+        })
+
+        await assert.rejects(
+            h.provider.handleStructShapeWithStatusRequest({ target: h.target(uri, 1, 0), maxDepth: 4, siteMode: 'sampled' }, h.documentManager),
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+        )
+        assert.strictEqual(h.ensureWorkspaceIndexedStub.callCount, 2)
+    })
+
+    it('returns typed StructShapeWithStatusResult unsupported when indexWorkspace is false or wsState is idle', async () => {
+        const hDisabled = createFieldAnalysisProviderHarness({ indexWorkspace: false })
+        const uri = hDisabled.addFile('/repo/f.m', 'function s = f()\ns = struct(\'a\', 1);\nend')
+        const r1 = await hDisabled.provider.handleStructShapeWithStatusRequest({
+            target: hDisabled.target(uri, 0, 9),
+            maxDepth: 2,
+            siteMode: 'sampled'
+        }, hDisabled.documentManager)
+        assert.ok(r1.outcome === 'unsupported')
+        assert.match(r1.reason, /indexWorkspace/)
+        assert.deepStrictEqual(r1, { outcome: 'unsupported', reason: r1.reason, failedFiles: [], skippedFiles: [] })
+
+        sinon.restore()
+        const hIdle = createFieldAnalysisProviderHarness({ wsState: { state: 'idle' } })
+        const uri2 = hIdle.addFile('/repo/f.m', 'function s = f()\ns = struct(\'a\', 1);\nend')
+        const r2 = await hIdle.provider.handleStructShapeWithStatusRequest({
+            target: hIdle.target(uri2, 0, 9),
+            maxDepth: 8,
+            siteMode: 'sampled'
+        }, hIdle.documentManager)
+        assert.ok(r2.outcome === 'unsupported')
+    })
+
+    for (const count of [39, 40, 41, 80]) {
+        it(`counts all ${count} unresolved candidates and includes sources only for reported sites`, async () => {
+            const h = createFieldAnalysisProviderHarness()
+            const src = [
+                'function cfg = build(key)',
+                'cfg = struct(\'value\', 1);',
+                ...Array<string>(count - 1).fill('x = cfg.(key);'),
+                'x = last(cfg, key);',
+                'end'
+            ].join('\n')
+            const uri = h.addFile('/repo/build.m', src)
+            const helper = h.addFile('/repo/last.m', 'function x = last(cfg, helperKey)\nx = cfg.(helperKey);\nend', { openInEditor: false })
+            h.setOnResolvePathDetailed(name => name === 'last' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+
+            const target = h.target(uri, 1, 0)
+            const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+            assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
+            assert.strictEqual(result.unresolvedCandidateCount, count)
+            assert.strictEqual(result.unresolvedCandidates.length, Math.min(count, 40))
+            assert.deepStrictEqual(result.sources.map(s => s.uri), count > 40 ? [uri] : [uri, helper])
+            assert.strictEqual(result.unresolvedCandidates.some(c => result.sources[c.sourceId].uri === helper), count <= 40)
+            assert.deepStrictEqual(result.coverageCauses, [
+                { kind: 'unresolved_candidates', affects: ['consumed'] }
+            ])
+            assert.match(result.unresolvedCandidates[0].reason, /Dynamic field read/)
+            assert.strictEqual(JSON.stringify(result).includes('cfg.(helperKey)'), count <= 40)
+        })
+    }
+
+    for (const count of [500, 501]) {
+        it(`reports the field limit only if the server omits a field from ${count} fields`, async () => {
+            const h = createFieldAnalysisProviderHarness()
+            const args = Array.from({ length: count }, (_, i) => `'field${i}', ${i}`).join(', ')
+            const uri = h.addFile('/repo/build.m', `function cfg = build()\ncfg = struct(${args});\nend`)
+            const target = h.target(uri, 0, 9)
+            const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+            assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
+            assert.strictEqual(result.truncatedByDepth, false)
+            assert.strictEqual(Object.keys(result.fields).length, 500)
+            assert.strictEqual(result.unresolvedCandidateCount, 0)
+            assert.deepStrictEqual(result.coverageCauses, count > 500
+                ? [{ kind: 'field_limit', affects: ['produced', 'consumed'] }]
+                : [])
+
+            const expression = `struct(${args})`
+            assert.deepStrictEqual(result.siteContexts, [
+                { sourceId: 0, expression, enclosingScope: 'build', syntaxKind: 'struct_literal', conditional: false }
+            ])
+            const line = `cfg = ${expression};`
+            for (const [name, field] of Object.entries(result.fields)) {
+                const start = line.indexOf(`'${name}'`) + 1
+                assert.deepStrictEqual(field.producers, [{
+                    contextId: 0,
+                    range: { start: { line: 1, character: start }, end: { line: 1, character: start + name.length } }
+                }])
+            }
+        })
+    }
+
+    it('counts shared producers once across successive conditional writes', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const src = [
+            'function cfg = build(a, b)',
+            "cfg = struct('stable', struct('value', 1), 'mode', 2);",
+            'if a',
+            '    cfg.mode = 3;',
+            'end',
+            'if b',
+            '    cfg.extra = 4;',
+            'end',
+            'end'
+        ].join('\n')
+        const uri = h.addFile('/repo/build.m', src)
+        const target = h.target(uri, 0, 9)
+
+        for (const siteMode of ['counts', 'sampled'] as const) {
+            const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode }, h.documentManager)
+            assert.ok(result.outcome === 'analyzed')
+            const { stable, mode, extra } = result.fields
+            const fields = [stable, stable.children.value, mode, extra]
+            assert.deepStrictEqual(fields.map(field => field.produced), ['always', 'always', 'always', 'conditional'])
+            if (siteMode === 'counts') {
+                assert.deepStrictEqual(fields.map(field => field.omittedBySource?.[0].producers), [1, 1, 2, 1])
+            } else {
+                assert.ok('siteContexts' in result)
+                assert.deepStrictEqual(fields.map(field => field.producers?.map(site => site.range.start.line)), [[1], [1], [1, 3], [6]])
+            }
+        }
+    })
+
+    it('retains revisions for reads and checks beyond the example limits', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const src = [
+            'function out = consumer(key)',
+            "cfg = struct('value', 10);",
+            'x = cfg.value;',
+            'y = cfg.value;',
+            'z = cfg.value;',
+            "a = isfield(cfg, 'value');",
+            "b = isfield(cfg, 'value');",
+            "c = isfield(cfg, 'value');",
+            'out = makeConfig(cfg, key);',
+            'end'
+        ].join('\n')
+        const uri = h.addFile('/repo/consumer.m', src)
+        const body = "function out = makeConfig(cfg, key)\nout = cfg.value;\nfound = isfield(cfg, 'value');\nend"
+        const helper = h.addFile('/repo/makeConfig.m', body, { openInEditor: false })
+        h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+        const target = h.target(uri, 1, 0)
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
+        assert.deepStrictEqual(result.sources, [
+            target.source,
+            { uri: helper, lifecycleState: 'closed', rawByteSha256: computeSourceDigest(body) }
+        ])
+        assert.deepStrictEqual(result.fields.value.omittedBySource, [
+            { sourceId: 0, producers: 0, readers: 0, existenceChecks: 1 },
+            { sourceId: 1, producers: 0, readers: 1, existenceChecks: 1 }
+        ])
+        assert.strictEqual(result.fields.value.readers.length, 3)
+        assert.strictEqual(result.fields.value.existenceChecks.length, 2)
+        assert.ok(result.siteContexts.every(context => context.sourceId === 0))
+
+        const counts = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'counts' }, h.documentManager)
+        assert.ok(counts.outcome === 'analyzed')
+        assert.deepStrictEqual(new Set(Object.keys(counts)), new Set([
+            'outcome', 'workspaceScope', 'query', 'sources', 'coverageCauses', 'unresolvedCandidateCount',
+            'unresolvedCandidates', 'failedFiles', 'skippedFiles', 'maxDepth', 'truncatedByDepth', 'fields'
+        ]))
+        assert.deepStrictEqual(counts.sources, result.sources)
+        assert.deepStrictEqual(counts.fields.value, {
+            produced: 'always',
+            consumed: 'required',
+            hasExistenceCheck: true,
+            status: 'complete',
+            omittedBySource: [
+                { sourceId: 0, producers: 1, readers: 3, existenceChecks: 3 },
+                { sourceId: 1, producers: 0, readers: 1, existenceChecks: 1 }
+            ],
+            children: {}
+        })
+    })
+
+    it('ranks unconditional reads ahead of earlier conditional reads and counts both', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const uri = h.addFile('/repo/build.m', [
+            'function cfg = build(flag)',
+            "cfg = struct('value', 1);",
+            'if flag',
+            '    a = cfg.value;',
+            'end',
+            'b = cfg.value;',
+            'c = cfg.value;',
+            'd = cfg.value;',
+            'end'
+        ].join('\n'))
+        const target = h.target(uri, 1, 0)
+        const sampled = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+        assert.ok(sampled.outcome === 'analyzed' && 'siteContexts' in sampled)
+        assert.deepStrictEqual(sampled.fields.value.readers.map(site => site.range.start.line), [5, 6, 7])
+        assert.deepStrictEqual(sampled.fields.value.omittedBySource, [
+            { sourceId: 0, producers: 0, readers: 1, existenceChecks: 0 }
+        ])
+
+        const counts = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'counts' }, h.documentManager)
+        assert.ok(counts.outcome === 'analyzed')
+        assert.deepStrictEqual(counts.fields.value.omittedBySource, [
+            { sourceId: 0, producers: 1, readers: 4, existenceChecks: 0 }
+        ])
+    })
+
+    it('partitions reads and existence checks from the same file across both limits', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const src = [
+            'function out = consumer()',
+            "cfg = struct('value', 10);",
+            'x = cfg.value;',
+            'y = cfg.value;',
+            'z = cfg.value;',
+            'w = cfg.value;',
+            "a = isfield(cfg, 'value');",
+            "b = isfield(cfg, 'value');",
+            "c = isfield(cfg, 'value');",
+            'out = cfg.value;',
+            'end'
+        ].join('\n')
+        const uri = h.addFile('/repo/consumer.m', src)
+        const target = h.target(uri, 1, 0)
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
+        const { value } = result.fields
+        assert.deepStrictEqual(value.producers.map(site => site.range.start.line), [1])
+        assert.deepStrictEqual(value.readers.map(site => site.range.start.line), [2, 3, 4])
+        assert.deepStrictEqual(value.existenceChecks.map(site => site.range.start.line), [6, 7])
+        assert.deepStrictEqual(value.omittedBySource, [
+            { sourceId: 0, producers: 0, readers: 2, existenceChecks: 1 }
+        ])
+    })
+
+    it('binds sampled, unresolved and omitted reads to their respective source revisions', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const src = [
+            'function out = consumer(key)',
+            "cfg = struct('a', 1, 'z', 2);",
+            'x = cfg.a;',
+            'y = cfg.a;',
+            'z = cfg.a;',
+            'v = lateRead(cfg);',
+            'w = moreFields(cfg);',
+            'out = unknownField(cfg, key);',
+            'end'
+        ].join('\n')
+        const uri = h.addFile('/repo/consumer.m', src)
+        const closed = { openInEditor: false }
+        const counted = h.addFile('/repo/lateRead.m', 'function out = lateRead(cfg)\nout = cfg.a;\nend', closed)
+        const sampled = h.addFile('/repo/moreFields.m', 'function out = moreFields(cfg)\nout = cfg.z;\nend', closed)
+        const candidate = h.addFile('/repo/unknownField.m', 'function out = unknownField(cfg, key)\nout = cfg.(key);\nend', closed)
+        const helpers = new Map([['lateRead', counted], ['moreFields', sampled], ['unknownField', candidate]])
+        h.setOnResolvePathDetailed(name => {
+            const helper = helpers.get(name)
+            return helper == null ? { status: 'not_found' } : makeResolvedPathResult(helper)
+        })
+
+        const target = h.target(uri, 1, 0)
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
+        assert.deepStrictEqual(result.sources[0], target.source)
+        assert.strictEqual(result.sources.length, 4)
+        const sourceUri = (sourceId: number): string => result.sources[sourceId].uri
+        const siteUri = (site: { contextId: number }): string => sourceUri(result.siteContexts[site.contextId].sourceId)
+        const { a, z } = result.fields
+        assert.deepStrictEqual(a.readers.map(siteUri), [uri, uri, uri])
+        assert.deepStrictEqual(z.readers.map(siteUri), [sampled])
+        assert.deepStrictEqual(result.unresolvedCandidates.map(item => sourceUri(item.sourceId)), [candidate])
+        assert.deepStrictEqual(a.omittedBySource?.map(row => [sourceUri(row.sourceId), row.readers]), [[counted, 1]])
+    })
+
+    it('shares identical reads but distinguishes a conditional read of the same expression', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const src = [
+            'function cfg = build(flag)',
+            'cfg = struct();',
+            'cfg.z = 1;',
+            'cfg.a = 2;',
+            'x = cfg.a;',
+            'y = cfg.a;',
+            'if flag',
+            '    w = cfg.a;',
+            'end',
+            'end'
+        ].join('\n')
+        const uri = h.addFile('/repo/build.m', src)
+        const target = h.target(uri, 0, 9)
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
+        assert.deepStrictEqual(result.coverageCauses, [])
+        assert.deepStrictEqual(result.fields.a.producers.map(site => site.contextId), [0])
+        assert.deepStrictEqual(result.fields.a.readers.map(site => [site.contextId, site.range.start.line]), [[1, 4], [1, 5], [2, 7]])
+        assert.deepStrictEqual(result.fields.z.producers.map(site => site.contextId), [3])
+        assert.deepStrictEqual(result.siteContexts.map(context => context.syntaxKind), ['dotted_write', 'dotted_read', 'dotted_read', 'dotted_write'])
+        assert.strictEqual(result.siteContexts[1].conditional, false)
+        assert.deepStrictEqual(result.siteContexts[2], { ...result.siteContexts[1], conditional: true })
+    })
+
+    it('preserves selected segments across both methods and keeps nested field keys relative to them', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const src = [
+            'function cfg = build()',
+            'cfg = struct();',
+            'cfg.radio = struct(\'channel\', struct(\'gain\', 1));',
+            'v = cfg.radio.channel.gain;',
+            'end'
+        ].join('\n')
+        const uri = h.addFile('/repo/build.m', src)
+        const target = h.target(uri, 3, 8)
+        const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
+        assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
+        assert.deepStrictEqual(new Set(Object.keys(result)), new Set([
+            'outcome', 'workspaceScope', 'query', 'sources', 'coverageCauses', 'unresolvedCandidateCount',
+            'unresolvedCandidates', 'failedFiles', 'skippedFiles', 'maxDepth', 'truncatedByDepth', 'fields', 'siteContexts'
+        ]))
+        assert.deepStrictEqual(new Set(Object.keys(result.query)), new Set([
+            'sourceId', 'range', 'rootVariable', 'segments', 'enclosingScope', 'origins'
+        ]))
+        assert.strictEqual(result.query.rootVariable, 'cfg')
+        assert.deepStrictEqual(result.query.segments, ['radio'])
+        assert.deepStrictEqual(Object.keys(result.fields), ['channel'])
+        const channel = result.fields.channel
+        assert.deepStrictEqual(Object.keys(channel.children), ['gain'])
+        for (const node of [channel, channel.children.gain]) {
+            assert.deepStrictEqual(new Set(Object.keys(node)), new Set([
+                'produced', 'consumed', 'hasExistenceCheck', 'status', 'producers', 'readers', 'existenceChecks', 'children'
+            ]))
+        }
+
+        const usages = await h.provider.handleFieldPathUsagesWithStatusRequest({ target }, h.documentManager)
+        assert.ok(usages.outcome === 'analyzed')
+        assert.deepStrictEqual(usages.query.segments, result.query.segments)
+        assert.deepStrictEqual(usages.query.range, result.query.range)
+        assert.deepStrictEqual(usages.producers.map(site => site.matchRole), ['exact'])
+        assert.deepStrictEqual(usages.readers.map(site => site.matchRole), ['descendant_access'])
+        assert.deepStrictEqual(usages.readers.map(site => usages.siteContexts[site.contextId].expression), ['cfg.radio.channel.gain'])
+    })
+
+    it('respects the requested shape depth and indicates truncation', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const src = [
+            'function cfg = build()',
+            'cfg = struct();',
+            'cfg.a = struct(\'b\', struct(\'c\', 1));',
+            'x = cfg.a.b.c;',
+            'end'
+        ].join('\n')
+        const uri = h.addFile('/repo/build.m', src)
+
+        const resFull = await h.provider.handleStructShapeWithStatusRequest({
+            target: h.target(uri, 0, 9),
+            maxDepth: 4,
+            siteMode: 'sampled'
+        }, h.documentManager)
+        assert.ok(resFull.outcome === 'analyzed')
+        assert.deepStrictEqual(resFull.coverageCauses, [])
+        assert.strictEqual(resFull.maxDepth, 4)
+        assert.strictEqual(resFull.truncatedByDepth, false)
+        assert.deepStrictEqual(Object.keys(resFull.fields), ['a'])
+        assert.deepStrictEqual(Object.keys(resFull.fields.a.children), ['b'])
+        assert.deepStrictEqual(Object.keys(resFull.fields.a.children.b.children), ['c'])
+        assert.deepStrictEqual(resFull.fields.a.children.b.children.c.children, {})
+
+        // The nested read establishes demand at the depth limit without a direct read of a.
+        for (const siteMode of ['sampled', 'counts'] as const) {
+            const shallow = await h.provider.handleStructShapeWithStatusRequest({
+                target: h.target(uri, 0, 9),
+                maxDepth: 1,
+                siteMode
+            }, h.documentManager)
+            assert.ok(shallow.outcome === 'analyzed')
+            assert.strictEqual(shallow.maxDepth, 1)
+            assert.strictEqual(shallow.truncatedByDepth, true)
+            assert.deepStrictEqual(Object.keys(shallow.fields), ['a'])
+            assert.strictEqual(shallow.fields.a.truncatedByDepth, true)
+            assert.strictEqual(shallow.fields.a.consumed, 'required')
+            assert.deepStrictEqual(shallow.fields.a.children, {})
+            assert.deepStrictEqual(shallow.coverageCauses, [])
+            assert.strictEqual(shallow.unresolvedCandidateCount, 0)
+            if (siteMode === 'counts') {
+                assert.deepStrictEqual(shallow.fields.a.omittedBySource, [
+                    { sourceId: 0, producers: 1, readers: 0, existenceChecks: 0 }
+                ])
+            } else {
+                assert.ok('siteContexts' in shallow)
+                assert.strictEqual(shallow.fields.a.producers.length, 1)
+                assert.deepStrictEqual(shallow.fields.a.readers, [])
+            }
+        }
+    })
+
+    it('throws ContentModified when workspace snapshot keeps mutating across attempts', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const uri = h.addFile('/repo/f.m', 'function s = f()\ns = struct(\'a\', 1);\nend')
+        h.setOnGetPathEpoch(() => h.bumpPathEpoch())
+        await assert.rejects(
+            async () => await h.provider.handleStructShapeWithStatusRequest({
+                target: h.target(uri, 0, 9),
+                maxDepth: 4,
+                siteMode: 'sampled'
+            }, h.documentManager),
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+        )
+        assert.strictEqual(h.ensureAllOpenStub.callCount, 2)
+    })
+
+    it('rejects missing or invalid site modes and depths before connecting to MATLAB', async () => {
+        const h = createFieldAnalysisProviderHarness({ matlabAvailable: false })
+        const uri = h.addFile('/repo/f.m', 'function s = f()\ns = struct();\nend')
+        const target = h.target(uri, 0, 9)
+        for (const request of [
+            { target, maxDepth: 4 },
+            { target, maxDepth: 4, siteMode: 'invalid' },
+            { target, siteMode: 'sampled' },
+            ...[null, true, '4', 1.5, 0, 9].map(maxDepth => ({ target, maxDepth, siteMode: 'sampled' }))
+        ]) {
+            await assert.rejects(
+                h.provider.handleStructShapeWithStatusRequest(request, h.documentManager),
+                (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InvalidParams
+            )
+        }
+    })
+
+    it('rejects a change of document session even with the same version and text', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const source = 'function s = f()\ns = struct();\nend'
+        const uri = h.addFile('/repo/f.m', source)
+        h.setOnEnsurePathReady(() => {
+            h.fileInfoIndex.markDocumentClosed(uri)
+            h.addFile('/repo/f.m', source)
+        })
+
+        await assert.rejects(
+            h.provider.handleStructShapeWithStatusRequest({ target: h.target(uri, 0, 9), maxDepth: 4, siteMode: 'sampled' }, h.documentManager),
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+        )
+        assert.strictEqual(h.ensurePathReadyStub.callCount, 1)
+    })
+
+    it('rejects a changed target during path synchronization without retrying', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const original = 'function cfg = f()\ncfg = struct();\ncfg.oldKey = 1;\nout = cfg.oldKey;\nend'
+        const uri = h.addFile('/repo/f.m', original)
+        h.setOnEnsurePathReady(attempt => {
+            if (attempt === 1) {
+                h.updateOpenDocument(uri, original.replace(/oldKey/g, 'newKey'), 2)
+            }
+        })
+
+        await assert.rejects(
+            h.provider.handleStructShapeWithStatusRequest({
+                target: h.target(uri, 0, 9),
+                maxDepth: 4,
+                siteMode: 'sampled'
+            }, h.documentManager),
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.ContentModified
+        )
+        assert.strictEqual(h.ensurePathReadyStub.callCount, 1)
+    })
+
+    it('M12: returns unsupported when target file is excluded by workspace eligibility rules and reflects updated eligibility on retry', async () => {
+        const h = createFieldAnalysisProviderHarness({
+            isUriEligibleForWorkspace: () => false
+        })
+        const uri = h.addFile(
+            '/repo/node_modules/excluded.m',
+            'function s = excluded()\ns = struct(\'a\', 1);\nend',
+            { includeInEligible: false }
+        )
+        const res = await h.provider.handleStructShapeWithStatusRequest({
+            target: h.target(uri, 0, 9),
+            maxDepth: 4,
+            siteMode: 'sampled'
+        }, h.documentManager)
+        assert.ok(res.outcome === 'unsupported')
+        assert.match(res.reason, /excluded/)
+        sinon.restore()
+
+        // Second attempt reflects updated eligible file keys when workspace changes between attempts
+        const hElig = createFieldAnalysisProviderHarness()
+        const targetUri = hElig.addFile(
+            '/repo/consumer.m',
+            'function s = consumer()\ns = struct(\'a\', 1);\npeer(s);\nend'
+        )
+        const peerUri = hElig.addFile(
+            '/repo/peer.m',
+            'function peer(s)\nv = s.peerField;\nend',
+            { includeInEligible: false, openInEditor: false }
+        )
+        hElig.setOnResolvePathDetailed((name) => name === 'peer'
+            ? makeResolvedPathResult(peerUri)
+            : { status: 'not_found' }
+        )
+        hElig.setOnEnsurePathReady((attempt) => {
+            if (attempt === 1) {
+                hElig.setEligible(peerUri, true)
+                hElig.setPathEpoch(2)
+                return 1
+            }
+            return 2
+        })
+        const res2 = await hElig.provider.handleStructShapeWithStatusRequest({
+            target: hElig.target(targetUri, 0, 9),
+            maxDepth: 4,
+            siteMode: 'sampled'
+        }, hElig.documentManager)
+        assert.ok(res2.outcome === 'analyzed')
+        assert.deepStrictEqual(res2.coverageCauses, [])
+        assert.strictEqual(hElig.ensureAllOpenStub.callCount, 2)
+        assert.ok(res2.fields.a != null)
+        assert.ok(res2.fields.peerField != null, 'Expected retry to include newly eligible peer file')
+    })
+})
