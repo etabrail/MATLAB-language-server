@@ -19,7 +19,6 @@ import { TextDocument } from 'vscode-languageserver-textdocument'
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
 import FileInfoIndex, {
     FileIndexEntry,
-    MatlabFunctionScopeInfo,
     NamedRange
 } from '../../indexing/FileInfoIndex'
 import { ActionErrorConditions } from '../../logging/TelemetryUtils'
@@ -62,6 +61,7 @@ import {
     classifyPropertyAttributes,
     extractAccessorPropertySuffixRange,
     findPropertyAccessors,
+    getScopeUri,
     SourceIndex
 } from '../../indexing/MatlabSourceRecovery'
 import { evaluateMatlabContractGuards } from '../../refactoring/MatlabContractGuards'
@@ -117,14 +117,6 @@ function getSourceIndexForEntry (
         return SourceIndex.forDocument(openDoc)
     }
     return SourceIndex.forEntry(entry)
-}
-
-function getFunctionScopeUri (fnScope: MatlabFunctionScopeInfo): string {
-    let parent = fnScope.parentScope
-    while ('parentScope' in parent) {
-        parent = parent.parentScope
-    }
-    return toCanonicalFileUri(parent.codeInfo.uri)
 }
 
 function extractTargetOldName (target: TargetDescriptor): string | null {
@@ -605,7 +597,7 @@ class RenameSymbolProvider {
             if (ctorInfo != null) {
                 if (
                     ctorInfo.functionScopeInfo == null ||
-                    canonicalFileKey(getFunctionScopeUri(ctorInfo.functionScopeInfo)) !== canonicalFileKey(defUri)
+                    canonicalFileKey(toCanonicalFileUri(getScopeUri(ctorInfo.functionScopeInfo))) !== canonicalFileKey(defUri)
                 ) {
                     return {
                         ok: false,
@@ -705,7 +697,7 @@ class RenameSymbolProvider {
                 if (
                     fnInfo.functionScopeInfo == null ||
                     fnInfo.prototypeDeclaration != null ||
-                    canonicalFileKey(getFunctionScopeUri(fnInfo.functionScopeInfo)) !== canonicalFileKey(classDefUri)
+                    canonicalFileKey(toCanonicalFileUri(getScopeUri(fnInfo.functionScopeInfo))) !== canonicalFileKey(classDefUri)
                 ) {
                     return {
                         ok: false,
@@ -757,7 +749,7 @@ class RenameSymbolProvider {
                 }
             }
 
-            const methodUri = getFunctionScopeUri(methodInfo.functionScopeInfo)
+            const methodUri = toCanonicalFileUri(getScopeUri(methodInfo.functionScopeInfo))
             if (methodUri.length === 0) {
                 return { ok: false, status: 'partial', reason: `Could not resolve defining file URI for method "${oldName}".` }
             }

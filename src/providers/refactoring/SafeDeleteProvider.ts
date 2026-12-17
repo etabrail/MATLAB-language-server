@@ -28,6 +28,7 @@ import { findOpenDocumentByUri, isStaticMethodTarget, partialReferenceReason, Ta
 import { RecordedReferenceOccurrence } from '../../indexing/ReferenceOccurrences'
 import {
     classifyPropertyAttributes,
+    getScopeUri,
     SourceIndex
 } from '../../indexing/MatlabSourceRecovery'
 import { evaluateMatlabContractGuards } from '../../refactoring/MatlabContractGuards'
@@ -417,14 +418,6 @@ async function inspectClassFolderForDeletion (
     }
 }
 
-function getFunctionScopeUri (fnScope: MatlabFunctionScopeInfo): string {
-    let parent = fnScope.parentScope
-    while ('parentScope' in parent) {
-        parent = parent.parentScope
-    }
-    return toCanonicalFileUri(parent.codeInfo.uri)
-}
-
 function findEnclosingFunctionScopeByDeclLocation (
     codeInfo: MatlabCodeInfo,
     declLoc: Location
@@ -514,7 +507,7 @@ export default class SafeDeleteProvider {
                         }
                         return !coDeletedPropertyAccessors.some(acc =>
                             acc.functionScopeInfo != null &&
-                            canonicalFileKey(getFunctionScopeUri(acc.functionScopeInfo)) === classDefKey &&
+                            canonicalFileKey(toCanonicalFileUri(getScopeUri(acc.functionScopeInfo))) === classDefKey &&
                             rangeContains(acc.functionScopeInfo.range, site.location.range)
                         )
                     })
@@ -859,7 +852,7 @@ export default class SafeDeleteProvider {
                     '<accessor>'
                 if (
                     accessor.functionScopeInfo == null ||
-                    canonicalFileKey(getFunctionScopeUri(accessor.functionScopeInfo)) !== canonicalFileKey(classDefUri)
+                    canonicalFileKey(toCanonicalFileUri(getScopeUri(accessor.functionScopeInfo))) !== canonicalFileKey(classDefUri)
                 ) {
                     return {
                         ok: false,
@@ -926,7 +919,7 @@ export default class SafeDeleteProvider {
                 return { ok: false, status: 'unsupported', reason: `Method "${target.memberName}" implementation was not found on class "${className}".` }
             }
 
-            const methodUri = getFunctionScopeUri(methodInfo.functionScopeInfo)
+            const methodUri = toCanonicalFileUri(getScopeUri(methodInfo.functionScopeInfo))
             if (methodUri.length === 0) {
                 return { ok: false, status: 'partial', reason: `Could not resolve defining file URI for method "${target.memberName}".` }
             }

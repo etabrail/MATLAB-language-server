@@ -31,6 +31,7 @@ import {
     parseScopeImports,
     ScopeImportTable,
     skipHorizontalWhitespaceAndContinuations,
+    getScopeUri,
     SourceIndex,
     splitClassRefComponents
 } from '../indexing/MatlabSourceRecovery'
@@ -211,14 +212,6 @@ interface ValidatorScopeContext {
     readonly parentScopeKeys: readonly string[]
 }
 
-function getFunctionScopeOwnerUri (fnScope: MatlabFunctionScopeInfo): string {
-    let parent = fnScope.parentScope
-    while ('parentScope' in parent) {
-        parent = parent.parentScope
-    }
-    return parent.codeInfo.uri
-}
-
 function collectValidatorScopes (
     codeInfo: MatlabCodeInfo,
     sourceIndex: SourceIndex | null,
@@ -244,7 +237,7 @@ function collectValidatorScopes (
         parentKeys: readonly string[]
     ): void => {
         // Never visit aggregated external `@Class/method.m` scopes against the classdef's SourceIndex!
-        if (canonicalFileKey(getFunctionScopeOwnerUri(fnScope)) !== fileKey) {
+        if (canonicalFileKey(getScopeUri(fnScope)) !== fileKey) {
             return
         }
         const importTable = sourceIndex != null

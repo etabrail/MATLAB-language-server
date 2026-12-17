@@ -42,6 +42,7 @@ import MatlabRunResolver, {
 import OutgoingCallSites from './OutgoingCallSites'
 import {
     classifyMethodAttributes,
+    getScopeUri,
     recoverDottedChainAt,
     skipHorizontalWhitespaceAndContinuations,
     SourceIndex
@@ -141,14 +142,6 @@ function isRangeWithinRange (inner: Range, outer: Range): boolean {
 
 function isNonCallableExternalKind (kind?: string): boolean {
     return kind === 'property' || kind === 'event'
-}
-
-export function getFunctionScopeOwnerUri (fnScope: MatlabFunctionScopeInfo): string {
-    let parent = fnScope.parentScope
-    while (!(parent instanceof MatlabGlobalScopeInfo)) {
-        parent = parent.parentScope
-    }
-    return parent.codeInfo.uri
 }
 
 function buildFileStem (uri: string): string {
@@ -1081,7 +1074,7 @@ function classifyWorkspaceLocation (
 
     if (classScope != null) {
         for (const methodInfo of classScope.functionScopes.values()) {
-            if (methodInfo.functionScopeInfo != null && canonicalFileKey(getFunctionScopeOwnerUri(methodInfo.functionScopeInfo)) === canonicalFileKey(canonicalUri)) {
+            if (methodInfo.functionScopeInfo != null && canonicalFileKey(getScopeUri(methodInfo.functionScopeInfo)) === canonicalFileKey(canonicalUri)) {
                 const hit = matchFunctionRecursive(methodInfo.functionScopeInfo, [])
                 if (hit != null) {
                     return hit

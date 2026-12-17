@@ -40,10 +40,10 @@ import {
     analyzeOutgoingCalls,
     buildCallerQualifiedName,
     classifyCallerKind,
-    getFunctionScopeOwnerUri,
     makeUnsupportedOutgoingResult,
     PreparedOutgoingCaller
 } from './OutgoingCallsEngine'
+import { getScopeUri } from './MatlabSourceRecovery'
 import MatlabRunResolver, { isScriptEntry } from './MatlabRunResolver'
 import {
     addDeclarationEntities,
@@ -1649,7 +1649,7 @@ export default class MatlabNavigationSession {
                                 `Method prototype "${methodName}" has no concrete executable body to inspect for outgoing calls.`
                             )
                         }
-                        const concreteUri = toCanonicalFileUri(getFunctionScopeOwnerUri(concreteScope))
+                        const concreteUri = toCanonicalFileUri(getScopeUri(concreteScope))
                         const concreteOpenDoc = findOpenDocumentByUri(documentManager, concreteUri) ?? null
 
                         // Lazily index concrete body file before pinning if it lives in a second file
