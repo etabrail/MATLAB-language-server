@@ -16,11 +16,15 @@ interface ClosedEvent {
 
 type ProjectEvent = OpenedEvent | ClosedEvent
 
+interface EventSubscription {
+    unsubscribe: () => void
+}
+
 /**
  * Handles project events from MATLAB and notifies the client when a project is opened or closed.
  */
 export default class ProjectEventNotifier {
-    private eventSubscription: any
+    private eventSubscription?: EventSubscription
 
     constructor (private readonly matlabLifecycleManager: MatlabLifecycleManager) {
         matlabLifecycleManager.eventEmitter.on('connected', this.setupListeners.bind(this))

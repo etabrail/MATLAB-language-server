@@ -210,7 +210,7 @@ export async function startServer (): Promise<void> {
     const highlightSymbolProvider = new HighlightSymbolProvider(matlabLifecycleManager, documentIndexer, indexer, fileInfoIndex)
     const semanticTokensProvider = new SemanticTokensProvider(matlabLifecycleManager, documentIndexer, fileInfoIndex)
 
-    const projectEventNotifier = new ProjectEventNotifier(matlabLifecycleManager)
+    void new ProjectEventNotifier(matlabLifecycleManager)
 
     const pendingSyntheticOpenChanges = new Map<string, { version: number, text: string }>()
 
