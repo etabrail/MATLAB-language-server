@@ -843,20 +843,6 @@ function projectExactImportsForRename (
     return byScope
 }
 
-/**
- * Computes one proposed exact-import projection per file and attempt, shared by edited-caller,
- * reverse-wildcard, and class-member passes so every pass selects the same winning cause.
- */
-function projectFileExactImports (
-    scopes: readonly ValidatorScopeContext[],
-    oldName: string,
-    newName: string,
-    oldQualifiedName: string,
-    newQualifiedName: string
-): Map<ValidatorScopeContext['scope'], ScopeExactImportProjection> {
-    return projectExactImportsForRename(scopes, oldName, newName, oldQualifiedName, newQualifiedName)
-}
-
 type LexicalStep1Or2Result =
     | { readonly winner: 'variable' }
     | { readonly winner: 'exact_import', readonly qualifiedName: string }
@@ -937,7 +923,7 @@ class FileImportPrecedenceAnalysis {
         private readonly edits: RenameEditSet,
         private readonly isR2019bOrLater: boolean
     ) {
-        this.projection = projectFileExactImports(scopes, oldName, newName, oldQualifiedName, newQualifiedName)
+        this.projection = projectExactImportsForRename(scopes, oldName, newName, oldQualifiedName, newQualifiedName)
     }
 
     resolve (ctx: ValidatorScopeContext): LexicalStep1Or2Result {
