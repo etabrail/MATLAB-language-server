@@ -183,6 +183,17 @@ export class SourceIndex {
         )
     }
 
+    lineText (line: number): string {
+        if (line < 0 || line >= this.lineStarts.length) {
+            return ''
+        }
+        const start = this.lineStarts[line]
+        const end = line + 1 < this.lineStarts.length
+            ? this.lineStarts[line + 1] - 1
+            : this.text.length
+        return this.text.slice(start, end)
+    }
+
     /**
      * Returns the character offset of the `'@'` operator immediately preceding `range`
      * (named function handle syntax such as `@foo`, `@ foo`, or `@ ... % comment\n foo`),

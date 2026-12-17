@@ -49,17 +49,6 @@ import * as FileNameUtils from '../../utils/FileNameUtils'
 
 const MAX_CLASS_FOLDER_ENTRIES = 1000
 
-function getLineText (sourceIndex: SourceIndex, line: number): string {
-    if (line < 0 || line >= sourceIndex.lineStarts.length) {
-        return ''
-    }
-    const start = sourceIndex.lineStarts[line]
-    const end = line + 1 < sourceIndex.lineStarts.length
-        ? sourceIndex.lineStarts[line + 1] - 1
-        : sourceIndex.text.length
-    return sourceIndex.text.slice(start, end)
-}
-
 function isTrailingCommentOrWhitespace (segment: string): boolean {
     const trimmed = segment.trimStart()
     return trimmed.length === 0 || trimmed.startsWith('%')
@@ -82,13 +71,13 @@ function computeSafeFullLinesDeletionEdit (
         return null
     }
 
-    const firstLine = getLineText(sourceIndex, range.start.line)
+    const firstLine = sourceIndex.lineText(range.start.line)
     const beforeStart = firstLine.slice(0, range.start.character)
     if (beforeStart.trim().length > 0) {
         return null
     }
 
-    const lastLine = getLineText(sourceIndex, range.end.line)
+    const lastLine = sourceIndex.lineText(range.end.line)
     let afterEnd = lastLine.slice(range.end.character)
     if (allowTrailingSemicolon) {
         const trimmedAfter = afterEnd.trimStart()
@@ -108,8 +97,8 @@ function computeSafeFullLinesDeletionEdit (
         // Collapse one redundant blank line directly following the deleted construct
         // if the preceding line is also blank (or start of file).
         if (
-            getLineText(sourceIndex, endLine + 1).trim().length === 0 &&
-            (startLine === 0 || getLineText(sourceIndex, startLine - 1).trim().length === 0) &&
+            sourceIndex.lineText(endLine + 1).trim().length === 0 &&
+            (startLine === 0 || sourceIndex.lineText(startLine - 1).trim().length === 0) &&
             endLine + 2 < totalLines
         ) {
             deleteUntilLine = endLine + 2
@@ -121,10 +110,10 @@ function computeSafeFullLinesDeletionEdit (
     if (startLine > 0) {
         let prevLine = startLine - 1
         // Collapse a single blank separator line immediately preceding a deleted trailing construct
-        if (prevLine > 0 && getLineText(sourceIndex, prevLine).trim().length === 0) {
+        if (prevLine > 0 && sourceIndex.lineText(prevLine).trim().length === 0) {
             prevLine -= 1
         }
-        const prevLen = getLineText(sourceIndex, prevLine).length
+        const prevLen = sourceIndex.lineText(prevLine).length
         const endLen = lastLine.length
         return TextEdit.del(Range.create(Position.create(prevLine, prevLen), Position.create(endLine, endLen)))
     }
@@ -172,7 +161,7 @@ function computeSafePropertyDeclarationRange (
         }
     }
 
-    const firstLine = getLineText(sourceIndex, startLine)
+    const firstLine = sourceIndex.lineText(startLine)
     if (firstLine.slice(0, prop.range.start.character).trim().length > 0) {
         return null
     }
@@ -187,7 +176,7 @@ function computeSafePropertyDeclarationRange (
     let sawTerminator = false
 
     while (line < enclosingBlock.end.line && line < totalLines) {
-        const lineText = getLineText(sourceIndex, line)
+        const lineText = sourceIndex.lineText(line)
         let continued = false
         let i = col
         while (i < lineText.length) {
@@ -286,7 +275,7 @@ function computeSafePropertyDeclarationRange (
 
     // If sawTerminator was false, still make sure we reached valid end of `line`
     void sawTerminator
-    const endLineText = getLineText(sourceIndex, line)
+    const endLineText = sourceIndex.lineText(line)
     return Range.create(
         Position.create(startLine, prop.range.start.character),
         Position.create(line, endLineText.length)

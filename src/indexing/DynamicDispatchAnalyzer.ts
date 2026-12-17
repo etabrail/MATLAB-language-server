@@ -2694,14 +2694,9 @@ export function parseTypedProperties (
         sourceCache.set(classInfo, result)
         return result
     }
-    const text = sourceIndex.text
     for (const prop of classInfo.properties.values()) {
         const lineIdx = prop.range.start.line
-        const lineStart = sourceIndex.lineStarts[lineIdx] ?? 0
-        const lineEnd = lineIdx + 1 < sourceIndex.lineStarts.length
-            ? sourceIndex.lineStarts[lineIdx + 1] - 1
-            : text.length
-        const lineText = text.slice(lineStart, lineEnd)
+        const lineText = sourceIndex.lineText(lineIdx)
         const parsed = parseTypedEntryLine(lineText)
         if (parsed != null && parsed.name === prop.name) {
             result.set(prop.name, parsed.typeName)
