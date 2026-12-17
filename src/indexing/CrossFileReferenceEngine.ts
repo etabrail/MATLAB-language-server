@@ -3703,6 +3703,8 @@ function collectCandidatesForFile (
     file: PreparedFile,
     target: WorkspaceTargetDescriptor | StaticMethodTargetDescriptor,
     runSuppression: RunBindingSuppressionContext,
+    staticMatchClasses: readonly StaticMatchClassDescriptor[],
+    externalStaticMatchClasses: readonly ExternalStaticMatchClassDescriptor[],
     staticInheritance?: StaticInheritanceContext
 ): { candidates: CandidateToVerify[], unresolved: UnresolvedCandidateInfo[] } {
     const candidates: CandidateToVerify[] = []
@@ -3721,20 +3723,6 @@ function collectCandidatesForFile (
     const targetQualifiedClassOrFunc = target.kind === 'static_method' || target.kind === 'private_static_method'
         ? target.qualifiedClassName
         : target.qualifiedName
-
-    const staticMatchClasses: readonly StaticMatchClassDescriptor[] =
-        target.kind === 'static_method' || target.kind === 'private_static_method'
-            ? (staticInheritance?.matchClasses ?? [{
-                    canonicalClassDefKey: target.canonicalClassDefKey,
-                    className: target.className,
-                    packageName: target.packageName,
-                    qualifiedClassName: target.qualifiedClassName
-                }])
-            : []
-    const externalStaticMatchClasses: readonly ExternalStaticMatchClassDescriptor[] =
-        target.kind === 'static_method' || target.kind === 'private_static_method'
-            ? (staticInheritance?.externalMatchClasses ?? [])
-            : []
 
     /**
      * Evaluates a dotted reference `prefixComponents` against `expectedQualifiedName`
@@ -5051,6 +5039,7 @@ async function verifyAndScanEntries (
                     qualifiedClassName: target.qualifiedClassName
                 }])
             : []
+    const externalStaticMatchClasses = staticInheritance?.externalMatchClasses ?? []
     const targetDisplayName = target.kind === 'static_method' || target.kind === 'private_static_method'
         ? `${target.qualifiedClassName}.${target.memberName}`
         : target.qualifiedName
@@ -5652,7 +5641,6 @@ async function verifyAndScanEntries (
         }
 
         // 5d. feval / str2func / runtests
-        const externalStaticMatchClasses = staticInheritance?.externalMatchClasses ?? []
         for (const call of prep.dynamic.stringDispatchCalls) {
             buildStringDispatchCandidates(
                 call,
@@ -5679,6 +5667,8 @@ async function verifyAndScanEntries (
             prep,
             target,
             runSuppression,
+            staticMatchClasses,
+            externalStaticMatchClasses,
             staticInheritance
         )
         allCandidates.push(...candidates)
