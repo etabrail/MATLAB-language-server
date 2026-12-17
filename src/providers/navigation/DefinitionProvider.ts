@@ -16,7 +16,6 @@ import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex, {
     FileIndexEntry,
     FunctionOrUnboundIdentifier,
-    FunctionParentScope,
     MatlabClassdefInfo,
     MatlabCodeInfo,
     MatlabFunctionInfo,
@@ -45,6 +44,7 @@ import {
     classifyMethodAttributes,
     collectOwnedScopes,
     findEnclosingScopeContext,
+    getScopeUri,
     parseEventDeclarations,
     parsePersistentDeclarations,
     readDottedIdentifierAt,
@@ -210,17 +210,6 @@ const MATLAB_CONTROL_KEYWORDS = new Set([
     'for', 'function', 'global', 'if', 'otherwise', 'parfor', 'persistent',
     'return', 'spmd', 'switch', 'try', 'while'
 ])
-
-function getGlobalScopeOf (scope: FunctionParentScope): MatlabGlobalScopeInfo {
-    if (scope instanceof MatlabGlobalScopeInfo) {
-        return scope
-    }
-    return getGlobalScopeOf(scope.parentScope)
-}
-
-function getScopeUri (scope: FunctionParentScope): string {
-    return getGlobalScopeOf(scope).codeInfo.uri
-}
 
 /**
  * Inspects `arguments` blocks in `scope` for declarations of `varName`, checking both

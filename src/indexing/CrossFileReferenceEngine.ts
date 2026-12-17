@@ -60,6 +60,7 @@ import {
     findAnonymousLambdaParamAtPosition,
     findEnclosingScopeContext,
     getBlockCommentMarkerOnLine,
+    getScopeUri,
     parsePersistentDeclarations,
     recoverClassRefMember,
     recoverDottedChainAt,
@@ -344,17 +345,6 @@ export function findOpenDocumentByUri (
     }
     const targetKey = canonicalFileKey(uri)
     return documentManager.all().find(doc => canonicalFileKey(doc.uri) === targetKey)
-}
-
-function getGlobalScopeOf (scope: FunctionParentScope): MatlabGlobalScopeInfo {
-    if (scope instanceof MatlabGlobalScopeInfo) {
-        return scope
-    }
-    return getGlobalScopeOf(scope.parentScope)
-}
-
-function getScopeUri (scope: FunctionParentScope): string {
-    return getGlobalScopeOf(scope).codeInfo.uri
 }
 
 function getDirectPresumedClassInstanceName (functionScope: MatlabFunctionScopeInfo): string | null {

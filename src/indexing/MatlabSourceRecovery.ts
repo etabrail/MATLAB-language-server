@@ -1917,22 +1917,8 @@ function isPositionInsideConditionalBlock (
     return false
 }
 
-/**
- * Parses all `import` and `clear import` statements owned by `scope` under MATLAB's
- * whole-body scope semantics for BOTH functions/methods AND scripts.
- *
- * Scope ownership rules:
- * - File/script (`MatlabGlobalScopeInfo`), primary functions, class methods, and sibling
- *   local functions (including local functions at the end of scripts) do NOT pass
- *   `parentImports` and resolve completely independently.
- * - Nested functions (`parentScope instanceof MatlabFunctionScopeInfo`) pass their
- *   enclosing function's whole-body `ScopeImportTable`; inherited items are tagged with
- *   `isInherited: true` (preserving original `statementId` & `uri`) so Pass 3 never
- *   manufactures duplicate or phantom physical edits.
- * - `clear import` inside either a function or a script is invalid/unsupported per MathWorks
- *   documentation and is always marked ambiguous (never erasing earlier imports or ambiguity).
- */
-function getScopeUriFromScope (scope: FunctionParentScope): string {
+/** Returns the URI of the file that owns `scope`. */
+export function getScopeUri (scope: FunctionParentScope): string {
     let cur: FunctionParentScope = scope
     while (!(cur instanceof MatlabGlobalScopeInfo)) {
         cur = cur.parentScope
@@ -1978,7 +1964,7 @@ export function collectOwnedScopes (
         parentImportTables: readonly ScopeImportTable[],
         parentImports?: ScopeImportTable
     ): void => {
-        if (canonicalFileKey(getScopeUriFromScope(fnScope)) !== fileKey) {
+        if (canonicalFileKey(getScopeUri(fnScope)) !== fileKey) {
             return
         }
         const imports = sourceIndex != null
@@ -2049,6 +2035,21 @@ export function findEnclosingScopeContext (
     return best
 }
 
+/**
+ * Parses all `import` and `clear import` statements owned by `scope` under MATLAB's
+ * whole-body scope semantics for BOTH functions/methods AND scripts.
+ *
+ * Scope ownership rules:
+ * - File/script (`MatlabGlobalScopeInfo`), primary functions, class methods, and sibling
+ *   local functions (including local functions at the end of scripts) do NOT pass
+ *   `parentImports` and resolve completely independently.
+ * - Nested functions (`parentScope instanceof MatlabFunctionScopeInfo`) pass their
+ *   enclosing function's whole-body `ScopeImportTable`; inherited items are tagged with
+ *   `isInherited: true` (preserving original `statementId` & `uri`) so Pass 3 never
+ *   manufactures duplicate or phantom physical edits.
+ * - `clear import` inside either a function or a script is invalid/unsupported per MathWorks
+ *   documentation and is always marked ambiguous (never erasing earlier imports or ambiguity).
+ */
 export function parseScopeImports (
     sourceIndex: SourceIndex,
     scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
@@ -2059,7 +2060,7 @@ export function parseScopeImports (
 ): ScopeImportTable {
     const events: ScopeImportEvent[] = []
     const text = sourceIndex.text
-    const effectiveUri = uri ?? getScopeUriFromScope(scope)
+    const effectiveUri = uri ?? getScopeUri(scope)
 
     const importRefs = scope.functionOrUnboundReferences.get('import')?.references ?? []
     const clearRefs = scope.functionOrUnboundReferences.get('clear')?.references ?? []
