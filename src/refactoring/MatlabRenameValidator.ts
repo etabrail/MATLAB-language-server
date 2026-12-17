@@ -886,6 +886,12 @@ function projectFileExactImports (
     return { byScope, ownExactByScope }
 }
 
+type LexicalStep1Or2Result =
+    | { readonly winner: 'variable' }
+    | { readonly winner: 'exact_import', readonly qualifiedName: string }
+    | { readonly winner: 'disputed' }
+    | { readonly winner: 'none' }
+
 /**
  * Resolves lexical Step 1 (variables) vs Step 2 (exact imports) walking outward from `ctx`
  * through enclosing nested-function parents, honoring R2019b+ vs pre-R2019b semantics:
@@ -901,7 +907,7 @@ function resolveLexicalStep1Or2 (
     ownExactByScope: ReadonlyMap<string, ProposedExactImport>,
     sourceIndex: SourceIndex | null,
     isR2019bOrLater: boolean
-): { readonly winner: 'variable' } | { readonly winner: 'exact_import', readonly qualifiedName: string } | { readonly winner: 'disputed' } | { readonly winner: 'none' } {
+): LexicalStep1Or2Result {
     const chain: Array<{ scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo, key: string }> = [
         { scope: ctx.scope, key: ctx.scopeKey }
     ]
@@ -938,6 +944,60 @@ function resolveLexicalStep1Or2 (
         }
     }
     return { winner: 'none' }
+}
+
+interface ScopeImportPrecedenceState {
+    step12?: LexicalStep1Or2Result
+    uneditedBareRanges?: readonly Range[]
+}
+
+/**
+ * Attempt-local import precedence for one file. Lexical winners and unedited references are
+ * computed at most once per scope and shared by every validation pass for that scope.
+ */
+class FileImportPrecedenceAnalysis {
+    readonly projection: FileExactImportProjection
+    private readonly scopeStates = new Map<string, ScopeImportPrecedenceState>()
+
+    constructor (
+        private readonly scopes: readonly ValidatorScopeContext[],
+        private readonly codeInfo: MatlabCodeInfo,
+        private readonly uri: string,
+        private readonly sourceIndex: SourceIndex | null,
+        oldName: string,
+        private readonly newName: string,
+        oldQualifiedName: string,
+        newQualifiedName: string,
+        private readonly editedKeySet: ReadonlySet<string>,
+        private readonly isR2019bOrLater: boolean
+    ) {
+        this.projection = projectFileExactImports(scopes, oldName, newName, oldQualifiedName, newQualifiedName)
+    }
+
+    resolve (ctx: ValidatorScopeContext): LexicalStep1Or2Result {
+        const state = this.getState(ctx)
+        state.step12 ??= resolveLexicalStep1Or2(
+            ctx, this.newName, this.projection.ownExactByScope, this.sourceIndex, this.isR2019bOrLater
+        )
+        return state.step12
+    }
+
+    getUneditedBareReferences (ctx: ValidatorScopeContext): readonly Range[] {
+        const state = this.getState(ctx)
+        state.uneditedBareRanges ??= collectUneditedBareReferencesInScope(
+            ctx, this.codeInfo, this.uri, this.sourceIndex, this.newName, this.editedKeySet, this.scopes
+        )
+        return state.uneditedBareRanges
+    }
+
+    private getState (ctx: ValidatorScopeContext): ScopeImportPrecedenceState {
+        let state = this.scopeStates.get(ctx.scopeKey)
+        if (state == null) {
+            state = {}
+            this.scopeStates.set(ctx.scopeKey, state)
+        }
+        return state
+    }
 }
 
 function hasLocalFunctionInFile (
@@ -1937,7 +1997,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         const findClassWildcard = (qualified: string): CollisionLocation | undefined =>
             findWildcardCandidate(qualified, classWildcardProbeIdxByQualified, classWildcardProbeResults)
 
-        const classImportProjections = new Map<string, FileExactImportProjection>()
+        const classImportAnalyses = new Map<string, FileImportPrecedenceAnalysis>()
         if (target.kind === 'private_static_method') {
             const oldQualifiedStatic = `${target.qualifiedClassName}.${oldName}`
             const postQualifiedStatic = `${target.qualifiedClassName}.${newName}`
@@ -1966,12 +2026,15 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             }
 
             for (const { cKey, cEntry, cCodeInfo, cSource, cDirPath, cBaseName, cScopes } of classPreps) {
-                let projection = classImportProjections.get(cKey)
-                if (projection == null) {
-                    projection = projectFileExactImports(cScopes, oldName, newName, oldQualifiedStatic, postQualifiedStatic)
-                    classImportProjections.set(cKey, projection)
+                let importAnalysis = classImportAnalyses.get(cKey)
+                if (importAnalysis == null) {
+                    importAnalysis = new FileImportPrecedenceAnalysis(
+                        cScopes, cCodeInfo, cEntry.uri, cSource, oldName, newName,
+                        oldQualifiedStatic, postQualifiedStatic, editedKeySet, envInfo.isR2019bOrLater
+                    )
+                    classImportAnalyses.set(cKey, importAnalysis)
                 }
-                const { byScope: importProjection, ownExactByScope } = projection
+                const importProjection = importAnalysis.projection.byScope
 
                 // Emit direct same-scope import clashes first at the pre-existing import's identifier.
                 for (const ctx of cScopes) {
@@ -2013,15 +2076,13 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                         }
                     }
 
-                    const step12 = resolveLexicalStep1Or2(ctx, newName, ownExactByScope, cSource, envInfo.isR2019bOrLater)
+                    const step12 = importAnalysis.resolve(ctx)
                     if (
                         proj?.introducesEffectiveImport === true &&
                         step12.winner === 'exact_import' &&
                         step12.qualifiedName === postQualifiedStatic
                     ) {
-                        const uneditedBareRanges = collectUneditedBareReferencesInScope(
-                            ctx, cCodeInfo, cEntry.uri, cSource, newName, editedKeySet, cScopes
-                        )
+                        const uneditedBareRanges = importAnalysis.getUneditedBareReferences(ctx)
                         for (const refRange of uneditedBareRanges) {
                             emitSiteConflict(
                                 'step2_import_hijack',
@@ -2050,9 +2111,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                                 (hasNestedFunctionInScopeChain(ctx, newName) || hasLocalFunctionInFile(cCodeInfo, newName))
                             )
                         if (!shadowedByHigher) {
-                            const uneditedBareRanges = collectUneditedBareReferencesInScope(
-                                ctx, cCodeInfo, cEntry.uri, cSource, newName, editedKeySet, cScopes
-                            )
+                            const uneditedBareRanges = importAnalysis.getUneditedBareReferences(ctx)
                             for (const refRange of uneditedBareRanges) {
                                 emitSiteConflict(
                                     'step5_wildcard_reverse_capture',
@@ -2085,7 +2144,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     if (ctx.scope instanceof MatlabFunctionScopeInfo && isPositionWithinRange(loc.range.start, ctx.scope.declarationNameId.range)) {
                         continue
                     }
-                    const step12 = resolveLexicalStep1Or2(ctx, newName, ownExactByScope, cSource, envInfo.isR2019bOrLater)
+                    const step12 = importAnalysis.resolve(ctx)
                     if (step12.winner === 'variable') {
                         emitSiteConflict(
                             'step1_variable_capture',
@@ -2487,14 +2546,18 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
     const oldTargetQualified = target.kind === 'static_method'
         ? `${target.qualifiedClassName}.${oldName}`
         : target.qualifiedName
-    const workspaceImportProjections = new Map<string, FileExactImportProjection>()
-    const getWorkspaceImportProjection = (file: WorkspaceFileScopes): FileExactImportProjection => {
-        let projection = workspaceImportProjections.get(file.fileKey)
-        if (projection == null) {
-            projection = projectFileExactImports(file.scopes, oldName, newName, oldTargetQualified, postRenameQualified)
-            workspaceImportProjections.set(file.fileKey, projection)
+    const allEditedKeySet = new Set(editedLocations.map(l => rangeKey(l.uri, l.range)))
+    const workspaceImportAnalyses = new Map<string, FileImportPrecedenceAnalysis>()
+    const getWorkspaceImportAnalysis = (file: WorkspaceFileScopes): FileImportPrecedenceAnalysis => {
+        let analysis = workspaceImportAnalyses.get(file.fileKey)
+        if (analysis == null) {
+            analysis = new FileImportPrecedenceAnalysis(
+                file.scopes, file.codeInfo, file.uri, file.sourceIndex, oldName, newName,
+                oldTargetQualified, postRenameQualified, allEditedKeySet, envInfo.isR2019bOrLater
+            )
+            workspaceImportAnalyses.set(file.fileKey, analysis)
         }
-        return projection
+        return analysis
     }
 
     // Pre-collect per-caller probe requests (wildcard imports, bare caller dirs) so we make ONE MVM batch call!
@@ -2709,7 +2772,6 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
 
     // 5c. Per-caller MathWorks 10-step Function Precedence Order simulation
     const targetDeclKeySet = new Set(target.declarations.map(d => rangeKey(d.uri, d.range)))
-    const allEditedKeySet = new Set(editedLocations.map(l => rangeKey(l.uri, l.range)))
     const privateDirCache = new Map<string, string | null>()
     const currentDirCache = new Map<string, string | null>()
 
@@ -2814,7 +2876,8 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
 
     for (const caller of callerPreps) {
         const callerBaseName = path.basename(caller.fsPath.length > 0 ? caller.fsPath : caller.uri)
-        const { byScope: importProjection, ownExactByScope } = getWorkspaceImportProjection(caller)
+        const importAnalysis = getWorkspaceImportAnalysis(caller)
+        const importProjection = importAnalysis.projection.byScope
 
         // Emit direct same-scope import clashes first at the pre-existing import's identifier.
         for (const ctx of caller.scopes) {
@@ -2855,11 +2918,9 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 }
             }
             if (proj?.introducesEffectiveImport === true) {
-                const step12 = resolveLexicalStep1Or2(ctx, newName, ownExactByScope, caller.sourceIndex, envInfo.isR2019bOrLater)
+                const step12 = importAnalysis.resolve(ctx)
                 if (step12.winner === 'exact_import' && step12.qualifiedName === postRenameQualified) {
-                    const uneditedBareRanges = collectUneditedBareReferencesInScope(
-                        ctx, caller.codeInfo, caller.uri, caller.sourceIndex, newName, allEditedKeySet, caller.scopes
-                    )
+                    const uneditedBareRanges = importAnalysis.getUneditedBareReferences(ctx)
                     for (const refRange of uneditedBareRanges) {
                         emitSiteConflict(
                             'step2_import_hijack',
@@ -2898,7 +2959,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             const ctx = findEnclosingValidatorScope(caller.scopes, loc.range.start)
 
             // STEPS 1 & 2: Lexical Variables vs Explicit (exact) `import` statements (`import pkg.foo`)
-            const step12 = resolveLexicalStep1Or2(ctx, newName, ownExactByScope, caller.sourceIndex, envInfo.isR2019bOrLater)
+            const step12 = importAnalysis.resolve(ctx)
             if (step12.winner === 'variable') {
                 emitSiteConflict(
                     'step1_variable_capture',
@@ -3092,12 +3153,14 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
     // 5d. Reverse wildcard-import capture check: if renaming `pkg.oldName -> pkg.newName` (or `Class.oldStatic -> Class.newStatic`),
     //     check every indexed workspace file that already has `import pkg.*` (or `import Class.*`) to ensure we do NOT
     //     silently hijack an existing unedited bare `newName` call in that scope (stopping if an earlier wildcard wins)!
-    //     Uses the SAME per-file projected exact imports as 5c so an effective exact import always wins over a wildcard.
+    //     Uses the SAME per-scope lexical winners and unedited-reference ranges as 5c so an effective exact import
+    //     always wins over a wildcard without rescanning mixed-import scopes.
     for (const rwPrep of reverseWildcardPreps) {
         const wsCodeInfo = rwPrep.codeInfo
         const wsSource = rwPrep.sourceIndex
         const wsScopes = rwPrep.scopes
-        const { byScope: importProjection, ownExactByScope } = getWorkspaceImportProjection(rwPrep)
+        const importAnalysis = getWorkspaceImportAnalysis(rwPrep)
+        const importProjection = importAnalysis.projection.byScope
         for (const ctx of wsScopes) {
             const snap = ctx.importTable.getScopeImports()
             const targetWcIdx = snap.wildcardPrefixes.indexOf(targetWildcardOwner)
@@ -3105,13 +3168,11 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 continue
             }
             const proj = importProjection.get(ctx.scopeKey)
-            const step12 = resolveLexicalStep1Or2(ctx, newName, ownExactByScope, wsSource, envInfo.isR2019bOrLater)
+            const step12 = importAnalysis.resolve(ctx)
             if (step12.winner === 'disputed') {
                 continue
             }
-            const uneditedBareRanges = collectUneditedBareReferencesInScope(
-                ctx, wsCodeInfo, rwPrep.uri, wsSource, newName, allEditedKeySet, wsScopes
-            )
+            const uneditedBareRanges = importAnalysis.getUneditedBareReferences(ctx)
             if (
                 proj?.introducesEffectiveImport === true &&
                 step12.winner === 'exact_import' &&

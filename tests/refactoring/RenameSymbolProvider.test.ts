@@ -1708,7 +1708,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
         })
     })
 
-    describe('v49 single-count rename conflicts', () => {
+    describe('v50 import-precedence rename conflicts', () => {
         const addPackageFunction = async (h: RenameTestHarness, pkg: string, name: string): Promise<string> => {
             const uri = await h.addDiskFile(`+${pkg}/${name}.m`, `function ${name}()\nend\n`, makeCodeInfo({
                 package: pkg,
@@ -1911,6 +1911,59 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 } finally {
                     await h.cleanup()
                 }
+            }
+        })
+
+        it('preserves exact then wildcard conflict order across scopes in one mixed-import file', async () => {
+            const h = await createRenameHarness()
+            try {
+                const fnUri = await addPackageFunction(h, 'package', 'sampleFunction')
+                const demoUri = await h.addDiskFile('demo.m', [
+                    'function demo()',
+                    '    import package.sampleFunction',
+                    '    import package.*',
+                    '    sampleFunction(1,2,3);',
+                    '    taken();',
+                    'end',
+                    'function side()',
+                    '    import package.*',
+                    '    taken();',
+                    'end'
+                ].join('\n') + '\n', makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [
+                            makeFn('demo', [0, 9, 0, 13], [0, 0, 5, 3], {
+                                functionOrUnboundReferences: [
+                                    ...importRefs(1, 4, 'package.sampleFunction'),
+                                    ...importRefs(2, 4, 'package.*'),
+                                    makeRef(3, 4, 'sampleFunction'),
+                                    makeRef(4, 4, 'taken')
+                                ]
+                            }),
+                            makeFn('side', [6, 9, 6, 13], [6, 0, 9, 3], {
+                                functionOrUnboundReferences: [
+                                    ...importRefs(7, 4, 'package.*'),
+                                    makeRef(8, 4, 'taken')
+                                ]
+                            })
+                        ]
+                    }
+                }))
+                h.resolveMap.set('demo', { status: 'resolved', uri: demoUri, canonicalKey: canonicalFileKey(demoUri), fsPath: tryGetNormalizedFsPath(demoUri)! })
+                await h.openDoc(fnUri)
+
+                const res = await h.planRename(fnUri, [0, 12], 'taken')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'site_conflict', uri: demoUri, range: Range.create(4, 4, 4, 9), cause: 'step2_import_hijack' },
+                    { kind: 'site_conflict', uri: demoUri, range: Range.create(8, 4, 8, 9), cause: 'step5_wildcard_reverse_capture' }
+                ])
+            } finally {
+                await h.cleanup()
             }
         })
 
