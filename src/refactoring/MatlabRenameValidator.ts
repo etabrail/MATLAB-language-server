@@ -209,7 +209,6 @@ interface ValidatorScopeContext {
     readonly scopeKey: string
     readonly importTable: ScopeImportTable
     readonly parentFunctionScopes: readonly MatlabFunctionScopeInfo[]
-    readonly parentScopeKeys: readonly string[]
 }
 
 function collectValidatorScopes (
@@ -226,15 +225,13 @@ function collectValidatorScopes (
         scope: codeInfo.globalScopeInfo,
         scopeKey: 'global',
         importTable: globalImportTable,
-        parentFunctionScopes: [],
-        parentScopeKeys: []
+        parentFunctionScopes: []
     })
 
     const visitFn = (
         fnScope: MatlabFunctionScopeInfo,
         parentTable: ScopeImportTable | undefined,
-        parents: readonly MatlabFunctionScopeInfo[],
-        parentKeys: readonly string[]
+        parents: readonly MatlabFunctionScopeInfo[]
     ): void => {
         // Never visit aggregated external `@Class/method.m` scopes against the classdef's SourceIndex!
         if (canonicalFileKey(getScopeUri(fnScope)) !== fileKey) {
@@ -248,18 +245,15 @@ function collectValidatorScopes (
             scope: fnScope,
             scopeKey,
             importTable,
-            parentFunctionScopes: parents,
-            parentScopeKeys: parentKeys
+            parentFunctionScopes: parents
         })
         const nextParents = [...parents, fnScope]
-        const nextParentKeys = [...parentKeys, scopeKey]
         for (const nested of fnScope.functionScopes.values()) {
             if (nested.functionScopeInfo != null) {
                 visitFn(
                     nested.functionScopeInfo,
                     inheritNestedImports ? importTable : undefined,
-                    nextParents,
-                    nextParentKeys
+                    nextParents
                 )
             }
         }
@@ -267,7 +261,7 @@ function collectValidatorScopes (
 
     for (const fn of codeInfo.globalScopeInfo.functionScopes.values()) {
         if (fn.functionScopeInfo != null) {
-            visitFn(fn.functionScopeInfo, undefined, [], [])
+            visitFn(fn.functionScopeInfo, undefined, [])
         }
     }
     const classScope = codeInfo.globalScopeInfo.classScope
@@ -275,7 +269,7 @@ function collectValidatorScopes (
     if (classScope != null && classdefInfo != null) {
         for (const method of classScope.functionScopes.values()) {
             if (method.functionScopeInfo != null && method.functionScopeInfo.parentScope === classdefInfo) {
-                visitFn(method.functionScopeInfo, undefined, [], [])
+                visitFn(method.functionScopeInfo, undefined, [])
             }
         }
     }
@@ -853,7 +847,7 @@ function projectExactImportsForRename (
 
 interface FileExactImportProjection {
     readonly byScope: ReadonlyMap<string, ScopeExactImportProjection>
-    readonly ownExactByScope: ReadonlyMap<string, ProposedExactImport>
+    readonly ownExactByScope: ReadonlyMap<ValidatorScopeContext['scope'], ProposedExactImport>
 }
 
 /**
@@ -868,9 +862,12 @@ function projectFileExactImports (
     newQualifiedName: string
 ): FileExactImportProjection {
     const byScope = projectExactImportsForRename(scopes, oldName, newName, oldQualifiedName, newQualifiedName)
-    const ownExactByScope = new Map<string, ProposedExactImport>()
-    for (const [scopeKey, proj] of byScope) {
-        ownExactByScope.set(scopeKey, proj.proposed)
+    const ownExactByScope = new Map<ValidatorScopeContext['scope'], ProposedExactImport>()
+    for (const ctx of scopes) {
+        const projection = byScope.get(ctx.scopeKey)
+        if (projection != null) {
+            ownExactByScope.set(ctx.scope, projection.proposed)
+        }
     }
     return { byScope, ownExactByScope }
 }
@@ -893,21 +890,16 @@ type LexicalStep1Or2Result =
 function resolveLexicalStep1Or2 (
     ctx: ValidatorScopeContext,
     name: string,
-    ownExactByScope: ReadonlyMap<string, ProposedExactImport>,
+    ownExactByScope: ReadonlyMap<ValidatorScopeContext['scope'], ProposedExactImport>,
     sourceIndex: SourceIndex | null,
     isR2019bOrLater: boolean
 ): LexicalStep1Or2Result {
-    const chain: Array<{ scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo, key: string }> = [
-        { scope: ctx.scope, key: ctx.scopeKey }
-    ]
+    const chain: Array<ValidatorScopeContext['scope']> = [ctx.scope]
     for (let idx = ctx.parentFunctionScopes.length - 1; idx >= 0; idx--) {
-        chain.push({
-            scope: ctx.parentFunctionScopes[idx],
-            key: ctx.parentScopeKeys[idx]
-        })
+        chain.push(ctx.parentFunctionScopes[idx])
     }
-    const resolveOwnExact = (scopeKey: string): { readonly winner: 'exact_import', readonly qualifiedName: string } | { readonly winner: 'disputed' } | { readonly winner: 'none' } => {
-        const own = ownExactByScope.get(scopeKey)
+    const resolveOwnExact = (scope: ValidatorScopeContext['scope']): { readonly winner: 'exact_import', readonly qualifiedName: string } | { readonly winner: 'disputed' } | { readonly winner: 'none' } => {
+        const own = ownExactByScope.get(scope)
         if (own == null || own.kind === 'absent') {
             return { winner: 'none' }
         }
@@ -915,19 +907,19 @@ function resolveLexicalStep1Or2 (
     }
     if (!isR2019bOrLater) {
         for (const frame of chain) {
-            const ownVars = collectOwnScopeBoundVariables(frame.scope, sourceIndex)
+            const ownVars = collectOwnScopeBoundVariables(frame, sourceIndex)
             if (ownVars.has(name)) {
                 return { winner: 'variable' }
             }
         }
-        return resolveOwnExact(ctx.scopeKey)
+        return resolveOwnExact(ctx.scope)
     }
     for (const frame of chain) {
-        const ownVars = collectOwnScopeBoundVariables(frame.scope, sourceIndex)
+        const ownVars = collectOwnScopeBoundVariables(frame, sourceIndex)
         if (ownVars.has(name)) {
             return { winner: 'variable' }
         }
-        const exact = resolveOwnExact(frame.key)
+        const exact = resolveOwnExact(frame)
         if (exact.winner !== 'none') {
             return exact
         }
@@ -2197,11 +2189,11 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         } else if (target.kind === 'local_class' && target.memberKind === 'method') {
             // Check class methods' bare calls/local vars/imports/wildcards/private helpers won't capture or collide with renamed private method
             for (const { cKey, cEntry, cCodeInfo, cSource, cDirPath, cBaseName, cScopes } of classPreps) {
-                const ownExactByScope = new Map<string, ProposedExactImport>()
+                const ownExactByScope = new Map<ValidatorScopeContext['scope'], ProposedExactImport>()
                 for (const ctx of cScopes) {
                     const qName = ctx.importTable.getOwnExactByAlias().get(newName)
                     ownExactByScope.set(
-                        ctx.scopeKey,
+                        ctx.scope,
                         qName != null ? { kind: 'unique', qualifiedName: qName, introduced: false } : { kind: 'absent' }
                     )
                 }
