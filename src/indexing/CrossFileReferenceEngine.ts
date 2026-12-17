@@ -3009,8 +3009,7 @@ function isProvablyValueProducingExpression (
                 probeLine -= 1
                 continue
             }
-            const pEnd = sourceIndex.lineStarts[probeLine + 1] - 1
-            const pTrimmed = text.slice(pStart, Math.max(pStart, pEnd)).trim()
+            const pTrimmed = sourceIndex.lineText(probeLine).trim()
             if (pTrimmed.length === 0 || pTrimmed.startsWith('%')) {
                 probeLine -= 1
                 continue
@@ -3020,12 +3019,7 @@ function isProvablyValueProducingExpression (
         if (blockCommentDepth > 0) {
             break
         }
-        const prevStart = sourceIndex.lineStarts[probeLine]
-        const prevEnd = probeLine + 1 < sourceIndex.lineStarts.length
-            ? sourceIndex.lineStarts[probeLine + 1] - 1
-            : len
-        const prevLine = text.slice(prevStart, Math.max(prevStart, prevEnd))
-        if (!lineEndsWithContinuation(prevLine)) {
+        if (!lineEndsWithContinuation(sourceIndex.lineText(probeLine))) {
             break
         }
         startLine = probeLine
