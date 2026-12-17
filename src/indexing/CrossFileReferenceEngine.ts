@@ -2991,7 +2991,7 @@ function isProvablyValueProducingExpression (
         let probeLine = startLine - 1
         let blockCommentDepth = 0
         while (probeLine > 0) {
-            const pStart = sourceIndex.lineStarts[probeLine]
+            const pStart = sourceIndex.lineStartOffset(probeLine)
             const marker = getBlockCommentMarkerOnLine(text, pStart)
             if (marker?.kind === 'close') {
                 blockCommentDepth += 1
@@ -3032,7 +3032,7 @@ function isProvablyValueProducingExpression (
     let topLevelHasActiveLambda = false
     let lastTokenIsValueOp = false
     let prevTokenCanStartCall = false
-    let i = sourceIndex.lineStarts[startLine]
+    let i = sourceIndex.lineStartOffset(startLine)
 
     while (i < exprStartOffset) {
         const ch = text[i]

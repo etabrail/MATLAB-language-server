@@ -50,7 +50,7 @@ interface CachedSourceIndex {
 export class SourceIndex {
     private static readonly sourceCache = new WeakMap<object, CachedSourceIndex>()
 
-    readonly lineStarts: readonly number[]
+    private readonly lineStarts: readonly number[]
 
     constructor (readonly text: string) {
         const starts: number[] = [0]
@@ -183,6 +183,14 @@ export class SourceIndex {
             this.positionToOffset(range.start),
             this.positionToOffset(range.end)
         )
+    }
+
+    get lineCount (): number {
+        return this.lineStarts.length
+    }
+
+    lineStartOffset (line: number): number {
+        return this.lineStarts[line]
     }
 
     lineText (line: number): string {
@@ -3368,9 +3376,9 @@ export interface LambdaParamHit {
 function isLineInsideBlockComment (sourceIndex: SourceIndex, line: number): boolean {
     const text = sourceIndex.text
     let depth = 0
-    const maxLine = Math.min(line, sourceIndex.lineStarts.length - 1)
+    const maxLine = Math.min(line, sourceIndex.lineCount - 1)
     for (let ln = 0; ln <= maxLine; ln++) {
-        const marker = getBlockCommentMarkerOnLine(text, sourceIndex.lineStarts[ln])
+        const marker = getBlockCommentMarkerOnLine(text, sourceIndex.lineStartOffset(ln))
         if (marker?.kind === 'open') {
             depth += 1
         } else if (marker?.kind === 'close') {
@@ -3427,15 +3435,13 @@ export function findAnonymousLambdaParamAtPosition (
     // Walk backward across continued lines to find the start of the logical statement
     let scanLine = position.line
     while (scanLine > 0) {
-        const prevStart = sourceIndex.lineStarts[scanLine - 1]
-        const prevEnd = sourceIndex.lineStarts[scanLine] - 1
-        const prevLine = text.slice(prevStart, prevEnd)
+        const prevLine = sourceIndex.lineText(scanLine - 1)
         if (!prevLine.includes('...')) {
             break
         }
         scanLine -= 1
     }
-    const scanStart = sourceIndex.lineStarts[scanLine]
+    const scanStart = sourceIndex.lineStartOffset(scanLine)
 
     // Scan forward from scanStart up to idEnd, finding every `@(params)` whose body can cover idStart
     const activeLambdas: Array<{

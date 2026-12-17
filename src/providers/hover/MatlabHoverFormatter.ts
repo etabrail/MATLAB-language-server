@@ -747,7 +747,7 @@ export function extractPostHeaderHelpBlock (
     maxLineInclusive: number
 ): string | null {
     const text = sourceIndex.text
-    const totalLines = Math.min(maxLineInclusive, sourceIndex.lineStarts.length - 1)
+    const totalLines = Math.min(maxLineInclusive, sourceIndex.lineCount - 1)
     const collected: string[] = []
     let line = startLine
 
@@ -1613,7 +1613,7 @@ function renderSingleClassifiedTarget (
 
         case 'script': {
             const stem = getFileStem(target.codeInfo.uri)
-            const totalLines = target.sourceIndex.lineStarts.length - 1
+            const totalLines = target.sourceIndex.lineCount - 1
             const helpText = extractPostHeaderHelpBlock(target.sourceIndex, 0, totalLines)
             let md = `\`\`\`matlab\n% script — ${stem}.m\n\`\`\``
             if (helpText != null) {

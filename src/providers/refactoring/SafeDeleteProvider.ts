@@ -66,7 +66,7 @@ function computeSafeFullLinesDeletionEdit (
     range: Range,
     allowTrailingSemicolon: boolean = false
 ): TextEdit | null {
-    const totalLines = sourceIndex.lineStarts.length
+    const totalLines = sourceIndex.lineCount
     if (range.start.line < 0 || range.end.line >= totalLines || range.start.line > range.end.line) {
         return null
     }
@@ -133,7 +133,7 @@ function computeSafePropertyDeclarationRange (
     prop: ScopedNamedRange
 ): Range | null {
     const startLine = prop.range.start.line
-    const totalLines = sourceIndex.lineStarts.length
+    const totalLines = sourceIndex.lineCount
     if (startLine < 0 || startLine >= totalLines) {
         return null
     }
