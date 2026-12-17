@@ -31,7 +31,6 @@ import {
     parseArgumentsBlockTypes
 } from './DynamicDispatchAnalyzer'
 import {
-    comparePositions,
     encodeDefinitionCandidates,
     materializeExactSymbolEntityForLocation
 } from './MatlabDefinitionResolver'
@@ -60,6 +59,7 @@ import {
 } from '../utils/CanonicalUriUtils'
 import * as FileNameUtils from '../utils/FileNameUtils'
 import { isPositionWithinRange } from '../utils/PositionUtils'
+import { rangeContains } from '../utils/RangeUtils'
 
 import type {
     AnalyzedCalls,
@@ -129,10 +129,6 @@ const DYNAMIC_DISPATCH_FUNCTIONS = new Set([
 const STRUCT_PROVENANCE_FUNCTIONS = new Set([
     'isstruct', 'isfield', 'rmfield', 'setfield', 'getfield', 'fieldnames', 'orderfields'
 ])
-
-function isRangeWithinRange (inner: Range, outer: Range): boolean {
-    return comparePositions(inner.start, outer.start) >= 0 && comparePositions(inner.end, outer.end) <= 0
-}
 
 function isNonCallableExternalKind (kind?: string): boolean {
     return kind === 'property' || kind === 'event'
@@ -1236,7 +1232,7 @@ export async function analyzeOutgoingCalls (
         : 0
 
     const isOwnedBodyRange = (r: Range): boolean => {
-        if (callerScope instanceof MatlabFunctionScopeInfo && !isRangeWithinRange(r, callerScope.range)) {
+        if (callerScope instanceof MatlabFunctionScopeInfo && !rangeContains(callerScope.range, r)) {
             return false
         }
         if (sourceIndex != null && callerScope instanceof MatlabFunctionScopeInfo) {
@@ -1245,7 +1241,7 @@ export async function analyzeOutgoingCalls (
             }
         }
         for (const childRange of excludedChildRanges) {
-            if (isRangeWithinRange(r, childRange)) {
+            if (rangeContains(childRange, r)) {
                 return false
             }
         }
@@ -1256,7 +1252,7 @@ export async function analyzeOutgoingCalls (
         if (!(callerScope instanceof MatlabFunctionScopeInfo)) {
             return false
         }
-        return callerScope.argumentsBlocks.some(b => isRangeWithinRange(r, b))
+        return callerScope.argumentsBlocks.some(b => rangeContains(b, r))
     }
 
     const sitesCollector = new OutgoingCallSites(id => entityLabelById.get(id) ?? id)
