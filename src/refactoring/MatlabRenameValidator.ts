@@ -21,6 +21,7 @@ import { ReferenceOccurrences } from '../indexing/ReferenceOccurrences'
 import {
     classifyMethodAttributes,
     EMPTY_SCOPE_IMPORT_TABLE,
+    ExactImportStatementItem,
     parseGlobalDeclarations,
     parsePersistentDeclarations,
     parseScopeImports,
@@ -58,9 +59,6 @@ export type RenameCollisionKind =
     | 'simulink_model_shadowing'
     | 'step1_variable_capture'
     | 'step2_exact_import_capture'
-    | 'step2_exact_import_conflict'
-    | 'step2_exact_import_nested_fn_conflict'
-    | 'step2_exact_import_variable_conflict'
     | 'step2_import_hijack'
     | 'step3_nested_function_capture'
     | 'step4_local_function_capture'
@@ -777,21 +775,76 @@ function hasNestedFunctionInScopeChain (
     return false
 }
 
+type ProposedExactImport =
+    | { readonly kind: 'absent' }
+    | { readonly kind: 'unique', readonly qualifiedName: string, readonly introduced: boolean }
+    | { readonly kind: 'disputed', readonly competingItem: ExactImportStatementItem }
+
+interface ScopeExactImportProjection {
+    readonly proposed: ProposedExactImport
+    readonly introducesDirectImport: boolean
+    readonly introducesEffectiveImport: boolean
+    readonly hasEffectiveExactImport: boolean
+}
+
+/**
+ * Projects `oldName -> newName` for exact imports in one file without mutating source tables.
+ * Direct same-scope claims on `newName` distinguish absent, unique, and disputed bindings so
+ * import order never selects an arbitrary winner. Equal qualified names yield one binding.
+ */
+function projectExactImportsForRename (
+    scopes: readonly ValidatorScopeContext[],
+    oldName: string,
+    newName: string,
+    oldQualifiedName: string,
+    newQualifiedName: string
+): Map<string, ScopeExactImportProjection> {
+    const byScope = new Map<string, ScopeExactImportProjection>()
+    for (const ctx of scopes) {
+        const effectiveItems = ctx.importTable.getEffectiveExactItems()
+        const oldDirect = effectiveItems.find(item => !item.isInherited && item.alias === oldName && item.qualifiedName === oldQualifiedName)
+        const competingDirect = effectiveItems.find(item => !item.isInherited && item.alias === newName)
+        const introducesDirectImport = oldDirect != null
+
+        let proposed: ProposedExactImport
+        if (!introducesDirectImport) {
+            proposed = competingDirect != null
+                ? { kind: 'unique', qualifiedName: competingDirect.qualifiedName, introduced: false }
+                : { kind: 'absent' }
+        } else if (competingDirect == null || competingDirect.qualifiedName === newQualifiedName) {
+            proposed = { kind: 'unique', qualifiedName: newQualifiedName, introduced: true }
+        } else {
+            proposed = { kind: 'disputed', competingItem: competingDirect }
+        }
+
+        const effectiveExact = ctx.importTable.getScopeImports().exactByAlias
+        const introducesEffectiveImport = effectiveExact.get(oldName) === oldQualifiedName
+        byScope.set(ctx.scopeKey, {
+            proposed,
+            introducesDirectImport,
+            introducesEffectiveImport,
+            hasEffectiveExactImport: effectiveExact.has(newName) || introducesEffectiveImport
+        })
+    }
+    return byScope
+}
+
 /**
  * Resolves lexical Step 1 (variables) vs Step 2 (exact imports) walking outward from `ctx`
  * through enclosing nested-function parents, honoring R2019b+ vs pre-R2019b semantics:
  * - R2019b+: A nested function's own exact `import pkg.x` suppresses an UNSHARED outer variable `x`
- *   (walking innermost -> outermost checking `ownVars` then `postOwnExact`).
+ *   (walking innermost -> outermost checking `ownVars` then `ownExact`).
  * - Pre-R2019b: Outer variables win over nested exact imports, and nested functions do NOT
  *   inherit parent imports (check ALL enclosing `ownVars` first, then only `ctx`'s own exact import).
+ * A disputed alias stops the lookup without falling through to lower-precedence steps.
  */
 function resolveLexicalStep1Or2 (
     ctx: ValidatorScopeContext,
     name: string,
-    postOwnExactByScope: ReadonlyMap<string, ReadonlyMap<string, string>>,
+    ownExactByScope: ReadonlyMap<string, ProposedExactImport>,
     sourceIndex: SourceIndex | null,
     isR2019bOrLater: boolean
-): { readonly winner: 'variable' } | { readonly winner: 'exact_import', readonly qualifiedName: string } | { readonly winner: 'none' } {
+): { readonly winner: 'variable' } | { readonly winner: 'exact_import', readonly qualifiedName: string } | { readonly winner: 'disputed' } | { readonly winner: 'none' } {
     const chain: Array<{ scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo, key: string }> = [
         { scope: ctx.scope, key: ctx.scopeKey }
     ]
@@ -801,6 +854,13 @@ function resolveLexicalStep1Or2 (
             key: ctx.parentScopeKeys[idx]
         })
     }
+    const resolveOwnExact = (scopeKey: string): { readonly winner: 'exact_import', readonly qualifiedName: string } | { readonly winner: 'disputed' } | { readonly winner: 'none' } => {
+        const own = ownExactByScope.get(scopeKey)
+        if (own == null || own.kind === 'absent') {
+            return { winner: 'none' }
+        }
+        return own.kind === 'disputed' ? { winner: 'disputed' } : { winner: 'exact_import', qualifiedName: own.qualifiedName }
+    }
     if (!isR2019bOrLater) {
         for (const frame of chain) {
             const ownVars = collectOwnScopeBoundVariables(frame.scope, sourceIndex)
@@ -808,20 +868,16 @@ function resolveLexicalStep1Or2 (
                 return { winner: 'variable' }
             }
         }
-        const ownExact = postOwnExactByScope.get(ctx.scopeKey)?.get(name)
-        if (ownExact != null) {
-            return { winner: 'exact_import', qualifiedName: ownExact }
-        }
-        return { winner: 'none' }
+        return resolveOwnExact(ctx.scopeKey)
     }
     for (const frame of chain) {
         const ownVars = collectOwnScopeBoundVariables(frame.scope, sourceIndex)
         if (ownVars.has(name)) {
             return { winner: 'variable' }
         }
-        const ownExact = postOwnExactByScope.get(frame.key)?.get(name)
-        if (ownExact != null) {
-            return { winner: 'exact_import', qualifiedName: ownExact }
+        const exact = resolveOwnExact(frame.key)
+        if (exact.winner !== 'none') {
+            return exact
         }
     }
     return { winner: 'none' }
@@ -1130,6 +1186,27 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
     }
 
     const collisions: RenameCollisionInfo[] = []
+    const seenBindings = new Set<string>()
+    const emitBindingConflict = (
+        bindingKind: RenameBindingKind,
+        uri: string,
+        range: Range,
+        ctx: ValidatorScopeContext,
+        importQualifiedName?: string
+    ): void => {
+        const bindingKey = rangeKey(uri, range)
+        if (seenBindings.has(bindingKey)) {
+            return
+        }
+        seenBindings.add(bindingKey)
+        collisions.push({
+            kind: 'binding_conflict',
+            bindingKind,
+            uri,
+            range,
+            message: bindingConflictMessage(bindingKind, oldName, newName, uri, ctx, importQualifiedName)
+        })
+    }
 
     // 2. Local-file target scope collision & shadowing validation
     if (target.kind === 'local_file') {
@@ -1242,27 +1319,6 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         // first-encounter order; bare calls remain separate per occurrence.
         const topLevelConflict = codeInfo.globalScopeInfo.functionScopes.get(newName)
         const variableBindings = resolveScopeVariableBindings(scopes, sourceIndex, newName)
-        const seenBindings = new Set<string>()
-        const emitBindingConflict = (
-            bindingKind: RenameBindingKind,
-            uri: string,
-            range: Range,
-            ctx: ValidatorScopeContext,
-            importQualifiedName?: string
-        ): void => {
-            const bindingKey = rangeKey(uri, range)
-            if (seenBindings.has(bindingKey)) {
-                return
-            }
-            seenBindings.add(bindingKey)
-            collisions.push({
-                kind: 'binding_conflict',
-                bindingKind,
-                uri,
-                range,
-                message: bindingConflictMessage(bindingKind, oldName, newName, uri, ctx, importQualifiedName)
-            })
-        }
         const emitFunctionConflict = (
             fnInfo: MatlabFunctionInfo | undefined,
             bindingKind: RenameBindingKind,
@@ -1698,77 +1754,53 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             }
 
             for (const { cKey, cEntry, cCodeInfo, cSource, cDirPath, cBaseName, cScopes } of classPreps) {
-                const postOwnExactByScope = new Map<string, Map<string, string>>()
-                const postEffectiveExactByScope = new Map<string, Map<string, string>>()
-                const introducedOwnExactScopes = new Set<string>()
-                const introducedEffectiveExactScopes = new Set<string>()
+                const importProjection = projectExactImportsForRename(
+                    cScopes, oldName, newName, oldQualifiedStatic, postQualifiedStatic
+                )
+                const ownExactByScope = new Map<string, ProposedExactImport>()
+                for (const [scopeKey, proj] of importProjection) {
+                    ownExactByScope.set(scopeKey, proj.proposed)
+                }
 
-                // First pass: build post-rename own and effective exact import maps per scope
+                // Emit direct same-scope import clashes first at the pre-existing import's identifier.
                 for (const ctx of cScopes) {
-                    const ownExactRaw = ctx.importTable.getOwnExactByAlias()
-                    const postOwnExact = new Map<string, string>()
-                    for (const [alias, qName] of ownExactRaw.entries()) {
-                        if (alias === oldName && qName === oldQualifiedStatic) {
-                            const existing = postOwnExact.get(newName)
-                            if (existing != null && existing !== postQualifiedStatic) {
-                                collisions.push({
-                                    uri: cEntry.uri,
-                                    kind: 'step2_exact_import_conflict',
-                                    message: `Renaming import "${qName}" to "${postQualifiedStatic}" conflicts with existing exact import "${existing}" in "${cBaseName}".`
-                                })
-                            }
-                            postOwnExact.set(newName, postQualifiedStatic)
-                            introducedOwnExactScopes.add(ctx.scopeKey)
-                        } else {
-                            const existing = postOwnExact.get(newName)
-                            if (alias === newName && existing != null && existing !== qName) {
-                                collisions.push({
-                                    uri: cEntry.uri,
-                                    kind: 'step2_exact_import_conflict',
-                                    message: `Renaming import "${oldQualifiedStatic}" to "${postQualifiedStatic}" conflicts with existing exact import "${qName}" in "${cBaseName}".`
-                                })
-                            }
-                            postOwnExact.set(alias, qName)
-                        }
+                    const proposed = importProjection.get(ctx.scopeKey)?.proposed
+                    if (proposed?.kind === 'disputed' && proposed.competingItem.components.length > 0) {
+                        const item = proposed.competingItem
+                        emitBindingConflict(
+                            'explicit_import',
+                            item.uri,
+                            item.components[item.components.length - 1].range,
+                            ctx,
+                            item.qualifiedName
+                        )
                     }
-                    postOwnExactByScope.set(ctx.scopeKey, postOwnExact)
-
-                    const snap = ctx.importTable.getScopeImports()
-                    const postEffExact = new Map<string, string>()
-                    for (const [alias, qName] of snap.exactByAlias.entries()) {
-                        if (alias === oldName && qName === oldQualifiedStatic) {
-                            postEffExact.set(newName, postQualifiedStatic)
-                            introducedEffectiveExactScopes.add(ctx.scopeKey)
-                        } else {
-                            postEffExact.set(alias, qName)
-                        }
-                    }
-                    postEffectiveExactByScope.set(ctx.scopeKey, postEffExact)
                 }
 
                 // Second pass: R2019b+ same-scope exact-import legality + reverse exact/wildcard capture
+                let variableBindings: ReadonlyMap<MatlabGlobalScopeInfo | MatlabFunctionScopeInfo, Range> | undefined
                 for (const ctx of cScopes) {
+                    const proj = importProjection.get(ctx.scopeKey)
                     const ownVars = collectOwnScopeBoundVariables(ctx.scope, cSource)
-                    if (introducedOwnExactScopes.has(ctx.scopeKey) && envInfo.isR2019bOrLater) {
-                        if (ownVars.has(newName)) {
-                            collisions.push({
-                                uri: cEntry.uri,
-                                kind: 'step2_exact_import_variable_conflict',
-                                message: `Renaming import to "${postQualifiedStatic}" conflicts with variable "${newName}" in scope "${ctx.scopeKey}" of "${cBaseName}".`
-                            })
+                    if (proj?.introducesDirectImport === true && envInfo.isR2019bOrLater) {
+                        if (ownVars.has(newName) && cSource != null) {
+                            variableBindings ??= resolveScopeVariableBindings(cScopes, cSource, newName)
+                            const variableRange = variableBindings.get(ctx.scope)
+                            if (variableRange != null) {
+                                emitBindingConflict('variable', cEntry.uri, variableRange, ctx)
+                            }
                         }
-                        if (hasDirectNestedFunction(ctx.scope, newName)) {
-                            collisions.push({
-                                uri: cEntry.uri,
-                                kind: 'step2_exact_import_nested_fn_conflict',
-                                message: `Renaming import to "${postQualifiedStatic}" conflicts with nested function "${newName}" in scope "${ctx.scopeKey}" of "${cBaseName}".`
-                            })
+                        if (ctx.scope instanceof MatlabFunctionScopeInfo) {
+                            const nestedFn = ctx.scope.functionScopes.get(newName)
+                            if (nestedFn?.functionScopeInfo != null) {
+                                emitBindingConflict('nested_function', cEntry.uri, nestedFn.functionScopeInfo.declarationNameId.range, ctx)
+                            }
                         }
                     }
 
-                    const step12 = resolveLexicalStep1Or2(ctx, newName, postOwnExactByScope, cSource, envInfo.isR2019bOrLater)
+                    const step12 = resolveLexicalStep1Or2(ctx, newName, ownExactByScope, cSource, envInfo.isR2019bOrLater)
                     if (
-                        introducedEffectiveExactScopes.has(ctx.scopeKey) &&
+                        proj?.introducesEffectiveImport === true &&
                         step12.winner === 'exact_import' &&
                         step12.qualifiedName === postQualifiedStatic
                     ) {
@@ -1789,7 +1821,6 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     // Uses own/shared scope variables (NOT unshared outer variables) and stops if an earlier wildcard
                     // import already supplies `newName` (matching MATLAB's top-to-bottom wildcard import order).
                     const snap = ctx.importTable.getScopeImports()
-                    const postEffExact = postEffectiveExactByScope.get(ctx.scopeKey) ?? new Map<string, string>()
                     const targetWcIdx = snap.wildcardPrefixes.indexOf(target.qualifiedClassName)
                     if (targetWcIdx >= 0) {
                         const earlierWildcardWins = snap.wildcardPrefixes
@@ -1797,7 +1828,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                             .some(earlierPrefix => findClassWildcard(`${earlierPrefix}.${newName}`) != null)
                         const shadowedByHigher =
                             ownVars.has(newName) ||
-                            postEffExact.has(newName) ||
+                            proj?.hasEffectiveExactImport === true ||
                             earlierWildcardWins ||
                             (
                                 envInfo.isR2019bOrLater &&
@@ -1839,7 +1870,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     if (ctx.scope instanceof MatlabFunctionScopeInfo && isPositionWithinRange(loc.range.start, ctx.scope.declarationNameId.range)) {
                         continue
                     }
-                    const step12 = resolveLexicalStep1Or2(ctx, newName, postOwnExactByScope, cSource, envInfo.isR2019bOrLater)
+                    const step12 = resolveLexicalStep1Or2(ctx, newName, ownExactByScope, cSource, envInfo.isR2019bOrLater)
                     if (step12.winner === 'variable') {
                         collisions.push({
                             uri: loc.uri,
@@ -1859,6 +1890,9 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                             kind: 'step2_exact_import_capture',
                             message: `At ${cBaseName}:${loc.range.start.line + 1}, explicit import "${step12.qualifiedName}" would capture "${newName}" (Step 2).`
                         })
+                        continue
+                    }
+                    if (step12.winner === 'disputed') {
                         continue
                     }
                     // Pre-R2019b: ordered wildcard import resolution runs BEFORE nested & local functions!
@@ -1917,9 +1951,13 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             const localDeclKeySet = new Set(target.localDeclarations.map(d => rangeKey(d.uri, d.range)))
             // Check class methods' bare calls/local vars/imports/wildcards/private helpers won't capture or collide with renamed private method
             for (const { cKey, cEntry, cCodeInfo, cSource, cDirPath, cBaseName, cScopes } of classPreps) {
-                const ownExactByScope = new Map<string, ReadonlyMap<string, string>>()
+                const ownExactByScope = new Map<string, ProposedExactImport>()
                 for (const ctx of cScopes) {
-                    ownExactByScope.set(ctx.scopeKey, ctx.importTable.getOwnExactByAlias())
+                    const qName = ctx.importTable.getOwnExactByAlias().get(newName)
+                    ownExactByScope.set(
+                        ctx.scopeKey,
+                        qName != null ? { kind: 'unique', qualifiedName: qName, introduced: false } : { kind: 'absent' }
+                    )
                 }
                 const privateDirHit = cDirPath.length > 0
                     ? await checkDirHasShadowingEntry(path.join(cDirPath, 'private'), newName, {
@@ -2543,72 +2581,53 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
 
     for (const caller of callerPreps) {
         const callerBaseName = path.basename(caller.fsPath.length > 0 ? caller.fsPath : caller.uri)
-        // Compute post-rename own and effective exact imports per scope
-        const postOwnExactByScope = new Map<string, Map<string, string>>()
-        const introducedOwnExactScopes = new Set<string>()
-        const introducedEffectiveExactScopes = new Set<string>()
         const oldTargetQualified = target.kind === 'static_method'
             ? `${target.qualifiedClassName}.${oldName}`
             : target.qualifiedName
+        const importProjection = projectExactImportsForRename(
+            caller.scopes, oldName, newName, oldTargetQualified, postRenameQualified
+        )
+        const ownExactByScope = new Map<string, ProposedExactImport>()
+        for (const [scopeKey, proj] of importProjection) {
+            ownExactByScope.set(scopeKey, proj.proposed)
+        }
 
+        // Emit direct same-scope import clashes first at the pre-existing import's identifier.
         for (const ctx of caller.scopes) {
-            const ownExactRaw = ctx.importTable.getOwnExactByAlias()
-            const postOwnExact = new Map<string, string>()
-            for (const [alias, qName] of ownExactRaw.entries()) {
-                if (alias === oldName && qName === oldTargetQualified) {
-                    const existingNewImport = postOwnExact.get(newName)
-                    if (existingNewImport != null && existingNewImport !== postRenameQualified) {
-                        collisions.push({
-                            uri: caller.uri,
-                            kind: 'step2_exact_import_conflict',
-                            message: `Renaming import "${qName}" to "${postRenameQualified}" conflicts with existing exact import "${existingNewImport}" in "${callerBaseName}".`
-                        })
-                    }
-                    postOwnExact.set(newName, postRenameQualified)
-                    introducedOwnExactScopes.add(ctx.scopeKey)
-                } else {
-                    const existingNewImport = postOwnExact.get(newName)
-                    if (alias === newName && existingNewImport != null && existingNewImport !== qName) {
-                        collisions.push({
-                            uri: caller.uri,
-                            kind: 'step2_exact_import_conflict',
-                            message: `Renaming import "${oldTargetQualified}" to "${postRenameQualified}" conflicts with existing exact import "${qName}" in "${callerBaseName}".`
-                        })
-                    }
-                    postOwnExact.set(alias, qName)
-                }
-            }
-            postOwnExactByScope.set(ctx.scopeKey, postOwnExact)
-
-            const snap = ctx.importTable.getScopeImports()
-            if (snap.exactByAlias.get(oldName) === oldTargetQualified) {
-                introducedEffectiveExactScopes.add(ctx.scopeKey)
+            const proposed = importProjection.get(ctx.scopeKey)?.proposed
+            if (proposed?.kind === 'disputed' && proposed.competingItem.components.length > 0) {
+                const item = proposed.competingItem
+                emitBindingConflict(
+                    'explicit_import',
+                    item.uri,
+                    item.components[item.components.length - 1].range,
+                    ctx,
+                    item.qualifiedName
+                )
             }
         }
 
         // Second pass over caller scopes: R2019b+ same-scope exact-import legality + reverse exact-import capture
+        let variableBindings: ReadonlyMap<MatlabGlobalScopeInfo | MatlabFunctionScopeInfo, Range> | undefined
         for (const ctx of caller.scopes) {
-            if (introducedOwnExactScopes.has(ctx.scopeKey) && envInfo.isR2019bOrLater) {
-                const ownVars = collectOwnScopeBoundVariables(ctx.scope, caller.sourceIndex)
-                if (ownVars.has(newName)) {
-                    collisions.push({
-                        uri: caller.uri,
-                        range: ctx.scope instanceof MatlabFunctionScopeInfo ? ctx.scope.declarationNameId.range : undefined,
-                        kind: 'step2_exact_import_variable_conflict',
-                        message: `Renaming import to "${postRenameQualified}" conflicts with variable "${newName}" in scope "${ctx.scopeKey}" of "${callerBaseName}".`
-                    })
+            const proj = importProjection.get(ctx.scopeKey)
+            if (proj?.introducesDirectImport === true && envInfo.isR2019bOrLater) {
+                if (collectOwnScopeBoundVariables(ctx.scope, caller.sourceIndex).has(newName) && caller.sourceIndex != null) {
+                    variableBindings ??= resolveScopeVariableBindings(caller.scopes, caller.sourceIndex, newName)
+                    const variableRange = variableBindings.get(ctx.scope)
+                    if (variableRange != null) {
+                        emitBindingConflict('variable', caller.uri, variableRange, ctx)
+                    }
                 }
-                if (hasDirectNestedFunction(ctx.scope, newName)) {
-                    collisions.push({
-                        uri: caller.uri,
-                        range: ctx.scope instanceof MatlabFunctionScopeInfo ? ctx.scope.declarationNameId.range : undefined,
-                        kind: 'step2_exact_import_nested_fn_conflict',
-                        message: `Renaming import to "${postRenameQualified}" conflicts with nested function "${newName}" in scope "${ctx.scopeKey}" of "${callerBaseName}".`
-                    })
+                if (ctx.scope instanceof MatlabFunctionScopeInfo) {
+                    const nestedFn = ctx.scope.functionScopes.get(newName)
+                    if (nestedFn?.functionScopeInfo != null) {
+                        emitBindingConflict('nested_function', caller.uri, nestedFn.functionScopeInfo.declarationNameId.range, ctx)
+                    }
                 }
             }
-            if (introducedEffectiveExactScopes.has(ctx.scopeKey)) {
-                const step12 = resolveLexicalStep1Or2(ctx, newName, postOwnExactByScope, caller.sourceIndex, envInfo.isR2019bOrLater)
+            if (proj?.introducesEffectiveImport === true) {
+                const step12 = resolveLexicalStep1Or2(ctx, newName, ownExactByScope, caller.sourceIndex, envInfo.isR2019bOrLater)
                 if (step12.winner === 'exact_import' && step12.qualifiedName === postRenameQualified) {
                     const uneditedBareRanges = collectUneditedBareReferencesInScope(
                         ctx, caller.codeInfo, caller.uri, caller.sourceIndex, newName, allEditedKeySet, caller.scopes
@@ -2651,7 +2670,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             const ctx = findEnclosingValidatorScope(caller.scopes, loc.range.start)
 
             // STEPS 1 & 2: Lexical Variables vs Explicit (exact) `import` statements (`import pkg.foo`)
-            const step12 = resolveLexicalStep1Or2(ctx, newName, postOwnExactByScope, caller.sourceIndex, envInfo.isR2019bOrLater)
+            const step12 = resolveLexicalStep1Or2(ctx, newName, ownExactByScope, caller.sourceIndex, envInfo.isR2019bOrLater)
             if (step12.winner === 'variable') {
                 collisions.push({
                     uri: caller.uri,
@@ -2672,6 +2691,9 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     kind: 'step2_exact_import_capture',
                     message: `At ${callerBaseName}:${loc.range.start.line + 1}, explicit import "${step12.qualifiedName}" would capture "${newName}" (Step 2).`
                 })
+                continue
+            }
+            if (step12.winner === 'disputed') {
                 continue
             }
 

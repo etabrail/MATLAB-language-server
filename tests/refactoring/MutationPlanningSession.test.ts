@@ -121,7 +121,7 @@ describe('Source-bound mutation planning', () => {
         })
     }
 
-    it('projects resource conflicts, binding conflicts, and ordinary collisions to exact v46 wire shapes without internal messages', async () => {
+    it('projects resource conflicts, binding conflicts, and ordinary collisions to exact v47 wire shapes without internal messages', async () => {
         const fileInfoIndex = new FileInfoIndex()
         const doc = TextDocument.create(uri, 'matlab', 0, text)
         const documents = { all: () => [doc], get: () => doc } as unknown as TextDocuments<TextDocument>

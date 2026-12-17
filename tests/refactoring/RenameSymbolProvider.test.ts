@@ -1647,6 +1647,414 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
         })
     })
 
+    describe('v47 exact import rename conflicts', () => {
+        const addPackageFunction = async (h: RenameTestHarness, pkg: string, name: string): Promise<string> => {
+            const uri = await h.addDiskFile(`+${pkg}/${name}.m`, `function ${name}()\nend\n`, makeCodeInfo({
+                package: pkg,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn(name, [0, 9, 0, 9 + name.length], [0, 0, 1, 3])]
+                }
+            }))
+            const qualified = `${pkg}.${name}`
+            h.resolveMap.set(qualified, { status: 'resolved', uri, canonicalKey: canonicalFileKey(uri), fsPath: tryGetNormalizedFsPath(uri)! })
+            return uri
+        }
+
+        const addCallerFile = async (
+            h: RenameTestHarness,
+            relPath: string,
+            lines: string[],
+            scopes: CodeInfo['globalScope']['functionScopes'],
+            globalVarDefs: CodeInfo['globalScope']['variableDefinitions'] = [],
+            globalRefs: CodeInfo['globalScope']['functionOrUnboundReferences'] = []
+        ): Promise<string> => {
+            const uri = await h.addDiskFile(relPath, lines.join('\n') + '\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: globalVarDefs,
+                    variableReferences: [],
+                    functionOrUnboundReferences: globalRefs,
+                    globals: [],
+                    functionScopes: scopes
+                }
+            }))
+            h.resolveMap.set(relPath.replace(/\.m$/, ''), { status: 'resolved', uri, canonicalKey: canonicalFileKey(uri), fsPath: tryGetNormalizedFsPath(uri)! })
+            return uri
+        }
+
+        const importLineRefs = (line: number, indent: number, qualified: string): CodeInfo['globalScope']['functionOrUnboundReferences'] => [
+            makeRef(line, indent, 'import'),
+            makeRef(line, indent + 7, qualified)
+        ]
+
+        it('reports the pre-existing direct import once regardless of import order', async () => {
+            for (const [first, second, expectedLine] of [
+                ['    import other.taken', '    import pkg.oldFn', 1],
+                ['    import pkg.oldFn', '    import other.taken', 2]
+            ] as const) {
+                const h = await createRenameHarness()
+                try {
+                    const oldFnUri = await addPackageFunction(h, 'pkg', 'oldFn')
+                    await addPackageFunction(h, 'other', 'taken')
+                    const demoUri = await addCallerFile(h, 'demo.m', [
+                        'function demo()',
+                        first,
+                        second,
+                        '    oldFn(); taken(); taken();',
+                        'end'
+                    ], [
+                        makeFn('demo', [0, 9, 0, 13], [0, 0, 4, 3], {
+                            functionOrUnboundReferences: [
+                                ...importLineRefs(1, 4, first.endsWith('other.taken') ? 'other.taken' : 'pkg.oldFn'),
+                                ...importLineRefs(2, 4, second.endsWith('other.taken') ? 'other.taken' : 'pkg.oldFn'),
+                                makeRef(3, 4, 'oldFn'),
+                                makeRef(3, 13, 'taken'),
+                                makeRef(3, 22, 'taken')
+                            ]
+                        })
+                    ])
+                    const beforeDemo = await fs.readFile(path.join(h.rootDir, 'demo.m'), 'utf8')
+                    await h.openDoc(oldFnUri)
+
+                    const res = await h.planRename(oldFnUri, [0, 9], 'taken')
+                    assertRefused(res, 'rejected')
+                    assert.deepStrictEqual(res.collisions, [{
+                        kind: 'binding_conflict',
+                        bindingKind: 'explicit_import',
+                        uri: demoUri,
+                        range: Range.create(expectedLine, 17, expectedLine, 22)
+                    }])
+                    assert.strictEqual(await fs.readFile(path.join(h.rootDir, 'demo.m'), 'utf8'), beforeDemo)
+                } finally {
+                    await h.cleanup()
+                }
+            }
+        })
+
+        it('keeps independent variable captures in a second file alongside the disputed import', async () => {
+            const h = await createRenameHarness()
+            try {
+                const oldFnUri = await addPackageFunction(h, 'pkg', 'oldFn')
+                await addPackageFunction(h, 'other', 'taken')
+                const demoUri = await addCallerFile(h, 'demo.m', [
+                    'function demo()',
+                    '    import other.taken',
+                    '    import pkg.oldFn',
+                    '    oldFn(); taken(); taken();',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 4, 3], {
+                        functionOrUnboundReferences: [
+                            ...importLineRefs(1, 4, 'other.taken'),
+                            ...importLineRefs(2, 4, 'pkg.oldFn'),
+                            makeRef(3, 4, 'oldFn'),
+                            makeRef(3, 13, 'taken'),
+                            makeRef(3, 22, 'taken')
+                        ]
+                    })
+                ])
+                const sideUri = await addCallerFile(h, 'side.m', [
+                    'function side(taken)',
+                    '    import pkg.oldFn',
+                    '    oldFn(); oldFn();',
+                    'end'
+                ], [
+                    makeFn('side', [0, 9, 0, 13], [0, 0, 3, 3], {
+                        inputArgs: ['taken'],
+                        variableDefinitions: [makeRef(0, 14, 'taken')],
+                        variableReferences: [makeRef(0, 14, 'taken')],
+                        functionOrUnboundReferences: [
+                            ...importLineRefs(1, 4, 'pkg.oldFn'),
+                            makeRef(2, 4, 'oldFn'),
+                            makeRef(2, 13, 'oldFn')
+                        ]
+                    })
+                ])
+                await h.openDoc(oldFnUri)
+
+                const res = await h.planRename(oldFnUri, [0, 9], 'taken')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [
+                    {
+                        kind: 'binding_conflict',
+                        bindingKind: 'explicit_import',
+                        uri: demoUri,
+                        range: Range.create(1, 17, 1, 22)
+                    },
+                    {
+                        kind: 'binding_conflict',
+                        bindingKind: 'variable',
+                        uri: sideUri,
+                        range: Range.create(0, 14, 0, 19)
+                    },
+                    {
+                        kind: 'step1_variable_capture',
+                        uri: sideUri,
+                        range: Range.create(2, 4, 2, 9)
+                    },
+                    {
+                        kind: 'step1_variable_capture',
+                        uri: sideUri,
+                        range: Range.create(2, 13, 2, 18)
+                    }
+                ])
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('locates a nested function binding introduced by a workspace rename', async () => {
+            const h = await createRenameHarness()
+            try {
+                const oldFnUri = await addPackageFunction(h, 'pkg', 'oldFn')
+                const nestedUri = await addCallerFile(h, 'nestedCaller.m', [
+                    'function demo()',
+                    '    import pkg.oldFn',
+                    '    oldFn();',
+                    '    function taken()',
+                    '    end',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 5, 3], {
+                        functionOrUnboundReferences: [...importLineRefs(1, 4, 'pkg.oldFn'), makeRef(2, 4, 'oldFn')],
+                        nestedScopes: [makeFn('taken', [3, 13, 3, 18], [3, 4, 4, 7], { isPublic: false })]
+                    })
+                ])
+                await h.openDoc(oldFnUri)
+
+                const nestedRes = await h.planRename(oldFnUri, [0, 9], 'taken')
+                assertRefused(nestedRes, 'rejected')
+                assert.deepStrictEqual(nestedRes.collisions, [{
+                    kind: 'binding_conflict',
+                    bindingKind: 'nested_function',
+                    uri: nestedUri,
+                    range: Range.create(3, 13, 3, 18)
+                }])
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('locates a script variable binding and edited-site captures in a workspace rename', async () => {
+            const h = await createRenameHarness()
+            try {
+                const oldFnUri = await addPackageFunction(h, 'pkg', 'oldFn')
+                const scriptUri = await addCallerFile(h, 'scriptCaller.m', [
+                    'import pkg.oldFn',
+                    'taken = 1;',
+                    'oldFn(); oldFn();'
+                ], [], [makeRef(1, 0, 'taken')], [
+                    ...importLineRefs(0, 0, 'pkg.oldFn'),
+                    makeRef(2, 0, 'oldFn'),
+                    makeRef(2, 9, 'oldFn')
+                ])
+                await h.openDoc(oldFnUri)
+
+                const scriptRes = await h.planRename(oldFnUri, [0, 9], 'taken')
+                assertRefused(scriptRes, 'rejected')
+                assert.deepStrictEqual(scriptRes.collisions, [
+                    {
+                        kind: 'binding_conflict',
+                        bindingKind: 'variable',
+                        uri: scriptUri,
+                        range: Range.create(1, 0, 1, 5)
+                    },
+                    {
+                        kind: 'step1_variable_capture',
+                        uri: scriptUri,
+                        range: Range.create(2, 0, 2, 5)
+                    },
+                    {
+                        kind: 'step1_variable_capture',
+                        uri: scriptUri,
+                        range: Range.create(2, 9, 2, 14)
+                    }
+                ])
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('reports private static import clashes, variable bindings, and edited-site captures in order', async () => {
+            const h = await createRenameHarness()
+            try {
+                await addPackageFunction(h, 'other', 'taken')
+                const privSrc = [
+                    'classdef PrivCls',
+                    '    methods (Static, Access = private)',
+                    '        function privFn()',
+                    '        end',
+                    '    end',
+                    '    methods (Static)',
+                    '        function run(taken)',
+                    '            import PrivCls.privFn',
+                    '            privFn();',
+                    '        end',
+                    '        function otherUse()',
+                    '            import PrivCls.privFn',
+                    '            import other.taken',
+                    '            privFn(); taken();',
+                    '        end',
+                    '    end',
+                    'end'
+                ].join('\n')
+                const privUri = await h.addDiskFile('PrivCls.m', privSrc, makeCodeInfo({
+                    hasClassInfo: true,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'PrivCls', range: [0, 9, 0, 16] },
+                            range: [0, 0, 16, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [],
+                            methodsBlocks: [
+                                { name: 'methods', range: [1, 4, 4, 7] },
+                                { name: 'methods', range: [5, 4, 15, 7] }
+                            ],
+                            eventsBlocks: [],
+                            enumerationsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('privFn', [2, 17, 2, 23], [2, 8, 3, 11], { isStaticMethod: true, isPublic: false }),
+                                makeFn('run', [6, 17, 6, 20], [6, 8, 9, 11], {
+                                    isStaticMethod: true,
+                                    inputArgs: ['taken'],
+                                    variableDefinitions: [makeRef(6, 21, 'taken')],
+                                    variableReferences: [makeRef(6, 21, 'taken')],
+                                    functionOrUnboundReferences: [
+                                        ...importLineRefs(7, 12, 'PrivCls.privFn'),
+                                        makeRef(8, 12, 'privFn')
+                                    ]
+                                }),
+                                makeFn('otherUse', [10, 17, 10, 25], [10, 8, 14, 11], {
+                                    isStaticMethod: true,
+                                    functionOrUnboundReferences: [
+                                        ...importLineRefs(11, 12, 'PrivCls.privFn'),
+                                        ...importLineRefs(12, 12, 'other.taken'),
+                                        makeRef(13, 12, 'privFn'),
+                                        makeRef(13, 21, 'taken')
+                                    ]
+                                })
+                            ]
+                        }
+                    }
+                }))
+                h.resolveMap.set('PrivCls', { status: 'resolved', uri: privUri, canonicalKey: canonicalFileKey(privUri), fsPath: tryGetNormalizedFsPath(privUri)! })
+                await h.openDoc(privUri)
+
+                const res = await h.planRename(privUri, [2, 17], 'taken')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [
+                    {
+                        kind: 'binding_conflict',
+                        bindingKind: 'explicit_import',
+                        uri: privUri,
+                        range: Range.create(12, 25, 12, 30)
+                    },
+                    {
+                        kind: 'binding_conflict',
+                        bindingKind: 'variable',
+                        uri: privUri,
+                        range: Range.create(6, 21, 6, 26)
+                    },
+                    {
+                        kind: 'step1_variable_capture',
+                        uri: privUri,
+                        range: Range.create(8, 12, 8, 18)
+                    }
+                ])
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('resets disputed-import binding state on retry and plans freshFn edits and file move', async () => {
+            const h = await createRenameHarness()
+            try {
+                const oldFnUri = await addPackageFunction(h, 'pkg', 'oldFn')
+                await addPackageFunction(h, 'other', 'taken')
+                const demoUri = await addCallerFile(h, 'demo.m', [
+                    'function demo()',
+                    '    import other.taken',
+                    '    import pkg.oldFn',
+                    '    oldFn(); taken(); taken();',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 4, 3], {
+                        functionOrUnboundReferences: [
+                            ...importLineRefs(1, 4, 'other.taken'),
+                            ...importLineRefs(2, 4, 'pkg.oldFn'),
+                            makeRef(3, 4, 'oldFn'),
+                            makeRef(3, 13, 'taken'),
+                            makeRef(3, 22, 'taken')
+                        ]
+                    })
+                ])
+                await h.openDoc(oldFnUri)
+
+                let planCalls = 0
+                const origPlanRename = h.renameProvider.planRename.bind(h.renameProvider)
+                h.renameProvider.planRename = async (...args) => {
+                    const draft = await origPlanRename(...args)
+                    planCalls++
+                    if (planCalls === 1) {
+                        assert.ok('collisions' in draft && draft.collisions.length === 1)
+                        h.pathResolver.invalidateCache()
+                    }
+                    return draft
+                }
+
+                let attempts = 0
+                const source = buildCommittedSource(h.fileInfoIndex.getEntry(oldFnUri), canonicalFileKey(oldFnUri))
+                assert.ok(source != null)
+                const retryRes = await h.session.plan({
+                    operation: 'rename',
+                    target: { kind: 'position', source, position: Position.create(0, 9) },
+                    newName: 'taken'
+                }, h.documentManager, { onAttempt: () => { attempts++ } })
+                assert.strictEqual(attempts, 2)
+                assert.strictEqual(planCalls, 2)
+                assertRefused(retryRes, 'rejected')
+                assert.ok('collisions' in retryRes)
+                assert.deepStrictEqual(retryRes.collisions, [{
+                    kind: 'binding_conflict',
+                    bindingKind: 'explicit_import',
+                    uri: demoUri,
+                    range: Range.create(1, 17, 1, 22)
+                }])
+
+                const planned = await h.planRename(oldFnUri, [0, 9], 'freshFn')
+                assertPlanned(planned)
+                const changes = planned.workspaceEdit.documentChanges ?? []
+                const docEdits = changes.filter((c): c is TextDocumentEdit => 'textDocument' in c)
+                assert.strictEqual(docEdits.length, 2)
+                const editsByUri = new Map(docEdits.map(e => [e.textDocument.uri, e.edits]))
+                assert.deepStrictEqual(editsByUri.get(oldFnUri)?.map(e => [e.range, e.newText]), [
+                    [Range.create(0, 9, 0, 14), 'freshFn']
+                ])
+                assert.deepStrictEqual(editsByUri.get(demoUri)?.map(e => [e.range, e.newText]), [
+                    [Range.create(3, 4, 3, 9), 'freshFn'],
+                    [Range.create(2, 15, 2, 20), 'freshFn']
+                ])
+                const moves = changes.filter((c): c is RenameFile => 'kind' in c && c.kind === 'rename')
+                assert.strictEqual(moves.length, 1)
+                assert.strictEqual(moves[0].oldUri, oldFnUri)
+                assert.strictEqual(moves[0].newUri, toCanonicalFileUri(path.join(h.rootDir, '+pkg', 'freshFn.m')))
+            } finally {
+                await h.cleanup()
+            }
+        })
+    })
+
     describe('v46 binding conflicts', () => {
         const baseLines = [
             'function demo()',
@@ -4116,7 +4524,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 '    end',
                 'end'
             ].join('\n')
-            await h.addDiskFile('useImport.m', importCallerSrc, makeCodeInfo({
+            const importCallerUri = await h.addDiskFile('useImport.m', importCallerSrc, makeCodeInfo({
                 globalScope: {
                     variableDefinitions: [],
                     variableReferences: [],
@@ -4139,7 +4547,19 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             await h.openDoc(pkgFnUri)
             const nestedImpConflict = await h.planRename(pkgFnUri, [0, 15], 'helper')
             assertRefused(nestedImpConflict, 'rejected')
-            assert.ok(nestedImpConflict.collisions.some(c => c.kind === 'step2_exact_import_nested_fn_conflict'))
+            assert.deepStrictEqual(nestedImpConflict.collisions, [
+                {
+                    kind: 'binding_conflict',
+                    bindingKind: 'nested_function',
+                    uri: importCallerUri,
+                    range: Range.create(3, 17, 3, 23)
+                },
+                {
+                    kind: 'step2_import_hijack',
+                    uri: importCallerUri,
+                    range: Range.create(2, 19, 2, 25)
+                }
+            ])
 
             // 2. Step 7: Static and strictly-private methods on unrelated classes MUST NOT false-positive,
             //    while a continued-line call `bareFn ...\n (w)` with an instance method MUST be caught!

@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v46
+# MATLAB Analysis Protocol v47
 
 ## Overview
 
@@ -7,14 +7,14 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 ```json
 {
   "experimental": {
-    "matlabAnalysisProtocol": { "version": 46 }
+    "matlabAnalysisProtocol": { "version": 47 }
   }
 }
 ```
 
 Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
-Install both repositories as a matched v46 pair. Both sides reject v44 and v45. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v47 pair. Both sides reject v45 and v46. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -497,7 +497,7 @@ Return all applicable arrays, even when empty. Each record has only the fields s
 | `failedFiles`, `skippedFiles` | Both operations | Absolute file URIs for files that failed to index or exceeded the analysis size limit, respectively. |
 | `unresolvedCandidates` | Both operations | On `referencesWithStatus`, each record has exact keys `uri`, `range`, `expression`, `causeCode` and `reason`; on `planMutation` refusals, exact keys `uri`, `range`, `expression` and `causeCode`. `causeCode` is one of `conditional_import`, `dynamic_dispatch`, `inheritance`, `unverified_reference`, `ambiguous_reference`, `script_argument_uncertain`, `script_target_unresolved`, `script_effects_unverified`, `script_variable_conflict`, `caller_variable_conflict` or `script_scope_uncertain`. |
 | `blockingSites` | Both operations | Each confirmed non-declaration reference preventing an edit has `uri`, `range`, and `role` (`identifier`, `import`, `metaclass`, `string_dispatch` or `run_script`). Require `expression` from the confirmed occurrence for `string_dispatch` and `run_script`, and omit it for the other roles. Exclude declarations and self-references inside property accessors removed with the property. |
-| `collisions` | Rename only | A discriminated union over source bindings, name, layout, precedence, and filesystem conflicts (literal and script references are `blockingSites`). Variable, explicit-import, and function declaration conflicts use exact keys `{kind: "binding_conflict", bindingKind, uri, range}` where `bindingKind` is `"variable"`, `"explicit_import"`, `"primary_function"`, `"local_function"`, or `"nested_function"` and `range` is the required defining identifier range (no `message` or `relatedUri`). For `variable`, `range` is the owner's parameter, persistent/global declaration, or earliest defining assignment (using the first component of dotted assignments); nested scopes without an explicit declaration share the enclosing binding. For `explicit_import`, `uri` and `range` identify the winning effective exact import's last component at its original URI. Each physical binding is reported at most once per rename attempt in first-encounter variable, function, import order; independent sibling or shadowing bindings remain distinct, and bare-call `shadows_bare_reference` findings remain per occurrence. `local_scope_collision`, `import_collision`, `function_conflict`, and `functionKind` are retired. Ordinary findings have `kind` (from [RenameCollisionKind](../src/refactoring/MatlabRenameValidator.ts)), `uri`, optional `range` belonging to `uri`, and optional `relatedUri` for a second file. Filesystem destination and sibling-shadowing findings are grouped into one `resource_conflict` record per canonical path: exact keys `{kind: "resource_conflict", uri, causes}` where `causes` is `["destination_exists"]`, `["filesystem_shadowing"]`, or `["destination_exists", "filesystem_shadowing"]` (no `message`, `range`, or `relatedUri`). Standalone `destination_exists` and `filesystem_shadowing` kinds are retired. |
+| `collisions` | Rename only | A discriminated union over source bindings, name, layout, precedence, and filesystem conflicts (literal and script references are `blockingSites`). Variable, explicit-import, and function declaration conflicts use exact keys `{kind: "binding_conflict", bindingKind, uri, range}` where `bindingKind` is `"variable"`, `"explicit_import"`, `"primary_function"`, `"local_function"`, or `"nested_function"` and `range` is the required defining identifier range (no `message` or `relatedUri`). For `variable`, `range` is the owner's parameter, persistent/global declaration, or earliest defining assignment (using the first component of dotted assignments); nested scopes without an explicit declaration share the enclosing binding. For `explicit_import`, `uri` and `range` identify the winning effective exact import's last component at its original URI, or the pre-existing direct import's last component when a renamed direct import would claim the same alias in that scope. Each physical binding is reported at most once per rename attempt; direct import clashes are emitted first per file, followed by variable and nested-function bindings in scope order, while bare-call `shadows_bare_reference`, `step1_variable_capture`, `step2_exact_import_capture`, and `step2_import_hijack` findings remain per occurrence. A disputed alias stops Step 1/Step 2 lookup for dependent sites without falling through to lower-precedence steps. `local_scope_collision`, `import_collision`, `function_conflict`, `functionKind`, `step2_exact_import_conflict`, `step2_exact_import_variable_conflict`, and `step2_exact_import_nested_fn_conflict` are retired. Ordinary findings have `kind` (from [RenameCollisionKind](../src/refactoring/MatlabRenameValidator.ts)), `uri`, optional `range` belonging to `uri`, and optional `relatedUri` for a second file. Filesystem destination and sibling-shadowing findings are grouped into one `resource_conflict` record per canonical path: exact keys `{kind: "resource_conflict", uri, causes}` where `causes` is `["destination_exists"]`, `["filesystem_shadowing"]`, or `["destination_exists", "filesystem_shadowing"]` (no `message`, `range`, or `relatedUri`). Standalone `destination_exists` and `filesystem_shadowing` kinds are retired. |
 
 Resource conflicts keep move order across the validation attempt (inner classdef file move before enclosing `@Class` folder move). Within a move, an occupied destination is placed first, followed by remaining sibling matches sorted by canonical path key in UTF-16 code units; directory-entry spelling is preferred when destination and sibling checks match, and later causes merge into the first position. Only the current validation stage runs; later precedence probes are not evaluated to collect more examples.
 
@@ -540,7 +540,7 @@ A stale result stops the transaction before any write. A synchronization failure
 
 Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in both `tests/fixtures/matlab-source-revision.json` and `tests/fixtures/matlab-navigation.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 238 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
+The gate requires all 254 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
 
 | Cases | Checks |
 | ---: | --- |
@@ -636,5 +636,21 @@ The gate requires all 238 cases to pass with zero skips. Each struct shape scena
 | 236 | Shielded child `child1(size)` allows renaming outer `x` to `size` with edits to `0:14` only |
 | 237 | Retry after an invalidated attempt reports the same `0:14` variable and two calls |
 | 238 | Mixed variable file renamed to `freshName` plans edits for `helper` only |
+| 239 | `other.taken` before `pkg.oldFn` reports one `explicit_import` at `1:17` |
+| 240 | `pkg.oldFn` before `other.taken` reports one `explicit_import` at `2:17` |
+| 241 | Mixed `demo.m` and `side.m` reports four findings (`explicit_import`, `variable`, two `step1_variable_capture`) |
+| 242 | Quoted `import('other.taken')` clash reports one `explicit_import` at `2:18` |
+| 243 | Repeated `import other.taken` reports the first effective item at `2:17` |
+| 244 | Parent import dispute inherited by child calls reports one parent `explicit_import` at `2:17` |
+| 245 | Child `other.taken` override reports one `step2_exact_import_capture` at `4:8` |
+| 246 | Parent `other.taken` with child `pkg.oldFn` reports two `step2_import_hijack` sites at `4:17` and `4:26` |
+| 247 | Child `other.taken` shielding parent dispute reports parent `explicit_import` at `2:17` and child capture at `5:8` |
+| 248 | Script `taken = 1` reports `variable` at `1:0` and two `step1_variable_capture` sites at `2:0` and `2:9` |
+| 249 | Introduced import with nested `function taken()` reports one `nested_function` at `3:13` |
+| 250 | Disputed `demo.m` and unique `side.m` report `demo.m:2:17` import plus two `side.m` hijacks |
+| 251 | Private static method reports `explicit_import` at `12:25`, `variable` at `6:21`, and capture at `8:12` |
+| 252 | Retry after resolver cache invalidation reports the same single `explicit_import` at `1:17` |
+| 253 | Renaming `oldFn` to `freshFn` plans three edits and the `+pkg/freshFn.m` move |
+| 254 | Private static method renamed to `freshFn` plans five replacements in one document edit |
 
 Release or roll back the two builds together.
