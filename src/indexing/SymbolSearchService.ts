@@ -632,15 +632,13 @@ function findClassRefsOrDefs (
     const classScope: MatlabClassInfo | undefined = codeInfo.globalScopeInfo?.classScope
     const classDeclarationId: NamedRange | undefined = classScope?.classdefInfo?.declarationNameId
 
-    if (classDeclarationId?.name === idName) {
+    if (classScope != null && classDeclarationId?.name === idName) {
         // Note: The class declaration ID is included
         // automatically in the class references
 
         defs?.push(classDeclarationId)
 
-        // If classScope were undefined, classDeclarationId
-        // could not be defined
-        const probableConstructor: MatlabFunctionInfo | undefined = classScope!.functionScopes.get(idName)
+        const probableConstructor: MatlabFunctionInfo | undefined = classScope.functionScopes.get(idName)
 
         if (probableConstructor?.isConstructor === true) {
             if (
@@ -2065,36 +2063,30 @@ async function findDefinitionsOnPathWithExpansion (
     fileInfoIndex: FileInfoIndex, trackedView?: TrackedFileInfoView
 ): Promise<Location[]> {
     let definitionUri: string | null = null
-    let currentComponentIndex: number
+    let unqualifiedDefinitionsTarget: string | undefined
 
     if (scopedId instanceof ClassReference) {
         definitionUri = await findDefinitionUriOnPath(scopedId.id.name, sourceUri, pathResolver)
+        unqualifiedDefinitionsTarget = scopedId.id.name.substring(scopedId.id.name.lastIndexOf('.') + 1)
     } else { // ScopedFunctionOrUnboundReference
-        for (currentComponentIndex = scopedId.selectedComponentIndex;
-            currentComponentIndex < scopedId.id.components.length;
-            currentComponentIndex++) {
-            const expressionToResolve: string = scopedId.id.components.slice(0, currentComponentIndex + 1)
+        for (let componentIndex = scopedId.selectedComponentIndex;
+            componentIndex < scopedId.id.components.length;
+            componentIndex++) {
+            const expressionToResolve: string = scopedId.id.components.slice(0, componentIndex + 1)
                 .map(component => component.name)
                 .join('.')
 
             definitionUri = await findDefinitionUriOnPath(expressionToResolve, sourceUri, pathResolver)
 
             if (definitionUri != null && definitionUri.length > 0) {
+                unqualifiedDefinitionsTarget = scopedId.id.components[componentIndex].name
                 break
             }
         }
     }
 
-    if (definitionUri == null || definitionUri.length === 0) {
+    if (definitionUri == null || definitionUri.length === 0 || unqualifiedDefinitionsTarget == null) {
         return []
-    }
-
-    let unqualifiedDefinitionsTarget: string
-
-    if (scopedId instanceof ClassReference) {
-        unqualifiedDefinitionsTarget = scopedId.id.name.substring(scopedId.id.name.lastIndexOf('.') + 1)
-    } else { // ScopedFunctionOrUnboundReference
-        unqualifiedDefinitionsTarget = scopedId.id.components[currentComponentIndex!].name
     }
 
     const defLocations: Location[] | null = await findDefinitionsFromOutsideFile(
