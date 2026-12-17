@@ -20,7 +20,6 @@ import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils
 
 /** Physical declarations and UTF-16 offsets for one pinned parse in a navigation attempt. */
 export default class PhysicalFileAnalysis {
-    private index?: SourceIndex
     private nodes?: readonly FlattenedPhysicalNode[]
     private entity?: FileNavigationEntitySpec
 
@@ -30,8 +29,7 @@ export default class PhysicalFileAnalysis {
     ) {}
 
     get sourceIndex (): SourceIndex {
-        this.index ??= new SourceIndex(this.text)
-        return this.index
+        return SourceIndex.forNormalizedText(this, this.text)
     }
 
     get fileEntity (): FileNavigationEntitySpec {
