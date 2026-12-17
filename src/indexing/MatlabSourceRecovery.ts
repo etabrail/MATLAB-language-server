@@ -85,6 +85,16 @@ export class SourceIndex {
         return SourceIndex.untracked(uri, fileInfoIndex.getEntry(uri)?.normalizedSourceText, documents)
     }
 
+    static forOpenDocumentUri (
+        uri: string,
+        fileInfoIndex: FileInfoIndex,
+        documents: TextDocuments<TextDocument>
+    ): SourceIndex | null {
+        const targetKey = canonicalFileKey(uri)
+        const doc = documents.get(uri) ?? documents.all().find(d => canonicalFileKey(d.uri) === targetKey)
+        return doc != null ? SourceIndex.forDocument(doc) : SourceIndex.forUri(uri, fileInfoIndex, documents)
+    }
+
     static forDocument (document: TextDocument): SourceIndex {
         const sourceText = document.getText()
         const cached = SourceIndex.documentSourceCache.get(document)

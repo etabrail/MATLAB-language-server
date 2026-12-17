@@ -16,7 +16,7 @@ import {
     getWorkspaceMethodAttributes,
     WorkspaceClassNode
 } from '../indexing/ClassHierarchyIndex'
-import { deriveClassDefFolder, findOpenDocumentByUri, TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
+import { deriveClassDefFolder, TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
 import { parseFunctionHeader } from '../indexing/FieldPathExtractor'
 import { referenceLocationKey } from '../indexing/ReferenceOccurrences'
 import { RenameEdit, RenameEditSet } from './RenameEditSet'
@@ -187,19 +187,6 @@ const SHADOWING_FILE_EXT_RE = /\.(?:m|p|mlx|slx|mdl|mex[a-z0-9]+)$/i
 function isMissingFsError (err: unknown): boolean {
     const code = (err as NodeJS.ErrnoException)?.code
     return code === 'ENOENT' || code === 'ENOTDIR'
-}
-
-function getSourceIndexForUri (
-    uri: string,
-    fileInfoIndex: FileInfoIndex,
-    documentManager: TextDocuments<TextDocument>
-): SourceIndex | null {
-    const openDoc = findOpenDocumentByUri(documentManager, uri)
-    if (openDoc != null) {
-        return SourceIndex.forDocument(openDoc)
-    }
-    const entry = fileInfoIndex.getEntryByCanonicalKey(canonicalFileKey(uri))
-    return SourceIndex.forEntry(entry)
 }
 
 interface ValidatorScopeContext {
@@ -1320,7 +1307,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
     if (target.kind === 'local_file') {
         const entry = fileInfoIndex.getEntry(targetUri)
         const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
-        const sourceIndex = getSourceIndexForUri(targetUri, fileInfoIndex, documentManager)
+        const sourceIndex = SourceIndex.forOpenDocumentUri(targetUri, fileInfoIndex, documentManager)
         if (entry == null || codeInfo == null || sourceIndex == null) {
             return {
                 ok: false,
@@ -1587,7 +1574,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     } else if (target.kind === 'local_class' && target.memberKind === 'property') {
                         const accessors = findPropertyAccessors(classInfo, newName)
                         if (accessors.length > 0) {
-                            const classSource = getSourceIndexForUri(classDefUri, fileInfoIndex, documentManager)
+                            const classSource = SourceIndex.forOpenDocumentUri(classDefUri, fileInfoIndex, documentManager)
                             const { prefix, fnInfo } = accessors[0]
                             const declRange = fnInfo.functionScopeInfo?.declarationNameId.range ?? fnInfo.prototypeDeclaration?.declarationNameId.range
                             const suffixRange = classSource != null && declRange != null
@@ -1887,7 +1874,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         for (const cKey of classFileKeys) {
             const cEntry = fileInfoIndex.getEntryByCanonicalKey(cKey)
             const cCodeInfo = cEntry?.status === 'ok' ? cEntry.codeInfo : undefined
-            const cSource = cEntry != null ? getSourceIndexForUri(cEntry.uri, fileInfoIndex, documentManager) : null
+            const cSource = cEntry != null ? SourceIndex.forOpenDocumentUri(cEntry.uri, fileInfoIndex, documentManager) : null
             if (cEntry == null || cCodeInfo == null) {
                 continue
             }
@@ -2364,7 +2351,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         const declRange = mInfo.prototypeDeclaration?.declarationNameId.range ??
             mInfo.functionScopeInfo?.declarationNameId.range
         if (classdefInfo != null && declRange != null && isPositionWithinRange(declRange.start, classdefInfo.range)) {
-            const srcIdx = getSourceIndexForUri(e.uri, fileInfoIndex, documentManager)
+            const srcIdx = SourceIndex.forOpenDocumentUri(e.uri, fileInfoIndex, documentManager)
             const parsed = classifyMethodAttributes(srcIdx, classdefInfo, declRange.start)
             if (parsed != null) {
                 return parsed.isStatic !== true && parsed.isStrictlyPrivateAccess !== true
@@ -2458,7 +2445,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             workspaceScopesByFileKey.set(fileKey, null)
             return null
         }
-        const sourceIndex = getSourceIndexForUri(entry.uri, fileInfoIndex, documentManager)
+        const sourceIndex = SourceIndex.forOpenDocumentUri(entry.uri, fileInfoIndex, documentManager)
         const scopes = collectValidatorScopes(codeInfo, sourceIndex, envInfo.isR2019bOrLater)
         const prepared: WorkspaceFileScopes = { fileKey, uri: entry.uri, codeInfo, sourceIndex, scopes }
         workspaceScopesByFileKey.set(fileKey, prepared)

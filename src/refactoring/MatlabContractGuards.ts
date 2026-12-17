@@ -18,7 +18,7 @@ import {
 } from '../indexing/ClassHierarchyIndex'
 import { analyzeFileDynamicDispatch } from '../indexing/DynamicDispatchAnalyzer'
 import { collectOwnedScopes, SourceIndex } from '../indexing/MatlabSourceRecovery'
-import { findOpenDocumentByUri, isStaticMethodTarget, TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
+import { isStaticMethodTarget, TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
 import { canonicalFileKey, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
 
 export type ContractGuardOperation = 'delete' | 'rename'
@@ -193,19 +193,6 @@ function block (
     reason: string
 ): ContractGuardResult {
     return { blocked: true, status, reasonCode, reason }
-}
-
-function getSourceIndexForGuard (
-    fileInfoIndex: FileInfoIndex,
-    documentManager: TextDocuments<TextDocument>,
-    uri: string
-): SourceIndex | null {
-    const openDoc = findOpenDocumentByUri(documentManager, uri)
-    if (openDoc != null) {
-        return SourceIndex.forDocument(openDoc)
-    }
-    const entry = fileInfoIndex.getEntryByCanonicalKey(canonicalFileKey(uri))
-    return SourceIndex.forEntry(entry)
 }
 
 export type FunctionBasedTestDetection = 'confirmed' | 'unresolved' | 'no'
@@ -1229,7 +1216,7 @@ export function evaluateMatlabContractGuards (input: ContractGuardInput): Contra
     if (target.kind === 'public_function') {
         const entry = fileInfoIndex.getEntry(target.defUri)
         if (entry?.status === 'ok' && entry.codeInfo != null) {
-            const sourceIndex = getSourceIndexForGuard(fileInfoIndex, input.documentManager, target.defUri)
+            const sourceIndex = SourceIndex.forOpenDocumentUri(target.defUri, fileInfoIndex, input.documentManager)
             const testKind = inspectFunctionBasedTestFile(entry.codeInfo, sourceIndex)
             if (testKind === 'confirmed') {
                 return block(
@@ -1256,7 +1243,7 @@ export function evaluateMatlabContractGuards (input: ContractGuardInput): Contra
             entry?.status === 'ok' &&
             entry.codeInfo != null
         ) {
-            const sourceIndex = getSourceIndexForGuard(fileInfoIndex, input.documentManager, targetUri)
+            const sourceIndex = SourceIndex.forOpenDocumentUri(targetUri, fileInfoIndex, input.documentManager)
             const testKind = inspectFunctionBasedTestFile(entry.codeInfo, sourceIndex)
             if (testKind === 'confirmed') {
                 if (operation === 'rename' && newName != null && MATLAB_FUNCTION_TEST_HOOK_NAMES.has(newName)) {
