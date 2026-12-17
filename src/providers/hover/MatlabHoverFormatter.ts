@@ -726,17 +726,6 @@ function unindentCommentLines (lines: readonly string[]): string {
         .trim()
 }
 
-function getLineSpan (sourceIndex: SourceIndex, line: number): { start: number, end: number, rawLine: string } | null {
-    if (line < 0 || line >= sourceIndex.lineStarts.length) {
-        return null
-    }
-    const start = sourceIndex.lineStarts[line]
-    const end = line + 1 < sourceIndex.lineStarts.length
-        ? sourceIndex.lineStarts[line + 1] - 1
-        : sourceIndex.text.length
-    return { start, end, rawLine: sourceIndex.text.slice(start, end) }
-}
-
 function stripSingleCommentLine (trimmed: string): string {
     const withoutPercent = trimmed.slice(1)
     if (withoutPercent.startsWith(' ')) {
@@ -763,7 +752,7 @@ export function extractPostHeaderHelpBlock (
     let line = startLine
 
     while (line <= totalLines) {
-        const span = getLineSpan(sourceIndex, line)
+        const span = sourceIndex.lineSpan(line)
         if (span == null) {
             break
         }
@@ -779,7 +768,7 @@ export function extractPostHeaderHelpBlock (
             const endPos = sourceIndex.offsetToPosition(Math.max(span.start, afterBlockOffset - 1))
             const closeLine = endPos.line
             for (let bLine = line + 1; bLine < closeLine; bLine++) {
-                const inner = getLineSpan(sourceIndex, bLine)
+                const inner = sourceIndex.lineSpan(bLine)
                 if (inner != null) {
                     if (getBlockCommentMarkerOnLine(text, inner.start) != null) {
                         continue
@@ -829,7 +818,7 @@ export function extractPreDeclarationHelpBlock (
     const blockByCloseLine = new Map<number, { openLine: number, closeLine: number }>()
     let scanLine = minLineInclusive
     while (scanLine < declStartLine) {
-        const sp = getLineSpan(sourceIndex, scanLine)
+        const sp = sourceIndex.lineSpan(scanLine)
         if (sp == null) {
             break
         }
@@ -856,7 +845,7 @@ export function extractPreDeclarationHelpBlock (
             continue
         }
 
-        const span = getLineSpan(sourceIndex, line)
+        const span = sourceIndex.lineSpan(line)
         if (span == null) {
             break
         }
@@ -924,7 +913,7 @@ function extractSingleMemberDeclarationStatement (
     enclosingBlockRange?: Range
 ): { declarationCode: string, inlineDoc: string | null } | null {
     const text = sourceIndex.text
-    const lineSpan = getLineSpan(sourceIndex, memberRange.start.line)
+    const lineSpan = sourceIndex.lineSpan(memberRange.start.line)
     if (lineSpan == null) {
         return null
     }
@@ -1774,7 +1763,7 @@ export function formatNotFoundFallbackHover (
 
     // 2. Direct `(0, 0)` script-header fallback ONLY on verified scripts starting with `%` or `%{`
     if (position.line === 0 && position.character === 0 && isVerifiedScriptCodeInfo(codeInfo)) {
-        const firstLine = getLineSpan(sourceIndex, 0)
+        const firstLine = sourceIndex.lineSpan(0)
         if (firstLine?.rawLine.trimStart().startsWith('%') === true) {
             return renderSingleClassifiedTarget(
                 {
