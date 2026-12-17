@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v44
+# MATLAB Analysis Protocol v46
 
 ## Overview
 
@@ -7,14 +7,14 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 ```json
 {
   "experimental": {
-    "matlabAnalysisProtocol": { "version": 44 }
+    "matlabAnalysisProtocol": { "version": 46 }
   }
 }
 ```
 
 Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
-Install both repositories as a matched v44 pair. Both sides reject v43. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v46 pair. Both sides reject v44 and v45. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -497,11 +497,11 @@ Return all applicable arrays, even when empty. Each record has only the fields s
 | `failedFiles`, `skippedFiles` | Both operations | Absolute file URIs for files that failed to index or exceeded the analysis size limit, respectively. |
 | `unresolvedCandidates` | Both operations | On `referencesWithStatus`, each record has exact keys `uri`, `range`, `expression`, `causeCode` and `reason`; on `planMutation` refusals, exact keys `uri`, `range`, `expression` and `causeCode`. `causeCode` is one of `conditional_import`, `dynamic_dispatch`, `inheritance`, `unverified_reference`, `ambiguous_reference`, `script_argument_uncertain`, `script_target_unresolved`, `script_effects_unverified`, `script_variable_conflict`, `caller_variable_conflict` or `script_scope_uncertain`. |
 | `blockingSites` | Both operations | Each confirmed non-declaration reference preventing an edit has `uri`, `range`, and `role` (`identifier`, `import`, `metaclass`, `string_dispatch` or `run_script`). Require `expression` from the confirmed occurrence for `string_dispatch` and `run_script`, and omit it for the other roles. Exclude declarations and self-references inside property accessors removed with the property. |
-| `collisions` | Rename only | A discriminated union over function declarations, name, layout, precedence, and filesystem conflicts (literal and script references are `blockingSites`). Function conflicts use exact keys `{kind: "function_conflict", functionKind, uri, range}` where `functionKind` is `"primary"`, `"local"`, or `"nested"` and `range` is the required physical declaration name range (no `message` or `relatedUri`). Each conflicting declaration is reported at most once per rename attempt; equal names in different parent scopes remain distinct. `primary_function_collision`, `local_function_collision`, and `nested_function_collision` are retired. Ordinary findings have `kind` (from [RenameCollisionKind](../src/refactoring/MatlabRenameValidator.ts)), `uri`, optional `range` belonging to `uri`, and optional `relatedUri` for a second file. Filesystem destination and sibling-shadowing findings are grouped into one `resource_conflict` record per canonical path: exact keys `{kind: "resource_conflict", uri, causes}` where `causes` is `["destination_exists"]`, `["filesystem_shadowing"]`, or `["destination_exists", "filesystem_shadowing"]` (no `message`, `range`, or `relatedUri`). Standalone `destination_exists` and `filesystem_shadowing` kinds are retired. |
+| `collisions` | Rename only | A discriminated union over source bindings, name, layout, precedence, and filesystem conflicts (literal and script references are `blockingSites`). Variable, explicit-import, and function declaration conflicts use exact keys `{kind: "binding_conflict", bindingKind, uri, range}` where `bindingKind` is `"variable"`, `"explicit_import"`, `"primary_function"`, `"local_function"`, or `"nested_function"` and `range` is the required defining identifier range (no `message` or `relatedUri`). For `variable`, `range` is the owner's parameter, persistent/global declaration, or earliest defining assignment (using the first component of dotted assignments); nested scopes without an explicit declaration share the enclosing binding. For `explicit_import`, `uri` and `range` identify the winning effective exact import's last component at its original URI. Each physical binding is reported at most once per rename attempt in first-encounter variable, function, import order; independent sibling or shadowing bindings remain distinct, and bare-call `shadows_bare_reference` findings remain per occurrence. `local_scope_collision`, `import_collision`, `function_conflict`, and `functionKind` are retired. Ordinary findings have `kind` (from [RenameCollisionKind](../src/refactoring/MatlabRenameValidator.ts)), `uri`, optional `range` belonging to `uri`, and optional `relatedUri` for a second file. Filesystem destination and sibling-shadowing findings are grouped into one `resource_conflict` record per canonical path: exact keys `{kind: "resource_conflict", uri, causes}` where `causes` is `["destination_exists"]`, `["filesystem_shadowing"]`, or `["destination_exists", "filesystem_shadowing"]` (no `message`, `range`, or `relatedUri`). Standalone `destination_exists` and `filesystem_shadowing` kinds are retired. |
 
 Resource conflicts keep move order across the validation attempt (inner classdef file move before enclosing `@Class` folder move). Within a move, an occupied destination is placed first, followed by remaining sibling matches sorted by canonical path key in UTF-16 code units; directory-entry spelling is preferred when destination and sibling checks match, and later causes merge into the first position. Only the current validation stage runs; later precedence probes are not evaluated to collect more examples.
 
-Serena validates the evidence and counts each category before applying project rules. Check every site URI and collision URI, even when a collision has no range. Function conflicts and resource conflicts carry one path; ordinary findings also check `relatedUri`. If either location is excluded, withhold the whole record and count it once in its own category (`dropped_sites` or `dropped_collisions`). For excluded evidence, retain only its category and the reason for exclusion. Never build the heading or details from excluded records.
+Serena validates the evidence and counts each category before applying project rules. Check every site URI and collision URI, even when a collision has no range. Binding conflicts and resource conflicts carry one path; ordinary findings also check `relatedUri`. If either location is excluded, withhold the whole record and count it once in its own category (`dropped_sites` or `dropped_collisions`). For excluded evidence, retain only its category and the reason for exclusion. Never build the heading or details from excluded records.
 
 Serena renders the explanation from the codes and admitted evidence. Each category total includes admitted and hidden records. Apply display limits after admission: safe delete shows every admitted blocking site, while rename shows up to five admitted blocking sites (each with `[role]`, zero-based start line and UTF-16 column, and optional expression), up to five collisions (each ranged collision rendered at zero-based start line and UTF-16 column, with the coordinate heading shown when any displayed collision has a range), and one unresolved candidate as examples. If the only blocker is hidden, the refusal still stands. Filtering never authorizes an edit or triggers another search.
 
@@ -540,7 +540,7 @@ A stale result stops the transaction before any write. A synchronization failure
 
 Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in both `tests/fixtures/matlab-source-revision.json` and `tests/fixtures/matlab-navigation.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 210 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
+The gate requires all 238 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
 
 | Cases | Checks |
 | ---: | --- |
@@ -608,5 +608,33 @@ The gate requires all 210 cases to pass with zero skips. Each struct shape scena
 | 208 | Nested `helper` -> `taken` plans edits for only its declaration and call site when only an unrelated parent declares nested `taken` |
 | 209 | Retry after an invalidated attempt still reports the single local declaration without duplicates |
 | 210 | File-level `helper` -> `freshName` plans edits for only its declaration and call site |
+| 211 | Single `import pkg.taken` reports one `explicit_import` at `1:15` regardless of scope |
+| 212 | Inherited parent `import pkg.taken` in a child reports one `explicit_import` at `1:15` |
+| 213 | Mixed parent import plus four nested children reports `1:15` import then bare calls at `10:8` and `10:17` |
+| 214 | Sibling `import pkg.taken` in two children reports separate `explicit_import` bindings at `3:19` and `6:19` |
+| 215 | Parent `import pkg.taken` overridden by `import alt.taken` in `child1` reports `1:15` then `4:19` |
+| 216 | Child parameter `x` renamed to `taken` reports the enclosing parent's `1:15` import |
+| 217 | Quoted `import('pkg.taken')` reports one `explicit_import` at `1:16` |
+| 218 | `import pkg.free pkg.taken` reports only the `taken` item at `1:24` |
+| 219 | Parent import plus nested `taken` reports `explicit_import` at `1:15` then `nested_function` at `9:13` |
+| 220 | Wildcard `import pkg.*` plans `helper` edits without an `explicit_import` conflict |
+| 221 | Retry after an invalidated attempt discards attempt-1 binding state and reports the same three findings |
+| 222 | Mixed import file renamed to `freshName` plans edits for `helper` only |
+| 223 | Single parent parameter `demo(size)` reports one `variable` binding at `0:14` |
+| 224 | Empty nested child inherits parent `size` binding at `0:14` without a second finding |
+| 225 | `child1(size)` shadows parent `demo(size)` with two `variable` bindings at `0:14` and `2:20` |
+| 226 | Mixed parent parameter, four children, and two bare calls reports `variable` at `0:14` then calls at `14:4` and `14:13` |
+| 227 | Independent sibling parameters `child1(size)` and `child2(size)` report `2:20` and `4:20` |
+| 228 | Repeated assignments `size = 1` and `size = 2` in parent report the earliest definition at `1:4` |
+| 229 | Shared parent/child assignments report the parent definition at `1:4` once |
+| 230 | Child parameter `x` renamed to `size` reports the parent parameter at `0:14` outside `affectedScopes` |
+| 231 | `persistent size` reports the persistent declaration at `1:15` |
+| 232 | `global size` reports the global declaration at `1:11` |
+| 233 | `function size = demo()` reports the output declaration at `0:9` |
+| 234 | `size.field = 1` reports only the first component `size` at `1:4` |
+| 235 | Script assignment `size = 1` reports the script variable at `0:0` |
+| 236 | Shielded child `child1(size)` allows renaming outer `x` to `size` with edits to `0:14` only |
+| 237 | Retry after an invalidated attempt reports the same `0:14` variable and two calls |
+| 238 | Mixed variable file renamed to `freshName` plans edits for `helper` only |
 
 Release or roll back the two builds together.

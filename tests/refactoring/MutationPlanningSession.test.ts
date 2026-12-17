@@ -121,7 +121,7 @@ describe('Source-bound mutation planning', () => {
         })
     }
 
-    it('projects resource conflicts, function conflicts, and ordinary collisions to exact v44 wire shapes without internal messages', async () => {
+    it('projects resource conflicts, binding conflicts, and ordinary collisions to exact v46 wire shapes without internal messages', async () => {
         const fileInfoIndex = new FileInfoIndex()
         const doc = TextDocument.create(uri, 'matlab', 0, text)
         const documents = { all: () => [doc], get: () => doc } as unknown as TextDocuments<TextDocument>
@@ -179,11 +179,25 @@ describe('Source-bound mutation planning', () => {
                         message: 'Internal resource conflict message'
                     },
                     {
-                        kind: 'function_conflict' as const,
-                        functionKind: 'nested' as const,
+                        kind: 'binding_conflict' as const,
+                        bindingKind: 'nested_function' as const,
                         uri,
                         range: { start: { line: 2, character: 13 }, end: { line: 2, character: 18 } },
-                        message: 'Internal function conflict message'
+                        message: 'Internal nested function binding message'
+                    },
+                    {
+                        kind: 'binding_conflict' as const,
+                        bindingKind: 'variable' as const,
+                        uri,
+                        range: { start: { line: 0, character: 14 }, end: { line: 0, character: 18 } },
+                        message: 'Internal variable binding message'
+                    },
+                    {
+                        kind: 'binding_conflict' as const,
+                        bindingKind: 'explicit_import' as const,
+                        uri,
+                        range: { start: { line: 1, character: 15 }, end: { line: 1, character: 20 } },
+                        message: 'Internal explicit import binding message'
                     },
                     {
                         kind: 'shadows_bare_reference' as const,
@@ -213,10 +227,22 @@ describe('Source-bound mutation planning', () => {
                     causes: ['destination_exists', 'filesystem_shadowing']
                 },
                 {
-                    kind: 'function_conflict',
-                    functionKind: 'nested',
+                    kind: 'binding_conflict',
+                    bindingKind: 'nested_function',
                     uri,
                     range: { start: { line: 2, character: 13 }, end: { line: 2, character: 18 } }
+                },
+                {
+                    kind: 'binding_conflict',
+                    bindingKind: 'variable',
+                    uri,
+                    range: { start: { line: 0, character: 14 }, end: { line: 0, character: 18 } }
+                },
+                {
+                    kind: 'binding_conflict',
+                    bindingKind: 'explicit_import',
+                    uri,
+                    range: { start: { line: 1, character: 15 }, end: { line: 1, character: 20 } }
                 },
                 {
                     kind: 'shadows_bare_reference',

@@ -7,7 +7,7 @@ import MatlabNavigationSession, {
     BoundAnalysisOptions
 } from '../indexing/MatlabNavigationSession'
 import type { RecordedReferenceOccurrence } from '../indexing/ReferenceOccurrences'
-import type { RenameFunctionKind, RenameResourceConflictCause } from './MatlabRenameValidator'
+import type { RenameBindingKind, RenameResourceConflictCause } from './MatlabRenameValidator'
 import {
     createTargetSelectionError,
     parsePlanMutationParams,
@@ -57,13 +57,13 @@ type WireRenameCollision =
         readonly causes: readonly RenameResourceConflictCause[]
     }
     | {
-        readonly kind: 'function_conflict'
-        readonly functionKind: RenameFunctionKind
+        readonly kind: 'binding_conflict'
+        readonly bindingKind: RenameBindingKind
         readonly uri: string
         readonly range: Range
     }
     | {
-        readonly kind: Exclude<InternalRenameRefusal['collisions'][number]['kind'], 'resource_conflict' | 'function_conflict'>
+        readonly kind: Exclude<InternalRenameRefusal['collisions'][number]['kind'], 'resource_conflict' | 'binding_conflict'>
         readonly uri: string
         readonly range?: Range
         readonly relatedUri?: string
@@ -114,8 +114,8 @@ function encodeRefusal (
         const collisions: WireRenameCollision[] = failure.collisions.map(collision =>
             collision.kind === 'resource_conflict'
                 ? { kind: 'resource_conflict', uri: collision.uri, causes: collision.causes }
-                : collision.kind === 'function_conflict'
-                    ? { kind: 'function_conflict', functionKind: collision.functionKind, uri: collision.uri, range: collision.range }
+                : collision.kind === 'binding_conflict'
+                    ? { kind: 'binding_conflict', bindingKind: collision.bindingKind, uri: collision.uri, range: collision.range }
                     : {
                             uri: collision.uri,
                             kind: collision.kind,

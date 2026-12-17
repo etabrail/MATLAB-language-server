@@ -16,10 +16,12 @@ import {
     WorkspaceClassNode
 } from '../indexing/ClassHierarchyIndex'
 import { TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
+import { parseFunctionHeader } from '../indexing/FieldPathExtractor'
 import { ReferenceOccurrences } from '../indexing/ReferenceOccurrences'
 import {
     classifyMethodAttributes,
     EMPTY_SCOPE_IMPORT_TABLE,
+    parseGlobalDeclarations,
     parsePersistentDeclarations,
     parseScopeImports,
     ScopeImportTable,
@@ -48,8 +50,6 @@ export type RenameCollisionKind =
     | 'builtin_shadowing'
     | 'class_member_collision'
     | 'constructor_name_collision'
-    | 'import_collision'
-    | 'local_scope_collision'
     | 'namespace_or_path_shadowing'
     | 'namespace_precedence_shadowing'
     | 'path_shadowing'
@@ -90,17 +90,17 @@ export interface RenameResourceConflictInfo {
     readonly message: string
 }
 
-export type RenameFunctionKind = 'primary' | 'local' | 'nested'
+export type RenameBindingKind = 'variable' | 'explicit_import' | 'primary_function' | 'local_function' | 'nested_function'
 
-export interface RenameFunctionConflictInfo {
-    readonly kind: 'function_conflict'
-    readonly functionKind: RenameFunctionKind
+export interface RenameBindingConflictInfo {
+    readonly kind: 'binding_conflict'
+    readonly bindingKind: RenameBindingKind
     readonly uri: string
     readonly range: Range
     readonly message: string
 }
 
-export type RenameCollisionInfo = RenameFindingCollisionInfo | RenameResourceConflictInfo | RenameFunctionConflictInfo
+export type RenameCollisionInfo = RenameFindingCollisionInfo | RenameResourceConflictInfo | RenameBindingConflictInfo
 
 export interface PlannedResourceRename {
     readonly oldUri: string
@@ -587,17 +587,170 @@ function collectOwnScopeBoundVariables (
     return vars
 }
 
-function collectScopeBoundVariables (
-    ctx: ValidatorScopeContext,
-    sourceIndex: SourceIndex | null
-): Set<string> {
-    const vars = collectOwnScopeBoundVariables(ctx.scope, sourceIndex)
-    for (const parent of ctx.parentFunctionScopes) {
-        for (const v of collectOwnScopeBoundVariables(parent, sourceIndex)) {
-            vars.add(v)
+function isRangeBefore (a: Range, b: Range): boolean {
+    return a.start.line < b.start.line ||
+        (a.start.line === b.start.line && a.start.character < b.start.character)
+}
+
+function earliestRange (ranges: ReadonlyArray<Range | null | undefined>): Range | undefined {
+    let earliest: Range | undefined
+    for (const range of ranges) {
+        if (range != null && (earliest == null || isRangeBefore(range, earliest))) {
+            earliest = range
         }
     }
-    return vars
+    return earliest
+}
+
+interface ScopeVariableFacts {
+    readonly explicitDeclarations: ReadonlyMap<string, Range>
+    readonly assignments: ReadonlyMap<string, Range>
+}
+
+/**
+ * Collects only the variable declarations and defining assignments needed to locate a conflicting
+ * binding in `newName`. Explicit parameter, persistent, and global declarations in a scope take
+ * precedence over assignments to the same name in that scope.
+ */
+function collectScopeVariableFacts (
+    scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
+    sourceIndex: SourceIndex
+): ScopeVariableFacts {
+    const explicitDeclarations = new Map<string, Range>()
+    const recordExplicit = (name: string | null, range: Range | null): void => {
+        if (name == null || range == null) {
+            return
+        }
+        const existing = explicitDeclarations.get(name)
+        if (existing == null || isRangeBefore(range, existing)) {
+            explicitDeclarations.set(name, range)
+        }
+    }
+
+    if (scope instanceof MatlabFunctionScopeInfo) {
+        const header = parseFunctionHeader(sourceIndex, scope)
+        for (let i = 0; i < header.inputParams.length; i++) {
+            recordExplicit(header.inputParams[i], header.inputParamRanges[i])
+        }
+        for (let i = 0; i < header.outputParams.length; i++) {
+            recordExplicit(header.outputParams[i], header.outputParamRanges[i])
+        }
+        for (const [name, ranges] of parsePersistentDeclarations(sourceIndex, scope)) {
+            recordExplicit(name, earliestRange(ranges) ?? null)
+        }
+    }
+    if (scope.globals.size > 0) {
+        for (const [name, ranges] of parseGlobalDeclarations(sourceIndex, scope)) {
+            recordExplicit(name, earliestRange(ranges) ?? null)
+        }
+    }
+
+    const assignments = new Map<string, Range>()
+    for (const [name, info] of scope.variables) {
+        if (explicitDeclarations.has(name)) {
+            continue
+        }
+        const firstComponentRanges = info.definitions
+            .filter(def => def.components.length > 0)
+            .map(def => def.components[0].range)
+        const earliest = earliestRange(firstComponentRanges)
+        if (earliest != null) {
+            assignments.set(name, earliest)
+        }
+    }
+    return { explicitDeclarations, assignments }
+}
+
+/**
+ * Resolves the defining identifier range for `name` in every validator scope, parent-first.
+ * Nested scopes without their own explicit declaration share the nearest enclosing binding
+ * (including shared reads/writes); a child parameter, persistent, or global starts a new binding.
+ */
+function resolveScopeVariableBindings (
+    scopes: readonly ValidatorScopeContext[],
+    sourceIndex: SourceIndex,
+    name: string
+): Map<MatlabGlobalScopeInfo | MatlabFunctionScopeInfo, Range> {
+    type Scope = MatlabGlobalScopeInfo | MatlabFunctionScopeInfo
+    const factsByScope = new Map<Scope, ScopeVariableFacts>()
+    const factsFor = (scope: Scope): ScopeVariableFacts => {
+        let facts = factsByScope.get(scope)
+        if (facts == null) {
+            facts = collectScopeVariableFacts(scope, sourceIndex)
+            factsByScope.set(scope, facts)
+        }
+        return facts
+    }
+
+    // A nested function that reads or writes `name` shares its nearest enclosing function's
+    // binding unless that function declares `name` explicitly. Compute bottom-up the earliest
+    // defining assignment in each unshielded subtree so a read-only parent resolves to the
+    // child's defining assignment rather than letting each writer look independent.
+    const immediateParent = new Map<Scope, Scope | undefined>()
+    for (const ctx of scopes) {
+        immediateParent.set(ctx.scope, ctx.parentFunctionScopes[ctx.parentFunctionScopes.length - 1])
+    }
+    const subtreeAssignment = new Map<Scope, Range>()
+    for (let i = scopes.length - 1; i >= 0; i--) {
+        const ctx = scopes[i]
+        const facts = factsFor(ctx.scope)
+        if (facts.explicitDeclarations.has(name)) {
+            continue
+        }
+        const parent = immediateParent.get(ctx.scope)
+        if (parent == null) {
+            continue
+        }
+        const candidate = earliestRange([facts.assignments.get(name), subtreeAssignment.get(ctx.scope)])
+        if (candidate == null) {
+            continue
+        }
+        const existing = subtreeAssignment.get(parent)
+        if (existing == null || isRangeBefore(candidate, existing)) {
+            subtreeAssignment.set(parent, candidate)
+        }
+    }
+
+    const bindingByScope = new Map<Scope, Range>()
+    for (const ctx of scopes) {
+        const facts = factsFor(ctx.scope)
+        const ownExplicit = facts.explicitDeclarations.get(name)
+        if (ownExplicit != null) {
+            bindingByScope.set(ctx.scope, ownExplicit)
+            continue
+        }
+        let inherited: Range | undefined
+        for (let i = ctx.parentFunctionScopes.length - 1; i >= 0; i--) {
+            const parentBinding = bindingByScope.get(ctx.parentFunctionScopes[i])
+            if (parentBinding != null) {
+                inherited = parentBinding
+                break
+            }
+        }
+        if (inherited != null) {
+            bindingByScope.set(ctx.scope, inherited)
+            continue
+        }
+        const ownAssignment = facts.assignments.get(name)
+        if (ownAssignment != null) {
+            bindingByScope.set(ctx.scope, ownAssignment)
+            continue
+        }
+        const varInfo = ctx.scope.variables.get(name)
+        if (varInfo != null) {
+            const sharedDefinition = subtreeAssignment.get(ctx.scope)
+            const firstRead = earliestRange(
+                varInfo.references
+                    .filter(ref => ref.components.length > 0)
+                    .map(ref => ref.components[0].range)
+            )
+            const resolved = sharedDefinition ?? firstRead
+            if (resolved != null) {
+                bindingByScope.set(ctx.scope, resolved)
+            }
+        }
+    }
+    return bindingByScope
 }
 
 function hasDirectNestedFunction (
@@ -693,19 +846,24 @@ function hasLocalFunctionInFile (
     return false
 }
 
-function functionConflictMessage (
-    functionKind: RenameFunctionKind,
+function bindingConflictMessage (
+    bindingKind: RenameBindingKind,
     oldName: string,
     newName: string,
     targetUri: string,
-    ctx: ValidatorScopeContext
+    ctx: ValidatorScopeContext,
+    importQualifiedName?: string
 ): string {
-    switch (functionKind) {
-        case 'primary':
+    switch (bindingKind) {
+        case 'variable':
+            return `Variable or parameter "${newName}" already exists in scope "${ctx.scopeKey}".`
+        case 'explicit_import':
+            return `Name "${newName}" collides with explicit import "${importQualifiedName ?? newName}" in scope "${ctx.scopeKey}".`
+        case 'primary_function':
             return `Renaming "${oldName}" to "${newName}" would shadow the file's primary function "${newName}".`
-        case 'local':
+        case 'local_function':
             return `File-local function "${newName}" already exists in "${path.basename(tryGetNormalizedFsPath(targetUri) ?? targetUri)}".`
-        case 'nested':
+        case 'nested_function':
             return `Nested function "${newName}" already exists in scope "${ctx.scopeKey}".`
     }
 }
@@ -1079,60 +1237,61 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             affectedScopes.push(enclosingCtx)
         }
 
-        // Check every affected scope for variable, function, import, or bare-reference collisions
+        // Check every affected scope for variable, function, import, or bare-reference collisions.
+        // Bindings (variables, functions, explicit imports) are emitted once per physical range in
+        // first-encounter order; bare calls remain separate per occurrence.
         const topLevelConflict = codeInfo.globalScopeInfo.functionScopes.get(newName)
-        const seenFunctionDeclarations = new Set<string>()
-        const emitFunctionConflict = (
-            fnInfo: MatlabFunctionInfo | undefined,
-            functionKind: RenameFunctionKind,
-            ctx: ValidatorScopeContext
+        const variableBindings = resolveScopeVariableBindings(scopes, sourceIndex, newName)
+        const seenBindings = new Set<string>()
+        const emitBindingConflict = (
+            bindingKind: RenameBindingKind,
+            uri: string,
+            range: Range,
+            ctx: ValidatorScopeContext,
+            importQualifiedName?: string
         ): void => {
-            if (fnInfo?.functionScopeInfo == null) {
+            const bindingKey = rangeKey(uri, range)
+            if (seenBindings.has(bindingKey)) {
                 return
             }
-            const declRange = fnInfo.functionScopeInfo.declarationNameId.range
-            const declKey = rangeKey(targetUri, declRange)
-            if (seenFunctionDeclarations.has(declKey)) {
-                return
-            }
-            seenFunctionDeclarations.add(declKey)
+            seenBindings.add(bindingKey)
             collisions.push({
-                kind: 'function_conflict',
-                functionKind,
-                uri: targetUri,
-                range: declRange,
-                message: functionConflictMessage(functionKind, oldName, newName, targetUri, ctx)
+                kind: 'binding_conflict',
+                bindingKind,
+                uri,
+                range,
+                message: bindingConflictMessage(bindingKind, oldName, newName, uri, ctx, importQualifiedName)
             })
         }
+        const emitFunctionConflict = (
+            fnInfo: MatlabFunctionInfo | undefined,
+            bindingKind: RenameBindingKind,
+            ctx: ValidatorScopeContext
+        ): void => {
+            if (fnInfo?.functionScopeInfo != null) {
+                emitBindingConflict(bindingKind, targetUri, fnInfo.functionScopeInfo.declarationNameId.range, ctx)
+            }
+        }
         for (const ctx of affectedScopes) {
-            const boundVars = collectScopeBoundVariables(ctx, sourceIndex)
-            if (boundVars.has(newName)) {
-                collisions.push({
-                    uri: targetUri,
-                    range: ctx.scope instanceof MatlabFunctionScopeInfo ? ctx.scope.declarationNameId.range : undefined,
-                    kind: 'local_scope_collision',
-                    message: `Variable or parameter "${newName}" already exists in scope "${ctx.scopeKey}".`
-                })
+            const variableRange = variableBindings.get(ctx.scope)
+            if (variableRange != null) {
+                emitBindingConflict('variable', targetUri, variableRange, ctx)
             }
 
             if (ctx.scope instanceof MatlabFunctionScopeInfo) {
-                emitFunctionConflict(ctx.scope.functionScopes.get(newName), 'nested', ctx)
+                emitFunctionConflict(ctx.scope.functionScopes.get(newName), 'nested_function', ctx)
                 for (const parent of ctx.parentFunctionScopes) {
-                    emitFunctionConflict(parent.functionScopes.get(newName), 'nested', ctx)
+                    emitFunctionConflict(parent.functionScopes.get(newName), 'nested_function', ctx)
                 }
             }
             if (topLevelConflict != null) {
-                emitFunctionConflict(topLevelConflict, topLevelConflict.isPublic ? 'primary' : 'local', ctx)
+                emitFunctionConflict(topLevelConflict, topLevelConflict.isPublic ? 'primary_function' : 'local_function', ctx)
             }
 
-            const scopeImports = ctx.importTable.getScopeImports()
-            const exactImportTarget = scopeImports.exactByAlias.get(newName)
-            if (exactImportTarget != null) {
-                collisions.push({
-                    uri: targetUri,
-                    kind: 'import_collision',
-                    message: `Name "${newName}" collides with explicit import "${exactImportTarget}" in scope "${ctx.scopeKey}".`
-                })
+            const winningImport = ctx.importTable.getEffectiveExactItems().find(item => item.alias === newName)
+            if (winningImport != null && winningImport.components.length > 0) {
+                const importRange = winningImport.components[winningImport.components.length - 1].range
+                emitBindingConflict('explicit_import', winningImport.uri, importRange, ctx, winningImport.qualifiedName)
             }
 
             // Reject shadowing ANY existing bare `functionOrUnboundReference` in the affected scope!

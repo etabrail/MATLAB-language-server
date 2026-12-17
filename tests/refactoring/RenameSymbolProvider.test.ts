@@ -1647,7 +1647,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
         })
     })
 
-    describe('v44 function declaration conflicts', () => {
+    describe('v46 binding conflicts', () => {
         const baseLines = [
             'function demo()',
             '    helper();',
@@ -1698,8 +1698,8 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 assert.strictEqual(res.reasonCode, 'rename_collision')
                 assert.strictEqual(res.scan, 'complete')
                 assert.deepStrictEqual(res.collisions, [{
-                    kind: 'function_conflict',
-                    functionKind: 'local',
+                    kind: 'binding_conflict',
+                    bindingKind: 'local_function',
                     uri,
                     range: Range.create(5, 9, 5, 14)
                 }])
@@ -1722,8 +1722,8 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 const res = await h.planRename(uri, [3, 9], 'taken')
                 assertRefused(res, 'rejected')
                 assert.deepStrictEqual(res.collisions, [{
-                    kind: 'function_conflict',
-                    functionKind: 'local',
+                    kind: 'binding_conflict',
+                    bindingKind: 'local_function',
                     uri,
                     range: Range.create(5, 9, 5, 14)
                 }])
@@ -1743,8 +1743,8 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 const res = await h.planRename(uri, [3, 9], 'demo')
                 assertRefused(res, 'rejected')
                 assert.deepStrictEqual(res.collisions, [{
-                    kind: 'function_conflict',
-                    functionKind: 'primary',
+                    kind: 'binding_conflict',
+                    bindingKind: 'primary_function',
                     uri,
                     range: Range.create(0, 9, 0, 13)
                 }])
@@ -1780,7 +1780,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 assertRefused(res, 'rejected')
                 assert.strictEqual(res.reasonCode, 'rename_collision')
                 assert.deepStrictEqual(res.collisions, [
-                    { kind: 'function_conflict', functionKind: 'local', uri, range: Range.create(5, 9, 5, 14) },
+                    { kind: 'binding_conflict', bindingKind: 'local_function', uri, range: Range.create(5, 9, 5, 14) },
                     { kind: 'shadows_bare_reference', uri, range: Range.create(10, 4, 10, 9) },
                     { kind: 'shadows_bare_reference', uri, range: Range.create(10, 13, 10, 18) }
                 ])
@@ -1837,8 +1837,8 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 const res = await h.planRename(uri, [1, 6], 'taken')
                 assertRefused(res, 'rejected')
                 assert.deepStrictEqual(res.collisions, [{
-                    kind: 'function_conflict',
-                    functionKind: 'nested',
+                    kind: 'binding_conflict',
+                    bindingKind: 'nested_function',
                     uri,
                     range: Range.create(4, 13, 4, 18)
                 }])
@@ -1885,8 +1885,8 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 const res = await h.planRename(uri, [5, 9], 'taken')
                 assertRefused(res, 'rejected')
                 assert.deepStrictEqual(res.collisions, [
-                    { kind: 'function_conflict', functionKind: 'nested', uri, range: Range.create(2, 13, 2, 18) },
-                    { kind: 'function_conflict', functionKind: 'nested', uri, range: Range.create(8, 13, 8, 18) }
+                    { kind: 'binding_conflict', bindingKind: 'nested_function', uri, range: Range.create(2, 13, 2, 18) },
+                    { kind: 'binding_conflict', bindingKind: 'nested_function', uri, range: Range.create(8, 13, 8, 18) }
                 ])
                 assert.strictEqual(await readDemoFile(h), before)
             } finally {
@@ -1923,8 +1923,8 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 const res = await h.planRename(uri, [3, 20], 'taken')
                 assertRefused(res, 'rejected')
                 assert.deepStrictEqual(res.collisions, [{
-                    kind: 'function_conflict',
-                    functionKind: 'nested',
+                    kind: 'binding_conflict',
+                    bindingKind: 'nested_function',
                     uri,
                     range: Range.create(1, 13, 1, 18)
                 }])
@@ -1982,10 +1982,10 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 assertRefused(res, 'rejected')
                 assert.strictEqual(res.reasonCode, 'rename_collision')
                 assert.deepStrictEqual(res.collisions, [
-                    { kind: 'function_conflict', functionKind: 'nested', uri, range: Range.create(5, 21, 5, 26) },
-                    { kind: 'function_conflict', functionKind: 'nested', uri, range: Range.create(9, 13, 9, 18) },
-                    { kind: 'function_conflict', functionKind: 'nested', uri, range: Range.create(2, 17, 2, 22) },
-                    { kind: 'function_conflict', functionKind: 'local', uri, range: Range.create(12, 9, 12, 14) }
+                    { kind: 'binding_conflict', bindingKind: 'nested_function', uri, range: Range.create(5, 21, 5, 26) },
+                    { kind: 'binding_conflict', bindingKind: 'nested_function', uri, range: Range.create(9, 13, 9, 18) },
+                    { kind: 'binding_conflict', bindingKind: 'nested_function', uri, range: Range.create(2, 17, 2, 22) },
+                    { kind: 'binding_conflict', bindingKind: 'local_function', uri, range: Range.create(12, 9, 12, 14) }
                 ])
 
                 await assert.rejects(
@@ -2077,9 +2077,10 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 assert.strictEqual(attempts, 2, 'Resolver cache invalidation after attempt-1 validation must trigger a retry')
                 assert.strictEqual(planCalls, 2)
                 assertRefused(res, 'rejected')
+                assert.ok('collisions' in res)
                 assert.deepStrictEqual(res.collisions, [{
-                    kind: 'function_conflict',
-                    functionKind: 'local',
+                    kind: 'binding_conflict',
+                    bindingKind: 'local_function',
                     uri,
                     range: Range.create(5, 9, 5, 14)
                 }])
@@ -2101,6 +2102,948 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 assert.deepStrictEqual(sortedLocalEdits(res, uri), [
                     [1, 4, 10, 'freshName'],
                     [3, 9, 15, 'freshName']
+                ])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        const addPackageFn = async (h: RenameTestHarness, pkgName: string, fnName: string): Promise<void> => {
+            const src = `function ${fnName}()\nend\n`
+            const uri = await h.addDiskFile(`+${pkgName}/${fnName}.m`, src, makeCodeInfo({
+                package: pkgName,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn(fnName, [0, 9, 0, 9 + fnName.length], [0, 0, 1, 3])]
+                }
+            }))
+            const qualified = `${pkgName}.${fnName}`
+            h.resolveMap.set(qualified, { status: 'resolved', uri, canonicalKey: canonicalFileKey(uri), fsPath: tryGetNormalizedFsPath(uri)! })
+        }
+
+        it('variable: shared child write or shared read keeps the parent binding location', async () => {
+            const h = await createRenameHarness()
+            try {
+                // 1. Parent assignment `size = 1;` at 1:4 shared with child write `size = size + 1;`
+                const writeUri = await addDemoFile(h, [
+                    'function demo()',
+                    '    size = 1;',
+                    '    helper();',
+                    '    function child1()',
+                    '        size = size + 1;',
+                    '    end',
+                    'end',
+                    'function helper()',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 6, 3], {
+                        variableDefinitions: [makeRef(1, 4, 'size')],
+                        variableReferences: [makeRef(1, 4, 'size')],
+                        functionOrUnboundReferences: [makeRef(2, 4, 'helper')],
+                        nestedScopes: [
+                            makeFn('child1', [3, 13, 3, 19], [3, 4, 5, 7], {
+                                isPublic: false,
+                                variableDefinitions: [makeRef(4, 8, 'size')],
+                                variableReferences: [makeRef(4, 8, 'size'), makeRef(4, 16, 'size')]
+                            })
+                        ]
+                    }),
+                    makeFn('helper', [7, 9, 7, 15], [7, 0, 8, 3], { isPublic: false })
+                ])
+                const beforeWrite = await readDemoFile(h)
+                await h.openDoc(writeUri)
+                const writeRes = await h.planRename(writeUri, [7, 9], 'size')
+                assertRefused(writeRes, 'rejected')
+                assert.deepStrictEqual(writeRes.collisions, [
+                    { kind: 'binding_conflict', bindingKind: 'variable', uri: writeUri, range: Range.create(1, 4, 1, 8) }
+                ])
+                assert.strictEqual(await readDemoFile(h), beforeWrite)
+                await h.closeDoc(writeUri)
+
+                // 2. Parent parameter `size` at 0:14 shared with child read `y = size + 1;`
+                const readUri = await addDemoFile(h, [
+                    'function demo(size)',
+                    '    helper();',
+                    '    function child1()',
+                    '        y = size + 1;',
+                    '    end',
+                    'end',
+                    'function helper()',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 5, 3], {
+                        inputArgs: ['size'],
+                        variableDefinitions: [makeRef(0, 14, 'size')],
+                        variableReferences: [makeRef(0, 14, 'size')],
+                        functionOrUnboundReferences: [makeRef(1, 4, 'helper')],
+                        nestedScopes: [
+                            makeFn('child1', [2, 13, 2, 19], [2, 4, 4, 7], {
+                                isPublic: false,
+                                variableDefinitions: [makeRef(3, 8, 'y')],
+                                variableReferences: [makeRef(3, 8, 'y'), makeRef(3, 12, 'size')]
+                            })
+                        ]
+                    }),
+                    makeFn('helper', [6, 9, 6, 15], [6, 0, 7, 3], { isPublic: false })
+                ])
+                const beforeRead = await readDemoFile(h)
+                await h.openDoc(readUri)
+                const readRes = await h.planRename(readUri, [6, 9], 'size')
+                assertRefused(readRes, 'rejected')
+                assert.deepStrictEqual(readRes.collisions, [
+                    { kind: 'binding_conflict', bindingKind: 'variable', uri: readUri, range: Range.create(0, 14, 0, 18) }
+                ])
+                assert.strictEqual(await readDemoFile(h), beforeRead)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('variable: child write earlier in the file than the parent definition still resolves to the parent binding', async () => {
+            const h = await createRenameHarness()
+            try {
+                const uri = await addDemoFile(h, [
+                    'function demo()',
+                    '    helper();',
+                    '    function child1()',
+                    '        size = size + 1;',
+                    '    end',
+                    '    size = 1;',
+                    'end',
+                    'function helper()',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 6, 3], {
+                        variableDefinitions: [makeRef(5, 4, 'size')],
+                        variableReferences: [makeRef(5, 4, 'size')],
+                        functionOrUnboundReferences: [makeRef(1, 4, 'helper')],
+                        nestedScopes: [
+                            makeFn('child1', [2, 13, 2, 19], [2, 4, 4, 7], {
+                                isPublic: false,
+                                variableDefinitions: [makeRef(3, 8, 'size')],
+                                variableReferences: [makeRef(3, 8, 'size'), makeRef(3, 16, 'size')]
+                            })
+                        ]
+                    }),
+                    makeFn('helper', [7, 9, 7, 15], [7, 0, 8, 3], { isPublic: false })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [7, 9], 'size')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'binding_conflict', bindingKind: 'variable', uri, range: Range.create(5, 4, 5, 8) }
+                ])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('variable: independent sibling assignments and sibling parameters each report two distinct bindings', async () => {
+            const h = await createRenameHarness()
+            try {
+                // 1. Independent sibling assignments
+                const assignUri = await addDemoFile(h, [
+                    'function demo()',
+                    '    helper();',
+                    '    function child1()',
+                    '        size = 1;',
+                    '    end',
+                    '    function child2()',
+                    '        size = 2;',
+                    '    end',
+                    'end',
+                    'function helper()',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 8, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'helper')],
+                        nestedScopes: [
+                            makeFn('child1', [2, 13, 2, 19], [2, 4, 4, 7], {
+                                isPublic: false,
+                                variableDefinitions: [makeRef(3, 8, 'size')],
+                                variableReferences: [makeRef(3, 8, 'size')]
+                            }),
+                            makeFn('child2', [5, 13, 5, 19], [5, 4, 7, 7], {
+                                isPublic: false,
+                                variableDefinitions: [makeRef(6, 8, 'size')],
+                                variableReferences: [makeRef(6, 8, 'size')]
+                            })
+                        ]
+                    }),
+                    makeFn('helper', [9, 9, 9, 15], [9, 0, 10, 3], { isPublic: false })
+                ])
+                const beforeAssign = await readDemoFile(h)
+                await h.openDoc(assignUri)
+                const assignRes = await h.planRename(assignUri, [9, 9], 'size')
+                assertRefused(assignRes, 'rejected')
+                assert.deepStrictEqual(assignRes.collisions, [
+                    { kind: 'binding_conflict', bindingKind: 'variable', uri: assignUri, range: Range.create(3, 8, 3, 12) },
+                    { kind: 'binding_conflict', bindingKind: 'variable', uri: assignUri, range: Range.create(6, 8, 6, 12) }
+                ])
+                assert.strictEqual(await readDemoFile(h), beforeAssign)
+                await h.closeDoc(assignUri)
+
+                // 2. Independent sibling parameters
+                const paramUri = await addDemoFile(h, [
+                    'function demo()',
+                    '    helper();',
+                    '    function child1(size)',
+                    '    end',
+                    '    function child2(size)',
+                    '    end',
+                    'end',
+                    'function helper()',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 6, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'helper')],
+                        nestedScopes: [
+                            makeFn('child1', [2, 13, 2, 19], [2, 4, 3, 7], {
+                                isPublic: false,
+                                inputArgs: ['size'],
+                                variableDefinitions: [makeRef(2, 20, 'size')],
+                                variableReferences: [makeRef(2, 20, 'size')]
+                            }),
+                            makeFn('child2', [4, 13, 4, 19], [4, 4, 5, 7], {
+                                isPublic: false,
+                                inputArgs: ['size'],
+                                variableDefinitions: [makeRef(4, 20, 'size')],
+                                variableReferences: [makeRef(4, 20, 'size')]
+                            })
+                        ]
+                    }),
+                    makeFn('helper', [7, 9, 7, 15], [7, 0, 8, 3], { isPublic: false })
+                ])
+                const beforeParam = await readDemoFile(h)
+                await h.openDoc(paramUri)
+                const paramRes = await h.planRename(paramUri, [7, 9], 'size')
+                assertRefused(paramRes, 'rejected')
+                assert.deepStrictEqual(paramRes.collisions, [
+                    { kind: 'binding_conflict', bindingKind: 'variable', uri: paramUri, range: Range.create(2, 20, 2, 24) },
+                    { kind: 'binding_conflict', bindingKind: 'variable', uri: paramUri, range: Range.create(4, 20, 4, 24) }
+                ])
+                assert.strictEqual(await readDemoFile(h), beforeParam)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('variable: function size = demo(size) reports only the earlier output identifier at 0:9', async () => {
+            const h = await createRenameHarness()
+            try {
+                const uri = await addDemoFile(h, [
+                    'function size = demo(size)',
+                    '    helper();',
+                    '    size(1);',
+                    'end',
+                    'function helper()',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 16, 0, 20], [0, 0, 3, 3], {
+                        inputArgs: ['size'],
+                        outputArgs: ['size'],
+                        variableDefinitions: [makeRef(0, 9, 'size'), makeRef(0, 21, 'size')],
+                        variableReferences: [makeRef(0, 9, 'size'), makeRef(0, 21, 'size')],
+                        functionOrUnboundReferences: [makeRef(1, 4, 'helper'), makeRef(2, 4, 'size')]
+                    }),
+                    makeFn('helper', [4, 9, 4, 15], [4, 0, 5, 3], { isPublic: false })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [4, 9], 'size')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'binding_conflict', bindingKind: 'variable', uri, range: Range.create(0, 9, 0, 13) },
+                    { kind: 'shadows_bare_reference', uri, range: Range.create(2, 4, 2, 8) }
+                ])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('order: an earlier unqualified bare reference stays ahead of a child variable definition', async () => {
+            const h = await createRenameHarness()
+            try {
+                const uri = await addDemoFile(h, [
+                    'function demo()',
+                    '    helper();',
+                    '    size(1);',
+                    '    function child1()',
+                    '        size = 1;',
+                    '    end',
+                    'end',
+                    'function helper()',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 6, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'helper'), makeRef(2, 4, 'size')],
+                        nestedScopes: [
+                            makeFn('child1', [3, 13, 3, 19], [3, 4, 5, 7], {
+                                isPublic: false,
+                                variableDefinitions: [makeRef(4, 8, 'size')],
+                                variableReferences: [makeRef(4, 8, 'size')]
+                            })
+                        ]
+                    }),
+                    makeFn('helper', [7, 9, 7, 15], [7, 0, 8, 3], { isPublic: false })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [7, 9], 'size')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'shadows_bare_reference', uri, range: Range.create(2, 4, 2, 8) },
+                    { kind: 'binding_conflict', bindingKind: 'variable', uri, range: Range.create(4, 8, 4, 12) }
+                ])
+                await assert.rejects(
+                    async () => await h.renameProvider.handleRenameRequest(
+                        { textDocument: { uri }, position: Position.create(7, 9), newName: 'size' },
+                        h.documentManager
+                    ),
+                    (err: unknown) => err instanceof ResponseError &&
+                        err.code === ErrorCodes.InvalidRequest &&
+                        err.message === 'Renaming "helper" to "size" would shadow existing call/reference "size" at line 3.'
+                )
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('import: parent exact import and child override import report two explicit_import bindings', async () => {
+            const h = await createRenameHarness()
+            try {
+                await addPackageFn(h, 'pkg', 'taken')
+                await addPackageFn(h, 'alt', 'taken')
+                const uri = await addDemoFile(h, [
+                    'function demo()',
+                    '    import pkg.taken',
+                    '    helper();',
+                    '    function child1()',
+                    '        import alt.taken',
+                    '        taken();',
+                    '    end',
+                    'end',
+                    'function helper()',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 7, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(1, 11, 'pkg.taken'), makeRef(2, 4, 'helper')],
+                        nestedScopes: [
+                            makeFn('child1', [3, 13, 3, 19], [3, 4, 6, 7], {
+                                isPublic: false,
+                                functionOrUnboundReferences: [makeRef(4, 8, 'import'), makeRef(4, 15, 'alt.taken'), makeRef(5, 8, 'taken')]
+                            })
+                        ]
+                    }),
+                    makeFn('helper', [8, 9, 8, 15], [8, 0, 9, 3], { isPublic: false })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [8, 9], 'taken')
+                assertRefused(res, 'rejected')
+                assert.strictEqual(res.reasonCode, 'rename_collision')
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'binding_conflict', bindingKind: 'explicit_import', uri, range: Range.create(1, 15, 1, 20) },
+                    { kind: 'binding_conflict', bindingKind: 'explicit_import', uri, range: Range.create(4, 19, 4, 24) },
+                    { kind: 'shadows_bare_reference', uri, range: Range.create(5, 8, 5, 13) }
+                ])
+                await assert.rejects(
+                    async () => await h.renameProvider.handleRenameRequest(
+                        { textDocument: { uri }, position: Position.create(8, 9), newName: 'taken' },
+                        h.documentManager
+                    ),
+                    (err: unknown) => err instanceof ResponseError &&
+                        err.code === ErrorCodes.InvalidRequest &&
+                        err.message.startsWith('Name "taken" collides with explicit import "pkg.taken"')
+                )
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('import: multi-item import reports only the conflicting item at 1:24', async () => {
+            const h = await createRenameHarness()
+            try {
+                await addPackageFn(h, 'pkg', 'free')
+                await addPackageFn(h, 'pkg', 'taken')
+                const uri = await addDemoFile(h, [
+                    'function demo()',
+                    '    import pkg.free pkg.taken',
+                    '    helper();',
+                    'end',
+                    'function helper()',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 3, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(1, 11, 'pkg.free'), makeRef(1, 20, 'pkg.taken'), makeRef(2, 4, 'helper')]
+                    }),
+                    makeFn('helper', [4, 9, 4, 15], [4, 0, 5, 3], { isPublic: false })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [4, 9], 'taken')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'binding_conflict', bindingKind: 'explicit_import', uri, range: Range.create(1, 24, 1, 29) }
+                ])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('import: quoted functional import reports only the last component at 1:16', async () => {
+            const h = await createRenameHarness()
+            try {
+                await addPackageFn(h, 'pkg', 'taken')
+                const uri = await addDemoFile(h, [
+                    'function demo()',
+                    "    import('pkg.taken');",
+                    '    helper();',
+                    'end',
+                    'function helper()',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 3, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(2, 4, 'helper')]
+                    }),
+                    makeFn('helper', [4, 9, 4, 15], [4, 0, 5, 3], { isPublic: false })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [4, 9], 'taken')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'binding_conflict', bindingKind: 'explicit_import', uri, range: Range.create(1, 16, 1, 21) }
+                ])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('import: wildcard import with a matching package function leaves the local rename planned', async () => {
+            const h = await createRenameHarness()
+            try {
+                await addPackageFn(h, 'pkg', 'taken')
+                const uri = await addDemoFile(h, [
+                    'function demo()',
+                    '    import pkg.*',
+                    '    helper();',
+                    'end',
+                    'function helper()',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 3, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(1, 11, 'pkg.*'), makeRef(2, 4, 'helper')]
+                    }),
+                    makeFn('helper', [4, 9, 4, 15], [4, 0, 5, 3], { isPublic: false })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [4, 9], 'taken')
+                assertPlanned(res)
+                assert.deepStrictEqual(sortedLocalEdits(res, uri), [
+                    [2, 4, 10, 'taken'],
+                    [4, 9, 15, 'taken']
+                ])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('variable: persistent, global, output, and dotted-field assignments report their defining identifier', async () => {
+            const h = await createRenameHarness()
+            try {
+                const cases: Array<{
+                    name: string
+                    lines: string[]
+                    demoDeclRange?: RawRange
+                    demoOpts: Parameters<typeof makeFn>[3]
+                    expected: Range
+                }> = [
+                    {
+                        name: 'persistent',
+                        lines: ['function demo()', '    persistent size', '    size = 1;', '    helper();', 'end'],
+                        demoOpts: {
+                            variableDefinitions: [makeRef(2, 4, 'size')],
+                            variableReferences: [makeRef(2, 4, 'size')],
+                            functionOrUnboundReferences: [makeRef(3, 4, 'helper')]
+                        },
+                        expected: Range.create(1, 15, 1, 19)
+                    },
+                    {
+                        name: 'global',
+                        lines: ['function demo()', '    global size', '    size = 1;', '    helper();', 'end'],
+                        demoOpts: {
+                            globals: ['size'],
+                            variableDefinitions: [makeRef(2, 4, 'size')],
+                            variableReferences: [makeRef(2, 4, 'size')],
+                            functionOrUnboundReferences: [makeRef(3, 4, 'helper')]
+                        },
+                        expected: Range.create(1, 11, 1, 15)
+                    },
+                    {
+                        name: 'output',
+                        lines: ['function size = demo()', '    size = 1;', '    helper();', 'end'],
+                        demoDeclRange: [0, 16, 0, 20],
+                        demoOpts: {
+                            outputArgs: ['size'],
+                            variableDefinitions: [makeRef(0, 9, 'size'), makeRef(1, 4, 'size')],
+                            variableReferences: [makeRef(0, 9, 'size'), makeRef(1, 4, 'size')],
+                            functionOrUnboundReferences: [makeRef(2, 4, 'helper')]
+                        },
+                        expected: Range.create(0, 9, 0, 13)
+                    },
+                    {
+                        name: 'field',
+                        lines: ['function demo()', '    size.field = 1;', '    helper();', 'end'],
+                        demoOpts: {
+                            variableDefinitions: [makeRef(1, 4, 'size.field')],
+                            variableReferences: [makeRef(1, 4, 'size.field')],
+                            functionOrUnboundReferences: [makeRef(2, 4, 'helper')]
+                        },
+                        expected: Range.create(1, 4, 1, 8)
+                    }
+                ]
+                for (const tc of cases) {
+                    const helperLine = tc.lines.length
+                    const uri = await addDemoFile(h, [...tc.lines, 'function helper()', 'end'], [
+                        makeFn('demo', tc.demoDeclRange ?? [0, 9, 0, 13], [0, 0, helperLine - 1, 3], tc.demoOpts),
+                        makeFn('helper', [helperLine, 9, helperLine, 15], [helperLine, 0, helperLine + 1, 3], { isPublic: false })
+                    ])
+                    const before = await readDemoFile(h)
+                    await h.openDoc(uri)
+                    const res = await h.planRename(uri, [helperLine, 9], 'size')
+                    assertRefused(res, 'rejected')
+                    assert.deepStrictEqual(res.collisions, [
+                        { kind: 'binding_conflict', bindingKind: 'variable', uri, range: tc.expected }
+                    ], tc.name)
+                    assert.strictEqual(await readDemoFile(h), before)
+                    await h.closeDoc(uri)
+                }
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('variable: script assignment reports the global-scope binding at 0:0', async () => {
+            const h = await createRenameHarness()
+            try {
+                const scriptText = ['size = 1;', 'helper();', 'function helper()', 'end'].join('\n')
+                const scriptUri = await h.addDiskFile('script.m', scriptText, makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [makeRef(0, 0, 'size')],
+                        variableReferences: [makeRef(0, 0, 'size')],
+                        functionOrUnboundReferences: [makeRef(1, 0, 'helper')],
+                        globals: [],
+                        functionScopes: [makeFn('helper', [2, 9, 2, 15], [2, 0, 3, 3], { isPublic: false })]
+                    }
+                }))
+                const before = await fs.readFile(path.join(h.rootDir, 'script.m'), 'utf8')
+                await h.openDoc(scriptUri)
+
+                const res = await h.planRename(scriptUri, [2, 9], 'size')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'binding_conflict', bindingKind: 'variable', uri: scriptUri, range: Range.create(0, 0, 0, 4) }
+                ])
+                assert.strictEqual(await fs.readFile(path.join(h.rootDir, 'script.m'), 'utf8'), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('variable: child parameter rename sees an enclosing parent parameter outside affectedScopes', async () => {
+            const h = await createRenameHarness()
+            try {
+                const uri = await addDemoFile(h, [
+                    'function demo(size)',
+                    '    function child1(x)',
+                    '        x = x + 1;',
+                    '    end',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 4, 3], {
+                        inputArgs: ['size'],
+                        variableDefinitions: [makeRef(0, 14, 'size')],
+                        variableReferences: [makeRef(0, 14, 'size')],
+                        nestedScopes: [
+                            makeFn('child1', [1, 13, 1, 19], [1, 4, 3, 7], {
+                                isPublic: false,
+                                inputArgs: ['x'],
+                                variableDefinitions: [makeRef(1, 20, 'x'), makeRef(2, 8, 'x')],
+                                variableReferences: [makeRef(1, 20, 'x'), makeRef(2, 8, 'x'), makeRef(2, 12, 'x')]
+                            })
+                        ]
+                    })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [1, 20], 'size')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'binding_conflict', bindingKind: 'variable', uri, range: Range.create(0, 14, 0, 18) }
+                ])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('variable: child parameter size shields renaming the outer x parameter to size', async () => {
+            const h = await createRenameHarness()
+            try {
+                const uri = await addDemoFile(h, [
+                    'function demo(x)',
+                    '    x = x + 1;',
+                    '    function child1(size)',
+                    '        size = size + 1;',
+                    '    end',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 5, 3], {
+                        inputArgs: ['x'],
+                        variableDefinitions: [makeRef(0, 14, 'x'), makeRef(1, 4, 'x')],
+                        variableReferences: [makeRef(0, 14, 'x'), makeRef(1, 4, 'x'), makeRef(1, 8, 'x')],
+                        nestedScopes: [
+                            makeFn('child1', [2, 13, 2, 19], [2, 4, 4, 7], {
+                                isPublic: false,
+                                inputArgs: ['size'],
+                                variableDefinitions: [makeRef(2, 20, 'size'), makeRef(3, 8, 'size')],
+                                variableReferences: [makeRef(2, 20, 'size'), makeRef(3, 8, 'size'), makeRef(3, 16, 'size')]
+                            })
+                        ]
+                    })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [0, 14], 'size')
+                assertPlanned(res)
+                assert.deepStrictEqual(sortedLocalEdits(res, uri), [
+                    [0, 14, 15, 'size'],
+                    [1, 4, 5, 'size'],
+                    [1, 8, 9, 'size']
+                ])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('variable: read-only parent with two sibling writers owns one binding at the earliest child writer', async () => {
+            const h = await createRenameHarness()
+            try {
+                const uri = await addDemoFile(h, [
+                    'function demo()',
+                    '    disp(size);',
+                    '    function child1()',
+                    '        size = 1;',
+                    '    end',
+                    '    function child2(x)',
+                    '        size = 2;',
+                    '        x = x + 1;',
+                    '    end',
+                    'end',
+                    'function helper()',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 9, 3], {
+                        variableReferences: [makeRef(1, 9, 'size')],
+                        functionOrUnboundReferences: [makeRef(1, 4, 'disp')],
+                        nestedScopes: [
+                            makeFn('child1', [2, 13, 2, 19], [2, 4, 4, 7], {
+                                isPublic: false,
+                                variableDefinitions: [makeRef(3, 8, 'size')],
+                                variableReferences: [makeRef(3, 8, 'size')]
+                            }),
+                            makeFn('child2', [5, 13, 5, 19], [5, 4, 8, 7], {
+                                isPublic: false,
+                                inputArgs: ['x'],
+                                variableDefinitions: [makeRef(5, 20, 'x'), makeRef(6, 8, 'size'), makeRef(7, 8, 'x')],
+                                variableReferences: [makeRef(5, 20, 'x'), makeRef(6, 8, 'size'), makeRef(7, 8, 'x'), makeRef(7, 12, 'x')]
+                            })
+                        ]
+                    }),
+                    makeFn('helper', [10, 9, 10, 15], [10, 0, 11, 3], { isPublic: false })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const helperRes = await h.planRename(uri, [10, 9], 'size')
+                assertRefused(helperRes, 'rejected')
+                assert.deepStrictEqual(helperRes.collisions, [
+                    { kind: 'binding_conflict', bindingKind: 'variable', uri, range: Range.create(3, 8, 3, 12) }
+                ])
+
+                // Renaming child2's parameter x excludes child1 (and read-only demo) from affectedScopes,
+                // yet the shared parent binding must still resolve to child1's `size = 1;` at 3:8.
+                const paramRes = await h.planRename(uri, [5, 20], 'size')
+                assertRefused(paramRes, 'rejected')
+                assert.deepStrictEqual(paramRes.collisions, [
+                    { kind: 'binding_conflict', bindingKind: 'variable', uri, range: Range.create(3, 8, 3, 12) }
+                ])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('variable: pure read-only parent with no definition still reports the earliest read range', async () => {
+            const h = await createRenameHarness()
+            try {
+                const uri = await addDemoFile(h, [
+                    'function demo()',
+                    '    disp(size);',
+                    '    function child1(x)',
+                    '        x = x + 1;',
+                    '    end',
+                    'end',
+                    'function helper()',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 5, 3], {
+                        variableReferences: [makeRef(1, 9, 'size')],
+                        functionOrUnboundReferences: [makeRef(1, 4, 'disp')],
+                        nestedScopes: [
+                            makeFn('child1', [2, 13, 2, 19], [2, 4, 4, 7], {
+                                isPublic: false,
+                                inputArgs: ['x'],
+                                variableDefinitions: [makeRef(2, 20, 'x'), makeRef(3, 8, 'x')],
+                                variableReferences: [makeRef(2, 20, 'x'), makeRef(3, 8, 'x'), makeRef(3, 12, 'x')]
+                            })
+                        ]
+                    }),
+                    makeFn('helper', [6, 9, 6, 15], [6, 0, 7, 3], { isPublic: false })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const helperRes = await h.planRename(uri, [6, 9], 'size')
+                assertRefused(helperRes, 'rejected')
+                assert.deepStrictEqual(helperRes.collisions, [
+                    { kind: 'binding_conflict', bindingKind: 'variable', uri, range: Range.create(1, 9, 1, 13) }
+                ])
+
+                const paramRes = await h.planRename(uri, [2, 20], 'size')
+                assertRefused(paramRes, 'rejected')
+                assert.deepStrictEqual(paramRes.collisions, [
+                    { kind: 'binding_conflict', bindingKind: 'variable', uri, range: Range.create(1, 9, 1, 13) }
+                ])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('import: child parameter rename inherits a parent exact import on R2019b+ but not on pre-R2019b', async () => {
+            const h = await createRenameHarness()
+            try {
+                await addPackageFn(h, 'pkg', 'taken')
+                const uri = await addDemoFile(h, [
+                    'function demo()',
+                    '    import pkg.taken',
+                    '    function child1(x)',
+                    '        x = x + 1;',
+                    '    end',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 5, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(1, 11, 'pkg.taken')],
+                        nestedScopes: [
+                            makeFn('child1', [2, 13, 2, 19], [2, 4, 4, 7], {
+                                isPublic: false,
+                                inputArgs: ['x'],
+                                variableDefinitions: [makeRef(2, 20, 'x'), makeRef(3, 8, 'x')],
+                                variableReferences: [makeRef(2, 20, 'x'), makeRef(3, 8, 'x'), makeRef(3, 12, 'x')]
+                            })
+                        ]
+                    })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const modernRes = await h.planRename(uri, [2, 20], 'taken')
+                assertRefused(modernRes, 'rejected')
+                assert.deepStrictEqual(modernRes.collisions, [
+                    { kind: 'binding_conflict', bindingKind: 'explicit_import', uri, range: Range.create(1, 15, 1, 20) }
+                ])
+
+                h.envInfo.value = {
+                    namelengthmax: 63,
+                    keywords: DEFAULT_MATLAB_KEYWORDS,
+                    matlabRelease: 'R2019a',
+                    isR2019bOrLater: false,
+                    isR2026aOrLater: false
+                }
+                const legacyRes = await h.planRename(uri, [2, 20], 'taken')
+                assertPlanned(legacyRes)
+                assert.deepStrictEqual(sortedLocalEdits(legacyRes, uri), [
+                    [2, 20, 21, 'taken'],
+                    [3, 8, 9, 'taken'],
+                    [3, 12, 13, 'taken']
+                ])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('import: pre-R2019b outer variable rename hitting a nested exact import reports explicit_import binding_conflict', async () => {
+            const h = await createRenameHarness()
+            try {
+                await addPackageFn(h, 'pkg', 'taken')
+                h.envInfo.value = {
+                    namelengthmax: 63,
+                    keywords: DEFAULT_MATLAB_KEYWORDS,
+                    matlabRelease: 'R2019a',
+                    isR2019bOrLater: false,
+                    isR2026aOrLater: false
+                }
+                const uri = await addDemoFile(h, [
+                    'function demo()',
+                    '    x = 42;',
+                    '    function inner()',
+                    '        import pkg.taken',
+                    '        y = taken();',
+                    '    end',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 6, 3], {
+                        variableDefinitions: [makeRef(1, 4, 'x')],
+                        variableReferences: [makeRef(1, 4, 'x')],
+                        nestedScopes: [
+                            makeFn('inner', [2, 13, 2, 18], [2, 4, 5, 7], {
+                                isPublic: false,
+                                variableDefinitions: [makeRef(4, 8, 'y')],
+                                variableReferences: [makeRef(4, 8, 'y')],
+                                functionOrUnboundReferences: [makeRef(3, 8, 'import'), makeRef(3, 15, 'pkg.taken'), makeRef(4, 12, 'taken')]
+                            })
+                        ]
+                    })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [1, 4], 'taken')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'binding_conflict', bindingKind: 'explicit_import', uri, range: Range.create(3, 19, 3, 24) },
+                    { kind: 'shadows_bare_reference', uri, range: Range.create(4, 12, 4, 17) }
+                ])
+                await assert.rejects(
+                    async () => await h.renameProvider.handleRenameRequest(
+                        { textDocument: { uri }, position: Position.create(1, 4), newName: 'taken' },
+                        h.documentManager
+                    ),
+                    (err: unknown) => err instanceof ResponseError &&
+                        err.code === ErrorCodes.InvalidRequest &&
+                        err.message === 'Name "taken" collides with explicit import "pkg.taken" in scope "fn:2:4:inner".'
+                )
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('retry: invalidating resolver_cache_epoch does not leak or duplicate variable and bare-reference collisions', async () => {
+            const h = await createRenameHarness()
+            try {
+                const uri = await addDemoFile(h, [
+                    'function demo(size)',
+                    '    helper();',
+                    '    function child1()',
+                    '    end',
+                    '    function child2()',
+                    '    end',
+                    '    function child3()',
+                    '    end',
+                    '    function child4()',
+                    '    end',
+                    'end',
+                    'function helper()',
+                    'end',
+                    'function other()',
+                    '    size(1); size(2);',
+                    'end'
+                ], [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 10, 3], {
+                        inputArgs: ['size'],
+                        variableDefinitions: [makeRef(0, 14, 'size')],
+                        variableReferences: [makeRef(0, 14, 'size')],
+                        functionOrUnboundReferences: [makeRef(1, 4, 'helper')],
+                        nestedScopes: [
+                            makeFn('child1', [2, 13, 2, 19], [2, 4, 3, 7], { isPublic: false }),
+                            makeFn('child2', [4, 13, 4, 19], [4, 4, 5, 7], { isPublic: false }),
+                            makeFn('child3', [6, 13, 6, 19], [6, 4, 7, 7], { isPublic: false }),
+                            makeFn('child4', [8, 13, 8, 19], [8, 4, 9, 7], { isPublic: false })
+                        ]
+                    }),
+                    makeFn('helper', [11, 9, 11, 15], [11, 0, 12, 3], { isPublic: false }),
+                    makeFn('other', [13, 9, 13, 14], [13, 0, 15, 3], {
+                        isPublic: false,
+                        functionOrUnboundReferences: [makeRef(14, 4, 'size'), makeRef(14, 13, 'size')]
+                    })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                let planCalls = 0
+                const origPlanRename = h.renameProvider.planRename.bind(h.renameProvider)
+                h.renameProvider.planRename = async (...args) => {
+                    const draft = await origPlanRename(...args)
+                    planCalls++
+                    if (planCalls === 1) {
+                        assert.ok('collisions' in draft && draft.collisions.length === 3)
+                        h.pathResolver.invalidateCache()
+                    }
+                    return draft
+                }
+
+                let attempts = 0
+                const source = buildCommittedSource(h.fileInfoIndex.getEntry(uri), canonicalFileKey(uri))
+                assert.ok(source != null)
+                const res = await h.session.plan({
+                    operation: 'rename',
+                    target: { kind: 'position', source, position: Position.create(11, 9) },
+                    newName: 'size'
+                }, h.documentManager, { onAttempt: () => { attempts++ } })
+
+                assert.strictEqual(attempts, 2)
+                assert.strictEqual(planCalls, 2)
+                assertRefused(res, 'rejected')
+                assert.ok('collisions' in res)
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'binding_conflict', bindingKind: 'variable', uri, range: Range.create(0, 14, 0, 18) },
+                    { kind: 'shadows_bare_reference', uri, range: Range.create(14, 4, 14, 8) },
+                    { kind: 'shadows_bare_reference', uri, range: Range.create(14, 13, 14, 17) }
+                ])
+                assert.strictEqual(await readDemoFile(h), before)
+
+                const fresh = await h.planRename(uri, [1, 4], 'freshName')
+                assertPlanned(fresh)
+                assert.deepStrictEqual(sortedLocalEdits(fresh, uri), [
+                    [1, 4, 10, 'freshName'],
+                    [11, 9, 15, 'freshName']
                 ])
                 assert.strictEqual(await readDemoFile(h), before)
             } finally {
