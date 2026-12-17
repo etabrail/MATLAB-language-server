@@ -11,7 +11,8 @@ import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import {
     CrossFileReferencesDependencies,
     findCrossFileReferences,
-    ReferencesWithStatusResult
+    ReferencesWithStatusResult,
+    UnresolvedCandidateInfo
 } from '../../src/indexing/CrossFileReferenceEngine'
 import { RequestType } from '../../src/indexing/SymbolSearchService'
 import { analyzeFileDynamicDispatch, verifyAddpathMutation } from '../../src/indexing/DynamicDispatchAnalyzer'
@@ -2707,5 +2708,471 @@ describe('Wave 5 Reference Soundness Passes 3-5 & Static Inheritance/Receivers',
         } finally {
             await fs.rm(tmpRoot, { recursive: true, force: true })
         }
+    })
+
+    it('v41: emits precise causeCode values on navigation candidates and returns only final-attempt evidence after a retry', async () => {
+        const assertNavigationCandidate = (
+            candidate: UnresolvedCandidateInfo,
+            expected: { uri: string, range: Range, expression: string, causeCode: string }
+        ): void => {
+            assert.deepStrictEqual(Object.keys(candidate).sort(), ['causeCode', 'expression', 'range', 'uri', 'reason'].sort())
+            assert.strictEqual(typeof candidate.reason, 'string')
+            assert.ok(candidate.reason.length > 0)
+            assert.strictEqual(candidate.uri, expected.uri)
+            assert.deepStrictEqual(candidate.range, expected.range)
+            assert.strictEqual(candidate.expression, expected.expression)
+            assert.strictEqual(candidate.causeCode, expected.causeCode)
+        }
+
+        // 1. Direct script resolution failure -> script_target_unresolved
+        const hDirect = createHarness()
+        const tDirect = hDirect.addFile(
+            'file:///repo/tDirect.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('tDirect', [0, 9, 0, 16], [0, 0, 1, 3])]
+                }
+            }),
+            'function tDirect()\nend\n'
+        )
+        hDirect.resolveMap.set('tDirect', hDirect.resolved(tDirect))
+        const directCaller = hDirect.addFile(
+            'file:///repo/directCaller.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('directCaller', [0, 9, 0, 21], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'run')]
+                    })]
+                }
+            }),
+            "function directCaller()\n    run('missingDirect.m');\nend\n"
+        )
+        const directRes = await hDirect.query(tDirect, 0, 11, false)
+        assert.strictEqual(directRes.status, 'partial')
+        assert.strictEqual(directRes.unresolvedCandidates?.length, 1)
+        assertNavigationCandidate(directRes.unresolvedCandidates![0], {
+            uri: directCaller,
+            range: r([1, 4, 1, 4 + "run('missingDirect.m')".length]),
+            expression: "run('missingDirect.m')",
+            causeCode: 'script_target_unresolved'
+        })
+
+        // 2. Nested run failure: outer literal run('outerNested.m') resolves, but its transitive script fails
+        //    -> script_effects_unverified on the resolved outer call range/expression.
+        const hNested = createHarness()
+        const tNested = hNested.addFile(
+            'file:///repo/tNested.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('tNested', [0, 9, 0, 16], [0, 0, 1, 3])]
+                }
+            }),
+            'function tNested()\nend\n'
+        )
+        hNested.resolveMap.set('tNested', hNested.resolved(tNested))
+        const outerNested = hNested.addFile(
+            'file:///repo/outerNested.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [makeRef(0, 0, 'run')],
+                    globals: [],
+                    functionScopes: []
+                }
+            }),
+            "run('missingNested.m');\n"
+        )
+        hNested.resolveMap.set('outerNested', hNested.resolved(outerNested))
+        const nestedDriver = hNested.addFile(
+            'file:///repo/nestedDriver.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('nestedDriver', [0, 9, 0, 22], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'run')]
+                    })]
+                }
+            }),
+            "function nestedDriver()\n    run('outerNested.m');\nend\n"
+        )
+        const nestedRes = await hNested.query(tNested, 0, 10, false)
+        assert.strictEqual(nestedRes.status, 'partial')
+        const outerCandidate = nestedRes.unresolvedCandidates?.find(c => c.uri === nestedDriver)
+        assert.ok(outerCandidate != null)
+        assertNavigationCandidate(outerCandidate, {
+            uri: nestedDriver,
+            range: r([1, 4, 1, 4 + "run('outerNested.m')".length]),
+            expression: "run('outerNested.m')",
+            causeCode: 'script_effects_unverified'
+        })
+        const innerCandidate = nestedRes.unresolvedCandidates?.find(c => c.uri === outerNested)
+        assert.ok(innerCandidate != null)
+        assert.strictEqual(innerCandidate.causeCode, 'script_target_unresolved')
+
+        // 3. `clear <name>` inside a resolved script -> script_effects_unverified on the outer run call
+        const hClear = createHarness()
+        const tClear = hClear.addFile(
+            'file:///repo/tClear.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('tClear', [0, 9, 0, 15], [0, 0, 1, 3])]
+                }
+            }),
+            'function tClear()\nend\n'
+        )
+        hClear.resolveMap.set('tClear', hClear.resolved(tClear))
+        const clearScript = hClear.addFile(
+            'file:///repo/clearVars.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [makeRef(0, 0, 'clear')],
+                    globals: [],
+                    functionScopes: []
+                }
+            }),
+            'clear targetVal;\n'
+        )
+        hClear.resolveMap.set('clearVars', hClear.resolved(clearScript))
+        const clearDriver = hClear.addFile(
+            'file:///repo/clearDriver.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('clearDriver', [0, 9, 0, 20], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'run')]
+                    })]
+                }
+            }),
+            "function clearDriver()\n    run('clearVars.m');\nend\n"
+        )
+        const clearRes = await hClear.query(tClear, 0, 10, false)
+        assert.strictEqual(clearRes.status, 'partial')
+        const clearCandidate = clearRes.unresolvedCandidates?.find(c => c.uri === clearDriver)
+        assert.ok(clearCandidate != null)
+        assertNavigationCandidate(clearCandidate, {
+            uri: clearDriver,
+            range: r([1, 4, 1, 4 + "run('clearVars.m')".length]),
+            expression: "run('clearVars.m')",
+            causeCode: 'script_effects_unverified'
+        })
+
+        // 4. Mutated run(p) argument after an earlier run(...) -> script_argument_uncertain
+        const hTaint = createHarness()
+        const tTaint = hTaint.addFile(
+            'file:///repo/tTaint.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('tTaint', [0, 9, 0, 15], [0, 0, 1, 3])]
+                }
+            }),
+            'function tTaint()\nend\n'
+        )
+        hTaint.resolveMap.set('tTaint', hTaint.resolved(tTaint))
+        const mutateScript = hTaint.addFile(
+            'file:///repo/mutateP.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [makeRef(0, 0, 'p')],
+                    variableReferences: [makeRef(0, 0, 'p')],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: []
+                }
+            }),
+            "p = 'other.m';\n"
+        )
+        hTaint.resolveMap.set('mutateP', hTaint.resolved(mutateScript))
+        const taintDriver = hTaint.addFile(
+            'file:///repo/taintDriver.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('taintDriver', [0, 9, 0, 21], [0, 0, 5, 3], {
+                        variableDefinitions: [makeRef(1, 4, 'p')],
+                        variableReferences: [makeRef(1, 4, 'p'), makeRef(3, 8, 'p')],
+                        functionOrUnboundReferences: [makeRef(2, 4, 'run'), makeRef(3, 4, 'run')]
+                    })]
+                }
+            }),
+            "function taintDriver()\n    p = 'mutateP.m';\n    run('mutateP.m');\n    run(p);\nend\n"
+        )
+        const taintRes = await hTaint.query(tTaint, 0, 10, false)
+        assert.strictEqual(taintRes.status, 'partial')
+        assert.strictEqual(taintRes.unresolvedCandidates?.length, 1)
+        assertNavigationCandidate(taintRes.unresolvedCandidates![0], {
+            uri: taintDriver,
+            range: r([3, 4, 3, 10]),
+            expression: 'run(p)',
+            causeCode: 'script_argument_uncertain'
+        })
+
+        // 5. Private class member scope with run(...) -> script_scope_uncertain
+        const hPriv = createHarness()
+        const privClsFolder = 'file:///repo/@PrivRun'
+        const privClsUri = hPriv.addFile(
+            `${privClsFolder}/PrivRun.m`,
+            makeCodeInfo({
+                hasClassInfo: true,
+                classDefFolder: privClsFolder,
+                classReferences: [{ name: 'PrivRun', range: [0, 9, 0, 16] }],
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'PrivRun', range: [0, 9, 0, 16] },
+                        range: [0, 0, 7, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [{ name: 'methods (Access = private)', range: [1, 4, 6, 7] }],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('secretFn', [2, 17, 2, 25], [2, 8, 5, 11], {
+                                isPublic: false,
+                                inputArgs: ['obj'],
+                                variableDefinitions: [makeRef(4, 12, 'y')],
+                                variableReferences: [makeRef(4, 12, 'y')],
+                                functionOrUnboundReferences: [makeRef(3, 12, 'run')]
+                            })
+                        ]
+                    }
+                }
+            }),
+            [
+                'classdef PrivRun',
+                '    methods (Access = private)',
+                '        function y = secretFn(obj)',
+                "            run('helperScript.m');",
+                '            y = 1;',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+        )
+        const helperScript = hPriv.addFile(
+            'file:///repo/helperScript.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: []
+                }
+            }),
+            'x = 1;\n'
+        )
+        hPriv.resolveMap.set('PrivRun', hPriv.resolved(privClsUri))
+        hPriv.resolveMap.set('helperScript', hPriv.resolved(helperScript))
+        const privRes = await hPriv.query(privClsUri, 2, 20, true)
+        assert.strictEqual(privRes.status, 'partial')
+        assert.strictEqual(privRes.symbolScope, 'class')
+        const privCandidate = privRes.unresolvedCandidates?.find(c => c.expression === "run('helperScript.m')")
+        assert.ok(privCandidate != null)
+        assertNavigationCandidate(privCandidate, {
+            uri: privClsUri,
+            range: r([3, 12, 3, 12 + "run('helperScript.m')".length]),
+            expression: "run('helperScript.m')",
+            causeCode: 'script_scope_uncertain'
+        })
+
+        // 5a. Local variable in a function invoking run(...) -> script_scope_uncertain
+        const hLocalVar = createHarness()
+        const localVarHelper = hLocalVar.addFile(
+            'file:///repo/localVarScript.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: []
+                }
+            }),
+            'x = 1;\n'
+        )
+        hLocalVar.resolveMap.set('localVarScript', hLocalVar.resolved(localVarHelper))
+        const localVarUri = hLocalVar.addFile(
+            'file:///repo/localVarHost.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('localVarHost', [0, 9, 0, 21], [0, 0, 4, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'run')],
+                        variableDefinitions: [makeRef(2, 4, 'localVal')],
+                        variableReferences: [makeRef(3, 9, 'localVal')]
+                    })]
+                }
+            }),
+            "function localVarHost()\n    run('localVarScript.m');\n    localVal = 1;\n    disp(localVal);\nend\n"
+        )
+        const localVarRes = await hLocalVar.query(localVarUri, 2, 5, true)
+        assert.strictEqual(localVarRes.status, 'partial')
+        assert.strictEqual(localVarRes.symbolScope, 'file')
+        assert.ok(localVarRes.unresolvedCandidates?.length)
+        for (const candidate of localVarRes.unresolvedCandidates!) {
+            assertNavigationCandidate(candidate, {
+                uri: localVarUri,
+                range: r([1, 4, 1, 4 + "run('localVarScript.m')".length]),
+                expression: "run('localVarScript.m')",
+                causeCode: 'script_scope_uncertain'
+            })
+        }
+
+        // 5b. File-local helper in a file invoking run(...) -> script_scope_uncertain
+        const hLocalHelper = createHarness()
+        const localHelperScript = hLocalHelper.addFile(
+            'file:///repo/localHelperScript.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: []
+                }
+            }),
+            'x = 1;\n'
+        )
+        hLocalHelper.resolveMap.set('localHelperScript', hLocalHelper.resolved(localHelperScript))
+        const localHelperUri = hLocalHelper.addFile(
+            'file:///repo/localHelperHost.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('localHelperHost', [0, 9, 0, 24], [0, 0, 2, 3], {
+                            functionOrUnboundReferences: [makeRef(1, 4, 'run')]
+                        }),
+                        makeFn('localHelper', [3, 9, 3, 20], [3, 0, 5, 3], { isPublic: false })
+                    ]
+                }
+            }),
+            "function localHelperHost()\n    run('localHelperScript.m');\nend\nfunction localHelper()\n    disp('hi');\nend\n"
+        )
+        const localHelperRes = await hLocalHelper.query(localHelperUri, 3, 11, false)
+        assert.strictEqual(localHelperRes.status, 'partial')
+        assert.strictEqual(localHelperRes.symbolScope, 'file')
+        assert.ok(localHelperRes.unresolvedCandidates?.length)
+        for (const candidate of localHelperRes.unresolvedCandidates!) {
+            assertNavigationCandidate(candidate, {
+                uri: localHelperUri,
+                range: r([1, 4, 1, 4 + "run('localHelperScript.m')".length]),
+                expression: "run('localHelperScript.m')",
+                causeCode: 'script_scope_uncertain'
+            })
+        }
+
+        // 6. Retry after a mid-scan mutation returns ONLY the final attempt's candidate evidence
+        const hRetry = createHarness()
+        const tRetry = hRetry.addFile(
+            'file:///repo/tRetry.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('tRetry', [0, 9, 0, 15], [0, 0, 1, 3])]
+                }
+            }),
+            'function tRetry()\nend\n'
+        )
+        hRetry.resolveMap.set('tRetry', hRetry.resolved(tRetry))
+        const retryCaller = hRetry.addFile(
+            'file:///repo/retryCaller.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('retryCaller', [0, 9, 0, 20], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'run')]
+                    })]
+                }
+            }),
+            "function retryCaller()\n    run('staleMissing.m');\nend\n"
+        )
+        const originalResolve = hRetry.deps.pathResolver.resolvePathDetailed.bind(hRetry.deps.pathResolver)
+        let mutatedDuringScan = false
+        sinon.stub(hRetry.deps.pathResolver, 'resolvePathDetailed').callsFake(
+            async (identifier: string, callerUri: string, scopeKey: string): Promise<PathResolutionResult> => {
+                if (identifier === 'staleMissing' && !mutatedDuringScan) {
+                    mutatedDuringScan = true
+                    hRetry.addFile(
+                        'file:///repo/retryCaller.m',
+                        makeCodeInfo({
+                            globalScope: {
+                                variableDefinitions: [],
+                                variableReferences: [],
+                                functionOrUnboundReferences: [],
+                                globals: [],
+                                functionScopes: [makeFn('retryCaller', [0, 9, 0, 20], [0, 0, 2, 3], {
+                                    functionOrUnboundReferences: [makeRef(1, 4, 'run')]
+                                })]
+                            }
+                        }),
+                        "function retryCaller()\n    run('freshMissing.m');\nend\n"
+                    )
+                }
+                return await originalResolve(identifier, callerUri, scopeKey)
+            }
+        )
+        const retryRes = await hRetry.query(tRetry, 0, 10, false)
+        assert.strictEqual(mutatedDuringScan, true, 'Expected attempt 1 to be invalidated by a mid-scan mutation')
+        assert.strictEqual(retryRes.status, 'partial')
+        assert.ok(!(retryRes.unresolvedCandidates ?? []).some(c => c.expression.includes('staleMissing')))
+        assert.deepStrictEqual(retryRes.unresolvedCandidates?.map(c => c.expression), ["run('freshMissing.m')"])
+        assertNavigationCandidate(retryRes.unresolvedCandidates![0], {
+            uri: retryCaller,
+            range: r([1, 4, 1, 4 + "run('freshMissing.m')".length]),
+            expression: "run('freshMissing.m')",
+            causeCode: 'script_target_unresolved'
+        })
     })
 })

@@ -27,7 +27,6 @@ import FileInfoIndex, {
 import {
     CrossFileReferencesDependencies,
     findOpenDocumentByUri,
-    referenceCandidateDiagnostic,
     runSingleCrossFileReferencesAttempt
 } from './CrossFileReferenceEngine'
 import {
@@ -1298,7 +1297,7 @@ export default class MatlabNavigationSession {
             files: builder.buildReferenceFiles(sitesByKey),
             failedFiles,
             skippedFiles,
-            unresolvedCandidates: (coverage.unresolvedCandidates ?? []).map(referenceCandidateDiagnostic)
+            unresolvedCandidates: coverage.unresolvedCandidates ?? []
         }
     }
 

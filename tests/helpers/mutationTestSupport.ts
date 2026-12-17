@@ -31,7 +31,8 @@ export function assertRefused (
     assert.ok(Array.isArray(result.skippedFiles))
     assert.ok(Array.isArray(result.unresolvedCandidates))
     for (const candidate of result.unresolvedCandidates) {
-        assert.deepStrictEqual(Object.keys(candidate).sort(), ['cause', 'expression', 'range', 'uri'])
+        assert.deepStrictEqual(Object.keys(candidate).sort(), ['causeCode', 'expression', 'range', 'uri'])
+        assert.strictEqual('reason' in candidate, false)
     }
     assert.ok(Array.isArray('blockingReferences' in result ? result.blockingReferences : result.collisions))
 }

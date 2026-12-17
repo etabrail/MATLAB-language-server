@@ -12,6 +12,7 @@ import {
     ErrorCodes,
     LSPErrorCodes,
     Position,
+    Range,
     ResponseError,
     TextDocumentEdit,
     TextDocuments
@@ -722,9 +723,93 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             assertRefused(result, 'unsupported')
             assert.strictEqual(result.reasonCode, 'variable_delete')
             assert.strictEqual(result.scan, 'partial')
-            assert.deepStrictEqual(result.unresolvedCandidates.map(candidate => candidate.cause), ['dynamic_dispatch'])
+            assert.deepStrictEqual(result.unresolvedCandidates.map(candidate => candidate.causeCode), ['dynamic_dispatch'])
+            assert.deepStrictEqual(result.unresolvedCandidates, [{
+                uri,
+                range: Range.create(3, 4, 3, 4 + "eval('disp(value)')".length),
+                expression: "eval('disp(value)')",
+                causeCode: 'dynamic_dispatch'
+            }])
+            for (const candidate of result.unresolvedCandidates) {
+                assert.deepStrictEqual(Object.keys(candidate).sort(), ['causeCode', 'expression', 'range', 'uri'])
+                assert.strictEqual('reason' in candidate, false)
+            }
             assert.deepStrictEqual(result.blockingReferences.map(loc => loc.range.start.line), [2])
             assert.deepStrictEqual(result.unresolvedCandidates.map(candidate => candidate.range.start.line), [3])
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('reports script_variable_conflict without reason when a run(...) script injects the deleted function name', async () => {
+        const h = await createDiskHarness()
+        try {
+            const targetUri = await h.addDiskFile(
+                'conflictTarget.m',
+                'function conflictTarget()\nend\n',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('conflictTarget', [0, 9, 0, 23], [0, 0, 1, 3])]
+                    }
+                })
+            )
+            const scriptUri = await h.addDiskFile(
+                'injectConflict.m',
+                'conflictTarget = 1;\n',
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [makeRef(0, 0, 'conflictTarget')],
+                        variableReferences: [makeRef(0, 0, 'conflictTarget')],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: []
+                    }
+                })
+            )
+            const callerUri = await h.addDiskFile(
+                'runConflictCaller.m',
+                "function runConflictCaller()\n    run('injectConflict.m');\nend\n",
+                makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [makeFn('runConflictCaller', [0, 9, 0, 26], [0, 0, 2, 3], {
+                            functionOrUnboundReferences: [makeRef(1, 4, 'run')]
+                        })]
+                    }
+                })
+            )
+            h.resolveMap.set('conflictTarget', {
+                status: 'resolved',
+                uri: targetUri,
+                canonicalKey: canonicalFileKey(targetUri),
+                fsPath: path.join(h.rootDir, 'conflictTarget.m')
+            })
+            h.resolveMap.set('injectConflict', {
+                status: 'resolved',
+                uri: scriptUri,
+                canonicalKey: canonicalFileKey(scriptUri),
+                fsPath: path.join(h.rootDir, 'injectConflict.m')
+            })
+            await h.openDoc(targetUri)
+            const result = await h.planSafeDelete(targetUri, [0, 12])
+            assertRefused(result, 'partial')
+            assert.deepStrictEqual(result.unresolvedCandidates, [{
+                uri: callerUri,
+                range: Range.create(1, 4, 1, 4 + "run('injectConflict.m')".length),
+                expression: "run('injectConflict.m')",
+                causeCode: 'script_variable_conflict'
+            }])
+            for (const candidate of result.unresolvedCandidates) {
+                assert.deepStrictEqual(Object.keys(candidate).sort(), ['causeCode', 'expression', 'range', 'uri'])
+                assert.strictEqual('reason' in candidate, false)
+            }
         } finally {
             await h.cleanup()
         }

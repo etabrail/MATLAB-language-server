@@ -37,7 +37,7 @@ interface MutationRefusal {
     readonly scan: ScanStatus
     readonly failedFiles: readonly string[]
     readonly skippedFiles: readonly string[]
-    readonly unresolvedCandidates: ReadonlyArray<Pick<Refusal['unresolvedCandidates'][number], 'uri' | 'range' | 'expression' | 'cause'>>
+    readonly unresolvedCandidates: ReadonlyArray<Pick<Refusal['unresolvedCandidates'][number], 'uri' | 'range' | 'expression' | 'causeCode'>>
 }
 
 export interface RenameRefusal extends MutationRefusal {
@@ -74,8 +74,8 @@ function encodeRefusal (
         scan,
         failedFiles: failure.failedFiles,
         skippedFiles: failure.skippedFiles,
-        unresolvedCandidates: failure.unresolvedCandidates.map(({ uri, range, expression, cause }) =>
-            ({ uri, range, expression, cause }))
+        unresolvedCandidates: failure.unresolvedCandidates.map(({ uri, range, expression, causeCode }) =>
+            ({ uri, range, expression, causeCode }))
     }
     if ('blockingReferences' in failure) {
         return { ...result, blockingReferences: failure.blockingReferences.map(({ uri, range }) => ({ uri, range })) }

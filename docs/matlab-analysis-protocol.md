@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v40
+# MATLAB Analysis Protocol v41
 
 ## Overview
 
@@ -7,16 +7,14 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 ```json
 {
   "experimental": {
-    "matlabAnalysisProtocol": {
-      "version": 40
-    }
+    "matlabAnalysisProtocol": { "version": 41 }
   }
 }
 ```
 
 Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
-Install both repositories as a matched v40 pair. Both sides reject v39. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v41 pair. Both sides reject v40. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -497,7 +495,7 @@ Return all applicable arrays, even when empty. Each record has only the fields s
 | Array | Required for | Contents |
 | --- | --- | --- |
 | `failedFiles`, `skippedFiles` | Both operations | Absolute file URIs for files that failed to index or exceeded the analysis size limit, respectively. |
-| `unresolvedCandidates` | Both operations | Each record has `uri`, `range`, `expression` and `cause`. The cause is `conditional_import`, `dynamic_dispatch`, `inheritance`, `unverified_reference`, `ambiguous_reference` or `script_execution`. |
+| `unresolvedCandidates` | Both operations | On `referencesWithStatus`, each record has exact keys `uri`, `range`, `expression`, `causeCode` and `reason`; on `planMutation` refusals, exact keys `uri`, `range`, `expression` and `causeCode`. `causeCode` is one of `conditional_import`, `dynamic_dispatch`, `inheritance`, `unverified_reference`, `ambiguous_reference`, `script_argument_uncertain`, `script_target_unresolved`, `script_effects_unverified`, `script_variable_conflict`, `caller_variable_conflict` or `script_scope_uncertain`. |
 | `collisions` | Rename only | Each record has `kind` and `uri`. The closed set of kinds is [RenameCollisionKind](../src/refactoring/MatlabRenameValidator.ts). The optional `range` belongs to `uri`. Use `relatedUri` for a second file when identified. Require `expression` for `string_dispatch_reference` and `run_script_reference` and omit it for every other kind. |
 | `blockingReferences` | Safe delete only | Each location has `uri` and `range`. Exclude declarations and self-references inside property accessors removed with the property. |
 
@@ -540,7 +538,7 @@ A stale result stops the transaction before any write. A synchronization failure
 
 Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in both `tests/fixtures/matlab-source-revision.json` and `tests/fixtures/matlab-navigation.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 176 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
+The gate requires all 184 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
 
 | Cases | Checks |
 | ---: | --- |
@@ -574,5 +572,13 @@ The gate requires all 176 cases to pass with zero skips. Each struct shape scena
 | 174 | Visible receiver alternatives preserve both qualified candidates and zero drops |
 | 175 | Mixed receiver visibility retains one candidate and reports one hidden candidate per lookup/site |
 | 176 | Fully hidden receiver alternatives retain ambiguity and report two hidden candidates per lookup/site |
+| 177 | Resolved script variable conflict preserves `script_variable_conflict` and its exact editor explanation across reference search, rename, and safe delete |
+| 178 | Caller variable conflict preserves `caller_variable_conflict` across all three operations |
+| 179 | Unresolved script target preserves `script_target_unresolved` and one delete blocker |
+| 180 | Unverified script effects preserve `script_effects_unverified` and one delete blocker |
+| 181 | Script-mutated `run` argument preserves `script_argument_uncertain` and one delete blocker |
+| 182 | Script executing in local helper scope preserves `script_scope_uncertain` |
+| 183 | Ignored script caller preserves partial coverage and `script_variable_conflict` on the wire while showing only the hidden count |
+| 184 | Unrelated script variable produces complete coverage, a rename plan, and a safe-delete blocker without candidates |
 
 Release or roll back the two builds together.
