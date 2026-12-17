@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v39
+# MATLAB Analysis Protocol v40
 
 ## Overview
 
@@ -8,7 +8,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 39
+      "version": 40
     }
   }
 }
@@ -16,7 +16,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 
 Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
-Install both repositories as a matched v39 pair. Both sides reject v38. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v40 pair. Both sides reject v39. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -391,7 +391,7 @@ The response also requires `files` and `unresolvedCandidates`. The target and sc
 
 Each element of `files` has exactly three fields: `revision`, `entities`, and `sites`. `revision` is the open or closed source record described above. `entities` holds the target or resolved owners in that file. `sites` is an array of references in that revision. Include one group per canonical file, ordered by indexed URI. Include the target entity's file even when declaration filtering leaves `sites` empty. Each other group must contain at least one site and may have empty `entities` when all of its sites have unresolved owners. Files mentioned only in diagnostics do not get a group.
 
-A site has exactly `range`, `source`, `isDeclaration` and `owner`. It inherits its URI from `revision`. The range uses UTF-16 coordinates. The `source` field identifies the match type, such as `identifier` or `import`. The `isDeclaration` field is a boolean. Order sites by start position, end position and match type.
+A site has exactly `range`, `role` and `owner`. It inherits its URI from `revision`. The range uses UTF-16 coordinates. `role` is one of `declaration`, `identifier`, `import`, `metaclass`, `string_dispatch` or `run_script`. Each confirmed physical `(canonical file, range)` occurrence is classified once per attempt: target declaration ranges take `declaration`, verified physical constructs (`import`, `metaclass`, `string_dispatch`, `run_script`) take precedence over generic `identifier` evidence regardless of discovery order, and ranges are unique within each file group. `includeDeclaration` and `includeImports` filter finalized roles before caller files are pinned or owners resolved; standard LSP references, rename and safe delete project from the same per-attempt collection. Order sites by start position, end position and `role`.
 
 - A resolved owner has the form `{ kind: "entity", entityId }`. The entity must be in the same file group's `entities`. The groups contain exactly the target and resolved owners, with one record per ID.
 - An unresolved owner has the form `{ kind: "unresolved", reason }`. Keep the site. Serena derives partial coverage from it. The reason must be nonempty.

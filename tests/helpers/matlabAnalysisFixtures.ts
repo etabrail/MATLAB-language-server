@@ -47,6 +47,18 @@ interface MatlabFixtures {
                 callerAfter: Script
                 helperV1: Script
             }
+            recursive_and_imports: {
+                pkgTarget: Script & {
+                    package: string
+                    declarationRange: [number, number, number, number]
+                    selectionRange: [number, number, number, number]
+                    recursiveCallRange: [number, number, number, number]
+                }
+                usesPkg: Script & {
+                    importRange: [number, number, number, number]
+                    callRange: [number, number, number, number]
+                }
+            }
         }
     }
 }

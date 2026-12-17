@@ -27,6 +27,12 @@ import FileInfoIndex, {
     TrackedFileInfoView
 } from './FileInfoIndex'
 import DocumentIndexer from './DocumentIndexer'
+import {
+    RecordedReferenceOccurrence,
+    ReferenceOccurrenceCollector,
+    ReferenceOccurrences,
+    referenceLocationKey
+} from './ReferenceOccurrences'
 import WorkspaceIndexer, { WorkspaceIndexState } from './WorkspaceIndexer'
 import Indexer from './Indexer'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
@@ -119,12 +125,6 @@ export interface ReferencesWithStatusResult {
     readonly symbolScope: ReferenceSymbolScope
 }
 
-interface ReferenceAnalysisResult extends ReferencesWithStatusResult {
-    readonly unresolvedCandidates?: UnresolvedCandidateInfo[]
-    readonly status: 'complete' | 'partial'
-    readonly discoveryError?: string
-}
-
 export interface CrossFileReferencesDependencies {
     readonly fileInfoIndex: FileInfoIndex
     readonly documentManager: TextDocuments<TextDocument>
@@ -146,31 +146,23 @@ export interface CrossFileReferencesDependencies {
 }
 
 export interface SingleReferenceAttemptOptions {
-    readonly includeDeclaration: boolean
     readonly includeContentHashes: boolean
     /** A settled workspace captured after flushing open documents in this attempt. */
     readonly preparedWorkspace?: WorkspaceIndexState
 }
 
-export type ReferenceMatchSource = 'identifier' | 'import' | 'metaclass' | 'string_dispatch' | 'run_script'
-
-export interface NonIdentifierReferenceMatch {
-    readonly location: Location
-    readonly source: 'string_dispatch' | 'run_script'
-    readonly expression: string
-}
-
-export interface MatchedReferenceSiteMetadata {
-    readonly location: Location
-    readonly source: ReferenceMatchSource
-    readonly scopeKey: string
-    readonly rawExpression: string
+export interface ReferenceCoverage {
+    readonly status: 'complete' | 'partial'
+    readonly symbolScope: ReferenceSymbolScope
+    readonly failedFiles?: readonly string[]
+    readonly skippedFiles?: readonly string[]
+    readonly unresolvedCandidates?: readonly UnresolvedCandidateInfo[]
+    readonly discoveryError?: string
 }
 
 interface ReferenceFindings {
-    readonly result: ReferenceAnalysisResult
-    readonly nonIdentifierMatches?: readonly NonIdentifierReferenceMatch[]
-    readonly matchedSites?: readonly MatchedReferenceSiteMetadata[]
+    readonly occurrences: ReferenceOccurrenceCollector
+    readonly coverage: ReferenceCoverage
 }
 
 export type SelectedDeclarationKind =
@@ -366,15 +358,11 @@ function functionScopeHasShadowingDeclaration (
         (checkForGlobals && scope.globals.has(firstComponentName))
 }
 
-function getLocationDedupKey (loc: Location): string {
-    return `${canonicalFileKey(loc.uri)}|${loc.range.start.line}:${loc.range.start.character}-${loc.range.end.line}:${loc.range.end.character}`
-}
-
 function deduplicateAndSortLocations (locations: readonly Location[]): Location[] {
     const seen = new Map<string, Location>()
     for (const loc of locations) {
         const canonicalLoc = Location.create(toCanonicalFileUri(loc.uri), loc.range)
-        const key = getLocationDedupKey(canonicalLoc)
+        const key = referenceLocationKey(canonicalLoc)
         if (!seen.has(key)) {
             seen.set(key, canonicalLoc)
         }
@@ -407,8 +395,8 @@ function filterDeclarationsIfExcluded (
     if (includeDeclaration || declarations.length === 0) {
         return deduped
     }
-    const excluded = new Set(declarations.map(getLocationDedupKey))
-    return deduped.filter(loc => !excluded.has(getLocationDedupKey(loc)))
+    const excluded = new Set(declarations.map(referenceLocationKey))
+    return deduped.filter(loc => !excluded.has(referenceLocationKey(loc)))
 }
 
 /**
@@ -2286,11 +2274,9 @@ async function resolveExternalUsageToTarget (
 // ============================================================================
 
 interface ScanResult {
-    readonly matchedLocations: Location[]
+    readonly occurrences: ReferenceOccurrenceCollector
     readonly unresolvedCandidates: UnresolvedCandidateInfo[]
     readonly extraFailedFiles: string[]
-    readonly nonIdentifierMatches: NonIdentifierReferenceMatch[]
-    readonly matchedSites: MatchedReferenceSiteMetadata[]
 }
 
 function isLocallyShadowedBareName (
@@ -2419,7 +2405,7 @@ interface CandidateToVerify {
     readonly directSameFileMatch: boolean
     readonly includeMatchWhenAmbiguous: boolean
     readonly ambiguousReason?: string
-    readonly matchSource?: ReferenceMatchSource
+    readonly matchSource?: RecordedReferenceOccurrence['role']
 }
 
 /**
@@ -5034,12 +5020,10 @@ async function verifyAndScanEntries (
     skippedKeys: ReadonlySet<string>,
     staticInheritance?: StaticInheritanceContext
 ): Promise<ScanResult> {
-    const matchedLocations: Location[] = []
+    const occurrences = new ReferenceOccurrenceCollector()
     const unresolvedCandidates: UnresolvedCandidateInfo[] = []
     const extraFailedFiles: string[] = []
     const allCandidates: CandidateToVerify[] = []
-    const nonIdentifierMatches: NonIdentifierReferenceMatch[] = []
-    const matchedSites: MatchedReferenceSiteMetadata[] = []
 
     if (staticInheritance != null) {
         unresolvedCandidates.push(...staticInheritance.hierarchyIssues)
@@ -5503,18 +5487,10 @@ async function verifyAndScanEntries (
                 ? target.canonicalClassDefKey
                 : target.canonicalDefKey
             if (resolved.scriptKey === targetDefKey) {
-                const runLoc = Location.create(fileUri, runCall.argRange)
-                matchedLocations.push(runLoc)
-                nonIdentifierMatches.push({
-                    location: runLoc,
-                    source: 'run_script',
+                occurrences.record({
+                    location: Location.create(fileUri, runCall.argRange),
+                    role: 'run_script',
                     expression: runCall.expression
-                })
-                matchedSites.push({
-                    location: runLoc,
-                    source: 'run_script',
-                    scopeKey: runCall.scopeKey,
-                    rawExpression: runCall.expression
                 })
             }
 
@@ -5700,22 +5676,13 @@ async function verifyAndScanEntries (
     }
 
     const recordMatchedCandidate = (candidate: CandidateToVerify): void => {
-        const loc = Location.create(candidate.uri, candidate.range)
-        const source: ReferenceMatchSource = candidate.matchSource ?? 'identifier'
-        matchedLocations.push(loc)
-        matchedSites.push({
-            location: loc,
-            source,
-            scopeKey: candidate.scopeKey,
-            rawExpression: candidate.rawExpression
-        })
-        if (source === 'string_dispatch' || source === 'run_script') {
-            nonIdentifierMatches.push({
-                location: loc,
-                source,
-                expression: candidate.rawExpression
-            })
-        }
+        const location = Location.create(candidate.uri, candidate.range)
+        const role = candidate.matchSource ?? 'identifier'
+        occurrences.record(
+            role === 'string_dispatch' || role === 'run_script'
+                ? { location, role, expression: candidate.rawExpression }
+                : { location, role }
+        )
     }
 
     for (const candidate of allCandidates) {
@@ -5788,7 +5755,7 @@ async function verifyAndScanEntries (
         }
     }
 
-    return { matchedLocations, unresolvedCandidates, extraFailedFiles, nonIdentifierMatches, matchedSites }
+    return { occurrences, unresolvedCandidates, extraFailedFiles }
 }
 
 // ============================================================================
@@ -5796,16 +5763,14 @@ async function verifyAndScanEntries (
 // ============================================================================
 
 function analyzedReferences (
-    locations: Location[],
     symbolScope: ReferenceSymbolScope,
     failedFiles: string[],
     skippedFiles: string[],
     unresolvedCandidates: UnresolvedCandidateInfo[],
     discoveryError?: string
-): ReferenceAnalysisResult {
+): ReferenceCoverage {
     const partial = discoveryError != null || failedFiles.length > 0 || skippedFiles.length > 0 || unresolvedCandidates.length > 0
     return {
-        locations,
         symbolScope,
         status: partial ? 'partial' : 'complete',
         ...(discoveryError != null ? { discoveryError } : {}),
@@ -5816,8 +5781,8 @@ function analyzedReferences (
 }
 
 /** Format the reason for standard editor diagnostics and mutation refusals. */
-export function partialReferenceReason (result: ReferenceAnalysisResult): string {
-    const { failedFiles = [], skippedFiles = [], unresolvedCandidates = [], discoveryError } = result
+export function partialReferenceReason (coverage: ReferenceCoverage): string {
+    const { failedFiles = [], skippedFiles = [], unresolvedCandidates = [], discoveryError } = coverage
     const parts: string[] = []
     if (failedFiles.length > 0) {
         parts.push(`${failedFiles.length} file(s) failed to index`)
@@ -5841,17 +5806,16 @@ function collectLocalFileDynamicDispatch (
     position: Position,
     target: Extract<TargetDescriptor, { kind: 'local_file' }>,
     deps: CrossFileReferencesDependencies,
+    occurrences: ReferenceOccurrenceCollector,
     workspaceKeysToCheckCaller?: ReadonlySet<string>
-): { extraLocations: Location[], extraUnresolved: UnresolvedCandidateInfo[], nonIdentifierMatches: NonIdentifierReferenceMatch[] } {
-    const extraLocations: Location[] = []
+): { extraUnresolved: UnresolvedCandidateInfo[] } {
     const extraUnresolved: UnresolvedCandidateInfo[] = []
-    const nonIdentifierMatches: NonIdentifierReferenceMatch[] = []
     const entry = deps.trackedView != null
         ? deps.trackedView.getEntry(canonicalUri)
         : deps.fileInfoIndex.getEntry(canonicalUri)
     const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
     if (entry == null || codeInfo == null) {
-        return { extraLocations, extraUnresolved, nonIdentifierMatches }
+        return { extraUnresolved }
     }
 
     const sourceIndex = SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
@@ -5970,11 +5934,9 @@ function collectLocalFileDynamicDispatch (
             } else {
                 for (const litTarget of call.literalTargets) {
                     if (litTarget.components.length === 1 && litTarget.components[0].name === target.symbolName) {
-                        const loc = Location.create(entry.uri, litTarget.components[0].range)
-                        extraLocations.push(loc)
-                        nonIdentifierMatches.push({
-                            location: loc,
-                            source: 'string_dispatch',
+                        occurrences.record({
+                            location: Location.create(entry.uri, litTarget.components[0].range),
+                            role: 'string_dispatch',
                             expression: call.expression
                         })
                     }
@@ -6019,18 +5981,17 @@ function collectLocalFileDynamicDispatch (
         }
     }
 
-    return { extraLocations, extraUnresolved, nonIdentifierMatches }
+    return { extraUnresolved }
 }
 
 function collectLocalClassDynamicDispatch (
     classFileKeys: ReadonlySet<string>,
     memberName: string,
     memberKind: 'method' | 'property',
-    deps: CrossFileReferencesDependencies
-): { extraLocations: Location[], extraUnresolved: UnresolvedCandidateInfo[], nonIdentifierMatches: NonIdentifierReferenceMatch[] } {
-    const extraLocations: Location[] = []
+    deps: CrossFileReferencesDependencies,
+    occurrences: ReferenceOccurrenceCollector
+): { extraUnresolved: UnresolvedCandidateInfo[] } {
     const extraUnresolved: UnresolvedCandidateInfo[] = []
-    const nonIdentifierMatches: NonIdentifierReferenceMatch[] = []
 
     const inheritNestedImports = deps.inheritNestedImports !== false
     for (const key of classFileKeys) {
@@ -6080,11 +6041,9 @@ function collectLocalClassDynamicDispatch (
                 } else {
                     for (const litTarget of call.literalTargets) {
                         if (litTarget.components.length === 1 && litTarget.components[0].name === memberName) {
-                            const loc = Location.create(entry.uri, litTarget.components[0].range)
-                            extraLocations.push(loc)
-                            nonIdentifierMatches.push({
-                                location: loc,
-                                source: 'string_dispatch',
+                            occurrences.record({
+                                location: Location.create(entry.uri, litTarget.components[0].range),
+                                role: 'string_dispatch',
                                 expression: call.expression
                             })
                         }
@@ -6094,7 +6053,7 @@ function collectLocalClassDynamicDispatch (
         }
     }
 
-    return { extraLocations, extraUnresolved, nonIdentifierMatches }
+    return { extraUnresolved }
 }
 
 interface LocalCallerWorkspaceCoverage {
@@ -6105,32 +6064,32 @@ interface LocalCallerWorkspaceCoverage {
 
 function analyzeLocalReferences (
     target: Extract<TargetDescriptor, { kind: 'local_file' | 'local_class' }>,
-    includeDeclaration: boolean,
     canonicalUri: string,
     position: Position,
     deps: CrossFileReferencesDependencies,
     workspaceKeysToCheckCaller?: ReadonlySet<string>,
     callerWorkspaceCoverage?: LocalCallerWorkspaceCoverage
 ): ReferenceFindings {
+    const occurrences = new ReferenceOccurrenceCollector()
+    for (const location of target.localLocations) {
+        occurrences.record({ location, role: 'identifier' })
+    }
     const dynamic = target.kind === 'local_file'
-        ? collectLocalFileDynamicDispatch(canonicalUri, position, target, deps, workspaceKeysToCheckCaller)
+        ? collectLocalFileDynamicDispatch(canonicalUri, position, target, deps, occurrences, workspaceKeysToCheckCaller)
         : collectLocalClassDynamicDispatch(
             new Set([target.canonicalClassDefKey, ...deps.fileInfoIndex.getClassContributionKeys(target.canonicalClassDefKey)]),
-            target.memberName, target.memberKind, deps
+            target.memberName, target.memberKind, deps, occurrences
         )
-    const locations = filterDeclarationsIfExcluded(
-        [...target.localLocations, ...dynamic.extraLocations], target.localDeclarations, includeDeclaration
-    )
     const unresolved = target.kind === 'local_file' ? target.unresolvedLocalCandidates ?? [] : []
     return {
-        result: analyzedReferences(
-            locations, target.symbolScope,
+        occurrences,
+        coverage: analyzedReferences(
+            target.symbolScope,
             [...(callerWorkspaceCoverage?.failedFiles ?? [])],
             [...(callerWorkspaceCoverage?.skippedFiles ?? [])],
             [...unresolved, ...dynamic.extraUnresolved],
             callerWorkspaceCoverage?.discoveryError
-        ),
-        nonIdentifierMatches: dynamic.nonIdentifierMatches.length > 0 ? dynamic.nonIdentifierMatches : undefined
+        )
     }
 }
 
@@ -6359,7 +6318,6 @@ function collectUnresolvedPrivateHelperCandidates (
 
 function analyzeClassFolderReferences (
     target: Extract<TargetDescriptor, { kind: 'local_class' }>,
-    includeDeclaration: boolean,
     deps: CrossFileReferencesDependencies,
     wsState: WorkspaceIndexState
 ): ReferenceFindings {
@@ -6390,12 +6348,11 @@ function analyzeClassFolderReferences (
         ...diag.validDirectMemberKeys,
         ...diag.validPrivateHelperKeys
     ])
-    const dyn = collectLocalClassDynamicDispatch(classFileKeys, target.memberName, target.memberKind, deps)
-    const locations = filterDeclarationsIfExcluded(
-        [...target.localLocations, ...dyn.extraLocations],
-        target.localDeclarations,
-        includeDeclaration
-    )
+    const occurrences = new ReferenceOccurrenceCollector()
+    for (const location of target.localLocations) {
+        occurrences.record({ location, role: 'identifier' })
+    }
+    const dyn = collectLocalClassDynamicDispatch(classFileKeys, target.memberName, target.memberKind, deps, occurrences)
     const unresolvedCandidates = [
         ...collectUnresolvedPrivateHelperCandidates(
             diag.validPrivateHelperKeys,
@@ -6409,14 +6366,13 @@ function analyzeClassFolderReferences (
         ...dyn.extraUnresolved
     ]
     return {
-        result: analyzedReferences(locations, 'class', diag.failedFiles, diag.skippedFiles, unresolvedCandidates, discoveryError),
-        nonIdentifierMatches: dyn.nonIdentifierMatches.length > 0 ? dyn.nonIdentifierMatches : undefined
+        occurrences,
+        coverage: analyzedReferences('class', diag.failedFiles, diag.skippedFiles, unresolvedCandidates, discoveryError)
     }
 }
 
 async function analyzePrivateStaticMethodReferences (
     target: Extract<TargetDescriptor, { kind: 'private_static_method' }>,
-    includeDeclaration: boolean,
     deps: CrossFileReferencesDependencies,
     wsState: WorkspaceIndexState
 ): Promise<ReferenceFindings> {
@@ -6457,18 +6413,11 @@ async function analyzePrivateStaticMethodReferences (
         deps.trackedView
     )
     const scan = await verifyAndScanEntries(keysToScan, target, deps, skippedKeySet, privateStaticContext)
-
-    const combined = includeDeclaration
-        ? [...target.declarations, ...scan.matchedLocations]
-        : scan.matchedLocations
-    const locations = filterDeclarationsIfExcluded(combined, target.declarations, includeDeclaration)
-
     const failedFiles = Array.from(new Set([...diag.failedFiles, ...scan.extraFailedFiles])).sort()
     const skippedFiles = [...diag.skippedFiles].sort()
     return {
-        result: analyzedReferences(locations, 'class', failedFiles, skippedFiles, scan.unresolvedCandidates, discoveryError),
-        nonIdentifierMatches: scan.nonIdentifierMatches.length > 0 ? scan.nonIdentifierMatches : undefined,
-        matchedSites: scan.matchedSites.length > 0 ? scan.matchedSites : undefined
+        occurrences: scan.occurrences,
+        coverage: analyzedReferences('class', failedFiles, skippedFiles, scan.unresolvedCandidates, discoveryError)
     }
 }
 
@@ -6523,14 +6472,15 @@ export async function resolveTargetDescriptor (
 
 type AnalyzedTarget = Exclude<TargetDescriptor, { kind: 'none' | 'unsupported' }>
 
-export interface AnalyzedReferenceAttempt extends ReferenceFindings {
+export interface AnalyzedReferenceAttempt {
     readonly kind: 'analyzed'
     readonly target: AnalyzedTarget
     readonly snapshot: WorkspaceAnalysisSnapshot
+    readonly occurrences: ReferenceOccurrences
+    readonly coverage: ReferenceCoverage
     readonly effectiveEligibleKeys?: ReadonlySet<string>
     readonly hierarchy?: ClassHierarchyIndex
     readonly targetDeclarations: readonly Location[]
-    readonly allMatchedSites: readonly MatchedReferenceSiteMetadata[]
 }
 
 export type SingleReferenceAttemptOutcome =
@@ -6545,84 +6495,12 @@ export type SingleReferenceAttemptOutcome =
     }
     | AnalyzedReferenceAttempt
 
-function buildMatchedSites (
-    findings: ReferenceFindings,
-    targetDeclarations: readonly Location[],
-    includeDeclaration: boolean
-): MatchedReferenceSiteMetadata[] {
-    const excluded = new Set(includeDeclaration ? [] : targetDeclarations.map(getLocationDedupKey))
-    const sites: MatchedReferenceSiteMetadata[] = []
-    const seen = new Set<string>()
-    const taggedLocations = new Set<string>()
-
-    const addSite = (site: MatchedReferenceSiteMetadata): void => {
-        const locationKey = getLocationDedupKey(site.location)
-        if (excluded.has(locationKey)) {
-            return
-        }
-        const key = locationKey + '|' + site.source
-        if (!seen.has(key)) {
-            seen.add(key)
-            taggedLocations.add(locationKey)
-            const canonicalUri = toCanonicalFileUri(site.location.uri)
-            sites.push({
-                ...site,
-                location: Location.create(canonicalUri, site.location.range)
-            })
-        }
-    }
-
-    // 1. Add declaration sites first with 'identifier' provenance
-    for (const decl of targetDeclarations) {
-        addSite({
-            location: decl,
-            source: 'identifier',
-            scopeKey: 'declaration',
-            rawExpression: ''
-        })
-    }
-
-    // 2. Add provenance-tagged sites from workspace / private-static scans
-    if (findings.matchedSites != null) {
-        for (const s of findings.matchedSites) {
-            addSite(s)
-        }
-    }
-
-    // 3. Add non-identifier matches (string_dispatch / run_script)
-    if (findings.nonIdentifierMatches != null) {
-        for (const nonId of findings.nonIdentifierMatches) {
-            addSite({
-                location: nonId.location,
-                source: nonId.source,
-                scopeKey: 'non_identifier',
-                rawExpression: nonId.expression
-            })
-        }
-    }
-
-    // 4. Add remaining locations from local-file / local-class branches with 'identifier' provenance
-    for (const loc of findings.result.locations) {
-        if (!taggedLocations.has(getLocationDedupKey(loc))) {
-            addSite({
-                location: loc,
-                source: 'identifier',
-                scopeKey: 'local',
-                rawExpression: ''
-            })
-        }
-    }
-
-    return sites
-}
-
 /** Analyze a prepared open or closed target once. The caller owns consistency retries. */
 export async function runSingleCrossFileReferencesAttempt (
     uri: string,
     position: Position,
     deps: CrossFileReferencesDependencies,
-    { includeDeclaration, includeContentHashes, preparedWorkspace }: SingleReferenceAttemptOptions = {
-        includeDeclaration: true,
+    { includeContentHashes, preparedWorkspace }: SingleReferenceAttemptOptions = {
         includeContentHashes: false
     }
 ): Promise<SingleReferenceAttemptOutcome> {
@@ -6638,13 +6516,11 @@ export async function runSingleCrossFileReferencesAttempt (
             kind: 'analyzed',
             target,
             snapshot,
-            ...findings,
+            occurrences: findings.occurrences.finalize(targetDeclarations),
+            coverage: findings.coverage,
             effectiveEligibleKeys,
             hierarchy,
-            targetDeclarations,
-            get allMatchedSites () {
-                return buildMatchedSites(findings, targetDeclarations, includeDeclaration)
-            }
+            targetDeclarations
         }
     }
 
@@ -6658,7 +6534,7 @@ export async function runSingleCrossFileReferencesAttempt (
         if (target.kind === 'unsupported') {
             return { kind: 'unsupported', target, reason: target.reason, targetDeclarations: target.localDeclarations, snapshot }
         }
-        const findings = analyzeLocalReferences(target, includeDeclaration, canonicalUri, position, deps, callerKeys, coverage)
+        const findings = analyzeLocalReferences(target, canonicalUri, position, deps, callerKeys, coverage)
         return analyzed(target, snapshot, findings, callerKeys)
     }
 
@@ -6785,7 +6661,7 @@ export async function runSingleCrossFileReferencesAttempt (
             return { kind: 'invalidated', reason: 'Class folder or open documents changed during local-class reference analysis.' }
         }
         if (refreshed.kind === 'local_class') {
-            return analyzed(refreshed, snapshot, analyzeClassFolderReferences(refreshed, includeDeclaration, deps, wsState))
+            return analyzed(refreshed, snapshot, analyzeClassFolderReferences(refreshed, deps, wsState))
         }
         if (refreshed.kind === 'none' || refreshed.kind === 'local_file' || refreshed.kind === 'unsupported') {
             return localOutcome(refreshed, snapshot)
@@ -6826,7 +6702,7 @@ export async function runSingleCrossFileReferencesAttempt (
             // Scope transitioned from private_static_method -> consumes this attempt!
             return { kind: 'invalidated', reason: `Target scope transitioned from private_static_method to ${refreshed.kind} during attempt.` }
         }
-        const privateOutcome = await analyzePrivateStaticMethodReferences(refreshed, includeDeclaration, deps, wsState)
+        const privateOutcome = await analyzePrivateStaticMethodReferences(refreshed, deps, wsState)
         if (
             !isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps) ||
             resolveClassFolderErrorState(refreshed.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing'
@@ -6901,7 +6777,7 @@ export async function runSingleCrossFileReferencesAttempt (
         ) {
             return { kind: 'invalidated', reason: 'Class folder changed during workspace-resolved local-class reference analysis.' }
         }
-        const lc = analyzeClassFolderReferences(target, includeDeclaration, deps, wsState)
+        const lc = analyzeClassFolderReferences(target, deps, wsState)
         return analyzed(target, snapshot, lc, effectiveEligibleKeys)
     }
 
@@ -6916,7 +6792,7 @@ export async function runSingleCrossFileReferencesAttempt (
             includeContentHashes,
             scannedFileKeys: effectiveEligibleKeys
         })
-        const privateOutcome = await analyzePrivateStaticMethodReferences(target, includeDeclaration, deps, wsState)
+        const privateOutcome = await analyzePrivateStaticMethodReferences(target, deps, wsState)
         if (
             !isWorkspaceAnalysisSnapshotUnchanged(classSnapshot, deps) ||
             resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing'
@@ -6987,14 +6863,8 @@ export async function runSingleCrossFileReferencesAttempt (
     const failedFiles = Array.from(mergedFailedByKey.values()).sort()
     const unresolvedCandidates = scan.unresolvedCandidates
     return analyzed(target, snapshot, {
-        result: analyzedReferences(
-            filterDeclarationsIfExcluded(
-                [...target.declarations, ...scan.matchedLocations], target.declarations, includeDeclaration
-            ),
-            'workspace', failedFiles, skippedFiles, unresolvedCandidates, eligible.discoveryError
-        ),
-        nonIdentifierMatches: scan.nonIdentifierMatches.length > 0 ? scan.nonIdentifierMatches : undefined,
-        matchedSites: scan.matchedSites.length > 0 ? scan.matchedSites : undefined
+        occurrences: scan.occurrences,
+        coverage: analyzedReferences('workspace', failedFiles, skippedFiles, unresolvedCandidates, eligible.discoveryError)
     }, effectiveEligibleKeys, hierarchy)
 }
 
@@ -7024,7 +6894,6 @@ export async function findCrossFileReferences (
 
     for (let attempt = 0; attempt < MAX_SNAPSHOT_ATTEMPTS; attempt++) {
         const outcome = await runSingleCrossFileReferencesAttempt(canonicalUri, position, deps, {
-            includeDeclaration,
             includeContentHashes: false
         })
         if (outcome.kind === 'invalidated') {
@@ -7046,16 +6915,18 @@ export async function findCrossFileReferences (
                 locations: filterDeclarationsIfExcluded(local, targetDeclarations, includeDeclaration)
             }
         }
-        const { result } = outcome
-        if (result.status === 'partial') {
-            const { discoveryError, unresolvedCandidates, ...standard } = result
-            return {
-                ...standard,
-                ...(unresolvedCandidates != null ? { unresolvedCandidates: unresolvedCandidates.map(referenceCandidateDiagnostic) } : {}),
-                reason: partialReferenceReason(result)
-            }
+        const { coverage, occurrences } = outcome
+        return {
+            locations: occurrences.toLocations({ includeDeclaration }),
+            status: coverage.status,
+            symbolScope: coverage.symbolScope,
+            ...(coverage.failedFiles != null ? { failedFiles: [...coverage.failedFiles] } : {}),
+            ...(coverage.skippedFiles != null ? { skippedFiles: [...coverage.skippedFiles] } : {}),
+            ...(coverage.unresolvedCandidates != null
+                ? { unresolvedCandidates: coverage.unresolvedCandidates.map(referenceCandidateDiagnostic) }
+                : {}),
+            ...(coverage.status === 'partial' ? { reason: partialReferenceReason(coverage) } : {})
         }
-        return result
     }
 
     throw new ResponseError(

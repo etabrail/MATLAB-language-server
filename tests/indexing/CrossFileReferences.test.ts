@@ -33,6 +33,7 @@ import {
     RequestType
 } from '../../src/indexing/SymbolSearchService'
 import { inspectTargetLocally, runSingleCrossFileReferencesAttempt } from '../../src/indexing/CrossFileReferenceEngine'
+import { ReferenceOccurrenceCollector } from '../../src/indexing/ReferenceOccurrences'
 import { canonicalFileKey, toCanonicalFileUri } from '../../src/utils/CanonicalUriUtils'
 import ClientConnection from '../../src/ClientConnection'
 import getMockConnection from '../mocks/Connection.mock'
@@ -309,14 +310,16 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                 h.resolveMap.set('main', resolved(uri))
                 const declaration = Location.create(uri, r(isPublic ? [0, 9, 0, 13] : [3, 9, 3, 15]))
                 const attempt = await runSingleCrossFileReferencesAttempt(uri, declaration.range.start, h.deps, {
-                    includeDeclaration,
                     includeContentHashes: true
                 })
                 assert.ok(attempt.kind === 'analyzed')
-                assert.strictEqual(attempt.result.status, 'complete')
+                assert.strictEqual(attempt.coverage.status, 'complete')
                 assert.deepStrictEqual(attempt.targetDeclarations, [declaration])
-                assert.deepStrictEqual(attempt.result.locations, includeDeclaration ? [declaration] : [])
-                assert.deepStrictEqual(attempt.allMatchedSites.map(site => site.location), includeDeclaration ? [declaration] : [])
+                assert.deepStrictEqual(attempt.occurrences.toLocations({ includeDeclaration }), includeDeclaration ? [declaration] : [])
+                assert.deepStrictEqual(
+                    attempt.occurrences.filter({ includeDeclaration }),
+                    includeDeclaration ? [{ location: declaration, role: 'declaration' }] : []
+                )
                 assert.strictEqual(attempt.snapshot.closedFileHashes?.get(canonicalFileKey(uri)), computeRawByteSha256(Buffer.from(src)))
                 assert.match(attempt.snapshot.scannedFileSetDigest ?? '', /^[a-f0-9]{64}$/)
             })
@@ -375,7 +378,6 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             return h.wsState
         }
         const attempt = await runSingleCrossFileReferencesAttempt(uri, Position.create(1, 4), h.deps, {
-            includeDeclaration: true,
             includeContentHashes: true
         })
         assert.strictEqual(attempt.kind, 'invalidated')
@@ -4544,5 +4546,30 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             assert.deepStrictEqual(local(7, 10).map(loc => loc.range.start.line), [7])
             assert.deepStrictEqual(local(4, 9), [])
         })
+    })
+
+    it('classifies a confirmed script match as run_script and preserves collision expressions in discovery order', () => {
+        const collector = new ReferenceOccurrenceCollector()
+        const scriptDecl = Location.create('file:///ws/run_demo.m', r([0, 0, 3, 3]))
+        const firstScript = Location.create('file:///ws/caller_a.m', r([1, 4, 1, 20]))
+        const secondScript = Location.create('file:///ws/caller_b.m', r([2, 4, 2, 21]))
+        const literalLoc = Location.create('file:///ws/caller_a.m', r([4, 4, 4, 20]))
+
+        // Generic identifiers discovered before or after the script match must not mask it.
+        collector.record({ location: firstScript, role: 'identifier' })
+        collector.record({ location: firstScript, role: 'run_script', expression: "run('run_demo.m')" })
+        collector.record({ location: secondScript, role: 'run_script', expression: "run('other_demo.m')" })
+        collector.record({ location: firstScript, role: 'identifier' })
+        collector.record({ location: literalLoc, role: 'string_dispatch', expression: "feval('helper')" })
+
+        const occurrences = collector.finalize([scriptDecl])
+        assert.strictEqual(occurrences.getRole(scriptDecl.uri, scriptDecl.range), 'declaration')
+        assert.strictEqual(occurrences.getRole(firstScript.uri, firstScript.range), 'run_script')
+        assert.strictEqual(occurrences.getRole(secondScript.uri, secondScript.range), 'run_script')
+        assert.deepStrictEqual(occurrences.getRenameCollisions(), [
+            { location: firstScript, role: 'run_script', expression: "run('run_demo.m')" },
+            { location: secondScript, role: 'run_script', expression: "run('other_demo.m')" },
+            { location: literalLoc, role: 'string_dispatch', expression: "feval('helper')" }
+        ])
     })
 })

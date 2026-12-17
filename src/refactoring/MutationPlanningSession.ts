@@ -174,7 +174,7 @@ export default class MutationPlanningSession {
             : await this.safeDelete.planSafeDelete(analysis)
         if (draft.outcome === 'refused') {
             guard.onValidate(analysis.checkCurrent)
-            return encodeRefusal(draft, analysis.attempt.result.status)
+            return encodeRefusal(draft, analysis.attempt.coverage.status)
         }
         analysis.checkCurrent()
         if ((draft.workspaceEdit.documentChanges?.length ?? 0) === 0) {
@@ -192,7 +192,7 @@ export default class MutationPlanningSession {
         if (plan == null) {
             guard.onValidate(analysis.checkCurrent)
             return refuseOperation(params,
-                refuse('partial', 'plan_unverified', 'Could not verify the files required by the mutation plan.'), analysis.attempt.result.status)
+                refuse('partial', 'plan_unverified', 'Could not verify the files required by the mutation plan.'), analysis.attempt.coverage.status)
         }
         return { outcome: 'prepared', draft, plan }
     }

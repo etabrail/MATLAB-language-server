@@ -432,20 +432,20 @@ class RenameSymbolProvider {
 
     async planRename (analysis: MutationAnalysis, newName: string): Promise<RenameDraft | RenameRefusal> {
         const { canonicalUri, position, documentManager, attempt, hierarchy, environment, eligibleWorkspaceKeys } = analysis
-        const { target, result: refResult } = attempt
+        const { target } = attempt
 
         // Classify confirmed string dispatch even when other sites remain unresolved.
-        const collisions: RenameCollisionInfo[] = (attempt.nonIdentifierMatches ?? []).map(m => ({
+        const collisions: RenameCollisionInfo[] = attempt.occurrences.getRenameCollisions().map(m => ({
             uri: m.location.uri,
             range: m.location.range,
             expression: m.expression,
-            kind: m.source === 'string_dispatch' ? 'string_dispatch_reference' : 'run_script_reference',
-            message: m.source === 'string_dispatch'
+            kind: m.role === 'string_dispatch' ? 'string_dispatch_reference' : 'run_script_reference',
+            message: m.role === 'string_dispatch'
                 ? `Literal string-dispatch reference (${m.expression}) cannot be safely renamed automatically.`
                 : `Resolved script execution (${m.expression}) references this file by path and cannot be safely renamed automatically.`
         }))
-        if (refResult.status === 'partial') {
-            return { ...refuse('partial', 'references_incomplete', partialReferenceReason(refResult), refResult), collisions }
+        if (attempt.coverage.status === 'partial') {
+            return { ...refuse('partial', 'references_incomplete', partialReferenceReason(attempt.coverage), attempt.coverage), collisions }
         }
         if (collisions.length > 0) {
             return rejectRename('rejected', 'rename_collision', collisions[0].message, collisions)
@@ -489,7 +489,7 @@ class RenameSymbolProvider {
 
         // Combine, deduplicate, and verify EVERY edited location's source text verbatim against `oldName`
         const rawLocations: Location[] = [
-            ...refResult.locations,
+            ...attempt.occurrences.toLocations({ includeDeclaration: true }),
             ...layoutOutcome.extraEditLocations
         ]
         const dedupLocations: Location[] = []
@@ -524,7 +524,7 @@ class RenameSymbolProvider {
             newName,
             plannedRenames: layoutOutcome.plannedRenames,
             editedLocations: dedupLocations,
-            matchedSites: attempt.matchedSites ?? [],
+            occurrences: attempt.occurrences,
             fileInfoIndex: this.fileInfoIndex,
             documentManager,
             hierarchy,

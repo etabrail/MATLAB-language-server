@@ -524,9 +524,9 @@ export default class SafeDeleteProvider {
 
     async planSafeDelete (analysis: MutationAnalysis): Promise<SafeDeleteDraft | SafeDeleteRefusal> {
         const { canonicalUri, documentManager, hierarchy, attempt } = analysis
-        const { target, result: refResult } = attempt
-        // Exclude only self-references inside accessors removed with the selected property.
-        let blockingRefs: Location[] = refResult.locations
+        const { target, occurrences, coverage } = attempt
+        // Declarations never block deletion; exclude only self-references inside accessors removed with the selected property.
+        let blockingRefs: Location[] = occurrences.toLocations({ includeDeclaration: false })
         let coDeletedPropertyAccessors: MatlabFunctionInfo[] = []
         if (target.kind === 'local_class' && target.memberKind === 'property') {
             const classEntry = this.deps.fileInfoIndex.getEntryByCanonicalKey(target.canonicalClassDefKey)
@@ -551,13 +551,13 @@ export default class SafeDeleteProvider {
 
         if (target.kind === 'local_file' && target.localSubtype !== 'local_function' && target.localSubtype !== 'nested_function') {
             return {
-                ...refuse('unsupported', 'variable_delete', `Deleting ${target.localSubtype} variables is not supported by safe_delete_symbol.`, refResult),
+                ...refuse('unsupported', 'variable_delete', `Deleting ${target.localSubtype} variables is not supported by safe_delete_symbol.`, coverage),
                 blockingReferences: blockingRefs
             }
         }
 
-        if (refResult.status === 'partial') {
-            return { ...refuse('partial', 'references_incomplete', partialReferenceReason(refResult), refResult), blockingReferences: blockingRefs }
+        if (coverage.status === 'partial') {
+            return { ...refuse('partial', 'references_incomplete', partialReferenceReason(coverage), coverage), blockingReferences: blockingRefs }
         }
 
         const guard = evaluateMatlabContractGuards({

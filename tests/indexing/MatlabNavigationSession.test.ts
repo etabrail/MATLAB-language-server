@@ -632,7 +632,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         assertNoEntityUris(result.files)
         assert.deepStrictEqual(result.files[0].entities.map(entity => entity.id), [result.targetEntityId])
         assert.strictEqual(entityUri(result, result.targetEntityId), uri)
-        assert.deepStrictEqual(result.files[0].sites.map(site => site.isDeclaration), [true])
+        assert.deepStrictEqual(result.files[0].sites.map(site => site.role), ['declaration'])
     })
 
     it('pins one revision per file across aliases and repeated navigation locations', () => {
@@ -1324,8 +1324,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         const callerId = callerFile.entities[0].id
         assert.deepStrictEqual(callerFile.sites, [1, 2].map(line => ({
             range: Range.create(line, 8, line, 14),
-            source: 'identifier',
-            isDeclaration: false,
+            role: 'identifier',
             owner: { kind: 'entity', entityId: callerId }
         })))
         const scriptOwners = new Map(scriptFile.entities.map(entity => [entity.id, entity]))
@@ -1368,12 +1367,130 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         assert.deepStrictEqual(callerFile.entities, [])
         assert.deepStrictEqual(callerFile.sites, [{
             range: Range.create(1, 8, 1, 14),
-            source: 'identifier',
-            isDeclaration: false,
+            role: 'identifier',
             owner: { kind: 'unresolved', reason: 'Conflicting enclosing callable ranges for occurrence.' }
         }])
         assert.deepStrictEqual(targetFile.sites, [])
         assert.deepStrictEqual(targetFile.entities.map(entity => entity.id), [result.targetEntityId])
+    })
+
+    it('classifies a recursive target and its import once per physical range across index forms and filters', async () => {
+        const { pkgTarget, usesPkg } = loadMatlabFixture('matlab-navigation').fixtures.recursive_and_imports
+        const targetUri = toCanonicalFileUri(`file:///ws/${pkgTarget.relativePath}`)
+        const callerUri = toCanonicalFileUri(`file:///ws/${usesPkg.relativePath}`)
+
+        for (const withPkgTargetIndexEntry of [false, true]) {
+            sinon.restore()
+            const h = createHarness()
+            h.seedClosed(targetUri, pkgTarget.source, { pkg: pkgTarget.package })
+            const callerInfo = buildNavigationCodeInfo(usesPkg.source)
+            if (withPkgTargetIndexEntry) {
+                callerInfo.globalScope.functionScopes[0].functionOrUnboundReferences.push(
+                    makeRawIdentifier(1, 11, 'pkg.target')
+                )
+            }
+            h.seedClosed(callerUri, usesPkg.source, { codeInfo: callerInfo })
+            h.pathMap.set('pkg.target', targetUri)
+
+            for (const [includeDeclaration, includeImports, expectedCount] of [
+                [false, false, 2],
+                [false, true, 3],
+                [true, false, 3],
+                [true, true, 4]
+            ] as const) {
+                const result = await h.session.resolveReferences({
+                    target: {
+                        kind: 'position',
+                        source: sourceFor(h, targetUri),
+                        position: Position.create(pkgTarget.selectionRange[0], pkgTarget.selectionRange[1])
+                    },
+                    includeDeclaration,
+                    includeImports
+                }, h.documentManager)
+
+                assertCompleteNavigation(result)
+                assertNoEntityUris(result.files)
+                assert.deepStrictEqual(result.files.map(file => file.revision), [targetUri, callerUri].map(uri => sourceFor(h, uri)))
+                const [targetFile, callerFile] = result.files
+                assert.deepStrictEqual(targetFile.entities.map(entity => entity.id), [result.targetEntityId])
+                assert.deepStrictEqual(callerFile.entities.map(entity => entity.name), ['uses_pkg'])
+                const callerEntityId = callerFile.entities[0].id
+
+                const expectedSites: Array<{ uri: string, range: Range, role: string, ownerId: string }> = [
+                    { uri: targetUri, range: Range.create(2, 12, 2, 18), role: 'identifier', ownerId: result.targetEntityId },
+                    { uri: callerUri, range: Range.create(1, 15, 1, 21), role: 'import', ownerId: callerEntityId },
+                    { uri: callerUri, range: Range.create(2, 8, 2, 14), role: 'identifier', ownerId: callerEntityId }
+                ].filter(site => site.role !== 'import' || includeImports)
+                if (includeDeclaration) {
+                    expectedSites.unshift({
+                        uri: targetUri,
+                        range: Range.create(0, 13, 0, 19),
+                        role: 'declaration',
+                        ownerId: result.targetEntityId
+                    })
+                }
+                assert.strictEqual(expectedSites.length, expectedCount)
+                assert.deepStrictEqual(
+                    result.files.flatMap(file => file.sites.map(site => ({
+                        uri: file.revision.uri,
+                        range: site.range,
+                        role: site.role,
+                        owner: site.owner
+                    }))),
+                    expectedSites.map(site => ({
+                        uri: site.uri,
+                        range: site.range,
+                        role: site.role,
+                        owner: { kind: 'entity', entityId: site.ownerId }
+                    }))
+                )
+            }
+        }
+    })
+
+    it('discards stale caller occurrences when a reference scan retries after a mid-attempt mutation', async () => {
+        const h = createHarness()
+        const targetUri = toCanonicalFileUri('file:///ws/target.m')
+        const staleCallerUri = toCanonicalFileUri('file:///ws/stale_caller.m')
+        const liveCallerUri = toCanonicalFileUri('file:///ws/live_caller.m')
+        h.seedClosed(targetUri, 'function y = target(x)\n    y = target(x) + 1;\nend\n')
+        h.seedClosed(staleCallerUri, 'function z = stale_caller()\n    z = target(1);\nend\n')
+        h.seedClosed(liveCallerUri, 'function z = live_caller()\n    z = 1;\nend\n')
+        h.pathMap.set('target', targetUri)
+
+        let mutated = false
+        h.setResolveHook(() => {
+            if (!mutated) {
+                mutated = true
+                h.seedClosed(staleCallerUri, 'function z = stale_caller()\n    z = 1;\nend\n')
+                h.seedClosed(liveCallerUri, 'function z = live_caller()\n    z = target(2);\nend\n')
+            }
+        })
+
+        const result = await h.session.resolveReferences({
+            target: {
+                kind: 'position',
+                source: sourceFor(h, targetUri),
+                position: Position.create(0, 13)
+            },
+            includeDeclaration: true,
+            includeImports: true
+        }, h.documentManager)
+
+        assert.strictEqual(h.getResolveCalls(), 2, 'Stale caller mutation must trigger a second full reference attempt')
+        assertCompleteNavigation(result)
+        assert.deepStrictEqual(result.files.map(file => file.revision.uri), [liveCallerUri, targetUri])
+        const [liveCallerFile, targetFile] = result.files
+        const targetOwnerId = targetFile.entities.find(entity => entity.entityKind === 'symbol')?.id
+        const callerOwnerId = liveCallerFile.entities.find(entity => entity.entityKind === 'symbol')?.id
+        assert.ok(targetOwnerId != null && callerOwnerId != null)
+        assert.deepStrictEqual(targetFile.sites, [
+            { range: Range.create(0, 13, 0, 19), role: 'declaration', owner: { kind: 'entity', entityId: targetOwnerId } },
+            { range: Range.create(1, 8, 1, 14), role: 'identifier', owner: { kind: 'entity', entityId: targetOwnerId } }
+        ])
+        assert.deepStrictEqual(liveCallerFile.sites, [
+            { range: Range.create(1, 8, 1, 14), role: 'identifier', owner: { kind: 'entity', entityId: callerOwnerId } }
+        ])
     })
 
     it('cold-start pathEpoch 0 -> 1 inside ensurePathReady succeeds on attempt 1 for matlab/referencesWithStatus', async () => {

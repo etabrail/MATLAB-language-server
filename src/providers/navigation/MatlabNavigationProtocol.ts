@@ -18,9 +18,9 @@ import type { SymbolMatchMode, SymbolQueryParams, SymbolQueryScope, SymbolSelect
 import { SymbolPathSegment } from '../../indexing/MatlabSymbolTree'
 import {
     ReferenceCandidateDiagnostic,
-    ReferenceMatchSource,
     ReferenceSymbolScope
 } from '../../indexing/CrossFileReferenceEngine'
+import type { ReferenceRole } from '../../indexing/ReferenceOccurrences'
 import type { ImplementationDiagnostics, ImplementationLimitation } from '../../indexing/ImplementationEngine'
 import { ExternalTarget } from './ExternalTarget'
 import { toCanonicalFileUri } from '../../utils/CanonicalUriUtils'
@@ -352,8 +352,7 @@ export type ReferenceOwner =
 
 export interface ReferenceSite {
     readonly range: Range
-    readonly source: ReferenceMatchSource
-    readonly isDeclaration: boolean
+    readonly role: ReferenceRole
     readonly owner: ReferenceOwner
 }
 

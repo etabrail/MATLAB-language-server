@@ -14,10 +14,8 @@ import {
     getWorkspaceMethodAttributes,
     WorkspaceClassNode
 } from '../indexing/ClassHierarchyIndex'
-import {
-    MatchedReferenceSiteMetadata,
-    TargetDescriptor
-} from '../indexing/CrossFileReferenceEngine'
+import { TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
+import { ReferenceOccurrences } from '../indexing/ReferenceOccurrences'
 import {
     classifyMethodAttributes,
     EMPTY_SCOPE_IMPORT_TABLE,
@@ -106,7 +104,7 @@ export interface RenameValidationInput {
     readonly newName: string
     readonly plannedRenames: readonly PlannedResourceRename[]
     readonly editedLocations: readonly Location[]
-    readonly matchedSites: readonly MatchedReferenceSiteMetadata[]
+    readonly occurrences: ReferenceOccurrences
     readonly fileInfoIndex: FileInfoIndex
     readonly documentManager: TextDocuments<TextDocument>
     readonly eligibleWorkspaceKeys?: ReadonlySet<string>
@@ -776,7 +774,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         newName,
         plannedRenames,
         editedLocations,
-        matchedSites,
+        occurrences,
         fileInfoIndex,
         documentManager,
         eligibleWorkspaceKeys,
@@ -1383,10 +1381,6 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             const oldQualifiedStatic = `${target.qualifiedClassName}.${oldName}`
             const postQualifiedStatic = `${target.qualifiedClassName}.${newName}`
             const targetDeclKeySet = new Set(target.declarations.map(d => rangeKey(d.uri, d.range)))
-            const siteMetaByKey = new Map<string, MatchedReferenceSiteMetadata>()
-            for (const ms of matchedSites) {
-                siteMetaByKey.set(rangeKey(ms.location.uri, ms.location.range), ms)
-            }
 
             // Check `+Class/newName.m` namespace precedence inside workspace for `Class.newName`
             if (eligibleWorkspaceKeys != null) {
@@ -1541,8 +1535,8 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     if (targetDeclKeySet.has(rk)) {
                         continue
                     }
-                    const siteMeta = siteMetaByKey.get(rk)
-                    if (siteMeta?.source === 'import' || siteMeta?.source === 'metaclass') {
+                    const role = occurrences.getRole(loc.uri, loc.range)
+                    if (role === 'import' || role === 'metaclass') {
                         continue
                     }
                     if (isPrecededByMemberDot(cSource, loc.range)) {
@@ -1906,12 +1900,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         }
     }
 
-    // Index matched sites by location key and group edited caller sites per file
-    const siteMetaByKey = new Map<string, MatchedReferenceSiteMetadata>()
-    for (const ms of matchedSites) {
-        siteMetaByKey.set(rangeKey(ms.location.uri, ms.location.range), ms)
-    }
-
+    // Group edited caller sites per file
     const editedLocationsByFileKey = new Map<string, Location[]>()
     for (const loc of editedLocations) {
         const k = canonicalFileKey(loc.uri)
@@ -2349,9 +2338,9 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             if (targetDeclKeySet.has(rk)) {
                 continue
             }
-            const siteMeta = siteMetaByKey.get(rk)
+            const role = occurrences.getRole(loc.uri, loc.range)
             // Imports and meta-class expressions do not resolve via bare call precedence
-            if (siteMeta?.source === 'import' || siteMeta?.source === 'metaclass') {
+            if (role === 'import' || role === 'metaclass') {
                 continue
             }
             // Classdef `baseClasses` (`classdef Sub < OldClass`) resolves via direct qualified path, not local call precedence

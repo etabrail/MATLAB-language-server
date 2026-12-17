@@ -173,7 +173,6 @@ export async function analyzeMutation (
         requestType: rename ? RequestType.RenameSymbol : RequestType.References,
         inheritNestedImports: environment.isR2019bOrLater
     }, {
-        includeDeclaration: rename,
         includeContentHashes: selection != null,
         preparedWorkspace: workspace
     })
@@ -204,7 +203,7 @@ export async function analyzeMutation (
     const kind = attempt.target.kind
     const classRelated = kind === 'class' || kind === 'static_method' || kind === 'private_static_method' || kind === 'local_class'
     let hierarchy = attempt.hierarchy
-    if (classRelated && hierarchy == null && attempt.result.status === 'complete') {
+    if (classRelated && hierarchy == null && attempt.coverage.status === 'complete') {
         const candidates = new Set(attempt.effectiveEligibleKeys ?? workspace.eligibleFileKeys)
         for (const doc of documentManager.all()) {
             if (isMFile(doc.uri)) candidates.add(canonicalFileKey(doc.uri))

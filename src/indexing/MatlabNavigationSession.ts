@@ -1234,24 +1234,22 @@ export default class MatlabNavigationSession {
             throw new UnverifiedResultError('Selected reference target lacks verified declaration or committed source evidence.')
         }
 
-        const { result: analysis, targetDeclarations, allMatchedSites } = attemptOutcome
-        const failedFilesSet = new Set<string>((analysis.failedFiles ?? []).map(u => toCanonicalFileUri(u)))
-        const skippedFilesSet = new Set<string>((analysis.skippedFiles ?? []).map(u => toCanonicalFileUri(u)))
+        const { coverage, occurrences } = attemptOutcome
+        const failedFilesSet = new Set<string>((coverage.failedFiles ?? []).map(u => toCanonicalFileUri(u)))
+        const skippedFilesSet = new Set<string>((coverage.skippedFiles ?? []).map(u => toCanonicalFileUri(u)))
+        const retainedOccurrences = occurrences.filter({
+            includeDeclaration: params.includeDeclaration,
+            includeImports: params.includeImports
+        })
 
         // Pin each retained file once, including sites supplied through URI aliases.
         const groups = new Map<string, {
             entry: Readonly<FileIndexEntry>
             matches: Array<Omit<ReferenceSite, 'owner'>>
         }>()
-        for (const site of allMatchedSites) {
-            if (!params.includeImports && site.source === 'import') continue
-            const { uri, range } = site.location
+        for (const occurrence of retainedOccurrences) {
+            const { uri, range } = occurrence.location
             const key = canonicalFileKey(uri)
-            const isDeclaration = targetDeclarations.some(decl =>
-                canonicalFileKey(decl.uri) === key && areRangesEqual(decl.range, range)
-            )
-            if (!params.includeDeclaration && isDeclaration) continue
-
             let group = groups.get(key)
             if (group == null) {
                 const entry = tracker.getEntry(uri)
@@ -1263,7 +1261,7 @@ export default class MatlabNavigationSession {
                 group = { entry, matches: [] }
                 groups.set(key, group)
             }
-            group.matches.push({ range, source: site.source, isDeclaration })
+            group.matches.push({ range, role: occurrence.role })
         }
 
         // The builder orders groups by indexed URI and includes the target even without sites.
@@ -1278,7 +1276,7 @@ export default class MatlabNavigationSession {
             group.matches.sort((a, b) => {
                 const order = compareRanges(a.range, b.range)
                 if (order !== 0) return order
-                return a.source < b.source ? -1 : (a.source > b.source ? 1 : 0)
+                return a.role < b.role ? -1 : (a.role > b.role ? 1 : 0)
             })
             for (const match of group.matches) {
                 const owner = resolveOwner(match.range)
@@ -1294,13 +1292,13 @@ export default class MatlabNavigationSession {
         const skippedFiles = Array.from(skippedFilesSet).sort()
         return {
             outcome: 'analyzed',
-            limitations: workspaceLimitations(analysis.discoveryError, missingReleaseEnv),
+            limitations: workspaceLimitations(coverage.discoveryError, missingReleaseEnv),
             targetEntityId,
-            symbolScope: analysis.symbolScope,
+            symbolScope: coverage.symbolScope,
             files: builder.buildReferenceFiles(sitesByKey),
             failedFiles,
             skippedFiles,
-            unresolvedCandidates: (analysis.unresolvedCandidates ?? []).map(referenceCandidateDiagnostic)
+            unresolvedCandidates: (coverage.unresolvedCandidates ?? []).map(referenceCandidateDiagnostic)
         }
     }
 

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Bumped `experimental.matlabAnalysisProtocol` to version 40. `matlab/referencesWithStatus` sites now carry one classified `role` (`declaration`, `identifier`, `import`, `metaclass`, `string_dispatch` or `run_script`) instead of `source` and `isDeclaration`, with one confirmed occurrence per physical file range shared by navigation, standard LSP, rename and safe delete.
 - Bumped `experimental.matlabAnalysisProtocol` to version 39. `matlab/resolveOutgoingCalls` analyzed responses now store each resolved target once in `callees` and reference it from `{ calleeId, edgeKind, isVirtualDispatch }` edges. Only matched v39 clients are accepted; v38 is rejected.
 - Bumped `experimental.matlabAnalysisProtocol` to version 38. `matlab/querySymbols` analyzed responses now group reachable symbols under revision-bearing `files` records instead of separate top-level `symbols` and `sources`, and wire symbols no longer repeat `uri`.
 - Bumped `experimental.matlabAnalysisProtocol` to version 37. Definition, references, implementations, and outgoing-calls responses now group local entities under revision-bearing `files` records instead of separate top-level `entities` and `sources` tables, and local wire entities omit `uri`. Only matched v37 clients are accepted; v36 is rejected.
