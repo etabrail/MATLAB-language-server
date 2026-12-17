@@ -843,10 +843,6 @@ function projectExactImportsForRename (
     return byScope
 }
 
-interface FileExactImportProjection {
-    readonly byScope: ReadonlyMap<ValidatorScopeContext['scope'], ScopeExactImportProjection>
-}
-
 /**
  * Computes one proposed exact-import projection per file and attempt, shared by edited-caller,
  * reverse-wildcard, and class-member passes so every pass selects the same winning cause.
@@ -857,9 +853,8 @@ function projectFileExactImports (
     newName: string,
     oldQualifiedName: string,
     newQualifiedName: string
-): FileExactImportProjection {
-    const byScope = projectExactImportsForRename(scopes, oldName, newName, oldQualifiedName, newQualifiedName)
-    return { byScope }
+): Map<ValidatorScopeContext['scope'], ScopeExactImportProjection> {
+    return projectExactImportsForRename(scopes, oldName, newName, oldQualifiedName, newQualifiedName)
 }
 
 type LexicalStep1Or2Result =
@@ -927,7 +922,7 @@ interface ScopeImportPrecedenceState {
  * computed at most once per scope and shared by every validation pass for that scope.
  */
 class FileImportPrecedenceAnalysis {
-    readonly projection: FileExactImportProjection
+    readonly projection: ReadonlyMap<ValidatorScopeContext['scope'], ScopeExactImportProjection>
     private readonly scopeStates = new Map<ValidatorScopeContext['scope'], ScopeImportPrecedenceState>()
 
     constructor (
@@ -948,7 +943,7 @@ class FileImportPrecedenceAnalysis {
     resolve (ctx: ValidatorScopeContext): LexicalStep1Or2Result {
         const state = this.getState(ctx)
         state.step12 ??= resolveLexicalStep1Or2(
-            ctx, this.newName, this.projection.byScope, this.sourceIndex, this.isR2019bOrLater
+            ctx, this.newName, this.projection, this.sourceIndex, this.isR2019bOrLater
         )
         return state.step12
     }
@@ -1996,7 +1991,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     )
                     classImportAnalyses.set(cKey, importAnalysis)
                 }
-                const importProjection = importAnalysis.projection.byScope
+                const importProjection = importAnalysis.projection
 
                 // Emit direct same-scope import clashes first at the pre-existing import's identifier.
                 for (const ctx of cScopes) {
@@ -2816,7 +2811,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
     for (const caller of callerPreps) {
         const callerBaseName = path.basename(caller.fsPath.length > 0 ? caller.fsPath : caller.uri)
         const importAnalysis = getWorkspaceImportAnalysis(caller)
-        const importProjection = importAnalysis.projection.byScope
+        const importProjection = importAnalysis.projection
 
         // Emit direct same-scope import clashes first at the pre-existing import's identifier.
         for (const ctx of caller.scopes) {
@@ -3095,7 +3090,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         const wsSource = rwPrep.sourceIndex
         const wsScopes = rwPrep.scopes
         const importAnalysis = getWorkspaceImportAnalysis(rwPrep)
-        const importProjection = importAnalysis.projection.byScope
+        const importProjection = importAnalysis.projection
         for (const ctx of wsScopes) {
             const snap = ctx.importTable.getScopeImports()
             const targetWcIdx = snap.wildcardPrefixes.indexOf(targetWildcardOwner)
