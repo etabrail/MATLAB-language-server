@@ -814,8 +814,8 @@ function projectExactImportsForRename (
     newName: string,
     oldQualifiedName: string,
     newQualifiedName: string
-): Map<string, ScopeExactImportProjection> {
-    const byScope = new Map<string, ScopeExactImportProjection>()
+): Map<ValidatorScopeContext['scope'], ScopeExactImportProjection> {
+    const byScope = new Map<ValidatorScopeContext['scope'], ScopeExactImportProjection>()
     for (const ctx of scopes) {
         const effectiveItems = ctx.importTable.getEffectiveExactItems()
         const oldDirect = effectiveItems.find(item => !item.isInherited && item.alias === oldName && item.qualifiedName === oldQualifiedName)
@@ -835,7 +835,7 @@ function projectExactImportsForRename (
 
         const effectiveExact = ctx.importTable.getScopeImports().exactByAlias
         const introducesEffectiveImport = effectiveExact.get(oldName) === oldQualifiedName
-        byScope.set(ctx.scopeKey, {
+        byScope.set(ctx.scope, {
             proposed,
             introducesDirectImport,
             introducesEffectiveImport,
@@ -846,7 +846,7 @@ function projectExactImportsForRename (
 }
 
 interface FileExactImportProjection {
-    readonly byScope: ReadonlyMap<string, ScopeExactImportProjection>
+    readonly byScope: ReadonlyMap<ValidatorScopeContext['scope'], ScopeExactImportProjection>
     readonly ownExactByScope: ReadonlyMap<ValidatorScopeContext['scope'], ProposedExactImport>
 }
 
@@ -864,7 +864,7 @@ function projectFileExactImports (
     const byScope = projectExactImportsForRename(scopes, oldName, newName, oldQualifiedName, newQualifiedName)
     const ownExactByScope = new Map<ValidatorScopeContext['scope'], ProposedExactImport>()
     for (const ctx of scopes) {
-        const projection = byScope.get(ctx.scopeKey)
+        const projection = byScope.get(ctx.scope)
         if (projection != null) {
             ownExactByScope.set(ctx.scope, projection.proposed)
         }
@@ -938,7 +938,7 @@ interface ScopeImportPrecedenceState {
  */
 class FileImportPrecedenceAnalysis {
     readonly projection: FileExactImportProjection
-    private readonly scopeStates = new Map<string, ScopeImportPrecedenceState>()
+    private readonly scopeStates = new Map<ValidatorScopeContext['scope'], ScopeImportPrecedenceState>()
 
     constructor (
         private readonly scopes: readonly ValidatorScopeContext[],
@@ -972,10 +972,10 @@ class FileImportPrecedenceAnalysis {
     }
 
     private getState (ctx: ValidatorScopeContext): ScopeImportPrecedenceState {
-        let state = this.scopeStates.get(ctx.scopeKey)
+        let state = this.scopeStates.get(ctx.scope)
         if (state == null) {
             state = {}
-            this.scopeStates.set(ctx.scopeKey, state)
+            this.scopeStates.set(ctx.scope, state)
         }
         return state
     }
@@ -2010,7 +2010,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
 
                 // Emit direct same-scope import clashes first at the pre-existing import's identifier.
                 for (const ctx of cScopes) {
-                    const proposed = importProjection.get(ctx.scopeKey)?.proposed
+                    const proposed = importProjection.get(ctx.scope)?.proposed
                     if (proposed?.kind === 'disputed' && proposed.competingItem.components.length > 0) {
                         const item = proposed.competingItem
                         emitBindingConflict(
@@ -2025,7 +2025,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 // Second pass: R2019b+ same-scope exact-import legality + reverse exact/wildcard capture
                 let variableBindings: ReadonlyMap<MatlabGlobalScopeInfo | MatlabFunctionScopeInfo, Range> | undefined
                 for (const ctx of cScopes) {
-                    const proj = importProjection.get(ctx.scopeKey)
+                    const proj = importProjection.get(ctx.scope)
                     const ownVars = collectOwnScopeBoundVariables(ctx.scope, cSource)
                     if (proj?.introducesDirectImport === true && envInfo.isR2019bOrLater) {
                         if (ownVars.has(newName) && cSource != null) {
@@ -2830,7 +2830,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
 
         // Emit direct same-scope import clashes first at the pre-existing import's identifier.
         for (const ctx of caller.scopes) {
-            const proposed = importProjection.get(ctx.scopeKey)?.proposed
+            const proposed = importProjection.get(ctx.scope)?.proposed
             if (proposed?.kind === 'disputed' && proposed.competingItem.components.length > 0) {
                 const item = proposed.competingItem
                 emitBindingConflict(
@@ -2845,7 +2845,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         // Second pass over caller scopes: R2019b+ same-scope exact-import legality + reverse exact-import capture
         let variableBindings: ReadonlyMap<MatlabGlobalScopeInfo | MatlabFunctionScopeInfo, Range> | undefined
         for (const ctx of caller.scopes) {
-            const proj = importProjection.get(ctx.scopeKey)
+            const proj = importProjection.get(ctx.scope)
             if (proj?.introducesDirectImport === true && envInfo.isR2019bOrLater) {
                 if (collectOwnScopeBoundVariables(ctx.scope, caller.sourceIndex).has(newName) && caller.sourceIndex != null) {
                     variableBindings ??= resolveScopeVariableBindings(caller.scopes, caller.sourceIndex, newName)
@@ -3112,7 +3112,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             if (targetWcIdx < 0) {
                 continue
             }
-            const proj = importProjection.get(ctx.scopeKey)
+            const proj = importProjection.get(ctx.scope)
             const step12 = importAnalysis.resolve(ctx)
             if (step12.winner === 'disputed') {
                 continue
