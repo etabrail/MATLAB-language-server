@@ -14,7 +14,6 @@ import {
 } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex, {
-    FileIndexEntry,
     MatlabClassdefInfo,
     MatlabClassInfo,
     MatlabCodeInfo,
@@ -48,20 +47,6 @@ import { rangeContains } from '../../utils/RangeUtils'
 import * as FileNameUtils from '../../utils/FileNameUtils'
 
 const MAX_CLASS_FOLDER_ENTRIES = 1000
-
-function getSourceIndexForEntry (
-    entry: Readonly<FileIndexEntry> | undefined,
-    documentManager: TextDocuments<TextDocument>
-): SourceIndex | null {
-    if (entry == null) {
-        return null
-    }
-    const openDoc = findOpenDocumentByUri(documentManager, entry.uri)
-    if (openDoc != null) {
-        return SourceIndex.forDocument(openDoc)
-    }
-    return SourceIndex.forEntry(entry)
-}
 
 function getLineText (sourceIndex: SourceIndex, line: number): string {
     if (line < 0 || line >= sourceIndex.lineStarts.length) {
@@ -768,7 +753,7 @@ export default class SafeDeleteProvider {
             }
             const entry = this.deps.fileInfoIndex.getEntry(canonicalTargetUri)
             const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
-            const sourceIndex = getSourceIndexForEntry(entry, documentManager)
+            const sourceIndex = SourceIndex.forOpenDocumentEntry(entry, documentManager)
             if (entry == null || codeInfo == null || sourceIndex == null) {
                 return { ok: false, status: 'partial', reason: `Target file source is unavailable: ${canonicalTargetUri}` }
             }
@@ -809,7 +794,7 @@ export default class SafeDeleteProvider {
             const classCodeInfo = classEntry?.status === 'ok' ? classEntry.codeInfo : undefined
             const classInfo = classCodeInfo?.globalScopeInfo.classScope
             const classdefInfo = classInfo?.classdefInfo
-            const sourceIndex = getSourceIndexForEntry(classEntry, documentManager)
+            const sourceIndex = SourceIndex.forOpenDocumentEntry(classEntry, documentManager)
             if (classEntry == null || classCodeInfo == null || classInfo == null || classdefInfo == null || sourceIndex == null) {
                 return { ok: false, status: 'partial', reason: 'Owning classdef source is unavailable.' }
             }
@@ -927,7 +912,7 @@ export default class SafeDeleteProvider {
 
             if (!isExternalMethodFile) {
                 // Inline class method
-                const sourceIndex = getSourceIndexForEntry(classEntry, documentManager)
+                const sourceIndex = SourceIndex.forOpenDocumentEntry(classEntry, documentManager)
                 if (sourceIndex == null) {
                     return { ok: false, status: 'partial', reason: `Inline method "${target.memberName}" source is unavailable.` }
                 }
@@ -1035,7 +1020,7 @@ export default class SafeDeleteProvider {
             const documentChanges: Array<TextDocumentEdit | DeleteFile> = []
 
             // Remove prototype declaration in `@Class/Class.m`
-            const classSourceIndex = getSourceIndexForEntry(classEntry, documentManager)
+            const classSourceIndex = SourceIndex.forOpenDocumentEntry(classEntry, documentManager)
             if (classSourceIndex == null) {
                 return { ok: false, status: 'partial', reason: `Classdef source is unavailable for prototype removal: ${classDefUri}` }
             }

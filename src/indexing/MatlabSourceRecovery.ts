@@ -95,6 +95,16 @@ export class SourceIndex {
         return doc != null ? SourceIndex.forDocument(doc) : SourceIndex.forUri(uri, fileInfoIndex, documents)
     }
 
+    static forOpenDocumentEntry (
+        entry: Readonly<FileIndexEntry> | undefined,
+        documents: TextDocuments<TextDocument>
+    ): SourceIndex | null {
+        if (entry == null) return null
+        const targetKey = canonicalFileKey(entry.uri)
+        const doc = documents.get(entry.uri) ?? documents.all().find(d => canonicalFileKey(d.uri) === targetKey)
+        return doc != null ? SourceIndex.forDocument(doc) : SourceIndex.forEntry(entry)
+    }
+
     static forDocument (document: TextDocument): SourceIndex {
         const sourceText = document.getText()
         const cached = SourceIndex.documentSourceCache.get(document)

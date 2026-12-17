@@ -18,7 +18,6 @@ import {
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
 import FileInfoIndex, {
-    FileIndexEntry,
     NamedRange
 } from '../../indexing/FileInfoIndex'
 import { ActionErrorConditions } from '../../logging/TelemetryUtils'
@@ -103,20 +102,6 @@ function rejectRename (
     blockingSites: readonly RecordedReferenceOccurrence[] = []
 ): RenameRefusal {
     return { ...refuse(code, reasonCode, reason), collisions, blockingSites }
-}
-
-function getSourceIndexForEntry (
-    entry: Readonly<FileIndexEntry> | undefined,
-    documentManager: TextDocuments<TextDocument>
-): SourceIndex | null {
-    if (entry == null) {
-        return null
-    }
-    const openDoc = findOpenDocumentByUri(documentManager, entry.uri)
-    if (openDoc != null) {
-        return SourceIndex.forDocument(openDoc)
-    }
-    return SourceIndex.forEntry(entry)
 }
 
 function extractTargetOldName (target: TargetDescriptor): string | null {
@@ -673,7 +658,7 @@ class RenameSymbolProvider {
             const classCodeInfo = classEntry?.status === 'ok' ? classEntry.codeInfo : undefined
             const classInfo = classCodeInfo?.globalScopeInfo.classScope
             const classdefInfo = classInfo?.classdefInfo
-            const sourceIndex = getSourceIndexForEntry(classEntry, documentManager)
+            const sourceIndex = SourceIndex.forOpenDocumentEntry(classEntry, documentManager)
             if (classEntry == null || classCodeInfo == null || classInfo == null || classdefInfo == null || sourceIndex == null) {
                 return { ok: false, status: 'partial', reason: 'Owning classdef source is unavailable.' }
             }
@@ -868,7 +853,7 @@ class RenameSymbolProvider {
                 continue
             }
             const entry = this.fileInfoIndex.getEntryByCanonicalKey(key)
-            const sourceIndex = getSourceIndexForEntry(entry, documentManager)
+            const sourceIndex = SourceIndex.forOpenDocumentEntry(entry, documentManager)
             if (sourceIndex == null) {
                 return {
                     ok: false,
