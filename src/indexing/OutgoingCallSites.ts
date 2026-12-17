@@ -53,14 +53,11 @@ function occurrenceKey (range: Range, expression: string): string {
     return `${range.start.line}:${range.start.character}:${range.end.line}:${range.end.character}:${expression}`
 }
 
-function calleeIdentityKey (callee: OutgoingCallee): string {
-    return callee.kind === 'entity'
-        ? JSON.stringify(['entity', callee.entityId])
-        : JSON.stringify(['external', externalTargetKey(callee.externalTarget)])
-}
-
 function edgeIdentityKey (edge: ProvenCallEdge): string {
-    return JSON.stringify([calleeIdentityKey(edge), edge.edgeKind, edge.isVirtualDispatch])
+    const callee = edge.kind === 'entity'
+        ? ['entity', edge.entityId]
+        : ['external', externalTargetKey(edge.externalTarget)]
+    return JSON.stringify([callee, edge.edgeKind, edge.isVirtualDispatch])
 }
 
 function candidateIdentityKey (candidate: DefinitionCandidateV6): string {
@@ -73,28 +70,28 @@ function candidateIdentityKey (candidate: DefinitionCandidateV6): string {
     return JSON.stringify(['label', candidate.label])
 }
 
-function candidateIssueIdentityKey (candidate: DefinitionCandidateV6): string {
+function candidateIssueIdentity (candidate: DefinitionCandidateV6): readonly unknown[] {
     if (candidate.kind === 'local') {
-        return JSON.stringify(['local', candidate.label, candidate.entityId])
+        return ['local', candidate.label, candidate.entityId]
     }
     if (candidate.kind === 'external') {
         const target = candidate.externalTarget
-        return JSON.stringify([
+        return [
             'external',
             candidate.label,
             target.origin,
             target.qualifiedName,
             target.kind,
             target.origin === 'file' ? target.uri : null
-        ])
+        ]
     }
-    return JSON.stringify(['label', candidate.label])
+    return ['label', candidate.label]
 }
 
 function issueIdentityKey (issue: OutgoingIssue): string {
-    const candidates = issue.candidates.map(candidateIssueIdentityKey)
+    const candidates = issue.candidates.map(candidateIssueIdentity)
     return issue.issue === 'ambiguous'
-        ? JSON.stringify([issue.issue, normalizeAmbiguityCodes(issue.ambiguityCodes), candidates])
+        ? JSON.stringify([issue.issue, issue.ambiguityCodes, candidates])
         : JSON.stringify([issue.issue, issue.reason, candidates])
 }
 
@@ -296,20 +293,28 @@ export default class OutgoingCallSites {
     }
 
     finish (): { callees: OutgoingCallee[], issues: OutgoingIssue[], sites: CallSite[] } {
+        if (this.entries.size === 0) {
+            return { callees: [], issues: [], sites: [] }
+        }
+
         const sorted = Array.from(this.entries.values()).sort(compareSites)
         const callees: OutgoingCallee[] = []
         const issues: OutgoingIssue[] = []
-        const calleeIdByKey = new Map<string, number>()
-        const issueIdByKey = new Map<string, number>()
+        let calleeIdByKey: Map<string, number> | undefined
+        let issueIdByKey: Map<string, number> | undefined
 
         const internCallee = (callee: OutgoingCallee): number => {
-            const key = calleeIdentityKey(callee)
-            const existingId = calleeIdByKey.get(key)
+            const ids = calleeIdByKey ??= new Map<string, number>()
+            const identity = callee.kind === 'entity'
+                ? ['entity', callee.entityId]
+                : ['external', externalTargetKey(callee.externalTarget)]
+            const key = JSON.stringify(identity)
+            const existingId = ids.get(key)
             if (existingId !== undefined) {
                 return existingId
             }
             const id = callees.length
-            calleeIdByKey.set(key, id)
+            ids.set(key, id)
             callees.push(
                 callee.kind === 'entity'
                     ? { kind: 'entity', entityId: callee.entityId, targetKind: callee.targetKind }
@@ -319,19 +324,23 @@ export default class OutgoingCallSites {
         }
 
         const internIssue = (entry: MutableUnresolvedSite): number => {
+            if (entry.issue === 'ambiguous') {
+                entry.ambiguityCodes = normalizeAmbiguityCodes(entry.ambiguityCodes)
+            }
+            const ids = issueIdByKey ??= new Map<string, number>()
             const key = issueIdentityKey(entry)
-            const existingId = issueIdByKey.get(key)
+            const existingId = ids.get(key)
             if (existingId !== undefined) {
                 return existingId
             }
             const id = issues.length
-            issueIdByKey.set(key, id)
+            ids.set(key, id)
             const candidates = [...entry.candidates]
             issues.push(
                 entry.issue === 'ambiguous'
                     ? {
                             issue: 'ambiguous',
-                            ambiguityCodes: normalizeAmbiguityCodes(entry.ambiguityCodes),
+                            ambiguityCodes: entry.ambiguityCodes,
                             candidates
                         }
                     : {

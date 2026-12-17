@@ -362,17 +362,14 @@ export function materializeExactSymbolEntityForLocation (
 
     const allowSection = options.allowSection === true
     const expectedKinds = options.expectedKinds
-    const flattened = file.symbols.filter(f => {
+    const isEligible = (f: typeof file.symbols[number]): boolean => {
         if (!allowSection && f.leaf.symbol.kind === SymbolKind.Module) {
             return false
         }
-        if (expectedKinds != null && !expectedKinds.has(f.leaf.symbol.kind)) {
-            return false
-        }
-        return true
-    })
+        return expectedKinds == null || expectedKinds.has(f.leaf.symbol.kind)
+    }
 
-    const selectionMatches = flattened.filter(f => areRangesEqual(f.leaf.symbol.selectionRange, location.range))
+    const selectionMatches = file.symbols.filter(f => isEligible(f) && areRangesEqual(f.leaf.symbol.selectionRange, location.range))
     if (selectionMatches.length === 1) {
         return buildEntityFromFlattenedNode(canonicalUri, selectionMatches[0])
     }
@@ -380,7 +377,7 @@ export function materializeExactSymbolEntityForLocation (
         return null
     }
 
-    const fullRangeMatches = flattened.filter(f => areRangesEqual(f.leaf.symbol.range, location.range))
+    const fullRangeMatches = file.symbols.filter(f => isEligible(f) && areRangesEqual(f.leaf.symbol.range, location.range))
     if (fullRangeMatches.length === 1) {
         return buildEntityFromFlattenedNode(canonicalUri, fullRangeMatches[0])
     }
@@ -396,6 +393,10 @@ export function materializeExactSymbolEntityForLocation (
 export function orderDeclarationEntitySpecs (
     specs: readonly MaterializedNavigationEntitySpec[]
 ): MaterializedNavigationEntitySpec[] {
+    if (specs.length <= 1) {
+        return specs.slice()
+    }
+
     // Identify linked method keys that have both an implementation and a prototype present
     const methodKeysWithImpl = new Set<string>()
     for (const spec of specs) {
@@ -416,7 +417,7 @@ export function orderDeclarationEntitySpecs (
         }
     }
 
-    return [...deduped].sort((a, b) => {
+    return deduped.sort((a, b) => {
         // Rule 1: Concrete implementation beats its linked prototype for the same method
         if (a.linkedMethodKey != null && a.linkedMethodKey === b.linkedMethodKey) {
             const aProto = a.isPrototypeOfLinkedMethod === true ? 1 : 0
@@ -469,7 +470,7 @@ export function addDeclarationEntities (
             specs.push({ ...spec, source })
         }
     }
-    if (builder.getMissingSourceUris().length > 0) {
+    if (builder.hasMissingSources()) {
         return null
     }
 
@@ -501,24 +502,28 @@ export function encodeDefinitionCandidates (
                     entityId
                 })
             }
-        } else if (cand.kind === 'external') {
-            const label = cand.label.trim().length > 0 ? cand.label : cand.externalTarget.qualifiedName
+            continue
+        }
+
+        const trimmedLabel = cand.label.trim()
+        if (cand.kind === 'external') {
             candidates.push({
                 kind: 'external',
-                label,
+                label: trimmedLabel.length > 0 ? cand.label : cand.externalTarget.qualifiedName,
                 externalTarget: cand.externalTarget
             })
-        } else {
-            const label = cand.label.trim()
-            if (label.length > 0) {
-                candidates.push({
-                    kind: 'label',
-                    label
-                })
-            }
+        } else if (trimmedLabel.length > 0) {
+            candidates.push({
+                kind: 'label',
+                label: trimmedLabel
+            })
         }
     }
     return candidates
+}
+
+function nonBlankReason (reason: string | undefined): string | undefined {
+    return reason != null && reason.trim().length > 0 ? reason : undefined
 }
 
 export function buildDefinitionFromOutcome (
@@ -528,9 +533,7 @@ export function buildDefinitionFromOutcome (
 ): { result: DefinitionV6Result } | { missingSourceUris: readonly string[] } {
     if (outcome.status === 'external') {
         if (outcome.externalTarget == null) {
-            const reason = (outcome.reason != null && outcome.reason.trim().length > 0)
-                ? outcome.reason
-                : 'External declaration lacked verified target identity.'
+            const reason = nonBlankReason(outcome.reason) ?? 'External declaration lacked verified target identity.'
             return {
                 result: {
                     status: 'unsupported',
@@ -540,9 +543,7 @@ export function buildDefinitionFromOutcome (
             }
         }
         const externalTarget = outcome.externalTarget
-        const reason = (outcome.reason != null && outcome.reason.trim().length > 0)
-            ? outcome.reason
-            : `Symbol "${externalTarget.qualifiedName}" is declared outside the workspace.`
+        const reason = nonBlankReason(outcome.reason) ?? `Symbol "${externalTarget.qualifiedName}" is declared outside the workspace.`
         return {
             result: {
                 status: 'external',
@@ -554,9 +555,7 @@ export function buildDefinitionFromOutcome (
     }
 
     if (outcome.status === 'unsupported') {
-        const reason = (outcome.reason != null && outcome.reason.trim().length > 0)
-            ? outcome.reason
-            : 'Declaration lookup is not supported for this target.'
+        const reason = nonBlankReason(outcome.reason) ?? 'Declaration lookup is not supported for this target.'
         return {
             result: {
                 status: 'unsupported',
@@ -567,7 +566,7 @@ export function buildDefinitionFromOutcome (
     }
 
     if (outcome.status === 'not_found') {
-        const reason = (outcome.reason != null && outcome.reason.trim().length > 0) ? outcome.reason : undefined
+        const reason = nonBlankReason(outcome.reason)
         return {
             result: {
                 status: 'not_found',

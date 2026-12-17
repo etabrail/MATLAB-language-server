@@ -28,7 +28,10 @@ export class NavigationFileBuilder {
 
     /** Pin one committed revision per canonical file without emitting an empty group. */
     pinSource (uri: string, entry: Readonly<FileIndexEntry> | undefined): NavigationSourceRecord | null {
-        const key = canonicalFileKey(uri)
+        return this.pinSourceWithKey(uri, canonicalFileKey(uri), entry)
+    }
+
+    private pinSourceWithKey (uri: string, key: string, entry: Readonly<FileIndexEntry> | undefined): NavigationSourceRecord | null {
         const record = entry != null ? buildCommittedSource(entry, key) : null
         const previous = this.sourcesByKey.get(key)
         if (record == null || (previous != null && !sameSourceRevision(previous, record))) {
@@ -47,11 +50,11 @@ export class NavigationFileBuilder {
     }
 
     addEntity (spec: NavigationEntitySpec, entry: Readonly<FileIndexEntry> | undefined): string | null {
-        const source = this.pinSource(spec.uri, entry)
+        const fileKey = canonicalFileKey(spec.uri)
+        const source = this.pinSourceWithKey(spec.uri, fileKey, entry)
         if (source == null) {
             return null
         }
-        const fileKey = canonicalFileKey(source.uri)
         const key = `${spec.entityKind}|${fileKey}|${spec.range.start.line}:${spec.range.start.character}-${spec.range.end.line}:${spec.range.end.character}|${spec.selectionRange.start.line}:${spec.selectionRange.start.character}-${spec.selectionRange.end.line}:${spec.selectionRange.end.character}|${spec.namePath}|${spec.symbolKind}`
         const existingId = this.idByKey.get(key)
         if (existingId != null) {
@@ -71,17 +74,24 @@ export class NavigationFileBuilder {
         return id
     }
 
+    hasMissingSources (): boolean {
+        return this.missingSourceUris.size > 0
+    }
+
     getMissingSourceUris (): readonly string[] {
         return Array.from(this.missingSourceUris).sort(compareStrings)
     }
 
     buildFiles (): NavigationFile[] {
-        return this.getPinnedSources()
-            .filter(revision => (this.entitiesByKey.get(canonicalFileKey(revision.uri))?.length ?? 0) > 0)
-            .map(revision => ({
-                revision,
-                entities: [...(this.entitiesByKey.get(canonicalFileKey(revision.uri)) ?? [])]
-            }))
+        const files: NavigationFile[] = []
+        for (const revision of this.getPinnedSources()) {
+            const entities = this.entitiesByKey.get(canonicalFileKey(revision.uri)) ?? []
+            if (entities.length === 0) {
+                continue
+            }
+            files.push({ revision, entities: [...entities] })
+        }
+        return files
     }
 
     buildReferenceFiles (sitesByKey: ReadonlyMap<string, readonly ReferenceSite[]> = new Map()): ReferenceFile[] {

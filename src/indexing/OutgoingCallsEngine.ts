@@ -1282,6 +1282,14 @@ export async function analyzeOutgoingCalls (
     }> = []
     const handledStartKeys = new Set<string>()
 
+    const recordResolvedSite = (
+        range: Range,
+        expression: string,
+        edges: readonly ProvenCallEdge[]
+    ): void => {
+        sitesCollector.record({ range, expression, kind: 'resolved', edges })
+    }
+
     const recordUnresolvedSite = (
         range: Range,
         expression: string,
@@ -1405,12 +1413,7 @@ export async function analyzeOutgoingCalls (
             }
 
             if (edges.length > 0) {
-                sitesCollector.record({
-                    range: fromRange,
-                    expression,
-                    kind: 'resolved',
-                    edges
-                })
+                recordResolvedSite(fromRange, expression, edges)
             }
             return
         }
@@ -1429,12 +1432,7 @@ export async function analyzeOutgoingCalls (
             }
             const edge = buildExternalEdge(res.externalTarget, edgeKind, viaInstanceDispatch)
             if (edge != null) {
-                sitesCollector.record({
-                    range: fromRange,
-                    expression,
-                    kind: 'resolved',
-                    edges: [edge]
-                })
+                recordResolvedSite(fromRange, expression, [edge])
             }
             return
         }
@@ -1556,18 +1554,13 @@ export async function analyzeOutgoingCalls (
             if (targetEntry != null && isScriptEntry(targetEntry) && script != null) {
                 const entityId = registerEntity(script.fileEntity, targetEntry)
                 if (entityId != null) {
-                    sitesCollector.record({
-                        range: runCall.range,
-                        expression: runCall.expression,
-                        kind: 'resolved',
-                        edges: [{
-                            kind: 'entity',
-                            entityId,
-                            targetKind: 'script',
-                            edgeKind: 'dynamic_literal_call',
-                            isVirtualDispatch: false
-                        }]
-                    })
+                    recordResolvedSite(runCall.range, runCall.expression, [{
+                        kind: 'entity',
+                        entityId,
+                        targetKind: 'script',
+                        edgeKind: 'dynamic_literal_call',
+                        isVirtualDispatch: false
+                    }])
                     continue
                 }
             }
@@ -1585,12 +1578,7 @@ export async function analyzeOutgoingCalls (
         if (runRes.status === 'external') {
             const edge = buildExternalEdge(runRes.externalTarget, 'dynamic_literal_call', false)
             if (edge != null) {
-                sitesCollector.record({
-                    range: runCall.range,
-                    expression: runCall.expression,
-                    kind: 'resolved',
-                    edges: [edge]
-                })
+                recordResolvedSite(runCall.range, runCall.expression, [edge])
             }
             continue
         }
@@ -2022,12 +2010,7 @@ export async function analyzeOutgoingCalls (
                     false
                 )
                 if (edge != null) {
-                    sitesCollector.record({
-                        range: pending.fromRange,
-                        expression: pending.expression,
-                        kind: 'resolved',
-                        edges: [edge]
-                    })
+                    recordResolvedSite(pending.fromRange, pending.expression, [edge])
                 }
             } else {
                 recordUnresolvedSite(
