@@ -17,6 +17,7 @@ import { canonicalFileKey } from '../utils/CanonicalUriUtils'
 import { areRangesEqual } from '../utils/RangeUtils'
 import {
     EMPTY_SCOPE_IMPORT_TABLE,
+    findOpenDocumentByUri,
     functionScopeHasShadowingDeclaration,
     getDirectPresumedClassInstanceName,
     getGlobalScopeOf,
@@ -2181,8 +2182,7 @@ function getScopedIdAndCodeInfo (
     }
 
     if (trackedView == null) {
-        const textDocument = documentManager.get(uri) ??
-            documentManager.all().find(doc => canonicalFileKey(doc.uri) === canonicalFileKey(uri))
+        const textDocument = findOpenDocumentByUri(documentManager, uri)
         if (textDocument == null) {
             reportTelemetry(requestType, 'No document')
             return null

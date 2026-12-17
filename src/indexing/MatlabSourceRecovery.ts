@@ -133,8 +133,7 @@ export class SourceIndex {
     ): SourceIndex | null {
         if (text != null) return new SourceIndex(text)
         if (documents == null) return null
-        const key = canonicalFileKey(uri)
-        const doc = documents.get(uri) ?? documents.all().find(d => canonicalFileKey(d.uri) === key)
+        const doc = findOpenDocumentByUri(documents, uri)
         return doc != null ? SourceIndex.forDocument(doc) : null
     }
 
