@@ -5043,6 +5043,16 @@ async function verifyAndScanEntries (
     const targetDisplayName = target.kind === 'static_method' || target.kind === 'private_static_method'
         ? `${target.qualifiedClassName}.${target.memberName}`
         : target.qualifiedName
+    const targetLeadingNamesCache = new WeakMap<ActiveImportsSnapshot, ReadonlySet<string>>()
+    const getTargetLeadingNames = (activeImports: ActiveImportsSnapshot): ReadonlySet<string> => {
+        const cached = targetLeadingNamesCache.get(activeImports)
+        if (cached != null) {
+            return cached
+        }
+        const names = collectTargetLeadingNamesForScope(target, staticMatchClasses, activeImports)
+        targetLeadingNamesCache.set(activeImports, names)
+        return names
+    }
 
     // Phase 1: Parse scopes + Pass 5 dynamic dispatch metadata for every scanned file
     const inheritNestedImports = deps.inheritNestedImports !== false
@@ -5541,7 +5551,7 @@ async function verifyAndScanEntries (
             // AND invalidating typed-receiver facts for injected variables)
             const callerCtx = scopeCtxByKey?.get(runCall.scopeKey)
             const callerImports = callerCtx?.importTable.getScopeImports() ?? EMPTY_SCOPE_IMPORT_TABLE.getScopeImports()
-            const callerTargetLeadingNames = collectTargetLeadingNamesForScope(target, staticMatchClasses, callerImports)
+            const callerTargetLeadingNames = getTargetLeadingNames(callerImports)
 
             let scopeInjections = scriptInjectedVarsAfterRunByScope.get(scopeId)
             if (scopeInjections == null) {
@@ -5578,7 +5588,7 @@ async function verifyAndScanEntries (
                     callerInjectedVarsByScriptKey.set(executedScript.key, scriptCallerSet)
                 }
                 const scriptImports = executedScript.importTable.getScopeImports()
-                const scriptTargetLeadingNames = collectTargetLeadingNamesForScope(target, staticMatchClasses, scriptImports)
+                const scriptTargetLeadingNames = getTargetLeadingNames(scriptImports)
                 for (const cVar of callerVarsAtRun) {
                     scriptCallerSet.add(cVar)
                     if (
