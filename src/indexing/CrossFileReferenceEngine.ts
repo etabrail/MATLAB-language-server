@@ -5968,10 +5968,13 @@ function collectLocalFileDynamicDispatch (
             if (otherEntry == null || otherEntry.status !== 'ok' || otherEntry.codeInfo == null) {
                 continue
             }
-            const otherSource = SourceIndex.forEntry(otherEntry, deps.documentManager, deps.trackedView)
-            const otherScopes = collectOwnedScopes(otherEntry.codeInfo, otherSource, inheritNestedImports)
-            const otherFsPath = tryGetNormalizedFsPath(otherEntry.uri) ?? ''
-            const otherDynamic = analyzeFileDynamicDispatch(otherEntry.codeInfo, otherSource, otherFsPath, otherScopes)
+            let otherDynamic = dynamic
+            if (key !== selfKey) {
+                const otherSource = SourceIndex.forEntry(otherEntry, deps.documentManager, deps.trackedView)
+                const otherScopes = collectOwnedScopes(otherEntry.codeInfo, otherSource, inheritNestedImports)
+                const otherFsPath = tryGetNormalizedFsPath(otherEntry.uri) ?? ''
+                otherDynamic = analyzeFileDynamicDispatch(otherEntry.codeInfo, otherSource, otherFsPath, otherScopes)
+            }
             for (const evalCall of otherDynamic.evalCalls) {
                 if (!evalCall.targetsCallerOrDynamicWorkspace) {
                     continue
