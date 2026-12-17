@@ -847,7 +847,6 @@ function projectExactImportsForRename (
 
 interface FileExactImportProjection {
     readonly byScope: ReadonlyMap<ValidatorScopeContext['scope'], ScopeExactImportProjection>
-    readonly ownExactByScope: ReadonlyMap<ValidatorScopeContext['scope'], ProposedExactImport>
 }
 
 /**
@@ -862,14 +861,7 @@ function projectFileExactImports (
     newQualifiedName: string
 ): FileExactImportProjection {
     const byScope = projectExactImportsForRename(scopes, oldName, newName, oldQualifiedName, newQualifiedName)
-    const ownExactByScope = new Map<ValidatorScopeContext['scope'], ProposedExactImport>()
-    for (const ctx of scopes) {
-        const projection = byScope.get(ctx.scope)
-        if (projection != null) {
-            ownExactByScope.set(ctx.scope, projection.proposed)
-        }
-    }
-    return { byScope, ownExactByScope }
+    return { byScope }
 }
 
 type LexicalStep1Or2Result =
@@ -890,7 +882,7 @@ type LexicalStep1Or2Result =
 function resolveLexicalStep1Or2 (
     ctx: ValidatorScopeContext,
     name: string,
-    ownExactByScope: ReadonlyMap<ValidatorScopeContext['scope'], ProposedExactImport>,
+    exactImportByScope: ReadonlyMap<ValidatorScopeContext['scope'], { readonly proposed: ProposedExactImport }>,
     sourceIndex: SourceIndex | null,
     isR2019bOrLater: boolean
 ): LexicalStep1Or2Result {
@@ -899,7 +891,7 @@ function resolveLexicalStep1Or2 (
         chain.push(ctx.parentFunctionScopes[idx])
     }
     const resolveOwnExact = (scope: ValidatorScopeContext['scope']): { readonly winner: 'exact_import', readonly qualifiedName: string } | { readonly winner: 'disputed' } | { readonly winner: 'none' } => {
-        const own = ownExactByScope.get(scope)
+        const own = exactImportByScope.get(scope)?.proposed
         if (own == null || own.kind === 'absent') {
             return { winner: 'none' }
         }
@@ -958,7 +950,7 @@ class FileImportPrecedenceAnalysis {
     resolve (ctx: ValidatorScopeContext): LexicalStep1Or2Result {
         const state = this.getState(ctx)
         state.step12 ??= resolveLexicalStep1Or2(
-            ctx, this.newName, this.projection.ownExactByScope, this.sourceIndex, this.isR2019bOrLater
+            ctx, this.newName, this.projection.byScope, this.sourceIndex, this.isR2019bOrLater
         )
         return state.step12
     }
@@ -2189,13 +2181,13 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         } else if (target.kind === 'local_class' && target.memberKind === 'method') {
             // Check class methods' bare calls/local vars/imports/wildcards/private helpers won't capture or collide with renamed private method
             for (const { cKey, cEntry, cCodeInfo, cSource, cDirPath, cBaseName, cScopes } of classPreps) {
-                const ownExactByScope = new Map<ValidatorScopeContext['scope'], ProposedExactImport>()
+                const exactImportByScope = new Map<ValidatorScopeContext['scope'], { readonly proposed: ProposedExactImport }>()
                 for (const ctx of cScopes) {
                     const qName = ctx.importTable.getOwnExactByAlias().get(newName)
-                    ownExactByScope.set(
-                        ctx.scope,
-                        qName != null ? { kind: 'unique', qualifiedName: qName, introduced: false } : { kind: 'absent' }
-                    )
+                    const proposed: ProposedExactImport = qName != null
+                        ? { kind: 'unique', qualifiedName: qName, introduced: false }
+                        : { kind: 'absent' }
+                    exactImportByScope.set(ctx.scope, { proposed })
                 }
                 const privateDirHit = cDirPath.length > 0
                     ? await checkDirHasShadowingEntry(path.join(cDirPath, 'private'), newName, {
@@ -2216,7 +2208,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     if (ctx.scope instanceof MatlabFunctionScopeInfo && isPositionWithinRange(loc.range.start, ctx.scope.declarationNameId.range)) {
                         continue
                     }
-                    const step12 = resolveLexicalStep1Or2(ctx, newName, ownExactByScope, cSource, envInfo.isR2019bOrLater)
+                    const step12 = resolveLexicalStep1Or2(ctx, newName, exactImportByScope, cSource, envInfo.isR2019bOrLater)
                     if (step12.winner === 'variable') {
                         emitSiteConflict(
                             'step1_variable_capture',
@@ -2282,7 +2274,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 // Check if renaming private method to `newName` would hijack any existing bare `newName` call
                 // reaching Step 7 (respecting full Steps 1-6 precedence and computed object arguments like `newM(C())`!).
                 for (const ctx of cScopes) {
-                    const step12 = resolveLexicalStep1Or2(ctx, newName, ownExactByScope, cSource, envInfo.isR2019bOrLater)
+                    const step12 = resolveLexicalStep1Or2(ctx, newName, exactImportByScope, cSource, envInfo.isR2019bOrLater)
                     if (step12.winner !== 'none') {
                         continue
                     }
