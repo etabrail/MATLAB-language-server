@@ -18,7 +18,7 @@ import {
 } from '../indexing/ClassHierarchyIndex'
 import { analyzeFileDynamicDispatch } from '../indexing/DynamicDispatchAnalyzer'
 import { EMPTY_SCOPE_IMPORT_TABLE, parseScopeImports, ScopeImportTable, SourceIndex } from '../indexing/MatlabSourceRecovery'
-import { TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
+import { isStaticMethodTarget, TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
 import { canonicalFileKey, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
 
 export type ContractGuardOperation = 'delete' | 'rename'
@@ -1358,7 +1358,7 @@ export function evaluateMatlabContractGuards (input: ContractGuardInput): Contra
         )
     }
 
-    if (target.kind === 'static_method' || target.kind === 'private_static_method') {
+    if (isStaticMethodTarget(target)) {
         return evaluateMethodGuards(
             operation,
             target.canonicalClassDefKey,

@@ -292,6 +292,10 @@ TargetDescriptor,
 { kind: 'static_method' | 'private_static_method' }
 >
 
+export function isStaticMethodTarget (target: TargetDescriptor): target is StaticMethodTargetDescriptor {
+    return target.kind === 'static_method' || target.kind === 'private_static_method'
+}
+
 interface ExternalUsageProbe {
     readonly kind: 'external_usage'
     readonly expressionComponents: NamedRange[]
@@ -3715,12 +3719,12 @@ function collectCandidatesForFile (
     const fileKey = file.key
     const inheritNestedImports = file.inheritNestedImports
 
-    const targetExpectedKey = target.kind === 'static_method' || target.kind === 'private_static_method'
+    const targetExpectedKey = isStaticMethodTarget(target)
         ? target.canonicalClassDefKey
         : target.canonicalDefKey
 
     const targetPackage = target.packageName
-    const targetQualifiedClassOrFunc = target.kind === 'static_method' || target.kind === 'private_static_method'
+    const targetQualifiedClassOrFunc = isStaticMethodTarget(target)
         ? target.qualifiedClassName
         : target.qualifiedName
 
@@ -3926,7 +3930,7 @@ function collectCandidatesForFile (
                         false
                     )
                 }
-            } else if (target.kind === 'static_method' || target.kind === 'private_static_method') {
+            } else if (isStaticMethodTarget(target)) {
                 for (const clsDesc of staticMatchClasses) {
                     if (lastPrefixComp.name !== clsDesc.className) {
                         continue
@@ -4391,7 +4395,7 @@ function collectCandidatesForFile (
     // Static-Method Variable-Receiver & Chained/Dynamic Receiver Checks
     // (`v.memberName`, `obj.(m)()`, `objs(1).memberName()`, `getObj().memberName()`)
     // ------------------------------------------------------------------------
-    if (target.kind === 'static_method' || target.kind === 'private_static_method') {
+    if (isStaticMethodTarget(target)) {
         const typedProps = sourceIndex != null
             ? parseTypedProperties(sourceIndex, codeInfo.associatedClassInfo)
             : new Map<string, string>()
@@ -5031,7 +5035,7 @@ async function verifyAndScanEntries (
 
     const entryKeySet = new Set<string>(entryKeys)
     const staticMatchClasses: readonly StaticMatchClassDescriptor[] =
-        target.kind === 'static_method' || target.kind === 'private_static_method'
+        isStaticMethodTarget(target)
             ? (staticInheritance?.matchClasses ?? [{
                     canonicalClassDefKey: target.canonicalClassDefKey,
                     className: target.className,
@@ -5040,7 +5044,7 @@ async function verifyAndScanEntries (
                 }])
             : []
     const externalStaticMatchClasses = staticInheritance?.externalMatchClasses ?? []
-    const targetDisplayName = target.kind === 'static_method' || target.kind === 'private_static_method'
+    const targetDisplayName = isStaticMethodTarget(target)
         ? `${target.qualifiedClassName}.${target.memberName}`
         : target.qualifiedName
     const targetLeadingNamesCache = new WeakMap<ActiveImportsSnapshot, ReadonlySet<string>>()
@@ -5517,7 +5521,7 @@ async function verifyAndScanEntries (
             }
 
             // Emit reference to script file if the target itself IS that file
-            const targetDefKey = target.kind === 'static_method' || target.kind === 'private_static_method'
+            const targetDefKey = isStaticMethodTarget(target)
                 ? target.canonicalClassDefKey
                 : target.canonicalDefKey
             if (resolved.scriptKey === targetDefKey) {

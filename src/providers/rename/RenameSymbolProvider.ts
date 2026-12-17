@@ -53,6 +53,7 @@ import {
     CrossFileReferencesDependencies,
     partialReferenceReason,
     findOpenDocumentByUri,
+    isStaticMethodTarget,
     resolveTargetDescriptor,
     TargetDescriptor
 } from '../../indexing/CrossFileReferenceEngine'
@@ -817,7 +818,7 @@ class RenameSymbolProvider {
                 }
             }
             if (
-                (target.kind === 'static_method' || target.kind === 'private_static_method') &&
+                isStaticMethodTarget(target) &&
                 !methodAttrs.isStatic
             ) {
                 return {

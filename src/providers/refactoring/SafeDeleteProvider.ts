@@ -24,7 +24,7 @@ import FileInfoIndex, {
 } from '../../indexing/FileInfoIndex'
 import WorkspaceIndexer from '../../indexing/WorkspaceIndexer'
 import { ClassHierarchyIndex, getWorkspaceMethodAttributes } from '../../indexing/ClassHierarchyIndex'
-import { findOpenDocumentByUri, partialReferenceReason, TargetDescriptor } from '../../indexing/CrossFileReferenceEngine'
+import { findOpenDocumentByUri, isStaticMethodTarget, partialReferenceReason, TargetDescriptor } from '../../indexing/CrossFileReferenceEngine'
 import { RecordedReferenceOccurrence } from '../../indexing/ReferenceOccurrences'
 import {
     classifyPropertyAttributes,
@@ -1014,7 +1014,7 @@ export default class SafeDeleteProvider {
                 }
             }
             if (
-                (target.kind === 'static_method' || target.kind === 'private_static_method') &&
+                isStaticMethodTarget(target) &&
                 !methodAttrs.isStatic
             ) {
                 return {

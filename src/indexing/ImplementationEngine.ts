@@ -37,7 +37,7 @@ import {
     MethodBlockAttributes,
     SourceIndex
 } from './MatlabSourceRecovery'
-import { resolveTargetDescriptor } from './CrossFileReferenceEngine'
+import { isStaticMethodTarget, resolveTargetDescriptor } from './CrossFileReferenceEngine'
 import {
     classifyClassFolderRelation,
     collectEligibleWorkspaceKeys,
@@ -649,7 +649,7 @@ async function resolveImplementationTarget (
         }
     }
 
-    if (target.kind === 'static_method' || target.kind === 'private_static_method') {
+    if (isStaticMethodTarget(target)) {
         const ownerEntry = readEntryByKey(target.canonicalClassDefKey, deps)
         const ownerMethod = ownerEntry?.status === 'ok'
             ? ownerEntry.codeInfo?.globalScopeInfo.classScope?.functionScopes.get(target.memberName)
