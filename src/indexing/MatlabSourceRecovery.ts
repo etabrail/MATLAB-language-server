@@ -3330,57 +3330,25 @@ export function findAnonymousLambdaParamAtPosition (
 // 5. Persistent Variable Declaration Recovery Parser
 // ============================================================================
 
-const persistentDeclarationsCache = new WeakMap<SourceIndex, WeakMap<MatlabFunctionScopeInfo, ReadonlyMap<string, readonly Range[]>>>()
-
-/**
- * Recovers all `persistent v1 v2 ...` declarations owned directly by `fnScope`
- * (excluding nested functions, comments, block comments, and string/char literals).
- *
- * Returns a map from variable name to the exact UTF-16 declaration identifier ranges
- * within `fnScope`.
- */
-export function parsePersistentDeclarations (
+function scanDeclarationStatements (
     sourceIndex: SourceIndex,
-    fnScope: MatlabFunctionScopeInfo
-): ReadonlyMap<string, readonly Range[]> {
-    let sourceCache = persistentDeclarationsCache.get(sourceIndex)
-    if (sourceCache == null) {
-        sourceCache = new WeakMap<MatlabFunctionScopeInfo, ReadonlyMap<string, readonly Range[]>>()
-        persistentDeclarationsCache.set(sourceIndex, sourceCache)
-    }
-    const cached = sourceCache.get(fnScope)
-    if (cached != null) {
-        return cached
-    }
-
+    scopeStart: number,
+    scopeEnd: number,
+    excludedRanges: ReadonlyArray<{ start: number, end: number }>,
+    declarationKeyword: 'persistent' | 'global'
+): Map<string, Range[]> {
     const text = sourceIndex.text
-    const scopeStart = sourceIndex.positionToOffset(fnScope.range.start)
-    const scopeEnd = sourceIndex.positionToOffset(fnScope.range.end)
-
-    // Collect sorted direct nested-function offset intervals to skip cleanly
-    const nestedRanges: Array<{ start: number, end: number }> = []
-    for (const nestedInfo of fnScope.functionScopes.values()) {
-        if (nestedInfo.functionScopeInfo != null) {
-            nestedRanges.push({
-                start: sourceIndex.positionToOffset(nestedInfo.functionScopeInfo.range.start),
-                end: sourceIndex.positionToOffset(nestedInfo.functionScopeInfo.range.end)
-            })
-        }
-    }
-    nestedRanges.sort((a, b) => a.start - b.start)
-
     const declarations = new Map<string, Range[]>()
     let i = scopeStart
-    let nestedIdx = 0
+    let excludedIdx = 0
     let atStatementStart = true
 
     while (i < scopeEnd && i < text.length) {
-        // Skip any nested function body whose range starts at or before i
-        while (nestedIdx < nestedRanges.length && nestedRanges[nestedIdx].end <= i) {
-            nestedIdx += 1
+        while (excludedIdx < excludedRanges.length && excludedRanges[excludedIdx].end <= i) {
+            excludedIdx += 1
         }
-        if (nestedIdx < nestedRanges.length && i >= nestedRanges[nestedIdx].start && i < nestedRanges[nestedIdx].end) {
-            i = nestedRanges[nestedIdx].end
+        if (excludedIdx < excludedRanges.length && i >= excludedRanges[excludedIdx].start && i < excludedRanges[excludedIdx].end) {
+            i = excludedRanges[excludedIdx].end
             atStatementStart = true
             continue
         }
@@ -3423,10 +3391,10 @@ export function parsePersistentDeclarations (
 
         if (atStatementStart && isIdentifierStart(ch)) {
             const kw = readIdentifierAt(text, i)
-            if (kw != null && kw.name === 'persistent') {
+            if (kw != null && kw.name === declarationKeyword) {
                 const wsAfterKw = skipHorizontalWhitespaceAndContinuations(text, kw.endOffset)
                 const nextCh = text[wsAfterKw.offset]
-                // Ensure `persistent` is actually the declaration keyword (not `persistent = ...`, `persistent(...)`, or `persistent.x`)
+                // Exclude assignments, calls, and property accesses.
                 if (!wsAfterKw.unterminatedContinuation && nextCh !== '=' && nextCh !== '(' && nextCh !== '.') {
                     let cur = wsAfterKw.offset
                     while (cur < scopeEnd && cur < text.length) {
@@ -3462,7 +3430,7 @@ export function parsePersistentDeclarations (
                 }
             }
             if (kw != null) {
-                // Control-flow introducers like `else`, `try`, `otherwise` can precede another statement on the same line
+                // Control-flow introducers can precede another statement on the same line.
                 atStatementStart = kw.name === 'else' || kw.name === 'try' || kw.name === 'otherwise'
                 i = kw.endOffset
                 continue
@@ -3473,6 +3441,48 @@ export function parsePersistentDeclarations (
         i += 1
     }
 
+    return declarations
+}
+
+const persistentDeclarationsCache = new WeakMap<SourceIndex, WeakMap<MatlabFunctionScopeInfo, ReadonlyMap<string, readonly Range[]>>>()
+
+/**
+ * Recovers all `persistent v1 v2 ...` declarations owned directly by `fnScope`
+ * (excluding nested functions, comments, block comments, and string/char literals).
+ *
+ * Returns a map from variable name to the exact UTF-16 declaration identifier ranges
+ * within `fnScope`.
+ */
+export function parsePersistentDeclarations (
+    sourceIndex: SourceIndex,
+    fnScope: MatlabFunctionScopeInfo
+): ReadonlyMap<string, readonly Range[]> {
+    let sourceCache = persistentDeclarationsCache.get(sourceIndex)
+    if (sourceCache == null) {
+        sourceCache = new WeakMap<MatlabFunctionScopeInfo, ReadonlyMap<string, readonly Range[]>>()
+        persistentDeclarationsCache.set(sourceIndex, sourceCache)
+    }
+    const cached = sourceCache.get(fnScope)
+    if (cached != null) {
+        return cached
+    }
+
+    const scopeStart = sourceIndex.positionToOffset(fnScope.range.start)
+    const scopeEnd = sourceIndex.positionToOffset(fnScope.range.end)
+
+    // Collect sorted direct nested-function offset intervals to skip cleanly
+    const nestedRanges: Array<{ start: number, end: number }> = []
+    for (const nestedInfo of fnScope.functionScopes.values()) {
+        if (nestedInfo.functionScopeInfo != null) {
+            nestedRanges.push({
+                start: sourceIndex.positionToOffset(nestedInfo.functionScopeInfo.range.start),
+                end: sourceIndex.positionToOffset(nestedInfo.functionScopeInfo.range.end)
+            })
+        }
+    }
+    nestedRanges.sort((a, b) => a.start - b.start)
+
+    const declarations = scanDeclarationStatements(sourceIndex, scopeStart, scopeEnd, nestedRanges, 'persistent')
     sourceCache.set(fnScope, declarations)
     return declarations
 }
@@ -3530,107 +3540,7 @@ export function parseGlobalDeclarations (
     }
     excludedRanges.sort((a, b) => a.start - b.start)
 
-    const declarations = new Map<string, Range[]>()
-    let i = scopeStart
-    let exclIdx = 0
-    let atStatementStart = true
-
-    while (i < scopeEnd && i < text.length) {
-        while (exclIdx < excludedRanges.length && excludedRanges[exclIdx].end <= i) {
-            exclIdx += 1
-        }
-        if (exclIdx < excludedRanges.length && i >= excludedRanges[exclIdx].start && i < excludedRanges[exclIdx].end) {
-            i = excludedRanges[exclIdx].end
-            atStatementStart = true
-            continue
-        }
-
-        const ch = text[i]
-        if (isHorizontalSpace(ch)) {
-            i += 1
-            continue
-        }
-        if (ch === '\n' || ch === ';' || ch === ',') {
-            atStatementStart = true
-            i += 1
-            continue
-        }
-        if (ch === '"') {
-            i = Math.min(scopeEnd, skipDoubleQuotedString(text, i))
-            atStatementStart = false
-            continue
-        }
-        if (ch === '\'' && !isTransposeQuote(text, i)) {
-            i = Math.min(scopeEnd, skipSingleQuotedCharVector(text, i))
-            atStatementStart = false
-            continue
-        }
-        if (ch === '%') {
-            const lineStart = text.lastIndexOf('\n', i - 1) + 1
-            const marker = getBlockCommentMarkerOnLine(text, lineStart)
-            if (marker?.kind === 'open') {
-                i = Math.min(scopeEnd, skipBlockCommentFromLineStart(text, lineStart))
-            } else {
-                i = Math.min(scopeEnd, skipLineComment(text, i))
-            }
-            continue
-        }
-        if (text.startsWith('...', i)) {
-            const ws = skipHorizontalWhitespaceAndContinuations(text, i)
-            i = Math.min(scopeEnd, ws.offset)
-            continue
-        }
-
-        if (atStatementStart && isIdentifierStart(ch)) {
-            const kw = readIdentifierAt(text, i)
-            if (kw != null && kw.name === 'global') {
-                const wsAfterKw = skipHorizontalWhitespaceAndContinuations(text, kw.endOffset)
-                const nextCh = text[wsAfterKw.offset]
-                if (!wsAfterKw.unterminatedContinuation && nextCh !== '=' && nextCh !== '(' && nextCh !== '.') {
-                    let cur = wsAfterKw.offset
-                    while (cur < scopeEnd && cur < text.length) {
-                        const ws = skipHorizontalWhitespaceAndContinuations(text, cur)
-                        if (ws.unterminatedContinuation) {
-                            cur = ws.offset
-                            break
-                        }
-                        cur = ws.offset
-                        if (cur >= scopeEnd || cur >= text.length) {
-                            break
-                        }
-                        const c = text[cur]
-                        if (c === '\n' || c === ';' || c === ',' || c === '%' || c === ')' || c === ']' || c === '}') {
-                            break
-                        }
-                        const ident = readIdentifierAt(text, cur)
-                        if (ident == null || ident.endOffset > scopeEnd) {
-                            break
-                        }
-                        const range = sourceIndex.rangeFromOffsets(cur, ident.endOffset)
-                        const existing = declarations.get(ident.name)
-                        if (existing != null) {
-                            existing.push(range)
-                        } else {
-                            declarations.set(ident.name, [range])
-                        }
-                        cur = ident.endOffset
-                    }
-                    i = cur
-                    atStatementStart = false
-                    continue
-                }
-            }
-            if (kw != null) {
-                atStatementStart = kw.name === 'else' || kw.name === 'try' || kw.name === 'otherwise'
-                i = kw.endOffset
-                continue
-            }
-        }
-
-        atStatementStart = false
-        i += 1
-    }
-
+    const declarations = scanDeclarationStatements(sourceIndex, scopeStart, scopeEnd, excludedRanges, 'global')
     sourceCache.set(scope, declarations)
     return declarations
 }
