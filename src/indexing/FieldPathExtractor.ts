@@ -4110,7 +4110,7 @@ export function extractFileFieldPathIR (
 ): FileFieldPathIR {
     const uri = toCanonicalFileUri(codeInfo.uri)
     const canonicalKey = canonicalFileKey(uri)
-    const sourceIndex = new SourceIndex(normalizedSourceText)
+    const sourceIndex = SourceIndex.forNormalizedText(codeInfo, normalizedSourceText)
     const pkg = codeInfo.package
 
     const ownedScopeEntries: Array<{

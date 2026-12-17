@@ -311,7 +311,9 @@ class NavigationSupportProvider {
 
         const entry = this.fileInfoIndex.getEntry(uri)
         const sourceText = entry?.normalizedSourceText ?? normalizeMatlabSourceText(textDocument.getText())
-        const sourceIndex = sourceText.length > 0 ? new SourceIndex(sourceText) : null
+        const sourceIndex = sourceText.length > 0
+            ? SourceIndex.forNormalizedText(entry ?? codeInfo, sourceText)
+            : null
 
         if (hierarchicalDocumentSymbolSupport) {
             return this._createHierarchicalDocumentSymbols(codeInfo, sourceIndex)

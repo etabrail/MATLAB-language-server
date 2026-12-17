@@ -1124,7 +1124,7 @@ function findPrototypeHelpFallback (
     if (proto == null || canonicalFileKey(proto.uri) !== classEntry.canonicalKey) {
         return { helpText: null, methodAttrs: null }
     }
-    const classSourceIndex = new SourceIndex(classEntry.normalizedSourceText)
+    const classSourceIndex = SourceIndex.forNormalizedText(classEntry, classEntry.normalizedSourceText)
     const methodAttrs = classifyMethodAttributes(classSourceIndex, ownerClassdef, proto.declarationNameId.range.start)
     const preHelp = extractPreDeclarationHelpBlock(
         classSourceIndex,
@@ -1219,7 +1219,7 @@ function classifyExactLocationInEntry (
         return null
     }
     const codeInfo = entry.codeInfo
-    const sourceIndex = new SourceIndex(entry.normalizedSourceText)
+    const sourceIndex = SourceIndex.forNormalizedText(entry, entry.normalizedSourceText)
     const range = loc.range
 
     // 1. Classdef & class members
@@ -1747,7 +1747,7 @@ export function formatNotFoundFallbackHover (
         return null
     }
     const codeInfo = entry.codeInfo
-    const sourceIndex = new SourceIndex(entry.normalizedSourceText)
+    const sourceIndex = SourceIndex.forNormalizedText(entry, entry.normalizedSourceText)
 
     // 1. Bare `global G` declaration recovery
     const enclosing = findInnermostEnclosingScope(codeInfo, position)

@@ -40,10 +40,7 @@ export function findOpenDocumentByUri (
 interface CachedSourceIndex {
     readonly sourceText: string
     readonly sourceIndex: SourceIndex
-}
-
-interface CachedDocumentSourceIndex extends CachedSourceIndex {
-    readonly version: number
+    readonly version?: number
 }
 
 /**
@@ -51,8 +48,7 @@ interface CachedDocumentSourceIndex extends CachedSourceIndex {
  * (single leading BOM already stripped, CRLF/CR already normalized to LF).
  */
 export class SourceIndex {
-    private static readonly entrySourceCache = new WeakMap<Readonly<FileIndexEntry>, CachedSourceIndex>()
-    private static readonly documentSourceCache = new WeakMap<TextDocument, CachedDocumentSourceIndex>()
+    private static readonly sourceCache = new WeakMap<object, CachedSourceIndex>()
 
     readonly lineStarts: readonly number[]
 
@@ -76,13 +72,7 @@ export class SourceIndex {
 
         const sourceText = entry.normalizedSourceText
         if (sourceText != null) {
-            const cached = SourceIndex.entrySourceCache.get(entry)
-            if (cached?.sourceText === sourceText) {
-                return cached.sourceIndex
-            }
-            const sourceIndex = new SourceIndex(sourceText)
-            SourceIndex.entrySourceCache.set(entry, { sourceText, sourceIndex })
-            return sourceIndex
+            return SourceIndex.forNormalizedText(entry, sourceText)
         }
         return SourceIndex.untracked(entry.uri, documents)
     }
@@ -118,14 +108,26 @@ export class SourceIndex {
         return doc != null ? SourceIndex.forDocument(doc) : SourceIndex.forEntry(entry)
     }
 
+    static forNormalizedText (owner: object, sourceText: string): SourceIndex {
+        return SourceIndex.fromOwnedText(owner, sourceText)
+    }
+
     static forDocument (document: TextDocument): SourceIndex {
-        const sourceText = document.getText()
-        const cached = SourceIndex.documentSourceCache.get(document)
-        if (cached?.version === document.version && cached.sourceText === sourceText) {
+        return SourceIndex.fromOwnedText(document, document.getText(), document.version, true)
+    }
+
+    private static fromOwnedText (
+        owner: object,
+        sourceText: string,
+        version?: number,
+        normalize = false
+    ): SourceIndex {
+        const cached = SourceIndex.sourceCache.get(owner)
+        if (cached?.sourceText === sourceText && cached.version === version) {
             return cached.sourceIndex
         }
-        const sourceIndex = new SourceIndex(normalizeMatlabSourceText(sourceText))
-        SourceIndex.documentSourceCache.set(document, { version: document.version, sourceText, sourceIndex })
+        const sourceIndex = new SourceIndex(normalize ? normalizeMatlabSourceText(sourceText) : sourceText)
+        SourceIndex.sourceCache.set(owner, { sourceText, sourceIndex, version })
         return sourceIndex
     }
 

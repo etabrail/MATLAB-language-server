@@ -398,7 +398,7 @@ export default class MatlabSymbolCatalog {
                 committedText != null &&
                 committedText.length > 0
             const sourceIndex = needsSourceIndex && committedText != null
-                ? new SourceIndex(committedText)
+                ? SourceIndex.forNormalizedText(entry, committedText)
                 : null
 
             const tree = buildPhysicalFileSymbolTree(codeInfo, sourceIndex)
