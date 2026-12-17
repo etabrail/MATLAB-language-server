@@ -72,11 +72,56 @@ export function assertRefused (
             constructor_name_collision: true,
             step2_exact_import_conflict: true,
             step2_exact_import_variable_conflict: true,
-            step2_exact_import_nested_fn_conflict: true
+            step2_exact_import_nested_fn_conflict: true,
+            builtin_shadowing: true,
+            namespace_or_path_shadowing: true,
+            namespace_precedence_shadowing: true,
+            path_shadowing: true,
+            pre_r2026a_class_precedence: true,
+            shadows_bare_reference: true,
+            simulink_model_shadowing: true,
+            step1_variable_capture: true,
+            step2_exact_import_capture: true,
+            step2_import_hijack: true,
+            step3_nested_function_capture: true,
+            step4_local_function_capture: true,
+            step5_wildcard_import_capture: true,
+            step5_wildcard_reverse_capture: true,
+            step6_private_function_capture: true,
+            step7_object_function_capture: true,
+            step8_simulink_model_capture: true,
+            step9_current_folder_capture: true,
+            step10_builtin_capture: true,
+            step10_path_capture: true
         }
         const resourceCauses: Record<string, true> = {
             destination_exists: true,
             filesystem_shadowing: true
+        }
+        const siteCauses: Record<string, true> = {
+            pre_r2026a_class_precedence: true,
+            shadows_bare_reference: true,
+            step1_variable_capture: true,
+            step2_exact_import_capture: true,
+            step2_import_hijack: true,
+            step3_nested_function_capture: true,
+            step4_local_function_capture: true,
+            step5_wildcard_import_capture: true,
+            step5_wildcard_reverse_capture: true,
+            step6_private_function_capture: true,
+            step7_object_function_capture: true,
+            step8_simulink_model_capture: true,
+            step9_current_folder_capture: true,
+            step10_builtin_capture: true,
+            step10_path_capture: true
+        }
+        const destinationCauses: Record<string, true> = {
+            builtin_shadowing: true,
+            namespace_or_path_shadowing: true,
+            namespace_precedence_shadowing: true,
+            path_shadowing: true,
+            pre_r2026a_class_precedence: true,
+            simulink_model_shadowing: true
         }
         for (const collision of result.collisions) {
             assert.strictEqual(collision.kind in retiredKinds, false, 'Unexpected retired collision kind')
@@ -104,11 +149,18 @@ export function assertRefused (
                 assert.deepStrictEqual(Object.keys(collision.range.end).sort(), ['character', 'line'])
                 assert.strictEqual('causes' in collision, false)
                 assert.strictEqual('relatedUri' in collision, false)
-            } else {
-                assert.strictEqual('causes' in collision, false)
-                assert.strictEqual('bindingKind' in collision, false)
-                const keys = ['kind', 'uri', ...('range' in collision ? ['range'] : []), ...('relatedUri' in collision ? ['relatedUri'] : [])]
+            } else if (collision.kind === 'site_conflict') {
+                const keys = ['cause', 'kind', 'range', 'uri', ...('relatedUri' in collision ? ['relatedUri'] : [])]
                 assert.deepStrictEqual(Object.keys(collision).sort(), keys.sort())
+                assert.ok(collision.cause in siteCauses, `Unexpected site cause: ${collision.cause}`)
+                assert.deepStrictEqual(Object.keys(collision.range).sort(), ['end', 'start'])
+                assert.deepStrictEqual(Object.keys(collision.range.start).sort(), ['character', 'line'])
+                assert.deepStrictEqual(Object.keys(collision.range.end).sort(), ['character', 'line'])
+            } else {
+                assert.strictEqual(collision.kind, 'destination_conflict')
+                const keys = ['cause', 'kind', 'uri', ...('relatedUri' in collision ? ['relatedUri'] : [])]
+                assert.deepStrictEqual(Object.keys(collision).sort(), keys.sort())
+                assert.ok(collision.cause in destinationCauses, `Unexpected destination cause: ${collision.cause}`)
             }
         }
     }

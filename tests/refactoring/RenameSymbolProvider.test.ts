@@ -727,7 +727,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             // Reject renaming `store` to `helperCall` (would shadow bare function call!)
             const shadow = await h.planRename(uri, [1, 16], 'helperCall')
             assertRefused(shadow, 'rejected')
-            assert.ok(shadow.collisions.some(c => c.kind === 'shadows_bare_reference'))
+            assert.ok(shadow.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'shadows_bare_reference'))
         } finally {
             await h.cleanup()
         }
@@ -1102,7 +1102,11 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             })
             const dispRes = await h.planRename(fnUri, [0, 14], 'disp')
             assertRefused(dispRes, 'rejected')
-            assert.ok(dispRes.collisions.some(c => c.kind === 'builtin_shadowing'))
+            assert.deepStrictEqual(dispRes.collisions, [{
+                kind: 'destination_conflict',
+                uri: fnUri,
+                cause: 'builtin_shadowing'
+            }])
 
             // Literal string-dispatch (`feval('myFunc')`) -> rejected as a blocking site, not a name collision
             h.probeHandler.fn = (req) => ({
@@ -1202,7 +1206,12 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             h.resolveMap.set('FooCls.nsClash', { status: 'resolved', uri: nsUri, canonicalKey: canonicalFileKey(nsUri), fsPath: tryGetNormalizedFsPath(nsUri)! })
             const nsRes = await h.planRename(clsUri, [2, 23], 'nsClash')
             assertRefused(nsRes, 'rejected')
-            assert.ok(nsRes.collisions.some(c => c.kind === 'namespace_precedence_shadowing'))
+            assert.deepStrictEqual(nsRes.collisions, [{
+                kind: 'destination_conflict',
+                uri: nsUri,
+                cause: 'namespace_precedence_shadowing',
+                relatedUri: clsUri
+            }])
         } finally {
             await h.cleanup()
         }
@@ -1692,6 +1701,470 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     oldUri: fooUri,
                     newUri: toCanonicalFileUri(path.join(h.rootDir, 'Foo.m')),
                     options: { overwrite: false, ignoreIfExists: false }
+                }])
+            } finally {
+                await h.cleanup()
+            }
+        })
+    })
+
+    describe('v49 single-count rename conflicts', () => {
+        const addPackageFunction = async (h: RenameTestHarness, pkg: string, name: string): Promise<string> => {
+            const uri = await h.addDiskFile(`+${pkg}/${name}.m`, `function ${name}()\nend\n`, makeCodeInfo({
+                package: pkg,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn(name, [0, 9, 0, 9 + name.length], [0, 0, 1, 3])]
+                }
+            }))
+            const qualified = `${pkg}.${name}`
+            h.resolveMap.set(qualified, { status: 'resolved', uri, canonicalKey: canonicalFileKey(uri), fsPath: tryGetNormalizedFsPath(uri)! })
+            return uri
+        }
+
+        const addRootFunction = async (h: RenameTestHarness, name: string): Promise<string> => {
+            const uri = await h.addDiskFile(`${name}.m`, `function ${name}()\nend\n`, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn(name, [0, 9, 0, 9 + name.length], [0, 0, 1, 3])]
+                }
+            }))
+            h.resolveMap.set(name, { status: 'resolved', uri, canonicalKey: canonicalFileKey(uri), fsPath: tryGetNormalizedFsPath(uri)! })
+            return uri
+        }
+
+        const addDemoCaller = async (
+            h: RenameTestHarness,
+            lines: string[],
+            refs: CodeInfo['globalScope']['functionOrUnboundReferences']
+        ): Promise<string> => {
+            const uri = await h.addDiskFile('demo.m', lines.join('\n') + '\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('demo', [0, 9, 0, 13], [0, 0, lines.length - 1, 3], {
+                        functionOrUnboundReferences: refs
+                    })]
+                }
+            }))
+            h.resolveMap.set('demo', { status: 'resolved', uri, canonicalKey: canonicalFileKey(uri), fsPath: tryGetNormalizedFsPath(uri)! })
+            return uri
+        }
+
+        const importRefs = (line: number, indent: number, qualified: string): CodeInfo['globalScope']['functionOrUnboundReferences'] => [
+            makeRef(line, indent, 'import'),
+            makeRef(line, indent + 7, qualified)
+        ]
+
+        const emptyProbe = (req: SymbolCollisionProbeRequest): SymbolCollisionProbeResult => ({
+            candidate: req.candidate,
+            contextDir: req.contextDir ?? '',
+            entries: [],
+            isBuiltin: false,
+            existCode: 0,
+            hasLoadedSimulinkModel: false
+        })
+
+        it('reports one destination conflict when both lookup contexts find the same built-in or loaded Simulink model', async () => {
+            const h = await createRenameHarness()
+            try {
+                const fnUri = await addRootFunction(h, 'myHelperFunction')
+                await h.openDoc(fnUri)
+
+                h.probeHandler.fn = req => ({
+                    ...emptyProbe(req),
+                    entries: req.candidate === 'disp' ? ['built-in (C:\\MATLAB\\disp)'] : [],
+                    isBuiltin: req.candidate === 'disp',
+                    existCode: req.candidate === 'disp' ? 5 : 0
+                })
+                const builtinRes = await h.planRename(fnUri, [0, 12], 'disp')
+                assertRefused(builtinRes, 'rejected')
+                assert.deepStrictEqual(builtinRes.collisions, [{
+                    kind: 'destination_conflict',
+                    uri: fnUri,
+                    cause: 'builtin_shadowing'
+                }])
+
+                h.probeHandler.fn = req => ({
+                    ...emptyProbe(req),
+                    hasLoadedSimulinkModel: req.candidate === 'slModel'
+                })
+                const modelRes = await h.planRename(fnUri, [0, 12], 'slModel')
+                assertRefused(modelRes, 'rejected')
+                assert.deepStrictEqual(modelRes.collisions, [{
+                    kind: 'destination_conflict',
+                    uri: fnUri,
+                    cause: 'simulink_model_shadowing'
+                }])
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('counts repeated path probes once and distinct context paths twice', async () => {
+            const h = await createRenameHarness()
+            try {
+                const fnUri = await addRootFunction(h, 'myHelperFunction')
+                await h.openDoc(fnUri)
+                const onePath = path.join(h.rootDir, 'extOne', 'taken.m')
+                const twoPath = path.join(h.rootDir, 'extTwo', 'taken.m')
+                await h.addRawDiskFile('extOne/taken.m', 'function taken()\nend\n')
+                await h.addRawDiskFile('extTwo/taken.m', 'function taken()\nend\n')
+
+                // 1. Only the default context finds a path -> 1 record
+                h.probeHandler.fn = req => ({
+                    ...emptyProbe(req),
+                    entries: req.candidate === 'taken' && (req.contextDir ?? '').length === 0 ? [onePath] : []
+                })
+                const oneRes = await h.planRename(fnUri, [0, 12], 'taken')
+                assertRefused(oneRes, 'rejected')
+                assert.deepStrictEqual(oneRes.collisions, [{
+                    kind: 'destination_conflict',
+                    uri: fnUri,
+                    cause: 'path_shadowing',
+                    relatedUri: toCanonicalFileUri(onePath)
+                }])
+
+                // 2. Both contexts find the SAME path -> 1 record
+                h.probeHandler.fn = req => ({
+                    ...emptyProbe(req),
+                    entries: req.candidate === 'taken' ? [onePath] : []
+                })
+                const sameRes = await h.planRename(fnUri, [0, 12], 'taken')
+                assertRefused(sameRes, 'rejected')
+                assert.deepStrictEqual(sameRes.collisions, [{
+                    kind: 'destination_conflict',
+                    uri: fnUri,
+                    cause: 'path_shadowing',
+                    relatedUri: toCanonicalFileUri(onePath)
+                }])
+
+                // 3. Default context and package-root context find DIFFERENT paths -> 2 records
+                h.probeHandler.fn = req => ({
+                    ...emptyProbe(req),
+                    entries: req.candidate === 'taken'
+                        ? [(req.contextDir ?? '').length > 0 ? twoPath : onePath]
+                        : []
+                })
+                const diffRes = await h.planRename(fnUri, [0, 12], 'taken')
+                assertRefused(diffRes, 'rejected')
+                assert.deepStrictEqual(diffRes.collisions, [
+                    {
+                        kind: 'destination_conflict',
+                        uri: fnUri,
+                        cause: 'path_shadowing',
+                        relatedUri: toCanonicalFileUri(onePath)
+                    },
+                    {
+                        kind: 'destination_conflict',
+                        uri: fnUri,
+                        cause: 'path_shadowing',
+                        relatedUri: toCanonicalFileUri(twoPath)
+                    }
+                ])
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('selects one exact-import site conflict for mixed exact and wildcard imports in either order', async () => {
+            for (const [first, second] of [
+                ['    import package.sampleFunction', '    import package.*'],
+                ['    import package.*', '    import package.sampleFunction']
+            ] as const) {
+                const h = await createRenameHarness()
+                try {
+                    const fnUri = await addPackageFunction(h, 'package', 'sampleFunction')
+                    const firstQualified = first.endsWith('.*') ? 'package.*' : 'package.sampleFunction'
+                    const secondQualified = second.endsWith('.*') ? 'package.*' : 'package.sampleFunction'
+                    const demoUri = await addDemoCaller(h, [
+                        'function demo()',
+                        first,
+                        second,
+                        '    sampleFunction(1,2,3);',
+                        '    taken();',
+                        'end'
+                    ], [
+                        ...importRefs(1, 4, firstQualified),
+                        ...importRefs(2, 4, secondQualified),
+                        makeRef(3, 4, 'sampleFunction'),
+                        makeRef(4, 4, 'taken')
+                    ])
+                    await h.openDoc(fnUri)
+
+                    const res = await h.planRename(fnUri, [0, 12], 'taken')
+                    assertRefused(res, 'rejected')
+                    assert.deepStrictEqual(res.collisions, [{
+                        kind: 'site_conflict',
+                        uri: demoUri,
+                        range: Range.create(4, 4, 4, 9),
+                        cause: 'step2_import_hijack'
+                    }])
+                } finally {
+                    await h.cleanup()
+                }
+            }
+        })
+
+        it('reports two mixed-import sites for two calls and keeps exact-only, wildcard-only, and unedited-file controls', async () => {
+            // 1. Two affected calls in one caller -> 2 distinct site conflicts
+            {
+                const h = await createRenameHarness()
+                try {
+                    const fnUri = await addPackageFunction(h, 'package', 'sampleFunction')
+                    const demoUri = await addDemoCaller(h, [
+                        'function demo()',
+                        '    import package.sampleFunction',
+                        '    import package.*',
+                        '    sampleFunction(1,2,3);',
+                        '    taken(); taken();',
+                        'end'
+                    ], [
+                        ...importRefs(1, 4, 'package.sampleFunction'),
+                        ...importRefs(2, 4, 'package.*'),
+                        makeRef(3, 4, 'sampleFunction'),
+                        makeRef(4, 4, 'taken'),
+                        makeRef(4, 13, 'taken')
+                    ])
+                    await h.openDoc(fnUri)
+                    const res = await h.planRename(fnUri, [0, 12], 'taken')
+                    assertRefused(res, 'rejected')
+                    assert.deepStrictEqual(res.collisions, [
+                        { kind: 'site_conflict', uri: demoUri, range: Range.create(4, 4, 4, 9), cause: 'step2_import_hijack' },
+                        { kind: 'site_conflict', uri: demoUri, range: Range.create(4, 13, 4, 18), cause: 'step2_import_hijack' }
+                    ])
+                } finally {
+                    await h.cleanup()
+                }
+            }
+
+            // 2. Exact-only control -> 1 step2_import_hijack
+            {
+                const h = await createRenameHarness()
+                try {
+                    const fnUri = await addPackageFunction(h, 'package', 'sampleFunction')
+                    const demoUri = await addDemoCaller(h, [
+                        'function demo()',
+                        '    import package.sampleFunction',
+                        '    sampleFunction(1,2,3);',
+                        '    taken();',
+                        'end'
+                    ], [
+                        ...importRefs(1, 4, 'package.sampleFunction'),
+                        makeRef(2, 4, 'sampleFunction'),
+                        makeRef(3, 4, 'taken')
+                    ])
+                    await h.openDoc(fnUri)
+                    const res = await h.planRename(fnUri, [0, 12], 'taken')
+                    assertRefused(res, 'rejected')
+                    assert.deepStrictEqual(res.collisions, [
+                        { kind: 'site_conflict', uri: demoUri, range: Range.create(3, 4, 3, 9), cause: 'step2_import_hijack' }
+                    ])
+                } finally {
+                    await h.cleanup()
+                }
+            }
+
+            // 3. Wildcard-only control -> 1 step5_wildcard_reverse_capture
+            {
+                const h = await createRenameHarness()
+                try {
+                    const fnUri = await addPackageFunction(h, 'package', 'sampleFunction')
+                    const demoUri = await addDemoCaller(h, [
+                        'function demo()',
+                        '    import package.*',
+                        '    sampleFunction(1,2,3);',
+                        '    taken();',
+                        'end'
+                    ], [
+                        ...importRefs(1, 4, 'package.*'),
+                        makeRef(2, 4, 'sampleFunction'),
+                        makeRef(3, 4, 'taken')
+                    ])
+                    await h.openDoc(fnUri)
+                    const res = await h.planRename(fnUri, [0, 12], 'taken')
+                    assertRefused(res, 'rejected')
+                    assert.deepStrictEqual(res.collisions, [
+                        { kind: 'site_conflict', uri: demoUri, range: Range.create(3, 4, 3, 9), cause: 'step5_wildcard_reverse_capture' }
+                    ])
+                } finally {
+                    await h.cleanup()
+                }
+            }
+
+            // 4. Mixed-import file with NO edited call sites -> still selects exact import over wildcard
+            {
+                const h = await createRenameHarness()
+                try {
+                    const fnUri = await addPackageFunction(h, 'package', 'sampleFunction')
+                    const callerUri = await addDemoCaller(h, [
+                        'function demo()',
+                        '    sampleFunction(1,2,3);',
+                        'end'
+                    ], [makeRef(1, 4, 'sampleFunction')])
+                    const sideUri = await h.addDiskFile('side.m', [
+                        'function side()',
+                        '    import package.sampleFunction',
+                        '    import package.*',
+                        '    taken();',
+                        'end'
+                    ].join('\n') + '\n', makeCodeInfo({
+                        globalScope: {
+                            variableDefinitions: [],
+                            variableReferences: [],
+                            functionOrUnboundReferences: [],
+                            globals: [],
+                            functionScopes: [makeFn('side', [0, 9, 0, 13], [0, 0, 4, 3], {
+                                functionOrUnboundReferences: [
+                                    ...importRefs(1, 4, 'package.sampleFunction'),
+                                    ...importRefs(2, 4, 'package.*'),
+                                    makeRef(3, 4, 'taken')
+                                ]
+                            })]
+                        }
+                    }))
+                    h.resolveMap.set('side', { status: 'resolved', uri: sideUri, canonicalKey: canonicalFileKey(sideUri), fsPath: tryGetNormalizedFsPath(sideUri)! })
+                    await h.openDoc(fnUri)
+                    const res = await h.planRename(fnUri, [0, 12], 'taken')
+                    assertRefused(res, 'rejected')
+                    assert.deepStrictEqual(res.collisions, [
+                        { kind: 'site_conflict', uri: sideUri, range: Range.create(3, 4, 3, 9), cause: 'step2_import_hijack' }
+                    ])
+                    assert.ok(callerUri.length > 0)
+                } finally {
+                    await h.cleanup()
+                }
+            }
+        })
+
+        it('selects one private-static mixed-import site conflict and discards collector and projection state on retry', async () => {
+            const h = await createRenameHarness()
+            try {
+                const privLines = [
+                    'classdef PrivCls',
+                    '    methods (Static, Access = private)',
+                    '        function privFn()',
+                    '        end',
+                    '    end',
+                    '    methods (Static)',
+                    '        function run()',
+                    '            import PrivCls.privFn',
+                    '            import PrivCls.*',
+                    '            privFn();',
+                    '            taken();',
+                    '        end',
+                    '    end',
+                    'end'
+                ]
+                const privUri = await h.addDiskFile('PrivCls.m', privLines.join('\n') + '\n', makeCodeInfo({
+                    hasClassInfo: true,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'PrivCls', range: [0, 9, 0, 16] },
+                            range: [0, 0, 13, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [],
+                            methodsBlocks: [
+                                { name: 'methods', range: [1, 4, 4, 7] },
+                                { name: 'methods', range: [5, 4, 12, 7] }
+                            ],
+                            eventsBlocks: [],
+                            enumerationsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('privFn', [2, 17, 2, 23], [2, 8, 3, 11], { isStaticMethod: true, isPublic: false }),
+                                makeFn('run', [6, 17, 6, 20], [6, 8, 11, 11], {
+                                    isStaticMethod: true,
+                                    functionOrUnboundReferences: [
+                                        ...importRefs(7, 12, 'PrivCls.privFn'),
+                                        ...importRefs(8, 12, 'PrivCls.*'),
+                                        makeRef(9, 12, 'privFn'),
+                                        makeRef(10, 12, 'taken')
+                                    ]
+                                })
+                            ]
+                        }
+                    }
+                }))
+                h.resolveMap.set('PrivCls', { status: 'resolved', uri: privUri, canonicalKey: canonicalFileKey(privUri), fsPath: tryGetNormalizedFsPath(privUri)! })
+                await h.openDoc(privUri)
+
+                let planCalls = 0
+                const origPlanRename = h.renameProvider.planRename.bind(h.renameProvider)
+                h.renameProvider.planRename = async (...args) => {
+                    const draft = await origPlanRename(...args)
+                    planCalls++
+                    if (planCalls === 1) {
+                        assert.ok('collisions' in draft && draft.collisions.length === 1)
+                        h.pathResolver.invalidateCache()
+                    }
+                    return draft
+                }
+                let attempts = 0
+                const source = buildCommittedSource(h.fileInfoIndex.getEntry(privUri), canonicalFileKey(privUri))
+                assert.ok(source != null)
+                const retryRes = await h.session.plan({
+                    operation: 'rename',
+                    target: { kind: 'position', source, position: Position.create(2, 17) },
+                    newName: 'taken'
+                }, h.documentManager, { onAttempt: () => { attempts++ } })
+                assert.strictEqual(attempts, 2)
+                assert.strictEqual(planCalls, 2)
+                assertRefused(retryRes, 'rejected')
+                assert.ok('collisions' in retryRes)
+                assert.deepStrictEqual(retryRes.collisions, [{
+                    kind: 'site_conflict',
+                    uri: privUri,
+                    range: Range.create(10, 12, 10, 17),
+                    cause: 'step2_import_hijack'
+                }])
+
+                // Destination conflict collector also resets across retries
+                const fnUri = await addRootFunction(h, 'myHelperFunction')
+                await h.openDoc(fnUri)
+                h.probeHandler.fn = req => ({
+                    ...emptyProbe(req),
+                    isBuiltin: req.candidate === 'disp',
+                    existCode: req.candidate === 'disp' ? 5 : 0
+                })
+                planCalls = 0
+                h.renameProvider.planRename = async (...args) => {
+                    const draft = await origPlanRename(...args)
+                    planCalls++
+                    if (planCalls === 1) {
+                        assert.ok('collisions' in draft && draft.collisions.length === 1)
+                        h.pathResolver.invalidateCache()
+                    }
+                    return draft
+                }
+                const fnSource = buildCommittedSource(h.fileInfoIndex.getEntry(fnUri), canonicalFileKey(fnUri))
+                assert.ok(fnSource != null)
+                const destRetry = await h.session.plan({
+                    operation: 'rename',
+                    target: { kind: 'position', source: fnSource, position: Position.create(0, 12) },
+                    newName: 'disp'
+                }, h.documentManager)
+                assertRefused(destRetry, 'rejected')
+                assert.ok('collisions' in destRetry)
+                assert.deepStrictEqual(destRetry.collisions, [{
+                    kind: 'destination_conflict',
+                    uri: fnUri,
+                    cause: 'builtin_shadowing'
                 }])
             } finally {
                 await h.cleanup()
@@ -2236,12 +2709,14 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                         range: Range.create(0, 14, 0, 19)
                     },
                     {
-                        kind: 'step1_variable_capture',
+                        kind: 'site_conflict',
+                        cause: 'step1_variable_capture',
                         uri: sideUri,
                         range: Range.create(2, 4, 2, 9)
                     },
                     {
-                        kind: 'step1_variable_capture',
+                        kind: 'site_conflict',
+                        cause: 'step1_variable_capture',
                         uri: sideUri,
                         range: Range.create(2, 13, 2, 18)
                     }
@@ -2308,12 +2783,14 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                         range: Range.create(1, 0, 1, 5)
                     },
                     {
-                        kind: 'step1_variable_capture',
+                        kind: 'site_conflict',
+                        cause: 'step1_variable_capture',
                         uri: scriptUri,
                         range: Range.create(2, 0, 2, 5)
                     },
                     {
-                        kind: 'step1_variable_capture',
+                        kind: 'site_conflict',
+                        cause: 'step1_variable_capture',
                         uri: scriptUri,
                         range: Range.create(2, 9, 2, 14)
                     }
@@ -2412,7 +2889,8 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                         range: Range.create(6, 21, 6, 26)
                     },
                     {
-                        kind: 'step1_variable_capture',
+                        kind: 'site_conflict',
+                        cause: 'step1_variable_capture',
                         uri: privUri,
                         range: Range.create(8, 12, 8, 18)
                     }
@@ -2634,8 +3112,8 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 assert.strictEqual(res.reasonCode, 'rename_collision')
                 assert.deepStrictEqual(res.collisions, [
                     { kind: 'binding_conflict', bindingKind: 'local_function', uri, range: Range.create(5, 9, 5, 14) },
-                    { kind: 'shadows_bare_reference', uri, range: Range.create(10, 4, 10, 9) },
-                    { kind: 'shadows_bare_reference', uri, range: Range.create(10, 13, 10, 18) }
+                    { kind: 'site_conflict', cause: 'shadows_bare_reference', uri, range: Range.create(10, 4, 10, 9) },
+                    { kind: 'site_conflict', cause: 'shadows_bare_reference', uri, range: Range.create(10, 13, 10, 18) }
                 ])
 
                 await assert.rejects(
@@ -3215,7 +3693,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 assertRefused(res, 'rejected')
                 assert.deepStrictEqual(res.collisions, [
                     { kind: 'binding_conflict', bindingKind: 'variable', uri, range: Range.create(0, 9, 0, 13) },
-                    { kind: 'shadows_bare_reference', uri, range: Range.create(2, 4, 2, 8) }
+                    { kind: 'site_conflict', cause: 'shadows_bare_reference', uri, range: Range.create(2, 4, 2, 8) }
                 ])
                 assert.strictEqual(await readDemoFile(h), before)
             } finally {
@@ -3255,7 +3733,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 const res = await h.planRename(uri, [7, 9], 'size')
                 assertRefused(res, 'rejected')
                 assert.deepStrictEqual(res.collisions, [
-                    { kind: 'shadows_bare_reference', uri, range: Range.create(2, 4, 2, 8) },
+                    { kind: 'site_conflict', cause: 'shadows_bare_reference', uri, range: Range.create(2, 4, 2, 8) },
                     { kind: 'binding_conflict', bindingKind: 'variable', uri, range: Range.create(4, 8, 4, 12) }
                 ])
                 await assert.rejects(
@@ -3310,7 +3788,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 assert.deepStrictEqual(res.collisions, [
                     { kind: 'binding_conflict', bindingKind: 'explicit_import', uri, range: Range.create(1, 15, 1, 20) },
                     { kind: 'binding_conflict', bindingKind: 'explicit_import', uri, range: Range.create(4, 19, 4, 24) },
-                    { kind: 'shadows_bare_reference', uri, range: Range.create(5, 8, 5, 13) }
+                    { kind: 'site_conflict', cause: 'shadows_bare_reference', uri, range: Range.create(5, 8, 5, 13) }
                 ])
                 await assert.rejects(
                     async () => await h.renameProvider.handleRenameRequest(
@@ -3801,7 +4279,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 assertRefused(res, 'rejected')
                 assert.deepStrictEqual(res.collisions, [
                     { kind: 'binding_conflict', bindingKind: 'explicit_import', uri, range: Range.create(3, 19, 3, 24) },
-                    { kind: 'shadows_bare_reference', uri, range: Range.create(4, 12, 4, 17) }
+                    { kind: 'site_conflict', cause: 'shadows_bare_reference', uri, range: Range.create(4, 12, 4, 17) }
                 ])
                 await assert.rejects(
                     async () => await h.renameProvider.handleRenameRequest(
@@ -3887,8 +4365,8 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 assert.ok('collisions' in res)
                 assert.deepStrictEqual(res.collisions, [
                     { kind: 'binding_conflict', bindingKind: 'variable', uri, range: Range.create(0, 14, 0, 18) },
-                    { kind: 'shadows_bare_reference', uri, range: Range.create(14, 4, 14, 8) },
-                    { kind: 'shadows_bare_reference', uri, range: Range.create(14, 13, 14, 17) }
+                    { kind: 'site_conflict', cause: 'shadows_bare_reference', uri, range: Range.create(14, 4, 14, 8) },
+                    { kind: 'site_conflict', cause: 'shadows_bare_reference', uri, range: Range.create(14, 13, 14, 17) }
                 ])
                 assert.strictEqual(await readDemoFile(h), before)
 
@@ -4021,7 +4499,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }))
             const revReject = await h.planRename(fnUri, [0, 14], 'newFn')
             assertRefused(revReject, 'rejected')
-            assert.ok(revReject.collisions.some(c => c.kind === 'step5_wildcard_reverse_capture'))
+            assert.ok(revReject.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'step5_wildcard_reverse_capture'))
 
             // Now test root function `rootFn.m` captured at Step 6 (`private/`), Step 7 (object method), Step 8 (Simulink), & pre-R2026a `@Class`
             const rootFnSrc = 'function y = rootFn(a)\n    y = a;\nend\n'
@@ -4065,7 +4543,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             await h.addRawDiskFile('app/private/privTarget.m', 'function y = privTarget(a)\n    y = a;\nend\n')
             const step6 = await h.planRename(rootFnUri, [0, 14], 'privTarget')
             assertRefused(step6, 'rejected')
-            assert.ok(step6.collisions.some(c => c.kind === 'step6_private_function_capture'))
+            assert.ok(step6.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'step6_private_function_capture'))
 
             // Preserve percent signs in the method path before the MATLAB annotation.
             const methodPath = path.join(h.rootDir, '100%complete', '@Widget', 'objMethod.m')
@@ -4079,7 +4557,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             })
             const step7 = await h.planRename(rootFnUri, [0, 14], 'objMethod')
             assertRefused(step7, 'rejected')
-            const methodCapture = step7.collisions.find(c => c.kind === 'step7_object_function_capture')
+            const methodCapture = step7.collisions.find(c => c.kind === 'site_conflict' && c.cause === 'step7_object_function_capture')
             assert.ok(methodCapture != null && 'relatedUri' in methodCapture)
             assert.strictEqual(methodCapture.relatedUri, toCanonicalFileUri(methodPath))
 
@@ -4094,7 +4572,10 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             })
             const step8 = await h.planRename(rootFnUri, [0, 14], 'slModel')
             assertRefused(step8, 'rejected')
-            assert.ok(step8.collisions.some(c => c.kind === 'simulink_model_shadowing' || c.kind === 'step8_simulink_model_capture'))
+            assert.ok(step8.collisions.some(c =>
+                (c.kind === 'destination_conflict' && c.cause === 'simulink_model_shadowing') ||
+                (c.kind === 'site_conflict' && c.cause === 'step8_simulink_model_capture')
+            ))
 
             // Step 10 pre-R2026a `@Class` precedence
             h.envInfo.value = {
@@ -4114,7 +4595,9 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             })
             const pre26a = await h.planRename(rootFnUri, [0, 14], 'OldStyleCls')
             assertRefused(pre26a, 'rejected')
-            assert.ok(pre26a.collisions.some(c => c.kind === 'pre_r2026a_class_precedence'))
+            assert.ok(pre26a.collisions.some(c =>
+                (c.kind === 'destination_conflict' || c.kind === 'site_conflict') && c.cause === 'pre_r2026a_class_precedence'
+            ))
         } finally {
             await h.cleanup()
         }
@@ -5000,7 +5483,8 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     range: Range.create(3, 17, 3, 23)
                 },
                 {
-                    kind: 'step2_import_hijack',
+                    kind: 'site_conflict',
+                    cause: 'step2_import_hijack',
                     uri: importCallerUri,
                     range: Range.create(2, 19, 2, 25)
                 }
@@ -5107,7 +5591,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             // Instance method `instMethod` MUST be caught even across line continuation `bareFn ...\n (w)`!
             const step7Hit = await h.planRename(bareFnUri, [0, 15], 'instMethod')
             assertRefused(step7Hit, 'rejected')
-            assert.ok(step7Hit.collisions.some(c => c.kind === 'step7_object_function_capture'))
+            assert.ok(step7Hit.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'step7_object_function_capture'))
 
             // 3. `which` path folder containing "not found" MUST still collide (not skipped!),
             //    and folder named `SimulinkHelpers` MUST NOT trigger `step9_simulink_model_collision`!
@@ -5143,12 +5627,20 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }
             const nfCol = await h.planRename(bareFnUri, [0, 15], 'notFoundDirTarget')
             assertRefused(nfCol, 'rejected')
-            assert.ok(nfCol.collisions.some(c => c.kind === 'path_shadowing' || c.kind === 'step10_path_capture'))
+            assert.ok(nfCol.collisions.some(c =>
+                (c.kind === 'destination_conflict' && c.cause === 'path_shadowing') ||
+                (c.kind === 'site_conflict' && c.cause === 'step10_path_capture')
+            ))
 
             const simFolderCol = await h.planRename(bareFnUri, [0, 15], 'simFolderTarget')
             assertRefused(simFolderCol, 'rejected')
-            assert.ok(simFolderCol.collisions.every(c => c.kind !== 'simulink_model_shadowing' && c.kind !== 'step8_simulink_model_capture'))
-            assert.ok(simFolderCol.collisions.some(c => c.kind === 'path_shadowing' || c.kind === 'step10_path_capture'))
+            assert.ok(simFolderCol.collisions.every(c =>
+                !('cause' in c && (c.cause === 'simulink_model_shadowing' || c.cause === 'step8_simulink_model_capture'))
+            ))
+            assert.ok(simFolderCol.collisions.some(c =>
+                (c.kind === 'destination_conflict' && c.cause === 'path_shadowing') ||
+                (c.kind === 'site_conflict' && c.cause === 'step10_path_capture')
+            ))
         } finally {
             await h.cleanup()
         }
@@ -5519,7 +6011,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             await h.openDoc(bareFnUri)
             const step7Block = await h.planRename(bareFnUri, [0, 15], 'targetM')
             assertRefused(step7Block, 'rejected')
-            assert.ok(step7Block.collisions.some(c => c.kind === 'step7_object_function_capture'))
+            assert.ok(step7Block.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'step7_object_function_capture'))
 
             // 2. Rule 1: `s.(m) ...\n%{\n=\n%}\n();` MUST NOT stop at the commented `=` -> fails closed (`partial`)!
             const staticClsSrc = [
@@ -5658,7 +6150,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
 
             const res = await h.planRename(clsUri, [2, 19], 'newPriv')
             assertRefused(res, 'rejected')
-            assert.ok(res.collisions.some(c => c.kind === 'step5_wildcard_reverse_capture'))
+            assert.ok(res.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'step5_wildcard_reverse_capture'))
         } finally {
             await h.cleanup()
         }
@@ -5945,7 +6437,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             // Under R2019b+: local function outranks wildcard import -> REJECTED (`step4_local_function_capture`)!
             const r19bRes = await h.planRename(pkgFnUri, [0, 15], 'targetLocal')
             assertRefused(r19bRes, 'rejected')
-            assert.ok(r19bRes.collisions.some(c => c.kind === 'step4_local_function_capture'))
+            assert.ok(r19bRes.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'step4_local_function_capture'))
 
             // Under R2019a (isR2019bOrLater=false): wildcard import outranks local function -> COMPLETE!
             h.envInfo.value = {
@@ -6084,8 +6576,8 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             // Simulink class method is NOT a loaded Simulink model (`simulink_model_shadowing`); only Step 7 object method applies!
             const slMethodRes = await h.planRename(bareFnUri, [0, 15], 'slMethodName')
             assertRefused(slMethodRes, 'rejected')
-            assert.ok(slMethodRes.collisions.every(c => c.kind !== 'simulink_model_shadowing'))
-            assert.ok(slMethodRes.collisions.some(c => c.kind === 'step7_object_function_capture'))
+            assert.ok(slMethodRes.collisions.every(c => !('cause' in c && c.cause === 'simulink_model_shadowing')))
+            assert.ok(slMethodRes.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'step7_object_function_capture'))
 
             // 2. Strictly private external members do NOT cause false rejection in derived workspace classes!
             h.externalMetaMap.set('ExtPrivBase', {
@@ -6477,7 +6969,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }))
             const revWcHit = await h.planRename(pkgFnUri, [0, 15], 'newFn')
             assertRefused(revWcHit, 'rejected')
-            assert.ok(revWcHit.collisions.some(c => c.kind === 'step5_wildcard_reverse_capture'))
+            assert.ok(revWcHit.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'step5_wildcard_reverse_capture'))
 
             h.fileInfoIndex.deleteFile(revNestedUri)
             h.eligibleFileKeys.delete(canonicalFileKey(revNestedUri))
@@ -6529,7 +7021,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }))
             const r19aVarConflict = await h.planRename(pkgFnUri, [0, 15], 'x')
             assertRefused(r19aVarConflict, 'rejected')
-            assert.ok(r19aVarConflict.collisions.some(c => c.kind === 'step1_variable_capture'))
+            assert.ok(r19aVarConflict.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'step1_variable_capture'))
 
             h.fileInfoIndex.deleteFile(r19aOuterVarUri)
             h.eligibleFileKeys.delete(canonicalFileKey(r19aOuterVarUri))
@@ -6678,12 +7170,12 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             // Competing `import Other.*` before `import ClsWc.*` captures `targetWc()` -> REJECTED!
             const privStaticWcHit = await h.planRename(clsWcUri, [2, 19], 'targetWc')
             assertRefused(privStaticWcHit, 'rejected')
-            assert.ok(privStaticWcHit.collisions.some(c => c.kind === 'step5_wildcard_import_capture'))
+            assert.ok(privStaticWcHit.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'step5_wildcard_import_capture'))
 
             // High #4b: private instance method `oldPrivInst(obj)` in method with `import Other.*` -> REJECTED!
             const privInstWcHit = await h.planRename(clsWcUri, [7, 19], 'targetWc')
             assertRefused(privInstWcHit, 'rejected')
-            assert.ok(privInstWcHit.collisions.some(c => c.kind === 'step5_wildcard_import_capture'))
+            assert.ok(privInstWcHit.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'step5_wildcard_import_capture'))
 
             // 2. Medium #1: Aggregated external `@AggC/other.m` method scope MUST NOT cause phantom Step 1
             //    collision inside `@AggC/AggC.m` when ranges overlap!
@@ -7067,7 +7559,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             await h.openDoc(pkgOldUri)
             const clsRefRev = await h.planRename(pkgOldUri, [0, 11], 'NewCls')
             assertRefused(clsRefRev, 'rejected')
-            assert.ok(clsRefRev.collisions.some(c => c.kind === 'step5_wildcard_reverse_capture'))
+            assert.ok(clsRefRev.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'step5_wildcard_reverse_capture'))
 
             // 3. High #3 + High #4 + Medium #1: Private instance method Step 6 `private/`, reverse capture of computed
             //    object args `newComp(PrivStep6())`, and exemption when shadowed by `import Other.newImp`!
@@ -7142,12 +7634,12 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             // High #3: sibling `private/privShadowM.m` captures `privShadowM(obj)` at Step 6 -> REJECTED!
             const step6PrivHit = await h.planRename(privS6Uri, [2, 19], 'privShadowM')
             assertRefused(step6PrivHit, 'rejected')
-            assert.ok(step6PrivHit.collisions.some(c => c.kind === 'step6_private_function_capture'))
+            assert.ok(step6PrivHit.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'step6_private_function_capture'))
 
             // High #4: computed object arg `newComp(PrivStep6())` (no firstArgIdName) -> REJECTED!
             const compArgHit = await h.planRename(privS6Uri, [2, 19], 'newComp')
             assertRefused(compArgHit, 'rejected')
-            assert.ok(compArgHit.collisions.some(c => c.kind === 'step7_object_function_capture'))
+            assert.ok(compArgHit.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'step7_object_function_capture'))
 
             // Medium #1: `import Other.newImp; newImp(obj)` stays bound to Step 2 import -> COMPLETE!
             const impShadowOk = await h.planRename(privS6Uri, [2, 19], 'newImp')

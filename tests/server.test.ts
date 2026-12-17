@@ -1171,14 +1171,14 @@ describe('server lifecycle and diagnostics orchestration', () => {
         assert.strictEqual(stdRenameStub.calledOnce, true)
         await assertAllCustomRejected(lsp)
 
-        // 3. Matching matlabAnalysisProtocol v48 accepts and routes mutation endpoints
-        assert.strictEqual(MATLAB_ANALYSIS_PROTOCOL_VERSION, 48)
+        // 3. Matching matlabAnalysisProtocol v49 accepts and routes mutation endpoints
+        assert.strictEqual(MATLAB_ANALYSIS_PROTOCOL_VERSION, 49)
         const protoInit = lsp.triggerInitialize({
             workspace: { workspaceFolders: true, configuration: true },
             textDocument: { diagnostic: { dynamicRegistration: false } },
-            experimental: { matlabAnalysisProtocol: { version: 48 } }
+            experimental: { matlabAnalysisProtocol: { version: 49 } }
         })
-        assert.deepStrictEqual(protoInit.capabilities.experimental, { matlabAnalysisProtocol: { version: 48 } })
+        assert.deepStrictEqual(protoInit.capabilities.experimental, { matlabAnalysisProtocol: { version: 49 } })
         assert.strictEqual(ClientCapabilitiesManager.hasPullDiagnostics(), true)
 
         const source = { uri: 'file:///C:/repo/a.m', lifecycleState: 'closed', rawByteSha256: 'a'.repeat(64) }
@@ -1196,7 +1196,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
         assert.strictEqual(freshnessStub.calledOnce, true)
         assert.strictEqual(syncStub.calledOnce, true)
 
-        // 4. Malformed or mismatched matlabAnalysisProtocol (including retired v44, v45, v46, and v47) throws
+        // 4. Malformed or mismatched matlabAnalysisProtocol (including retired v44 through v48) throws
         //    ResponseError(InvalidParams, retry=false), does NOT overwrite ClientCapabilitiesManager,
         //    and revokes any previously accepted session
         const invalidProtocolValues: unknown[] = [
@@ -1204,6 +1204,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
             { version: 45 },
             { version: 46 },
             { version: 47 },
+            { version: 48 },
             { version: MATLAB_ANALYSIS_PROTOCOL_VERSION + 1 },
             { version: String(MATLAB_ANALYSIS_PROTOCOL_VERSION) },
             { version: MATLAB_ANALYSIS_PROTOCOL_VERSION + 0.5 },

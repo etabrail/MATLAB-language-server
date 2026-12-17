@@ -121,7 +121,7 @@ describe('Source-bound mutation planning', () => {
         })
     }
 
-    it('projects resource conflicts, binding conflicts, and ordinary collisions to exact v48 wire shapes without internal messages', async () => {
+    it('projects resource, binding, site, and destination conflicts to exact v49 wire shapes without internal messages', async () => {
         const fileInfoIndex = new FileInfoIndex()
         const doc = TextDocument.create(uri, 'matlab', 0, text)
         const documents = { all: () => [doc], get: () => doc } as unknown as TextDocuments<TextDocument>
@@ -207,11 +207,32 @@ describe('Source-bound mutation planning', () => {
                         message: `Internal ${bindingKind} binding message`
                     })),
                     {
-                        kind: 'shadows_bare_reference' as const,
+                        kind: 'site_conflict' as const,
+                        cause: 'shadows_bare_reference' as const,
                         uri,
                         range,
                         relatedUri,
-                        message: 'Internal ordinary collision message'
+                        message: 'Internal site collision message'
+                    },
+                    {
+                        kind: 'site_conflict' as const,
+                        cause: 'pre_r2026a_class_precedence' as const,
+                        uri,
+                        range: { start: { line: 4, character: 8 }, end: { line: 4, character: 12 } },
+                        message: 'Internal pre-R2026a site message'
+                    },
+                    {
+                        kind: 'destination_conflict' as const,
+                        cause: 'builtin_shadowing' as const,
+                        uri,
+                        message: 'Internal builtin destination message'
+                    },
+                    {
+                        kind: 'destination_conflict' as const,
+                        cause: 'pre_r2026a_class_precedence' as const,
+                        uri,
+                        relatedUri,
+                        message: 'Internal pre-R2026a destination message'
                     }
                 ]
             })
@@ -258,9 +279,27 @@ describe('Source-bound mutation planning', () => {
                     range: { start: { line: 0, character: 9 }, end: { line: 0, character: 9 + bindingKind.length } }
                 })),
                 {
-                    kind: 'shadows_bare_reference',
+                    kind: 'site_conflict',
+                    cause: 'shadows_bare_reference',
                     uri,
                     range,
+                    relatedUri
+                },
+                {
+                    kind: 'site_conflict',
+                    cause: 'pre_r2026a_class_precedence',
+                    uri,
+                    range: { start: { line: 4, character: 8 }, end: { line: 4, character: 12 } }
+                },
+                {
+                    kind: 'destination_conflict',
+                    cause: 'builtin_shadowing',
+                    uri
+                },
+                {
+                    kind: 'destination_conflict',
+                    cause: 'pre_r2026a_class_precedence',
+                    uri,
                     relatedUri
                 }
             ])

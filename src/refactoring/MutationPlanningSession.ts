@@ -7,7 +7,12 @@ import MatlabNavigationSession, {
     BoundAnalysisOptions
 } from '../indexing/MatlabNavigationSession'
 import type { RecordedReferenceOccurrence } from '../indexing/ReferenceOccurrences'
-import type { RenameBindingKind, RenameResourceConflictCause } from './MatlabRenameValidator'
+import type {
+    RenameBindingKind,
+    RenameDestinationConflictCause,
+    RenameResourceConflictCause,
+    RenameSiteConflictCause
+} from './MatlabRenameValidator'
 import {
     createTargetSelectionError,
     parsePlanMutationParams,
@@ -63,9 +68,16 @@ type WireRenameCollision =
         readonly range: Range
     }
     | {
-        readonly kind: Exclude<InternalRenameRefusal['collisions'][number]['kind'], 'resource_conflict' | 'binding_conflict'>
+        readonly kind: 'site_conflict'
         readonly uri: string
-        readonly range?: Range
+        readonly range: Range
+        readonly cause: RenameSiteConflictCause
+        readonly relatedUri?: string
+    }
+    | {
+        readonly kind: 'destination_conflict'
+        readonly uri: string
+        readonly cause: RenameDestinationConflictCause
         readonly relatedUri?: string
     }
 
@@ -116,12 +128,20 @@ function encodeRefusal (
                 ? { kind: 'resource_conflict', uri: collision.uri, causes: collision.causes }
                 : collision.kind === 'binding_conflict'
                     ? { kind: 'binding_conflict', bindingKind: collision.bindingKind, uri: collision.uri, range: collision.range }
-                    : {
-                            uri: collision.uri,
-                            kind: collision.kind,
-                            ...(collision.range != null ? { range: collision.range } : {}),
-                            ...(collision.relatedUri != null ? { relatedUri: collision.relatedUri } : {})
-                        })
+                    : collision.kind === 'site_conflict'
+                        ? {
+                                kind: 'site_conflict',
+                                uri: collision.uri,
+                                range: collision.range,
+                                cause: collision.cause,
+                                ...(collision.relatedUri != null ? { relatedUri: collision.relatedUri } : {})
+                            }
+                        : {
+                                kind: 'destination_conflict',
+                                uri: collision.uri,
+                                cause: collision.cause,
+                                ...(collision.relatedUri != null ? { relatedUri: collision.relatedUri } : {})
+                            })
         return { ...result, collisions }
     }
     return result

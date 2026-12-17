@@ -51,6 +51,7 @@ import { RenameEnvironmentInfo, RenameEnvironmentProvider } from '../../src/refa
 import {
     canonicalFileKey,
     isPathWithinFolder,
+    normalizeFileSystemPath,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../../src/utils/CanonicalUriUtils'
@@ -164,6 +165,14 @@ type NavigationMutation =
         readonly message: string
     }
 
+export interface NavigationStdioRenameProbeSpec {
+    readonly entries?: readonly string[]
+    readonly isBuiltin?: boolean
+    readonly hasLoadedSimulinkModel?: boolean
+    readonly existCode?: number
+    readonly error?: string
+}
+
 export interface NavigationStdioFixture {
     readonly workspaceRootUri: string
     readonly workspaceFolderUris?: readonly string[]
@@ -171,6 +180,8 @@ export interface NavigationStdioFixture {
     readonly matlabAvailable?: boolean
     readonly workingDirectory?: string | null
     readonly builtins?: readonly string[]
+    /** Rename probe overrides keyed by `candidate` or `candidate|normalizedContextDir`. */
+    readonly renameProbes?: Readonly<Record<string, NavigationStdioRenameProbeSpec>>
     readonly files: readonly NavigationStdioFileSpec[]
     readonly pathMap?: Readonly<Record<string, string>>
     readonly externalMetadata?: Readonly<Record<string, ExternalClassMetadataResult>>
@@ -697,16 +708,25 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         isR2019bOrLater: true,
         isR2026aOrLater: true
     }
+    const renameProbes = fixture.renameProbes ?? {}
     const renameEnvProvider: RenameEnvironmentProvider = {
         getEnvironmentInfo: async () => fixture.envInfo !== undefined ? fixture.envInfo : defaultEnvInfo,
-        probeSymbolCollisions: async requests => requests.map(({ candidate, contextDir }) => ({
-            candidate,
-            contextDir: contextDir ?? '',
-            entries: [],
-            isBuiltin: false,
-            hasLoadedSimulinkModel: false,
-            existCode: 0
-        }))
+        probeSymbolCollisions: async requests => requests.map(({ candidate, contextDir }) => {
+            const dir = contextDir ?? ''
+            const normDir = dir.length > 0 ? normalizeFileSystemPath(dir) : ''
+            const dirKey = process.platform === 'win32' ? normDir.toLowerCase() : normDir
+            const spec = renameProbes[`${candidate}|${dirKey}`] ?? renameProbes[`${candidate}|${normDir}`] ?? renameProbes[candidate]
+            const isBuiltin = spec?.isBuiltin ?? builtinSet.has(candidate)
+            return {
+                candidate,
+                contextDir: dir,
+                entries: spec?.entries ?? [],
+                isBuiltin,
+                hasLoadedSimulinkModel: spec?.hasLoadedSimulinkModel ?? false,
+                existCode: spec?.existCode ?? (isBuiltin ? 5 : 0),
+                ...(spec?.error != null ? { error: spec.error } : {})
+            }
+        })
     }
 
     const externalMetadataMap = fixture.externalMetadata ?? {}
