@@ -5208,12 +5208,23 @@ async function verifyAndScanEntries (
         readonly referencedLeadingNames: ReadonlySet<string>
     }
 
+    interface SuccessfulTransitiveScriptInfo {
+        readonly ok: true
+        readonly vars: ReadonlySet<string>
+        readonly scripts: readonly TransitiveScriptNode[]
+    }
+
+    const transitiveScriptInfoCache = new Map<string, SuccessfulTransitiveScriptInfo>()
     const collectTransitiveScriptInfo = async (
         scriptKey: string,
         visiting: Set<string>
-    ): Promise<{ ok: true, vars: Set<string>, scripts: TransitiveScriptNode[] } | { ok: false, reason: string }> => {
+    ): Promise<SuccessfulTransitiveScriptInfo | { ok: false, reason: string }> => {
         if (visiting.has(scriptKey)) {
             return { ok: false, reason: 'Recursive run(...) cycle between MATLAB scripts cannot be statically verified.' }
+        }
+        const cached = transitiveScriptInfoCache.get(scriptKey)
+        if (cached != null) {
+            return cached
         }
         const scriptPrep = preparedByKey.get(scriptKey)
         if (scriptPrep == null) {
@@ -5303,7 +5314,9 @@ async function verifyAndScanEntries (
             scripts.push(...nestedInfo.scripts)
         }
         visiting.delete(scriptKey)
-        return { ok: true, vars, scripts }
+        const result: SuccessfulTransitiveScriptInfo = { ok: true, vars, scripts }
+        transitiveScriptInfoCache.set(scriptKey, result)
+        return result
     }
 
     let needsActivePaths = false
