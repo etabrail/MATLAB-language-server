@@ -4563,14 +4563,17 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         collector.record({ location: literalLoc, role: 'string_dispatch', expression: "feval('helper')" })
 
         const occurrences = collector.finalize([scriptDecl])
-        assert.strictEqual(occurrences.getRole(scriptDecl.uri, scriptDecl.range), 'declaration')
-        assert.strictEqual(occurrences.getRole(firstScript.uri, firstScript.range), 'run_script')
-        assert.strictEqual(occurrences.getRole(secondScript.uri, secondScript.range), 'run_script')
-        assert.deepStrictEqual(occurrences.getRenameBlockers(), [
-            { location: firstScript, role: 'run_script', expression: "run('run_demo.m')" },
-            { location: secondScript, role: 'run_script', expression: "run('other_demo.m')" },
-            { location: literalLoc, role: 'string_dispatch', expression: "feval('helper')" }
+        assert.deepStrictEqual(occurrences.filter({ includeDeclaration: true }).map(item => item.role), [
+            'run_script', 'run_script', 'string_dispatch', 'declaration'
         ])
+        assert.deepStrictEqual(occurrences.toRenameProjection(), {
+            kind: 'blocked',
+            blockers: [
+                { location: firstScript, role: 'run_script', expression: "run('run_demo.m')" },
+                { location: secondScript, role: 'run_script', expression: "run('other_demo.m')" },
+                { location: literalLoc, role: 'string_dispatch', expression: "feval('helper')" }
+            ]
+        })
         assert.deepStrictEqual(occurrences.toBlockingOccurrences(), [
             { location: firstScript, role: 'run_script', expression: "run('run_demo.m')" },
             { location: literalLoc, role: 'string_dispatch', expression: "feval('helper')" },

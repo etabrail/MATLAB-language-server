@@ -18,7 +18,8 @@ import {
 } from '../indexing/ClassHierarchyIndex'
 import { deriveClassDefFolder, TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
 import { parseFunctionHeader } from '../indexing/FieldPathExtractor'
-import { ReferenceOccurrences } from '../indexing/ReferenceOccurrences'
+import { referenceLocationKey } from '../indexing/ReferenceOccurrences'
+import { RenameEdit, RenameEditSet } from './RenameEditSet'
 import {
     classifyMethodAttributes,
     EMPTY_SCOPE_IMPORT_TABLE,
@@ -148,8 +149,7 @@ export interface RenameValidationInput {
     readonly oldName: string
     readonly newName: string
     readonly plannedRenames: readonly PlannedResourceRename[]
-    readonly editedLocations: readonly Location[]
-    readonly occurrences: ReferenceOccurrences
+    readonly edits: RenameEditSet
     readonly fileInfoIndex: FileInfoIndex
     readonly documentManager: TextDocuments<TextDocument>
     readonly eligibleWorkspaceKeys?: ReadonlySet<string>
@@ -968,7 +968,7 @@ class FileImportPrecedenceAnalysis {
         private readonly newName: string,
         oldQualifiedName: string,
         newQualifiedName: string,
-        private readonly editedKeySet: ReadonlySet<string>,
+        private readonly edits: RenameEditSet,
         private readonly isR2019bOrLater: boolean
     ) {
         this.projection = projectFileExactImports(scopes, oldName, newName, oldQualifiedName, newQualifiedName)
@@ -985,7 +985,7 @@ class FileImportPrecedenceAnalysis {
     getUneditedBareReferences (ctx: ValidatorScopeContext): readonly Range[] {
         const state = this.getState(ctx)
         state.uneditedBareRanges ??= collectUneditedBareReferencesInScope(
-            ctx, this.codeInfo, this.uri, this.sourceIndex, this.newName, this.editedKeySet, this.scopes
+            ctx, this.codeInfo, this.uri, this.sourceIndex, this.newName, this.edits, this.scopes
         )
         return state.uneditedBareRanges
     }
@@ -1041,10 +1041,6 @@ function bindingConflictMessage (
     }
 }
 
-function rangeKey (uri: string, range: Range): string {
-    return `${canonicalFileKey(uri)}|${range.start.line}:${range.start.character}-${range.end.line}:${range.end.character}`
-}
-
 /**
  * Collects all unedited bare leading references to `name` within `ctx.scope`, covering BOTH
  * `ctx.scope.functionOrUnboundReferences` AND single-component `codeInfo.classReferences`
@@ -1057,14 +1053,14 @@ function collectUneditedBareReferencesInScope (
     fileUri: string,
     sourceIndex: SourceIndex | null,
     name: string,
-    editedKeySet: ReadonlySet<string>,
+    edits: RenameEditSet,
     fileScopes: readonly ValidatorScopeContext[]
 ): Range[] {
     const out: Range[] = []
     const seen = new Set<string>()
     const add = (r: Range): void => {
-        const rk = rangeKey(fileUri, r)
-        if (editedKeySet.has(rk) || seen.has(rk)) {
+        const rk = referenceLocationKey({ uri: fileUri, range: r })
+        if (edits.has(fileUri, r) || seen.has(rk)) {
             return
         }
         if (isPrecededByMemberDot(sourceIndex, r)) {
@@ -1245,8 +1241,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         oldName,
         newName,
         plannedRenames,
-        editedLocations,
-        occurrences,
+        edits,
         fileInfoIndex,
         documentManager,
         eligibleWorkspaceKeys,
@@ -1310,7 +1305,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         range: Range,
         message: string
     ): void => {
-        const bindingKey = rangeKey(uri, range)
+        const bindingKey = referenceLocationKey({ uri, range })
         if (seenBindings.has(bindingKey)) {
             return
         }
@@ -1332,7 +1327,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         relatedUri?: string
     ): void => {
         // One winning cause per physical caller/reference range per attempt.
-        const siteKey = rangeKey(uri, range)
+        const siteKey = referenceLocationKey({ uri, range })
         if (seenSites.has(siteKey)) {
             return
         }
@@ -1383,7 +1378,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         }
         const scopes = collectValidatorScopes(codeInfo, sourceIndex, envInfo.isR2019bOrLater)
         const enclosingCtx = findEnclosingValidatorScope(scopes, targetPosition)
-        const editedKeySet = new Set(editedLocations.map(loc => rangeKey(loc.uri, loc.range)))
+        const targetFileEdits = edits.getFile(canonicalFileKey(targetUri))?.edits ?? []
 
         const affectedScopes: ValidatorScopeContext[] = []
         if (target.localSubtype === 'local_function') {
@@ -1430,10 +1425,8 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 }
             }
             const editedScopeKeys = new Set<string>()
-            for (const loc of editedLocations) {
-                if (canonicalFileKey(loc.uri) === canonicalFileKey(targetUri)) {
-                    editedScopeKeys.add(findEnclosingValidatorScope(scopes, loc.range.start).scopeKey)
-                }
+            for (const edit of targetFileEdits) {
+                editedScopeKeys.add(findEnclosingValidatorScope(scopes, edit.location.range.start).scopeKey)
             }
             for (const ctx of scopes) {
                 if (ctx.scope === ownerScope) {
@@ -1519,7 +1512,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                         continue
                     }
                     const refRange = ref.components[0].range
-                    if (editedKeySet.has(rangeKey(targetUri, refRange))) {
+                    if (edits.has(targetUri, refRange)) {
                         continue
                     }
                     emitSiteConflict(
@@ -1918,10 +1911,9 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             }
         }
         // Include any additional files that hold edited locations
-        for (const loc of editedLocations) {
-            classFileKeys.add(canonicalFileKey(loc.uri))
+        for (const group of edits.fileGroups) {
+            classFileKeys.add(group.fileKey)
         }
-        const editedKeySet = new Set(editedLocations.map(loc => rangeKey(loc.uri, loc.range)))
 
         // Pre-prepare scopes & batched MVM wildcard collision probes across all class files
         interface ClassFilePrep {
@@ -2001,7 +1993,6 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         if (target.kind === 'private_static_method') {
             const oldQualifiedStatic = `${target.qualifiedClassName}.${oldName}`
             const postQualifiedStatic = `${target.qualifiedClassName}.${newName}`
-            const targetDeclKeySet = new Set(target.declarations.map(d => rangeKey(d.uri, d.range)))
 
             // Check `+Class/newName.m` namespace precedence inside workspace for `Class.newName`
             if (eligibleWorkspaceKeys != null) {
@@ -2030,7 +2021,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 if (importAnalysis == null) {
                     importAnalysis = new FileImportPrecedenceAnalysis(
                         cScopes, cCodeInfo, cEntry.uri, cSource, oldName, newName,
-                        oldQualifiedStatic, postQualifiedStatic, editedKeySet, envInfo.isR2019bOrLater
+                        oldQualifiedStatic, postQualifiedStatic, edits, envInfo.isR2019bOrLater
                     )
                     classImportAnalyses.set(cKey, importAnalysis)
                 }
@@ -2125,16 +2116,9 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 }
 
                 // Check every bare edited site inside this class file (Steps 1-6, release-aware ordered wildcard)
-                for (const loc of editedLocations) {
-                    if (canonicalFileKey(loc.uri) !== cKey) {
-                        continue
-                    }
-                    const rk = rangeKey(loc.uri, loc.range)
-                    if (targetDeclKeySet.has(rk)) {
-                        continue
-                    }
-                    const role = occurrences.getRole(loc.uri, loc.range)
-                    if (role === 'import' || role === 'metaclass') {
+                for (const edit of edits.getFile(cKey)?.edits ?? []) {
+                    const loc = edit.location
+                    if (edit.role === 'declaration' || edit.role === 'import' || edit.role === 'metaclass') {
                         continue
                     }
                     if (isPrecededByMemberDot(cSource, loc.range)) {
@@ -2222,7 +2206,6 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 }
             }
         } else if (target.kind === 'local_class' && target.memberKind === 'method') {
-            const localDeclKeySet = new Set(target.localDeclarations.map(d => rangeKey(d.uri, d.range)))
             // Check class methods' bare calls/local vars/imports/wildcards/private helpers won't capture or collide with renamed private method
             for (const { cKey, cEntry, cCodeInfo, cSource, cDirPath, cBaseName, cScopes } of classPreps) {
                 const ownExactByScope = new Map<string, ProposedExactImport>()
@@ -2240,11 +2223,9 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     })
                     : null
 
-                for (const loc of editedLocations) {
-                    if (canonicalFileKey(loc.uri) !== cKey) {
-                        continue
-                    }
-                    if (localDeclKeySet.has(rangeKey(loc.uri, loc.range))) {
+                for (const edit of edits.getFile(cKey)?.edits ?? []) {
+                    const loc = edit.location
+                    if (edit.role === 'declaration') {
                         continue
                     }
                     if (isPrecededByMemberDot(cSource, loc.range)) {
@@ -2337,7 +2318,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                         continue
                     }
                     const uneditedBareRanges = collectUneditedBareReferencesInScope(
-                        ctx, cCodeInfo, cEntry.uri, cSource, newName, editedKeySet, cScopes
+                        ctx, cCodeInfo, cEntry.uri, cSource, newName, edits, cScopes
                     )
                     for (const refRange of uneditedBareRanges) {
                         if (classifyBareCallArgumentsForObjectDispatch(cSource, refRange) === 'may_pass_object') {
@@ -2505,18 +2486,6 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         }
     }
 
-    // Group edited caller sites per file
-    const editedLocationsByFileKey = new Map<string, Location[]>()
-    for (const loc of editedLocations) {
-        const k = canonicalFileKey(loc.uri)
-        let list = editedLocationsByFileKey.get(k)
-        if (list == null) {
-            list = []
-            editedLocationsByFileKey.set(k, list)
-        }
-        list.push(loc)
-    }
-
     // Collect scopes once per workspace file and attempt, shared by edited-caller and reverse-wildcard passes.
     interface WorkspaceFileScopes {
         readonly fileKey: string
@@ -2546,14 +2515,13 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
     const oldTargetQualified = target.kind === 'static_method'
         ? `${target.qualifiedClassName}.${oldName}`
         : target.qualifiedName
-    const allEditedKeySet = new Set(editedLocations.map(l => rangeKey(l.uri, l.range)))
     const workspaceImportAnalyses = new Map<string, FileImportPrecedenceAnalysis>()
     const getWorkspaceImportAnalysis = (file: WorkspaceFileScopes): FileImportPrecedenceAnalysis => {
         let analysis = workspaceImportAnalyses.get(file.fileKey)
         if (analysis == null) {
             analysis = new FileImportPrecedenceAnalysis(
                 file.scopes, file.codeInfo, file.uri, file.sourceIndex, oldName, newName,
-                oldTargetQualified, postRenameQualified, allEditedKeySet, envInfo.isR2019bOrLater
+                oldTargetQualified, postRenameQualified, edits, envInfo.isR2019bOrLater
             )
             workspaceImportAnalyses.set(file.fileKey, analysis)
         }
@@ -2564,20 +2532,21 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
     interface CallerFilePrep extends WorkspaceFileScopes {
         readonly fsPath: string
         readonly dirPath: string
-        readonly locs: readonly Location[]
+        readonly edits: readonly RenameEdit[]
     }
     const callerPreps: CallerFilePrep[] = []
     const wildcardProbeMap = new Map<string, number>()
     const callerDirProbeMap = new Map<string, number>()
 
-    for (const [fileKey, locs] of editedLocationsByFileKey.entries()) {
+    for (const group of edits.fileGroups) {
+        const fileKey = group.fileKey
         const prepared = prepareWorkspaceFileScopes(fileKey)
         if (prepared == null) {
             continue
         }
         const fsPath = tryGetNormalizedFsPath(prepared.uri) ?? ''
         const dirPath = fsPath.length > 0 ? path.dirname(fsPath) : ''
-        callerPreps.push({ ...prepared, fsPath, dirPath, locs })
+        callerPreps.push({ ...prepared, fsPath, dirPath, edits: group.edits })
 
         if (dirPath.length > 0) {
             callerDirProbeMap.set(fileKey, addProbe(newName, dirPath))
@@ -2771,7 +2740,6 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
     }
 
     // 5c. Per-caller MathWorks 10-step Function Precedence Order simulation
-    const targetDeclKeySet = new Set(target.declarations.map(d => rangeKey(d.uri, d.range)))
     const privateDirCache = new Map<string, string | null>()
     const currentDirCache = new Map<string, string | null>()
 
@@ -2934,14 +2902,10 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         }
 
         // Simulate MathWorks 10-step Function Precedence Order at EVERY edited site in this caller!
-        for (const loc of caller.locs) {
-            const rk = rangeKey(loc.uri, loc.range)
-            if (targetDeclKeySet.has(rk)) {
-                continue
-            }
-            const role = occurrences.getRole(loc.uri, loc.range)
-            // Imports and meta-class expressions do not resolve via bare call precedence
-            if (role === 'import' || role === 'metaclass') {
+        for (const edit of caller.edits) {
+            const loc = edit.location
+            // Declarations, imports and meta-class expressions do not resolve via bare call precedence
+            if (edit.role === 'declaration' || edit.role === 'import' || edit.role === 'metaclass') {
                 continue
             }
             // Classdef `baseClasses` (`classdef Sub < OldClass`) resolves via direct qualified path, not local call precedence

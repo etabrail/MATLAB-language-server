@@ -71,6 +71,7 @@ import {
     validateMatlabRename
 } from '../../refactoring/MatlabRenameValidator'
 import MutationPathPolicy from '../../refactoring/MutationPathPolicy'
+import { RenameEditSet } from '../../refactoring/RenameEditSet'
 import {
     canonicalFileKey,
     joinNormalizedPath,
@@ -152,10 +153,6 @@ function getFunctionScopeUri (fnScope: MatlabFunctionScopeInfo): string {
         parent = parent.parentScope
     }
     return toCanonicalFileUri(parent.codeInfo.uri)
-}
-
-function locationKey (uri: string, range: Range): string {
-    return `${canonicalFileKey(uri)}:${range.start.line}:${range.start.character}-${range.end.line}:${range.end.character}`
 }
 
 function extractTargetOldName (target: TargetDescriptor): string | null {
@@ -393,16 +390,17 @@ class RenameSymbolProvider {
         const { target } = attempt
 
         // Keep confirmed string/script dispatch sites separate from name collisions.
-        const renameBlockers = attempt.occurrences.getRenameBlockers()
+        const renameProjection = attempt.occurrences.toRenameProjection()
+        const renameBlockers = renameProjection.kind === 'blocked' ? renameProjection.blockers : []
         if (attempt.coverage.status === 'partial') {
             return { ...refuse('partial', 'references_incomplete', partialReferenceReason(attempt.coverage), attempt.coverage), collisions: [], blockingSites: renameBlockers }
         }
-        if (renameBlockers.length > 0) {
-            const first = renameBlockers[0]
+        if (renameProjection.kind === 'blocked') {
+            const first = renameProjection.blockers[0]
             const message = first.role === 'string_dispatch'
                 ? `Literal string-dispatch reference (${first.expression}) cannot be safely renamed automatically.`
                 : `Resolved script execution (${first.expression}) references this file by path and cannot be safely renamed automatically.`
-            return rejectRename('rejected', 'blocking_references', message, [], renameBlockers)
+            return rejectRename('rejected', 'blocking_references', message, [], renameProjection.blockers)
         }
 
         const oldName = extractTargetOldName(target)
@@ -442,27 +440,12 @@ class RenameSymbolProvider {
         }
 
         // Combine, deduplicate, and verify EVERY edited location's source text verbatim against `oldName`
-        const rawLocations: Location[] = [
-            ...attempt.occurrences.toLocations({ includeDeclaration: true }),
-            ...layoutOutcome.extraEditLocations
-        ]
-        const dedupLocations: Location[] = []
-        const seenLocKeys = new Set<string>()
-        for (const loc of rawLocations) {
-            const canonLocUri = toCanonicalFileUri(loc.uri)
-            const k = locationKey(canonLocUri, loc.range)
-            if (seenLocKeys.has(k)) {
-                continue
-            }
-            seenLocKeys.add(k)
-            dedupLocations.push({ uri: canonLocUri, range: loc.range })
-        }
-
-        if (dedupLocations.length === 0) {
+        const editSet = new RenameEditSet(renameProjection.occurrences, layoutOutcome.extraEditLocations)
+        if (editSet.count === 0) {
             return rejectRename('unsupported', 'no_occurrences', `No editable occurrences found for symbol "${oldName}".`)
         }
 
-        const editsBuild = this.buildVerifiedTextDocumentEdits(dedupLocations, oldName, newName, documentManager)
+        const editsBuild = this.buildVerifiedTextDocumentEdits(editSet, oldName, newName, documentManager)
         if (!editsBuild.ok) {
             return rejectRename(editsBuild.status, 'edit_unverified', editsBuild.reason)
         }
@@ -477,8 +460,7 @@ class RenameSymbolProvider {
             oldName,
             newName,
             plannedRenames: layoutOutcome.plannedRenames,
-            editedLocations: dedupLocations,
-            occurrences: attempt.occurrences,
+            edits: editSet,
             fileInfoIndex: this.fileInfoIndex,
             documentManager,
             hierarchy,
@@ -524,7 +506,7 @@ class RenameSymbolProvider {
         const fileCount = editsBuild.textDocumentEdits.length
         const renameCount = fileRenameOps.length + dirRenameOps.length
         const renameSuffix = renameCount > 0 ? ` and ${renameCount} file/folder rename(s)` : ''
-        const summary = `Rename ${oldName} to ${newName} (${dedupLocations.length} edit(s) across ${fileCount} file(s)${renameSuffix})`
+        const summary = `Rename ${oldName} to ${newName} (${editSet.count} edit(s) across ${fileCount} file(s)${renameSuffix})`
 
         return {
             outcome: 'draft',
@@ -906,30 +888,18 @@ class RenameSymbolProvider {
      * and emits deterministic reverse-offset-sorted `TextDocumentEdit[]`.
      */
     private buildVerifiedTextDocumentEdits (
-        locations: readonly Location[],
+        editSet: RenameEditSet,
         oldName: string,
         newName: string,
         documentManager: TextDocuments<TextDocument>
     ):
         | { readonly ok: true, readonly textDocumentEdits: readonly TextDocumentEdit[] }
         | { readonly ok: false, readonly status: RefusalCode, readonly reason: string } {
-        const grouped = new Map<string, { uri: string, ranges: Range[] }>()
-        for (const loc of locations) {
-            const canonUri = toCanonicalFileUri(loc.uri)
-            const key = canonicalFileKey(canonUri)
-            let bucket = grouped.get(key)
-            if (bucket == null) {
-                bucket = { uri: canonUri, ranges: [] }
-                grouped.set(key, bucket)
-            }
-            bucket.ranges.push(loc.range)
-        }
-
-        const sortedKeys = Array.from(grouped.keys()).sort((a, b) => a.localeCompare(b))
+        const sortedKeys = editSet.fileGroups.map(group => group.fileKey).sort((a, b) => a.localeCompare(b))
         const textDocumentEdits: TextDocumentEdit[] = []
 
         for (const key of sortedKeys) {
-            const bucket = grouped.get(key)
+            const bucket = editSet.getFile(key)
             if (bucket == null) {
                 continue
             }
@@ -944,7 +914,8 @@ class RenameSymbolProvider {
             }
 
             const withOffsets: Array<{ range: Range, startOffset: number, endOffset: number }> = []
-            for (const range of bucket.ranges) {
+            for (const edit of bucket.edits) {
+                const range = edit.location.range
                 const startOffset = sourceIndex.positionToOffset(range.start)
                 const endOffset = sourceIndex.positionToOffset(range.end)
                 if (startOffset < 0 || endOffset <= startOffset || endOffset > sourceIndex.text.length) {

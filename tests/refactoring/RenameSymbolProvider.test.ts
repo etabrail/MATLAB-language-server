@@ -1029,6 +1029,15 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             // 2. Inner RenameFile (@MyClass/MyClass.m -> @MyClass/RenamedClass.m)
             // 3. Outer directory RenameFile (@MyClass -> @RenamedClass)
             const changes = res.workspaceEdit.documentChanges ?? []
+            const classEdit = changes.find(c => 'textDocument' in c && c.textDocument.uri === clsUri) as TextDocumentEdit
+            assert.ok(classEdit != null)
+            assert.deepStrictEqual(classEdit.edits.map(edit => [
+                edit.range.start.line, edit.range.start.character, edit.range.end.line, edit.range.end.character, edit.newText
+            ]), [
+                [2, 23, 2, 30, 'RenamedClass'],
+                [0, 9, 0, 16, 'RenamedClass']
+            ])
+            assert.strictEqual(res.summary, 'Rename MyClass to RenamedClass (5 edit(s) across 2 file(s) and 2 file/folder rename(s))')
             const firstRenameIdx = changes.findIndex(c => 'kind' in c && c.kind === 'rename')
             assert.ok(firstRenameIdx >= 2, 'Expected TextDocumentEdits before RenameFile ops')
             const renameOps = changes.slice(firstRenameIdx) as RenameFile[]
@@ -8221,6 +8230,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }))
             const protoImplSrc = 'function oldM(obj)\n    disp(obj);\nend\n'
             const protoImplUri = await h.addDiskFile('@ProtoC/oldM.m', protoImplSrc, makeCodeInfo({
+                hasClassInfo: true,
                 classDefFolder: protoFolderUri,
                 globalScope: {
                     variableDefinitions: [],
@@ -8239,6 +8249,23 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             // No executable calls to `oldM` exist — prototype in `@ProtoC/ProtoC.m` MUST NOT trigger Step 6 capture -> COMPLETE!
             const protoOk = await h.planRename(protoImplUri, [0, 10], 'newM')
             assertPlanned(protoOk)
+            const protoChanges = protoOk.workspaceEdit.documentChanges ?? []
+            const protoImplEdit = protoChanges.find(c => 'textDocument' in c && c.textDocument.uri === protoImplUri) as TextDocumentEdit
+            const protoClassEdit = protoChanges.find(c => 'textDocument' in c && c.textDocument.uri === protoClsUri) as TextDocumentEdit
+            assert.ok(protoImplEdit != null)
+            assert.ok(protoClassEdit != null)
+            assert.deepStrictEqual(protoImplEdit.edits.map(edit => [
+                edit.range.start.line, edit.range.start.character, edit.range.end.line, edit.range.end.character, edit.newText
+            ]), [[0, 9, 0, 13, 'newM']])
+            assert.deepStrictEqual(protoClassEdit.edits.map(edit => [
+                edit.range.start.line, edit.range.start.character, edit.range.end.line, edit.range.end.character, edit.newText
+            ]), [[2, 8, 2, 12, 'newM']])
+            assert.strictEqual(protoChanges.filter(c => 'textDocument' in c).length, 2)
+            const protoRenames = protoChanges.filter((c): c is RenameFile => 'kind' in c && c.kind === 'rename')
+            assert.deepStrictEqual(protoRenames.map(rename => [rename.oldUri, rename.newUri]), [[
+                protoImplUri,
+                toCanonicalFileUri(path.join(h.rootDir, '@ProtoC', 'newM.m'))
+            ]])
 
             // 5. Round 7 Medium #1: Nested descendant shielding for variable renames (empirically verified in MATLAB R2026b)
             // 5a. Case A (R2026b): outer `x -> pkgFn`, unedited `inner` has `import pkg.pkgFn; y = pkgFn()` -> COMPLETE!
