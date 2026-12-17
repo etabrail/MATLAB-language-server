@@ -16,7 +16,7 @@ import {
     getWorkspaceMethodAttributes,
     WorkspaceClassNode
 } from '../indexing/ClassHierarchyIndex'
-import { deriveClassDefFolder, TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
+import { deriveClassDefFolder, findOpenDocumentByUri, TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
 import { parseFunctionHeader } from '../indexing/FieldPathExtractor'
 import { referenceLocationKey } from '../indexing/ReferenceOccurrences'
 import { RenameEdit, RenameEditSet } from './RenameEditSet'
@@ -194,13 +194,11 @@ function getSourceIndexForUri (
     fileInfoIndex: FileInfoIndex,
     documentManager: TextDocuments<TextDocument>
 ): SourceIndex | null {
-    const key = canonicalFileKey(uri)
-    for (const doc of documentManager.all()) {
-        if (canonicalFileKey(doc.uri) === key) {
-            return SourceIndex.forDocument(doc)
-        }
+    const openDoc = findOpenDocumentByUri(documentManager, uri)
+    if (openDoc != null) {
+        return SourceIndex.forDocument(openDoc)
     }
-    const entry = fileInfoIndex.getEntryByCanonicalKey(key)
+    const entry = fileInfoIndex.getEntryByCanonicalKey(canonicalFileKey(uri))
     return SourceIndex.forEntry(entry)
 }
 

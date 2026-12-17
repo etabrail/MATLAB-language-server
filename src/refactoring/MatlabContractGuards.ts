@@ -18,7 +18,7 @@ import {
 } from '../indexing/ClassHierarchyIndex'
 import { analyzeFileDynamicDispatch } from '../indexing/DynamicDispatchAnalyzer'
 import { collectOwnedScopes, SourceIndex } from '../indexing/MatlabSourceRecovery'
-import { isStaticMethodTarget, TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
+import { findOpenDocumentByUri, isStaticMethodTarget, TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
 import { canonicalFileKey, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
 
 export type ContractGuardOperation = 'delete' | 'rename'
@@ -200,13 +200,11 @@ function getSourceIndexForGuard (
     documentManager: TextDocuments<TextDocument>,
     uri: string
 ): SourceIndex | null {
-    const targetKey = canonicalFileKey(uri)
-    for (const doc of documentManager.all()) {
-        if (canonicalFileKey(doc.uri) === targetKey) {
-            return SourceIndex.forDocument(doc)
-        }
+    const openDoc = findOpenDocumentByUri(documentManager, uri)
+    if (openDoc != null) {
+        return SourceIndex.forDocument(openDoc)
     }
-    const entry = fileInfoIndex.getEntryByCanonicalKey(targetKey)
+    const entry = fileInfoIndex.getEntryByCanonicalKey(canonicalFileKey(uri))
     return SourceIndex.forEntry(entry)
 }
 
