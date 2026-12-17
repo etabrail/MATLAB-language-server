@@ -59,7 +59,9 @@ import {
     EMPTY_SCOPE_IMPORT_TABLE,
     findAnonymousLambdaParamAtPosition,
     findEnclosingScopeContext,
+    functionScopeHasShadowingDeclaration,
     getBlockCommentMarkerOnLine,
+    getDirectPresumedClassInstanceName,
     getScopeUri,
     parsePersistentDeclarations,
     recoverClassRefMember,
@@ -345,29 +347,6 @@ export function findOpenDocumentByUri (
     }
     const targetKey = canonicalFileKey(uri)
     return documentManager.all().find(doc => canonicalFileKey(doc.uri) === targetKey)
-}
-
-function getDirectPresumedClassInstanceName (functionScope: MatlabFunctionScopeInfo): string | null {
-    const fnInfo = functionScope.functionInfo
-    if (fnInfo.isMethod && !fnInfo.isStaticMethod) {
-        if (fnInfo.isConstructor) {
-            const [firstOut] = functionScope.outputArgs
-            return firstOut ?? null
-        }
-        const [firstIn] = functionScope.inputArgs
-        return firstIn ?? null
-    }
-    return null
-}
-
-function functionScopeHasShadowingDeclaration (
-    scope: MatlabFunctionScopeInfo,
-    firstComponentName: string,
-    checkForGlobals: boolean
-): boolean {
-    return scope.inputArgs.has(firstComponentName) ||
-        scope.outputArgs.has(firstComponentName) ||
-        (checkForGlobals && scope.globals.has(firstComponentName))
 }
 
 function deduplicateAndSortLocations (locations: readonly Location[]): Location[] {

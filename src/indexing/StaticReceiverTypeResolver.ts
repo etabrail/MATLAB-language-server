@@ -25,6 +25,8 @@ import {
 } from './ClassHierarchyIndex'
 import {
     ActiveImportsSnapshot,
+    functionScopeHasShadowingDeclaration,
+    getDirectPresumedClassInstanceName,
     parsePersistentDeclarations,
     readDottedIdentifierAt,
     ScopedVisitContext,
@@ -185,29 +187,6 @@ export function hasRootBodyAssignment (
     sourceIndex: SourceIndex | null
 ): boolean {
     return getRootBodyAssignments(varName, scope, sourceIndex).length > 0
-}
-
-export function getDirectPresumedClassInstanceName (functionScope: MatlabFunctionScopeInfo): string | null {
-    const fnInfo = functionScope.functionInfo
-    if (fnInfo.isMethod && !fnInfo.isStaticMethod) {
-        if (fnInfo.isConstructor) {
-            const [firstOut] = functionScope.outputArgs
-            return firstOut ?? null
-        }
-        const [firstIn] = functionScope.inputArgs
-        return firstIn ?? null
-    }
-    return null
-}
-
-export function functionScopeHasShadowingDeclaration (
-    scope: MatlabFunctionScopeInfo,
-    firstComponentName: string,
-    checkForGlobals: boolean
-): boolean {
-    return scope.inputArgs.has(firstComponentName) ||
-        scope.outputArgs.has(firstComponentName) ||
-        (checkForGlobals && scope.globals.has(firstComponentName))
 }
 
 export function hasNestedMutationOfVar (fnScope: MatlabFunctionScopeInfo, varName: string): boolean {

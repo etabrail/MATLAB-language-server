@@ -1917,13 +1917,40 @@ function isPositionInsideConditionalBlock (
     return false
 }
 
-/** Returns the URI of the file that owns `scope`. */
-export function getScopeUri (scope: FunctionParentScope): string {
+export function getGlobalScopeOf (scope: FunctionParentScope): MatlabGlobalScopeInfo {
     let cur: FunctionParentScope = scope
     while (!(cur instanceof MatlabGlobalScopeInfo)) {
         cur = cur.parentScope
     }
-    return cur.codeInfo.uri
+    return cur
+}
+
+/** Returns the URI of the file that owns `scope`. */
+export function getScopeUri (scope: FunctionParentScope): string {
+    return getGlobalScopeOf(scope).codeInfo.uri
+}
+
+export function getDirectPresumedClassInstanceName (functionScope: MatlabFunctionScopeInfo): string | null {
+    const fnInfo = functionScope.functionInfo
+    if (fnInfo.isMethod && !fnInfo.isStaticMethod) {
+        if (fnInfo.isConstructor) {
+            const [firstOut] = functionScope.outputArgs
+            return firstOut ?? null
+        }
+        const [firstIn] = functionScope.inputArgs
+        return firstIn ?? null
+    }
+    return null
+}
+
+export function functionScopeHasShadowingDeclaration (
+    scope: MatlabFunctionScopeInfo,
+    firstComponentName: string,
+    checkForGlobals: boolean
+): boolean {
+    return scope.inputArgs.has(firstComponentName) ||
+        scope.outputArgs.has(firstComponentName) ||
+        (checkForGlobals && scope.globals.has(firstComponentName))
 }
 
 export interface ScopedVisitContext {

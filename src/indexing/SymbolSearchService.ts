@@ -17,6 +17,10 @@ import { canonicalFileKey } from '../utils/CanonicalUriUtils'
 import { areRangesEqual } from '../utils/RangeUtils'
 import {
     EMPTY_SCOPE_IMPORT_TABLE,
+    functionScopeHasShadowingDeclaration,
+    getDirectPresumedClassInstanceName,
+    getGlobalScopeOf,
+    getScopeUri,
     parsePersistentDeclarations,
     parseScopeImports,
     ScopeImportTable,
@@ -82,7 +86,7 @@ function getScopeImportsForSearch (
     if (!scope.functionOrUnboundReferences.has('import') && parentImports?.hasAnyImportOrAmbiguity !== true) {
         return EMPTY_SCOPE_IMPORT_TABLE
     }
-    const globalScope = getGlobalScope(scope)
+    const globalScope = getGlobalScopeOf(scope)
     return parseScopeImports(sourceIndex, scope, globalScope.codeInfo.conditionalBlocks, parentImports, globalScope.codeInfo.uri)
 }
 
@@ -725,7 +729,7 @@ function collectMethodDeclarationLocations (methodInfo: MatlabFunctionInfo): Loc
     }
     const methodScopeInfo = methodInfo.functionScopeInfo
     if (methodScopeInfo != null) {
-        pushUnique(Location.create(getUri(methodScopeInfo), methodScopeInfo.declarationNameId.range))
+        pushUnique(Location.create(getScopeUri(methodScopeInfo), methodScopeInfo.declarationNameId.range))
     }
     return defs
 }
@@ -1146,7 +1150,7 @@ function findVarSourcedRefsOrDefsHelper (
                     if (referencedProperty != null) {
                         return getVarSourcedPropertyRefsOrDefs(
                             Location.create(
-                                getUri(codeInfo.associatedClassInfo!.classdefInfo!),
+                                getScopeUri(codeInfo.associatedClassInfo!.classdefInfo!),
                                 referencedProperty.range
                             ), potentialClassMemberName, codeInfo, needRefs, needDefsVariableOrProperty
                         )
@@ -1534,7 +1538,7 @@ function sweepAndAccumulatePropertyRefsOrDefsFunctionScope (
         return
     }
 
-    const scopeUri = getUri(scope)
+    const scopeUri = getScopeUri(scope)
 
     refs?.push(
         ...getFileScopedReferencesForFirstComponentName(
@@ -1698,7 +1702,7 @@ function sweepAndAccumulateFunctionlikeReferencesGlobalScope (
         }
     }
 
-    const scopeUri = getUri(scope)
+    const scopeUri = getScopeUri(scope)
     const globalImports = tp.type === FunctionlikeType.Function && sourceIndex != null
         ? getScopeImportsForSearch(sourceIndex, scope)
         : EMPTY_SCOPE_IMPORT_TABLE
@@ -1804,7 +1808,7 @@ function sweepAndAccumulateFunctionlikeReferencesFunctionScope (
             break
     }
 
-    const scopeUri = getUri(scope)
+    const scopeUri = getScopeUri(scope)
 
     // Function-syntax calls
     if (!(tp.type === FunctionlikeType.Method && tp.skipFunctionSyntaxReferences)) {
@@ -1868,7 +1872,7 @@ function sweepAndAccumulateFunctionlikeReferencesClass (
 
             if (tp.type === FunctionlikeType.Method) {
                 const potentialShadowingLocalFunction: MatlabFunctionInfo | undefined =
-                    getGlobalScope(methodFunctionScopeInfo).functionScopes.get(idFirstComponentName)
+                    getGlobalScopeOf(methodFunctionScopeInfo).functionScopes.get(idFirstComponentName)
 
                 if ((potentialShadowingLocalFunction != null) && !potentialShadowingLocalFunction.isMethod) {
                     tp.skipFunctionSyntaxReferences = true
@@ -2197,44 +2201,8 @@ function getScopedIdAndCodeInfo (
     return [scopedId, codeInfo]
 }
 
-function getGlobalScope (scope: FunctionParentScope): MatlabGlobalScopeInfo {
-    if (scope instanceof MatlabGlobalScopeInfo) {
-        return scope
-    }
-
-    return getGlobalScope(scope.parentScope)
-}
-
-function getUri (scope: FunctionParentScope): string {
-    return getGlobalScope(scope).codeInfo.uri
-}
-
-function functionScopeHasShadowingDeclaration (
-    scope: MatlabFunctionScopeInfo, firstComponentName: string, checkForGlobals: boolean
-): boolean {
-    return scope.inputArgs.has(firstComponentName) ||
-        scope.outputArgs.has(firstComponentName) ||
-        (checkForGlobals && scope.globals.has(firstComponentName))
-}
-
 function isDirectPresumedClassInstance (firstComponentName: string, functionScope: MatlabFunctionScopeInfo): boolean {
     return firstComponentName === getDirectPresumedClassInstanceName(functionScope)
-}
-
-function getDirectPresumedClassInstanceName (functionScope: MatlabFunctionScopeInfo): string | null {
-    const functionInfo = functionScope.functionInfo
-
-    if (functionInfo.isMethod && !functionInfo.isStaticMethod) {
-        if (functionInfo.isConstructor) {
-            const [firstOutputArgName] = functionScope.outputArgs
-            return firstOutputArgName
-        } else {
-            const [firstInputArgName] = functionScope.inputArgs
-            return firstInputArgName
-        }
-    }
-
-    return null
 }
 
 function getFileScopedReferencesForFirstComponentName<T extends Identifier> (
