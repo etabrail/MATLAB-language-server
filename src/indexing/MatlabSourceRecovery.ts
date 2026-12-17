@@ -84,7 +84,7 @@ export class SourceIndex {
             SourceIndex.entrySourceCache.set(entry, { sourceText, sourceIndex })
             return sourceIndex
         }
-        return SourceIndex.untracked(entry.uri, undefined, documents)
+        return SourceIndex.untracked(entry.uri, documents)
     }
 
     static forUri (
@@ -94,7 +94,10 @@ export class SourceIndex {
         trackedView?: TrackedFileInfoView
     ): SourceIndex | null {
         if (trackedView != null) return trackedView.getPhysicalFile(uri)?.sourceIndex ?? null
-        return SourceIndex.untracked(uri, fileInfoIndex.getEntry(uri)?.normalizedSourceText, documents)
+        const entry = fileInfoIndex.getEntry(uri)
+        return entry != null
+            ? SourceIndex.forEntry(entry, documents)
+            : SourceIndex.untracked(uri, documents)
     }
 
     static forOpenDocumentUri (
@@ -128,10 +131,8 @@ export class SourceIndex {
 
     private static untracked (
         uri: string,
-        text: string | undefined,
         documents?: TextDocuments<TextDocument>
     ): SourceIndex | null {
-        if (text != null) return new SourceIndex(text)
         if (documents == null) return null
         const doc = findOpenDocumentByUri(documents, uri)
         return doc != null ? SourceIndex.forDocument(doc) : null
