@@ -1270,7 +1270,7 @@ export interface ReferenceInfo<T extends NamedRange> {
 
 // for Identifiers with components: first component name -> reference info
 // otherwise: name -> reference info
-export type IdentifierMap<T extends ReferenceInfo<any>> = Map<string, T>
+export type IdentifierMap<T extends ReferenceInfo<NamedRange>> = Map<string, T>
 
 function parseVariableReferences (
     references: Identifier[], variableMap: IdentifierMap<MatlabVariableInfo>
@@ -1327,7 +1327,7 @@ function parseClassReferences (
 
 type Constructor<T> = new () => T
 
-function getOrCreateIdentifierInfo<T extends ReferenceInfo<any>> (
+function getOrCreateIdentifierInfo<T extends ReferenceInfo<NamedRange>> (
     identifierMap: IdentifierMap<T>, key: string, IdentifierInfoFactory: Constructor<T>
 ): T {
     let identifierInfo: T | undefined = identifierMap.get(key)

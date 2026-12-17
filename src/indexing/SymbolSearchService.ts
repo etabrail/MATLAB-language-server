@@ -2223,7 +2223,7 @@ function getFileScopedVariableDefinitionsForFirstComponentName (
     )
 }
 
-function getFileScopedIdentifiersForFirstComponentName<IdentifierInfoT extends ReferenceInfo<any>, IdentifierT extends Identifier> (
+function getFileScopedIdentifiersForFirstComponentName<IdentifierInfoT extends ReferenceInfo<NamedRange>, IdentifierT extends Identifier> (
     identifierMap: IdentifierMap<IdentifierInfoT>, firstComponentName: string, uri: string,
     identifierInfoToIdentifiersMapper: (idInfo: IdentifierInfoT) => IdentifierT[],
     identifierFilterPredicate: (id: IdentifierT) => boolean = () => true
