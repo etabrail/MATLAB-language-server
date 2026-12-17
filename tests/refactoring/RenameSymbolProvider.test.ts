@@ -1647,6 +1647,468 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
         })
     })
 
+    describe('v44 function declaration conflicts', () => {
+        const baseLines = [
+            'function demo()',
+            '    helper();',
+            'end',
+            'function helper()',
+            'end',
+            'function taken()',
+            'end'
+        ]
+        const baseScopes = () => [
+            makeFn('demo', [0, 9, 0, 13], [0, 0, 2, 3], {
+                functionOrUnboundReferences: [makeRef(1, 4, 'helper')]
+            }),
+            makeFn('helper', [3, 9, 3, 15], [3, 0, 4, 3], { isPublic: false }),
+            makeFn('taken', [5, 9, 5, 14], [5, 0, 6, 3], { isPublic: false })
+        ]
+        const addDemoFile = async (h: RenameTestHarness, lines: string[], scopes: CodeInfo['globalScope']['functionScopes']): Promise<string> => {
+            const uri = await h.addDiskFile('demo.m', lines.join('\n'), makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: scopes
+                }
+            }))
+            h.resolveMap.set('demo', { status: 'resolved', uri, canonicalKey: canonicalFileKey(uri), fsPath: tryGetNormalizedFsPath(uri)! })
+            return uri
+        }
+        const readDemoFile = async (h: RenameTestHarness): Promise<string> => await fs.readFile(path.join(h.rootDir, 'demo.m'), 'utf8')
+        const sortedLocalEdits = (result: PublishedMutation, uri: string): Array<[number, number, number, string]> => {
+            const docEdits = (result.workspaceEdit.documentChanges ?? []).filter((c): c is TextDocumentEdit => 'textDocument' in c)
+            assert.deepStrictEqual(docEdits.map(e => e.textDocument), [{ uri, version: 1 }])
+            return docEdits[0].edits
+                .map(e => [e.range.start.line, e.range.start.character, e.range.end.character, e.newText] as [number, number, number, string])
+                .sort((a, b) => a[0] - b[0] || a[1] - b[1])
+        }
+
+        it('local: reports the single local declaration at 5:9 across all affected scopes', async () => {
+            const h = await createRenameHarness()
+            try {
+                const uri = await addDemoFile(h, baseLines, baseScopes())
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [3, 9], 'taken')
+                assertRefused(res, 'rejected')
+                assert.strictEqual(res.reasonCode, 'rename_collision')
+                assert.strictEqual(res.scan, 'complete')
+                assert.deepStrictEqual(res.collisions, [{
+                    kind: 'function_conflict',
+                    functionKind: 'local',
+                    uri,
+                    range: Range.create(5, 9, 5, 14)
+                }])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('extra: appending an empty extra function yields the identical single local conflict', async () => {
+            const h = await createRenameHarness()
+            try {
+                const uri = await addDemoFile(h, [...baseLines, 'function extra()', 'end'], [
+                    ...baseScopes(),
+                    makeFn('extra', [7, 9, 7, 14], [7, 0, 8, 3], { isPublic: false })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [3, 9], 'taken')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [{
+                    kind: 'function_conflict',
+                    functionKind: 'local',
+                    uri,
+                    range: Range.create(5, 9, 5, 14)
+                }])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('primary: renaming helper -> demo reports one primary declaration at 0:9', async () => {
+            const h = await createRenameHarness()
+            try {
+                const uri = await addDemoFile(h, baseLines.slice(0, 5), baseScopes().slice(0, 2))
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [3, 9], 'demo')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [{
+                    kind: 'function_conflict',
+                    functionKind: 'primary',
+                    uri,
+                    range: Range.create(0, 9, 0, 13)
+                }])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('mixed: reports the local declaration at 5:9 plus separate bare calls at 10:4 and 10:13, keeping the first diagnostic for LSP', async () => {
+            const h = await createRenameHarness()
+            try {
+                const lines = [
+                    ...baseLines,
+                    'function extra()',
+                    'end',
+                    'function other()',
+                    '    taken(); taken();',
+                    'end'
+                ]
+                const uri = await addDemoFile(h, lines, [
+                    ...baseScopes(),
+                    makeFn('extra', [7, 9, 7, 14], [7, 0, 8, 3], { isPublic: false }),
+                    makeFn('other', [9, 9, 9, 14], [9, 0, 11, 3], {
+                        isPublic: false,
+                        functionOrUnboundReferences: [makeRef(10, 4, 'taken'), makeRef(10, 13, 'taken')]
+                    })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [3, 9], 'taken')
+                assertRefused(res, 'rejected')
+                assert.strictEqual(res.reasonCode, 'rename_collision')
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'function_conflict', functionKind: 'local', uri, range: Range.create(5, 9, 5, 14) },
+                    { kind: 'shadows_bare_reference', uri, range: Range.create(10, 4, 10, 9) },
+                    { kind: 'shadows_bare_reference', uri, range: Range.create(10, 13, 10, 18) }
+                ])
+
+                await assert.rejects(
+                    async () => await h.renameProvider.handleRenameRequest(
+                        { textDocument: { uri }, position: Position.create(3, 9), newName: 'taken' },
+                        h.documentManager
+                    ),
+                    (err: unknown) => err instanceof ResponseError &&
+                        err.code === ErrorCodes.InvalidRequest &&
+                        err.message === 'File-local function "taken" already exists in "demo.m".'
+                )
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('nested-target: nested helper -> taken reports only the sibling nested declaration at 4:13', async () => {
+            const h = await createRenameHarness()
+            try {
+                const lines = [
+                    'function demo()',
+                    '    helper();',
+                    '    function helper()',
+                    '    end',
+                    '    function taken()',
+                    '    end',
+                    'end',
+                    'function other()',
+                    '    function taken()',
+                    '    end',
+                    'end'
+                ]
+                const uri = await addDemoFile(h, lines, [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 6, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'helper')],
+                        nestedScopes: [
+                            makeFn('helper', [2, 13, 2, 19], [2, 4, 3, 7], { isPublic: false }),
+                            makeFn('taken', [4, 13, 4, 18], [4, 4, 5, 7], { isPublic: false })
+                        ]
+                    }),
+                    makeFn('other', [7, 9, 7, 14], [7, 0, 10, 3], {
+                        isPublic: false,
+                        nestedScopes: [
+                            makeFn('taken', [8, 13, 8, 18], [8, 4, 9, 7], { isPublic: false })
+                        ]
+                    })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [1, 6], 'taken')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [{
+                    kind: 'function_conflict',
+                    functionKind: 'nested',
+                    uri,
+                    range: Range.create(4, 13, 4, 18)
+                }])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('two-parents: file-level helper -> taken reports nested declarations under demo and other once each', async () => {
+            const h = await createRenameHarness()
+            try {
+                const lines = [
+                    'function demo()',
+                    '    helper();',
+                    '    function taken()',
+                    '    end',
+                    'end',
+                    'function helper()',
+                    'end',
+                    'function other()',
+                    '    function taken()',
+                    '    end',
+                    'end'
+                ]
+                const uri = await addDemoFile(h, lines, [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 4, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'helper')],
+                        nestedScopes: [
+                            makeFn('taken', [2, 13, 2, 18], [2, 4, 3, 7], { isPublic: false })
+                        ]
+                    }),
+                    makeFn('helper', [5, 9, 5, 15], [5, 0, 6, 3], { isPublic: false }),
+                    makeFn('other', [7, 9, 7, 14], [7, 0, 10, 3], {
+                        isPublic: false,
+                        nestedScopes: [
+                            makeFn('taken', [8, 13, 8, 18], [8, 4, 9, 7], { isPublic: false })
+                        ]
+                    })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [5, 9], 'taken')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'function_conflict', functionKind: 'nested', uri, range: Range.create(2, 13, 2, 18) },
+                    { kind: 'function_conflict', functionKind: 'nested', uri, range: Range.create(8, 13, 8, 18) }
+                ])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('parameter: worker(x) parameter x -> taken reports the enclosing parent nested declaration at 1:13', async () => {
+            const h = await createRenameHarness()
+            try {
+                const lines = [
+                    'function demo()',
+                    '    function taken()',
+                    '    end',
+                    '    function worker(x)',
+                    '    end',
+                    'end'
+                ]
+                const uri = await addDemoFile(h, lines, [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 5, 3], {
+                        nestedScopes: [
+                            makeFn('taken', [1, 13, 1, 18], [1, 4, 2, 7], { isPublic: false }),
+                            makeFn('worker', [3, 13, 3, 19], [3, 4, 4, 7], {
+                                isPublic: false,
+                                inputArgs: ['x'],
+                                variableDefinitions: [makeRef(3, 20, 'x')]
+                            })
+                        ]
+                    })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [3, 20], 'taken')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [{
+                    kind: 'function_conflict',
+                    functionKind: 'nested',
+                    uri,
+                    range: Range.create(1, 13, 1, 18)
+                }])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('variable in nested scope: reports direct nested, every enclosing-parent nested, and top-level local declarations once each', async () => {
+            const h = await createRenameHarness()
+            try {
+                const lines = [
+                    'function demo()',
+                    '    function outer()',
+                    '        function taken()',
+                    '        end',
+                    '        function inner(x)',
+                    '            function taken()',
+                    '            end',
+                    '        end',
+                    '    end',
+                    '    function taken()',
+                    '    end',
+                    'end',
+                    'function taken()',
+                    'end'
+                ]
+                const uri = await addDemoFile(h, lines, [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 11, 3], {
+                        nestedScopes: [
+                            makeFn('outer', [1, 13, 1, 18], [1, 4, 8, 7], {
+                                isPublic: false,
+                                nestedScopes: [
+                                    makeFn('taken', [2, 17, 2, 22], [2, 8, 3, 11], { isPublic: false }),
+                                    makeFn('inner', [4, 17, 4, 22], [4, 8, 7, 11], {
+                                        isPublic: false,
+                                        inputArgs: ['x'],
+                                        variableDefinitions: [makeRef(4, 23, 'x')],
+                                        nestedScopes: [
+                                            makeFn('taken', [5, 21, 5, 26], [5, 12, 6, 15], { isPublic: false })
+                                        ]
+                                    })
+                                ]
+                            }),
+                            makeFn('taken', [9, 13, 9, 18], [9, 4, 10, 7], { isPublic: false })
+                        ]
+                    }),
+                    makeFn('taken', [12, 9, 12, 14], [12, 0, 13, 3], { isPublic: false })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [4, 23], 'taken')
+                assertRefused(res, 'rejected')
+                assert.strictEqual(res.reasonCode, 'rename_collision')
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'function_conflict', functionKind: 'nested', uri, range: Range.create(5, 21, 5, 26) },
+                    { kind: 'function_conflict', functionKind: 'nested', uri, range: Range.create(9, 13, 9, 18) },
+                    { kind: 'function_conflict', functionKind: 'nested', uri, range: Range.create(2, 17, 2, 22) },
+                    { kind: 'function_conflict', functionKind: 'local', uri, range: Range.create(12, 9, 12, 14) }
+                ])
+
+                await assert.rejects(
+                    async () => await h.renameProvider.handleRenameRequest(
+                        { textDocument: { uri }, position: Position.create(4, 23), newName: 'taken' },
+                        h.documentManager
+                    ),
+                    (err: unknown) => err instanceof ResponseError &&
+                        err.code === ErrorCodes.InvalidRequest &&
+                        err.message === 'Nested function "taken" already exists in scope "fn:4:8:inner".'
+                )
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('unrelated: nested helper -> taken without a sibling conflict edits only its declaration and call site', async () => {
+            const h = await createRenameHarness()
+            try {
+                const lines = [
+                    'function demo()',
+                    '    helper();',
+                    '    function helper()',
+                    '    end',
+                    'end',
+                    'function other()',
+                    '    function taken()',
+                    '    end',
+                    'end'
+                ]
+                const uri = await addDemoFile(h, lines, [
+                    makeFn('demo', [0, 9, 0, 13], [0, 0, 4, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'helper')],
+                        nestedScopes: [
+                            makeFn('helper', [2, 13, 2, 19], [2, 4, 3, 7], { isPublic: false })
+                        ]
+                    }),
+                    makeFn('other', [5, 9, 5, 14], [5, 0, 8, 3], {
+                        isPublic: false,
+                        nestedScopes: [
+                            makeFn('taken', [6, 13, 6, 18], [6, 4, 7, 7], { isPublic: false })
+                        ]
+                    })
+                ])
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [2, 13], 'taken')
+                assertPlanned(res)
+                assert.deepStrictEqual(sortedLocalEdits(res, uri), [
+                    [1, 4, 10, 'taken'],
+                    [2, 13, 19, 'taken']
+                ])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('retry: invalidating resolver_cache_epoch after attempt 1 still reports the single local declaration', async () => {
+            const h = await createRenameHarness()
+            try {
+                const uri = await addDemoFile(h, baseLines, baseScopes())
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                let planCalls = 0
+                const origPlanRename = h.renameProvider.planRename.bind(h.renameProvider)
+                h.renameProvider.planRename = async (...args) => {
+                    const draft = await origPlanRename(...args)
+                    planCalls++
+                    if (planCalls === 1) {
+                        assert.ok('collisions' in draft && draft.collisions.length === 1)
+                        h.pathResolver.invalidateCache()
+                    }
+                    return draft
+                }
+
+                let attempts = 0
+                const source = buildCommittedSource(h.fileInfoIndex.getEntry(uri), canonicalFileKey(uri))
+                assert.ok(source != null)
+                const res = await h.session.plan({
+                    operation: 'rename',
+                    target: { kind: 'position', source, position: Position.create(3, 9) },
+                    newName: 'taken'
+                }, h.documentManager, { onAttempt: () => { attempts++ } })
+
+                assert.strictEqual(attempts, 2, 'Resolver cache invalidation after attempt-1 validation must trigger a retry')
+                assert.strictEqual(planCalls, 2)
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [{
+                    kind: 'function_conflict',
+                    functionKind: 'local',
+                    uri,
+                    range: Range.create(5, 9, 5, 14)
+                }])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('fresh: renaming file-level helper -> freshName edits only its declaration and call site', async () => {
+            const h = await createRenameHarness()
+            try {
+                const uri = await addDemoFile(h, baseLines, baseScopes())
+                const before = await readDemoFile(h)
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, [1, 4], 'freshName')
+                assertPlanned(res)
+                assert.deepStrictEqual(sortedLocalEdits(res, uri), [
+                    [1, 4, 10, 'freshName'],
+                    [3, 9, 15, 'freshName']
+                ])
+                assert.strictEqual(await readDemoFile(h), before)
+            } finally {
+                await h.cleanup()
+            }
+        })
+    })
+
     it('enforces exact MathWorks 10-step caller precedence: rejects captures (Steps 1-10) AND accepts legal Step 2 exact & Step 5 wildcard outranking lower tiers', async () => {
         const h = await createRenameHarness()
         try {

@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v43
+# MATLAB Analysis Protocol v44
 
 ## Overview
 
@@ -7,14 +7,14 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 ```json
 {
   "experimental": {
-    "matlabAnalysisProtocol": { "version": 43 }
+    "matlabAnalysisProtocol": { "version": 44 }
   }
 }
 ```
 
 Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
-Install both repositories as a matched v43 pair. Both sides reject v42. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v44 pair. Both sides reject v43. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -497,13 +497,13 @@ Return all applicable arrays, even when empty. Each record has only the fields s
 | `failedFiles`, `skippedFiles` | Both operations | Absolute file URIs for files that failed to index or exceeded the analysis size limit, respectively. |
 | `unresolvedCandidates` | Both operations | On `referencesWithStatus`, each record has exact keys `uri`, `range`, `expression`, `causeCode` and `reason`; on `planMutation` refusals, exact keys `uri`, `range`, `expression` and `causeCode`. `causeCode` is one of `conditional_import`, `dynamic_dispatch`, `inheritance`, `unverified_reference`, `ambiguous_reference`, `script_argument_uncertain`, `script_target_unresolved`, `script_effects_unverified`, `script_variable_conflict`, `caller_variable_conflict` or `script_scope_uncertain`. |
 | `blockingSites` | Both operations | Each confirmed non-declaration reference preventing an edit has `uri`, `range`, and `role` (`identifier`, `import`, `metaclass`, `string_dispatch` or `run_script`). Require `expression` from the confirmed occurrence for `string_dispatch` and `run_script`, and omit it for the other roles. Exclude declarations and self-references inside property accessors removed with the property. |
-| `collisions` | Rename only | A discriminated union over name, layout, precedence, and filesystem conflicts (literal and script references are `blockingSites`). Ordinary findings have `kind` (from [RenameCollisionKind](../src/refactoring/MatlabRenameValidator.ts)), `uri`, optional `range` belonging to `uri`, and optional `relatedUri` for a second file. Filesystem destination and sibling-shadowing findings are grouped into one `resource_conflict` record per canonical path: exact keys `{kind: "resource_conflict", uri, causes}` where `causes` is `["destination_exists"]`, `["filesystem_shadowing"]`, or `["destination_exists", "filesystem_shadowing"]` (no `message`, `range`, or `relatedUri`). Standalone `destination_exists` and `filesystem_shadowing` kinds are retired. |
+| `collisions` | Rename only | A discriminated union over function declarations, name, layout, precedence, and filesystem conflicts (literal and script references are `blockingSites`). Function conflicts use exact keys `{kind: "function_conflict", functionKind, uri, range}` where `functionKind` is `"primary"`, `"local"`, or `"nested"` and `range` is the required physical declaration name range (no `message` or `relatedUri`). Each conflicting declaration is reported at most once per rename attempt; equal names in different parent scopes remain distinct. `primary_function_collision`, `local_function_collision`, and `nested_function_collision` are retired. Ordinary findings have `kind` (from [RenameCollisionKind](../src/refactoring/MatlabRenameValidator.ts)), `uri`, optional `range` belonging to `uri`, and optional `relatedUri` for a second file. Filesystem destination and sibling-shadowing findings are grouped into one `resource_conflict` record per canonical path: exact keys `{kind: "resource_conflict", uri, causes}` where `causes` is `["destination_exists"]`, `["filesystem_shadowing"]`, or `["destination_exists", "filesystem_shadowing"]` (no `message`, `range`, or `relatedUri`). Standalone `destination_exists` and `filesystem_shadowing` kinds are retired. |
 
 Resource conflicts keep move order across the validation attempt (inner classdef file move before enclosing `@Class` folder move). Within a move, an occupied destination is placed first, followed by remaining sibling matches sorted by canonical path key in UTF-16 code units; directory-entry spelling is preferred when destination and sibling checks match, and later causes merge into the first position. Only the current validation stage runs; later precedence probes are not evaluated to collect more examples.
 
-Serena validates the evidence and counts each category before applying project rules. Check every site URI and collision URI (including any `relatedUri`), even when a collision has no range. If either location is excluded, withhold the whole record and count it once in its own category (`dropped_sites` or `dropped_collisions`). For excluded evidence, retain only its category and the reason for exclusion. Never build the heading or details from excluded records.
+Serena validates the evidence and counts each category before applying project rules. Check every site URI and collision URI, even when a collision has no range. Function conflicts and resource conflicts carry one path; ordinary findings also check `relatedUri`. If either location is excluded, withhold the whole record and count it once in its own category (`dropped_sites` or `dropped_collisions`). For excluded evidence, retain only its category and the reason for exclusion. Never build the heading or details from excluded records.
 
-Serena renders the explanation from the codes and admitted evidence. Each category total includes admitted and hidden records. Apply display limits after admission: safe delete shows every admitted blocking site, while rename shows up to five admitted blocking sites (each with `[role]`, zero-based start line and UTF-16 column, and optional expression), up to five collisions, and one unresolved candidate as examples. If the only blocker is hidden, the refusal still stands. Filtering never authorizes an edit or triggers another search.
+Serena renders the explanation from the codes and admitted evidence. Each category total includes admitted and hidden records. Apply display limits after admission: safe delete shows every admitted blocking site, while rename shows up to five admitted blocking sites (each with `[role]`, zero-based start line and UTF-16 column, and optional expression), up to five collisions (each ranged collision rendered at zero-based start line and UTF-16 column, with the coordinate heading shown when any displayed collision has a range), and one unresolved candidate as examples. If the only blocker is hidden, the refusal still stands. Filtering never authorizes an edit or triggers another search.
 
 Selection failures, cancellation and stale sources use their existing JSON-RPC errors.
 
@@ -540,7 +540,7 @@ A stale result stops the transaction before any write. A synchronization failure
 
 Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in both `tests/fixtures/matlab-source-revision.json` and `tests/fixtures/matlab-navigation.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 200 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
+The gate requires all 210 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
 
 | Cases | Checks |
 | ---: | --- |
@@ -598,5 +598,15 @@ The gate requires all 200 cases to pass with zero skips. Each struct shape scena
 | 198 | Class-folder move reports the inner class file and destination class folder with both causes plus the package shadowing |
 | 199 | Retry after an invalidated attempt discards attempt-1 filesystem collector state and reports each path once |
 | 200 | Case-only rename `foo` -> `Foo` plans declaration/call edits and the `foo.m` -> `Foo.m` move without applying it |
+| 201 | Renaming `helper` -> `taken` reports the single local declaration at `5:9` regardless of affected scope count |
+| 202 | Appending an empty `extra` function does not duplicate the local `taken` declaration finding |
+| 203 | Renaming `helper` -> `demo` reports the single primary declaration at `0:9` |
+| 204 | Mixed file reports the local declaration at `5:9` plus separate bare-call findings at `10:4` and `10:13` |
+| 205 | Nested `helper` -> `taken` reports only the sibling nested declaration at `4:13`, not an unrelated parent's nested function |
+| 206 | File-level `helper` -> `taken` reports both distinct parent-nested declarations at `2:13` and `8:13` |
+| 207 | Parameter `x` -> `taken` in `worker(x)` reports the enclosing parent's nested `taken` declaration at `1:13` |
+| 208 | Nested `helper` -> `taken` plans edits for only its declaration and call site when only an unrelated parent declares nested `taken` |
+| 209 | Retry after an invalidated attempt still reports the single local declaration without duplicates |
+| 210 | File-level `helper` -> `freshName` plans edits for only its declaration and call site |
 
 Release or roll back the two builds together.

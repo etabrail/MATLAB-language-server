@@ -121,7 +121,7 @@ describe('Source-bound mutation planning', () => {
         })
     }
 
-    it('projects resource conflicts and ordinary collisions to exact v43 wire shapes without internal messages', async () => {
+    it('projects resource conflicts, function conflicts, and ordinary collisions to exact v44 wire shapes without internal messages', async () => {
         const fileInfoIndex = new FileInfoIndex()
         const doc = TextDocument.create(uri, 'matlab', 0, text)
         const documents = { all: () => [doc], get: () => doc } as unknown as TextDocuments<TextDocument>
@@ -179,6 +179,13 @@ describe('Source-bound mutation planning', () => {
                         message: 'Internal resource conflict message'
                     },
                     {
+                        kind: 'function_conflict' as const,
+                        functionKind: 'nested' as const,
+                        uri,
+                        range: { start: { line: 2, character: 13 }, end: { line: 2, character: 18 } },
+                        message: 'Internal function conflict message'
+                    },
+                    {
                         kind: 'shadows_bare_reference' as const,
                         uri,
                         range,
@@ -204,6 +211,12 @@ describe('Source-bound mutation planning', () => {
                     kind: 'resource_conflict',
                     uri: 'file:///workspace/freshName.m',
                     causes: ['destination_exists', 'filesystem_shadowing']
+                },
+                {
+                    kind: 'function_conflict',
+                    functionKind: 'nested',
+                    uri,
+                    range: { start: { line: 2, character: 13 }, end: { line: 2, character: 18 } }
                 },
                 {
                     kind: 'shadows_bare_reference',

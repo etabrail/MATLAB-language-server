@@ -6,6 +6,7 @@ import { Location, Position, Range, TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex, {
     MatlabCodeInfo,
+    MatlabFunctionInfo,
     MatlabFunctionScopeInfo,
     MatlabGlobalScopeInfo
 } from '../indexing/FileInfoIndex'
@@ -48,14 +49,11 @@ export type RenameCollisionKind =
     | 'class_member_collision'
     | 'constructor_name_collision'
     | 'import_collision'
-    | 'local_function_collision'
     | 'local_scope_collision'
     | 'namespace_or_path_shadowing'
     | 'namespace_precedence_shadowing'
-    | 'nested_function_collision'
     | 'path_shadowing'
     | 'pre_r2026a_class_precedence'
-    | 'primary_function_collision'
     | 'shadows_bare_reference'
     | 'simulink_model_shadowing'
     | 'step1_variable_capture'
@@ -92,7 +90,17 @@ export interface RenameResourceConflictInfo {
     readonly message: string
 }
 
-export type RenameCollisionInfo = RenameFindingCollisionInfo | RenameResourceConflictInfo
+export type RenameFunctionKind = 'primary' | 'local' | 'nested'
+
+export interface RenameFunctionConflictInfo {
+    readonly kind: 'function_conflict'
+    readonly functionKind: RenameFunctionKind
+    readonly uri: string
+    readonly range: Range
+    readonly message: string
+}
+
+export type RenameCollisionInfo = RenameFindingCollisionInfo | RenameResourceConflictInfo | RenameFunctionConflictInfo
 
 export interface PlannedResourceRename {
     readonly oldUri: string
@@ -685,6 +693,23 @@ function hasLocalFunctionInFile (
     return false
 }
 
+function functionConflictMessage (
+    functionKind: RenameFunctionKind,
+    oldName: string,
+    newName: string,
+    targetUri: string,
+    ctx: ValidatorScopeContext
+): string {
+    switch (functionKind) {
+        case 'primary':
+            return `Renaming "${oldName}" to "${newName}" would shadow the file's primary function "${newName}".`
+        case 'local':
+            return `File-local function "${newName}" already exists in "${path.basename(tryGetNormalizedFsPath(targetUri) ?? targetUri)}".`
+        case 'nested':
+            return `Nested function "${newName}" already exists in scope "${ctx.scopeKey}".`
+    }
+}
+
 function rangeKey (uri: string, range: Range): string {
     return `${canonicalFileKey(uri)}|${range.start.line}:${range.start.character}-${range.end.line}:${range.end.character}`
 }
@@ -1055,6 +1080,30 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         }
 
         // Check every affected scope for variable, function, import, or bare-reference collisions
+        const topLevelConflict = codeInfo.globalScopeInfo.functionScopes.get(newName)
+        const seenFunctionDeclarations = new Set<string>()
+        const emitFunctionConflict = (
+            fnInfo: MatlabFunctionInfo | undefined,
+            functionKind: RenameFunctionKind,
+            ctx: ValidatorScopeContext
+        ): void => {
+            if (fnInfo?.functionScopeInfo == null) {
+                return
+            }
+            const declRange = fnInfo.functionScopeInfo.declarationNameId.range
+            const declKey = rangeKey(targetUri, declRange)
+            if (seenFunctionDeclarations.has(declKey)) {
+                return
+            }
+            seenFunctionDeclarations.add(declKey)
+            collisions.push({
+                kind: 'function_conflict',
+                functionKind,
+                uri: targetUri,
+                range: declRange,
+                message: functionConflictMessage(functionKind, oldName, newName, targetUri, ctx)
+            })
+        }
         for (const ctx of affectedScopes) {
             const boundVars = collectScopeBoundVariables(ctx, sourceIndex)
             if (boundVars.has(newName)) {
@@ -1066,33 +1115,14 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 })
             }
 
-            if (hasNestedFunctionInScopeChain(ctx, newName)) {
-                collisions.push({
-                    uri: targetUri,
-                    range: ctx.scope instanceof MatlabFunctionScopeInfo ? ctx.scope.declarationNameId.range : undefined,
-                    kind: 'nested_function_collision',
-                    message: `Nested function "${newName}" already exists in scope "${ctx.scopeKey}".`
-                })
-            }
-
-            if (hasLocalFunctionInFile(codeInfo, newName)) {
-                collisions.push({
-                    uri: targetUri,
-                    kind: 'local_function_collision',
-                    message: `File-local function "${newName}" already exists in "${path.basename(tryGetNormalizedFsPath(targetUri) ?? targetUri)}".`
-                })
-            }
-
-            // Reject shadowing primary function if renaming a local/nested function or variable to primary fn name
-            for (const [fnName, fnInfo] of codeInfo.globalScopeInfo.functionScopes.entries()) {
-                if (fnInfo.isPublic && fnName === newName) {
-                    collisions.push({
-                        uri: targetUri,
-                        range: fnInfo.functionScopeInfo?.declarationNameId.range,
-                        kind: 'primary_function_collision',
-                        message: `Renaming "${oldName}" to "${newName}" would shadow the file's primary function "${fnName}".`
-                    })
+            if (ctx.scope instanceof MatlabFunctionScopeInfo) {
+                emitFunctionConflict(ctx.scope.functionScopes.get(newName), 'nested', ctx)
+                for (const parent of ctx.parentFunctionScopes) {
+                    emitFunctionConflict(parent.functionScopes.get(newName), 'nested', ctx)
                 }
+            }
+            if (topLevelConflict != null) {
+                emitFunctionConflict(topLevelConflict, topLevelConflict.isPublic ? 'primary' : 'local', ctx)
             }
 
             const scopeImports = ctx.importTable.getScopeImports()

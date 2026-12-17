@@ -60,7 +60,10 @@ export function assertRefused (
             string_dispatch_reference: true,
             run_script_reference: true,
             destination_exists: true,
-            filesystem_shadowing: true
+            filesystem_shadowing: true,
+            primary_function_collision: true,
+            local_function_collision: true,
+            nested_function_collision: true
         }
         const resourceCauses: Record<string, true> = {
             destination_exists: true,
@@ -81,8 +84,17 @@ export function assertRefused (
                 if (causes.length === 2) {
                     assert.deepStrictEqual(causes, ['destination_exists', 'filesystem_shadowing'])
                 }
+            } else if (collision.kind === 'function_conflict') {
+                assert.deepStrictEqual(Object.keys(collision).sort(), ['functionKind', 'kind', 'range', 'uri'])
+                assert.ok(['primary', 'local', 'nested'].includes(collision.functionKind))
+                assert.deepStrictEqual(Object.keys(collision.range).sort(), ['end', 'start'])
+                assert.deepStrictEqual(Object.keys(collision.range.start).sort(), ['character', 'line'])
+                assert.deepStrictEqual(Object.keys(collision.range.end).sort(), ['character', 'line'])
+                assert.strictEqual('causes' in collision, false)
+                assert.strictEqual('relatedUri' in collision, false)
             } else {
                 assert.strictEqual('causes' in collision, false)
+                assert.strictEqual('functionKind' in collision, false)
                 const keys = ['kind', 'uri', ...('range' in collision ? ['range'] : []), ...('relatedUri' in collision ? ['relatedUri'] : [])]
                 assert.deepStrictEqual(Object.keys(collision).sort(), keys.sort())
             }
