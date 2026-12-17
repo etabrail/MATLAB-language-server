@@ -5356,32 +5356,39 @@ async function verifyAndScanEntries (
 
     for (const prep of preparedByKey.values()) {
         const fileUri = prep.uri
-        const scopeCtxByKey = new Map<string, ScopedVisitContext>(prep.ownedScopes.map(c => [c.scopeKey, c]))
-        const scopeKeyByFnScope = new Map<MatlabFunctionScopeInfo, string>()
-        for (const c of prep.ownedScopes) {
-            if (c.scope instanceof MatlabFunctionScopeInfo) {
-                scopeKeyByFnScope.set(c.scope, c.scopeKey)
+        const needsScopeLookup = prep.dynamic.evalCalls.length > 0 || prep.dynamic.runCalls.length > 0
+        const scopeCtxByKey = needsScopeLookup
+            ? new Map<string, ScopedVisitContext>(prep.ownedScopes.map(c => [c.scopeKey, c]))
+            : undefined
+        const scopeKeyByFnScope = needsScopeLookup
+            ? new Map<MatlabFunctionScopeInfo, string>()
+            : undefined
+        if (scopeKeyByFnScope != null) {
+            for (const c of prep.ownedScopes) {
+                if (c.scope instanceof MatlabFunctionScopeInfo) {
+                    scopeKeyByFnScope.set(c.scope, c.scopeKey)
+                }
             }
         }
         const propagateUnresolvedTaintToParents = (scopeKey: string): void => {
-            const ctx = scopeCtxByKey.get(scopeKey)
+            const ctx = scopeCtxByKey?.get(scopeKey)
             if (ctx == null || ctx.parentFunctionScopes.length === 0) {
                 return
             }
             for (const parentScope of ctx.parentFunctionScopes) {
-                const parentKey = scopeKeyByFnScope.get(parentScope)
+                const parentKey = scopeKeyByFnScope?.get(parentScope)
                 if (parentKey != null) {
                     addUnresolvedRunOrEvalAfter(`${prep.key}|${parentKey}`, Position.create(0, 0))
                 }
             }
         }
         const propagateInjectedVarsToParents = (scopeKey: string, injectedVars: ReadonlySet<string>): void => {
-            const ctx = scopeCtxByKey.get(scopeKey)
+            const ctx = scopeCtxByKey?.get(scopeKey)
             if (ctx == null || ctx.parentFunctionScopes.length === 0) {
                 return
             }
             for (const parentScope of ctx.parentFunctionScopes) {
-                const parentKey = scopeKeyByFnScope.get(parentScope)
+                const parentKey = scopeKeyByFnScope?.get(parentScope)
                 if (parentKey == null) {
                     continue
                 }
@@ -5532,7 +5539,7 @@ async function verifyAndScanEntries (
 
             // Record script -> caller injected variables (suppressing false-positive attribution after runCall
             // AND invalidating typed-receiver facts for injected variables)
-            const callerCtx = scopeCtxByKey.get(runCall.scopeKey)
+            const callerCtx = scopeCtxByKey?.get(runCall.scopeKey)
             const callerImports = callerCtx?.importTable.getScopeImports() ?? EMPTY_SCOPE_IMPORT_TABLE.getScopeImports()
             const callerTargetLeadingNames = collectTargetLeadingNamesForScope(target, staticMatchClasses, callerImports)
 
