@@ -12,16 +12,19 @@ import FileInfoIndex, {
 } from '../indexing/FileInfoIndex'
 import {
     ClassHierarchyIndex,
+    getConcreteMethodDeclarationLocation,
     getWorkspaceMethodAttributes,
     WorkspaceClassNode
 } from '../indexing/ClassHierarchyIndex'
-import { TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
+import { deriveClassDefFolder, TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
 import { parseFunctionHeader } from '../indexing/FieldPathExtractor'
 import { ReferenceOccurrences } from '../indexing/ReferenceOccurrences'
 import {
     classifyMethodAttributes,
     EMPTY_SCOPE_IMPORT_TABLE,
     ExactImportStatementItem,
+    extractAccessorPropertySuffixRange,
+    findPropertyAccessors,
     parseGlobalDeclarations,
     parsePersistentDeclarations,
     parseScopeImports,
@@ -47,10 +50,7 @@ import {
 import { isPositionWithinRange } from '../utils/PositionUtils'
 
 export type RenameCollisionKind =
-    | 'accessor_collision'
     | 'builtin_shadowing'
-    | 'class_member_collision'
-    | 'constructor_name_collision'
     | 'namespace_or_path_shadowing'
     | 'namespace_precedence_shadowing'
     | 'path_shadowing'
@@ -88,7 +88,24 @@ export interface RenameResourceConflictInfo {
     readonly message: string
 }
 
-export type RenameBindingKind = 'variable' | 'explicit_import' | 'primary_function' | 'local_function' | 'nested_function'
+export type RenameBindingKind =
+    | 'variable'
+    | 'explicit_import'
+    | 'primary_function'
+    | 'local_function'
+    | 'nested_function'
+    | 'class_name'
+    | 'method'
+    | 'property'
+    | 'event'
+    | 'enumeration_member'
+
+type LexicalBindingKind = 'variable' | 'explicit_import' | 'primary_function' | 'local_function' | 'nested_function'
+
+export interface ExpectedAbsentRenamePath {
+    readonly uri: string
+    readonly fsPath: string
+}
 
 export interface RenameBindingConflictInfo {
     readonly kind: 'binding_conflict'
@@ -126,7 +143,7 @@ export interface RenameValidationInput {
 }
 
 export type RenameValidationOutcome =
-    | { readonly ok: true }
+    | { readonly ok: true, readonly expectedAbsentPath?: ExpectedAbsentRenamePath }
     | {
         readonly ok: false
         readonly status: 'rejected' | 'partial' | 'unsupported'
@@ -903,7 +920,7 @@ function hasLocalFunctionInFile (
 }
 
 function bindingConflictMessage (
-    bindingKind: RenameBindingKind,
+    bindingKind: LexicalBindingKind,
     oldName: string,
     newName: string,
     targetUri: string,
@@ -1191,8 +1208,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         bindingKind: RenameBindingKind,
         uri: string,
         range: Range,
-        ctx: ValidatorScopeContext,
-        importQualifiedName?: string
+        message: string
     ): void => {
         const bindingKey = rangeKey(uri, range)
         if (seenBindings.has(bindingKey)) {
@@ -1204,7 +1220,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             bindingKind,
             uri,
             range,
-            message: bindingConflictMessage(bindingKind, oldName, newName, uri, ctx, importQualifiedName)
+            message
         })
     }
 
@@ -1321,17 +1337,17 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         const variableBindings = resolveScopeVariableBindings(scopes, sourceIndex, newName)
         const emitFunctionConflict = (
             fnInfo: MatlabFunctionInfo | undefined,
-            bindingKind: RenameBindingKind,
+            bindingKind: LexicalBindingKind,
             ctx: ValidatorScopeContext
         ): void => {
             if (fnInfo?.functionScopeInfo != null) {
-                emitBindingConflict(bindingKind, targetUri, fnInfo.functionScopeInfo.declarationNameId.range, ctx)
+                emitBindingConflict(bindingKind, targetUri, fnInfo.functionScopeInfo.declarationNameId.range, bindingConflictMessage(bindingKind, oldName, newName, targetUri, ctx))
             }
         }
         for (const ctx of affectedScopes) {
             const variableRange = variableBindings.get(ctx.scope)
             if (variableRange != null) {
-                emitBindingConflict('variable', targetUri, variableRange, ctx)
+                emitBindingConflict('variable', targetUri, variableRange, bindingConflictMessage('variable', oldName, newName, targetUri, ctx))
             }
 
             if (ctx.scope instanceof MatlabFunctionScopeInfo) {
@@ -1347,7 +1363,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             const winningImport = ctx.importTable.getEffectiveExactItems().find(item => item.alias === newName)
             if (winningImport != null && winningImport.components.length > 0) {
                 const importRange = winningImport.components[winningImport.components.length - 1].range
-                emitBindingConflict('explicit_import', winningImport.uri, importRange, ctx, winningImport.qualifiedName)
+                emitBindingConflict('explicit_import', winningImport.uri, importRange, bindingConflictMessage('explicit_import', oldName, newName, targetUri, ctx, winningImport.qualifiedName))
             }
 
             // Reject shadowing ANY existing bare `functionOrUnboundReference` in the affected scope!
@@ -1383,6 +1399,8 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
     }
 
     // 3. Class-member collision checks (`class`, `local_class`, `static_method`, `private_static_method`)
+    const resourceConflicts = new ResourceConflictCollector()
+    let expectedAbsentPath: ExpectedAbsentRenamePath | undefined
     if (
         target.kind === 'class' ||
         target.kind === 'local_class' ||
@@ -1391,55 +1409,164 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
     ) {
         const classKey = target.kind === 'class' ? target.canonicalDefKey : target.canonicalClassDefKey
         const classEntry = fileInfoIndex.getEntryByCanonicalKey(classKey)
-        const classInfo = classEntry?.status === 'ok' ? classEntry.codeInfo?.globalScopeInfo.classScope : undefined
+        const classCodeInfo = classEntry?.status === 'ok' ? classEntry.codeInfo : undefined
+        const classInfo = classCodeInfo?.globalScopeInfo.classScope
         const classDefUri = classEntry?.uri ?? targetUri
-        const className = classInfo?.classdefInfo?.declarationNameId.name
+        const classdefInfo = classInfo?.classdefInfo
+        const className = classdefInfo?.declarationNameId.name
         const wsClassNode: WorkspaceClassNode | undefined = hierarchy?.getWorkspaceClass(classKey)
 
         if (classInfo != null) {
-            const hasMethod = classInfo.functionScopes.has(newName)
-            const hasProp = classInfo.properties.has(newName)
-            const hasEnum = classInfo.enumerations.has(newName)
-            const hasEvent = wsClassNode?.events.some(e => e.name === newName) === true
-
             if (target.kind === 'class') {
                 // Constructor collision: `newName` cannot collide with an existing non-constructor member of the class
                 const existingMethod = classInfo.functionScopes.get(newName)
-                if (
-                    (existingMethod != null && !existingMethod.isConstructor) ||
-                    hasProp ||
-                    hasEnum ||
-                    hasEvent
-                ) {
-                    collisions.push({
-                        uri: classDefUri,
-                        kind: 'class_member_collision',
-                        message: `Renaming class "${oldName}" to "${newName}" collides with an existing class member "${newName}".`
-                    })
+                const methodLocation = existingMethod != null && !existingMethod.isConstructor
+                    ? (getConcreteMethodDeclarationLocation(existingMethod) ??
+                        (existingMethod.prototypeDeclaration != null
+                            ? Location.create(existingMethod.prototypeDeclaration.uri, existingMethod.prototypeDeclaration.declarationNameId.range)
+                            : null))
+                    : null
+                if (methodLocation != null) {
+                    emitBindingConflict(
+                        'method',
+                        methodLocation.uri,
+                        methodLocation.range,
+                        `Renaming class "${oldName}" to "${newName}" collides with existing method "${className ?? ''}.${newName}".`
+                    )
+                } else {
+                    const existingProp = classInfo.properties.get(newName)
+                    const existingEnum = classInfo.enumerations.get(newName)
+                    const existingEvent = wsClassNode?.events.find(e => e.name === newName)
+                    if (existingProp != null) {
+                        emitBindingConflict(
+                            'property',
+                            classDefUri,
+                            existingProp.range,
+                            `Renaming class "${oldName}" to "${newName}" collides with existing property "${className ?? ''}.${newName}".`
+                        )
+                    } else if (wsClassNode != null && existingEvent != null) {
+                        emitBindingConflict(
+                            'event',
+                            wsClassNode.defUri,
+                            existingEvent.range,
+                            `Renaming class "${oldName}" to "${newName}" collides with existing event "${className ?? ''}.${newName}".`
+                        )
+                    } else if (existingEnum != null) {
+                        emitBindingConflict(
+                            'enumeration_member',
+                            classDefUri,
+                            existingEnum.range,
+                            `Renaming class "${oldName}" to "${newName}" collides with existing enumeration member "${className ?? ''}.${newName}".`
+                        )
+                    }
                 }
             } else {
-                // Member rename: cannot collide with constructor/class name or any other member (methods, props, events, enums)
-                if (className != null && newName === className) {
-                    collisions.push({
-                        uri: classDefUri,
-                        kind: 'constructor_name_collision',
-                        message: `Renaming member "${oldName}" to "${newName}" collides with the class constructor "${className}".`
-                    })
+                // Member rename: cannot collide with constructor/class name or any other member (methods, props, events, enums).
+                // An explicit constructor shares the class name and is reported once as `class_name`.
+                if (classdefInfo != null && className != null && newName === className) {
+                    emitBindingConflict(
+                        'class_name',
+                        classDefUri,
+                        classdefInfo.declarationNameId.range,
+                        `Renaming member "${oldName}" to "${newName}" collides with the class constructor "${className}".`
+                    )
+                } else {
+                    const existingMethod = classInfo.functionScopes.get(newName)
+                    const methodLocation = existingMethod != null
+                        ? (getConcreteMethodDeclarationLocation(existingMethod) ??
+                            (existingMethod.prototypeDeclaration != null
+                                ? Location.create(existingMethod.prototypeDeclaration.uri, existingMethod.prototypeDeclaration.declarationNameId.range)
+                                : Location.create(classDefUri, classdefInfo?.range ?? Range.create(0, 0, 0, 0))))
+                        : null
+                    if (methodLocation != null) {
+                        emitBindingConflict(
+                            'method',
+                            methodLocation.uri,
+                            methodLocation.range,
+                            `Class "${className ?? ''}" already declares a method named "${newName}".`
+                        )
+                    }
+                    const existingProp = classInfo.properties.get(newName)
+                    if (existingProp != null) {
+                        emitBindingConflict(
+                            'property',
+                            classDefUri,
+                            existingProp.range,
+                            `Class "${className ?? ''}" already declares a property named "${newName}".`
+                        )
+                    } else if (target.kind === 'local_class' && target.memberKind === 'property') {
+                        const accessors = findPropertyAccessors(classInfo, newName)
+                        if (accessors.length > 0) {
+                            const classSource = getSourceIndexForUri(classDefUri, fileInfoIndex, documentManager)
+                            const { prefix, fnInfo } = accessors[0]
+                            const declRange = fnInfo.functionScopeInfo?.declarationNameId.range ?? fnInfo.prototypeDeclaration?.declarationNameId.range
+                            const suffixRange = classSource != null && declRange != null
+                                ? (extractAccessorPropertySuffixRange(classSource, declRange, prefix, newName) ?? declRange)
+                                : declRange
+                            if (suffixRange != null) {
+                                emitBindingConflict(
+                                    'property',
+                                    classDefUri,
+                                    suffixRange,
+                                    `Class "${className ?? ''}" already defines a ${prefix}${newName} accessor.`
+                                )
+                            }
+                        }
+                    }
+                    const existingEvent = wsClassNode?.events.find(e => e.name === newName)
+                    if (wsClassNode != null && existingEvent != null) {
+                        emitBindingConflict(
+                            'event',
+                            wsClassNode.defUri,
+                            existingEvent.range,
+                            `Class "${className ?? ''}" already declares an event named "${newName}".`
+                        )
+                    }
+                    const existingEnum = classInfo.enumerations.get(newName)
+                    if (existingEnum != null) {
+                        emitBindingConflict(
+                            'enumeration_member',
+                            classDefUri,
+                            existingEnum.range,
+                            `Class "${className ?? ''}" already declares an enumeration member named "${newName}".`
+                        )
+                    }
                 }
-                if (hasMethod || hasProp || hasEnum || hasEvent) {
-                    collisions.push({
-                        uri: classDefUri,
-                        kind: 'class_member_collision',
-                        message: `Class "${className ?? ''}" already declares a member named "${newName}".`
-                    })
-                }
-                if (target.kind === 'local_class' && target.memberKind === 'property') {
-                    if (classInfo.functionScopes.has(`get.${newName}`) || classInfo.functionScopes.has(`set.${newName}`)) {
-                        collisions.push({
-                            uri: classDefUri,
-                            kind: 'accessor_collision',
-                            message: `Class "${className ?? ''}" already defines a get.${newName} or set.${newName} accessor.`
-                        })
+            }
+        }
+
+        // An inline class member in an `@Class` folder can be shadowed by an unindexed/excluded
+        // external method file `<@Class>/<newName>.m` even when no indexed declaration owns `newName`.
+        // Check exactly that direct child (never a directory walk or parse of ignored files), and
+        // carry an absent candidate forward so sealing rejects late creation of the same path.
+        if (
+            target.kind !== 'class' &&
+            plannedRenames.length === 0 &&
+            collisions.length === 0 &&
+            classCodeInfo != null
+        ) {
+            const classDefFolder = deriveClassDefFolder(classCodeInfo)
+            const classFolderFsPath = classDefFolder != null ? tryGetNormalizedFsPath(classDefFolder) : null
+            if (classFolderFsPath != null) {
+                const candidateFsPath = path.join(classFolderFsPath, `${newName}.m`)
+                try {
+                    await fs.lstat(candidateFsPath)
+                    resourceConflicts.recordMove({
+                        uri: toCanonicalFileUri(candidateFsPath),
+                        cause: 'filesystem_shadowing',
+                        message: `Class "${className ?? ''}" already has an external file "${newName}.m" in "${classFolderFsPath}".`
+                    }, [])
+                } catch (err: unknown) {
+                    if (!isMissingFsError(err)) {
+                        return {
+                            ok: false,
+                            status: 'partial',
+                            reason: `Failed to inspect class member destination "${toCanonicalFileUri(candidateFsPath)}": ${String(err)}`
+                        }
+                    }
+                    expectedAbsentPath = {
+                        uri: toCanonicalFileUri(candidateFsPath),
+                        fsPath: candidateFsPath
                     }
                 }
             }
@@ -1447,7 +1574,6 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
     }
 
     // 4. Filesystem & sibling mutual-shadowing collision checks for planned file/folder renames
-    const resourceConflicts = new ResourceConflictCollector()
     for (const rOp of plannedRenames) {
         let oldLstat
         try {
@@ -1771,8 +1897,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                             'explicit_import',
                             item.uri,
                             item.components[item.components.length - 1].range,
-                            ctx,
-                            item.qualifiedName
+                            bindingConflictMessage('explicit_import', oldName, newName, targetUri, ctx, item.qualifiedName)
                         )
                     }
                 }
@@ -1787,13 +1912,18 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                             variableBindings ??= resolveScopeVariableBindings(cScopes, cSource, newName)
                             const variableRange = variableBindings.get(ctx.scope)
                             if (variableRange != null) {
-                                emitBindingConflict('variable', cEntry.uri, variableRange, ctx)
+                                emitBindingConflict('variable', cEntry.uri, variableRange, bindingConflictMessage('variable', oldName, newName, targetUri, ctx))
                             }
                         }
                         if (ctx.scope instanceof MatlabFunctionScopeInfo) {
                             const nestedFn = ctx.scope.functionScopes.get(newName)
                             if (nestedFn?.functionScopeInfo != null) {
-                                emitBindingConflict('nested_function', cEntry.uri, nestedFn.functionScopeInfo.declarationNameId.range, ctx)
+                                emitBindingConflict(
+                                    'nested_function',
+                                    cEntry.uri,
+                                    nestedFn.functionScopeInfo.declarationNameId.range,
+                                    bindingConflictMessage('nested_function', oldName, newName, targetUri, ctx)
+                                )
                             }
                         }
                     }
@@ -2087,7 +2217,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 collisions
             }
         }
-        return { ok: true }
+        return { ok: true, ...(expectedAbsentPath != null ? { expectedAbsentPath } : {}) }
     }
 
     // ========================================================================
@@ -2601,8 +2731,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     'explicit_import',
                     item.uri,
                     item.components[item.components.length - 1].range,
-                    ctx,
-                    item.qualifiedName
+                    bindingConflictMessage('explicit_import', oldName, newName, targetUri, ctx, item.qualifiedName)
                 )
             }
         }
@@ -2616,13 +2745,18 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     variableBindings ??= resolveScopeVariableBindings(caller.scopes, caller.sourceIndex, newName)
                     const variableRange = variableBindings.get(ctx.scope)
                     if (variableRange != null) {
-                        emitBindingConflict('variable', caller.uri, variableRange, ctx)
+                        emitBindingConflict('variable', caller.uri, variableRange, bindingConflictMessage('variable', oldName, newName, targetUri, ctx))
                     }
                 }
                 if (ctx.scope instanceof MatlabFunctionScopeInfo) {
                     const nestedFn = ctx.scope.functionScopes.get(newName)
                     if (nestedFn?.functionScopeInfo != null) {
-                        emitBindingConflict('nested_function', caller.uri, nestedFn.functionScopeInfo.declarationNameId.range, ctx)
+                        emitBindingConflict(
+                            'nested_function',
+                            caller.uri,
+                            nestedFn.functionScopeInfo.declarationNameId.range,
+                            bindingConflictMessage('nested_function', oldName, newName, targetUri, ctx)
+                        )
                     }
                 }
             }
@@ -2914,5 +3048,5 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         }
     }
 
-    return { ok: true }
+    return { ok: true, ...(expectedAbsentPath != null ? { expectedAbsentPath } : {}) }
 }

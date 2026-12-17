@@ -1515,19 +1515,79 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }
         })
 
-        it('keeps an unrelated class_member_collision ahead of grouped resource conflicts', async () => {
+        it('keeps ranged class member binding conflicts ahead of grouped resource conflicts and preserves case-only moves', async () => {
+            for (const member of ['method', 'event', 'enumeration_member'] as const) {
+                const h = await createRenameHarness()
+                try {
+                    const oldFolder = path.join(h.rootDir, '@Old')
+                    const memberLine = member === 'method'
+                        ? '        function freshName(obj)'
+                        : '    freshName'
+                    const memberCol = member === 'method' ? 19 : 4
+                    const memberRange: RawRange = [2, memberCol, 2, memberCol + 'freshName'.length]
+                    const oldSrc = [
+                        'classdef Old',
+                        member === 'method' ? '    methods' : member === 'event' ? '    events' : '    enumeration',
+                        memberLine,
+                        '    end',
+                        'end'
+                    ].join('\n')
+                    const oldUri = await h.addDiskFile('@Old/Old.m', oldSrc, makeCodeInfo({
+                        hasClassInfo: true,
+                        classDefFolder: oldFolder,
+                        globalScope: {
+                            variableDefinitions: [],
+                            variableReferences: [],
+                            functionOrUnboundReferences: [],
+                            globals: [],
+                            functionScopes: [],
+                            classScope: {
+                                declarationNameId: { name: 'Old', range: [0, 9, 0, 12] },
+                                range: [0, 0, 4, 3],
+                                isPublic: true,
+                                baseClasses: [],
+                                propertiesBlocks: [],
+                                methodsBlocks: member === 'method' ? [{ name: 'methods', range: [1, 4, 3, 7] }] : [],
+                                eventsBlocks: member === 'event' ? [{ name: 'events', range: [1, 4, 3, 7] }] : [],
+                                enumerationsBlocks: member === 'enumeration_member' ? [{ name: 'enumeration', range: [1, 4, 3, 7] }] : [],
+                                properties: [],
+                                enumerations: member === 'enumeration_member' ? [{ name: 'freshName', range: memberRange, isPublic: true }] : [],
+                                nestedScopes: member === 'method'
+                                    ? [makeFn('freshName', memberRange, [2, 8, 3, 11], { inputArgs: ['obj'] })]
+                                    : []
+                            }
+                        }
+                    }))
+                    const { plusUri, atUri } = await addCompetingFolders(h)
+                    h.resolveMap.set('Old', { status: 'resolved', uri: oldUri, canonicalKey: canonicalFileKey(oldUri), fsPath: tryGetNormalizedFsPath(oldUri)! })
+                    await h.openDoc(oldUri)
+
+                    const res = await h.planRename(oldUri, [0, 10], 'freshName')
+                    assertRefused(res, 'rejected')
+                    assert.deepStrictEqual(res.collisions, [
+                        { kind: 'binding_conflict', bindingKind: member, uri: oldUri, range: Range.create(...memberRange) },
+                        { kind: 'resource_conflict', uri: atUri, causes: ['destination_exists', 'filesystem_shadowing'] },
+                        { kind: 'resource_conflict', uri: plusUri, causes: ['filesystem_shadowing'] }
+                    ])
+                    if (member === 'method') {
+                        await assert.rejects(
+                            async () => await h.renameProvider.handleRenameRequest(
+                                { textDocument: { uri: oldUri }, position: Position.create(0, 10), newName: 'freshName' },
+                                h.documentManager
+                            ),
+                            (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InvalidRequest
+                        )
+                    }
+                } finally {
+                    await h.cleanup()
+                }
+            }
+
+            // Case-only class move control still plans both moves and seals fresh
             const h = await createRenameHarness()
             try {
                 const oldFolder = path.join(h.rootDir, '@Old')
-                const oldSrc = [
-                    'classdef Old',
-                    '    methods',
-                    '        function freshName(obj)',
-                    '        end',
-                    '    end',
-                    'end'
-                ].join('\n')
-                const oldUri = await h.addDiskFile('@Old/Old.m', oldSrc, makeCodeInfo({
+                const oldUri = await h.addDiskFile('@Old/Old.m', 'classdef Old\nend\n', makeCodeInfo({
                     hasClassInfo: true,
                     classDefFolder: oldFolder,
                     globalScope: {
@@ -1538,32 +1598,24 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                         functionScopes: [],
                         classScope: {
                             declarationNameId: { name: 'Old', range: [0, 9, 0, 12] },
-                            range: [0, 0, 5, 3],
+                            range: [0, 0, 1, 3],
                             isPublic: true,
                             baseClasses: [],
                             propertiesBlocks: [],
-                            methodsBlocks: [{ name: 'methods', range: [1, 4, 4, 7] }],
+                            methodsBlocks: [],
                             eventsBlocks: [],
                             enumerationsBlocks: [],
                             properties: [],
                             enumerations: [],
-                            nestedScopes: [
-                                makeFn('freshName', [2, 23, 2, 32], [2, 8, 3, 11], { inputArgs: ['obj'] })
-                            ]
+                            nestedScopes: []
                         }
                     }
                 }))
-                const { plusUri, atUri } = await addCompetingFolders(h)
                 h.resolveMap.set('Old', { status: 'resolved', uri: oldUri, canonicalKey: canonicalFileKey(oldUri), fsPath: tryGetNormalizedFsPath(oldUri)! })
                 await h.openDoc(oldUri)
-
-                const res = await h.planRename(oldUri, [0, 10], 'freshName')
-                assertRefused(res, 'rejected')
-                assert.deepStrictEqual(res.collisions, [
-                    { kind: 'class_member_collision', uri: oldUri },
-                    { kind: 'resource_conflict', uri: atUri, causes: ['destination_exists', 'filesystem_shadowing'] },
-                    { kind: 'resource_conflict', uri: plusUri, causes: ['filesystem_shadowing'] }
-                ])
+                const res = await h.planRename(oldUri, [0, 10], 'old')
+                assertPlanned(res)
+                assert.strictEqual((await h.mutationPlanManager.validatePlanFreshness({ planId: res.planToken.planId, editDigest: res.planToken.editDigest })).outcome, 'fresh')
             } finally {
                 await h.cleanup()
             }
@@ -1641,6 +1693,399 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     newUri: toCanonicalFileUri(path.join(h.rootDir, 'Foo.m')),
                     options: { overwrite: false, ignoreIfExists: false }
                 }])
+            } finally {
+                await h.cleanup()
+            }
+        })
+    })
+
+    describe('v48 class member rename conflicts', () => {
+        const addExternalHoldItem = async (h: RenameTestHarness, folder: string): Promise<string> => {
+            return await h.addDiskFile('@Tray/holdItem.m', 'function holdItem(obj)\nend\n', makeCodeInfo({
+                hasClassInfo: true,
+                classDefFolder: folder,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('holdItem', [0, 9, 0, 17], [0, 0, 1, 3], { inputArgs: ['obj'] })]
+                }
+            }))
+        }
+
+        const trayCodeInfo = (folder: string, opts: {
+            ctor?: boolean
+            prototype?: boolean
+            abstractMethod?: boolean
+            methodAccess?: 'public' | 'private_static' | 'private_instance'
+        } = {}): CodeInfo => {
+            const lines = ['classdef Tray']
+            const methodsBlocks: Array<{ name: string, range: RawRange }> = []
+            const nestedScopes: any[] = []
+            if (opts.ctor === true) {
+                lines.push('    methods', '        function obj = Tray()', '        end', '    end')
+                methodsBlocks.push({ name: 'methods', range: [1, 4, 4, 7] })
+                nestedScopes.push(makeFn('Tray', [2, 23, 2, 27], [2, 8, 3, 11], { isConstructor: true, outputArgs: ['obj'] }))
+            }
+            if (opts.prototype === true || opts.abstractMethod === true) {
+                const abs = opts.abstractMethod === true
+                lines.push(abs ? '    methods (Abstract)' : '    methods', abs ? '        taken(obj)' : '        holdItem(obj)', '    end')
+                const start = lines.length - 3
+                methodsBlocks.push({ name: 'methods', range: [start, 4, start + 2, 7] })
+                nestedScopes.push(makeFn(abs ? 'taken' : 'holdItem', [start + 1, 8, start + 1, abs ? 13 : 16], [start + 1, 8, start + 1, abs ? 17 : 16], {
+                    isPrototype: true,
+                    inputArgs: ['obj']
+                }))
+            }
+            const header = opts.methodAccess === 'private_static'
+                ? '    methods (Static, Access = private)'
+                : opts.methodAccess === 'private_instance'
+                    ? '    methods (Access = private)'
+                    : '    methods (Static)'
+            lines.push(header)
+            const mStart = lines.length - 1
+            lines.push(opts.methodAccess === 'private_instance' ? '        function work(obj)' : '        function work()', '        end', '    end', 'end')
+            methodsBlocks.push({ name: 'methods', range: [mStart, 4, mStart + 3, 7] })
+            const fnLine = mStart + 1
+            nestedScopes.push(makeFn('work', [fnLine, 17, fnLine, 21], [fnLine, 8, fnLine + 1, 11], {
+                isStaticMethod: opts.methodAccess !== 'private_instance',
+                inputArgs: opts.methodAccess === 'private_instance' ? ['obj'] : []
+            }))
+            const src = lines.join('\n') + '\n'
+            return makeCodeInfo({
+                hasClassInfo: true,
+                classDefFolder: folder,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'Tray', range: [0, 9, 0, 13] },
+                        range: [0, 0, lines.length - 1, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        methodsBlocks,
+                        eventsBlocks: [],
+                        enumerationsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes
+                    }
+                }
+            })
+        }
+
+        const addTray = async (h: RenameTestHarness, opts: Parameters<typeof trayCodeInfo>[1] = {}): Promise<{ uri: string, src: string, workLine: number }> => {
+            const folder = path.join(h.rootDir, '@Tray')
+            const ci = trayCodeInfo(folder, opts)
+            const src = [
+                'classdef Tray',
+                ...(opts.ctor === true ? ['    methods', '        function obj = Tray()', '        end', '    end'] : []),
+                ...(opts.prototype === true || opts.abstractMethod === true
+                    ? [opts.abstractMethod === true ? '    methods (Abstract)' : '    methods', opts.abstractMethod === true ? '        taken(obj)' : '        holdItem(obj)', '    end']
+                    : []),
+                opts.methodAccess === 'private_static'
+                    ? '    methods (Static, Access = private)'
+                    : opts.methodAccess === 'private_instance' ? '    methods (Access = private)' : '    methods (Static)',
+                opts.methodAccess === 'private_instance' ? '        function work(obj)' : '        function work()',
+                '        end',
+                '    end',
+                'end',
+                ''
+            ].join('\n')
+            const uri = await h.addDiskFile('@Tray/Tray.m', src, ci)
+            h.resolveMap.set('Tray', { status: 'resolved', uri, canonicalKey: canonicalFileKey(uri), fsPath: tryGetNormalizedFsPath(uri)! })
+            return { uri, src, workLine: src.split('\n').findIndex(l => l.includes('function work')) }
+        }
+
+        it('refuses indexed external methods at the implementation range, rejects standard LSP rename, and seals late excluded siblings as stale', async () => {
+            const h = await createRenameHarness()
+            try {
+                const { uri, src, workLine } = await addTray(h)
+                const holdItemUri = await addExternalHoldItem(h, path.join(h.rootDir, '@Tray'))
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, 'Tray/work', 'holdItem')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [{
+                    kind: 'binding_conflict',
+                    bindingKind: 'method',
+                    uri: holdItemUri,
+                    range: Range.create(0, 9, 0, 17)
+                }])
+                await assert.rejects(
+                    async () => await h.renameProvider.handleRenameRequest(
+                        { textDocument: { uri }, position: Position.create(workLine, 18), newName: 'holdItem' },
+                        h.documentManager
+                    ),
+                    (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InvalidRequest
+                )
+
+                // Free name seals while unchanged
+                const free = await h.planRename(uri, 'Tray/work', 'freshOp')
+                assertPlanned(free)
+                assert.deepStrictEqual(Object.keys(free.planToken.resources.files), [uri])
+                assert.strictEqual((await h.mutationPlanManager.validatePlanFreshness({ planId: free.planToken.planId, editDigest: free.planToken.editDigest })).outcome, 'fresh')
+
+                // Late-created excluded sibling invalidates sealing without entering the token
+                configStub.resolves({
+                    installPath: '',
+                    matlabConnectionTiming: 'onStart',
+                    indexWorkspace: true,
+                    ignoredPaths: ['@Tray/laterOp.m'],
+                    ignoredPathsBaseUri: h.rootDir
+                } as any)
+                const late = await h.planRename(uri, 'Tray/work', 'laterOp')
+                assertPlanned(late)
+                assert.deepStrictEqual(Object.keys(late.planToken.resources.files), [uri])
+                const lateUri = await h.addRawDiskFile('@Tray/laterOp.m', 'function laterOp(obj)\nend\n')
+                assert.deepStrictEqual(await h.mutationPlanManager.validatePlanFreshness({ planId: late.planToken.planId, editDigest: late.planToken.editDigest }), {
+                    outcome: 'stale',
+                    reasonCode: 'rename_destination_changed',
+                    affectedUris: [lateUri]
+                })
+                assert.strictEqual(await fs.readFile(tryGetNormalizedFsPath(uri)!, 'utf8'), src)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('refuses disk-only sibling methods for public static, private static, private instance and private property members', async () => {
+            for (const opts of [
+                {},
+                { methodAccess: 'private_static' },
+                { methodAccess: 'private_instance' },
+                { property: true }
+            ] as const) {
+                const h = await createRenameHarness()
+                try {
+                    configStub.resolves({
+                        installPath: '',
+                        matlabConnectionTiming: 'onStart',
+                        indexWorkspace: true,
+                        ignoredPaths: ['@Tray/holdItem.m'],
+                        ignoredPathsBaseUri: h.rootDir
+                    } as any)
+                    const folder = path.join(h.rootDir, '@Tray')
+                    const holdItemUri = await h.addRawDiskFile('@Tray/holdItem.m', 'function holdItem(obj)\nend\n')
+                    let uri: string
+                    let selector: string
+                    if ('property' in opts) {
+                        const src = 'classdef Tray\n    properties (Access = private)\n        Secret = 1\n    end\nend\n'
+                        uri = await h.addDiskFile('@Tray/Tray.m', src, makeCodeInfo({
+                            hasClassInfo: true,
+                            classDefFolder: folder,
+                            globalScope: {
+                                variableDefinitions: [],
+                                variableReferences: [],
+                                functionOrUnboundReferences: [],
+                                globals: [],
+                                functionScopes: [],
+                                classScope: {
+                                    declarationNameId: { name: 'Tray', range: [0, 9, 0, 13] },
+                                    range: [0, 0, 4, 3],
+                                    isPublic: true,
+                                    baseClasses: [],
+                                    propertiesBlocks: [{ name: 'properties', range: [1, 4, 3, 7] }],
+                                    methodsBlocks: [],
+                                    eventsBlocks: [],
+                                    enumerationsBlocks: [],
+                                    properties: [{ name: 'Secret', range: [2, 8, 2, 14], isPublic: false }],
+                                    enumerations: [],
+                                    nestedScopes: []
+                                }
+                            }
+                        }))
+                        h.resolveMap.set('Tray', { status: 'resolved', uri, canonicalKey: canonicalFileKey(uri), fsPath: tryGetNormalizedFsPath(uri)! })
+                        selector = 'Tray/Secret'
+                    } else {
+                        ;({ uri } = await addTray(h, opts))
+                        selector = 'Tray/work'
+                    }
+                    await h.openDoc(uri)
+
+                    const res = await h.planRename(uri, selector, 'holdItem')
+                    assertRefused(res, 'rejected')
+                    assert.deepStrictEqual(res.collisions, [{
+                        kind: 'resource_conflict',
+                        uri: holdItemUri,
+                        causes: ['filesystem_shadowing']
+                    }])
+                } finally {
+                    await h.cleanup()
+                }
+            }
+        })
+
+        it('allows inline method renames beside ordinary class files outside @Class folders', async () => {
+            const h = await createRenameHarness()
+            try {
+                configStub.resolves({
+                    installPath: '',
+                    matlabConnectionTiming: 'onStart',
+                    indexWorkspace: true,
+                    ignoredPaths: ['holdItem.m'],
+                    ignoredPathsBaseUri: h.rootDir
+                } as any)
+                await h.addRawDiskFile('holdItem.m', 'function holdItem(obj)\nend\n')
+                const src = 'classdef Tray\n    methods (Static)\n        function work()\n        end\n    end\nend\n'
+                // Ordinary folder: no classDefFolder and no @Class parent, so no sibling method lookup applies
+                const ci = trayCodeInfo('')
+                ci.classDefFolder = undefined
+                const uri = await h.addDiskFile('Tray.m', src, ci)
+                h.resolveMap.set('Tray', { status: 'resolved', uri, canonicalKey: canonicalFileKey(uri), fsPath: tryGetNormalizedFsPath(uri)! })
+                await h.openDoc(uri)
+
+                const res = await h.planRename(uri, 'Tray/work', 'holdItem')
+                assertPlanned(res)
+                assert.strictEqual((await h.mutationPlanManager.validatePlanFreshness({ planId: res.planToken.planId, editDigest: res.planToken.editDigest })).outcome, 'fresh')
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('reports one class_name binding for member renames to the class name with explicit or implicit constructors', async () => {
+            for (const ctor of [true, false]) {
+                const h = await createRenameHarness()
+                try {
+                    const { uri } = await addTray(h, { ctor })
+                    await h.openDoc(uri)
+                    const res = await h.planRename(uri, 'Tray/work', 'Tray')
+                    assertRefused(res, 'rejected')
+                    assert.deepStrictEqual(res.collisions, [{
+                        kind: 'binding_conflict',
+                        bindingKind: 'class_name',
+                        uri,
+                        range: Range.create(0, 9, 0, 13)
+                    }])
+                } finally {
+                    await h.cleanup()
+                }
+            }
+        })
+
+        it('prefers external implementations over prototypes and falls back to prototype-only declarations', async () => {
+            const h = await createRenameHarness()
+            try {
+                const { uri } = await addTray(h, { prototype: true })
+                const holdItemUri = await addExternalHoldItem(h, path.join(h.rootDir, '@Tray'))
+                await h.openDoc(uri)
+                const res = await h.planRename(uri, 'Tray/work', 'holdItem')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [{
+                    kind: 'binding_conflict',
+                    bindingKind: 'method',
+                    uri: holdItemUri,
+                    range: Range.create(0, 9, 0, 17)
+                }])
+            } finally {
+                await h.cleanup()
+            }
+
+            const abs = await createRenameHarness()
+            try {
+                const { uri } = await addTray(abs, { abstractMethod: true })
+                await abs.openDoc(uri)
+                const res = await abs.planRename(uri, 'Tray/work', 'taken')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [{
+                    kind: 'binding_conflict',
+                    bindingKind: 'method',
+                    uri,
+                    range: Range.create(2, 8, 2, 13)
+                }])
+            } finally {
+                await abs.cleanup()
+            }
+        })
+
+        it('reports one property binding at the existing property identifier and keeps five accessor edits for a fresh name', async () => {
+            const h = await createRenameHarness()
+            try {
+                const src = [
+                    'classdef Box',
+                    '    properties (Access = private)',
+                    '        secret = 1',
+                    '        hidden = 2',
+                    '    end',
+                    '    methods',
+                    '        function v = get.hidden(obj)',
+                    '            v = obj.hidden;',
+                    '        end',
+                    '        function obj = set.hidden(obj, v)',
+                    '            obj.hidden = v;',
+                    '        end',
+                    '    end',
+                    'end'
+                ].join('\n')
+                const uri = await h.addDiskFile('Box.m', src, makeCodeInfo({
+                    hasClassInfo: true,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'Box', range: [0, 9, 0, 12] },
+                            range: [0, 0, 13, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [{ name: 'properties', range: [1, 4, 4, 7] }],
+                            methodsBlocks: [{ name: 'methods', range: [5, 4, 12, 7] }],
+                            eventsBlocks: [],
+                            enumerationsBlocks: [],
+                            properties: [
+                                { name: 'secret', range: [2, 8, 2, 14], isPublic: false },
+                                { name: 'hidden', range: [3, 8, 3, 14], isPublic: false }
+                            ],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('get.hidden', [6, 21, 6, 31], [6, 8, 8, 11], {
+                                    inputArgs: ['obj'],
+                                    outputArgs: ['v'],
+                                    variableDefinitions: [makeRef(6, 17, 'v'), makeRef(6, 32, 'obj'), makeRef(7, 12, 'v')],
+                                    variableReferences: [makeRef(7, 16, 'obj.hidden')]
+                                }),
+                                makeFn('set.hidden', [9, 23, 9, 33], [9, 8, 11, 11], {
+                                    inputArgs: ['obj', 'v'],
+                                    outputArgs: ['obj'],
+                                    variableDefinitions: [makeRef(9, 17, 'obj'), makeRef(9, 34, 'obj'), makeRef(9, 39, 'v'), makeRef(10, 12, 'obj.hidden')],
+                                    variableReferences: [makeRef(9, 17, 'obj'), makeRef(9, 34, 'obj'), makeRef(9, 39, 'v'), makeRef(10, 12, 'obj.hidden'), makeRef(10, 25, 'v')]
+                                })
+                            ]
+                        }
+                    }
+                }))
+                h.resolveMap.set('Box', { status: 'resolved', uri, canonicalKey: canonicalFileKey(uri), fsPath: tryGetNormalizedFsPath(uri)! })
+                await h.openDoc(uri)
+
+                const collision = await h.planRename(uri, 'Box/secret', 'hidden')
+                assertRefused(collision, 'rejected')
+                assert.deepStrictEqual(collision.collisions, [{
+                    kind: 'binding_conflict',
+                    bindingKind: 'property',
+                    uri,
+                    range: Range.create(3, 8, 3, 14)
+                }])
+
+                const fresh = await h.planRename(uri, 'Box/hidden', 'freshProp')
+                assertPlanned(fresh)
+                const docEdit = fresh.workspaceEdit.documentChanges?.[0] as TextDocumentEdit
+                const edited = docEdit.edits
+                    .map(e => [e.range.start.line, e.range.start.character, e.range.end.character])
+                    .sort((a, b) => a[0] - b[0])
+                assert.deepStrictEqual(edited, [
+                    [3, 8, 14],
+                    [6, 25, 31],
+                    [7, 20, 26],
+                    [9, 27, 33],
+                    [10, 16, 22]
+                ])
             } finally {
                 await h.cleanup()
             }

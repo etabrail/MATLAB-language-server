@@ -15,6 +15,7 @@ import {
     NavigationSessionDependencies
 } from '../indexing/MatlabNavigationSession'
 import { RequestType } from '../indexing/SymbolSearchService'
+import type { ExpectedAbsentRenamePath } from './MatlabRenameValidator'
 import { isWorkspaceAnalysisSnapshotUnchanged } from '../indexing/WorkspaceAnalysisSnapshot'
 import { WorkspaceIndexState, WorkspaceIndexTimeoutError } from '../indexing/WorkspaceIndexer'
 import ClientCapabilitiesManager from '../lifecycle/ClientCapabilitiesManager'
@@ -90,6 +91,7 @@ export interface RenameDraft extends EditDraft {
     readonly operation: 'rename'
     readonly newName: string
     readonly hasResourceOperations: boolean
+    readonly expectedAbsentPath?: ExpectedAbsentRenamePath
 }
 
 export interface SafeDeleteDraft extends EditDraft {

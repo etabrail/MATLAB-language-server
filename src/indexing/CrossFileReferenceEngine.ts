@@ -648,7 +648,7 @@ function buildPublicFunctionTarget (
     }
 }
 
-function deriveClassDefFolder (classdefCodeInfo: MatlabCodeInfo): string | undefined {
+export function deriveClassDefFolder (classdefCodeInfo: MatlabCodeInfo): string | undefined {
     if (classdefCodeInfo.classDefFolder != null && classdefCodeInfo.classDefFolder.length > 0) {
         return classdefCodeInfo.classDefFolder
     }

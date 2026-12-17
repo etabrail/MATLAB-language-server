@@ -177,6 +177,8 @@ export interface NavigationStdioFixture {
     readonly mutations?: readonly NavigationScriptedMutation[]
     readonly syncFailedUris?: readonly string[]
     readonly envInfo?: RenameEnvironmentInfo | null
+    readonly ignoredPaths?: readonly string[]
+    readonly ignoredPathsBaseUri?: string
 }
 
 export interface NavigationStdioOutcomeRecord {
@@ -207,12 +209,13 @@ export interface NavigationStdioHarnessOptions {
     readonly statsPath: string
 }
 
-function createSettings (indexWorkspace: boolean): Settings {
+function createSettings (fixture: NavigationStdioFixture): Settings {
     return {
         installPath: '',
         matlabConnectionTiming: ConnectionTiming.OnStart,
-        indexWorkspace,
-        ignoredPaths: [],
+        indexWorkspace: fixture.indexWorkspace,
+        ignoredPaths: [...(fixture.ignoredPaths ?? [])],
+        ...(fixture.ignoredPathsBaseUri != null ? { ignoredPathsBaseUri: fixture.ignoredPathsBaseUri } : {}),
         telemetry: false,
         maxFileSizeForAnalysis: 0,
         signIn: false,
@@ -247,7 +250,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
     }
     writeStats()
 
-    ConfigurationManager.getConfiguration = async (): Promise<Settings> => createSettings(fixture.indexWorkspace)
+    ConfigurationManager.getConfiguration = async (): Promise<Settings> => createSettings(fixture)
 
     const fileInfoIndex = new FileInfoIndex()
     const eligibleFileKeys = new Set<string>()

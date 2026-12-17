@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v47
+# MATLAB Analysis Protocol v48
 
 ## Overview
 
@@ -7,14 +7,14 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 ```json
 {
   "experimental": {
-    "matlabAnalysisProtocol": { "version": 47 }
+    "matlabAnalysisProtocol": { "version": 48 }
   }
 }
 ```
 
 Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
-Install both repositories as a matched v47 pair. Both sides reject v45 and v46. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v48 pair. Both sides reject v45, v46 and v47. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -497,7 +497,9 @@ Return all applicable arrays, even when empty. Each record has only the fields s
 | `failedFiles`, `skippedFiles` | Both operations | Absolute file URIs for files that failed to index or exceeded the analysis size limit, respectively. |
 | `unresolvedCandidates` | Both operations | On `referencesWithStatus`, each record has exact keys `uri`, `range`, `expression`, `causeCode` and `reason`; on `planMutation` refusals, exact keys `uri`, `range`, `expression` and `causeCode`. `causeCode` is one of `conditional_import`, `dynamic_dispatch`, `inheritance`, `unverified_reference`, `ambiguous_reference`, `script_argument_uncertain`, `script_target_unresolved`, `script_effects_unverified`, `script_variable_conflict`, `caller_variable_conflict` or `script_scope_uncertain`. |
 | `blockingSites` | Both operations | Each confirmed non-declaration reference preventing an edit has `uri`, `range`, and `role` (`identifier`, `import`, `metaclass`, `string_dispatch` or `run_script`). Require `expression` from the confirmed occurrence for `string_dispatch` and `run_script`, and omit it for the other roles. Exclude declarations and self-references inside property accessors removed with the property. |
-| `collisions` | Rename only | A discriminated union over source bindings, name, layout, precedence, and filesystem conflicts (literal and script references are `blockingSites`). Variable, explicit-import, and function declaration conflicts use exact keys `{kind: "binding_conflict", bindingKind, uri, range}` where `bindingKind` is `"variable"`, `"explicit_import"`, `"primary_function"`, `"local_function"`, or `"nested_function"` and `range` is the required defining identifier range (no `message` or `relatedUri`). For `variable`, `range` is the owner's parameter, persistent/global declaration, or earliest defining assignment (using the first component of dotted assignments); nested scopes without an explicit declaration share the enclosing binding. For `explicit_import`, `uri` and `range` identify the winning effective exact import's last component at its original URI, or the pre-existing direct import's last component when a renamed direct import would claim the same alias in that scope. Each physical binding is reported at most once per rename attempt; direct import clashes are emitted first per file, followed by variable and nested-function bindings in scope order, while bare-call `shadows_bare_reference`, `step1_variable_capture`, `step2_exact_import_capture`, and `step2_import_hijack` findings remain per occurrence. A disputed alias stops Step 1/Step 2 lookup for dependent sites without falling through to lower-precedence steps. `local_scope_collision`, `import_collision`, `function_conflict`, `functionKind`, `step2_exact_import_conflict`, `step2_exact_import_variable_conflict`, and `step2_exact_import_nested_fn_conflict` are retired. Ordinary findings have `kind` (from [RenameCollisionKind](../src/refactoring/MatlabRenameValidator.ts)), `uri`, optional `range` belonging to `uri`, and optional `relatedUri` for a second file. Filesystem destination and sibling-shadowing findings are grouped into one `resource_conflict` record per canonical path: exact keys `{kind: "resource_conflict", uri, causes}` where `causes` is `["destination_exists"]`, `["filesystem_shadowing"]`, or `["destination_exists", "filesystem_shadowing"]` (no `message`, `range`, or `relatedUri`). Standalone `destination_exists` and `filesystem_shadowing` kinds are retired. |
+| `collisions` | Rename only | A discriminated union over source bindings, name, layout, precedence, and filesystem conflicts (literal and script references are `blockingSites`). Variable, explicit-import, function declaration, and class-member conflicts use exact keys `{kind: "binding_conflict", bindingKind, uri, range}` where `bindingKind` is `"variable"`, `"explicit_import"`, `"primary_function"`, `"local_function"`, `"nested_function"`, `"class_name"`, `"method"`, `"property"`, `"event"`, or `"enumeration_member"` and `range` is the required defining identifier range (no `message` or `relatedUri`). For `variable`, `range` is the owner's parameter, persistent/global declaration, or earliest defining assignment (using the first component of dotted assignments); nested scopes without an explicit declaration share the enclosing binding. For `explicit_import`, `uri` and `range` identify the winning effective exact import's last component at its original URI, or the pre-existing direct import's last component when a renamed direct import would claim the same alias in that scope. For class and class-member renames, `class_name` points to the owning `classdef` identifier (an explicit constructor shares this name and is not reported twice), `method` points to the concrete implementation's name identifier (the external `@Class/method.m` definition when prototyped, or the prototype identifier for abstract/prototype-only methods), `property` points to the property identifier (falling back to the `get.` then `set.` suffix for accessor-only declarations), `event` points to the `events` block identifier, and `enumeration_member` points to the `enumeration` block identifier. Each physical binding is reported at most once per rename attempt; direct import clashes are emitted first per file, followed by variable and nested-function bindings in scope order, while bare-call `shadows_bare_reference`, `step1_variable_capture`, `step2_exact_import_capture`, and `step2_import_hijack` findings remain per occurrence. A disputed alias stops Step 1/Step 2 lookup for dependent sites without falling through to lower-precedence steps. `local_scope_collision`, `import_collision`, `function_conflict`, `functionKind`, `step2_exact_import_conflict`, `step2_exact_import_variable_conflict`, `step2_exact_import_nested_fn_conflict`, `class_member_collision`, `constructor_name_collision`, and `accessor_collision` are retired. Ordinary findings have `kind` (from [RenameCollisionKind](../src/refactoring/MatlabRenameValidator.ts)), `uri`, optional `range` belonging to `uri`, and optional `relatedUri` for a second file. Filesystem destination and sibling-shadowing findings are grouped into one `resource_conflict` record per canonical path: exact keys `{kind: "resource_conflict", uri, causes}` where `causes` is `["destination_exists"]`, `["filesystem_shadowing"]`, or `["destination_exists", "filesystem_shadowing"]` (no `message`, `range`, or `relatedUri`). Standalone `destination_exists` and `filesystem_shadowing` kinds are retired. |
+
+For an inline method or strictly private inline property rename in an `@Class` folder with no file move, when no indexed class declaration owns the proposed name, the server inspects exactly `<@Class>/<newName>.m` on disk. If that file exists (even when excluded from indexing), validation refuses with one `resource_conflict` carrying `causes: ["filesystem_shadowing"]` at that URI; Serena withholds the excluded path and reports one hidden collision. If it is absent, the server seals that path as an expected-absent requirement on the plan (kept out of the workspace edit, resource inventory and plan token). Creating `<@Class>/<newName>.m` before sealing then fails `matlab/validatePlanFreshness` with `reasonCode: "rename_destination_changed"` and that URI (counted as hidden by Serena when excluded), whereas an unexcluded new `.m` file is caught earlier by the workspace file-set check (`file_set_changed`). Renames to an unused name still plan and seal.
 
 Resource conflicts keep move order across the validation attempt (inner classdef file move before enclosing `@Class` folder move). Within a move, an occupied destination is placed first, followed by remaining sibling matches sorted by canonical path key in UTF-16 code units; directory-entry spelling is preferred when destination and sibling checks match, and later causes merge into the first position. Only the current validation stage runs; later precedence probes are not evaluated to collect more examples.
 
@@ -540,7 +542,7 @@ A stale result stops the transaction before any write. A synchronization failure
 
 Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in both `tests/fixtures/matlab-source-revision.json` and `tests/fixtures/matlab-navigation.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 254 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
+The gate requires all 272 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
 
 | Cases | Checks |
 | ---: | --- |
@@ -652,5 +654,23 @@ The gate requires all 254 cases to pass with zero skips. Each struct shape scena
 | 252 | Retry after resolver cache invalidation reports the same single `explicit_import` at `1:17` |
 | 253 | Renaming `oldFn` to `freshFn` plans three edits and the `+pkg/freshFn.m` move |
 | 254 | Private static method renamed to `freshFn` plans five replacements in one document edit |
+| 255 | Indexed external `@Tray/holdItem.m` blocks `work` -> `holdItem` with one `method` binding at `0:9` |
+| 256 | Serena-only exclusion of indexed `holdItem.m` keeps one `method` binding and reports one hidden collision |
+| 257 | Disk-only excluded `holdItem.m` blocks an inline static method with one hidden `filesystem_shadowing` record |
+| 258 | Private static inline method refuses disk-only excluded `holdItem.m` |
+| 259 | Private instance inline method refuses disk-only excluded `holdItem.m` |
+| 260 | Private inline property refuses disk-only excluded `holdItem.m` |
+| 261 | Late-created excluded `laterOp.m` after planning returns stale with one hidden path |
+| 262 | Late-created included `laterOp.m` after planning returns stale with the admitted path |
+| 263 | Renaming `work` -> `freshOp` beside excluded `holdItem.m` plans one edit and seals fresh |
+| 264 | Ordinary-folder `Tray.m` beside excluded `holdItem.m` still plans and seals |
+| 265 | Class rename `Tray` -> `holdItem` reports the `method` binding then one resource conflict with both causes |
+| 266 | Member rename to `Tray` with an explicit constructor reports one `class_name` at `0:9` |
+| 267 | Member rename to `Tray` with an implicit constructor reports one `class_name` at `0:9` |
+| 268 | Prototyped `holdItem` reports one `method` binding at the external implementation |
+| 269 | Abstract `taken` prototype reports one `method` binding at the prototype identifier |
+| 270 | Property rename to an accessor-backed property reports one `property` binding at its identifier |
+| 271 | Renaming the accessor-backed property to a fresh name preserves all five edits |
+| 272 | Retry after resolver-cache invalidation reports the same single `method` binding |
 
 Release or roll back the two builds together.

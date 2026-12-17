@@ -66,7 +66,13 @@ export function assertRefused (
             nested_function_collision: true,
             local_scope_collision: true,
             import_collision: true,
-            function_conflict: true
+            function_conflict: true,
+            accessor_collision: true,
+            class_member_collision: true,
+            constructor_name_collision: true,
+            step2_exact_import_conflict: true,
+            step2_exact_import_variable_conflict: true,
+            step2_exact_import_nested_fn_conflict: true
         }
         const resourceCauses: Record<string, true> = {
             destination_exists: true,
@@ -89,7 +95,10 @@ export function assertRefused (
                 }
             } else if (collision.kind === 'binding_conflict') {
                 assert.deepStrictEqual(Object.keys(collision).sort(), ['bindingKind', 'kind', 'range', 'uri'])
-                assert.ok(['variable', 'explicit_import', 'primary_function', 'local_function', 'nested_function'].includes(collision.bindingKind))
+                assert.ok([
+                    'variable', 'explicit_import', 'primary_function', 'local_function', 'nested_function',
+                    'class_name', 'method', 'property', 'event', 'enumeration_member'
+                ].includes(collision.bindingKind))
                 assert.deepStrictEqual(Object.keys(collision.range).sort(), ['end', 'start'])
                 assert.deepStrictEqual(Object.keys(collision.range.start).sort(), ['character', 'line'])
                 assert.deepStrictEqual(Object.keys(collision.range.end).sort(), ['character', 'line'])

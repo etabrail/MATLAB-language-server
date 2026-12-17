@@ -10,6 +10,8 @@ import {
     TrackedFileInfoView,
     FunctionParentScope,
     MatlabClassdefInfo,
+    MatlabClassInfo,
+    MatlabFunctionInfo,
     MatlabFunctionScopeInfo,
     MatlabGlobalScopeInfo,
     NamedRange,
@@ -2929,6 +2931,50 @@ export function parseMethodBlockAttributes (
         isTestClassTeardown,
         isTestParameterDefinition
     }
+}
+
+/**
+ * Extracts the exact `<propName>` suffix range inside an inline `get.<propName>` or `set.<propName>`
+ * declaration, verifying source text verbatim so we never corrupt an ambiguous accessor header.
+ */
+export function extractAccessorPropertySuffixRange (
+    sourceIndex: SourceIndex,
+    declRange: Range,
+    prefix: 'get.' | 'set.',
+    propName: string
+): Range | null {
+    const startOffset = sourceIndex.positionToOffset(declRange.start)
+    const endOffset = sourceIndex.positionToOffset(declRange.end)
+    if (startOffset < 0 || endOffset <= startOffset || endOffset > sourceIndex.text.length) {
+        return null
+    }
+    const rawSlice = sourceIndex.text.slice(startOffset, endOffset)
+    const fullExpected = `${prefix}${propName}`
+    if (rawSlice === fullExpected) {
+        const suffixStart = startOffset + prefix.length
+        return sourceIndex.rangeFromOffsets(suffixStart, endOffset)
+    }
+    if (rawSlice === propName && startOffset >= prefix.length) {
+        const preceding = sourceIndex.text.slice(startOffset - prefix.length, startOffset)
+        if (preceding === prefix) {
+            return declRange
+        }
+    }
+    return null
+}
+
+export function findPropertyAccessors (
+    classInfo: MatlabClassInfo,
+    propName: string
+): Array<{ prefix: 'get.' | 'set.', fnInfo: MatlabFunctionInfo }> {
+    const results: Array<{ prefix: 'get.' | 'set.', fnInfo: MatlabFunctionInfo }> = []
+    for (const prefix of ['get.', 'set.'] as const) {
+        const acc = classInfo.functionScopes.get(`${prefix}${propName}`)
+        if (acc != null) {
+            results.push({ prefix, fnInfo: acc })
+        }
+    }
+    return results
 }
 
 /**

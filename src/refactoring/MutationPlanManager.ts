@@ -35,6 +35,7 @@ import {
     tryGetNormalizedFsPath
 } from '../utils/CanonicalUriUtils'
 import { BoundSymbolTarget, parseNonEmptyCanonicalFileUri } from '../providers/navigation/MatlabNavigationProtocol'
+import type { ExpectedAbsentRenamePath } from './MatlabRenameValidator'
 import {
     captureRenamedDirectoryTree,
     ExpectedDirectoryTree,
@@ -182,7 +183,7 @@ export type PrepareMutationPlanInput = {
     readonly snapshot: WorkspaceAnalysisSnapshot
     readonly eligibleWorkspaceKeys: ReadonlySet<string>
 } & (
-    | { readonly operation: 'rename', readonly newName: string }
+    | { readonly operation: 'rename', readonly newName: string, readonly expectedAbsentPath?: ExpectedAbsentRenamePath }
     | { readonly operation: 'safe_delete', readonly expectedDirectoryTrees?: readonly ExpectedDirectoryTree[] }
 )
 
@@ -662,6 +663,17 @@ export default class MutationPlanManager {
         for (const uri of directorySourceUris) {
             if (!resourceInventory.hasDirectory(canonicalFileKey(uri))) {
                 return null
+            }
+        }
+
+        // Seal an inline class member's unindexed sibling `<@Class>/<newName>.m` against late creation
+        // without exposing it in the edit, resource inventory or plan token.
+        if (input.operation === 'rename' && input.expectedAbsentPath != null) {
+            const candidateUri = toCanonicalFileUri(input.expectedAbsentPath.uri)
+            const candidateFsPath = normalizeFileSystemPath(input.expectedAbsentPath.fsPath)
+            if (!seenAbsentDestKeys.has(candidateFsPath)) {
+                seenAbsentDestKeys.add(candidateFsPath)
+                expectedAbsentDestinations.push({ uri: candidateUri, fsPath: candidateFsPath })
             }
         }
 

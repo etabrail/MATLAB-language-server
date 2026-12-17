@@ -121,7 +121,7 @@ describe('Source-bound mutation planning', () => {
         })
     }
 
-    it('projects resource conflicts, binding conflicts, and ordinary collisions to exact v47 wire shapes without internal messages', async () => {
+    it('projects resource conflicts, binding conflicts, and ordinary collisions to exact v48 wire shapes without internal messages', async () => {
         const fileInfoIndex = new FileInfoIndex()
         const doc = TextDocument.create(uri, 'matlab', 0, text)
         const documents = { all: () => [doc], get: () => doc } as unknown as TextDocuments<TextDocument>
@@ -199,6 +199,13 @@ describe('Source-bound mutation planning', () => {
                         range: { start: { line: 1, character: 15 }, end: { line: 1, character: 20 } },
                         message: 'Internal explicit import binding message'
                     },
+                    ...(['class_name', 'method', 'property', 'event', 'enumeration_member'] as const).map(bindingKind => ({
+                        kind: 'binding_conflict' as const,
+                        bindingKind,
+                        uri: 'file:///workspace/@Box/Box.m',
+                        range: { start: { line: 0, character: 9 }, end: { line: 0, character: 9 + bindingKind.length } },
+                        message: `Internal ${bindingKind} binding message`
+                    })),
                     {
                         kind: 'shadows_bare_reference' as const,
                         uri,
@@ -244,6 +251,12 @@ describe('Source-bound mutation planning', () => {
                     uri,
                     range: { start: { line: 1, character: 15 }, end: { line: 1, character: 20 } }
                 },
+                ...(['class_name', 'method', 'property', 'event', 'enumeration_member'] as const).map(bindingKind => ({
+                    kind: 'binding_conflict' as const,
+                    bindingKind,
+                    uri: 'file:///workspace/@Box/Box.m',
+                    range: { start: { line: 0, character: 9 }, end: { line: 0, character: 9 + bindingKind.length } }
+                })),
                 {
                     kind: 'shadows_bare_reference',
                     uri,

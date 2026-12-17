@@ -219,7 +219,7 @@ export default class MutationPlanningSession {
         }
         const plan = await this.manager.preparePlan({
             ...(draft.operation === 'rename'
-                ? { operation: 'rename' as const, newName: draft.newName }
+                ? { operation: 'rename' as const, newName: draft.newName, expectedAbsentPath: draft.expectedAbsentPath }
                 : { operation: 'safe_delete' as const, expectedDirectoryTrees: draft.expectedDirectoryTrees }),
             target,
             workspaceEdit: draft.workspaceEdit,

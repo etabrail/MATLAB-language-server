@@ -19,8 +19,6 @@ import { TextDocument } from 'vscode-languageserver-textdocument'
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
 import FileInfoIndex, {
     FileIndexEntry,
-    MatlabClassInfo,
-    MatlabFunctionInfo,
     MatlabFunctionScopeInfo,
     NamedRange
 } from '../../indexing/FileInfoIndex'
@@ -61,6 +59,8 @@ import {
 import { captureWorkspaceAnalysisSnapshot } from '../../indexing/WorkspaceAnalysisSnapshot'
 import {
     classifyPropertyAttributes,
+    extractAccessorPropertySuffixRange,
+    findPropertyAccessors,
     SourceIndex
 } from '../../indexing/MatlabSourceRecovery'
 import { evaluateMatlabContractGuards } from '../../refactoring/MatlabContractGuards'
@@ -156,50 +156,6 @@ function getFunctionScopeUri (fnScope: MatlabFunctionScopeInfo): string {
 
 function locationKey (uri: string, range: Range): string {
     return `${canonicalFileKey(uri)}:${range.start.line}:${range.start.character}-${range.end.line}:${range.end.character}`
-}
-
-/**
- * Extracts the exact `<propName>` suffix range inside an inline `get.<propName>` or `set.<propName>`
- * declaration, verifying source text verbatim so we never corrupt an ambiguous accessor header.
- */
-function extractAccessorPropertySuffixRange (
-    sourceIndex: SourceIndex,
-    declRange: Range,
-    prefix: 'get.' | 'set.',
-    propName: string
-): Range | null {
-    const startOffset = sourceIndex.positionToOffset(declRange.start)
-    const endOffset = sourceIndex.positionToOffset(declRange.end)
-    if (startOffset < 0 || endOffset <= startOffset || endOffset > sourceIndex.text.length) {
-        return null
-    }
-    const rawSlice = sourceIndex.text.slice(startOffset, endOffset)
-    const fullExpected = `${prefix}${propName}`
-    if (rawSlice === fullExpected) {
-        const suffixStart = startOffset + prefix.length
-        return sourceIndex.rangeFromOffsets(suffixStart, endOffset)
-    }
-    if (rawSlice === propName && startOffset >= prefix.length) {
-        const preceding = sourceIndex.text.slice(startOffset - prefix.length, startOffset)
-        if (preceding === prefix) {
-            return declRange
-        }
-    }
-    return null
-}
-
-function findPropertyAccessors (
-    classInfo: MatlabClassInfo,
-    propName: string
-): Array<{ prefix: 'get.' | 'set.', fnInfo: MatlabFunctionInfo }> {
-    const results: Array<{ prefix: 'get.' | 'set.', fnInfo: MatlabFunctionInfo }> = []
-    for (const prefix of ['get.', 'set.'] as const) {
-        const acc = classInfo.functionScopes.get(`${prefix}${propName}`)
-        if (acc != null) {
-            results.push({ prefix, fnInfo: acc })
-        }
-    }
-    return results
 }
 
 function extractTargetOldName (target: TargetDescriptor): string | null {
@@ -570,7 +526,15 @@ class RenameSymbolProvider {
         const renameSuffix = renameCount > 0 ? ` and ${renameCount} file/folder rename(s)` : ''
         const summary = `Rename ${oldName} to ${newName} (${dedupLocations.length} edit(s) across ${fileCount} file(s)${renameSuffix})`
 
-        return { outcome: 'draft', operation: 'rename', newName, workspaceEdit, summary, hasResourceOperations }
+        return {
+            outcome: 'draft',
+            operation: 'rename',
+            newName,
+            workspaceEdit,
+            summary,
+            hasResourceOperations,
+            ...(validation.expectedAbsentPath != null ? { expectedAbsentPath: validation.expectedAbsentPath } : {})
+        }
     }
 
     private async planLayoutAndResourceRenames (
