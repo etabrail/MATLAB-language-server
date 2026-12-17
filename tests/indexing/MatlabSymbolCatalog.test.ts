@@ -5,7 +5,11 @@ import * as crypto from 'crypto'
 import { SymbolKind } from 'vscode-languageserver'
 
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
-import MatlabSymbolCatalog, { AnalyzedSymbolQueryResult, CatalogSymbolRecord } from '../../src/indexing/MatlabSymbolCatalog'
+import MatlabSymbolCatalog, {
+    AnalyzedSymbolQueryResult,
+    CatalogSymbolRecord,
+    SymbolQueryFile
+} from '../../src/indexing/MatlabSymbolCatalog'
 import { canonicalFileKey } from '../../src/utils/CanonicalUriUtils'
 import { loadMatlabFixture } from '../helpers/matlabAnalysisFixtures'
 
@@ -62,20 +66,48 @@ function createCodeInfo (
     }
 }
 
+function allSymbols (result: { readonly files: readonly SymbolQueryFile[] }): CatalogSymbolRecord[] {
+    const symbols: CatalogSymbolRecord[] = []
+    for (const file of result.files) {
+        symbols.push(...file.symbols)
+    }
+    return symbols
+}
+
+function symbolFileKeys (result: { readonly files: readonly SymbolQueryFile[] }): Map<string, string> {
+    const keys = new Map<string, string>()
+    for (const file of result.files) {
+        const key = canonicalFileKey(file.revision.uri)
+        for (const sym of file.symbols) {
+            keys.set(sym.id, key)
+        }
+    }
+    return keys
+}
+
 function assertProjectedViewInvariants (result: AnalyzedSymbolQueryResult, depth: number): void {
     assert.strictEqual(result.outcome, 'analyzed')
     assert.deepStrictEqual(result.limitations, [])
     const normalizedDepth = Math.max(0, depth)
+    const symbols = allSymbols(result)
+    const fileKeyById = symbolFileKeys(result)
     const byId = new Map<string, CatalogSymbolRecord>()
-    for (const sym of result.symbols) {
+    for (const sym of symbols) {
+        assert.ok(!('uri' in sym), `Wire symbol ${sym.id} must not carry a uri field`)
         assert.ok(!byId.has(sym.id), `Duplicate symbol id ${sym.id}`)
         byId.set(sym.id, sym)
     }
 
-    const sourceKeys = new Set(result.sources.map(s => canonicalFileKey(s.uri)))
-    const symbolKeys = new Set(result.symbols.map(s => canonicalFileKey(s.uri)))
-    assert.strictEqual(sourceKeys.size, result.sources.length, 'Expected unique URIs in sources')
-    assert.deepStrictEqual(sourceKeys, symbolKeys, 'Expected sources to match emitted symbol URIs 1-to-1')
+    const groupUris = result.files.map(file => file.revision.uri)
+    assert.deepStrictEqual(groupUris, [...groupUris].sort(), 'Expected file groups sorted by revision.uri')
+    const sourceKeys = new Set(result.files.map(file => canonicalFileKey(file.revision.uri)))
+    assert.strictEqual(sourceKeys.size, result.files.length, 'Expected unique URIs in file groups')
+    for (const file of result.files) {
+        assert.ok(file.symbols.length > 0, `Expected nonempty symbol group for ${file.revision.uri}`)
+    }
+    const symbolKeys = new Set(fileKeyById.values())
+    assert.strictEqual(fileKeyById.size, symbols.length, 'Expected unique symbol IDs across file groups')
+    assert.deepStrictEqual(sourceKeys, symbolKeys, 'Expected file groups to match emitted symbol URIs 1-to-1')
 
     const seenRoots = new Set<string>()
     for (const rootId of result.matchedRootIds) {
@@ -86,7 +118,7 @@ function assertProjectedViewInvariants (result: AnalyzedSymbolQueryResult, depth
 
     // Strict forest checks: unique childIds, valid targets, no self-loops, in-degree <= 1, acyclic.
     const parentById = new Map<string, string>()
-    for (const sym of result.symbols) {
+    for (const sym of symbols) {
         if (sym.childIds !== undefined) {
             const seenChildren = new Set<string>()
             for (const cid of sym.childIds) {
@@ -114,7 +146,7 @@ function assertProjectedViewInvariants (result: AnalyzedSymbolQueryResult, depth
         }
         visitState.set(id, 2)
     }
-    for (const sym of result.symbols) {
+    for (const sym of symbols) {
         if ((visitState.get(sym.id) ?? 0) === 0) {
             checkAcyclic(sym.id)
         }
@@ -142,8 +174,8 @@ function assertProjectedViewInvariants (result: AnalyzedSymbolQueryResult, depth
             }
         }
     }
-    assert.strictEqual(maxRem.size, result.symbols.length, 'Every emitted symbol must be reachable from matchedRootIds within depth')
-    for (const sym of result.symbols) {
+    assert.strictEqual(maxRem.size, symbols.length, 'Every emitted symbol must be reachable from matchedRootIds within depth')
+    for (const sym of symbols) {
         const rem = maxRem.get(sym.id)
         assert.notStrictEqual(rem, undefined)
         assert.strictEqual(
@@ -454,7 +486,8 @@ describe('MatlabSymbolCatalog', () => {
         assert.deepStrictEqual(res.skippedFiles, [])
         assertProjectedViewInvariants(res, 0)
 
-        const byUriAndPath = new Map(res.symbols.map(s => [`${canonicalFileKey(s.uri)}#${s.namePath}`, s]))
+        const fileKeyById = symbolFileKeys(res)
+        const byUriAndPath = new Map(allSymbols(res).map(s => [`${fileKeyById.get(s.id)}#${s.namePath}`, s]))
 
         const compileSym = byUriAndPath.get(`${canonicalFileKey(COMPILE_URI)}#compile`)
         assert.strictEqual(compileSym?.qualifiedName, 'aa.scenario.compile')
@@ -502,16 +535,17 @@ describe('MatlabSymbolCatalog', () => {
 
         // Two distinct pkg.Widget classes (src and alt)
         assert.strictEqual(res.matchedRootIds.length, 2)
-        const byId = new Map(res.symbols.map(s => [s.id, s]))
+        const byId = new Map(allSymbols(res).map(s => [s.id, s]))
+        const fileKeyById = symbolFileKeys(res)
 
         const srcWidget = res.matchedRootIds
             .map(id => byId.get(id)!)
-            .find(s => canonicalFileKey(s.uri) === canonicalFileKey(WIDGET_CLASS_URI))
+            .find(s => fileKeyById.get(s.id) === canonicalFileKey(WIDGET_CLASS_URI))
         assert.ok(srcWidget != null)
         assert.ok(srcWidget.childIds != null)
 
         const memberRecords = srcWidget.childIds.map(id => byId.get(id)!)
-        const memberKey = (s: CatalogSymbolRecord): string => `${s.name}:${s.namePath}:${canonicalFileKey(s.uri)}`
+        const memberKey = (s: CatalogSymbolRecord): string => `${s.name}:${s.namePath}:${fileKeyById.get(s.id)}`
         const memberKeys = memberRecords.map(memberKey)
 
         // helper: concrete external implementation replaces prototype in logical view
@@ -530,22 +564,21 @@ describe('MatlabSymbolCatalog', () => {
         // ignoredSibling: ignored file in FileInfoIndex MUST NOT leak into childIds or sources!
         const ignoredProto = memberRecords.find(m => m.name === 'ignoredSibling')
         assert.ok(ignoredProto != null, 'Expected ignoredSibling prototype to remain unlinked in Widget.m')
-        assert.strictEqual(canonicalFileKey(ignoredProto.uri), canonicalFileKey(WIDGET_CLASS_URI))
+        assert.strictEqual(fileKeyById.get(ignoredProto.id), canonicalFileKey(WIDGET_CLASS_URI))
         assert.strictEqual(ignoredProto.namePath, 'Widget/ignoredSibling')
-        assert.ok(!res.symbols.some(s => canonicalFileKey(s.uri) === canonicalFileKey(WIDGET_IGNORED_URI)))
-        assert.ok(!res.sources.some(s => canonicalFileKey(s.uri) === canonicalFileKey(WIDGET_IGNORED_URI)))
+        assert.ok(!res.files.some(f => canonicalFileKey(f.revision.uri) === canonicalFileKey(WIDGET_IGNORED_URI)))
 
         // Superseded prototype helper in Widget.m is NOT emitted in logical view
-        assert.ok(!res.symbols.some(s => s.name === 'helper' && canonicalFileKey(s.uri) === canonicalFileKey(WIDGET_CLASS_URI)))
+        assert.ok(!allSymbols(res).some(s => s.name === 'helper' && fileKeyById.get(s.id) === canonicalFileKey(WIDGET_CLASS_URI)))
 
         // Duplicate qualified names in src and alt must NOT cross-link or deduplicate
         const altWidget = res.matchedRootIds
             .map(id => byId.get(id)!)
-            .find(s => canonicalFileKey(s.uri) === canonicalFileKey(WIDGET_ALT_CLASS_URI))
+            .find(s => fileKeyById.get(s.id) === canonicalFileKey(WIDGET_ALT_CLASS_URI))
         assert.ok(altWidget != null)
         assert.notStrictEqual(altWidget.id, srcWidget.id)
         const altHelper = (altWidget.childIds ?? []).map(id => byId.get(id)!).find(m => m.name === 'helper')!
-        assert.strictEqual(canonicalFileKey(altHelper.uri), canonicalFileKey(WIDGET_ALT_HELPER_URI))
+        assert.strictEqual(fileKeyById.get(altHelper.id), canonicalFileKey(WIDGET_ALT_HELPER_URI))
         assert.strictEqual(altHelper.namePath, 'helper')
     })
 
@@ -560,7 +593,7 @@ describe('MatlabSymbolCatalog', () => {
             depth: 0
         })
         assert.strictEqual(qExact.matchedRootIds.length, 1)
-        assert.strictEqual(qExact.symbols.find(s => s.id === qExact.matchedRootIds[0])?.name, 'compile')
+        assert.strictEqual(allSymbols(qExact).find(s => s.id === qExact.matchedRootIds[0])?.name, 'compile')
 
         // Suffix qualifiedName matches
         const qSuffix = catalog.query({
@@ -579,7 +612,7 @@ describe('MatlabSymbolCatalog', () => {
             depth: 0
         })
         assert.strictEqual(qGetPrefix.matchedRootIds.length, 1)
-        assert.strictEqual(qGetPrefix.symbols.find(s => s.id === qGetPrefix.matchedRootIds[0])?.name, 'get.Prop')
+        assert.strictEqual(allSymbols(qGetPrefix).find(s => s.id === qGetPrefix.matchedRootIds[0])?.name, 'get.Prop')
 
         // Exact opaque dotted names: get.Prop, set.Prop, pkg.Type
         for (const [qPath, expectedName] of [
@@ -594,7 +627,7 @@ describe('MatlabSymbolCatalog', () => {
                 depth: 0
             })
             assert.strictEqual(r.matchedRootIds.length, 1, `Expected 1 match for ${qPath}`)
-            assert.strictEqual(r.symbols.find(s => s.id === r.matchedRootIds[0])?.name, expectedName)
+            assert.strictEqual(allSymbols(r).find(s => s.id === r.matchedRootIds[0])?.name, expectedName)
         }
 
         // Strict '/' boundary: local helper matches with '/', NOT with '.'
@@ -610,7 +643,7 @@ describe('MatlabSymbolCatalog', () => {
             depth: 0
         })
         assert.strictEqual(qLocal.matchedRootIds.length, 1)
-        assert.strictEqual(qLocal.symbols.find(s => s.id === qLocal.matchedRootIds[0])?.name, 'buildResult')
+        assert.strictEqual(allSymbols(qLocal).find(s => s.id === qLocal.matchedRootIds[0])?.name, 'buildResult')
 
         const qWrongDotForLocal = catalog.query({
             scopeKind: 'workspace',
@@ -670,15 +703,11 @@ describe('MatlabSymbolCatalog', () => {
         })
         assertProjectedViewInvariants(qLogicalHelper, 0)
         assert.strictEqual(qLogicalHelper.matchedRootIds.length, 2)
-        assert.strictEqual(qLogicalHelper.symbols.length, 2)
-        const logicalHelperKeys = new Set(qLogicalHelper.symbols.map(s => canonicalFileKey(s.uri)))
+        assert.strictEqual(allSymbols(qLogicalHelper).length, 2)
+        const logicalHelperKeys = new Set(qLogicalHelper.files.map(f => canonicalFileKey(f.revision.uri)))
         assert.deepStrictEqual(
             logicalHelperKeys,
             new Set([canonicalFileKey(WIDGET_HELPER_URI), canonicalFileKey(WIDGET_ALT_HELPER_URI)])
-        )
-        assert.deepStrictEqual(
-            new Set(qLogicalHelper.sources.map(s => canonicalFileKey(s.uri))),
-            logicalHelperKeys
         )
 
         // Physical query for pkg.Widget.helper returns prototypes AND implementations
@@ -729,13 +758,13 @@ describe('MatlabSymbolCatalog', () => {
         })
         assertProjectedViewInvariants(depth0, 0)
         assert.strictEqual(depth0.matchedRootIds.length, 2)
-        assert.strictEqual(depth0.symbols.length, 2)
+        assert.strictEqual(allSymbols(depth0).length, 2)
         assert.deepStrictEqual(
-            new Set(depth0.sources.map(s => canonicalFileKey(s.uri))),
+            new Set(depth0.files.map(f => canonicalFileKey(f.revision.uri))),
             new Set([canonicalFileKey(WIDGET_CLASS_URI), canonicalFileKey(WIDGET_ALT_CLASS_URI)])
         )
         for (const id of depth0.matchedRootIds) {
-            const sym = depth0.symbols.find(s => s.id === id)!
+            const sym = allSymbols(depth0).find(s => s.id === id)!
             assert.strictEqual(sym.childIds, undefined)
         }
 
@@ -748,8 +777,7 @@ describe('MatlabSymbolCatalog', () => {
             depth: 0
         })
         assert.deepStrictEqual(emptyInclude.matchedRootIds, [])
-        assert.deepStrictEqual(emptyInclude.symbols, [])
-        assert.deepStrictEqual(emptyInclude.sources, [])
+        assert.deepStrictEqual(emptyInclude.files, [])
 
         // excludeKinds takes precedence over includeKinds
         const kindPrecedence = catalog.query({
@@ -762,7 +790,7 @@ describe('MatlabSymbolCatalog', () => {
         })
         assert.ok(kindPrecedence.matchedRootIds.length > 0)
         for (const id of kindPrecedence.matchedRootIds) {
-            assert.strictEqual(kindPrecedence.symbols.find(s => s.id === id)?.kind, SymbolKind.Class)
+            assert.strictEqual(allSymbols(kindPrecedence).find(s => s.id === id)?.kind, SymbolKind.Class)
         }
 
         // Duplicate lexical sibling names get 0-based overloadIndex
@@ -773,7 +801,7 @@ describe('MatlabSymbolCatalog', () => {
             depth: 0
         })
         assert.strictEqual(overload0.matchedRootIds.length, 1)
-        const dup0 = overload0.symbols.find(s => s.id === overload0.matchedRootIds[0])!
+        const dup0 = allSymbols(overload0).find(s => s.id === overload0.matchedRootIds[0])!
         assert.strictEqual(dup0.overloadIndex, 0)
         assert.strictEqual(dup0.namePath, 'dup[0]')
 
@@ -784,7 +812,7 @@ describe('MatlabSymbolCatalog', () => {
             depth: 0
         })
         assert.strictEqual(overload1.matchedRootIds.length, 1)
-        const dup1 = overload1.symbols.find(s => s.id === overload1.matchedRootIds[0])!
+        const dup1 = allSymbols(overload1).find(s => s.id === overload1.matchedRootIds[0])!
         assert.strictEqual(dup1.overloadIndex, 1)
         assert.strictEqual(dup1.namePath, 'dup[1]')
     })
@@ -854,7 +882,7 @@ describe('MatlabSymbolCatalog', () => {
             depth: 0
         })
         assert.strictEqual(bareGetProp.matchedRootIds.length, 1)
-        assert.strictEqual(bareGetProp.symbols.find(s => s.id === bareGetProp.matchedRootIds[0])?.name, 'get.Prop')
+        assert.strictEqual(allSymbols(bareGetProp).find(s => s.id === bareGetProp.matchedRootIds[0])?.name, 'get.Prop')
 
         for (const qPath of ['PrivWidget.get.Prop', 'pkg.PrivWidget.get.Prop', 'pkg.secret']) {
             const rejected = catalog.query({
@@ -911,9 +939,9 @@ describe('MatlabSymbolCatalog', () => {
         assert.deepStrictEqual(depth1.skippedFiles, [])
         assertProjectedViewInvariants(depth1, 1)
         assert.strictEqual(depth1.matchedRootIds.length, 3)
-        assert.strictEqual(depth1.symbols.length, 3)
+        assert.strictEqual(allSymbols(depth1).length, 3)
 
-        const byName = new Map(depth1.symbols.map(s => [s.name, s]))
+        const byName = new Map(allSymbols(depth1).map(s => [s.name, s]))
         assert.deepStrictEqual(byName.get('outerFn')?.childIds, [byName.get('midFn')!.id])
         assert.deepStrictEqual(byName.get('midFn')?.childIds, [byName.get('innerFn')!.id])
         assert.deepStrictEqual(byName.get('innerFn')?.childIds, [])
@@ -929,7 +957,7 @@ describe('MatlabSymbolCatalog', () => {
         assert.deepStrictEqual(depth0.skippedFiles, [])
         assertProjectedViewInvariants(depth0, 0)
         assert.strictEqual(depth0.matchedRootIds.length, 3)
-        for (const sym of depth0.symbols) {
+        for (const sym of allSymbols(depth0)) {
             assert.strictEqual(sym.childIds, undefined)
         }
     })
@@ -949,7 +977,7 @@ describe('MatlabSymbolCatalog', () => {
 
             assert.deepStrictEqual(result.failedFiles.map(uri => canonicalFileKey(uri)), [otherKey])
             assert.deepStrictEqual(result.skippedFiles, [])
-            assert.deepStrictEqual(result.sources.map(source => source.uri), [compile.uri])
+            assert.deepStrictEqual(result.files.map(file => file.revision.uri), [compile.uri])
             assertProjectedViewInvariants(result, 0)
         }
     })
@@ -970,7 +998,7 @@ describe('MatlabSymbolCatalog', () => {
         }).query({ scopeKind: 'workspace', view: 'physical', selector: { kind: 'all' }, depth: 0 })
 
         assert.deepStrictEqual(result.failedFiles, [other.uri])
-        assert.deepStrictEqual(result.sources, [{
+        assert.deepStrictEqual(result.files.map(file => file.revision), [{
             uri: compile.uri,
             lifecycleState: 'closed',
             rawByteSha256: compile.rawByteSha256
@@ -1025,8 +1053,7 @@ describe('MatlabSymbolCatalog', () => {
         })
         assertProjectedViewInvariants(emptyRes, 0)
         assert.deepStrictEqual(emptyRes.matchedRootIds, [])
-        assert.deepStrictEqual(emptyRes.symbols, [])
-        assert.deepStrictEqual(emptyRes.sources, [])
+        assert.deepStrictEqual(emptyRes.files, [])
         assert.strictEqual(emptyRes.failedFiles.length, 5)
     })
 
@@ -1117,20 +1144,21 @@ describe('MatlabSymbolCatalog', () => {
 
         assertProjectedViewInvariants(res, 1)
         assert.ok(res.failedFiles.some(u => canonicalFileKey(u) === canonicalFileKey(badExtUri)))
-        assert.ok(!res.sources.some(s => canonicalFileKey(s.uri) === canonicalFileKey(badExtUri)))
-        assert.ok(!res.symbols.some(s => canonicalFileKey(s.uri) === canonicalFileKey(badExtUri)))
+        assert.ok(!res.files.some(f => canonicalFileKey(f.revision.uri) === canonicalFileKey(badExtUri)))
 
-        const byId = new Map(res.symbols.map(s => [s.id, s]))
+        const byId = new Map(allSymbols(res).map(s => [s.id, s]))
+        const fileKeyById = symbolFileKeys(res)
         assert.strictEqual(res.matchedRootIds.length, 1)
         const ownerSym = byId.get(res.matchedRootIds[0])!
         const members = (ownerSym.childIds ?? []).map(id => byId.get(id)!)
         // Valid external member is linked; prototype for excluded badExt stays unlinked inside Gadget.m
         const goodMember = members.find(m => m.name === 'goodExt')
         assert.ok(goodMember != null)
-        assert.strictEqual(canonicalFileKey(goodMember.uri), canonicalFileKey(goodExtUri))
+        assert.strictEqual(fileKeyById.get(goodMember.id), canonicalFileKey(goodExtUri))
+        assert.notStrictEqual(fileKeyById.get(goodMember.id), fileKeyById.get(ownerSym.id))
         const retainedProto = members.find(m => m.name === 'badExt')
         assert.ok(retainedProto != null, 'Expected valid class prototype to remain when external implementation is excluded')
-        assert.strictEqual(canonicalFileKey(retainedProto.uri), canonicalFileKey(ownerUri))
+        assert.strictEqual(fileKeyById.get(retainedProto.id), canonicalFileKey(ownerUri))
         assert.strictEqual(retainedProto.namePath, 'Gadget/badExt')
     })
 
@@ -1197,7 +1225,7 @@ describe('MatlabSymbolCatalog', () => {
         assertProjectedViewInvariants(res, 0)
         assert.ok(res.failedFiles.some(u => canonicalFileKey(u) === canonicalFileKey(openOutOfRangeUri)))
 
-        const byKey = new Map(res.sources.map(s => [canonicalFileKey(s.uri), s as unknown as Record<string, unknown>]))
+        const byKey = new Map(res.files.map(f => [canonicalFileKey(f.revision.uri), f.revision as unknown as Record<string, unknown>]))
         assert.strictEqual(byKey.size, 4)
 
         const closedRec = byKey.get(canonicalFileKey(closedUri))!

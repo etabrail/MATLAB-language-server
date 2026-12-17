@@ -61,13 +61,17 @@ export interface CatalogSymbolRecord {
     readonly name: string
     readonly overloadIndex?: number
     readonly kind: SymbolKind
-    readonly uri: string
     readonly namePath: string
     readonly qualifiedName?: string
     readonly containerName: string
     readonly range: Range
     readonly selectionRange: Range
     readonly childIds?: readonly string[]
+}
+
+export interface SymbolQueryFile {
+    readonly revision: SymbolSourceRecord
+    readonly symbols: readonly CatalogSymbolRecord[]
 }
 
 export interface UnsupportedSymbolQueryResult {
@@ -85,8 +89,7 @@ export interface AnalyzedSymbolQueryResult {
     readonly scopeKind: SymbolQueryScopeKind
     readonly view: SymbolQueryView
     readonly matchedRootIds: readonly string[]
-    readonly symbols: readonly CatalogSymbolRecord[]
-    readonly sources: readonly SymbolSourceRecord[]
+    readonly files: readonly SymbolQueryFile[]
     readonly failedFiles: readonly string[]
     readonly skippedFiles: readonly string[]
 }
@@ -113,7 +116,7 @@ export interface ExecuteSymbolCatalogQueryOptions {
 interface InternalCatalogRecord {
     id: string
     readonly canonicalKey: string
-    readonly uri: string
+    readonly source: SymbolSourceRecord
     readonly dirKey: string | null
     readonly pathContext: MatlabPathContext
     readonly name: string
@@ -154,8 +157,8 @@ function normalizeDirKey (dirPath: string): string {
 }
 
 function compareRecords (a: InternalCatalogRecord, b: InternalCatalogRecord): number {
-    if (a.uri !== b.uri) {
-        return compareStrings(a.uri, b.uri)
+    if (a.source.uri !== b.source.uri) {
+        return compareStrings(a.source.uri, b.source.uri)
     }
     if (a.range.start.line !== b.range.start.line) {
         return a.range.start.line - b.range.start.line
@@ -344,20 +347,17 @@ export function matchesNamedSelector (
 export default class MatlabSymbolCatalog {
     private readonly records: readonly InternalCatalogRecord[]
     private readonly recordById: ReadonlyMap<string, InternalCatalogRecord>
-    private readonly sourcesByUri: ReadonlyMap<string, SymbolSourceRecord>
     private readonly failedFiles: readonly string[]
     private readonly skippedFiles: readonly string[]
 
     private constructor (
         records: readonly InternalCatalogRecord[],
         recordById: ReadonlyMap<string, InternalCatalogRecord>,
-        sourcesByUri: ReadonlyMap<string, SymbolSourceRecord>,
         failedFiles: readonly string[],
         skippedFiles: readonly string[]
     ) {
         this.records = records
         this.recordById = recordById
-        this.sourcesByUri = sourcesByUri
         this.failedFiles = failedFiles
         this.skippedFiles = skippedFiles
     }
@@ -366,7 +366,6 @@ export default class MatlabSymbolCatalog {
         const failed = new Map(input.failedFiles.map(uri => [canonicalFileKey(uri), toCanonicalFileUri(uri)]))
         const skipped = new Map(input.skippedFiles.map(uri => [canonicalFileKey(uri), toCanonicalFileUri(uri)]))
         const rawRecords: InternalCatalogRecord[] = []
-        const sourcesByUri = new Map<string, SymbolSourceRecord>()
         const parentRecordByChild = new Map<InternalCatalogRecord, InternalCatalogRecord>()
 
         const sortedKeys = Array.from(input.eligibleKeys).sort(compareStrings)
@@ -407,8 +406,6 @@ export default class MatlabSymbolCatalog {
             const fsPath = tryGetNormalizedFsPath(sourceRecord.uri)
             const dirKey = fsPath != null ? normalizeDirKey(dirnameNormalizedPath(fsPath)) : null
 
-            sourcesByUri.set(sourceRecord.uri, sourceRecord)
-
             const visit = (
                 node: PhysicalSymbolNode,
                 ancestors: readonly PhysicalSymbolNode[],
@@ -426,7 +423,7 @@ export default class MatlabSymbolCatalog {
                 const record: InternalCatalogRecord = {
                     id: '',
                     canonicalKey: entry.canonicalKey,
-                    uri: sourceRecord.uri,
+                    source: sourceRecord,
                     dirKey,
                     pathContext: ctx,
                     name: node.symbol.name,
@@ -559,7 +556,6 @@ export default class MatlabSymbolCatalog {
         return new MatlabSymbolCatalog(
             rawRecords,
             recordById,
-            sourcesByUri,
             Array.from(failed.values()).sort(compareStrings),
             Array.from(skipped.values()).sort(compareStrings)
         )
@@ -625,21 +621,25 @@ export default class MatlabSymbolCatalog {
             }
         }
 
-        const emittedSymbols: CatalogSymbolRecord[] = []
-        const referencedUris = new Set<string>()
+        const emittedFiles: Array<{ revision: SymbolSourceRecord, symbols: CatalogSymbolRecord[] }> = []
+        const groupIndexByKey = new Map<string, number>()
 
         for (const rec of this.records) {
             const remDepth = maxRemainingDepth.get(rec.id)
             if (remDepth === undefined) {
                 continue
             }
-            referencedUris.add(rec.uri)
-            emittedSymbols.push({
+            let groupIndex = groupIndexByKey.get(rec.canonicalKey)
+            if (groupIndex === undefined) {
+                groupIndex = emittedFiles.length
+                groupIndexByKey.set(rec.canonicalKey, groupIndex)
+                emittedFiles.push({ revision: rec.source, symbols: [] })
+            }
+            emittedFiles[groupIndex].symbols.push({
                 id: rec.id,
                 name: rec.name,
                 ...(rec.overloadIndex != null ? { overloadIndex: rec.overloadIndex } : {}),
                 kind: rec.kind,
-                uri: rec.uri,
                 namePath: rec.namePath,
                 ...(rec.qualifiedName != null ? { qualifiedName: rec.qualifiedName } : {}),
                 containerName: rec.containerName,
@@ -649,19 +649,13 @@ export default class MatlabSymbolCatalog {
             })
         }
 
-        const emittedSources: SymbolSourceRecord[] = Array.from(referencedUris)
-            .sort(compareStrings)
-            .map(uri => this.sourcesByUri.get(uri))
-            .filter((src): src is SymbolSourceRecord => src != null)
-
         return {
             outcome: 'analyzed',
             limitations: Array.from(options.limitations ?? []),
             scopeKind: options.scopeKind,
             view: options.view,
             matchedRootIds,
-            symbols: emittedSymbols,
-            sources: emittedSources,
+            files: emittedFiles,
             failedFiles: [...this.failedFiles],
             skippedFiles: [...this.skippedFiles]
         }
@@ -692,7 +686,7 @@ export default class MatlabSymbolCatalog {
                     rec.qualifiedName ?? rec.name,
                     rec.kind,
                     rec.range,
-                    rec.uri,
+                    rec.source.uri,
                     rec.containerName
                 )
             )

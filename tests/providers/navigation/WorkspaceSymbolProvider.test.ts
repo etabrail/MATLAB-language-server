@@ -19,7 +19,12 @@ import { URI } from 'vscode-uri'
 import DocumentIndexer from '../../../src/indexing/DocumentIndexer'
 import FileInfoIndex, { CodeInfo } from '../../../src/indexing/FileInfoIndex'
 import Indexer from '../../../src/indexing/Indexer'
-import type { AnalyzedSymbolQueryResult, SymbolQueryResult } from '../../../src/indexing/MatlabSymbolCatalog'
+import type {
+    AnalyzedSymbolQueryResult,
+    CatalogSymbolRecord,
+    SymbolQueryFile,
+    SymbolQueryResult
+} from '../../../src/indexing/MatlabSymbolCatalog'
 import { createHierarchicalDocumentSymbols } from '../../../src/indexing/MatlabSymbolTree'
 import { SourceIndex } from '../../../src/indexing/MatlabSourceRecovery'
 import WorkspaceIndexer, { WorkspaceIndexTimeoutError } from '../../../src/indexing/WorkspaceIndexer'
@@ -99,11 +104,38 @@ function createCodeInfo (
     }
 }
 
+function allSymbols (result: { readonly files: readonly SymbolQueryFile[] }): CatalogSymbolRecord[] {
+    const symbols: CatalogSymbolRecord[] = []
+    for (const file of result.files) {
+        symbols.push(...file.symbols)
+    }
+    return symbols
+}
+
+function symbolFileKeys (result: { readonly files: readonly SymbolQueryFile[] }): Map<string, string> {
+    const keys = new Map<string, string>()
+    for (const file of result.files) {
+        const key = canonicalFileKey(file.revision.uri)
+        for (const sym of file.symbols) {
+            keys.set(sym.id, key)
+        }
+    }
+    return keys
+}
+
 function assertCleanAnalysis (result: SymbolQueryResult): asserts result is AnalyzedSymbolQueryResult {
-    assert.strictEqual(result.outcome, 'analyzed')
+    assert.ok(result.outcome === 'analyzed')
     assert.deepStrictEqual(result.limitations, [])
     assert.deepStrictEqual(result.failedFiles, [])
     assert.deepStrictEqual(result.skippedFiles, [])
+    const groupUris = result.files.map(file => file.revision.uri)
+    assert.deepStrictEqual(groupUris, [...groupUris].sort(), 'Expected file groups sorted by revision.uri')
+    for (const file of result.files) {
+        assert.ok(file.symbols.length > 0, `Expected nonempty symbol group for ${file.revision.uri}`)
+        for (const sym of file.symbols) {
+            assert.ok(!('uri' in sym), `Wire symbol ${sym.id} must not carry a uri field`)
+        }
+    }
 }
 
 describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
@@ -384,9 +416,10 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         }, documentManager)
         assertCleanAnalysis(dirRes)
         assert.strictEqual(dirRes.scopeKind, 'directory')
-        assert.ok(dirRes.symbols.every(s => canonicalFileKey(s.uri) === canonicalFileKey(COMPILE_URI)))
-        assert.strictEqual(dirRes.sources.length, 1)
-        assert.strictEqual(canonicalFileKey(dirRes.sources[0].uri), canonicalFileKey(COMPILE_URI))
+        const dirFileKeys = symbolFileKeys(dirRes)
+        assert.ok(allSymbols(dirRes).every(s => dirFileKeys.get(s.id) === canonicalFileKey(COMPILE_URI)))
+        assert.strictEqual(dirRes.files.length, 1)
+        assert.strictEqual(canonicalFileKey(dirRes.files[0].revision.uri), canonicalFileKey(COMPILE_URI))
 
         // 2. Explicit physical file query on @Widget/Widget.m preserves the prototype inside Widget.m
         const physFileRes = await provider.handleQuerySymbolsRequest({
@@ -397,8 +430,8 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         }, documentManager)
         assertCleanAnalysis(physFileRes)
         assert.strictEqual(physFileRes.matchedRootIds.length, 1)
-        const protoSym = physFileRes.symbols.find(s => s.id === physFileRes.matchedRootIds[0])!
-        assert.strictEqual(canonicalFileKey(protoSym.uri), canonicalFileKey(WIDGET_CLASS_URI))
+        const protoSym = allSymbols(physFileRes).find(s => s.id === physFileRes.matchedRootIds[0])!
+        assert.strictEqual(symbolFileKeys(physFileRes).get(protoSym.id), canonicalFileKey(WIDGET_CLASS_URI))
         assert.strictEqual(protoSym.namePath, 'Widget/helper')
         assert.strictEqual(protoSym.range.start.line, 14)
 
@@ -411,20 +444,22 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         }, documentManager)
         assertCleanAnalysis(logicalOverview)
         assert.strictEqual(logicalOverview.matchedRootIds.length, 1)
-        const byId = new Map(logicalOverview.symbols.map(s => [s.id, s]))
+        const byId = new Map(allSymbols(logicalOverview).map(s => [s.id, s]))
+        const fileKeyById = symbolFileKeys(logicalOverview)
         const widgetRoot = byId.get(logicalOverview.matchedRootIds[0])!
         assert.strictEqual(widgetRoot.name, 'Widget')
         const members = (widgetRoot.childIds ?? []).map(id => byId.get(id)!)
         const helperImpl = members.find(m => m.name === 'helper')!
-        assert.strictEqual(canonicalFileKey(helperImpl.uri), canonicalFileKey(WIDGET_HELPER_URI))
+        assert.strictEqual(fileKeyById.get(helperImpl.id), canonicalFileKey(WIDGET_HELPER_URI))
+        assert.notStrictEqual(fileKeyById.get(helperImpl.id), fileKeyById.get(widgetRoot.id))
         assert.strictEqual(helperImpl.namePath, 'helper')
         assert.strictEqual(helperImpl.range.start.line, 0)
         const unprotoImpl = members.find(m => m.name === 'unprototyped')!
-        assert.strictEqual(canonicalFileKey(unprotoImpl.uri), canonicalFileKey(WIDGET_UNPROTO_URI))
+        assert.strictEqual(fileKeyById.get(unprotoImpl.id), canonicalFileKey(WIDGET_UNPROTO_URI))
         assert.strictEqual(unprotoImpl.namePath, 'unprototyped')
 
-        // sources cover Widget.m, helper.m, and unprototyped.m
-        const sourceKeys = new Set(logicalOverview.sources.map(s => canonicalFileKey(s.uri)))
+        // files cover Widget.m, helper.m, and unprototyped.m
+        const sourceKeys = new Set(logicalOverview.files.map(f => canonicalFileKey(f.revision.uri)))
         assert.ok(sourceKeys.has(canonicalFileKey(WIDGET_CLASS_URI)))
         assert.ok(sourceKeys.has(canonicalFileKey(WIDGET_HELPER_URI)))
         assert.ok(sourceKeys.has(canonicalFileKey(WIDGET_UNPROTO_URI)))
@@ -537,11 +572,11 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             view: 'logical',
             depth: 0
         }, documentManager)
-        assert.strictEqual(res.outcome, 'analyzed')
+        assert.ok(res.outcome === 'analyzed')
         assert.deepStrictEqual(res.limitations, [])
         assert.ok(res.failedFiles.some(f => canonicalFileKey(f) === canonicalFileKey(dirtyUri)))
         assert.strictEqual(res.matchedRootIds.length, 1)
-        assert.strictEqual(res.symbols[0].qualifiedName, 'aa.scenario.compile')
+        assert.strictEqual(allSymbols(res)[0].qualifiedName, 'aa.scenario.compile')
 
         // The single-file query identifies the same failed document
         const dirtyFileRes = await provider.handleQuerySymbolsRequest({
@@ -550,9 +585,9 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             view: 'physical',
             depth: 0
         }, documentManager)
-        assert.strictEqual(dirtyFileRes.outcome, 'analyzed')
+        assert.ok(dirtyFileRes.outcome === 'analyzed')
         assert.deepStrictEqual(dirtyFileRes.limitations, [])
-        assert.deepStrictEqual(dirtyFileRes.symbols, [])
+        assert.deepStrictEqual(dirtyFileRes.files, [])
         assert.ok(dirtyFileRes.failedFiles.some(f => canonicalFileKey(f) === canonicalFileKey(dirtyUri)))
 
         // The logical overview preserves Widget and unprototyped when helper.m fails
@@ -563,11 +598,11 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             view: 'logical',
             depth: 1
         }, documentManager)
-        assert.strictEqual(widgetOverview.outcome, 'analyzed')
+        assert.ok(widgetOverview.outcome === 'analyzed')
         assert.deepStrictEqual(widgetOverview.limitations, [])
         assert.ok(widgetOverview.failedFiles.some(f => canonicalFileKey(f) === canonicalFileKey(WIDGET_HELPER_URI)))
         assert.strictEqual(widgetOverview.matchedRootIds.length, 1)
-        assert.ok(widgetOverview.symbols.some(s => s.name === 'unprototyped'))
+        assert.ok(allSymbols(widgetOverview).some(s => s.name === 'unprototyped'))
     })
 
     it('reports workspace discovery independently of file diagnostics, even without matches', async () => {
@@ -577,7 +612,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         }
         const empty = {
             outcome: 'analyzed', scopeKind: 'workspace', view: 'logical',
-            matchedRootIds: [], symbols: [], sources: [], failedFiles: [], skippedFiles: [], limitations: []
+            matchedRootIds: [], files: [], failedFiles: [], skippedFiles: [], limitations: []
         }
         assert.deepStrictEqual(await provider.handleQuerySymbolsRequest(query, documentManager), empty)
 
@@ -621,7 +656,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         const result = await provider.handleQuerySymbolsRequest({
             scope: { kind: 'workspace' }, selector: { kind: 'all' }, view: 'physical', depth: 0
         }, documentManager)
-        assert.strictEqual(result.outcome, 'analyzed')
+        assert.ok(result.outcome === 'analyzed')
         assert.deepStrictEqual(result.failedFiles, [uri])
         assert.deepStrictEqual(result.skippedFiles, [])
     })
@@ -637,7 +672,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             scope: { kind: 'file', uri: WIDGET_CLASS_URI },
             selector: { kind: 'all', topLevelOnly: true }, view: 'logical', depth: 1
         }, documentManager)
-        assert.strictEqual(result.outcome, 'analyzed')
+        assert.ok(result.outcome === 'analyzed')
         assert.deepStrictEqual(result.limitations, ['workspace_discovery'])
         assert.strictEqual(result.matchedRootIds.length, 1)
     })
@@ -653,7 +688,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             }, documentManager)
             assert.deepStrictEqual(result, {
                 outcome: 'analyzed', scopeKind: 'workspace', view: 'physical', limitations: [limitation],
-                matchedRootIds: [], symbols: [], sources: [], failedFiles: [], skippedFiles: []
+                matchedRootIds: [], files: [], failedFiles: [], skippedFiles: []
             })
         }
     })
@@ -672,7 +707,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         }, documentManager)
         assert.deepStrictEqual(result, {
             outcome: 'analyzed', scopeKind: 'directory', view: 'physical', limitations: ['indexing_failed'],
-            matchedRootIds: [], symbols: [], sources: [], failedFiles: [failed], skippedFiles: [skipped]
+            matchedRootIds: [], files: [], failedFiles: [failed], skippedFiles: [skipped]
         })
     })
 
@@ -765,7 +800,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
                 depth: 0
             }, documentManager)
             assertCleanAnalysis(result)
-            assert.ok(result.symbols.some(symbol => symbol.name === 'compile'))
+            assert.ok(allSymbols(result).some(symbol => symbol.name === 'compile'))
         }
     })
 
@@ -907,14 +942,13 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             depth: 0
         }, documentManager)
 
-        assert.strictEqual(res.outcome, 'analyzed')
+        assert.ok(res.outcome === 'analyzed')
         assert.deepStrictEqual(res.limitations, [])
-        assert.deepStrictEqual(res.symbols.map(s => s.name), ['healthy'])
-        assert.strictEqual(res.sources.length, 1)
-        assert.strictEqual(canonicalFileKey(res.sources[0].uri), canonicalFileKey(healthyUri))
+        assert.deepStrictEqual(allSymbols(res).map(s => s.name), ['healthy'])
+        assert.strictEqual(res.files.length, 1)
+        assert.strictEqual(canonicalFileKey(res.files[0].revision.uri), canonicalFileKey(healthyUri))
         assert.ok(res.failedFiles.some(u => canonicalFileKey(u) === canonicalFileKey(missingDigestUri)))
-        assert.ok(!res.symbols.some(s => canonicalFileKey(s.uri) === canonicalFileKey(missingDigestUri)))
-        assert.ok(!res.sources.some(s => canonicalFileKey(s.uri) === canonicalFileKey(missingDigestUri)))
+        assert.ok(!res.files.some(f => canonicalFileKey(f.revision.uri) === canonicalFileKey(missingDigestUri)))
     })
 
     it('excludes open sources invalidated by document change when indexing barrier does not commit latest version', async () => {
@@ -992,14 +1026,13 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             depth: 0
         }, localDocMgr)
 
-        assert.strictEqual(res.outcome, 'analyzed')
+        assert.ok(res.outcome === 'analyzed')
         assert.deepStrictEqual(res.limitations, [])
-        assert.deepStrictEqual(res.symbols.map(s => s.name), ['healthy'])
-        assert.strictEqual(res.sources.length, 1)
-        assert.strictEqual(canonicalFileKey(res.sources[0].uri), canonicalFileKey(healthyUri))
+        assert.deepStrictEqual(allSymbols(res).map(s => s.name), ['healthy'])
+        assert.strictEqual(res.files.length, 1)
+        assert.strictEqual(canonicalFileKey(res.files[0].revision.uri), canonicalFileKey(healthyUri))
         assert.ok(res.failedFiles.some(u => canonicalFileKey(u) === canonicalFileKey(openUri)))
-        assert.ok(!res.symbols.some(s => canonicalFileKey(s.uri) === canonicalFileKey(openUri)))
-        assert.ok(!res.sources.some(s => canonicalFileKey(s.uri) === canonicalFileKey(openUri)))
+        assert.ok(!res.files.some(f => canonicalFileKey(f.revision.uri) === canonicalFileKey(openUri)))
     })
 
     it('retries closed-file physical query once after transient stale preparation and returns current symbol and digest', async () => {
@@ -1034,8 +1067,8 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
 
         assert.strictEqual(ensureClosedStub.callCount, 2)
         assertCleanAnalysis(res)
-        assert.deepStrictEqual(res.symbols.map(s => s.name), ['freshFn'])
-        assert.deepStrictEqual(res.sources, [{ uri: targetUri, lifecycleState: 'closed', rawByteSha256: currentDigest }])
+        assert.deepStrictEqual(allSymbols(res).map(s => s.name), ['freshFn'])
+        assert.deepStrictEqual(res.files.map(f => f.revision), [{ uri: targetUri, lifecycleState: 'closed', rawByteSha256: currentDigest }])
     })
 
     it('throws ContentModified after two indexing attempts under persistent stale closed-file preparation', async () => {
@@ -1153,10 +1186,10 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         assert.strictEqual(callsByUri.get(uriA), 2)
         assert.strictEqual(callsByUri.get(uriB), 2)
         assertCleanAnalysis(resA)
-        assert.deepStrictEqual(resA.symbols.map(s => s.name), ['alphaCurrent'])
-        assert.deepStrictEqual(resA.sources, [{ uri: uriA, lifecycleState: 'closed', rawByteSha256: digestA }])
+        assert.deepStrictEqual(allSymbols(resA).map(s => s.name), ['alphaCurrent'])
+        assert.deepStrictEqual(resA.files.map(f => f.revision), [{ uri: uriA, lifecycleState: 'closed', rawByteSha256: digestA }])
         assertCleanAnalysis(resB)
-        assert.deepStrictEqual(resB.symbols.map(s => s.name), ['betaCurrent'])
-        assert.deepStrictEqual(resB.sources, [{ uri: uriB, lifecycleState: 'closed', rawByteSha256: digestB }])
+        assert.deepStrictEqual(allSymbols(resB).map(s => s.name), ['betaCurrent'])
+        assert.deepStrictEqual(resB.files.map(f => f.revision), [{ uri: uriB, lifecycleState: 'closed', rawByteSha256: digestB }])
     })
 })

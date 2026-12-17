@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v37
+# MATLAB Analysis Protocol v38
 
 ## Overview
 
@@ -8,7 +8,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 37
+      "version": 38
     }
   }
 }
@@ -16,7 +16,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 
 Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
-Install both repositories as a matched v37 pair. Both sides reject v36. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v38 pair. Both sides reject v37. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -73,7 +73,9 @@ Serena checks each source table before it filters paths. It rejects duplicate fi
 
 ### Symbol query records
 
-Every emitted `sources` entry in a `matlab/querySymbols` response matches one of two closed-key variants discriminated by `lifecycleState`. The set of `sources` URIs matches the set of emitted `symbols` URIs 1-to-1.
+Every `matlab/querySymbols` analyzed response groups reachable symbols under `files: [{ revision, symbols }]`, sorted by indexed `revision.uri`. Each file group has at least one symbol. Wire symbols carry no `uri`: they inherit the physical file identity of their group's `revision`. Logical `@Class` ownership remains in `childIds` and `matchedRootIds`, which may cross file groups while keeping IDs unique across the response.
+
+Every emitted `revision` matches one of two closed-key variants discriminated by `lifecycleState`, with one group per canonical file that owns at least one reachable symbol.
 
 ### Open Document Record
 
@@ -117,7 +119,7 @@ Before constructing catalog nodes, symbol IDs, root IDs, child links, or logical
 2. A valid 64-character lowercase hex digest committed with that parse.
 3. For an `open` entry, valid signed 32-bit `indexedOpenVersion` and `openVersion` with `indexedOpenVersion === openVersion`.
 
-The server uses only the revision committed with the parse. If a file lacks usable evidence, omit its symbols and source record and report its canonical URI in `failedFiles`. Retain verified results from other files. If an external `@Class` method file is excluded, keep its valid classdef prototype unlinked. Every returned root and child ID must resolve within `symbols`.
+The server uses only the revision committed with the parse. If a file lacks usable evidence, omit its symbols and file group and report its canonical URI in `failedFiles`. Retain verified results from other files. If an external `@Class` method file is excluded, keep its valid classdef prototype unlinked. Every returned root and child ID must resolve within the response's `files[].symbols`.
 
 ## Symbol query coverage
 
@@ -125,12 +127,12 @@ Each `matlab/querySymbols` response echoes the requested `scopeKind` and `view`.
 
 | Outcome | Required keys in addition to `outcome`, `scopeKind` and `view` |
 | --- | --- |
-| `analyzed` | `matchedRootIds`, `symbols`, `sources`, `failedFiles`, `skippedFiles`, `limitations` |
+| `analyzed` | `matchedRootIds`, `files`, `failedFiles`, `skippedFiles`, `limitations` |
 | `unsupported` | `code` |
 
 An unsupported query uses one of `matlab_unavailable`, `indexing_disabled`, `outside_workspace` or `not_indexed`. These codes identify an unavailable MATLAB session, disabled workspace indexing, a scope outside the workspace or a class file outside the eligible index.
 
-An analyzed query includes all six arrays, even when they are empty. Each diagnostic array contains unique absolute file URIs in canonical order. Report each file in at most one diagnostic array, using the current document version. A file that failed to index belongs in `failedFiles`. A file omitted because of the analysis size limit belongs in `skippedFiles`. The server reports these files within the query scope. A diagnostic alone requires no source record.
+An analyzed query includes all five arrays, even when they are empty. Each diagnostic array contains unique absolute file URIs in canonical order. Report each file in at most one diagnostic array, using the current document version. A file that failed to index belongs in `failedFiles`. A file omitted because of the analysis size limit belongs in `skippedFiles`. The server reports these files within the query scope. A diagnostic alone requires no file group.
 
 The `limitations` array contains distinct codes for conditions independent of file counts.
 
@@ -335,7 +337,7 @@ Serena checks the source table against all returned locations before it filters 
 
 `matlab/definitionWithStatus`, `matlab/referencesWithStatus`, `matlab/resolveImplementations`, and `matlab/resolveOutgoingCalls` group all local navigation entities by committed file revision in `files`. None of these methods accepts or emits top-level `entities` or `sources`.
 
-Each file group has `revision` (the open or closed source record described above) and `entities`. Reference groups also carry `sites`. Local wire entities omit `uri`; their URI is the enclosing group's `revision.uri`. Entity IDs are unique across the entire response, including entities in other files. File groups are ordered by indexed URI, and entities keep registration order within each group. Symbol queries, field analysis, struct shape analysis, and mutation planning keep their own flat `sources` contracts.
+Each file group has `revision` (the open or closed source record described above) and `entities`. Reference groups also carry `sites`. Local wire entities omit `uri`; their URI is the enclosing group's `revision.uri`. Entity IDs are unique across the entire response, including entities in other files. File groups are ordered by indexed URI, and entities keep registration order within each group. Field analysis, struct shape analysis, and mutation planning keep their own flat `sources` contracts.
 
 Outside references, every emitted group contains at least one entity; empty outcomes use `files: []`. A diagnostic alone never creates a group. Serena validates all groups, revisions, and response-wide ID closure before applying project rules, then derives each public entity's URI from its admitted snapshot.
 
