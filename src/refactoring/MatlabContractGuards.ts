@@ -17,7 +17,7 @@ import {
     WorkspaceClassNode
 } from '../indexing/ClassHierarchyIndex'
 import { analyzeFileDynamicDispatch } from '../indexing/DynamicDispatchAnalyzer'
-import { EMPTY_SCOPE_IMPORT_TABLE, parseScopeImports, ScopeImportTable, SourceIndex } from '../indexing/MatlabSourceRecovery'
+import { collectOwnedScopes, SourceIndex } from '../indexing/MatlabSourceRecovery'
 import { isStaticMethodTarget, TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
 import { canonicalFileKey, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
 
@@ -210,70 +210,6 @@ function getSourceIndexForGuard (
     return SourceIndex.forEntry(entry)
 }
 
-function collectGuardOwnedScopes (
-    codeInfo: MatlabCodeInfo,
-    sourceIndex: SourceIndex | null
-): Array<{
-        scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo
-        scopeKey: string
-        importTable: ScopeImportTable
-        parentFunctionScopes: MatlabFunctionScopeInfo[]
-    }> {
-    const owned: Array<{
-        scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo
-        scopeKey: string
-        importTable: ScopeImportTable
-        parentFunctionScopes: MatlabFunctionScopeInfo[]
-    }> = []
-    const globalImportTable = sourceIndex != null
-        ? parseScopeImports(sourceIndex, codeInfo.globalScopeInfo, codeInfo.conditionalBlocks, undefined, codeInfo.uri)
-        : EMPTY_SCOPE_IMPORT_TABLE
-    owned.push({
-        scope: codeInfo.globalScopeInfo,
-        scopeKey: 'global',
-        importTable: globalImportTable,
-        parentFunctionScopes: []
-    })
-
-    const visitFn = (
-        fnScope: MatlabFunctionScopeInfo,
-        parentTable: ScopeImportTable | undefined,
-        parents: MatlabFunctionScopeInfo[]
-    ): void => {
-        const importTable = sourceIndex != null
-            ? parseScopeImports(sourceIndex, fnScope, codeInfo.conditionalBlocks, parentTable, codeInfo.uri)
-            : EMPTY_SCOPE_IMPORT_TABLE
-        const scopeKey = `fn:${fnScope.range.start.line}:${fnScope.range.start.character}:${fnScope.declarationNameId.name}`
-        owned.push({
-            scope: fnScope,
-            scopeKey,
-            importTable,
-            parentFunctionScopes: parents
-        })
-        const nextParents = [...parents, fnScope]
-        for (const nested of fnScope.functionScopes.values()) {
-            if (nested.functionScopeInfo != null) {
-                visitFn(nested.functionScopeInfo, importTable, nextParents)
-            }
-        }
-    }
-
-    for (const fn of codeInfo.globalScopeInfo.functionScopes.values()) {
-        if (fn.functionScopeInfo != null) {
-            visitFn(fn.functionScopeInfo, undefined, [])
-        }
-    }
-    const classScope = codeInfo.globalScopeInfo.classScope
-    if (classScope != null) {
-        for (const method of classScope.functionScopes.values()) {
-            if (method.functionScopeInfo != null) {
-                visitFn(method.functionScopeInfo, undefined, [])
-            }
-        }
-    }
-    return owned
-}
-
 export type FunctionBasedTestDetection = 'confirmed' | 'unresolved' | 'no'
 
 /**
@@ -316,7 +252,7 @@ export function inspectFunctionBasedTestFile (
     }
 
     if (sourceIndex != null) {
-        const ownedScopes = collectGuardOwnedScopes(codeInfo, sourceIndex)
+        const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex)
         const fileFsPath = tryGetNormalizedFsPath(codeInfo.uri) ?? ''
         const dynamic = analyzeFileDynamicDispatch(codeInfo, sourceIndex, fileFsPath, ownedScopes)
         if (dynamic.hasFunctionTestPrimitive) {
