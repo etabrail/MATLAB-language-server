@@ -36,6 +36,7 @@ import { MutationAnalysis, refuse, SafeDeleteDraft, SafeDeleteRefusal } from '..
 import MutationPathPolicy from '../../refactoring/MutationPathPolicy'
 import {
     canonicalFileKey,
+    hasPrivateFolderSegment,
     joinNormalizedPath,
     normalizeFileSystemPath,
     toCanonicalFileUri,
@@ -75,11 +76,6 @@ function getLineText (sourceIndex: SourceIndex, line: number): string {
 function isTrailingCommentOrWhitespace (segment: string): boolean {
     const trimmed = segment.trimStart()
     return trimmed.length === 0 || trimmed.startsWith('%')
-}
-
-function isInPrivateFolder (uri: string): boolean {
-    const normalized = uri.replace(/\\/g, '/')
-    return /(?:^|\/)private\//i.test(normalized)
 }
 
 /**
@@ -602,7 +598,7 @@ export default class SafeDeleteProvider {
         // ---- Case 1: Sole primary function (`public_function`) ----
         if (target.kind === 'public_function') {
             const defUri = toCanonicalFileUri(target.defUri)
-            if (isInPrivateFolder(defUri)) {
+            if (hasPrivateFolderSegment(defUri)) {
                 return { ok: false, status: 'unsupported', reason: 'Deleting private/ folder functions is not supported.' }
             }
             const entry = this.deps.fileInfoIndex.getEntry(defUri)
@@ -656,7 +652,7 @@ export default class SafeDeleteProvider {
         // ---- Case 2: Whole class (`class`, single-file classdef OR `@Class/Class.m`) ----
         if (target.kind === 'class') {
             const defUri = toCanonicalFileUri(target.defUri)
-            if (isInPrivateFolder(defUri)) {
+            if (hasPrivateFolderSegment(defUri)) {
                 return { ok: false, status: 'unsupported', reason: 'Deleting classes inside private/ folders is not supported.' }
             }
             const entry = this.deps.fileInfoIndex.getEntry(defUri)

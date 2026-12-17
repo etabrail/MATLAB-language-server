@@ -374,3 +374,9 @@ export function isInPrivateFolder (
     const parentName = segments[segments.length - 2]
     return platform === 'win32' ? parentName.toLowerCase() === 'private' : parentName === 'private'
 }
+
+/** Returns true when any path segment is a case-insensitive `private` folder name. */
+export function hasPrivateFolderSegment (uri: string): boolean {
+    const normalized = uri.replace(/\\/g, '/')
+    return /(?:^|\/)private\//i.test(normalized)
+}

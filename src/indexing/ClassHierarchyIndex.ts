@@ -28,7 +28,7 @@ import PathSynchronizer from '../lifecycle/PathSynchronizer'
 import MVM from '../mvm/impl/MVM'
 import parse from '../mvm/MdaParser'
 import Logger from '../logging/Logger'
-import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
+import { canonicalFileKey, hasPrivateFolderSegment, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
 
 export interface ExternalMethodMetadata {
     readonly name: string
@@ -144,11 +144,6 @@ export interface ClassHierarchyDependencies {
 
 export function externalClassNodeKey (qualifiedName: string): string {
     return `external:${qualifiedName}`
-}
-
-function isInPrivateFolderUri (uri: string): boolean {
-    const normalized = uri.replace(/\\/g, '/')
-    return /(?:^|\/)private\//i.test(normalized)
 }
 
 function parseStrictBoolean (raw: unknown): boolean | null {
@@ -1121,7 +1116,7 @@ export async function buildClassHierarchyIndex (
             name,
             packageName,
             qualifiedName,
-            isInPrivateFolder: isInPrivateFolderUri(codeInfo.uri),
+            isInPrivateFolder: hasPrivateFolderSegment(codeInfo.uri),
             codeInfo,
             classInfo,
             classdefInfo,

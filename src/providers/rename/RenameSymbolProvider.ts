@@ -75,6 +75,7 @@ import MutationPathPolicy from '../../refactoring/MutationPathPolicy'
 import { RenameEditSet } from '../../refactoring/RenameEditSet'
 import {
     canonicalFileKey,
+    hasPrivateFolderSegment,
     joinNormalizedPath,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
@@ -116,11 +117,6 @@ function getSourceIndexForEntry (
         return SourceIndex.forDocument(openDoc)
     }
     return SourceIndex.forEntry(entry)
-}
-
-function isInPrivateFolder (uri: string): boolean {
-    const normalized = uri.replace(/\\/g, '/')
-    return /(?:^|\/)private\//i.test(normalized)
 }
 
 function getFunctionScopeUri (fnScope: MatlabFunctionScopeInfo): string {
@@ -525,7 +521,7 @@ class RenameSymbolProvider {
         // ---- Case 2: Public function (`public_function`) ----
         if (target.kind === 'public_function') {
             const defUri = toCanonicalFileUri(target.defUri)
-            if (isInPrivateFolder(defUri)) {
+            if (hasPrivateFolderSegment(defUri)) {
                 return { ok: false, status: 'unsupported', reason: 'Renaming private/ folder functions is not supported.' }
             }
             const entry = this.fileInfoIndex.getEntry(defUri)
@@ -573,7 +569,7 @@ class RenameSymbolProvider {
         // ---- Case 3: Whole class (`class`, single-file classdef OR `@Class/Class.m`) ----
         if (target.kind === 'class') {
             const defUri = toCanonicalFileUri(target.defUri)
-            if (isInPrivateFolder(defUri)) {
+            if (hasPrivateFolderSegment(defUri)) {
                 return { ok: false, status: 'unsupported', reason: 'Renaming classes inside private/ folders is not supported.' }
             }
             const entry = this.fileInfoIndex.getEntry(defUri)

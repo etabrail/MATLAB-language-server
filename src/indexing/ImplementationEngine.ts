@@ -60,6 +60,7 @@ import type { RenameEnvironmentProvider } from '../refactoring/MatlabRenameEnvir
 import { RequestType } from './SymbolSearchService'
 import {
     canonicalFileKey,
+    hasPrivateFolderSegment,
     isPathWithinFolder,
     toCanonicalFileUri
 } from '../utils/CanonicalUriUtils'
@@ -280,11 +281,6 @@ function getMethodTargetDeclarationLocation (
     return undefined
 }
 
-function isInPrivateFolder (uri: string): boolean {
-    const normalized = uri.replace(/\\/g, '/')
-    return /(?:^|\/)private\//i.test(normalized)
-}
-
 function declarationSites (
     locations: readonly Location[],
     expectedKinds: ReadonlySet<SymbolKind>
@@ -383,7 +379,7 @@ async function resolveBaseClassRefTarget (
                 classKey: pathRes.canonicalKey,
                 classUri,
                 declarationLocation: Location.create(classUri, classdef.declarationNameId.range),
-                isInPrivateFolder: isInPrivateFolder(classUri),
+                isInPrivateFolder: hasPrivateFolderSegment(classUri),
                 originSubclass
             }
         }
@@ -448,7 +444,7 @@ async function resolveImplementationTarget (
     if (classScope != null && classdefInfo != null && isPositionWithinRange(position, classdefInfo.range)) {
         const classUri = toCanonicalFileUri(codeInfo.uri)
         const classKey = canonicalFileKey(classUri)
-        const inPrivate = isInPrivateFolder(classUri)
+        const inPrivate = hasPrivateFolderSegment(classUri)
 
         if (isPositionWithinRange(position, classdefInfo.declarationNameId.range)) {
             return {
@@ -589,7 +585,7 @@ async function resolveImplementationTarget (
                 methodInfo: enclosingFn.functionInfo,
                 isPrototype: false,
                 declarationLocation: fnLoc,
-                isInPrivateFolder: isInPrivateFolder(classDefUri)
+                isInPrivateFolder: hasPrivateFolderSegment(classDefUri)
             }
         }
         return {
@@ -644,7 +640,7 @@ async function resolveImplementationTarget (
                 classKey: target.canonicalDefKey,
                 classUri,
                 declarationLocation: Location.create(classUri, ownerClassdef.declarationNameId.range),
-                isInPrivateFolder: isInPrivateFolder(classUri)
+                isInPrivateFolder: hasPrivateFolderSegment(classUri)
             }
         }
     }
@@ -664,7 +660,7 @@ async function resolveImplementationTarget (
                 methodInfo: ownerMethod,
                 isPrototype: false,
                 declarationLocation: getMethodTargetDeclarationLocation(ownerMethod, false),
-                isInPrivateFolder: isInPrivateFolder(classUri)
+                isInPrivateFolder: hasPrivateFolderSegment(classUri)
             }
         }
     }
@@ -685,7 +681,7 @@ async function resolveImplementationTarget (
                         methodInfo: ownerMethod,
                         isPrototype: false,
                         declarationLocation: getMethodTargetDeclarationLocation(ownerMethod, false),
-                        isInPrivateFolder: isInPrivateFolder(classUri)
+                        isInPrivateFolder: hasPrivateFolderSegment(classUri)
                     }
                 }
             } else {
@@ -698,7 +694,7 @@ async function resolveImplementationTarget (
                         propName: target.memberName,
                         prop: ownerProp,
                         declarationLocation: Location.create(classUri, ownerProp.range),
-                        isInPrivateFolder: isInPrivateFolder(classUri)
+                        isInPrivateFolder: hasPrivateFolderSegment(classUri)
                     }
                 }
             }
