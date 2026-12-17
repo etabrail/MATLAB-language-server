@@ -7,6 +7,7 @@ import MatlabNavigationSession, {
     BoundAnalysisOptions
 } from '../indexing/MatlabNavigationSession'
 import type { RecordedReferenceOccurrence } from '../indexing/ReferenceOccurrences'
+import type { RenameResourceConflictCause } from './MatlabRenameValidator'
 import {
     createTargetSelectionError,
     parsePlanMutationParams,
@@ -49,8 +50,21 @@ interface MutationRefusal {
     readonly blockingSites: readonly WireBlockingSite[]
 }
 
+type WireRenameCollision =
+    | {
+        readonly kind: 'resource_conflict'
+        readonly uri: string
+        readonly causes: readonly RenameResourceConflictCause[]
+    }
+    | {
+        readonly kind: Exclude<InternalRenameRefusal['collisions'][number]['kind'], 'resource_conflict'>
+        readonly uri: string
+        readonly range?: Range
+        readonly relatedUri?: string
+    }
+
 export interface RenameRefusal extends MutationRefusal {
-    readonly collisions: ReadonlyArray<Pick<InternalRenameRefusal['collisions'][number], 'uri' | 'range' | 'kind' | 'relatedUri'>>
+    readonly collisions: readonly WireRenameCollision[]
 }
 
 export type SafeDeleteRefusal = MutationRefusal
@@ -91,12 +105,15 @@ function encodeRefusal (
         }))
     }
     if ('collisions' in failure) {
-        const collisions = failure.collisions.map(({ uri, range, kind, relatedUri }) => ({
-            uri,
-            kind,
-            ...(range != null ? { range } : {}),
-            ...(relatedUri != null ? { relatedUri } : {})
-        }))
+        const collisions: WireRenameCollision[] = failure.collisions.map(collision =>
+            collision.kind === 'resource_conflict'
+                ? { kind: 'resource_conflict', uri: collision.uri, causes: collision.causes }
+                : {
+                        uri: collision.uri,
+                        kind: collision.kind,
+                        ...(collision.range != null ? { range: collision.range } : {}),
+                        ...(collision.relatedUri != null ? { relatedUri: collision.relatedUri } : {})
+                    })
         return { ...result, collisions }
     }
     return result

@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v42
+# MATLAB Analysis Protocol v43
 
 ## Overview
 
@@ -7,14 +7,14 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 ```json
 {
   "experimental": {
-    "matlabAnalysisProtocol": { "version": 41 }
+    "matlabAnalysisProtocol": { "version": 43 }
   }
 }
 ```
 
 Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
-Install both repositories as a matched v42 pair. Both sides reject v41. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v43 pair. Both sides reject v42. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -497,7 +497,9 @@ Return all applicable arrays, even when empty. Each record has only the fields s
 | `failedFiles`, `skippedFiles` | Both operations | Absolute file URIs for files that failed to index or exceeded the analysis size limit, respectively. |
 | `unresolvedCandidates` | Both operations | On `referencesWithStatus`, each record has exact keys `uri`, `range`, `expression`, `causeCode` and `reason`; on `planMutation` refusals, exact keys `uri`, `range`, `expression` and `causeCode`. `causeCode` is one of `conditional_import`, `dynamic_dispatch`, `inheritance`, `unverified_reference`, `ambiguous_reference`, `script_argument_uncertain`, `script_target_unresolved`, `script_effects_unverified`, `script_variable_conflict`, `caller_variable_conflict` or `script_scope_uncertain`. |
 | `blockingSites` | Both operations | Each confirmed non-declaration reference preventing an edit has `uri`, `range`, and `role` (`identifier`, `import`, `metaclass`, `string_dispatch` or `run_script`). Require `expression` from the confirmed occurrence for `string_dispatch` and `run_script`, and omit it for the other roles. Exclude declarations and self-references inside property accessors removed with the property. |
-| `collisions` | Rename only | Each record has `kind` and `uri`. The closed set of kinds is [RenameCollisionKind](../src/refactoring/MatlabRenameValidator.ts) (name, layout, and precedence conflicts only; literal and script references are `blockingSites`). The optional `range` belongs to `uri`. Use `relatedUri` for a second file when identified. |
+| `collisions` | Rename only | A discriminated union over name, layout, precedence, and filesystem conflicts (literal and script references are `blockingSites`). Ordinary findings have `kind` (from [RenameCollisionKind](../src/refactoring/MatlabRenameValidator.ts)), `uri`, optional `range` belonging to `uri`, and optional `relatedUri` for a second file. Filesystem destination and sibling-shadowing findings are grouped into one `resource_conflict` record per canonical path: exact keys `{kind: "resource_conflict", uri, causes}` where `causes` is `["destination_exists"]`, `["filesystem_shadowing"]`, or `["destination_exists", "filesystem_shadowing"]` (no `message`, `range`, or `relatedUri`). Standalone `destination_exists` and `filesystem_shadowing` kinds are retired. |
+
+Resource conflicts keep move order across the validation attempt (inner classdef file move before enclosing `@Class` folder move). Within a move, an occupied destination is placed first, followed by remaining sibling matches sorted by canonical path key in UTF-16 code units; directory-entry spelling is preferred when destination and sibling checks match, and later causes merge into the first position. Only the current validation stage runs; later precedence probes are not evaluated to collect more examples.
 
 Serena validates the evidence and counts each category before applying project rules. Check every site URI and collision URI (including any `relatedUri`), even when a collision has no range. If either location is excluded, withhold the whole record and count it once in its own category (`dropped_sites` or `dropped_collisions`). For excluded evidence, retain only its category and the reason for exclusion. Never build the heading or details from excluded records.
 
@@ -538,7 +540,7 @@ A stale result stops the transaction before any write. A synchronization failure
 
 Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in both `tests/fixtures/matlab-source-revision.json` and `tests/fixtures/matlab-navigation.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 192 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
+The gate requires all 200 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
 
 | Cases | Checks |
 | ---: | --- |
@@ -588,5 +590,13 @@ The gate requires all 192 cases to pass with zero skips. Each struct shape scena
 | 190 | Name collision reaches validator checks only when no literal or script blocker exists |
 | 191 | Isolated recursive/import fixture plans rename and blocks safe delete for identifier and import sites |
 | 192 | Metaclass reference plans rename and blocks safe delete with role `metaclass` |
+| 193 | Both visible `+freshName/` and `@freshName/` siblings produce one `resource_conflict` each in canonical order |
+| 194 | Ignored package sibling is counted once as hidden while visible `@freshName` is shown |
+| 195 | Both ignored siblings still refuse the rename with two hidden collisions and no paths or causes shown |
+| 196 | Occupied `freshName.m` carries both causes first, followed by `+freshName` and `@freshName` |
+| 197 | Ignored `freshName.m` counts as one hidden collision despite matching destination and sibling checks |
+| 198 | Class-folder move reports the inner class file and destination class folder with both causes plus the package shadowing |
+| 199 | Retry after an invalidated attempt discards attempt-1 filesystem collector state and reports each path once |
+| 200 | Case-only rename `foo` -> `Foo` plans declaration/call edits and the `foo.m` -> `Foo.m` move without applying it |
 
 Release or roll back the two builds together.

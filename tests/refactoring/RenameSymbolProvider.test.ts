@@ -139,7 +139,10 @@ interface RenameTestHarness {
     readonly probeHandler: { fn: (req: SymbolCollisionProbeRequest) => SymbolCollisionProbeResult }
     readonly mutationPlanManager: MutationPlanManager
     readonly workspaceIndexer: WorkspaceIndexer
-    readonly pathResolver: { resolvePathDetailed: (name: string) => Promise<PathResolutionResult> }
+    readonly pathResolver: {
+        resolvePathDetailed: (name: string) => Promise<PathResolutionResult>
+        invalidateCache: () => void
+    }
     readonly session: MutationPlanningSession
     readonly renameProvider: RenameSymbolProvider
     readonly addDiskFile: (relPath: string, rawContent: string, codeInfo: CodeInfo) => Promise<string>
@@ -273,22 +276,22 @@ async function createRenameHarness (): Promise<RenameTestHarness> {
         resolveNameToPathWithStatus: async (name: string) => {
             return resolveMap.get(name) ?? { status: 'not_found' as const }
         },
-        resolvePathDetailed: async (name: string) => {
+        resolvePathDetailed: async (name: string): Promise<PathResolutionResult> => {
             const hit = resolveMap.get(name)
             if (hit != null) {
                 return hit
             }
             if (externalMetaMap.has(name)) {
                 return {
-                    status: 'resolved' as const,
+                    status: 'resolved',
                     uri: `file:///matlab_toolbox/${name.replace(/\./g, '/')}.m`,
                     canonicalKey: `file:///matlab_toolbox/${name.replace(/\./g, '/')}.m`,
                     fsPath: `/matlab_toolbox/${name.replace(/\./g, '/')}.m`
                 }
             }
-            return { status: 'not_found' as const }
+            return { status: 'not_found' }
         }
-    } as unknown as PathResolver
+    }
 
     const externalMetadataProvider: ExternalClassMetadataProvider & { invalidateCache: () => void } = {
         getMetadata: async (className: string) => {
@@ -322,7 +325,7 @@ async function createRenameHarness (): Promise<RenameTestHarness> {
         workspaceIndexer,
         indexer,
         pathSynchronizer,
-        pathResolver,
+        pathResolver: pathResolver as unknown as PathResolver,
         externalMetadataProvider,
         renameEnvProvider
     })
@@ -333,7 +336,7 @@ async function createRenameHarness (): Promise<RenameTestHarness> {
         fileInfoIndex,
         {
             indexer,
-            pathResolver,
+            pathResolver: pathResolver as unknown as PathResolver,
             workspaceIndexer,
             pathSynchronizer,
             renameEnvProvider,
@@ -415,7 +418,8 @@ async function createRenameHarness (): Promise<RenameTestHarness> {
 
     const session = new MutationPlanningSession(
         {
-            matlabLifecycleManager, fileInfoIndex, indexer, documentIndexer, pathResolver,
+            matlabLifecycleManager, fileInfoIndex, indexer, documentIndexer,
+            pathResolver: pathResolver as unknown as PathResolver,
             workspaceIndexer, pathSynchronizer, externalMetadataProvider, renameEnvProvider
         },
         renameProvider,
@@ -1081,7 +1085,11 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
 
             const atShadow = await h.planRename(fnUri, [0, 14], 'OtherCls')
             assertRefused(atShadow, 'rejected')
-            assert.ok(atShadow.collisions.some(c => c.kind === 'filesystem_shadowing'))
+            assert.deepStrictEqual(atShadow.collisions, [{
+                kind: 'resource_conflict',
+                uri: toCanonicalFileUri(path.join(h.rootDir, '@OtherCls')),
+                causes: ['filesystem_shadowing']
+            }])
 
             // R2025a+ built-in `disp` (PathResolver returns not_found, MVM `which`/`exist('disp','builtin')` catches it!)
             h.probeHandler.fn = (req) => ({
@@ -1348,6 +1356,297 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
         }
     })
 
+    describe('v43 grouped resource conflicts', () => {
+        const addFooAndCaller = async (h: RenameTestHarness): Promise<{ fooUri: string, callerUri: string }> => {
+            const fooSrc = 'function foo()\nend\n'
+            const fooUri = await h.addDiskFile('foo.m', fooSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('foo', [0, 9, 0, 12], [0, 0, 1, 3])]
+                }
+            }))
+            const callerSrc = 'function caller()\n    foo();\nend\n'
+            const callerUri = await h.addDiskFile('caller.m', callerSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('caller', [0, 9, 0, 15], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'foo')]
+                    })]
+                }
+            }))
+            h.resolveMap.set('foo', { status: 'resolved', uri: fooUri, canonicalKey: canonicalFileKey(fooUri), fsPath: tryGetNormalizedFsPath(fooUri)! })
+            return { fooUri, callerUri }
+        }
+
+        const addCompetingFolders = async (h: RenameTestHarness): Promise<{ plusUri: string, atUri: string }> => {
+            const plusUri = await h.addRawDiskFile('+freshName/helper.m', 'function helper()\nend\n')
+            const atUri = await h.addRawDiskFile('@freshName/freshName.m', 'classdef freshName\nend\n')
+            return {
+                plusUri: toCanonicalFileUri(path.dirname(tryGetNormalizedFsPath(plusUri)!)),
+                atUri: toCanonicalFileUri(path.dirname(tryGetNormalizedFsPath(atUri)!))
+            }
+        }
+
+        it('reports both competing +freshName and @freshName folders in canonical order with filesystem_shadowing', async () => {
+            const h = await createRenameHarness()
+            try {
+                const { fooUri, callerUri } = await addFooAndCaller(h)
+                const { plusUri, atUri } = await addCompetingFolders(h)
+                const fooBefore = await fs.readFile(tryGetNormalizedFsPath(fooUri)!, 'utf8')
+                const callerBefore = await fs.readFile(tryGetNormalizedFsPath(callerUri)!, 'utf8')
+                await h.openDoc(fooUri)
+
+                const res = await h.planRename(fooUri, [0, 9], 'freshName')
+                assertRefused(res, 'rejected')
+                assert.strictEqual(res.reasonCode, 'rename_collision')
+                assert.strictEqual(res.scan, 'complete')
+                assert.deepStrictEqual(res.blockingSites, [])
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'resource_conflict', uri: plusUri, causes: ['filesystem_shadowing'] },
+                    { kind: 'resource_conflict', uri: atUri, causes: ['filesystem_shadowing'] }
+                ])
+
+                await assert.rejects(
+                    async () => await h.renameProvider.handleRenameRequest(
+                        { textDocument: { uri: fooUri }, position: Position.create(0, 9), newName: 'freshName' },
+                        h.documentManager
+                    ),
+                    (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InvalidRequest
+                )
+                assert.strictEqual(await fs.readFile(tryGetNormalizedFsPath(fooUri)!, 'utf8'), fooBefore)
+                assert.strictEqual(await fs.readFile(tryGetNormalizedFsPath(callerUri)!, 'utf8'), callerBefore)
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('merges destination_exists and filesystem_shadowing for a lone freshName.m using directory-entry spelling', async () => {
+            const h = await createRenameHarness()
+            try {
+                const { fooUri } = await addFooAndCaller(h)
+                const destName = process.platform === 'win32' ? 'FreshName.m' : 'freshName.m'
+                const destUri = await h.addRawDiskFile(destName, 'function freshName()\nend\n')
+                await h.openDoc(fooUri)
+
+                const res = await h.planRename(fooUri, [0, 9], 'freshName')
+                assertRefused(res, 'rejected')
+                assert.strictEqual(res.reasonCode, 'rename_collision')
+                assert.deepStrictEqual(res.collisions, [{
+                    kind: 'resource_conflict',
+                    uri: destUri,
+                    causes: ['destination_exists', 'filesystem_shadowing']
+                }])
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('places an occupied freshName.m with both causes before +freshName and @freshName', async () => {
+            const h = await createRenameHarness()
+            try {
+                const { fooUri } = await addFooAndCaller(h)
+                const fileUri = await h.addRawDiskFile('freshName.m', 'function freshName()\nend\n')
+                const { plusUri, atUri } = await addCompetingFolders(h)
+                await h.openDoc(fooUri)
+
+                const res = await h.planRename(fooUri, [0, 9], 'freshName')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'resource_conflict', uri: fileUri, causes: ['destination_exists', 'filesystem_shadowing'] },
+                    { kind: 'resource_conflict', uri: plusUri, causes: ['filesystem_shadowing'] },
+                    { kind: 'resource_conflict', uri: atUri, causes: ['filesystem_shadowing'] }
+                ])
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('groups inner class file, destination class folder, and package conflicts in move order for @Old -> freshName', async () => {
+            const h = await createRenameHarness()
+            try {
+                const oldFolder = path.join(h.rootDir, '@Old')
+                const oldSrc = 'classdef Old\nend\n'
+                const oldUri = await h.addDiskFile('@Old/Old.m', oldSrc, makeCodeInfo({
+                    hasClassInfo: true,
+                    classDefFolder: oldFolder,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'Old', range: [0, 9, 0, 12] },
+                            range: [0, 0, 1, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [],
+                            methodsBlocks: [],
+                            eventsBlocks: [],
+                            enumerationsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: []
+                        }
+                    }
+                }))
+                const innerConflictUri = await h.addRawDiskFile('@Old/freshName.m', 'function freshName(obj)\nend\n')
+                await h.addRawDiskFile('@freshName/freshName.m', 'classdef freshName\nend\n')
+                const { plusUri, atUri } = await addCompetingFolders(h)
+                h.resolveMap.set('Old', { status: 'resolved', uri: oldUri, canonicalKey: canonicalFileKey(oldUri), fsPath: tryGetNormalizedFsPath(oldUri)! })
+                await h.openDoc(oldUri)
+
+                const res = await h.planRename(oldUri, [0, 10], 'freshName')
+                assertRefused(res, 'rejected')
+                assert.strictEqual(res.reasonCode, 'rename_collision')
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'resource_conflict', uri: innerConflictUri, causes: ['destination_exists', 'filesystem_shadowing'] },
+                    { kind: 'resource_conflict', uri: atUri, causes: ['destination_exists', 'filesystem_shadowing'] },
+                    { kind: 'resource_conflict', uri: plusUri, causes: ['filesystem_shadowing'] }
+                ])
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('keeps an unrelated class_member_collision ahead of grouped resource conflicts', async () => {
+            const h = await createRenameHarness()
+            try {
+                const oldFolder = path.join(h.rootDir, '@Old')
+                const oldSrc = [
+                    'classdef Old',
+                    '    methods',
+                    '        function freshName(obj)',
+                    '        end',
+                    '    end',
+                    'end'
+                ].join('\n')
+                const oldUri = await h.addDiskFile('@Old/Old.m', oldSrc, makeCodeInfo({
+                    hasClassInfo: true,
+                    classDefFolder: oldFolder,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'Old', range: [0, 9, 0, 12] },
+                            range: [0, 0, 5, 3],
+                            isPublic: true,
+                            baseClasses: [],
+                            propertiesBlocks: [],
+                            methodsBlocks: [{ name: 'methods', range: [1, 4, 4, 7] }],
+                            eventsBlocks: [],
+                            enumerationsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('freshName', [2, 23, 2, 32], [2, 8, 3, 11], { inputArgs: ['obj'] })
+                            ]
+                        }
+                    }
+                }))
+                const { plusUri, atUri } = await addCompetingFolders(h)
+                h.resolveMap.set('Old', { status: 'resolved', uri: oldUri, canonicalKey: canonicalFileKey(oldUri), fsPath: tryGetNormalizedFsPath(oldUri)! })
+                await h.openDoc(oldUri)
+
+                const res = await h.planRename(oldUri, [0, 10], 'freshName')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'class_member_collision', uri: oldUri },
+                    { kind: 'resource_conflict', uri: atUri, causes: ['destination_exists', 'filesystem_shadowing'] },
+                    { kind: 'resource_conflict', uri: plusUri, causes: ['filesystem_shadowing'] }
+                ])
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('discards attempt-1 resource conflict collector state on retry without duplicating records', async () => {
+            const h = await createRenameHarness()
+            try {
+                const { fooUri } = await addFooAndCaller(h)
+                const { plusUri, atUri } = await addCompetingFolders(h)
+                const attemptOneOnlyPath = path.join(tryGetNormalizedFsPath(fooUri)!, '..', 'freshName.p')
+                await fs.writeFile(attemptOneOnlyPath, 'attempt one only')
+                await h.openDoc(fooUri)
+
+                let planCalls = 0
+                const origPlanRename = h.renameProvider.planRename.bind(h.renameProvider)
+                h.renameProvider.planRename = async (...args) => {
+                    const draft = await origPlanRename(...args)
+                    planCalls++
+                    if (planCalls === 1) {
+                        assert.ok('collisions' in draft && draft.collisions.length === 3)
+                        await fs.unlink(attemptOneOnlyPath)
+                        h.pathResolver.invalidateCache()
+                    }
+                    return draft
+                }
+
+                let attempts = 0
+                const source = buildCommittedSource(h.fileInfoIndex.getEntry(fooUri), canonicalFileKey(fooUri))
+                assert.ok(source != null)
+                const res = await h.session.plan({
+                    operation: 'rename',
+                    target: { kind: 'position', source, position: Position.create(0, 9) },
+                    newName: 'freshName'
+                }, h.documentManager, { onAttempt: () => { attempts++ } })
+                assert.strictEqual(attempts, 2, 'Resolver cache invalidation after attempt-1 validation must trigger a retry')
+                assert.strictEqual(planCalls, 2)
+                assertRefused(res, 'rejected')
+                assert.ok('collisions' in res)
+                assert.deepStrictEqual(res.collisions, [
+                    { kind: 'resource_conflict', uri: plusUri, causes: ['filesystem_shadowing'] },
+                    { kind: 'resource_conflict', uri: atUri, causes: ['filesystem_shadowing'] }
+                ])
+            } finally {
+                await h.cleanup()
+            }
+        })
+
+        it('plans a case-only foo -> Foo rename with declaration/call edits and the foo.m -> Foo.m move', async () => {
+            const h = await createRenameHarness()
+            try {
+                const { fooUri, callerUri } = await addFooAndCaller(h)
+                h.probeHandler.fn = (req) => ({
+                    candidate: req.candidate,
+                    contextDir: req.contextDir ?? '',
+                    entries: req.candidate === 'Foo' ? [`${tryGetNormalizedFsPath(fooUri)!}  % foo`] : [],
+                    isBuiltin: false,
+                    existCode: req.candidate === 'Foo' ? 2 : 0,
+                    hasLoadedSimulinkModel: false
+                })
+                await h.openDoc(fooUri)
+
+                const res = await h.planRename(fooUri, [0, 9], 'Foo')
+                assertPlanned(res)
+                const changes = res.workspaceEdit.documentChanges ?? []
+                const edits = changes.filter((c): c is TextDocumentEdit => 'textDocument' in c)
+                assert.deepStrictEqual(edits.map(e => [e.textDocument.uri, e.edits.map(edit => [edit.range, edit.newText])]), [
+                    [callerUri, [[Range.create(1, 4, 1, 7), 'Foo']]],
+                    [fooUri, [[Range.create(0, 9, 0, 12), 'Foo']]]
+                ])
+                const renames = changes.filter((c): c is RenameFile => 'kind' in c && c.kind === 'rename')
+                assert.deepStrictEqual(renames, [{
+                    kind: 'rename',
+                    oldUri: fooUri,
+                    newUri: toCanonicalFileUri(path.join(h.rootDir, 'Foo.m')),
+                    options: { overwrite: false, ignoreIfExists: false }
+                }])
+            } finally {
+                await h.cleanup()
+            }
+        })
+    })
+
     it('enforces exact MathWorks 10-step caller precedence: rejects captures (Steps 1-10) AND accepts legal Step 2 exact & Step 5 wildcard outranking lower tiers', async () => {
         const h = await createRenameHarness()
         try {
@@ -1523,7 +1822,8 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             const step7 = await h.planRename(rootFnUri, [0, 14], 'objMethod')
             assertRefused(step7, 'rejected')
             const methodCapture = step7.collisions.find(c => c.kind === 'step7_object_function_capture')
-            assert.strictEqual(methodCapture?.relatedUri, toCanonicalFileUri(methodPath))
+            assert.ok(methodCapture != null && 'relatedUri' in methodCapture)
+            assert.strictEqual(methodCapture.relatedUri, toCanonicalFileUri(methodPath))
 
             // Step 8 loaded Simulink model capture
             h.probeHandler.fn = (req) => ({

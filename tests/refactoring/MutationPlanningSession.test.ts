@@ -121,6 +121,102 @@ describe('Source-bound mutation planning', () => {
         })
     }
 
+    it('projects resource conflicts and ordinary collisions to exact v43 wire shapes without internal messages', async () => {
+        const fileInfoIndex = new FileInfoIndex()
+        const doc = TextDocument.create(uri, 'matlab', 0, text)
+        const documents = { all: () => [doc], get: () => doc } as unknown as TextDocuments<TextDocument>
+        commitNavigationFixtureSource(fileInfoIndex, {
+            uri, lifecycleState: 'open', openVersion: 0, rawSource: text, codeInfo: buildNavigationCodeInfo(text)
+        })
+        const range = { start: { line: 1, character: 4 }, end: { line: 1, character: 7 } }
+        const relatedUri = 'file:///workspace/other.m'
+        const deps = {
+            fileInfoIndex,
+            documentIndexer: {
+                ensureDocumentIndexIsUpdated: async () => true,
+                ensureAllOpenDocumentsIndexed: async () => true
+            },
+            matlabLifecycleManager: { isMatlabConnected: () => true },
+            pathResolver: { getCacheEpoch: () => 0 },
+            pathSynchronizer: { getPathEpoch: () => 0, ensurePathReady: async () => 0 },
+            renameEnvProvider: { getEnvironmentInfo: async () => ({ isR2019bOrLater: true }) },
+            workspaceIndexer: {
+                getState: () => ({
+                    state: 'complete' as const,
+                    epoch: 1,
+                    mutationEpoch: 1,
+                    eligibleFileKeys: new Set([canonicalFileKey(uri)]),
+                    failedFiles: [],
+                    skippedFiles: []
+                }),
+                getMutationEpoch: () => 1,
+                ensureWorkspaceIndexed: async () => ({
+                    state: 'complete' as const,
+                    epoch: 1,
+                    mutationEpoch: 1,
+                    eligibleFileKeys: new Set([canonicalFileKey(uri)]),
+                    failedFiles: [],
+                    skippedFiles: []
+                })
+            }
+        } as unknown as MutationDependencies
+        const fail = (): never => assert.fail('Refusal must not prepare or publish a plan')
+        const session = new MutationPlanningSession(deps, {
+            planRename: async () => ({
+                outcome: 'refused' as const,
+                code: 'rejected' as const,
+                reasonCode: 'rename_collision' as const,
+                reason: 'Internal diagnostic message',
+                failedFiles: [],
+                skippedFiles: [],
+                unresolvedCandidates: [],
+                blockingSites: [],
+                collisions: [
+                    {
+                        kind: 'resource_conflict' as const,
+                        uri: 'file:///workspace/freshName.m',
+                        causes: ['destination_exists' as const, 'filesystem_shadowing' as const],
+                        message: 'Internal resource conflict message'
+                    },
+                    {
+                        kind: 'shadows_bare_reference' as const,
+                        uri,
+                        range,
+                        relatedUri,
+                        message: 'Internal ordinary collision message'
+                    }
+                ]
+            })
+        }, { planSafeDelete: fail }, { preparePlan: fail, publishPlan: fail })
+
+        const sandbox = sinon.createSandbox()
+        try {
+            sandbox.stub(ClientConnection, 'getConnection').returns(getMockConnection())
+            sandbox.stub(ConfigurationManager, 'getConfiguration').resolves({ indexWorkspace: true } as Settings)
+            sandbox.stub(ClientCapabilitiesManager, 'hasWorkspaceEditDocumentChanges').returns(true)
+            sandbox.stub(ClientCapabilitiesManager, 'hasWorkspaceEditResourceOperation').returns(true)
+            const result = await session.plan(params, documents)
+            assertRefused(result, 'rejected')
+            assert.ok('collisions' in result)
+            assert.strictEqual(result.reasonCode, 'rename_collision')
+            assert.deepStrictEqual(result.collisions, [
+                {
+                    kind: 'resource_conflict',
+                    uri: 'file:///workspace/freshName.m',
+                    causes: ['destination_exists', 'filesystem_shadowing']
+                },
+                {
+                    kind: 'shadows_bare_reference',
+                    uri,
+                    range,
+                    relatedUri
+                }
+            ])
+        } finally {
+            sandbox.restore()
+        }
+    })
+
     for (const event of ['startup', 'restart']) {
         it('keeps the mutation retry for dependency changes during MATLAB ' + event, async () => {
             const fileInfoIndex = new FileInfoIndex()

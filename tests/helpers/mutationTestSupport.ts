@@ -56,12 +56,36 @@ export function assertRefused (
     }
     if (isRename) {
         assert.ok(Array.isArray(result.collisions))
-        const retiredKinds: Record<string, true> = { string_dispatch_reference: true, run_script_reference: true }
+        const retiredKinds: Record<string, true> = {
+            string_dispatch_reference: true,
+            run_script_reference: true,
+            destination_exists: true,
+            filesystem_shadowing: true
+        }
+        const resourceCauses: Record<string, true> = {
+            destination_exists: true,
+            filesystem_shadowing: true
+        }
         for (const collision of result.collisions) {
-            assert.strictEqual(collision.kind in retiredKinds, false)
-            const keys = ['kind', 'uri', ...('range' in collision ? ['range'] : []), ...('relatedUri' in collision ? ['relatedUri'] : [])]
-            assert.deepStrictEqual(Object.keys(collision).sort(), keys.sort())
+            assert.strictEqual(collision.kind in retiredKinds, false, 'Unexpected retired collision kind')
             assert.strictEqual('expression' in collision, false)
+            assert.strictEqual('message' in collision, false)
+            assert.strictEqual(typeof collision.uri, 'string')
+            if (collision.kind === 'resource_conflict') {
+                assert.deepStrictEqual(Object.keys(collision).sort(), ['causes', 'kind', 'uri'])
+                assert.ok('causes' in collision && Array.isArray(collision.causes))
+                const causes: readonly unknown[] = collision.causes
+                assert.ok(causes.length > 0 && causes.length <= 2)
+                assert.ok(causes.every(cause => typeof cause === 'string' && cause in resourceCauses))
+                assert.strictEqual(new Set(causes).size, causes.length)
+                if (causes.length === 2) {
+                    assert.deepStrictEqual(causes, ['destination_exists', 'filesystem_shadowing'])
+                }
+            } else {
+                assert.strictEqual('causes' in collision, false)
+                const keys = ['kind', 'uri', ...('range' in collision ? ['range'] : []), ...('relatedUri' in collision ? ['relatedUri'] : [])]
+                assert.deepStrictEqual(Object.keys(collision).sort(), keys.sort())
+            }
         }
     }
 }

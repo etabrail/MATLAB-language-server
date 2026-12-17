@@ -47,8 +47,6 @@ export type RenameCollisionKind =
     | 'builtin_shadowing'
     | 'class_member_collision'
     | 'constructor_name_collision'
-    | 'destination_exists'
-    | 'filesystem_shadowing'
     | 'import_collision'
     | 'local_function_collision'
     | 'local_scope_collision'
@@ -77,13 +75,24 @@ export type RenameCollisionKind =
     | 'step10_builtin_capture'
     | 'step10_path_capture'
 
-export interface RenameCollisionInfo {
+export type RenameResourceConflictCause = 'destination_exists' | 'filesystem_shadowing'
+
+export interface RenameFindingCollisionInfo {
+    readonly kind: RenameCollisionKind
     readonly uri: string
     readonly range?: Range
-    readonly kind: RenameCollisionKind
     readonly relatedUri?: string
     readonly message: string
 }
+
+export interface RenameResourceConflictInfo {
+    readonly kind: 'resource_conflict'
+    readonly uri: string
+    readonly causes: readonly RenameResourceConflictCause[]
+    readonly message: string
+}
+
+export type RenameCollisionInfo = RenameFindingCollisionInfo | RenameResourceConflictInfo
 
 export interface PlannedResourceRename {
     readonly oldUri: string
@@ -371,7 +380,9 @@ function parseWhichEntry (raw: string): {
     }
 }
 
-type CollisionLocation = Pick<RenameCollisionInfo, 'relatedUri'>
+interface CollisionLocation {
+    readonly relatedUri?: string
+}
 
 function probeLocation (entry: ReturnType<typeof parseWhichEntry>): CollisionLocation {
     if (entry.isBuiltin || entry.fsPath == null || !path.isAbsolute(entry.fsPath)) {
@@ -392,45 +403,153 @@ function isSamePathOrDescendant (candidatePath: string, rootPath: string): boole
     return cCmp.startsWith(prefix)
 }
 
-async function checkDirHasShadowingEntry (
+function matchesFsName (actual: string, expected: string): boolean {
+    return process.platform === 'win32' ? actual.toLowerCase() === expected.toLowerCase() : actual === expected
+}
+
+/**
+ * Groups destination and sibling filesystem conflicts by canonical path across one validation
+ * attempt. Keeps move order, places an occupied destination first within its move, and orders
+ * remaining sibling matches by canonical UTF-16 key. Internal messages keep the first diagnostic.
+ */
+interface ResourceConflictFinding {
+    readonly uri: string
+    readonly cause: RenameResourceConflictCause
+    readonly message: string
+}
+
+interface MutableResourceConflict {
+    uri: string
+    hasDestination: boolean
+    hasShadowing: boolean
+    message: string
+}
+
+class ResourceConflictCollector {
+    private readonly order: string[] = []
+    private readonly byKey = new Map<string, MutableResourceConflict>()
+    private firstMessage: string | null = null
+
+    getFirstMessage (): string | null {
+        return this.firstMessage
+    }
+
+    recordMove (dest: ResourceConflictFinding | null, siblings: readonly ResourceConflictFinding[]): void {
+        if (this.firstMessage == null) {
+            this.firstMessage = dest?.message ?? siblings[0]?.message ?? null
+        }
+        const sortedSiblings = [...siblings].sort((a, b) => {
+            const ka = canonicalFileKey(a.uri)
+            const kb = canonicalFileKey(b.uri)
+            return ka < kb ? -1 : ka > kb ? 1 : 0
+        })
+        const moveEntries: MutableResourceConflict[] = []
+        const byMoveKey = new Map<string, MutableResourceConflict>()
+        for (const finding of dest != null ? [dest, ...sortedSiblings] : sortedSiblings) {
+            const key = canonicalFileKey(finding.uri)
+            const isShadowing = finding.cause === 'filesystem_shadowing'
+            let entry = byMoveKey.get(key)
+            if (entry == null) {
+                entry = {
+                    uri: finding.uri,
+                    hasDestination: !isShadowing,
+                    hasShadowing: isShadowing,
+                    message: finding.message
+                }
+                byMoveKey.set(key, entry)
+                moveEntries.push(entry)
+            } else {
+                // Prefer the directory-entry spelling when destination and sibling checks match.
+                if (isShadowing) {
+                    entry.uri = finding.uri
+                }
+                entry.hasDestination = entry.hasDestination || !isShadowing
+                entry.hasShadowing = entry.hasShadowing || isShadowing
+            }
+        }
+        for (const entry of moveEntries) {
+            const key = canonicalFileKey(entry.uri)
+            const existing = this.byKey.get(key)
+            if (existing == null) {
+                this.byKey.set(key, { ...entry })
+                this.order.push(key)
+                continue
+            }
+            if (entry.hasShadowing) {
+                existing.uri = entry.uri
+            }
+            existing.hasDestination = existing.hasDestination || entry.hasDestination
+            existing.hasShadowing = existing.hasShadowing || entry.hasShadowing
+        }
+    }
+
+    drain (): RenameResourceConflictInfo[] {
+        const drained: RenameResourceConflictInfo[] = []
+        for (const key of this.order) {
+            const entry = this.byKey.get(key)
+            if (entry != null) {
+                const causes: RenameResourceConflictCause[] = []
+                if (entry.hasDestination) {
+                    causes.push('destination_exists')
+                }
+                if (entry.hasShadowing) {
+                    causes.push('filesystem_shadowing')
+                }
+                drained.push({ kind: 'resource_conflict', uri: entry.uri, causes, message: entry.message })
+            }
+        }
+        return drained
+    }
+}
+
+interface ShadowingEntryOptions {
+    readonly checkAtClass: boolean
+    readonly checkPlusPkg: boolean
+    readonly excludeExactBase?: string
+}
+
+async function collectShadowingEntries (
     dirPath: string,
     targetName: string,
-    options: {
-        readonly checkAtClass: boolean
-        readonly checkPlusPkg: boolean
-        readonly excludeExactBase?: string
-    }
-): Promise<string | null> {
+    options: ShadowingEntryOptions
+): Promise<string[]> {
     let entries: string[]
     try {
         entries = await fs.readdir(dirPath)
     } catch {
-        return null
+        return []
     }
-    const matchName = (actual: string, expected: string): boolean =>
-        process.platform === 'win32' ? actual.toLowerCase() === expected.toLowerCase() : actual === expected
-    const isExcluded = (entryName: string): boolean =>
-        options.excludeExactBase != null && matchName(entryName, options.excludeExactBase)
-
+    const matches: string[] = []
     for (const entryName of entries) {
-        if (isExcluded(entryName)) {
+        if (options.excludeExactBase != null && matchesFsName(entryName, options.excludeExactBase)) {
             continue
         }
-        if (options.checkAtClass && matchName(entryName, `@${targetName}`)) {
-            return path.join(dirPath, entryName)
+        if (options.checkAtClass && matchesFsName(entryName, `@${targetName}`)) {
+            matches.push(path.join(dirPath, entryName))
+            continue
         }
-        if (options.checkPlusPkg && matchName(entryName, `+${targetName}`)) {
-            return path.join(dirPath, entryName)
+        if (options.checkPlusPkg && matchesFsName(entryName, `+${targetName}`)) {
+            matches.push(path.join(dirPath, entryName))
+            continue
         }
         const extMatch = SHADOWING_FILE_EXT_RE.exec(entryName)
         if (extMatch != null) {
             const stem = entryName.slice(0, entryName.length - extMatch[0].length)
-            if (matchName(stem, targetName)) {
-                return path.join(dirPath, entryName)
+            if (matchesFsName(stem, targetName)) {
+                matches.push(path.join(dirPath, entryName))
             }
         }
     }
-    return null
+    return matches
+}
+
+async function checkDirHasShadowingEntry (
+    dirPath: string,
+    targetName: string,
+    options: ShadowingEntryOptions
+): Promise<string | null> {
+    const matches = await collectShadowingEntries(dirPath, targetName, options)
+    return matches[0] ?? null
 }
 
 function collectOwnScopeBoundVariables (
@@ -1083,6 +1202,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
     }
 
     // 4. Filesystem & sibling mutual-shadowing collision checks for planned file/folder renames
+    const resourceConflicts = new ResourceConflictCollector()
     for (const rOp of plannedRenames) {
         let oldLstat
         try {
@@ -1117,6 +1237,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             }
         }
 
+        let destConflict: ResourceConflictFinding | null = null
         if (destLstat != null) {
             const isSamePhysicalEntity =
                 isCaseOnly &&
@@ -1125,11 +1246,11 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 destLstat.ino === oldLstat.ino &&
                 (oldLstat.isDirectory() || oldLstat.nlink <= 1)
             if (!isSamePhysicalEntity) {
-                collisions.push({
+                destConflict = {
                     uri: rOp.newUri,
-                    kind: 'destination_exists',
+                    cause: 'destination_exists',
                     message: `Rename destination "${path.basename(rOp.newFsPath)}" already exists on disk.`
-                })
+                }
             }
         }
 
@@ -1138,42 +1259,28 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         const oldBase = path.basename(rOp.oldFsPath)
         const isRootOrPkgSymbol = target.kind === 'public_function' || target.kind === 'class'
         const isInnerClassdefFile = target.kind === 'class' && !rOp.isDir && path.basename(parentDir).startsWith('@')
-        if (!isInnerClassdefFile) {
-            const shadowPath = await checkDirHasShadowingEntry(parentDir, newName, {
-                checkAtClass: isRootOrPkgSymbol,
-                checkPlusPkg: isRootOrPkgSymbol,
-                excludeExactBase: oldBase
-            })
-            if (shadowPath != null) {
-                collisions.push({
-                    uri: toCanonicalFileUri(shadowPath),
-                    kind: 'filesystem_shadowing',
-                    message: `Rename destination "${newName}" conflicts with existing sibling "${path.basename(shadowPath)}" in "${parentDir}".`
-                })
-            }
-        } else {
-            // Inside `@OldClass/`, check no existing `@OldClass/newName.*` collides with renamed classdef file
-            const shadowPath = await checkDirHasShadowingEntry(parentDir, newName, {
-                checkAtClass: false,
-                checkPlusPkg: false,
-                excludeExactBase: oldBase
-            })
-            if (shadowPath != null) {
-                collisions.push({
-                    uri: toCanonicalFileUri(shadowPath),
-                    kind: 'filesystem_shadowing',
-                    message: `Renamed classdef file "${newName}.m" conflicts with existing sibling "${path.basename(shadowPath)}" inside "${path.basename(parentDir)}".`
-                })
-            }
-        }
+        const shadowPaths = await collectShadowingEntries(parentDir, newName, {
+            checkAtClass: !isInnerClassdefFile && isRootOrPkgSymbol,
+            checkPlusPkg: !isInnerClassdefFile && isRootOrPkgSymbol,
+            excludeExactBase: oldBase
+        })
+        const siblingConflicts = shadowPaths.map(shadowPath => ({
+            uri: toCanonicalFileUri(shadowPath),
+            cause: 'filesystem_shadowing' as const,
+            message: isInnerClassdefFile
+                ? `Renamed classdef file "${newName}.m" conflicts with existing sibling "${path.basename(shadowPath)}" inside "${path.basename(parentDir)}".`
+                : `Rename destination "${newName}" conflicts with existing sibling "${path.basename(shadowPath)}" in "${parentDir}".`
+        }))
+        resourceConflicts.recordMove(destConflict, siblingConflicts)
     }
 
-    if (collisions.length > 0) {
+    const groupedResources = resourceConflicts.drain()
+    if (collisions.length > 0 || groupedResources.length > 0) {
         return {
             ok: false,
             status: 'rejected',
-            reason: collisions[0].message,
-            collisions
+            reason: collisions[0]?.message ?? resourceConflicts.getFirstMessage() ?? groupedResources[0].message,
+            collisions: [...collisions, ...groupedResources]
         }
     }
 
