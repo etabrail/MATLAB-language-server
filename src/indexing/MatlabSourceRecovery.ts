@@ -3481,6 +3481,8 @@ export function parsePersistentDeclarations (
 // 6. Global Variable Declaration Recovery Parser
 // ============================================================================
 
+const globalDeclarationsCache = new WeakMap<SourceIndex, WeakMap<MatlabGlobalScopeInfo | MatlabFunctionScopeInfo, ReadonlyMap<string, readonly Range[]>>>()
+
 /**
  * Recovers all `global g1 g2 ...` declarations owned directly by `scope`
  * (excluding nested/local function scopes, classdef blocks, comments, block comments,
@@ -3493,6 +3495,16 @@ export function parseGlobalDeclarations (
     sourceIndex: SourceIndex,
     scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo
 ): ReadonlyMap<string, readonly Range[]> {
+    let sourceCache = globalDeclarationsCache.get(sourceIndex)
+    if (sourceCache == null) {
+        sourceCache = new WeakMap<MatlabGlobalScopeInfo | MatlabFunctionScopeInfo, ReadonlyMap<string, readonly Range[]>>()
+        globalDeclarationsCache.set(sourceIndex, sourceCache)
+    }
+    const cached = sourceCache.get(scope)
+    if (cached != null) {
+        return cached
+    }
+
     const text = sourceIndex.text
     const scopeStart = scope instanceof MatlabFunctionScopeInfo
         ? sourceIndex.positionToOffset(scope.range.start)
@@ -3619,5 +3631,6 @@ export function parseGlobalDeclarations (
         i += 1
     }
 
+    sourceCache.set(scope, declarations)
     return declarations
 }
