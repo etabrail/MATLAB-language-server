@@ -55,14 +55,16 @@ import {
     ActiveImportsSnapshot,
     classifyMethodStrictlyPrivateStatus,
     classifyPropertyAttributes,
+    collectOwnedScopes,
     EMPTY_SCOPE_IMPORT_TABLE,
     findAnonymousLambdaParamAtPosition,
+    findEnclosingScopeContext,
     getBlockCommentMarkerOnLine,
     parsePersistentDeclarations,
-    parseScopeImports,
     recoverClassRefMember,
     recoverDottedChainAt,
     ScopeImportTable,
+    ScopedVisitContext,
     skipBlockCommentFromLineStart,
     skipHorizontalWhitespaceAndContinuations,
     SourceIndex,
@@ -310,14 +312,6 @@ interface ExternalUsageProbe {
 
 type LocalTargetInspection = TargetDescriptor | ExternalUsageProbe
 
-interface ScopedVisitContext {
-    readonly scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo
-    readonly scopeKey: string
-    readonly importTable: ScopeImportTable
-    readonly parentFunctionScopes: readonly MatlabFunctionScopeInfo[]
-    readonly parentImportTables: readonly ScopeImportTable[]
-}
-
 interface PreparedFile {
     readonly key: string
     readonly uri: string
@@ -425,112 +419,6 @@ function filterDeclarationsIfExcluded (
     }
     const excluded = new Set(declarations.map(referenceLocationKey))
     return deduped.filter(loc => !excluded.has(referenceLocationKey(loc)))
-}
-
-/**
- * Enumerates EVERY scope belonging strictly to `codeInfo.uri` (never double-visiting
- * supplementary `@Class` method files owned by other URIs) along with each scope's
- * parsed `ScopeImportTable`.
- */
-function collectOwnedScopes (
-    codeInfo: MatlabCodeInfo,
-    sourceIndex: SourceIndex | null,
-    inheritNestedImports: boolean = true
-): ScopedVisitContext[] {
-    const contexts: ScopedVisitContext[] = []
-    const fileKey = canonicalFileKey(codeInfo.uri)
-
-    const globalImports = sourceIndex != null
-        ? parseScopeImports(sourceIndex, codeInfo.globalScopeInfo, codeInfo.conditionalBlocks, undefined, codeInfo.uri, inheritNestedImports)
-        : EMPTY_SCOPE_IMPORT_TABLE
-
-    contexts.push({
-        scope: codeInfo.globalScopeInfo,
-        scopeKey: 'global',
-        importTable: globalImports,
-        parentFunctionScopes: [],
-        parentImportTables: []
-    })
-
-    const visitFunctionScope = (
-        fnScope: MatlabFunctionScopeInfo,
-        scopeKey: string,
-        parentFunctionScopes: readonly MatlabFunctionScopeInfo[],
-        parentImportTables: readonly ScopeImportTable[],
-        parentImports?: ScopeImportTable
-    ): void => {
-        if (canonicalFileKey(getScopeUri(fnScope)) !== fileKey) {
-            return
-        }
-        const imports = sourceIndex != null
-            ? parseScopeImports(sourceIndex, fnScope, codeInfo.conditionalBlocks, parentImports, codeInfo.uri, inheritNestedImports)
-            : EMPTY_SCOPE_IMPORT_TABLE
-
-        contexts.push({
-            scope: fnScope,
-            scopeKey,
-            importTable: imports,
-            parentFunctionScopes,
-            parentImportTables
-        })
-
-        const nextParents = [...parentFunctionScopes, fnScope]
-        // Under pre-R2019b (`inheritNestedImports === false`), nested functions do NOT inherit enclosing imports.
-        const nextParentImports = [...parentImportTables, inheritNestedImports ? imports : EMPTY_SCOPE_IMPORT_TABLE]
-        for (const [nestedName, nestedInfo] of fnScope.functionScopes.entries()) {
-            if (nestedInfo.functionScopeInfo != null) {
-                visitFunctionScope(
-                    nestedInfo.functionScopeInfo,
-                    `${scopeKey}>${nestedName}`,
-                    nextParents,
-                    nextParentImports,
-                    inheritNestedImports ? imports : undefined
-                )
-            }
-        }
-    }
-
-    const classdefInfo = codeInfo.globalScopeInfo.classScope?.classdefInfo
-    if (classdefInfo != null && codeInfo.globalScopeInfo.classScope != null) {
-        for (const [methodName, methodInfo] of codeInfo.globalScopeInfo.classScope.functionScopes.entries()) {
-            const methodScope = methodInfo.functionScopeInfo
-            if (methodScope != null && methodScope.parentScope === classdefInfo) {
-                // Class methods are independent scopes (do NOT inherit global imports)
-                visitFunctionScope(methodScope, `method:${methodName}`, [], [])
-            }
-        }
-    }
-
-    for (const [fnName, fnInfo] of codeInfo.globalScopeInfo.functionScopes.entries()) {
-        if (fnInfo.functionScopeInfo != null) {
-            // Primary & sibling local functions are independent scopes
-            visitFunctionScope(fnInfo.functionScopeInfo, `fn:${fnName}`, [], [])
-        }
-    }
-
-    return contexts
-}
-
-function findEnclosingScopeContext (
-    contexts: readonly ScopedVisitContext[],
-    position: Position
-): ScopedVisitContext {
-    let best = contexts[0]
-    let bestSpan = Number.POSITIVE_INFINITY
-
-    for (const ctx of contexts) {
-        if (ctx.scope instanceof MatlabFunctionScopeInfo) {
-            if (isPositionWithinRange(position, ctx.scope.range)) {
-                const span = (ctx.scope.range.end.line - ctx.scope.range.start.line) * 100000 +
-                    (ctx.scope.range.end.character - ctx.scope.range.start.character)
-                if (span < bestSpan) {
-                    bestSpan = span
-                    best = ctx
-                }
-            }
-        }
-    }
-    return best
 }
 
 // ============================================================================

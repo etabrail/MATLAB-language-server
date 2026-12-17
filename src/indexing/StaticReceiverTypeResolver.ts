@@ -27,7 +27,7 @@ import {
     ActiveImportsSnapshot,
     parsePersistentDeclarations,
     readDottedIdentifierAt,
-    ScopeImportTable,
+    ScopedVisitContext,
     skipBalancedDelimited,
     skipHorizontalWhitespaceAndContinuations,
     SourceIndex
@@ -67,14 +67,6 @@ export type StaticReceiverCandidateInfo =
         readonly kind: 'label'
         readonly label: string
     }
-
-export interface StaticReceiverScopeContext {
-    readonly scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo
-    readonly scopeKey: string
-    readonly importTable: ScopeImportTable
-    readonly parentFunctionScopes: readonly MatlabFunctionScopeInfo[]
-    readonly parentImportTables: readonly ScopeImportTable[]
-}
 
 export type ResolvedClassHandle =
     | {
@@ -256,7 +248,7 @@ export function hasScopeDynamicTaint (scope: MatlabGlobalScopeInfo | MatlabFunct
 
 export function getOwnOrInheritedVariableScope (
     varName: string,
-    ctx: StaticReceiverScopeContext,
+    ctx: ScopedVisitContext,
     sourceIndex: SourceIndex | null
 ): MatlabGlobalScopeInfo | MatlabFunctionScopeInfo {
     if (ctx.scope instanceof MatlabGlobalScopeInfo) {
@@ -654,11 +646,11 @@ export async function resolveClassByName (
  */
 export async function resolveStaticReceiverClass (
     varName: string,
-    ctx: StaticReceiverScopeContext,
+    ctx: ScopedVisitContext,
     codeInfo: MatlabCodeInfo,
     canonicalUri: string,
     sourceIndex: SourceIndex | null,
-    ownedScopes: readonly StaticReceiverScopeContext[],
+    ownedScopes: readonly ScopedVisitContext[],
     deps: ClassNameResolutionDeps
 ): Promise<ResolvedClassHandle> {
     const ownerScope = getOwnOrInheritedVariableScope(varName, ctx, sourceIndex)

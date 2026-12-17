@@ -11,6 +11,7 @@ import {
     FunctionParentScope,
     MatlabClassdefInfo,
     MatlabClassInfo,
+    MatlabCodeInfo,
     MatlabFunctionInfo,
     MatlabFunctionScopeInfo,
     MatlabGlobalScopeInfo,
@@ -1937,6 +1938,115 @@ function getScopeUriFromScope (scope: FunctionParentScope): string {
         cur = cur.parentScope
     }
     return cur.codeInfo.uri
+}
+
+export interface ScopedVisitContext {
+    readonly scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo
+    readonly scopeKey: string
+    readonly importTable: ScopeImportTable
+    readonly parentFunctionScopes: readonly MatlabFunctionScopeInfo[]
+    readonly parentImportTables: readonly ScopeImportTable[]
+}
+
+/**
+ * Enumerates scopes owned by `codeInfo.uri` with their effective import tables.
+ */
+export function collectOwnedScopes (
+    codeInfo: MatlabCodeInfo,
+    sourceIndex: SourceIndex | null,
+    inheritNestedImports: boolean = true
+): ScopedVisitContext[] {
+    const contexts: ScopedVisitContext[] = []
+    const fileKey = canonicalFileKey(codeInfo.uri)
+
+    const globalImports = sourceIndex != null
+        ? parseScopeImports(sourceIndex, codeInfo.globalScopeInfo, codeInfo.conditionalBlocks, undefined, codeInfo.uri, inheritNestedImports)
+        : EMPTY_SCOPE_IMPORT_TABLE
+
+    contexts.push({
+        scope: codeInfo.globalScopeInfo,
+        scopeKey: 'global',
+        importTable: globalImports,
+        parentFunctionScopes: [],
+        parentImportTables: []
+    })
+
+    const visitFunctionScope = (
+        fnScope: MatlabFunctionScopeInfo,
+        scopeKey: string,
+        parentFunctionScopes: readonly MatlabFunctionScopeInfo[],
+        parentImportTables: readonly ScopeImportTable[],
+        parentImports?: ScopeImportTable
+    ): void => {
+        if (canonicalFileKey(getScopeUriFromScope(fnScope)) !== fileKey) {
+            return
+        }
+        const imports = sourceIndex != null
+            ? parseScopeImports(sourceIndex, fnScope, codeInfo.conditionalBlocks, parentImports, codeInfo.uri, inheritNestedImports)
+            : EMPTY_SCOPE_IMPORT_TABLE
+
+        contexts.push({
+            scope: fnScope,
+            scopeKey,
+            importTable: imports,
+            parentFunctionScopes,
+            parentImportTables
+        })
+
+        const nextParents = [...parentFunctionScopes, fnScope]
+        const nextParentImports = [...parentImportTables, inheritNestedImports ? imports : EMPTY_SCOPE_IMPORT_TABLE]
+        for (const [nestedName, nestedInfo] of fnScope.functionScopes.entries()) {
+            if (nestedInfo.functionScopeInfo != null) {
+                visitFunctionScope(
+                    nestedInfo.functionScopeInfo,
+                    `${scopeKey}>${nestedName}`,
+                    nextParents,
+                    nextParentImports,
+                    inheritNestedImports ? imports : undefined
+                )
+            }
+        }
+    }
+
+    const classdefInfo = codeInfo.globalScopeInfo.classScope?.classdefInfo
+    if (classdefInfo != null && codeInfo.globalScopeInfo.classScope != null) {
+        for (const [methodName, methodInfo] of codeInfo.globalScopeInfo.classScope.functionScopes.entries()) {
+            const methodScope = methodInfo.functionScopeInfo
+            if (methodScope != null && methodScope.parentScope === classdefInfo) {
+                visitFunctionScope(methodScope, `method:${methodName}`, [], [])
+            }
+        }
+    }
+
+    for (const [fnName, fnInfo] of codeInfo.globalScopeInfo.functionScopes.entries()) {
+        if (fnInfo.functionScopeInfo != null) {
+            visitFunctionScope(fnInfo.functionScopeInfo, `fn:${fnName}`, [], [])
+        }
+    }
+
+    return contexts
+}
+
+export function findEnclosingScopeContext (
+    contexts: readonly ScopedVisitContext[],
+    position: Position
+): ScopedVisitContext {
+    let best = contexts[0]
+    let bestSpan = Number.POSITIVE_INFINITY
+
+    for (const ctx of contexts) {
+        if (ctx.scope instanceof MatlabFunctionScopeInfo) {
+            if (isPositionWithinRange(position, ctx.scope.range)) {
+                const span = (ctx.scope.range.end.line - ctx.scope.range.start.line) * 100000 +
+                    (ctx.scope.range.end.character - ctx.scope.range.start.character)
+                if (span < bestSpan) {
+                    bestSpan = span
+                    best = ctx
+                }
+            }
+        }
+    }
+    return best
 }
 
 export function parseScopeImports (

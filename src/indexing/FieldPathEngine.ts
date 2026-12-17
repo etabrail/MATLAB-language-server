@@ -24,9 +24,9 @@ import {
 } from './FieldPathExtractor'
 import {
     ClassNameResolutionDeps,
-    resolveStaticReceiverClass,
-    StaticReceiverScopeContext
+    resolveStaticReceiverClass
 } from './StaticReceiverTypeResolver'
+import { ScopedVisitContext } from './MatlabSourceRecovery'
 import {
     canonicalFileKey,
     toCanonicalFileUri,
@@ -1795,7 +1795,7 @@ async function checkNonStructClassReceiver (
     if (rootVarName === '<struct>' || rootVarName === '<expr>') {
         return null
     }
-    const ownedScopeContexts: StaticReceiverScopeContext[] = targetIR.scopes.map(s => ({
+    const ownedScopeContexts: ScopedVisitContext[] = targetIR.scopes.map(s => ({
         scope: s.scope,
         scopeKey: s.scopeKey,
         importTable: s.importTable,
