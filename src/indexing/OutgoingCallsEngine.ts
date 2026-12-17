@@ -31,6 +31,7 @@ import {
     parseArgumentsBlockTypes
 } from './DynamicDispatchAnalyzer'
 import {
+    comparePositions,
     encodeDefinitionCandidates,
     materializeExactSymbolEntityForLocation
 } from './MatlabDefinitionResolver'
@@ -128,13 +129,6 @@ const DYNAMIC_DISPATCH_FUNCTIONS = new Set([
 const STRUCT_PROVENANCE_FUNCTIONS = new Set([
     'isstruct', 'isfield', 'rmfield', 'setfield', 'getfield', 'fieldnames', 'orderfields'
 ])
-
-function comparePositions (a: Position, b: Position): number {
-    if (a.line !== b.line) {
-        return a.line - b.line
-    }
-    return a.character - b.character
-}
 
 function isRangeWithinRange (inner: Range, outer: Range): boolean {
     return comparePositions(inner.start, outer.start) >= 0 && comparePositions(inner.end, outer.end) <= 0
