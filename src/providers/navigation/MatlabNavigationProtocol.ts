@@ -147,35 +147,42 @@ export interface CallEdge {
 export interface ResolvedCallSite {
     readonly range: Range
     readonly expression: string
-    readonly kind: 'resolved'
     readonly edges: readonly CallEdge[]
 }
 
-interface UnresolvedCallSiteBase {
+export interface UnresolvedCallSite {
     readonly range: Range
     readonly expression: string
-    readonly kind: 'unresolved'
-    readonly candidates: readonly DefinitionCandidateV6[]
+    readonly issueId: number
 }
 
-export type UnresolvedCallSite = UnresolvedCallSiteBase & (
+export type CallSite = ResolvedCallSite | UnresolvedCallSite
+
+export type OutgoingIssue =
     | {
         readonly issue: 'ambiguous'
         readonly ambiguityCodes: readonly AmbiguityCode[]
-        readonly reason?: never
+        readonly candidates: readonly DefinitionCandidateV6[]
     }
     | {
         readonly issue: Exclude<OutgoingCallUnresolvedKind, 'ambiguous'>
         readonly reason: string
-        readonly ambiguityCodes?: never
+        readonly candidates: readonly DefinitionCandidateV6[]
     }
-)
-
-export type CallSite = ResolvedCallSite | UnresolvedCallSite
 
 export type ObservedCallSite =
-    | (Omit<ResolvedCallSite, 'edges'> & { readonly edges: readonly ProvenCallEdge[] })
-    | (UnresolvedCallSite & { readonly provenEdges?: readonly ProvenCallEdge[] })
+    | {
+        readonly range: Range
+        readonly expression: string
+        readonly kind: 'resolved'
+        readonly edges: readonly ProvenCallEdge[]
+    }
+    | ({
+        readonly range: Range
+        readonly expression: string
+        readonly kind: 'unresolved'
+        readonly provenEdges?: readonly ProvenCallEdge[]
+    } & OutgoingIssue)
 
 export interface AnalyzedCalls {
     readonly outcome: 'analyzed'
@@ -183,6 +190,7 @@ export interface AnalyzedCalls {
     readonly callerKind: OutgoingCallerKind
     readonly prototypeId?: string
     readonly callees: readonly OutgoingCallee[]
+    readonly issues: readonly OutgoingIssue[]
     readonly sites: readonly CallSite[]
     readonly files: readonly NavigationFile[]
 }

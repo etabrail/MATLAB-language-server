@@ -720,6 +720,7 @@ describe('NavigationSupportProvider', () => {
             assert.ok(res.outcome === 'analyzed')
             assert.strictEqual(res.callerKind, 'script')
             assert.deepStrictEqual(res.callees, [])
+            assert.deepStrictEqual(res.issues, [])
             assert.deepStrictEqual(res.sites, [])
         })
     })

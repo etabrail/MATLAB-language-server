@@ -59,10 +59,6 @@ import {
 import * as FileNameUtils from '../utils/FileNameUtils'
 import { isPositionWithinRange } from '../utils/PositionUtils'
 
-import {
-    AmbiguityCode,
-    normalizeAmbiguityCodes
-} from '../providers/navigation/MatlabNavigationProtocol'
 import type {
     AnalyzedCalls,
     DefinitionCandidateV6,
@@ -71,6 +67,7 @@ import type {
     OutgoingCallerKind,
     OutgoingCallTargetKind,
     OutgoingCallUnresolvedKind,
+    OutgoingIssue,
     OutgoingResult,
     ProvenCallEdge
 } from '../providers/navigation/MatlabNavigationProtocol'
@@ -1288,36 +1285,14 @@ export async function analyzeOutgoingCalls (
     const recordUnresolvedSite = (
         range: Range,
         expression: string,
-        issue: OutgoingCallUnresolvedKind,
-        detail: string | readonly AmbiguityCode[],
-        candidates: readonly DefinitionCandidateV6[] = [],
+        issue: OutgoingIssue,
         provenEdges: readonly ProvenCallEdge[] = []
     ): void => {
-        if (issue === 'ambiguous') {
-            if (typeof detail === 'string') {
-                throw new Error('Ambiguous outgoing call requires structured ambiguity codes.')
-            }
-            sitesCollector.record({
-                range,
-                expression,
-                kind: 'unresolved',
-                issue,
-                ambiguityCodes: normalizeAmbiguityCodes(detail),
-                candidates,
-                ...(provenEdges.length > 0 ? { provenEdges } : {})
-            })
-            return
-        }
-        if (typeof detail !== 'string') {
-            throw new Error(`Outgoing call issue "${issue}" requires a reason.`)
-        }
         sitesCollector.record({
             range,
             expression,
             kind: 'unresolved',
-            issue,
-            reason: detail,
-            candidates,
+            ...issue,
             ...(provenEdges.length > 0 ? { provenEdges } : {})
         })
     }
@@ -1420,7 +1395,12 @@ export async function analyzeOutgoingCalls (
             }
 
             if (unverifiedReasons.length > 0) {
-                recordUnresolvedSite(fromRange, expression, 'unverified_target', unverifiedReasons[0], [], edges)
+                recordUnresolvedSite(
+                    fromRange,
+                    expression,
+                    { issue: 'unverified_target', reason: unverifiedReasons[0], candidates: [] },
+                    edges
+                )
                 return
             }
 
@@ -1439,8 +1419,11 @@ export async function analyzeOutgoingCalls (
                 recordUnresolvedSite(
                     fromRange,
                     expression,
-                    'unverified_target',
-                    res.reason ?? `External call target "${expression}" lacked verified target identity.`
+                    {
+                        issue: 'unverified_target',
+                        reason: res.reason ?? `External call target "${expression}" lacked verified target identity.`,
+                        candidates: []
+                    }
                 )
                 return
             }
@@ -1459,9 +1442,11 @@ export async function analyzeOutgoingCalls (
             recordUnresolvedSite(
                 fromRange,
                 expression,
-                'ambiguous',
-                res.ambiguityCodes,
-                materializeCandidates(res.candidates)
+                {
+                    issue: 'ambiguous',
+                    ambiguityCodes: res.ambiguityCodes,
+                    candidates: materializeCandidates(res.candidates)
+                }
             )
             return
         }
@@ -1475,8 +1460,7 @@ export async function analyzeOutgoingCalls (
             recordUnresolvedSite(
                 fromRange,
                 expression,
-                issue,
-                res.reason ?? `Unsupported call target "${expression}".`
+                { issue, reason: res.reason ?? `Unsupported call target "${expression}".`, candidates: [] }
             )
             return
         }
@@ -1494,8 +1478,7 @@ export async function analyzeOutgoingCalls (
         recordUnresolvedSite(
             fromRange,
             expression,
-            'not_found',
-            res.reason ?? `Could not resolve call target "${expression}".`
+            { issue: 'not_found', reason: res.reason ?? `Could not resolve call target "${expression}".`, candidates: [] }
         )
     }
 
@@ -1542,8 +1525,11 @@ export async function analyzeOutgoingCalls (
         recordUnresolvedSite(
             evalCall.range,
             evalCall.expression,
-            'eval_taint',
-            `Dynamic "${evalCall.kind}" call "${evalCall.expression}" may execute arbitrary code that cannot be statically resolved.`
+            {
+                issue: 'eval_taint',
+                reason: `Dynamic "${evalCall.kind}" call "${evalCall.expression}" may execute arbitrary code that cannot be statically resolved.`,
+                candidates: []
+            }
         )
     }
 
@@ -1588,8 +1574,11 @@ export async function analyzeOutgoingCalls (
             recordUnresolvedSite(
                 runCall.range,
                 runCall.expression,
-                'unverified_target',
-                `Resolved local script "${runRes.uri}" lacks committed script evidence.`
+                {
+                    issue: 'unverified_target',
+                    reason: `Resolved local script "${runRes.uri}" lacks committed script evidence.`,
+                    candidates: []
+                }
             )
             continue
         }
@@ -1611,7 +1600,7 @@ export async function analyzeOutgoingCalls (
             (needsCwd && (cwd == null || cwd.trim().length === 0))
                 ? 'dynamic_dispatch'
                 : 'not_found'
-        recordUnresolvedSite(runCall.range, runCall.expression, issue, runRes.reason)
+        recordUnresolvedSite(runCall.range, runCall.expression, { issue, reason: runRes.reason, candidates: [] })
     }
 
     for (const strCall of dynamicAnalysis.stringDispatchCalls) {
@@ -1626,8 +1615,11 @@ export async function analyzeOutgoingCalls (
             recordUnresolvedSite(
                 strCall.range,
                 strCall.expression,
-                'dynamic_dispatch',
-                strCall.unresolvedReason ?? `Dynamic ${strCall.kind} call "${strCall.expression}" cannot be statically resolved.`
+                {
+                    issue: 'dynamic_dispatch',
+                    reason: strCall.unresolvedReason ?? `Dynamic ${strCall.kind} call "${strCall.expression}" cannot be statically resolved.`,
+                    candidates: []
+                }
             )
             continue
         }
@@ -1729,8 +1721,11 @@ export async function analyzeOutgoingCalls (
                 recordUnresolvedSite(
                     callRange,
                     exprText,
-                    'dynamic_dispatch',
-                    `Dynamic member access "${exprText}" cannot be statically resolved.`
+                    {
+                        issue: 'dynamic_dispatch',
+                        reason: `Dynamic member access "${exprText}" cannot be statically resolved.`,
+                        candidates: []
+                    }
                 )
                 continue
             }
@@ -1746,8 +1741,11 @@ export async function analyzeOutgoingCalls (
                         recordUnresolvedSite(
                             callRange,
                             `${firstName}(...)`,
-                            'indirect_handle_call',
-                            `Indirect invocation through function-handle variable "${firstName}(...)" cannot be statically guaranteed to target a single callee.`
+                            {
+                                issue: 'indirect_handle_call',
+                                reason: `Indirect invocation through function-handle variable "${firstName}(...)" cannot be statically guaranteed to target a single callee.`,
+                                candidates: []
+                            }
                         )
                     }
                     continue
@@ -1765,8 +1763,11 @@ export async function analyzeOutgoingCalls (
                     recordUnresolvedSite(
                         callRange,
                         `${exprText}(...)`,
-                        'indirect_handle_call',
-                        `Indirect invocation through function-handle field "${exprText}(...)" cannot be statically resolved.`
+                        {
+                            issue: 'indirect_handle_call',
+                            reason: `Indirect invocation through function-handle field "${exprText}(...)" cannot be statically resolved.`,
+                            candidates: []
+                        }
                     )
                     continue
                 }
@@ -1801,8 +1802,11 @@ export async function analyzeOutgoingCalls (
                     recordUnresolvedSite(
                         callRange,
                         exprText,
-                        'untyped_receiver',
-                        `Cannot statically resolve "${exprText}(...)": receiver "${firstName}" has no statically known class type.`
+                        {
+                            issue: 'untyped_receiver',
+                            reason: `Cannot statically resolve "${exprText}(...)": receiver "${firstName}" has no statically known class type.`,
+                            candidates: []
+                        }
                     )
                 }
                 continue
@@ -1901,8 +1905,11 @@ export async function analyzeOutgoingCalls (
                     recordUnresolvedSite(
                         chainRange,
                         `${varName}(...)`,
-                        'indirect_handle_call',
-                        `Indirect invocation through function-handle variable "${varName}(...)" cannot be statically guaranteed to target a single callee.`
+                        {
+                            issue: 'indirect_handle_call',
+                            reason: `Indirect invocation through function-handle variable "${varName}(...)" cannot be statically guaranteed to target a single callee.`,
+                            candidates: []
+                        }
                     )
                 }
                 continue
@@ -1930,8 +1937,11 @@ export async function analyzeOutgoingCalls (
                 recordUnresolvedSite(
                     chainRange,
                     `${chainText}(...)`,
-                    'indirect_handle_call',
-                    `Indirect invocation through function-handle field "${chainText}(...)" cannot be statically resolved.`
+                    {
+                        issue: 'indirect_handle_call',
+                        reason: `Indirect invocation through function-handle field "${chainText}(...)" cannot be statically resolved.`,
+                        candidates: []
+                    }
                 )
                 continue
             }
@@ -1945,9 +1955,11 @@ export async function analyzeOutgoingCalls (
                     recordUnresolvedSite(
                         chainRange,
                         chainText,
-                        'ambiguous',
-                        receiverClass.ambiguityCodes,
-                        materializeCandidates(receiverClass.candidates)
+                        {
+                            issue: 'ambiguous',
+                            ambiguityCodes: receiverClass.ambiguityCodes,
+                            candidates: materializeCandidates(receiverClass.candidates)
+                        }
                     )
                 }
                 continue
@@ -1986,8 +1998,11 @@ export async function analyzeOutgoingCalls (
                 recordUnresolvedSite(
                     chainRange,
                     chainText,
-                    'untyped_receiver',
-                    `Cannot statically resolve "${chainText}(...)": receiver "${varName}" has no statically known class type.`
+                    {
+                        issue: 'untyped_receiver',
+                        reason: `Cannot statically resolve "${chainText}(...)": receiver "${varName}" has no statically known class type.`,
+                        candidates: []
+                    }
                 )
             }
         }
@@ -2015,18 +2030,23 @@ export async function analyzeOutgoingCalls (
                     })
                 }
             } else {
-                recordUnresolvedSite(pending.fromRange, pending.expression, 'not_found', pending.reason)
+                recordUnresolvedSite(
+                    pending.fromRange,
+                    pending.expression,
+                    { issue: 'not_found', reason: pending.reason, candidates: [] }
+                )
             }
         }
     }
 
-    const { callees, sites } = sitesCollector.finish()
+    const { callees, issues, sites } = sitesCollector.finish()
     return {
         outcome: 'analyzed',
         callerId,
         callerKind: caller.callerKind,
         ...(prototypeId != null ? { prototypeId } : {}),
         callees,
+        issues,
         sites,
         files: builder.buildFiles()
     }

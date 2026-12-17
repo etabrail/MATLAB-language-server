@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v51
+# MATLAB Analysis Protocol v52
 
 ## Overview
 
@@ -7,7 +7,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 ```json
 {
   "experimental": {
-    "matlabAnalysisProtocol": { "version": 51 }
+    "matlabAnalysisProtocol": { "version": 52 }
   }
 }
 ```
@@ -16,7 +16,7 @@ Serena and the server accept only the exact version object shown above. Other ve
 
 Both peers require Node.js `>=26.0.0` with no support for older Node.js releases. The server refuses to start on Node.js 25 or earlier.
 
-Install both repositories as a matched v51 pair. Both sides reject v45, v46, v47, v48, v49 and v50. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v52 pair. Both sides reject v45, v46, v47, v48, v49, v50 and v51. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -59,7 +59,7 @@ Ambiguous definition results and ambiguous outgoing-call sites replace free-text
 | `inherited_member` | More than one superclass defines the member. |
 | `inherited_property_type` | Superclasses specify different types for the property. |
 
-An ambiguous definition has exactly `status`, `ambiguityCodes`, `candidates`, and `files`. An ambiguous outgoing site has exactly `kind: "unresolved"`, `issue: "ambiguous"`, `range`, `expression`, `ambiguityCodes` and `candidates`. Other unresolved issues keep their own `reason`; release-dependent disagreement remains `release_ambiguous`, and named target selection failure remains `target_ambiguous`.
+An ambiguous definition has exactly `status`, `ambiguityCodes`, `candidates`, and `files`. An ambiguous outgoing issue row has exactly `issue: "ambiguous"`, `ambiguityCodes` and `candidates`; each affected site references that row by `issueId`. Other unresolved issue rows keep their own `reason`; release-dependent disagreement remains `release_ambiguous`, and named target selection failure remains `target_ambiguous`.
 
 Serena validates the complete entity and source tables before applying project rules. Excluded local or file-backed external alternatives produce one path-free drop per candidate occurrence. Admitted candidates stay ambiguous even when only one remains, and excluded candidates are never converted to display labels. Serena generates the explanation from the codes after admission and shows at most five visible declaration labels plus the hidden count.
 
@@ -448,7 +448,7 @@ Outgoing calls work with either workspace indexing setting. The server checks th
 
 The response has one of two closed forms.
 
-- `outcome: "analyzed"` requires `callerId`, `callerKind`, `callees`, `sites`, and `files`. It permits an optional `prototypeId`. The sites can be resolved, unresolved or a mixture. Each unresolved site carries its own `issue` and `candidates`; non-ambiguous issues also carry `reason`, while ambiguous sites carry `ambiguityCodes`.
+- `outcome: "analyzed"` requires `callerId`, `callerKind`, `callees`, `issues`, `sites`, and `files`. It permits an optional `prototypeId`. Resolved sites have exactly `range`, `expression` and `edges`; unresolved sites have exactly `range`, `expression` and `issueId`. The presence of `edges` or `issueId` distinguishes the forms; the v51 `kind` tag and inline issue fields are rejected. Ambiguous issue rows have exactly `issue`, `ambiguityCodes` and `candidates`; every other issue row has exactly `issue`, `reason` and `candidates`.
 - `outcome: "unsupported"` has only `outcome` and a nonempty `reason`.
 
 `callerId` identifies the physical executable symbol or proven script file. Include `prototypeId` only for a distinct, linked `@Class` method prototype. All site ranges use the physical caller's zero-based UTF-16 coordinates.
@@ -457,7 +457,38 @@ The response has one of two closed forms.
 
 Each resolved site has at least one edge `{ calleeId, edgeKind, isVirtualDispatch }`, where `calleeId` is a zero-based index into `callees`. Every `callees` row is referenced by at least one edge; an analyzed result with no resolved edges has `callees: []`. Unresolved sites and candidates never create callee rows. Order sites by range start, range end and expression. Keep the first occurrence of identical `(calleeId, edgeKind, isVirtualDispatch)` edges at one site. Preserve distinct edge kinds, callees and virtual flags. A resolved branch cannot erase a failed proof.
 
-The `files` groups contain exactly the physical caller, optional linked prototype, local callees, and local candidates, with one group per distinct local entity URI.
+`issues` stores each distinct unresolved explanation and its ordered candidates once per response. `issueId` is a zero-based index into this table. Number rows in first-use order across the sorted sites, require every row to have a referring site, and emit `issues: []` when there are no unresolved sites. Rows share only when the issue, normalized codes or exact reason, and complete ordered candidate records match. Candidate labels, local entity IDs and every emitted external-target field, including an exact file URI, participate in identity; object key order does not. Preserve candidate order. Ambiguity remains valid with zero candidates.
+
+The following `callees`, `issues` and `sites` tables show two occurrences of one ambiguity, one resolved call and one candidate-free missing call. Their site order determines both ID sequences.
+
+```json
+{
+  "callees": [
+    { "kind": "entity", "entityId": "e_plain", "targetKind": "function" }
+  ],
+  "issues": [
+    {
+      "issue": "ambiguous",
+      "ambiguityCodes": ["wildcard_import"],
+      "candidates": [
+        { "kind": "local", "label": "pkgA.helper", "entityId": "e_pkg_a_helper" },
+        { "kind": "local", "label": "pkgB.helper", "entityId": "e_pkg_b_helper" }
+      ]
+    },
+    { "issue": "not_found", "reason": "Could not resolve MetaOnly.", "candidates": [] }
+  ],
+  "sites": [
+    { "range": { "start": { "line": 3, "character": 8 }, "end": { "line": 3, "character": 14 } }, "expression": "helper", "issueId": 0 },
+    { "range": { "start": { "line": 4, "character": 8 }, "end": { "line": 4, "character": 13 } }, "expression": "plain", "edges": [{ "calleeId": 0, "edgeKind": "direct_call", "isVirtualDispatch": false }] },
+    { "range": { "start": { "line": 5, "character": 8 }, "end": { "line": 5, "character": 16 } }, "expression": "MetaOnly", "issueId": 1 },
+    { "range": { "start": { "line": 6, "character": 8 }, "end": { "line": 6, "character": 14 } }, "expression": "helper", "issueId": 0 }
+  ]
+}
+```
+
+A fully resolved response has `issues: []` and only `edges` sites. A candidate-free import ambiguity instead uses `{ "issue": "ambiguous", "ambiguityCodes": ["import_scope"], "candidates": [] }` in `issues`, with one or more `issueId` sites.
+
+The `files` groups contain exactly the physical caller, optional linked prototype, local callees, and local candidates in issue rows, with one group per distinct local entity URI.
 
 Serena derives completeness after it applies project rules. If a site loses its last edge, its issue becomes `filtered_target`. If an edge remains, the site stays resolved. Any unresolved site or rejected edge or candidate makes the result `partial`. All other analyzed results are `complete`. Hiding external callees for display does not change completeness.
 
@@ -705,5 +736,6 @@ The gate requires every case in Serena's `test/solidlsp/matlab/paired_cases.txt`
 | 281 | Retry after resolver-cache invalidation discards attempt-1 destination and site state and reports only final-attempt conflicts |
 | 282 | Conflict-free rename with mixed exact/wildcard-free caller plans edits and the `+package/freshFn.m` move |
 | 283 | Mixed imports in one function and a wildcard import in another report `step2_import_hijack` at `4:4` then `step5_wildcard_reverse_capture` at `8:4` |
+| 284 | Two calls share one wildcard-import ambiguity row beside one resolved call and one missing call; Serena reports three unresolved sites and two hidden drops without exposing `pkgB` |
 
 Release or roll back the two builds together.

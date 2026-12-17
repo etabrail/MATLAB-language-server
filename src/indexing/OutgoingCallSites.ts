@@ -12,6 +12,7 @@ import type {
     ObservedCallSite,
     OutgoingCallee,
     OutgoingCallUnresolvedKind,
+    OutgoingIssue,
     ProvenCallEdge,
     ResolvedCallSite,
     UnresolvedCallSite
@@ -70,6 +71,31 @@ function candidateIdentityKey (candidate: DefinitionCandidateV6): string {
         return JSON.stringify(['external', externalTargetKey(candidate.externalTarget)])
     }
     return JSON.stringify(['label', candidate.label])
+}
+
+function candidateIssueIdentityKey (candidate: DefinitionCandidateV6): string {
+    if (candidate.kind === 'local') {
+        return JSON.stringify(['local', candidate.label, candidate.entityId])
+    }
+    if (candidate.kind === 'external') {
+        const target = candidate.externalTarget
+        return JSON.stringify([
+            'external',
+            candidate.label,
+            target.origin,
+            target.qualifiedName,
+            target.kind,
+            target.origin === 'file' ? target.uri : null
+        ])
+    }
+    return JSON.stringify(['label', candidate.label])
+}
+
+function issueIdentityKey (issue: OutgoingIssue): string {
+    const candidates = issue.candidates.map(candidateIssueIdentityKey)
+    return issue.issue === 'ambiguous'
+        ? JSON.stringify([issue.issue, normalizeAmbiguityCodes(issue.ambiguityCodes), candidates])
+        : JSON.stringify([issue.issue, issue.reason, candidates])
 }
 
 function edgeToCandidate (
@@ -269,10 +295,12 @@ export default class OutgoingCallSites {
         this.entries.set(key, downgraded)
     }
 
-    finish (): { callees: OutgoingCallee[], sites: CallSite[] } {
+    finish (): { callees: OutgoingCallee[], issues: OutgoingIssue[], sites: CallSite[] } {
         const sorted = Array.from(this.entries.values()).sort(compareSites)
         const callees: OutgoingCallee[] = []
+        const issues: OutgoingIssue[] = []
         const calleeIdByKey = new Map<string, number>()
+        const issueIdByKey = new Map<string, number>()
 
         const internCallee = (callee: OutgoingCallee): number => {
             const key = calleeIdentityKey(callee)
@@ -290,12 +318,36 @@ export default class OutgoingCallSites {
             return id
         }
 
+        const internIssue = (entry: MutableUnresolvedSite): number => {
+            const key = issueIdentityKey(entry)
+            const existingId = issueIdByKey.get(key)
+            if (existingId !== undefined) {
+                return existingId
+            }
+            const id = issues.length
+            issueIdByKey.set(key, id)
+            const candidates = [...entry.candidates]
+            issues.push(
+                entry.issue === 'ambiguous'
+                    ? {
+                            issue: 'ambiguous',
+                            ambiguityCodes: normalizeAmbiguityCodes(entry.ambiguityCodes),
+                            candidates
+                        }
+                    : {
+                            issue: entry.issue,
+                            reason: entry.reason,
+                            candidates
+                        }
+            )
+            return id
+        }
+
         const sites = sorted.map((entry): CallSite => {
             if (entry.kind === 'resolved') {
                 const resolved: ResolvedCallSite = {
                     range: cloneRange(entry.range),
                     expression: entry.expression,
-                    kind: 'resolved',
                     edges: entry.edges.map(edge => ({
                         calleeId: internCallee(edge),
                         edgeKind: edge.edgeKind,
@@ -304,26 +356,14 @@ export default class OutgoingCallSites {
                 }
                 return resolved
             }
-            const base = {
+            const unresolved: UnresolvedCallSite = {
                 range: cloneRange(entry.range),
                 expression: entry.expression,
-                kind: 'unresolved' as const,
-                candidates: [...entry.candidates]
+                issueId: internIssue(entry)
             }
-            const unresolved: UnresolvedCallSite = entry.issue === 'ambiguous'
-                ? {
-                        ...base,
-                        issue: 'ambiguous',
-                        ambiguityCodes: normalizeAmbiguityCodes(entry.ambiguityCodes)
-                    }
-                : {
-                        ...base,
-                        issue: entry.issue,
-                        reason: entry.reason
-                    }
             return unresolved
         })
 
-        return { callees, sites }
+        return { callees, issues, sites }
     }
 }

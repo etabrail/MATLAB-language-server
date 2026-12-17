@@ -213,6 +213,7 @@ export interface NavigationStdioStats {
     lazyIndexedUris: string[]
     mutationsApplied: string[]
     outcomes: NavigationStdioOutcomeRecord[]
+    outgoingResults: unknown[]
 }
 
 export interface NavigationStdioHarnessOptions {
@@ -253,7 +254,8 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         didOpenUris: [],
         lazyIndexedUris: [],
         mutationsApplied: [],
-        outcomes: []
+        outcomes: [],
+        outgoingResults: []
     }
 
     const writeStats = (): void => {
@@ -989,6 +991,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
                 }
             )
             stats.outcomes.push({ method, kind: 'result', outcome: result.outcome })
+            stats.outgoingResults.push(result)
             writeStats()
             return result
         } catch (err: unknown) {

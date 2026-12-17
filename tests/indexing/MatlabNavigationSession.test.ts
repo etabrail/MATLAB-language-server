@@ -2488,7 +2488,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
 
         function assertAnalyzedCalls (res: OutgoingResult): asserts res is AnalyzedCalls {
             assert.ok(res.outcome === 'analyzed')
-            const keys = ['outcome', 'callerId', 'callerKind', 'callees', 'files', 'sites']
+            const keys = ['outcome', 'callerId', 'callerKind', 'callees', 'files', 'issues', 'sites']
             if (res.prototypeId != null) keys.push('prototypeId')
             assert.deepStrictEqual(Object.keys(res).sort(), keys.sort())
 
@@ -2502,8 +2502,9 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 referencedIds.add(res.prototypeId)
             }
             const usedCalleeIds = new Set<number>()
+            const usedIssueIds = new Set<number>()
             for (const site of res.sites) {
-                if (site.kind === 'resolved') {
+                if ('edges' in site) {
                     assert.ok(site.edges.length >= 1)
                     const siteEdgeKeys = new Set<string>()
                     for (const edge of site.edges) {
@@ -2527,7 +2528,13 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                         }
                     }
                 } else {
-                    for (const cand of site.candidates) {
+                    assert.ok(Number.isInteger(site.issueId) && site.issueId >= 0 && site.issueId < res.issues.length)
+                    if (!usedIssueIds.has(site.issueId)) {
+                        assert.strictEqual(site.issueId, usedIssueIds.size, 'Issue IDs must be assigned in first-use order')
+                        usedIssueIds.add(site.issueId)
+                    }
+                    const issue = res.issues[site.issueId]
+                    for (const cand of issue.candidates) {
                         if (cand.kind === 'local') {
                             referencedIds.add(cand.entityId)
                         }
@@ -2535,6 +2542,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 }
             }
             assert.strictEqual(usedCalleeIds.size, res.callees.length, 'Every callee row must be referenced by at least one edge')
+            assert.strictEqual(usedIssueIds.size, res.issues.length, 'Every issue row must be referenced by at least one site')
             for (const callee of res.callees) {
                 if (callee.kind === 'entity') {
                     assert.deepStrictEqual(Object.keys(callee).sort(), ['entityId', 'kind', 'targetKind'])
@@ -2646,8 +2654,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                         assertAnalyzedCalls(res)
                         assert.strictEqual(res.sites.length, 2)
                         const [first, second] = res.sites
-                        if (first.kind !== 'resolved') {
-                            throw new Error('Expected first.kind=resolved, got ' + first.kind)
+                        if (!('edges' in first)) {
+                            throw new Error('Expected first outgoing site to be resolved')
                         }
                         assert.strictEqual(first.edges.length, 1)
                         assert.strictEqual(first.edges[0].calleeId, 0)
@@ -2658,16 +2666,17 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                         assert.strictEqual(entityUri(res, local.entityId), helper)
                         assert.strictEqual(second.expression, name)
                         if (localBinary || evidence === 'missing') {
-                            if (second.kind !== 'unresolved') {
-                                throw new Error('Expected second.kind=unresolved, got ' + second.kind)
+                            if (!('issueId' in second)) {
+                                throw new Error('Expected second outgoing site to be unresolved')
                             }
-                            assert.strictEqual(second.issue, localBinary ? 'unverified_target' : 'not_found')
-                            assert.ok(second.reason.trim().length > 0)
+                            const issue = res.issues[second.issueId]
+                            assert.strictEqual(issue.issue, localBinary ? 'unverified_target' : 'not_found')
+                            assert.ok(issue.issue !== 'ambiguous' && issue.reason.trim().length > 0)
                             assert.strictEqual(res.callees.length, 1)
                             return
                         }
-                        if (second.kind !== 'resolved') {
-                            throw new Error('Expected second.kind=resolved, got ' + second.kind)
+                        if (!('edges' in second)) {
+                            throw new Error('Expected second outgoing site to be resolved')
                         }
                         assert.strictEqual(second.edges.length, 1)
                         const edge = second.edges[0]
@@ -2698,7 +2707,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             )
             assertAnalyzedCalls(res)
             assert.deepStrictEqual(res.callees, [])
-            assert.deepStrictEqual(res.sites.map(site => [site.kind, site.kind === 'unresolved' ? site.issue : null]), [['unresolved', 'not_found']])
+            assert.deepStrictEqual(res.sites.map(site => 'issueId' in site ? ['unresolved', res.issues[site.issueId].issue] : ['resolved', null]), [['unresolved', 'not_found']])
         })
 
         for (const indexWorkspace of [false, true]) {
@@ -2746,8 +2755,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     if (script.length > 0) {
                         assert.strictEqual(res.callerKind, 'script')
                         assert.strictEqual(res.sites.length, 1)
-                        assert.strictEqual(res.sites[0].kind, 'resolved')
-                        if (res.sites[0].kind === 'resolved') {
+                        assert.ok('edges' in res.sites[0])
+                        if ('edges' in res.sites[0]) {
                             assert.strictEqual(res.sites[0].edges.length, 1)
                             const edge = res.sites[0].edges[0]
                             assert.strictEqual(edge.edgeKind, 'dynamic_literal_call')
@@ -2763,7 +2772,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                         assert.strictEqual(res.callerKind, 'script')
                         assert.deepStrictEqual(res.callees, [])
                         assert.strictEqual(res.sites.length, 1)
-                        assert.strictEqual(res.sites[0].kind, 'unresolved')
+                        assert.ok('issueId' in res.sites[0])
                     }
                 })
             }
@@ -2799,7 +2808,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 assert.deepStrictEqual(target.selectionRange, target.range)
                 assert.strictEqual(res.sites.length, 2)
                 for (const site of res.sites) {
-                    assert.ok(site.kind === 'resolved')
+                    assert.ok('edges' in site)
                     assert.deepStrictEqual(site.edges, [{ calleeId: 0, edgeKind: 'dynamic_literal_call', isVirtualDispatch: false }])
                     assert.deepStrictEqual(resolveEdgeCallee(res, site.edges[0]), { kind: 'entity', entityId: target.id, targetKind: 'script' })
                 }
@@ -2932,7 +2941,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             const local = targetId(callerUri, 'localHelper', 11)
             const nested = targetId(callerUri, 'mainFn/nestedHelper', 7)
             assert.deepStrictEqual(res.sites.map(site => {
-                assert.ok(site.kind === 'resolved')
+                assert.ok('edges' in site)
                 assert.strictEqual(site.edges.length, 1)
                 const { edgeKind, calleeId } = site.edges[0]
                 const callee = resolveEdgeCallee(res, site.edges[0])
@@ -3058,8 +3067,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             assertAnalyzedCalls(res)
             assert.strictEqual(h.getCheckBuiltinsCalls(), 1)
 
-            const resolvedSites = res.sites.filter((s): s is Extract<typeof s, { kind: 'resolved' }> => s.kind === 'resolved')
-            const unresolvedSites = res.sites.filter((s): s is Extract<typeof s, { kind: 'unresolved' }> => s.kind === 'unresolved')
+            const resolvedSites = res.sites.filter((s): s is Extract<typeof s, { edges: unknown }> => 'edges' in s)
+            const unresolvedSites = res.sites.filter((s): s is Extract<typeof s, { issueId: number }> => 'issueId' in s)
             const externalCallees = resolvedSites
                 .flatMap(s => s.edges.map(e => resolveEdgeCallee(res, e)))
                 .filter((c): c is Extract<typeof c, { kind: 'external' }> => c.kind === 'external')
@@ -3071,7 +3080,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             })))
             assert.ok(externalCallees.some(c => c.externalTarget.kind === 'builtin' && c.externalTarget.qualifiedName === 'nargin'))
             assert.ok(externalCallees.some(c => c.externalTarget.kind === 'builtin' && c.externalTarget.qualifiedName === 'error'))
-            const issues = new Set(unresolvedSites.map(s => s.issue))
+            const issues = new Set(unresolvedSites.map(s => res.issues[s.issueId].issue))
             assert.ok(issues.has('indirect_handle_call'))
             assert.ok(issues.has('dynamic_dispatch'))
             assert.ok(issues.has('eval_taint'))
@@ -3263,8 +3272,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             const computeEnt = allEntities(subRes).find(e => e.name === 'compute')
             assert.ok(computeEnt != null)
             const computeSites = subRes.sites.filter(
-                (s): s is Extract<typeof s, { kind: 'resolved' }> =>
-                    s.kind === 'resolved' && s.edges.some(e => {
+                (s): s is Extract<typeof s, { edges: unknown }> =>
+                    'edges' in s && s.edges.some(e => {
                         const callee = resolveEdgeCallee(subRes, e)
                         return callee.kind === 'entity' && callee.entityId === computeEnt.id
                     })
@@ -3273,9 +3282,9 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 [3, 'direct_call', true],
                 [4, 'superclass_call', false]
             ])
-            const subUnresolved = subRes.sites.filter((s): s is Extract<typeof s, { kind: 'unresolved' }> => s.kind === 'unresolved')
+            const subUnresolved = subRes.sites.filter((s): s is Extract<typeof s, { issueId: number }> => 'issueId' in s)
             assert.strictEqual(subUnresolved.length, 1)
-            assert.strictEqual(subUnresolved[0].issue, 'untyped_receiver')
+            assert.strictEqual(subRes.issues[subUnresolved[0].issueId].issue, 'untyped_receiver')
             assert.strictEqual(subUnresolved[0].expression, 'unknownObj.mystery')
         })
 
@@ -3322,7 +3331,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 res.files.find(f => f.revision.uri === classdefUri)?.entities.map(e => e.id),
                 [res.prototypeId]
             )
-            assert.deepStrictEqual(res.sites.map(site => site.kind), ['resolved'])
+            assert.deepStrictEqual(res.sites.map(site => 'edges' in site ? 'resolved' : 'unresolved'), ['resolved'])
             assert.strictEqual(res.sites[0].range.start.line, 1)
         })
 
@@ -3396,7 +3405,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 )
                 assert.strictEqual(attempts, 1)
                 assertAnalyzedCalls(res)
-                assert.deepStrictEqual(res.sites.map(site => site.kind), ['resolved'])
+                assert.deepStrictEqual(res.sites.map(site => 'edges' in site ? 'resolved' : 'unresolved'), ['resolved'])
             }
 
             // 4. Resolver cache invalidation once -> succeeds in 2 attempts; twice -> ContentModified in 2 attempts
@@ -3421,7 +3430,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 )
                 assert.strictEqual(attempts, 2)
                 assertAnalyzedCalls(res)
-                assert.deepStrictEqual(res.sites.map(site => site.kind), ['resolved'])
+                assert.deepStrictEqual(res.sites.map(site => 'edges' in site ? 'resolved' : 'unresolved'), ['resolved'])
 
                 // Now invalidate on every call -> terminal ContentModified in 2 attempts
                 h.setResolveHook(() => { h.invalidateResolverCache() })
@@ -3465,7 +3474,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 )
                 assert.strictEqual(attempts, 2)
                 assertAnalyzedCalls(res)
-                assert.deepStrictEqual(res.sites.map(site => site.kind), ['resolved'])
+                assert.deepStrictEqual(res.sites.map(site => 'edges' in site ? 'resolved' : 'unresolved'), ['resolved'])
                 assert.ok(res.files.some(f => f.revision.uri === sub2Uri))
                 assert.strictEqual(res.files.some(f => f.revision.uri === sub1Uri), false)
             }
@@ -3570,8 +3579,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 )
                 assertAnalyzedCalls(res)
                 assert.strictEqual(res.sites.length, 1)
-                assert.strictEqual(res.sites[0].kind, 'resolved')
-                if (res.sites[0].kind === 'resolved') {
+                assert.ok('edges' in res.sites[0])
+                if ('edges' in res.sites[0]) {
                     const edge = res.sites[0].edges[0]
                     const callee = resolveEdgeCallee(res, edge)
                     assert.ok(callee.kind === 'entity')
@@ -3607,7 +3616,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     h.documentManager
                 )
                 assertAnalyzedCalls(nonBmpRes)
-                assert.deepStrictEqual(nonBmpRes.sites.map(site => site.kind), ['resolved'])
+                assert.deepStrictEqual(nonBmpRes.sites.map(site => 'edges' in site ? 'resolved' : 'unresolved'), ['resolved'])
                 const r = nonBmpRes.sites[0].range
                 assert.deepStrictEqual([r.start.line, r.start.character, r.end.line, r.end.character], sites.nonBmpCaller.expectedHelperRange)
 
@@ -3619,7 +3628,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                     h.documentManager
                 )
                 assertAnalyzedCalls(bomRes)
-                assert.deepStrictEqual(bomRes.sites.map(site => site.kind), ['resolved'])
+                assert.deepStrictEqual(bomRes.sites.map(site => 'edges' in site ? 'resolved' : 'unresolved'), ['resolved'])
                 const br = bomRes.sites[0].range
                 assert.deepStrictEqual([br.start.line, br.start.character, br.end.line, br.end.character], sites.bomCrlfScript.expectedHelperRange)
 
@@ -3645,7 +3654,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 )
                 assert.strictEqual(siblingAttempts, 2)
                 assertAnalyzedCalls(protoRes)
-                assert.deepStrictEqual(protoRes.sites.map(site => site.kind), ['resolved'])
+                assert.deepStrictEqual(protoRes.sites.map(site => 'edges' in site ? 'resolved' : 'unresolved'), ['resolved'])
                 assert.ok(protoRes.prototypeId != null)
             }
 

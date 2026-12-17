@@ -3,7 +3,7 @@
 import * as assert from 'assert'
 import { Range } from 'vscode-languageserver'
 import OutgoingCallSites from '../../src/indexing/OutgoingCallSites'
-import type { CallSite, ProvenCallEdge } from '../../src/providers/navigation/MatlabNavigationProtocol'
+import type { CallSite, OutgoingIssue, ProvenCallEdge } from '../../src/providers/navigation/MatlabNavigationProtocol'
 import { expandCallees, resolveEdgeCallee } from '../helpers/navigationAnalysisTestSupport'
 
 describe('OutgoingCallSites', () => {
@@ -50,11 +50,12 @@ describe('OutgoingCallSites', () => {
             edges: [helperEdgeDirect]
         })
 
-        const { callees, sites } = collector.finish()
+        const { callees, issues, sites } = collector.finish()
         assert.deepStrictEqual(callees, [{ kind: 'entity', entityId: 'e_helper', targetKind: 'local_function' }])
+        assert.deepStrictEqual(issues, [])
         assert.strictEqual(sites.length, 3)
         const helperSites = sites.filter(
-            (s): s is Extract<CallSite, { kind: 'resolved' }> => s.kind === 'resolved'
+            (s): s is Extract<CallSite, { edges: unknown }> => 'edges' in s
         )
         assert.deepStrictEqual(helperSites.map(s => [s.range.start.line, s.edges[0].calleeId, s.edges[0].edgeKind]), [
             [3, 0, 'direct_call'], [4, 0, 'function_handle'], [6, 0, 'direct_call']
@@ -111,22 +112,22 @@ describe('OutgoingCallSites', () => {
             candidates: []
         })
 
-        const { callees, sites } = collector.finish()
+        const { callees, issues, sites } = collector.finish()
         assert.deepStrictEqual(expandCallees({ callees }), [
             { calleeId: 0, kind: 'entity', entityId: 'e_method_a', targetKind: 'method' },
             { calleeId: 1, kind: 'entity', entityId: 'e_method_b', targetKind: 'method' }
         ])
         assert.strictEqual(sites.length, 2)
-        assert.strictEqual(sites[0].kind, 'resolved')
-        if (sites[0].kind === 'resolved') {
+        assert.ok('edges' in sites[0])
+        if ('edges' in sites[0]) {
             assert.deepStrictEqual(sites[0].edges, [
                 { calleeId: 0, edgeKind: 'direct_call', isVirtualDispatch: true },
                 { calleeId: 1, edgeKind: 'direct_call', isVirtualDispatch: true }
             ])
         }
-        assert.strictEqual(sites[1].kind, 'unresolved')
-        if (sites[1].kind === 'unresolved') {
-            assert.strictEqual(sites[1].issue, 'untyped_receiver')
+        assert.ok('issueId' in sites[1])
+        if ('issueId' in sites[1]) {
+            assert.strictEqual(issues[sites[1].issueId].issue, 'untyped_receiver')
         }
 
         // Different edge kind / virtual flag at same occurrence is preserved without adding a new callee row
@@ -138,8 +139,8 @@ describe('OutgoingCallSites', () => {
         })
         const updated = collector.finish()
         assert.deepStrictEqual(updated.callees, callees)
-        assert.strictEqual(updated.sites[0].kind, 'resolved')
-        if (updated.sites[0].kind === 'resolved') {
+        assert.ok('edges' in updated.sites[0])
+        if ('edges' in updated.sites[0]) {
             assert.deepStrictEqual(updated.sites[0].edges, [
                 { calleeId: 0, edgeKind: 'direct_call', isVirtualDispatch: true },
                 { calleeId: 1, edgeKind: 'direct_call', isVirtualDispatch: true },
@@ -182,14 +183,15 @@ describe('OutgoingCallSites', () => {
             edges: [provenEdge]
         })
 
-        const { callees, sites } = collector.finish()
+        const { callees, issues, sites } = collector.finish()
         assert.deepStrictEqual(callees, [])
         assert.strictEqual(sites.length, 1)
-        assert.strictEqual(sites[0].kind, 'unresolved')
-        if (sites[0].kind === 'unresolved') {
-            assert.strictEqual(sites[0].issue, 'ambiguous')
-            assert.deepStrictEqual(sites[0].ambiguityCodes, ['wildcard_import'])
-            const entityIds = sites[0].candidates
+        assert.ok('issueId' in sites[0])
+        if ('issueId' in sites[0]) {
+            const issue = issues[sites[0].issueId]
+            assert.ok(issue.issue === 'ambiguous')
+            assert.deepStrictEqual(issue.ambiguityCodes, ['wildcard_import'])
+            const entityIds = issue.candidates
                 .filter((c): c is Extract<typeof c, { kind: 'local' }> => c.kind === 'local')
                 .map(c => c.entityId)
             assert.ok(entityIds.includes('e_other'))
@@ -233,15 +235,16 @@ describe('OutgoingCallSites', () => {
             candidates: [{ kind: 'label', label: 'fourth' }]
         })
 
-        const { callees, sites } = collector.finish()
+        const { callees, issues, sites } = collector.finish()
         assert.deepStrictEqual(callees, [])
         assert.strictEqual(sites.length, 1)
-        assert.strictEqual(sites[0].kind, 'unresolved')
-        if (sites[0].kind === 'unresolved') {
-            assert.strictEqual(sites[0].issue, 'ambiguous')
-            assert.deepStrictEqual(sites[0].ambiguityCodes, ['import_scope', 'wildcard_import'])
+        assert.ok('issueId' in sites[0])
+        if ('issueId' in sites[0]) {
+            const issue = issues[sites[0].issueId]
+            assert.ok(issue.issue === 'ambiguous')
+            assert.deepStrictEqual(issue.ambiguityCodes, ['import_scope', 'wildcard_import'])
             assert.deepStrictEqual(
-                sites[0].candidates.map(c => c.label),
+                issue.candidates.map(c => c.label),
                 ['first', 'second', 'third', 'fourth']
             )
         }
@@ -293,25 +296,95 @@ describe('OutgoingCallSites', () => {
             edges: [entityEdge('e_alpha')]
         })
 
-        const { callees, sites } = collector.finish()
+        const { callees, issues, sites } = collector.finish()
         assert.deepStrictEqual(callees, [
             { kind: 'entity', entityId: 'e_alpha', targetKind: 'function' },
             { kind: 'external', externalTarget }
         ])
-        assert.deepStrictEqual(sites.map(s => s.kind === 'resolved' ? [s.range.start.line, s.edges[0].calleeId] : [s.range.start.line, s.kind]), [
+        assert.deepStrictEqual(sites.map(s => 'edges' in s ? [s.range.start.line, s.edges[0].calleeId] : [s.range.start.line, 'unresolved']), [
             [2, 0],
             [5, 'unresolved'],
             [8, 1],
             [9, 0]
         ])
         const unresolved = sites[1]
-        assert.strictEqual(unresolved.kind, 'unresolved')
-        if (unresolved.kind === 'unresolved') {
-            assert.deepStrictEqual(unresolved.candidates, [
+        assert.ok('issueId' in unresolved)
+        if ('issueId' in unresolved) {
+            assert.deepStrictEqual(issues[unresolved.issueId].candidates, [
                 { kind: 'label', label: 'candidateOnly' },
                 { kind: 'local', label: 'e_unverified', entityId: 'e_unverified' }
             ])
         }
+    })
+
+    it('shares identical issue rows in sorted first-use order and keeps distinct evidence separate', () => {
+        const collector = new OutgoingCallSites()
+        const candidates = [
+            { kind: 'local' as const, label: 'pkgA.helper', entityId: 'e_a' },
+            { kind: 'local' as const, label: 'pkgB.helper', entityId: 'e_b' }
+        ]
+        const shared: OutgoingIssue = {
+            issue: 'ambiguous',
+            ambiguityCodes: ['wildcard_import'],
+            candidates
+        }
+        const cases: Array<{ line: number, expression: string, issue: OutgoingIssue }> = [
+            { line: 19, expression: 'exact', issue: { issue: 'ambiguous', ambiguityCodes: ['import_scope'], candidates: [] } },
+            { line: 17, expression: 'other', issue: { issue: 'not_found', reason: 'Other reason.', candidates: [] } },
+            { line: 15, expression: 'missing', issue: { issue: 'not_found', reason: 'Missing reason.', candidates: [] } },
+            {
+                line: 13,
+                expression: 'reordered',
+                issue: { issue: 'ambiguous', ambiguityCodes: ['wildcard_import'], candidates: [...candidates].reverse() }
+            },
+            {
+                line: 11,
+                expression: 'relabeled',
+                issue: {
+                    issue: 'ambiguous',
+                    ambiguityCodes: ['wildcard_import'],
+                    candidates: [{ ...candidates[0], label: 'different.label' }, candidates[1]]
+                }
+            },
+            { line: 9, expression: 'helperAgain', issue: shared },
+            { line: 7, expression: 'helperLater', issue: shared },
+            { line: 3, expression: 'helper', issue: shared }
+        ]
+        for (const { line, expression, issue } of cases) {
+            collector.record({
+                range: Range.create(line, 4, line, 10),
+                expression,
+                kind: 'unresolved',
+                ...issue
+            })
+        }
+        collector.record({
+            range: Range.create(5, 4, 5, 9),
+            expression: 'plain',
+            kind: 'resolved',
+            edges: [{
+                kind: 'entity',
+                entityId: 'e_plain',
+                targetKind: 'function',
+                edgeKind: 'direct_call',
+                isVirtualDispatch: false
+            }]
+        })
+
+        const { callees, issues, sites } = collector.finish()
+        assert.deepStrictEqual(callees, [{ kind: 'entity', entityId: 'e_plain', targetKind: 'function' }])
+        assert.deepStrictEqual(sites.map(site => 'issueId' in site ? [site.range.start.line, site.issueId] : [site.range.start.line, 'resolved']), [
+            [3, 0], [5, 'resolved'], [7, 0], [9, 0], [11, 1], [13, 2], [15, 3], [17, 4], [19, 5]
+        ])
+        assert.strictEqual(issues.length, 6)
+        assert.deepStrictEqual(issues[0], shared)
+        assert.deepStrictEqual(issues[1].candidates.map(candidate => candidate.label), ['different.label', 'pkgB.helper'])
+        assert.deepStrictEqual(issues[2].candidates.map(candidate => candidate.label), ['pkgB.helper', 'pkgA.helper'])
+        assert.deepStrictEqual(issues.slice(3, 5).map(issue => issue.issue === 'not_found' ? issue.reason : ''), [
+            'Missing reason.', 'Other reason.'
+        ])
+        assert.deepStrictEqual(issues[5], { issue: 'ambiguous', ambiguityCodes: ['import_scope'], candidates: [] })
+        assert.ok(sites.every(site => !('kind' in site)))
     })
 
     describe('V9 identity', () => {
@@ -405,9 +478,9 @@ describe('OutgoingCallSites', () => {
                 { calleeId: 4, kind: 'external', externalTarget: { origin: 'file', qualifiedName: 'foo', kind: 'method', uri: 'file:///C:/toolboxA/foo.m' } }
             ])
             assert.strictEqual(sites.length, 2)
-            assert.strictEqual(sites[0].kind, 'resolved')
-            assert.strictEqual(sites[1].kind, 'resolved')
-            if (sites[0].kind === 'resolved') {
+            assert.ok('edges' in sites[0])
+            assert.ok('edges' in sites[1])
+            if ('edges' in sites[0]) {
                 assert.deepStrictEqual(sites[0].edges, [
                     { calleeId: 0, edgeKind: 'direct_call', isVirtualDispatch: false },
                     { calleeId: 1, edgeKind: 'direct_call', isVirtualDispatch: false },
@@ -418,7 +491,7 @@ describe('OutgoingCallSites', () => {
                     { calleeId: 4, edgeKind: 'direct_call', isVirtualDispatch: false }
                 ])
             }
-            if (sites[1].kind === 'resolved') {
+            if ('edges' in sites[1]) {
                 assert.deepStrictEqual(sites[1].edges, [
                     { calleeId: 0, edgeKind: 'direct_call', isVirtualDispatch: false }
                 ])
@@ -463,14 +536,16 @@ describe('OutgoingCallSites', () => {
                 ]
             })
 
-            const { callees, sites } = collector.finish()
+            const { callees, issues, sites } = collector.finish()
             assert.deepStrictEqual(callees, [])
             assert.strictEqual(sites.length, 1)
-            assert.strictEqual(sites[0].kind, 'unresolved')
-            if (sites[0].kind === 'unresolved') {
-                assert.deepStrictEqual(sites[0].ambiguityCodes, ['inherited_member'])
-                assert.strictEqual(sites[0].candidates.length, 3)
-                assert.deepStrictEqual(sites[0].candidates[0], { kind: 'label', label: 'pkgB.compute' })
+            assert.ok('issueId' in sites[0])
+            if ('issueId' in sites[0]) {
+                const issue = issues[sites[0].issueId]
+                assert.ok(issue.issue === 'ambiguous')
+                assert.deepStrictEqual(issue.ambiguityCodes, ['inherited_member'])
+                assert.strictEqual(issue.candidates.length, 3)
+                assert.deepStrictEqual(issue.candidates[0], { kind: 'label', label: 'pkgB.compute' })
             }
         })
     })
