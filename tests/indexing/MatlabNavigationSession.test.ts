@@ -1273,6 +1273,33 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         assert.strictEqual(entityById(result, result.targetEntityId)?.name, 'unused')
     })
 
+    it('projects nonempty reference candidates to exact public wire records', async () => {
+        const h = createHarness()
+        const target = toCanonicalFileUri('file:///ws/target.m')
+        const script = toCanonicalFileUri('file:///ws/setup.m')
+        const caller = toCanonicalFileUri('file:///ws/caller.m')
+        h.seedClosed(target, 'function target()\nend\n')
+        h.seedClosed(script, 'target = 1;\n')
+        h.seedClosed(caller, "function caller()\n    run('setup.m');\nend\n")
+        h.pathMap.set('target', target)
+        h.pathMap.set('setup', script)
+
+        const result = await h.session.resolveReferences({
+            target: { kind: 'position', source: sourceFor(h, target), position: Position.create(0, 9) },
+            includeDeclaration: false,
+            includeImports: false
+        }, h.documentManager)
+
+        assert.ok(result.outcome === 'analyzed')
+        assert.deepStrictEqual(result.unresolvedCandidates, [{
+            uri: caller,
+            range: Range.create(1, 4, 1, 18),
+            expression: "run('setup.m')",
+            causeCode: 'script_variable_conflict'
+        }])
+        assert.strictEqual('reason' in result.unresolvedCandidates[0], false)
+    })
+
     it('returns unsupported without a target for a reference to an unresolved function', async () => {
         const h = createHarness()
         const uri = toCanonicalFileUri('file:///ws/script.m')

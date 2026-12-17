@@ -6,6 +6,7 @@ import MatlabNavigationSession, {
     BoundAnalysisAttempt,
     BoundAnalysisOptions
 } from '../indexing/MatlabNavigationSession'
+import type { ReferenceCandidateDiagnostic } from '../indexing/CrossFileReferenceEngine'
 import type { RecordedReferenceOccurrence } from '../indexing/ReferenceOccurrences'
 import type {
     RenameBindingKind,
@@ -15,6 +16,7 @@ import type {
 } from './MatlabRenameValidator'
 import {
     createTargetSelectionError,
+    encodeReferenceCandidates,
     parsePlanMutationParams,
     PlanMutationParams
 } from '../providers/navigation/MatlabNavigationProtocol'
@@ -51,7 +53,7 @@ interface MutationRefusal {
     readonly scan: ScanStatus
     readonly failedFiles: readonly string[]
     readonly skippedFiles: readonly string[]
-    readonly unresolvedCandidates: ReadonlyArray<Pick<Refusal['unresolvedCandidates'][number], 'uri' | 'range' | 'expression' | 'causeCode'>>
+    readonly unresolvedCandidates: readonly ReferenceCandidateDiagnostic[]
     readonly blockingSites: readonly WireBlockingSite[]
 }
 
@@ -113,8 +115,7 @@ function encodeRefusal (
         scan,
         failedFiles: failure.failedFiles,
         skippedFiles: failure.skippedFiles,
-        unresolvedCandidates: failure.unresolvedCandidates.map(({ uri, range, expression, causeCode }) =>
-            ({ uri, range, expression, causeCode })),
+        unresolvedCandidates: encodeReferenceCandidates(failure.unresolvedCandidates),
         blockingSites: failure.blockingSites.map((site): WireBlockingSite => ({
             uri: site.location.uri,
             range: site.location.range,

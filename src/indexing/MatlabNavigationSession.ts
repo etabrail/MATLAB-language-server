@@ -71,6 +71,7 @@ import {
     BoundScriptTarget,
     BoundSymbolTarget,
     createTargetSelectionError,
+    encodeReferenceCandidates,
     DefinitionV6Params,
     DefinitionV6Result,
     ImplementationsParams,
@@ -1297,7 +1298,7 @@ export default class MatlabNavigationSession {
             files: builder.buildReferenceFiles(sitesByKey),
             failedFiles,
             skippedFiles,
-            unresolvedCandidates: coverage.unresolvedCandidates ?? []
+            unresolvedCandidates: encodeReferenceCandidates(coverage.unresolvedCandidates ?? [])
         }
     }
 

@@ -16,9 +16,9 @@ import {
 import type { StructShapeSiteMode } from '../../indexing/FieldPathEngine'
 import type { SymbolMatchMode, SymbolQueryParams, SymbolQueryScope, SymbolSelector } from '../../indexing/MatlabSymbolCatalog'
 import { SymbolPathSegment } from '../../indexing/MatlabSymbolTree'
-import {
-    ReferenceSymbolScope,
-    UnresolvedCandidateInfo
+import type {
+    ReferenceCandidateDiagnostic,
+    ReferenceSymbolScope
 } from '../../indexing/CrossFileReferenceEngine'
 import type { ReferenceRole } from '../../indexing/ReferenceOccurrences'
 import type { ImplementationDiagnostics, ImplementationLimitation } from '../../indexing/ImplementationEngine'
@@ -369,7 +369,13 @@ interface WorkspaceDiagnostics {
 }
 
 interface ReferenceDiagnostics extends WorkspaceDiagnostics {
-    readonly unresolvedCandidates: readonly UnresolvedCandidateInfo[]
+    readonly unresolvedCandidates: readonly ReferenceCandidateDiagnostic[]
+}
+
+export function encodeReferenceCandidates (
+    candidates: readonly ReferenceCandidateDiagnostic[]
+): ReferenceCandidateDiagnostic[] {
+    return candidates.map(({ uri, range, expression, causeCode }) => ({ uri, range, expression, causeCode }))
 }
 
 export type ReferencesResult = ReferenceDiagnostics & (

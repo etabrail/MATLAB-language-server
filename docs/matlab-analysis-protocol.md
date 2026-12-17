@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v50
+# MATLAB Analysis Protocol v51
 
 ## Overview
 
@@ -7,7 +7,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 ```json
 {
   "experimental": {
-    "matlabAnalysisProtocol": { "version": 50 }
+    "matlabAnalysisProtocol": { "version": 51 }
   }
 }
 ```
@@ -16,7 +16,7 @@ Serena and the server accept only the exact version object shown above. Other ve
 
 Both peers require Node.js `>=26.0.0` with no support for older Node.js releases. The server refuses to start on Node.js 25 or earlier.
 
-Install both repositories as a matched v50 pair. Both sides reject v45, v46, v47, v48 and v49. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v51 pair. Both sides reject v45, v46, v47, v48, v49 and v50. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -389,6 +389,26 @@ The response also requires `files` and `unresolvedCandidates`. The target and sc
 | `unsupported` with a verified target | Require `targetEntityId`. Include `symbolScope` only if known. | Return only the target entity and its file with empty `sites`. |
 | `unsupported` without a verified target | Omit `targetEntityId` and `symbolScope`. | Return empty `files`. |
 
+#### Unresolved reference candidates
+
+`matlab/referencesWithStatus` and `matlab/planMutation` refusals use the same unresolved-candidate record. Every record has exactly four keys: `uri`, `range`, `expression` and `causeCode`. `uri` is a canonical absolute file URI, `range` uses UTF-16 coordinates, and `expression` is nonblank. The server keeps detailed internal analysis reasons off the wire. Serena validates every record before project filtering and derives `NavigationUnresolvedCandidate.reason` from this closed table for all three operations.
+
+| `causeCode` | Serena explanation |
+| --- | --- |
+| `conditional_import` | A conditional or loop-scoped import prevents verification. |
+| `dynamic_dispatch` | MATLAB could not verify a dynamic call. |
+| `inheritance` | MATLAB could not verify an inherited reference. |
+| `unverified_reference` | MATLAB could not verify the reference. |
+| `ambiguous_reference` | The reference is ambiguous. |
+| `script_argument_uncertain` | An earlier script may have changed the value passed to 'run'. |
+| `script_target_unresolved` | MATLAB could not verify the script target. |
+| `script_effects_unverified` | MATLAB resolved the script but could not verify its effects. |
+| `script_variable_conflict` | The script defines a variable that conflicts with the selected name. |
+| `caller_variable_conflict` | A caller variable can change how the script resolves the selected name. |
+| `script_scope_uncertain` | The script may affect references to the selected symbol in this scope. |
+
+Candidate order, repeated findings and empty arrays are preserved. An excluded candidate still causes partial coverage and contributes one path-free dropped diagnostic. No endpoint accepts a candidate-level `reason`, `message`, legacy `cause`, or any other extra field.
+
 Each element of `files` has exactly three fields: `revision`, `entities`, and `sites`. `revision` is the open or closed source record described above. `entities` holds the target or resolved owners in that file. `sites` is an array of references in that revision. Include one group per canonical file, ordered by indexed URI. Include the target entity's file even when declaration filtering leaves `sites` empty. Each other group must contain at least one site and may have empty `entities` when all of its sites have unresolved owners. Files mentioned only in diagnostics do not get a group.
 
 A site has exactly `range`, `role` and `owner`. It inherits its URI from `revision`. The range uses UTF-16 coordinates. `role` is one of `declaration`, `identifier`, `import`, `metaclass`, `string_dispatch` or `run_script`. Each confirmed physical `(canonical file, range)` occurrence is classified once per attempt: target declaration ranges take `declaration`, verified physical constructs (`import`, `metaclass`, `string_dispatch`, `run_script`) take precedence over generic `identifier` evidence regardless of discovery order, and ranges are unique within each file group. `includeDeclaration` and `includeImports` filter finalized roles before caller files are pinned or owners resolved; standard LSP references, rename and safe delete project from the same per-attempt collection. Order sites by start position, end position and `role`.
@@ -497,7 +517,7 @@ Return all applicable arrays, even when empty. Each record has only the fields s
 | Array | Required for | Contents |
 | --- | --- | --- |
 | `failedFiles`, `skippedFiles` | Both operations | Absolute file URIs for files that failed to index or exceeded the analysis size limit, respectively. |
-| `unresolvedCandidates` | Both operations | On `referencesWithStatus`, each record has exact keys `uri`, `range`, `expression`, `causeCode` and `reason`; on `planMutation` refusals, exact keys `uri`, `range`, `expression` and `causeCode`. `causeCode` is one of `conditional_import`, `dynamic_dispatch`, `inheritance`, `unverified_reference`, `ambiguous_reference`, `script_argument_uncertain`, `script_target_unresolved`, `script_effects_unverified`, `script_variable_conflict`, `caller_variable_conflict` or `script_scope_uncertain`. |
+| `unresolvedCandidates` | Both operations | The same [unresolved reference candidate](#unresolved-reference-candidates) records and cause-derived explanations used by `referencesWithStatus`. |
 | `blockingSites` | Both operations | Each confirmed non-declaration reference preventing an edit has `uri`, `range`, and `role` (`identifier`, `import`, `metaclass`, `string_dispatch` or `run_script`). Require `expression` from the confirmed occurrence for `string_dispatch` and `run_script`, and omit it for the other roles. Exclude declarations and self-references inside property accessors removed with the property. |
 | `collisions` | Rename only | A discriminated union over source bindings, name, layout, precedence, and filesystem conflicts (literal and script references are `blockingSites`). Variable, explicit-import, function declaration, and class-member conflicts use exact keys `{kind: "binding_conflict", bindingKind, uri, range}` where `bindingKind` is `"variable"`, `"explicit_import"`, `"primary_function"`, `"local_function"`, `"nested_function"`, `"class_name"`, `"method"`, `"property"`, `"event"`, or `"enumeration_member"` and `range` is the required defining identifier range (no `message` or `relatedUri`). For `variable`, `range` is the owner's parameter, persistent/global declaration, or earliest defining assignment (using the first component of dotted assignments); nested scopes without an explicit declaration share the enclosing binding. For `explicit_import`, `uri` and `range` identify the winning effective exact import's last component at its original URI, or the pre-existing direct import's last component when a renamed direct import would claim the same alias in that scope. For class and class-member renames, `class_name` points to the owning `classdef` identifier (an explicit constructor shares this name and is not reported twice), `method` points to the concrete implementation's name identifier (the external `@Class/method.m` definition when prototyped, or the prototype identifier for abstract/prototype-only methods), `property` points to the property identifier (falling back to the `get.` then `set.` suffix for accessor-only declarations), `event` points to the `events` block identifier, and `enumeration_member` points to the `enumeration` block identifier. Each physical binding is reported at most once per rename attempt; direct import clashes are emitted first per file, followed by variable and nested-function bindings in scope order, while bare-call `shadows_bare_reference`, `step1_variable_capture`, `step2_exact_import_capture`, and `step2_import_hijack` findings remain per occurrence. A disputed alias stops Step 1/Step 2 lookup for dependent sites without falling through to lower-precedence steps. Caller-site captures and reference shadows use `{kind: "site_conflict", uri, range, cause}` with optional `relatedUri`, where `range` is required and belongs to `uri`, and `cause` is one of [RenameSiteConflictCause](../src/refactoring/MatlabRenameValidator.ts) (`shadows_bare_reference`, `pre_r2026a_class_precedence`, or the 13 `step…` codes). Each physical `(uri, range)` carries at most one winning `site_conflict` per attempt: per-scope Step 1/Step 2 decisions and unedited-reference ranges are shared across edited callers and reverse-wildcard files, so an effective exact import outranks a wildcard import in either statement order and reports `step2_import_hijack` once per affected call without rescanning a mixed-import scope. Independent scopes in the same file retain their own findings and the existing emission order. Destination shadowing uses `{kind: "destination_conflict", uri, cause}` with optional `relatedUri` and no `range`, where `cause` is one of [RenameDestinationConflictCause](../src/refactoring/MatlabRenameValidator.ts) (`builtin_shadowing`, `simulink_model_shadowing`, `namespace_or_path_shadowing`, `namespace_precedence_shadowing`, `path_shadowing`, `pre_r2026a_class_precedence`). Each distinct `(cause, canonical uri, canonical relatedUri)` is emitted once per attempt even when both default and package-root lookup contexts match; distinct related paths and distinct causes remain separate records. Generic top-level collision kinds (`builtin_shadowing`, `simulink_model_shadowing`, `namespace_or_path_shadowing`, `namespace_precedence_shadowing`, `path_shadowing`, `pre_r2026a_class_precedence`, `shadows_bare_reference`, and the `step…` kinds) as well as `local_scope_collision`, `import_collision`, `function_conflict`, `functionKind`, `step2_exact_import_conflict`, `step2_exact_import_variable_conflict`, `step2_exact_import_nested_fn_conflict`, `class_member_collision`, `constructor_name_collision`, and `accessor_collision` are retired. Filesystem destination and sibling-shadowing findings are grouped into one `resource_conflict` record per canonical path: exact keys `{kind: "resource_conflict", uri, causes}` where `causes` is `["destination_exists"]`, `["filesystem_shadowing"]`, or `["destination_exists", "filesystem_shadowing"]` (no `message`, `range`, or `relatedUri`). Standalone `destination_exists` and `filesystem_shadowing` kinds are retired. |
 
