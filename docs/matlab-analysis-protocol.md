@@ -544,7 +544,7 @@ A stale result stops the transaction before any write. A synchronization failure
 
 Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in both `tests/fixtures/matlab-source-revision.json` and `tests/fixtures/matlab-navigation.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 282 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
+The gate requires every case in Serena's `test/solidlsp/matlab/paired_cases.txt` to pass exactly once with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. Case numbers below are manifest line numbers. Append new cases to preserve those references.
 
 | Cases | Checks |
 | ---: | --- |
