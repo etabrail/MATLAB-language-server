@@ -37,6 +37,7 @@ import ClientCapabilitiesManager from '../src/lifecycle/ClientCapabilitiesManage
 import DocumentIndexer from '../src/indexing/DocumentIndexer'
 import WorkspaceIndexer from '../src/indexing/WorkspaceIndexer'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../src/lifecycle/ConfigurationManager'
+import { MATLAB_ANALYSIS_PROTOCOL_VERSION } from '../src/lifecycle/MatlabAnalysisProtocol'
 import { MatlabConnection } from '../src/lifecycle/MatlabCommunicationManager'
 import MatlabLifecycleManager from '../src/lifecycle/MatlabLifecycleManager'
 import MVM, { IMVM, MatlabMVMConnectionState } from '../src/mvm/impl/MVM'
@@ -57,7 +58,6 @@ import PathSynchronizer from '../src/lifecycle/PathSynchronizer'
 import PathResolver from '../src/providers/navigation/PathResolver'
 import { startServer } from '../src/server'
 
-const MATLAB_ANALYSIS_PROTOCOL_VERSION = 38
 const analysisCapabilities = { matlabAnalysisProtocol: { version: MATLAB_ANALYSIS_PROTOCOL_VERSION } } as const
 
 interface MockLspConnection {
@@ -963,6 +963,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
             outcome: 'analyzed' as const,
             callerId: 'e1',
             callerKind: 'function' as const,
+            callees: [],
             sites: [],
             files: []
         }

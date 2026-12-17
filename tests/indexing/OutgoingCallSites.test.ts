@@ -3,19 +3,22 @@
 import * as assert from 'assert'
 import { Range } from 'vscode-languageserver'
 import OutgoingCallSites from '../../src/indexing/OutgoingCallSites'
-import type { CallEdge, CallSite } from '../../src/providers/navigation/MatlabNavigationProtocol'
+import type { CallSite, ProvenCallEdge } from '../../src/providers/navigation/MatlabNavigationProtocol'
+import { expandCallees, resolveEdgeCallee } from '../helpers/navigationAnalysisTestSupport'
 
 describe('OutgoingCallSites', () => {
     it('preserves three distinct occurrences of one target in sorted order and ignores exact duplicates', () => {
         const collector = new OutgoingCallSites()
-        const helperEdgeDirect: CallEdge = {
-            target: { kind: 'entity', entityId: 'e_helper' },
+        const helperEdgeDirect: ProvenCallEdge = {
+            kind: 'entity',
+            entityId: 'e_helper',
             targetKind: 'local_function',
             edgeKind: 'direct_call',
             isVirtualDispatch: false
         }
-        const helperEdgeHandle: CallEdge = {
-            target: { kind: 'entity', entityId: 'e_helper' },
+        const helperEdgeHandle: ProvenCallEdge = {
+            kind: 'entity',
+            entityId: 'e_helper',
             targetKind: 'local_function',
             edgeKind: 'function_handle',
             isVirtualDispatch: false
@@ -47,34 +50,39 @@ describe('OutgoingCallSites', () => {
             edges: [helperEdgeDirect]
         })
 
-        const sites = collector.finish()
+        const { callees, sites } = collector.finish()
+        assert.deepStrictEqual(callees, [{ kind: 'entity', entityId: 'e_helper', targetKind: 'local_function' }])
         assert.strictEqual(sites.length, 3)
         const helperSites = sites.filter(
             (s): s is Extract<CallSite, { kind: 'resolved' }> => s.kind === 'resolved'
         )
-        assert.deepStrictEqual(helperSites.map(s => [s.range.start.line, s.edges[0].edgeKind]), [
-            [3, 'direct_call'], [4, 'function_handle'], [6, 'direct_call']
+        assert.deepStrictEqual(helperSites.map(s => [s.range.start.line, s.edges[0].calleeId, s.edges[0].edgeKind]), [
+            [3, 0, 'direct_call'], [4, 0, 'function_handle'], [6, 0, 'direct_call']
         ])
         assert.strictEqual(helperSites[1].edges.length, 1)
+        assert.deepStrictEqual(resolveEdgeCallee({ callees }, helperSites[0].edges[0]), callees[0])
     })
 
     it('preserves multiple distinct edges at one occurrence in arrival order and retains a distinct unresolved site', () => {
         const collector = new OutgoingCallSites()
         const rangeMulti = Range.create(2, 4, 2, 12)
-        const edgeA: CallEdge = {
-            target: { kind: 'entity', entityId: 'e_method_a' },
+        const edgeA: ProvenCallEdge = {
+            kind: 'entity',
+            entityId: 'e_method_a',
             targetKind: 'method',
             edgeKind: 'direct_call',
             isVirtualDispatch: true
         }
-        const edgeB: CallEdge = {
-            target: { kind: 'entity', entityId: 'e_method_b' },
+        const edgeB: ProvenCallEdge = {
+            kind: 'entity',
+            entityId: 'e_method_b',
             targetKind: 'method',
             edgeKind: 'direct_call',
             isVirtualDispatch: true
         }
-        const edgeAStatic: CallEdge = {
-            target: { kind: 'entity', entityId: 'e_method_a' },
+        const edgeAStatic: ProvenCallEdge = {
+            kind: 'entity',
+            entityId: 'e_method_a',
             targetKind: 'method',
             edgeKind: 'superclass_call',
             isVirtualDispatch: false
@@ -103,22 +111,25 @@ describe('OutgoingCallSites', () => {
             candidates: []
         })
 
-        const sites = collector.finish()
+        const { callees, sites } = collector.finish()
+        assert.deepStrictEqual(expandCallees({ callees }), [
+            { calleeId: 0, kind: 'entity', entityId: 'e_method_a', targetKind: 'method' },
+            { calleeId: 1, kind: 'entity', entityId: 'e_method_b', targetKind: 'method' }
+        ])
         assert.strictEqual(sites.length, 2)
         assert.strictEqual(sites[0].kind, 'resolved')
         if (sites[0].kind === 'resolved') {
-            assert.strictEqual(sites[0].edges.length, 2)
-            assert.deepStrictEqual(
-                sites[0].edges.map(e => e.target.kind === 'entity' ? e.target.entityId : ''),
-                ['e_method_a', 'e_method_b']
-            )
+            assert.deepStrictEqual(sites[0].edges, [
+                { calleeId: 0, edgeKind: 'direct_call', isVirtualDispatch: true },
+                { calleeId: 1, edgeKind: 'direct_call', isVirtualDispatch: true }
+            ])
         }
         assert.strictEqual(sites[1].kind, 'unresolved')
         if (sites[1].kind === 'unresolved') {
             assert.strictEqual(sites[1].issue, 'untyped_receiver')
         }
 
-        // Different edge kind / virtual flag at same occurrence is preserved
+        // Different edge kind / virtual flag at same occurrence is preserved without adding a new callee row
         collector.record({
             range: rangeMulti,
             expression: 'obj.work',
@@ -126,17 +137,23 @@ describe('OutgoingCallSites', () => {
             edges: [edgeAStatic]
         })
         const updated = collector.finish()
-        assert.strictEqual(updated[0].kind, 'resolved')
-        if (updated[0].kind === 'resolved') {
-            assert.strictEqual(updated[0].edges.length, 3)
+        assert.deepStrictEqual(updated.callees, callees)
+        assert.strictEqual(updated.sites[0].kind, 'resolved')
+        if (updated.sites[0].kind === 'resolved') {
+            assert.deepStrictEqual(updated.sites[0].edges, [
+                { calleeId: 0, edgeKind: 'direct_call', isVirtualDispatch: true },
+                { calleeId: 1, edgeKind: 'direct_call', isVirtualDispatch: true },
+                { calleeId: 0, edgeKind: 'superclass_call', isVirtualDispatch: false }
+            ])
         }
     })
 
     it('never allows a resolved branch to overwrite a failed proof at the same site and preserves candidates', () => {
         const collector = new OutgoingCallSites()
         const range = Range.create(8, 4, 8, 12)
-        const provenEdge: CallEdge = {
-            target: { kind: 'entity', entityId: 'e_proven' },
+        const provenEdge: ProvenCallEdge = {
+            kind: 'entity',
+            entityId: 'e_proven',
             targetKind: 'function',
             edgeKind: 'direct_call',
             isVirtualDispatch: false
@@ -165,7 +182,8 @@ describe('OutgoingCallSites', () => {
             edges: [provenEdge]
         })
 
-        const sites = collector.finish()
+        const { callees, sites } = collector.finish()
+        assert.deepStrictEqual(callees, [])
         assert.strictEqual(sites.length, 1)
         assert.strictEqual(sites[0].kind, 'unresolved')
         if (sites[0].kind === 'unresolved') {
@@ -215,7 +233,8 @@ describe('OutgoingCallSites', () => {
             candidates: [{ kind: 'label', label: 'fourth' }]
         })
 
-        const sites = collector.finish()
+        const { callees, sites } = collector.finish()
+        assert.deepStrictEqual(callees, [])
         assert.strictEqual(sites.length, 1)
         assert.strictEqual(sites[0].kind, 'unresolved')
         if (sites[0].kind === 'unresolved') {
@@ -228,99 +247,148 @@ describe('OutgoingCallSites', () => {
         }
     })
 
+    it('assigns first-use callee IDs across sorted sites while ignoring unresolved sites, provenEdges, and candidates', () => {
+        const collector = new OutgoingCallSites()
+        const entityEdge = (entityId: string): ProvenCallEdge => ({
+            kind: 'entity',
+            entityId,
+            targetKind: 'function',
+            edgeKind: 'direct_call',
+            isVirtualDispatch: false
+        })
+        const externalTarget = { origin: 'builtin' as const, qualifiedName: 'nargin', kind: 'builtin' as const }
+        const builtinEdge: ProvenCallEdge = {
+            kind: 'external',
+            externalTarget,
+            edgeKind: 'direct_call',
+            isVirtualDispatch: false
+        }
+
+        // Record out of order: line 5 unresolved (with provenEdges + candidates), line 2 resolved, line 8 resolved
+        collector.record({
+            range: Range.create(8, 0, 8, 8),
+            expression: 'nargin',
+            kind: 'resolved',
+            edges: [builtinEdge]
+        })
+        collector.record({
+            range: Range.create(5, 0, 5, 10),
+            expression: 'unverified',
+            kind: 'unresolved',
+            issue: 'unverified_target',
+            reason: 'Target binary is unverified.',
+            candidates: [{ kind: 'label', label: 'candidateOnly' }],
+            provenEdges: [entityEdge('e_unverified')]
+        })
+        collector.record({
+            range: Range.create(2, 0, 2, 8),
+            expression: 'alpha',
+            kind: 'resolved',
+            edges: [entityEdge('e_alpha')]
+        })
+        collector.record({
+            range: Range.create(9, 0, 9, 8),
+            expression: 'alphaAgain',
+            kind: 'resolved',
+            edges: [entityEdge('e_alpha')]
+        })
+
+        const { callees, sites } = collector.finish()
+        assert.deepStrictEqual(callees, [
+            { kind: 'entity', entityId: 'e_alpha', targetKind: 'function' },
+            { kind: 'external', externalTarget }
+        ])
+        assert.deepStrictEqual(sites.map(s => s.kind === 'resolved' ? [s.range.start.line, s.edges[0].calleeId] : [s.range.start.line, s.kind]), [
+            [2, 0],
+            [5, 'unresolved'],
+            [8, 1],
+            [9, 0]
+        ])
+        const unresolved = sites[1]
+        assert.strictEqual(unresolved.kind, 'unresolved')
+        if (unresolved.kind === 'unresolved') {
+            assert.deepStrictEqual(unresolved.candidates, [
+                { kind: 'label', label: 'candidateOnly' },
+                { kind: 'local', label: 'e_unverified', entityId: 'e_unverified' }
+            ])
+        }
+    })
+
     describe('V9 identity', () => {
         it('collapses identical external edges and separates different origins, URIs, edge kinds, dispatch flags, and occurrences', () => {
             const collector = new OutgoingCallSites()
             const r1 = Range.create(2, 4, 2, 12)
             const r2 = Range.create(5, 4, 5, 12)
 
-            const fileEdgeA: CallEdge = {
-                target: {
-                    kind: 'external',
-                    externalTarget: {
-                        origin: 'file',
-                        qualifiedName: 'foo',
-                        kind: 'function',
-                        uri: 'file:///C:/toolboxA/foo.m'
-                    }
+            const fileEdgeA: ProvenCallEdge = {
+                kind: 'external',
+                externalTarget: {
+                    origin: 'file',
+                    qualifiedName: 'foo',
+                    kind: 'function',
+                    uri: 'file:///C:/toolboxA/foo.m'
                 },
-                targetKind: 'function',
                 edgeKind: 'direct_call',
                 isVirtualDispatch: false
             }
-            const fileEdgeADupCase: CallEdge = {
-                target: {
-                    kind: 'external',
-                    externalTarget: {
-                        origin: 'file',
-                        qualifiedName: 'foo',
-                        kind: 'function',
-                        uri: 'file:///c%3A/toolboxA/foo.m'
-                    }
+            const fileEdgeADupCase: ProvenCallEdge = {
+                kind: 'external',
+                externalTarget: {
+                    origin: 'file',
+                    qualifiedName: 'foo',
+                    kind: 'function',
+                    uri: 'file:///c%3A/toolboxA/foo.m'
                 },
-                targetKind: 'function',
                 edgeKind: 'direct_call',
                 isVirtualDispatch: false
             }
-            const fileEdgeB: CallEdge = {
-                target: {
-                    kind: 'external',
-                    externalTarget: {
-                        origin: 'file',
-                        qualifiedName: 'foo',
-                        kind: 'function',
-                        uri: 'file:///C:/toolboxB/foo.m'
-                    }
+            const fileEdgeB: ProvenCallEdge = {
+                kind: 'external',
+                externalTarget: {
+                    origin: 'file',
+                    qualifiedName: 'foo',
+                    kind: 'function',
+                    uri: 'file:///C:/toolboxB/foo.m'
                 },
-                targetKind: 'function',
                 edgeKind: 'direct_call',
                 isVirtualDispatch: false
             }
-            const metaEdge: CallEdge = {
-                target: {
-                    kind: 'external',
-                    externalTarget: {
-                        origin: 'metadata',
-                        qualifiedName: 'foo',
-                        kind: 'class'
-                    }
+            const metaEdge: ProvenCallEdge = {
+                kind: 'external',
+                externalTarget: {
+                    origin: 'metadata',
+                    qualifiedName: 'foo',
+                    kind: 'class'
                 },
-                targetKind: 'class',
                 edgeKind: 'constructor',
                 isVirtualDispatch: false
             }
-            const builtinEdge: CallEdge = {
-                target: {
-                    kind: 'external',
-                    externalTarget: {
-                        origin: 'builtin',
-                        qualifiedName: 'foo',
-                        kind: 'builtin'
-                    }
+            const builtinEdge: ProvenCallEdge = {
+                kind: 'external',
+                externalTarget: {
+                    origin: 'builtin',
+                    qualifiedName: 'foo',
+                    kind: 'builtin'
                 },
-                targetKind: 'builtin',
                 edgeKind: 'direct_call',
                 isVirtualDispatch: false
             }
-            const fileEdgeHandle: CallEdge = {
+            const fileEdgeHandle: ProvenCallEdge = {
                 ...fileEdgeA,
                 edgeKind: 'function_handle'
             }
-            const fileEdgeVirtual: CallEdge = {
-                target: {
-                    kind: 'external',
-                    externalTarget: {
-                        origin: 'file',
-                        qualifiedName: 'foo',
-                        kind: 'method',
-                        uri: 'file:///C:/toolboxA/foo.m'
-                    }
+            const fileEdgeVirtual: ProvenCallEdge = {
+                kind: 'external',
+                externalTarget: {
+                    origin: 'file',
+                    qualifiedName: 'foo',
+                    kind: 'method',
+                    uri: 'file:///C:/toolboxA/foo.m'
                 },
-                targetKind: 'method',
                 edgeKind: 'direct_call',
                 isVirtualDispatch: true
             }
-            const fileEdgeNonVirtual: CallEdge = {
+            const fileEdgeNonVirtual: ProvenCallEdge = {
                 ...fileEdgeVirtual,
                 isVirtualDispatch: false
             }
@@ -328,42 +396,56 @@ describe('OutgoingCallSites', () => {
             collector.record({ range: r1, expression: 'foo', kind: 'resolved', edges: [fileEdgeA, fileEdgeADupCase, fileEdgeB, metaEdge, builtinEdge, fileEdgeHandle, fileEdgeVirtual, fileEdgeNonVirtual] })
             collector.record({ range: r2, expression: 'foo', kind: 'resolved', edges: [fileEdgeA] })
 
-            const sites = collector.finish()
+            const { callees, sites } = collector.finish()
+            assert.deepStrictEqual(expandCallees({ callees }), [
+                { calleeId: 0, kind: 'external', externalTarget: { origin: 'file', qualifiedName: 'foo', kind: 'function', uri: 'file:///C:/toolboxA/foo.m' } },
+                { calleeId: 1, kind: 'external', externalTarget: { origin: 'file', qualifiedName: 'foo', kind: 'function', uri: 'file:///C:/toolboxB/foo.m' } },
+                { calleeId: 2, kind: 'external', externalTarget: { origin: 'metadata', qualifiedName: 'foo', kind: 'class' } },
+                { calleeId: 3, kind: 'external', externalTarget: { origin: 'builtin', qualifiedName: 'foo', kind: 'builtin' } },
+                { calleeId: 4, kind: 'external', externalTarget: { origin: 'file', qualifiedName: 'foo', kind: 'method', uri: 'file:///C:/toolboxA/foo.m' } }
+            ])
             assert.strictEqual(sites.length, 2)
             assert.strictEqual(sites[0].kind, 'resolved')
             assert.strictEqual(sites[1].kind, 'resolved')
             if (sites[0].kind === 'resolved') {
-                assert.strictEqual(sites[0].edges.length, 7)
+                assert.deepStrictEqual(sites[0].edges, [
+                    { calleeId: 0, edgeKind: 'direct_call', isVirtualDispatch: false },
+                    { calleeId: 1, edgeKind: 'direct_call', isVirtualDispatch: false },
+                    { calleeId: 2, edgeKind: 'constructor', isVirtualDispatch: false },
+                    { calleeId: 3, edgeKind: 'direct_call', isVirtualDispatch: false },
+                    { calleeId: 0, edgeKind: 'function_handle', isVirtualDispatch: false },
+                    { calleeId: 4, edgeKind: 'direct_call', isVirtualDispatch: true },
+                    { calleeId: 4, edgeKind: 'direct_call', isVirtualDispatch: false }
+                ])
+            }
+            if (sites[1].kind === 'resolved') {
+                assert.deepStrictEqual(sites[1].edges, [
+                    { calleeId: 0, edgeKind: 'direct_call', isVirtualDispatch: false }
+                ])
             }
         })
 
         it('keeps metadata and builtin targets distinct even when same name and preserves label candidates on downgrade', () => {
             const collector = new OutgoingCallSites()
             const range = Range.create(3, 4, 3, 12)
-            const metaEdge: CallEdge = {
-                target: {
-                    kind: 'external',
-                    externalTarget: {
-                        origin: 'metadata',
-                        qualifiedName: 'Dup',
-                        kind: 'class'
-                    }
+            const metaEdge: ProvenCallEdge = {
+                kind: 'external',
+                externalTarget: {
+                    origin: 'metadata',
+                    qualifiedName: 'Dup',
+                    kind: 'class'
                 },
-                targetKind: 'class',
                 edgeKind: 'constructor',
                 isVirtualDispatch: false
             }
-            const metaEdgeSameNameDifferentOrigin: CallEdge = {
-                target: {
-                    kind: 'external',
-                    externalTarget: {
-                        origin: 'file',
-                        qualifiedName: 'Dup',
-                        kind: 'class',
-                        uri: 'file:///C:/ext/Dup.m'
-                    }
+            const metaEdgeSameNameDifferentOrigin: ProvenCallEdge = {
+                kind: 'external',
+                externalTarget: {
+                    origin: 'file',
+                    qualifiedName: 'Dup',
+                    kind: 'class',
+                    uri: 'file:///C:/ext/Dup.m'
                 },
-                targetKind: 'class',
                 edgeKind: 'constructor',
                 isVirtualDispatch: false
             }
@@ -381,7 +463,8 @@ describe('OutgoingCallSites', () => {
                 ]
             })
 
-            const sites = collector.finish()
+            const { callees, sites } = collector.finish()
+            assert.deepStrictEqual(callees, [])
             assert.strictEqual(sites.length, 1)
             assert.strictEqual(sites[0].kind, 'unresolved')
             if (sites[0].kind === 'unresolved') {

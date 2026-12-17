@@ -36,6 +36,7 @@ import {
     NavigationEntity,
     NavigationFile,
     NavigationSourceRecord,
+    OutgoingCallee,
     OutgoingParams,
     OutgoingResult,
     ReferencesParams
@@ -49,6 +50,7 @@ import {
     buildNavigationCodeInfo,
     commitNavigationFixtureSource,
     makeRawIdentifier,
+    resolveEdgeCallee,
     sha256Hex
 } from '../helpers/navigationAnalysisTestSupport'
 
@@ -2342,7 +2344,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
 
         function assertAnalyzedCalls (res: OutgoingResult): asserts res is AnalyzedCalls {
             assert.ok(res.outcome === 'analyzed')
-            const keys = ['outcome', 'callerId', 'callerKind', 'files', 'sites']
+            const keys = ['outcome', 'callerId', 'callerKind', 'callees', 'files', 'sites']
             if (res.prototypeId != null) keys.push('prototypeId')
             assert.deepStrictEqual(Object.keys(res).sort(), keys.sort())
 
@@ -2355,14 +2357,27 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             if (res.prototypeId != null) {
                 referencedIds.add(res.prototypeId)
             }
+            const usedCalleeIds = new Set<number>()
             for (const site of res.sites) {
                 if (site.kind === 'resolved') {
                     assert.ok(site.edges.length >= 1)
+                    const siteEdgeKeys = new Set<string>()
                     for (const edge of site.edges) {
-                        if (edge.target.kind === 'entity') {
-                            referencedIds.add(edge.target.entityId)
-                            const entityId = edge.target.entityId
-                            const targetEnt = entityById(res, entityId)
+                        assert.deepStrictEqual(Object.keys(edge).sort(), ['calleeId', 'edgeKind', 'isVirtualDispatch'])
+                        assert.ok(Number.isInteger(edge.calleeId) && edge.calleeId >= 0 && edge.calleeId < res.callees.length)
+                        const edgeKey = JSON.stringify([edge.calleeId, edge.edgeKind, edge.isVirtualDispatch])
+                        assert.ok(!siteEdgeKeys.has(edgeKey), 'Identical (calleeId, edgeKind, isVirtualDispatch) edges must be deduplicated per site')
+                        siteEdgeKeys.add(edgeKey)
+
+                        if (!usedCalleeIds.has(edge.calleeId)) {
+                            assert.strictEqual(edge.calleeId, usedCalleeIds.size, 'Callee IDs must be assigned in first-use order')
+                            usedCalleeIds.add(edge.calleeId)
+                        }
+
+                        const callee = resolveEdgeCallee(res, edge)
+                        if (callee.kind === 'entity') {
+                            referencedIds.add(callee.entityId)
+                            const targetEnt = entityById(res, callee.entityId)
                             assert.ok(targetEnt != null)
                             assert.ok(targetEnt.entityKind === 'symbol' || targetEnt.entityKind === 'file')
                         }
@@ -2372,6 +2387,26 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                         if (cand.kind === 'local') {
                             referencedIds.add(cand.entityId)
                         }
+                    }
+                }
+            }
+            assert.strictEqual(usedCalleeIds.size, res.callees.length, 'Every callee row must be referenced by at least one edge')
+            for (const callee of res.callees) {
+                if (callee.kind === 'entity') {
+                    assert.deepStrictEqual(Object.keys(callee).sort(), ['entityId', 'kind', 'targetKind'])
+                    assert.notStrictEqual(callee.targetKind, 'unknown')
+                    const targetEnt = entityById(res, callee.entityId)
+                    assert.ok(targetEnt != null)
+                    assert.ok(targetEnt.entityKind === 'symbol' || targetEnt.entityKind === 'file')
+                    if (targetEnt.entityKind === 'file') {
+                        assert.strictEqual(callee.targetKind, 'script')
+                    }
+                } else {
+                    assert.deepStrictEqual(Object.keys(callee).sort(), ['externalTarget', 'kind'])
+                    assert.notStrictEqual(callee.externalTarget.kind, 'property')
+                    assert.notStrictEqual(callee.externalTarget.kind, 'event')
+                    if (callee.externalTarget.kind === 'unknown') {
+                        assert.strictEqual(callee.externalTarget.origin, 'file')
                     }
                 }
             }
@@ -2471,7 +2506,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                             throw new Error('Expected first.kind=resolved, got ' + first.kind)
                         }
                         assert.strictEqual(first.edges.length, 1)
-                        const local = first.edges[0].target
+                        assert.strictEqual(first.edges[0].calleeId, 0)
+                        const local = resolveEdgeCallee(res, first.edges[0])
                         if (local.kind !== 'entity') {
                             throw new Error('Expected local.kind=entity, got ' + local.kind)
                         }
@@ -2483,6 +2519,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                             }
                             assert.strictEqual(second.issue, localBinary ? 'unverified_target' : 'not_found')
                             assert.ok(second.reason.trim().length > 0)
+                            assert.strictEqual(res.callees.length, 1)
                             return
                         }
                         if (second.kind !== 'resolved') {
@@ -2490,14 +2527,34 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                         }
                         assert.strictEqual(second.edges.length, 1)
                         const edge = second.edges[0]
+                        assert.strictEqual(edge.calleeId, 1)
+                        assert.strictEqual(res.callees.length, 2)
+                        const callee = resolveEdgeCallee(res, edge)
+                        if (callee.kind !== 'external') {
+                            throw new Error('Expected callee.kind=external, got ' + callee.kind)
+                        }
                         const expected = evidence === 'metadata' ? metadata : evidence === 'builtin' ? builtin : file
-                        assert.deepStrictEqual(JSON.parse(JSON.stringify(edge.target)), { kind: 'external', externalTarget: expected })
-                        assert.strictEqual(edge.targetKind, expected.kind)
+                        assert.deepStrictEqual(JSON.parse(JSON.stringify(callee.externalTarget)), expected)
                         if (evidence === 'metadata') assert.strictEqual(edge.edgeKind, 'constructor')
                         if (evidence === 'builtin') assert.strictEqual(h.getCheckBuiltinsCalls(), 1)
                     })
                 }
             }
+        })
+
+        it('emits an empty callees table when every outgoing site is unresolved', async () => {
+            const h = createHarness(false, 'C:/fixture')
+            const callerUri = toCanonicalFileUri('C:/fixture/allUnresolved.m')
+            const callerText = 'function y = allUnresolved(x)\n    y = missingFn(x);\nend\n'
+            h.seedClosed(callerUri, callerText, { codeInfo: buildNavigationCodeInfo(callerText) })
+
+            const res = await h.session.resolveOutgoingCalls(
+                { target: { kind: 'name', source: sourceFor(h, callerUri), selector: { kind: 'namePath', segments: [{ name: 'allUnresolved' }], matchMode: 'exact' } } },
+                h.documentManager
+            )
+            assertAnalyzedCalls(res)
+            assert.deepStrictEqual(res.callees, [])
+            assert.deepStrictEqual(res.sites.map(site => [site.kind, site.kind === 'unresolved' ? site.issue : null]), [['unresolved', 'not_found']])
         })
 
         for (const indexWorkspace of [false, true]) {
@@ -2548,19 +2605,19 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                         assert.strictEqual(res.sites[0].kind, 'resolved')
                         if (res.sites[0].kind === 'resolved') {
                             assert.strictEqual(res.sites[0].edges.length, 1)
-                            assert.strictEqual(res.sites[0].edges[0].targetKind, 'script')
-                            assert.strictEqual(res.sites[0].edges[0].edgeKind, 'dynamic_literal_call')
-                            assert.strictEqual(res.sites[0].edges[0].target.kind, 'entity')
-                            if (res.sites[0].edges[0].target.kind === 'entity') {
-                                const { entityId } = res.sites[0].edges[0].target
-                                const targetEntity = entityById(res, entityId)
-                                assert.ok(targetEntity != null)
-                                assert.strictEqual(targetEntity.entityKind, 'file')
-                                assert.strictEqual(entityUri(res, entityId), setupUri)
-                            }
+                            const edge = res.sites[0].edges[0]
+                            assert.strictEqual(edge.edgeKind, 'dynamic_literal_call')
+                            const callee = resolveEdgeCallee(res, edge)
+                            assert.ok(callee.kind === 'entity')
+                            assert.strictEqual(callee.targetKind, 'script')
+                            const targetEntity = entityById(res, callee.entityId)
+                            assert.ok(targetEntity != null)
+                            assert.strictEqual(targetEntity.entityKind, 'file')
+                            assert.strictEqual(entityUri(res, callee.entityId), setupUri)
                         }
                     } else {
                         assert.strictEqual(res.callerKind, 'script')
+                        assert.deepStrictEqual(res.callees, [])
                         assert.strictEqual(res.sites.length, 1)
                         assert.strictEqual(res.sites[0].kind, 'unresolved')
                     }
@@ -2599,7 +2656,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 assert.strictEqual(res.sites.length, 2)
                 for (const site of res.sites) {
                     assert.ok(site.kind === 'resolved')
-                    assert.deepStrictEqual(site.edges.map(edge => edge.target), [{ kind: 'entity', entityId: target.id }])
+                    assert.deepStrictEqual(site.edges, [{ calleeId: 0, edgeKind: 'dynamic_literal_call', isVirtualDispatch: false }])
+                    assert.deepStrictEqual(resolveEdgeCallee(res, site.edges[0]), { kind: 'entity', entityId: target.id, targetKind: 'script' })
                 }
             })
         }
@@ -2732,17 +2790,19 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             assert.deepStrictEqual(res.sites.map(site => {
                 assert.ok(site.kind === 'resolved')
                 assert.strictEqual(site.edges.length, 1)
-                const { edgeKind, target } = site.edges[0]
-                assert.ok(target.kind === 'entity')
-                return [site.range.start.line, edgeKind, target.entityId]
+                const { edgeKind, calleeId } = site.edges[0]
+                const callee = resolveEdgeCallee(res, site.edges[0])
+                assert.ok(callee.kind === 'entity')
+                return [site.range.start.line, edgeKind, calleeId, callee.entityId]
             }), [
-                [1, 'direct_call', db],
-                [2, 'direct_call', db],
-                [3, 'direct_call', local],
-                [4, 'function_handle', local],
-                [5, 'direct_call', nested],
-                [6, 'direct_call', local]
+                [1, 'direct_call', 0, db],
+                [2, 'direct_call', 0, db],
+                [3, 'direct_call', 1, local],
+                [4, 'function_handle', 1, local],
+                [5, 'direct_call', 2, nested],
+                [6, 'direct_call', 1, local]
             ])
+            assert.deepStrictEqual(res.callees.map(callee => callee.kind === 'entity' ? callee.entityId : ''), [db, local, nested])
 
             // Memoized PathResolver lookup for aa.dbToPower
             assert.strictEqual(h.getResolveCalls(), 1)
@@ -2856,9 +2916,17 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
 
             const resolvedSites = res.sites.filter((s): s is Extract<typeof s, { kind: 'resolved' }> => s.kind === 'resolved')
             const unresolvedSites = res.sites.filter((s): s is Extract<typeof s, { kind: 'unresolved' }> => s.kind === 'unresolved')
-            assert.ok(resolvedSites.some(s => s.edges.some(e => e.edgeKind === 'arguments_validator' && e.target.kind === 'external' && e.target.externalTarget.qualifiedName === 'mustBePositive')))
-            assert.ok(resolvedSites.some(s => s.edges.some(e => e.target.kind === 'external' && e.targetKind === 'builtin' && e.target.externalTarget.qualifiedName === 'nargin')))
-            assert.ok(resolvedSites.some(s => s.edges.some(e => e.target.kind === 'external' && e.targetKind === 'builtin' && e.target.externalTarget.qualifiedName === 'error')))
+            const externalCallees = resolvedSites
+                .flatMap(s => s.edges.map(e => resolveEdgeCallee(res, e)))
+                .filter((c): c is Extract<typeof c, { kind: 'external' }> => c.kind === 'external')
+            const isExternalCallee = (callee: OutgoingCallee): callee is Extract<OutgoingCallee, { kind: 'external' }> =>
+                callee.kind === 'external'
+            assert.ok(resolvedSites.some(s => s.edges.some(e => {
+                const callee = resolveEdgeCallee(res, e)
+                return e.edgeKind === 'arguments_validator' && isExternalCallee(callee) && callee.externalTarget.qualifiedName === 'mustBePositive'
+            })))
+            assert.ok(externalCallees.some(c => c.externalTarget.kind === 'builtin' && c.externalTarget.qualifiedName === 'nargin'))
+            assert.ok(externalCallees.some(c => c.externalTarget.kind === 'builtin' && c.externalTarget.qualifiedName === 'error'))
             const issues = new Set(unresolvedSites.map(s => s.issue))
             assert.ok(issues.has('indirect_handle_call'))
             assert.ok(issues.has('dynamic_dispatch'))
@@ -3052,7 +3120,10 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             assert.ok(computeEnt != null)
             const computeSites = subRes.sites.filter(
                 (s): s is Extract<typeof s, { kind: 'resolved' }> =>
-                    s.kind === 'resolved' && s.edges.some(e => e.target.kind === 'entity' && e.target.entityId === computeEnt.id)
+                    s.kind === 'resolved' && s.edges.some(e => {
+                        const callee = resolveEdgeCallee(subRes, e)
+                        return callee.kind === 'entity' && callee.entityId === computeEnt.id
+                    })
             )
             assert.deepStrictEqual(computeSites.map(s => [s.range.start.line, s.edges[0].edgeKind, s.edges[0].isVirtualDispatch]), [
                 [3, 'direct_call', true],
@@ -3357,8 +3428,11 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 assert.strictEqual(res.sites.length, 1)
                 assert.strictEqual(res.sites[0].kind, 'resolved')
                 if (res.sites[0].kind === 'resolved') {
-                    assert.strictEqual(res.sites[0].edges[0].targetKind, scripts.variants.first_column.expectedTargetKind)
-                    assert.strictEqual(res.sites[0].edges[0].edgeKind, scripts.variants.first_column.expectedEdgeKind)
+                    const edge = res.sites[0].edges[0]
+                    const callee = resolveEdgeCallee(res, edge)
+                    assert.ok(callee.kind === 'entity')
+                    assert.strictEqual(callee.targetKind, scripts.variants.first_column.expectedTargetKind)
+                    assert.strictEqual(edge.edgeKind, scripts.variants.first_column.expectedEdgeKind)
                 }
             }
 

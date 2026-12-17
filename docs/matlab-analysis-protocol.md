@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v38
+# MATLAB Analysis Protocol v39
 
 ## Overview
 
@@ -8,7 +8,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 {
   "experimental": {
     "matlabAnalysisProtocol": {
-      "version": 38
+      "version": 39
     }
   }
 }
@@ -16,7 +16,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 
 Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
-Install both repositories as a matched v38 pair. Both sides reject v37. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v39 pair. Both sides reject v38. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -41,7 +41,7 @@ Strict invariants enforced by both endpoints:
 
 - `qualifiedName` must be a non-blank string; `null` values, extra keys, legacy untagged records, and `fsPath` are rejected fail-closed as protocol errors.
 - Known workspace membership takes precedence over file extension and external metadata. Non-`.m` files inside the workspace (such as workspace `.mexw64` binaries) are never classified as external. Declaration lookup returns `status: "unsupported"`. Outgoing calls preserve all independently verified calls and report the unresolved site with `issue: "unverified_target"`. Serena derives partial coverage from that site.
-- For external outgoing-call edges, `targetKind` must equal `externalTarget.kind`, property/event targets are non-callable, and `"unknown"` is permitted only for file-backed external targets.
+- For external outgoing-call callees, `externalTarget.kind` supplies the target kind directly, property/event targets are non-callable, and `"unknown"` is permitted only for file-backed external targets.
 - Ambiguity candidates in `matlab/definitionWithStatus` and unresolved outgoing-call sites use a closed three-variant union:
   - `{ "kind": "local", "label": string, "entityId": string }` (backed by a verified local entity and source record)
   - `{ "kind": "external", "label": string, "externalTarget": ExternalTarget }` (backed by a verified external target)
@@ -428,14 +428,16 @@ Outgoing calls work with either workspace indexing setting. The server checks th
 
 The response has one of two closed forms.
 
-- `outcome: "analyzed"` requires `callerId`, `callerKind`, `sites`, and `files`. It permits an optional `prototypeId`. The sites can be resolved, unresolved or a mixture. Each unresolved site carries its own `issue` and `candidates`; non-ambiguous issues also carry `reason`, while ambiguous sites carry `ambiguityCodes`.
+- `outcome: "analyzed"` requires `callerId`, `callerKind`, `callees`, `sites`, and `files`. It permits an optional `prototypeId`. The sites can be resolved, unresolved or a mixture. Each unresolved site carries its own `issue` and `candidates`; non-ambiguous issues also carry `reason`, while ambiguous sites carry `ambiguityCodes`.
 - `outcome: "unsupported"` has only `outcome` and a nonempty `reason`.
 
 `callerId` identifies the physical executable symbol or proven script file. Include `prototypeId` only for a distinct, linked `@Class` method prototype. All site ranges use the physical caller's zero-based UTF-16 coordinates.
 
-Each resolved site has at least one edge. Each local edge points to a verified callable symbol (`symbol`) or proven script (`file`). Order sites by range start, range end and expression. Keep the first occurrence of identical edges at one site. Preserve distinct edge kinds, targets and virtual flags. A resolved branch cannot erase a failed proof.
+`callees` stores each resolved target once per response in first-use order across sorted sites and their retained edges. A local callee has exact keys `kind: "entity"`, `entityId` and `targetKind` (`"unknown"` is forbidden; a file entity requires `"script"`). An external callee has exact keys `kind: "external"` and `externalTarget`. Callee identities are unique: local by `entityId`, external by `(origin, qualifiedName, kind, canonicalFileKey(uri) | null)`.
 
-The `files` groups contain exactly the physical caller, optional linked prototype, resolved local targets, and local candidates, with one group per distinct local entity URI.
+Each resolved site has at least one edge `{ calleeId, edgeKind, isVirtualDispatch }`, where `calleeId` is a zero-based index into `callees`. Every `callees` row is referenced by at least one edge; an analyzed result with no resolved edges has `callees: []`. Unresolved sites and candidates never create callee rows. Order sites by range start, range end and expression. Keep the first occurrence of identical `(calleeId, edgeKind, isVirtualDispatch)` edges at one site. Preserve distinct edge kinds, callees and virtual flags. A resolved branch cannot erase a failed proof.
+
+The `files` groups contain exactly the physical caller, optional linked prototype, local callees, and local candidates, with one group per distinct local entity URI.
 
 Serena derives completeness after it applies project rules. If a site loses its last edge, its issue becomes `filtered_target`. If an edge remains, the site stays resolved. Any unresolved site or rejected edge or candidate makes the result `partial`. All other analyzed results are `complete`. Hiding external callees for display does not change completeness.
 

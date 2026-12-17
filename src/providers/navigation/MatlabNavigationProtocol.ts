@@ -122,19 +122,24 @@ export function normalizeAmbiguityCodes (codes: readonly AmbiguityCode[]): Ambig
     return [...distinct].sort()
 }
 
-export type CallTarget =
+export type OutgoingCallee =
     | {
         readonly kind: 'entity'
         readonly entityId: string
+        readonly targetKind: OutgoingCallTargetKind
     }
     | {
         readonly kind: 'external'
         readonly externalTarget: ExternalTarget
     }
 
+export type ProvenCallEdge = OutgoingCallee & {
+    readonly edgeKind: OutgoingCallEdgeKind
+    readonly isVirtualDispatch: boolean
+}
+
 export interface CallEdge {
-    readonly target: CallTarget
-    readonly targetKind: OutgoingCallTargetKind
+    readonly calleeId: number
     readonly edgeKind: OutgoingCallEdgeKind
     readonly isVirtualDispatch: boolean
 }
@@ -168,11 +173,16 @@ export type UnresolvedCallSite = UnresolvedCallSiteBase & (
 
 export type CallSite = ResolvedCallSite | UnresolvedCallSite
 
+export type ObservedCallSite =
+    | (Omit<ResolvedCallSite, 'edges'> & { readonly edges: readonly ProvenCallEdge[] })
+    | (UnresolvedCallSite & { readonly provenEdges?: readonly ProvenCallEdge[] })
+
 export interface AnalyzedCalls {
     readonly outcome: 'analyzed'
     readonly callerId: string
     readonly callerKind: OutgoingCallerKind
     readonly prototypeId?: string
+    readonly callees: readonly OutgoingCallee[]
     readonly sites: readonly CallSite[]
     readonly files: readonly NavigationFile[]
 }

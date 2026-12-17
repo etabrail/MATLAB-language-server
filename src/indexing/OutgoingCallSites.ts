@@ -7,10 +7,12 @@ import {
     normalizeAmbiguityCodes
 } from '../providers/navigation/MatlabNavigationProtocol'
 import type {
-    CallEdge,
     CallSite,
     DefinitionCandidateV6,
+    ObservedCallSite,
+    OutgoingCallee,
     OutgoingCallUnresolvedKind,
+    ProvenCallEdge,
     ResolvedCallSite,
     UnresolvedCallSite
 } from '../providers/navigation/MatlabNavigationProtocol'
@@ -19,7 +21,7 @@ interface MutableResolvedSite {
     readonly range: Range
     readonly expression: string
     readonly kind: 'resolved'
-    readonly edges: CallEdge[]
+    readonly edges: ProvenCallEdge[]
     readonly edgeKeys: Set<string>
 }
 
@@ -50,11 +52,14 @@ function occurrenceKey (range: Range, expression: string): string {
     return `${range.start.line}:${range.start.character}:${range.end.line}:${range.end.character}:${expression}`
 }
 
-function edgeIdentityKey (edge: CallEdge): string {
-    const targetKey = edge.target.kind === 'entity'
-        ? JSON.stringify(['entity', edge.target.entityId])
-        : JSON.stringify(['external', externalTargetKey(edge.target.externalTarget)])
-    return JSON.stringify([targetKey, edge.targetKind, edge.edgeKind, edge.isVirtualDispatch])
+function calleeIdentityKey (callee: OutgoingCallee): string {
+    return callee.kind === 'entity'
+        ? JSON.stringify(['entity', callee.entityId])
+        : JSON.stringify(['external', externalTargetKey(callee.externalTarget)])
+}
+
+function edgeIdentityKey (edge: ProvenCallEdge): string {
+    return JSON.stringify([calleeIdentityKey(edge), edge.edgeKind, edge.isVirtualDispatch])
 }
 
 function candidateIdentityKey (candidate: DefinitionCandidateV6): string {
@@ -68,20 +73,20 @@ function candidateIdentityKey (candidate: DefinitionCandidateV6): string {
 }
 
 function edgeToCandidate (
-    edge: CallEdge,
+    edge: ProvenCallEdge,
     labelForEntity?: (entityId: string) => string
 ): DefinitionCandidateV6 {
-    if (edge.target.kind === 'entity') {
+    if (edge.kind === 'entity') {
         return {
             kind: 'local',
-            label: labelForEntity != null ? labelForEntity(edge.target.entityId) : edge.target.entityId,
-            entityId: edge.target.entityId
+            label: labelForEntity != null ? labelForEntity(edge.entityId) : edge.entityId,
+            entityId: edge.entityId
         }
     }
     return {
         kind: 'external',
-        label: edge.target.externalTarget.qualifiedName,
-        externalTarget: edge.target.externalTarget
+        label: edge.externalTarget.qualifiedName,
+        externalTarget: edge.externalTarget
     }
 }
 
@@ -131,7 +136,7 @@ export default class OutgoingCallSites {
         }
     }
 
-    private appendEdge (target: MutableResolvedSite, edge: CallEdge): void {
+    private appendEdge (target: MutableResolvedSite, edge: ProvenCallEdge): void {
         const key = edgeIdentityKey(edge)
         if (!target.edgeKeys.has(key)) {
             target.edgeKeys.add(key)
@@ -139,7 +144,13 @@ export default class OutgoingCallSites {
         }
     }
 
-    record (site: CallSite): void {
+    private appendProvenEdges (target: MutableUnresolvedSite, edges: readonly ProvenCallEdge[] | undefined): void {
+        for (const edge of edges ?? []) {
+            this.appendCandidate(target, edgeToCandidate(edge, this.labelForEntity))
+        }
+    }
+
+    record (site: ObservedCallSite): void {
         const key = occurrenceKey(site.range, site.expression)
         const existing = this.entries.get(key)
 
@@ -198,6 +209,7 @@ export default class OutgoingCallSites {
             for (const cand of site.candidates) {
                 this.appendCandidate(entry, cand)
             }
+            this.appendProvenEdges(entry, site.provenEdges)
             this.entries.set(key, entry)
             return
         }
@@ -223,6 +235,7 @@ export default class OutgoingCallSites {
             for (const cand of site.candidates) {
                 this.appendCandidate(target, cand)
             }
+            this.appendProvenEdges(target, site.provenEdges)
             return
         }
 
@@ -249,21 +262,45 @@ export default class OutgoingCallSites {
         for (const cand of site.candidates) {
             this.appendCandidate(downgraded, cand)
         }
+        this.appendProvenEdges(downgraded, site.provenEdges)
         for (const edge of existing.edges) {
             this.appendCandidate(downgraded, edgeToCandidate(edge, this.labelForEntity))
         }
         this.entries.set(key, downgraded)
     }
 
-    finish (): CallSite[] {
+    finish (): { callees: OutgoingCallee[], sites: CallSite[] } {
         const sorted = Array.from(this.entries.values()).sort(compareSites)
-        return sorted.map((entry): CallSite => {
+        const callees: OutgoingCallee[] = []
+        const calleeIdByKey = new Map<string, number>()
+
+        const internCallee = (callee: OutgoingCallee): number => {
+            const key = calleeIdentityKey(callee)
+            const existingId = calleeIdByKey.get(key)
+            if (existingId !== undefined) {
+                return existingId
+            }
+            const id = callees.length
+            calleeIdByKey.set(key, id)
+            callees.push(
+                callee.kind === 'entity'
+                    ? { kind: 'entity', entityId: callee.entityId, targetKind: callee.targetKind }
+                    : { kind: 'external', externalTarget: callee.externalTarget }
+            )
+            return id
+        }
+
+        const sites = sorted.map((entry): CallSite => {
             if (entry.kind === 'resolved') {
                 const resolved: ResolvedCallSite = {
                     range: cloneRange(entry.range),
                     expression: entry.expression,
                     kind: 'resolved',
-                    edges: [...entry.edges]
+                    edges: entry.edges.map(edge => ({
+                        calleeId: internCallee(edge),
+                        edgeKind: edge.edgeKind,
+                        isVirtualDispatch: edge.isVirtualDispatch
+                    }))
                 }
                 return resolved
             }
@@ -286,5 +323,7 @@ export default class OutgoingCallSites {
                     }
             return unresolved
         })
+
+        return { callees, sites }
     }
 }

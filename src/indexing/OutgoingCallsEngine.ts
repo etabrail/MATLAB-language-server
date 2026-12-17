@@ -65,14 +65,14 @@ import {
 } from '../providers/navigation/MatlabNavigationProtocol'
 import type {
     AnalyzedCalls,
-    CallEdge,
     DefinitionCandidateV6,
     NavigationEntitySpec,
     OutgoingCallEdgeKind,
     OutgoingCallerKind,
     OutgoingCallTargetKind,
     OutgoingCallUnresolvedKind,
-    OutgoingResult
+    OutgoingResult,
+    ProvenCallEdge
 } from '../providers/navigation/MatlabNavigationProtocol'
 
 export type {
@@ -1290,7 +1290,8 @@ export async function analyzeOutgoingCalls (
         expression: string,
         issue: OutgoingCallUnresolvedKind,
         detail: string | readonly AmbiguityCode[],
-        candidates: readonly DefinitionCandidateV6[] = []
+        candidates: readonly DefinitionCandidateV6[] = [],
+        provenEdges: readonly ProvenCallEdge[] = []
     ): void => {
         if (issue === 'ambiguous') {
             if (typeof detail === 'string') {
@@ -1302,7 +1303,8 @@ export async function analyzeOutgoingCalls (
                 kind: 'unresolved',
                 issue,
                 ambiguityCodes: normalizeAmbiguityCodes(detail),
-                candidates
+                candidates,
+                ...(provenEdges.length > 0 ? { provenEdges } : {})
             })
             return
         }
@@ -1315,7 +1317,8 @@ export async function analyzeOutgoingCalls (
             kind: 'unresolved',
             issue,
             reason: detail,
-            candidates
+            candidates,
+            ...(provenEdges.length > 0 ? { provenEdges } : {})
         })
     }
 
@@ -1348,28 +1351,18 @@ export async function analyzeOutgoingCalls (
         ext: ExternalTarget,
         edgeKind: OutgoingCallEdgeKind,
         viaInstanceDispatch: boolean
-    ): CallEdge | null => {
+    ): ProvenCallEdge | null => {
         if (isNonCallableExternalKind(ext.kind)) {
             return null
         }
-        const mappedKind: OutgoingCallTargetKind = ((): OutgoingCallTargetKind => {
-            switch (ext.kind) {
-                case 'class': return 'class'
-                case 'function': return 'function'
-                case 'method': return 'method'
-                case 'builtin': return 'builtin'
-                case 'script': return 'script'
-                default: return 'unknown'
-            }
-        })()
         const effectiveEdgeKind: OutgoingCallEdgeKind =
-            edgeKind === 'direct_call' && mappedKind === 'class'
+            edgeKind === 'direct_call' && ext.kind === 'class'
                 ? 'constructor'
                 : edgeKind
-        const isVirtual = viaInstanceDispatch && edgeKind !== 'superclass_call' && mappedKind === 'method'
+        const isVirtual = viaInstanceDispatch && edgeKind !== 'superclass_call' && ext.kind === 'method'
         return {
-            target: { kind: 'external', externalTarget: ext },
-            targetKind: mappedKind,
+            kind: 'external',
+            externalTarget: ext,
             edgeKind: effectiveEdgeKind,
             isVirtualDispatch: isVirtual
         }
@@ -1383,7 +1376,7 @@ export async function analyzeOutgoingCalls (
         viaInstanceDispatch: boolean
     ): void => {
         if (res.status === 'resolved') {
-            const edges: CallEdge[] = []
+            const edges: ProvenCallEdge[] = []
             const unverifiedReasons: string[] = []
             for (const loc of res.locations) {
                 const classified = classifyWorkspaceLocation(loc.uri, loc.range, trackedView)
@@ -1418,7 +1411,8 @@ export async function analyzeOutgoingCalls (
                         : edgeKind
                 const isVirtual = viaInstanceDispatch && edgeKind !== 'superclass_call' && classified.isVirtualEligible
                 edges.push({
-                    target: { kind: 'entity', entityId },
+                    kind: 'entity',
+                    entityId,
                     targetKind: classified.kind,
                     edgeKind: effectiveEdgeKind,
                     isVirtualDispatch: isVirtual
@@ -1426,20 +1420,7 @@ export async function analyzeOutgoingCalls (
             }
 
             if (unverifiedReasons.length > 0) {
-                const provenCandidates: DefinitionCandidateV6[] = edges.map(edge =>
-                    edge.target.kind === 'entity'
-                        ? {
-                                kind: 'local',
-                                label: entityLabelById.get(edge.target.entityId) ?? edge.target.entityId,
-                                entityId: edge.target.entityId
-                            }
-                        : {
-                                kind: 'external',
-                                label: edge.target.externalTarget.qualifiedName,
-                                externalTarget: edge.target.externalTarget
-                            }
-                )
-                recordUnresolvedSite(fromRange, expression, 'unverified_target', unverifiedReasons[0], provenCandidates)
+                recordUnresolvedSite(fromRange, expression, 'unverified_target', unverifiedReasons[0], [], edges)
                 return
             }
 
@@ -1594,7 +1575,8 @@ export async function analyzeOutgoingCalls (
                         expression: runCall.expression,
                         kind: 'resolved',
                         edges: [{
-                            target: { kind: 'entity', entityId },
+                            kind: 'entity',
+                            entityId,
                             targetKind: 'script',
                             edgeKind: 'dynamic_literal_call',
                             isVirtualDispatch: false
@@ -2038,12 +2020,14 @@ export async function analyzeOutgoingCalls (
         }
     }
 
+    const { callees, sites } = sitesCollector.finish()
     return {
         outcome: 'analyzed',
         callerId,
         callerKind: caller.callerKind,
         ...(prototypeId != null ? { prototypeId } : {}),
-        sites: sitesCollector.finish(),
+        callees,
+        sites,
         files: builder.buildFiles()
     }
 }

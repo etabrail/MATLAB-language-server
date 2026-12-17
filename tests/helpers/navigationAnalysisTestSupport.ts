@@ -3,7 +3,12 @@
 import assert from 'assert'
 import * as crypto from 'crypto'
 import FileInfoIndex, { CodeInfo, FileIndexEntry } from '../../src/indexing/FileInfoIndex'
-import type { ImplementationsResult, ReferencesResult } from '../../src/providers/navigation/MatlabNavigationProtocol'
+import type {
+    CallEdge,
+    ImplementationsResult,
+    OutgoingCallee,
+    ReferencesResult
+} from '../../src/providers/navigation/MatlabNavigationProtocol'
 import {
     normalizeMatlabSourceText,
     toCanonicalFileUri
@@ -28,6 +33,23 @@ export function assertCompleteNavigation<T extends ReferencesResult | Implementa
         assert.deepStrictEqual(result.unresolvedSuperclasses, [])
         assert.deepStrictEqual(result.cycles, [])
     }
+}
+
+export type IndexedOutgoingCallee = OutgoingCallee & { readonly calleeId: number }
+
+export function resolveEdgeCallee (
+    result: { readonly callees: readonly OutgoingCallee[] },
+    edge: CallEdge
+): OutgoingCallee {
+    const callee = result.callees[edge.calleeId]
+    assert.ok(callee != null, `Expected callee at index ${edge.calleeId}`)
+    return callee
+}
+
+export function expandCallees (
+    result: { readonly callees: readonly OutgoingCallee[] }
+): IndexedOutgoingCallee[] {
+    return result.callees.map((callee, calleeId) => ({ ...callee, calleeId }))
 }
 
 export interface CommittedSourceSeedOptions {
