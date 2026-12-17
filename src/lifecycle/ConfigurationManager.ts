@@ -43,7 +43,7 @@ export interface Settings {
     signIn: boolean
     prewarmGraphics: boolean
     defaultEditor: boolean
-    [otherKey: string]: any // Other settings not explicitly used by the language server
+    [otherKey: string]: unknown // Other settings not explicitly used by the language server
 }
 
 const DEFAULT_SETTINGS: Settings = {
