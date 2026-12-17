@@ -3330,6 +3330,8 @@ export function findAnonymousLambdaParamAtPosition (
 // 5. Persistent Variable Declaration Recovery Parser
 // ============================================================================
 
+const persistentDeclarationsCache = new WeakMap<SourceIndex, WeakMap<MatlabFunctionScopeInfo, ReadonlyMap<string, readonly Range[]>>>()
+
 /**
  * Recovers all `persistent v1 v2 ...` declarations owned directly by `fnScope`
  * (excluding nested functions, comments, block comments, and string/char literals).
@@ -3341,6 +3343,16 @@ export function parsePersistentDeclarations (
     sourceIndex: SourceIndex,
     fnScope: MatlabFunctionScopeInfo
 ): ReadonlyMap<string, readonly Range[]> {
+    let sourceCache = persistentDeclarationsCache.get(sourceIndex)
+    if (sourceCache == null) {
+        sourceCache = new WeakMap<MatlabFunctionScopeInfo, ReadonlyMap<string, readonly Range[]>>()
+        persistentDeclarationsCache.set(sourceIndex, sourceCache)
+    }
+    const cached = sourceCache.get(fnScope)
+    if (cached != null) {
+        return cached
+    }
+
     const text = sourceIndex.text
     const scopeStart = sourceIndex.positionToOffset(fnScope.range.start)
     const scopeEnd = sourceIndex.positionToOffset(fnScope.range.end)
@@ -3461,6 +3473,7 @@ export function parsePersistentDeclarations (
         i += 1
     }
 
+    sourceCache.set(fnScope, declarations)
     return declarations
 }
 
