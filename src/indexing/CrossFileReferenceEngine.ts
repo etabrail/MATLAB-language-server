@@ -314,6 +314,21 @@ interface ScopedVisitContext {
     readonly parentImportTables: readonly ScopeImportTable[]
 }
 
+interface PreparedFile {
+    readonly key: string
+    readonly uri: string
+    readonly associatedClassKey: string | undefined
+    readonly codeInfo: MatlabCodeInfo
+    readonly sourceIndex: SourceIndex | null
+    readonly ownedScopes: ScopedVisitContext[]
+    readonly dynamic: FileDynamicDispatchAnalysis
+    readonly inheritNestedImports: boolean
+}
+
+function belongsToClass (file: PreparedFile, classKey: string): boolean {
+    return file.key === classKey || file.associatedClassKey === classKey
+}
+
 const DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS = 60_000
 const MAX_SNAPSHOT_ATTEMPTS = 2
 
@@ -3685,24 +3700,18 @@ function computeStaticInheritanceContext (
 }
 
 function collectCandidatesForFile (
-    entry: Readonly<FileIndexEntry>,
+    file: PreparedFile,
     target: WorkspaceTargetDescriptor | StaticMethodTargetDescriptor,
-    documentManager: TextDocuments<TextDocument>,
-    staticInheritance?: StaticInheritanceContext,
-    runSuppression?: RunBindingSuppressionContext,
-    inheritNestedImports: boolean = true,
-    trackedView?: TrackedFileInfoView
-): { candidates: CandidateToVerify[], unresolved: UnresolvedCandidateInfo[], ownedScopes: ScopedVisitContext[], sourceIndex: SourceIndex | null } {
+    runSuppression: RunBindingSuppressionContext,
+    staticInheritance?: StaticInheritanceContext
+): { candidates: CandidateToVerify[], unresolved: UnresolvedCandidateInfo[] } {
     const candidates: CandidateToVerify[] = []
     const unresolved: UnresolvedCandidateInfo[] = []
-    const codeInfo = entry.codeInfo
-    if (codeInfo == null) {
-        return { candidates, unresolved, ownedScopes: [], sourceIndex: null }
-    }
-
-    const sourceIndex = SourceIndex.forEntry(entry, documentManager, trackedView)
-    const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
-    const fileKey = canonicalFileKey(codeInfo.uri)
+    const codeInfo = file.codeInfo
+    const sourceIndex = file.sourceIndex
+    const ownedScopes = file.ownedScopes
+    const fileKey = file.key
+    const inheritNestedImports = file.inheritNestedImports
 
     const targetExpectedKey = target.kind === 'static_method' || target.kind === 'private_static_method'
         ? target.canonicalClassDefKey
@@ -3890,10 +3899,7 @@ function collectCandidatesForFile (
         )
     }
 
-    const isSameClassAggregateFor = (classKey: string): boolean =>
-        fileKey === classKey || entry.associatedClassKey === classKey
-
-    const isSameClassAggregate = isSameClassAggregateFor(targetExpectedKey)
+    const isSameClassAggregate = belongsToClass(file, targetExpectedKey)
 
     // ------------------------------------------------------------------------
     // Pass 1: Scan `codeInfo.classReferences` + Dot-Member Recovery
@@ -3938,7 +3944,7 @@ function collectCandidatesForFile (
                         continue
                     }
                     const isSelfForCls =
-                        isSameClassAggregateFor(clsDesc.canonicalClassDefKey) &&
+                        belongsToClass(file, clsDesc.canonicalClassDefKey) &&
                         clsDesc.packageName.length === 0 &&
                         prefixComponents.length === 1
 
@@ -4108,7 +4114,7 @@ function collectCandidatesForFile (
                             matchedQualified = true
                             const classPrefix = comps.slice(0, k)
                             const isSelfForCls =
-                                isSameClassAggregateFor(clsDesc.canonicalClassDefKey) &&
+                                belongsToClass(file, clsDesc.canonicalClassDefKey) &&
                                 clsDesc.packageName.length === 0 &&
                                 classPrefix.length === 1
 
@@ -4158,7 +4164,7 @@ function collectCandidatesForFile (
                                 continue
                             }
                             const isSelfForCls =
-                                isSameClassAggregateFor(clsDesc.canonicalClassDefKey) &&
+                                belongsToClass(file, clsDesc.canonicalClassDefKey) &&
                                 clsDesc.packageName.length === 0 &&
                                 comps.length === 1
                             evaluateQualifiedPrefixFor(
@@ -4339,7 +4345,7 @@ function collectCandidatesForFile (
                     for (const clsDesc of staticMatchClasses) {
                         if (item.qualifiedName === `${clsDesc.qualifiedClassName}.${target.memberName}`) {
                             const memberComp = item.components[item.components.length - 1]
-                            const isSelfForCls = isSameClassAggregateFor(clsDesc.canonicalClassDefKey) && clsDesc.packageName.length === 0
+                            const isSelfForCls = belongsToClass(file, clsDesc.canonicalClassDefKey) && clsDesc.packageName.length === 0
                             pushImportCandidate(memberComp.range, clsDesc.qualifiedClassName, clsDesc.canonicalClassDefKey, isSelfForCls)
                         }
                     }
@@ -4620,7 +4626,7 @@ function collectCandidatesForFile (
         }
     }
 
-    return { candidates, unresolved, ownedScopes, sourceIndex }
+    return { candidates, unresolved }
 }
 
 /**
@@ -4808,15 +4814,14 @@ function collectScriptReferencedLeadingNames (
 
 function buildStringDispatchCandidates (
     call: FileDynamicDispatchAnalysis['stringDispatchCalls'][number],
-    fileUri: string,
-    fileKey: string,
-    entry: Readonly<FileIndexEntry>,
+    file: PreparedFile,
     target: WorkspaceTargetDescriptor | StaticMethodTargetDescriptor,
     staticMatchClasses: readonly StaticMatchClassDescriptor[],
     externalStaticMatchClasses: readonly ExternalStaticMatchClassDescriptor[],
     candidates: CandidateToVerify[],
     unresolved: UnresolvedCandidateInfo[]
 ): void {
+    const fileUri = file.uri
     if (call.isUnresolved) {
         unresolved.push({
             causeCode: 'dynamic_dispatch',
@@ -4830,8 +4835,6 @@ function buildStringDispatchCandidates (
 
     const activeImports = call.importTable.getScopeImports()
     const useImports = call.kind === 'feval' || call.kind === 'str2func'
-    const isSameClassAggregateFor = (classKey: string): boolean =>
-        fileKey === classKey || entry.associatedClassKey === classKey
 
     for (const litTarget of call.literalTargets) {
         const comps = litTarget.components
@@ -4853,7 +4856,7 @@ function buildStringDispatchCandidates (
                     rawExpression: call.expression,
                     resolveExpressions: [target.qualifiedName],
                     expectedTargetKey: target.canonicalDefKey,
-                    directSameFileMatch: fileKey === target.canonicalDefKey && target.packageName.length === 0 && names.length === 1,
+                    directSameFileMatch: file.key === target.canonicalDefKey && target.packageName.length === 0 && names.length === 1,
                     includeMatchWhenAmbiguous: true,
                     ambiguousReason: useImports && activeImports.isAmbiguous ? activeImports.ambiguityReasons.join(' ') : undefined,
                     matchSource: 'string_dispatch'
@@ -4885,7 +4888,7 @@ function buildStringDispatchCandidates (
                         rawExpression: call.expression,
                         resolveExpressions: [target.qualifiedName],
                         expectedTargetKey: target.canonicalDefKey,
-                        directSameFileMatch: isSameClassAggregateFor(target.canonicalDefKey) && target.packageName.length === 0 && prefixNames.length === 1,
+                        directSameFileMatch: belongsToClass(file, target.canonicalDefKey) && target.packageName.length === 0 && prefixNames.length === 1,
                         includeMatchWhenAmbiguous: true,
                         ambiguousReason: useImports && activeImports.isAmbiguous ? activeImports.ambiguityReasons.join(' ') : undefined,
                         matchSource: 'string_dispatch'
@@ -4913,7 +4916,7 @@ function buildStringDispatchCandidates (
                             rawExpression: call.expression,
                             resolveExpressions: [clsDesc.qualifiedClassName],
                             expectedTargetKey: clsDesc.canonicalClassDefKey,
-                            directSameFileMatch: isSameClassAggregateFor(clsDesc.canonicalClassDefKey) && clsDesc.packageName.length === 0,
+                            directSameFileMatch: belongsToClass(file, clsDesc.canonicalClassDefKey) && clsDesc.packageName.length === 0,
                             includeMatchWhenAmbiguous: true,
                             matchSource: 'string_dispatch'
                         })
@@ -4931,7 +4934,7 @@ function buildStringDispatchCandidates (
                         rawExpression: call.expression,
                         resolveExpressions: [clsDesc.qualifiedClassName],
                         expectedTargetKey: clsDesc.canonicalClassDefKey,
-                        directSameFileMatch: isSameClassAggregateFor(clsDesc.canonicalClassDefKey) && clsDesc.packageName.length === 0 && names.length === 2,
+                        directSameFileMatch: belongsToClass(file, clsDesc.canonicalClassDefKey) && clsDesc.packageName.length === 0 && names.length === 2,
                         includeMatchWhenAmbiguous: true,
                         ambiguousReason: useImports && activeImports.isAmbiguous ? activeImports.ambiguityReasons.join(' ') : undefined,
                         matchSource: 'string_dispatch'
@@ -5053,14 +5056,7 @@ async function verifyAndScanEntries (
         : target.qualifiedName
 
     // Phase 1: Parse scopes + Pass 5 dynamic dispatch metadata for every scanned file
-    interface PreparedFile {
-        readonly key: string
-        readonly entry: Readonly<FileIndexEntry>
-        readonly sourceIndex: SourceIndex | null
-        readonly ownedScopes: ScopedVisitContext[]
-        readonly dynamic: FileDynamicDispatchAnalysis
-    }
-    const preparedFiles: PreparedFile[] = []
+    const inheritNestedImports = deps.inheritNestedImports !== false
     const preparedByKey = new Map<string, PreparedFile>()
     const PATH_EVAL_BUILTINS = ['mfilename', 'fileparts', 'fullfile'] as const
     const SHIPPED_PATH_BUILTIN_REL_PATHS: Readonly<Record<string, readonly string[]>> = {
@@ -5169,16 +5165,26 @@ async function verifyAndScanEntries (
             }
             continue
         }
+        const uri = entry.uri
+        const associatedClassKey = entry.associatedClassKey
+        const codeInfo = entry.codeInfo
         const sourceIndex = SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
-        const ownedScopes = collectOwnedScopes(entry.codeInfo, sourceIndex, deps.inheritNestedImports !== false)
-        const fileFsPath = tryGetNormalizedFsPath(entry.uri) ?? ''
+        const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
+        const fileFsPath = tryGetNormalizedFsPath(uri) ?? ''
         const shadowedPathBuiltins = sourceIndex != null
-            ? await detectOnPathShadowedPathBuiltins(entry.uri, fileFsPath, sourceIndex.text)
+            ? await detectOnPathShadowedPathBuiltins(uri, fileFsPath, sourceIndex.text)
             : undefined
-        const dynamic = analyzeFileDynamicDispatch(entry.codeInfo, sourceIndex, fileFsPath, ownedScopes, shadowedPathBuiltins)
-        const prepared: PreparedFile = { key, entry, sourceIndex, ownedScopes, dynamic }
-        preparedFiles.push(prepared)
-        preparedByKey.set(key, prepared)
+        const dynamic = analyzeFileDynamicDispatch(codeInfo, sourceIndex, fileFsPath, ownedScopes, shadowedPathBuiltins)
+        preparedByKey.set(key, {
+            key,
+            uri,
+            associatedClassKey,
+            codeInfo,
+            sourceIndex,
+            ownedScopes,
+            dynamic,
+            inheritNestedImports
+        })
     }
 
     // Phase 2: Resolve `run(...)` calls, analyze bidirectional variable injection & path mutations (Pass 5)
@@ -5221,22 +5227,22 @@ async function verifyAndScanEntries (
             return { ok: false, reason: 'Recursive run(...) cycle between MATLAB scripts cannot be statically verified.' }
         }
         const scriptPrep = preparedByKey.get(scriptKey)
-        if (scriptPrep == null || scriptPrep.entry.codeInfo == null) {
+        if (scriptPrep == null) {
             return { ok: false, reason: 'Resolved run(...) script is not available in the workspace index.' }
         }
         if (scriptPrep.dynamic.hasGlobalScriptClearOrLoad) {
-            return { ok: false, reason: `Resolved run(...) script "${scriptPrep.entry.uri}" invokes clear/load and cannot be statically verified.` }
+            return { ok: false, reason: `Resolved run(...) script "${scriptPrep.uri}" invokes clear/load and cannot be statically verified.` }
         }
         const globalCtx = scriptPrep.ownedScopes.find(s => s.scopeKey === 'global')
-        const vars = collectScopeDefinedVariables(scriptPrep.entry.codeInfo.globalScopeInfo, scriptPrep.sourceIndex)
+        const vars = collectScopeDefinedVariables(scriptPrep.codeInfo.globalScopeInfo, scriptPrep.sourceIndex)
         const scripts: TransitiveScriptNode[] = [{
             key: scriptKey,
-            uri: scriptPrep.entry.uri,
+            uri: scriptPrep.uri,
             importTable: globalCtx?.importTable ?? EMPTY_SCOPE_IMPORT_TABLE,
-            referencedLeadingNames: collectScriptReferencedLeadingNames(scriptPrep.entry.codeInfo, scriptPrep.dynamic)
+            referencedLeadingNames: collectScriptReferencedLeadingNames(scriptPrep.codeInfo, scriptPrep.dynamic)
         }]
 
-        const scriptFsPath = tryGetNormalizedFsPath(scriptPrep.entry.uri)
+        const scriptFsPath = tryGetNormalizedFsPath(scriptPrep.uri)
         // MATLAB's `run` temporarily changes CWD to the executed script's folder while running it
         const scriptCwd = scriptFsPath != null ? path.dirname(scriptFsPath) : null
         const scriptHasCd = scriptPrep.dynamic.scopesWithCd.has('global')
@@ -5271,13 +5277,13 @@ async function verifyAndScanEntries (
                 visiting.delete(scriptKey)
                 return {
                     ok: false,
-                    reason: `Nested ${nestedRun.expression} inside "${scriptPrep.entry.uri}" depends on a variable that may have been mutated by an earlier run(...) call.`
+                    reason: `Nested ${nestedRun.expression} inside "${scriptPrep.uri}" depends on a variable that may have been mutated by an earlier run(...) call.`
                 }
             }
 
             const resolvedNested = await resolveRunTargetScriptKey(
                 nestedRun,
-                scriptPrep.entry.uri,
+                scriptPrep.uri,
                 entryKeySet,
                 deps,
                 scriptCwd,
@@ -5295,7 +5301,7 @@ async function verifyAndScanEntries (
             }
             const nestedInsideLoop = isPositionInsideLoop(
                 scriptPrep.sourceIndex,
-                scriptPrep.entry.codeInfo.globalScopeInfo,
+                scriptPrep.codeInfo.globalScopeInfo,
                 nestedRun.range.start
             )
             earlierNestedRuns.push({
@@ -5313,7 +5319,7 @@ async function verifyAndScanEntries (
 
     let needsActivePaths = false
     let needsMatlabCwd = false
-    for (const prep of preparedFiles) {
+    for (const prep of preparedByKey.values()) {
         if (!needsActivePaths && prep.dynamic.pathMutations.some(pm => pm.kind === 'addpath' && pm.resolved)) {
             needsActivePaths = true
         }
@@ -5346,8 +5352,8 @@ async function verifyAndScanEntries (
     }
     const folderInventoryCache = new Map()
 
-    for (const prep of preparedFiles) {
-        const fileUri = prep.entry.uri
+    for (const prep of preparedByKey.values()) {
+        const fileUri = prep.uri
         const scopeCtxByKey = new Map<string, ScopedVisitContext>(prep.ownedScopes.map(c => [c.scopeKey, c]))
         const scopeKeyByFnScope = new Map<MatlabFunctionScopeInfo, string>()
         for (const c of prep.ownedScopes) {
@@ -5650,9 +5656,7 @@ async function verifyAndScanEntries (
         for (const call of prep.dynamic.stringDispatchCalls) {
             buildStringDispatchCandidates(
                 call,
-                fileUri,
-                prep.key,
-                prep.entry,
+                prep,
                 target,
                 staticMatchClasses,
                 externalStaticMatchClasses,
@@ -5669,16 +5673,13 @@ async function verifyAndScanEntries (
     }
 
     // Phase 3: Run Passes 1, 2, 3, 4 & variable-receiver checks across all prepared files
-    const inheritNestedImports = deps.inheritNestedImports !== false
-    for (const prep of preparedFiles) {
+    for (const prep of preparedByKey.values()) {
+        deps.trackedView?.getEntry(prep.uri)
         const { candidates, unresolved } = collectCandidatesForFile(
-            prep.entry,
+            prep,
             target,
-            deps.documentManager,
-            staticInheritance,
             runSuppression,
-            inheritNestedImports,
-            deps.trackedView
+            staticInheritance
         )
         allCandidates.push(...candidates)
         unresolvedCandidates.push(...unresolved)

@@ -508,6 +508,7 @@ describe('Wave 5 Reference Soundness Passes 3-5 & Static Inheritance/Receivers',
 
         const callerSrc = [
             'function callIt()',
+            '    work();',
             '    import pkg.work',
             '    feval(\'work\');',
             '    f = str2func("pkg.work");',
@@ -523,13 +524,14 @@ describe('Wave 5 Reference Soundness Passes 3-5 & Static Inheritance/Receivers',
                     variableReferences: [],
                     functionOrUnboundReferences: [],
                     globals: [],
-                    functionScopes: [makeFn('callIt', [0, 9, 0, 15], [0, 0, 6, 3], {
+                    functionScopes: [makeFn('callIt', [0, 9, 0, 15], [0, 0, 7, 3], {
                         functionOrUnboundReferences: [
-                            makeRef(1, 4, 'import'),
-                            makeRef(2, 4, 'feval'),
-                            makeRef(3, 8, 'str2func'),
-                            makeRef(4, 4, 'runtests'),
-                            makeRef(5, 4, 'feval')
+                            makeRef(1, 4, 'work'),
+                            makeRef(2, 4, 'import'),
+                            makeRef(3, 4, 'feval'),
+                            makeRef(4, 8, 'str2func'),
+                            makeRef(5, 4, 'runtests'),
+                            makeRef(6, 4, 'feval')
                         ]
                     })]
                 }
@@ -539,14 +541,15 @@ describe('Wave 5 Reference Soundness Passes 3-5 & Static Inheritance/Receivers',
 
         h.resolveMap.set('pkg.work', h.resolved(fnUri))
 
-        // Literal feval/str2func/runtests + import emit 4 exact locations cleanly (`complete`)
+        // Ordinary and literal dynamic calls plus import emit 5 exact locations cleanly (`complete`)
         const litRes = await h.query(fnUri, 0, 10, false)
         assert.strictEqual(litRes.status, 'complete')
         assert.deepStrictEqual(litRes.locations, [
-            Location.create(callerUri, r([1, 15, 1, 19])),
-            Location.create(callerUri, r([2, 11, 2, 15])),
-            Location.create(callerUri, r([3, 22, 3, 26])),
-            Location.create(callerUri, r([4, 18, 4, 22]))
+            Location.create(callerUri, r([1, 4, 1, 8])),
+            Location.create(callerUri, r([2, 15, 2, 19])),
+            Location.create(callerUri, r([3, 11, 3, 15])),
+            Location.create(callerUri, r([4, 22, 4, 26])),
+            Location.create(callerUri, r([5, 18, 5, 22]))
         ])
 
         // Local variable `localVal` is `complete` before any `assignin('caller', ...)` exists
