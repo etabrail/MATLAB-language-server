@@ -19,7 +19,7 @@ import {
 import { analyzeFileDynamicDispatch } from '../indexing/DynamicDispatchAnalyzer'
 import { EMPTY_SCOPE_IMPORT_TABLE, parseScopeImports, ScopeImportTable, SourceIndex } from '../indexing/MatlabSourceRecovery'
 import { TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
-import { canonicalFileKey, normalizeMatlabSourceText, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
+import { canonicalFileKey, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
 
 export type ContractGuardOperation = 'delete' | 'rename'
 
@@ -203,14 +203,11 @@ function getSourceIndexForGuard (
     const targetKey = canonicalFileKey(uri)
     for (const doc of documentManager.all()) {
         if (canonicalFileKey(doc.uri) === targetKey) {
-            return new SourceIndex(normalizeMatlabSourceText(doc.getText()))
+            return SourceIndex.forDocument(doc)
         }
     }
     const entry = fileInfoIndex.getEntryByCanonicalKey(targetKey)
-    if (entry?.normalizedSourceText != null) {
-        return new SourceIndex(entry.normalizedSourceText)
-    }
-    return null
+    return SourceIndex.forEntry(entry)
 }
 
 function collectGuardOwnedScopes (

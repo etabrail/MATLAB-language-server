@@ -75,7 +75,6 @@ import { RenameEditSet } from '../../refactoring/RenameEditSet'
 import {
     canonicalFileKey,
     joinNormalizedPath,
-    normalizeMatlabSourceText,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../../utils/CanonicalUriUtils'
@@ -113,12 +112,9 @@ function getSourceIndexForEntry (
     }
     const openDoc = findOpenDocumentByUri(documentManager, entry.uri)
     if (openDoc != null) {
-        return new SourceIndex(normalizeMatlabSourceText(openDoc.getText()))
+        return SourceIndex.forDocument(openDoc)
     }
-    if (entry.normalizedSourceText != null) {
-        return new SourceIndex(entry.normalizedSourceText)
-    }
-    return null
+    return SourceIndex.forEntry(entry)
 }
 
 function isInPrivateFolder (uri: string): boolean {

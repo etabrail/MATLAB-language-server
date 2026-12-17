@@ -44,7 +44,6 @@ import {
 import {
     canonicalFileKey,
     normalizeFileSystemPath,
-    normalizeMatlabSourceText,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../utils/CanonicalUriUtils'
@@ -197,14 +196,11 @@ function getSourceIndexForUri (
     const key = canonicalFileKey(uri)
     for (const doc of documentManager.all()) {
         if (canonicalFileKey(doc.uri) === key) {
-            return new SourceIndex(normalizeMatlabSourceText(doc.getText()))
+            return SourceIndex.forDocument(doc)
         }
     }
     const entry = fileInfoIndex.getEntryByCanonicalKey(key)
-    if (entry?.normalizedSourceText != null) {
-        return new SourceIndex(entry.normalizedSourceText)
-    }
-    return null
+    return SourceIndex.forEntry(entry)
 }
 
 interface ValidatorScopeContext {

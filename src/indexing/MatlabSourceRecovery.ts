@@ -84,6 +84,17 @@ export class SourceIndex {
         return SourceIndex.untracked(uri, fileInfoIndex.getEntry(uri)?.normalizedSourceText, documents)
     }
 
+    static forDocument (document: TextDocument): SourceIndex {
+        const sourceText = document.getText()
+        const cached = SourceIndex.documentSourceCache.get(document)
+        if (cached?.version === document.version && cached.sourceText === sourceText) {
+            return cached.sourceIndex
+        }
+        const sourceIndex = new SourceIndex(normalizeMatlabSourceText(sourceText))
+        SourceIndex.documentSourceCache.set(document, { version: document.version, sourceText, sourceIndex })
+        return sourceIndex
+    }
+
     private static untracked (
         uri: string,
         text: string | undefined,
@@ -93,16 +104,7 @@ export class SourceIndex {
         if (documents == null) return null
         const key = canonicalFileKey(uri)
         const doc = documents.get(uri) ?? documents.all().find(d => canonicalFileKey(d.uri) === key)
-        if (doc == null) return null
-
-        const sourceText = doc.getText()
-        const cached = SourceIndex.documentSourceCache.get(doc)
-        if (cached?.version === doc.version && cached.sourceText === sourceText) {
-            return cached.sourceIndex
-        }
-        const sourceIndex = new SourceIndex(normalizeMatlabSourceText(sourceText))
-        SourceIndex.documentSourceCache.set(doc, { version: doc.version, sourceText, sourceIndex })
-        return sourceIndex
+        return doc != null ? SourceIndex.forDocument(doc) : null
     }
 
     positionToOffset (pos: Position): number {
