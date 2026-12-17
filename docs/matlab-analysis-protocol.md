@@ -14,6 +14,8 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 
 Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
+Both peers require Node.js `>=26.0.0` with no support for older Node.js releases. The server refuses to start on Node.js 25 or earlier.
+
 Install both repositories as a matched v48 pair. Both sides reject v45, v46 and v47. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors

@@ -52,6 +52,8 @@ import {
 import MatlabNavigationSession, { BoundAnalysisOptions } from '../../indexing/MatlabNavigationSession'
 
 class NavigationSupportProvider {
+    private static readonly DOCUMENT_SYMBOL_MATLAB_WAIT_MS = 30_000
+
     private readonly definitionProvider: DefinitionProvider
     private readonly navigationSession: MatlabNavigationSession
 
@@ -256,18 +258,34 @@ class NavigationSupportProvider {
         // We do not want to trigger MATLAB to launch due to the frequency of this callback.
         // However, simply returning [] in this case could cause a delay between MATLAB started
         // and the symbols being identified.
-        // eslint-disable-next-line no-async-promise-executor
-        const matlabConnection = await new Promise<MatlabConnection | null>(async resolve => {
-            if (this.matlabLifecycleManager.isMatlabConnected()) {
-                resolve(await this.matlabLifecycleManager.getMatlabConnection())
-            } else {
-                // MATLAB is not already connected, so wait until it has connected to
-                // resolve the connection.
-                this.matlabLifecycleManager.eventEmitter.once('connected', async () => {
-                    resolve(await this.matlabLifecycleManager.getMatlabConnection())
-                })
-            }
-        })
+        let matlabConnection: MatlabConnection | null
+        if (this.matlabLifecycleManager.isMatlabConnected()) {
+            matlabConnection = await this.matlabLifecycleManager.getMatlabConnection()
+        } else {
+            matlabConnection = await new Promise<MatlabConnection | null>(resolve => {
+                const finish = (connection: MatlabConnection | null): void => {
+                    clearTimeout(timer)
+                    this.matlabLifecycleManager.eventEmitter.removeListener('connected', resolveCurrentConnection)
+                    this.matlabLifecycleManager.eventEmitter.removeListener('disconnected', onDisconnected)
+                    resolve(connection)
+                }
+                const resolveCurrentConnection = (): void => {
+                    void this.matlabLifecycleManager.getMatlabConnection().then(finish, () => { finish(null) })
+                }
+                const onDisconnected = (): void => { finish(null) }
+                const timer = setTimeout(() => {
+                    Logger.warn(`Timed out waiting for MATLAB to compute document symbols for ${uri}`)
+                    finish(null)
+                }, NavigationSupportProvider.DOCUMENT_SYMBOL_MATLAB_WAIT_MS)
+
+                this.matlabLifecycleManager.eventEmitter.once('connected', resolveCurrentConnection)
+                this.matlabLifecycleManager.eventEmitter.once('disconnected', onDisconnected)
+                // Startup may have begun between the isMatlabConnected() check and listener registration
+                if (this.matlabLifecycleManager.isMatlabConnected()) {
+                    resolveCurrentConnection()
+                }
+            })
+        }
 
         if (matlabConnection == null) {
             reportTelemetry(requestType, ActionErrorConditions.MatlabUnavailable)

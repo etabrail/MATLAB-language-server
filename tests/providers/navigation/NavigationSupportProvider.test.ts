@@ -213,6 +213,52 @@ describe('NavigationSupportProvider', () => {
     })
 
     describe('#handleDocumentSymbol', () => {
+        it('returns [] and removes listeners when MATLAB never connects within the wait bound', async () => {
+            const clock = sinon.useFakeTimers()
+            ;(matlabLifecycleManager.isMatlabConnected as sinon.SinonStub).returns(false)
+            ;(matlabLifecycleManager.getMatlabConnection as sinon.SinonStub).resolves(null)
+
+            const pending = provider.handleDocumentSymbol(URI, documentManager, RequestType.DocumentSymbol, true)
+            assert.strictEqual(matlabLifecycleManager.eventEmitter.listenerCount('connected'), 1)
+            assert.strictEqual(matlabLifecycleManager.eventEmitter.listenerCount('disconnected'), 1)
+
+            await clock.tickAsync(30_000)
+
+            assert.deepStrictEqual(await pending, [])
+            assert.strictEqual(matlabLifecycleManager.eventEmitter.listenerCount('connected'), 0)
+            assert.strictEqual(matlabLifecycleManager.eventEmitter.listenerCount('disconnected'), 0)
+            assert.strictEqual(matlabLifecycleManager.getMatlabConnection.callCount, 0)
+        })
+
+        it('returns [] promptly when MATLAB startup fails with a disconnect', async () => {
+            ;(matlabLifecycleManager.isMatlabConnected as sinon.SinonStub).returns(false)
+            ;(matlabLifecycleManager.getMatlabConnection as sinon.SinonStub).resolves(null)
+
+            const pending = provider.handleDocumentSymbol(URI, documentManager, RequestType.DocumentSymbol, true)
+            matlabLifecycleManager.eventEmitter.emit('disconnected')
+
+            assert.deepStrictEqual(await pending, [])
+            assert.strictEqual(matlabLifecycleManager.eventEmitter.listenerCount('connected'), 0)
+            assert.strictEqual(matlabLifecycleManager.eventEmitter.listenerCount('disconnected'), 0)
+        })
+
+        it('resolves symbols once an in-progress MATLAB startup connects', async () => {
+            ;(matlabLifecycleManager.isMatlabConnected as sinon.SinonStub).returns(false)
+            fileInfoIndex.parseAndStoreCodeInfo(URI, createCodeInfo([
+                createRawFunction('foo', FUNCTION_NAME_RANGE, FUNCTION_RANGE)
+            ]))
+
+            const pending = provider.handleDocumentSymbol(URI, documentManager, RequestType.DocumentSymbol, true)
+            ;(matlabLifecycleManager.isMatlabConnected as sinon.SinonStub).returns(true)
+            matlabLifecycleManager.eventEmitter.emit('connected')
+
+            const symbols = await pending
+            assert.strictEqual(symbols.length, 1)
+            assert.strictEqual(symbols[0].name, 'foo')
+            assert.strictEqual(matlabLifecycleManager.eventEmitter.listenerCount('connected'), 0)
+            assert.strictEqual(matlabLifecycleManager.eventEmitter.listenerCount('disconnected'), 0)
+        })
+
         it('uses declaration names for function selection ranges and nests local functions', async () => {
             const nestedFunction = createRawFunction('local', [1, 17, 1, 22], [1, 4, 2, 7])
             fileInfoIndex.parseAndStoreCodeInfo(URI, createCodeInfo([

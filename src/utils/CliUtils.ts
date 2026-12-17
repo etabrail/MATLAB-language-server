@@ -1,6 +1,6 @@
 // Copyright 2022 - 2023 The MathWorks, Inc.
 
-import * as yargs from 'yargs'
+import yargs, { Argv } from 'yargs'
 import { Argument } from '../lifecycle/ConfigurationManager'
 
 export interface CliArgs {
@@ -17,8 +17,8 @@ export interface CliArgs {
  *
  * @returns The parsed command line arguments
  */
-function makeParser (): yargs.Argv<CliArgs> {
-    const argParser = yargs.option(Argument.MatlabLaunchCommandArguments, {
+function makeParser (): Argv<CliArgs> {
+    const argParser = yargs().option(Argument.MatlabLaunchCommandArguments, {
         description: 'Arguments passed to MATLAB when launching',
         type: 'string',
         requiresArg: true
@@ -72,5 +72,5 @@ function makeParser (): yargs.Argv<CliArgs> {
  */
 export function getCliArgs (args?: string[]): CliArgs {
     const cliParser = makeParser()
-    return (args != null) ? cliParser.parseSync(args) : cliParser.parseSync()
+    return (args != null) ? cliParser.parseSync(args) : cliParser.parseSync(process.argv.slice(2))
 }

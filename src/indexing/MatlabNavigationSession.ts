@@ -1727,7 +1727,7 @@ export default class MatlabNavigationSession {
         if (targetFunctionDeclRange != null) {
             const matchedCtx = session.primaryOwnedScopes.find(
                 ctx => ctx.scope instanceof MatlabFunctionScopeInfo &&
-                    areRangesEqual(ctx.scope.declarationNameId.range, targetFunctionDeclRange as Range)
+                    areRangesEqual(ctx.scope.declarationNameId.range, targetFunctionDeclRange)
             )
             if (matchedCtx == null) {
                 throw new UnverifiedResultError(`Selected callable "${physicalEntity.namePath}" could not be aligned with an executable scope in "${physicalUri}".`)
