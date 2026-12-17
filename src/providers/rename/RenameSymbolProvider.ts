@@ -123,27 +123,6 @@ function isInPrivateFolder (uri: string): boolean {
     return /(?:^|\/)private\//i.test(normalized)
 }
 
-function getFileBasenameWithoutExt (uri: string): string | null {
-    const fsPath = tryGetNormalizedFsPath(uri)
-    if (fsPath == null) {
-        return null
-    }
-    const base = path.basename(fsPath)
-    const ext = path.extname(base)
-    if (ext.toLowerCase() !== '.m') {
-        return null
-    }
-    return base.slice(0, base.length - ext.length)
-}
-
-function getParentFolderName (uri: string): string | null {
-    const fsPath = tryGetNormalizedFsPath(uri)
-    if (fsPath == null) {
-        return null
-    }
-    return path.basename(path.dirname(fsPath))
-}
-
 function getFunctionScopeUri (fnScope: MatlabFunctionScopeInfo): string {
     let parent = fnScope.parentScope
     while ('parentScope' in parent) {
@@ -557,11 +536,11 @@ class RenameSymbolProvider {
             if (codeInfo.globalScopeInfo.classScope != null || codeInfo.associatedClassInfo != null) {
                 return { ok: false, status: 'unsupported', reason: 'Target file is a class or @Class member, not a standalone primary function.' }
             }
-            const parentFolder = getParentFolderName(defUri)
+            const parentFolder = FileNameUtils.getParentFolderName(defUri)
             if (parentFolder?.startsWith('@') === true) {
                 return { ok: false, status: 'unsupported', reason: 'Target file resides inside an @Class folder.' }
             }
-            const fileBase = getFileBasenameWithoutExt(defUri)
+            const fileBase = FileNameUtils.getFileBasenameWithoutExt(defUri)
             if (fileBase == null || fileBase !== oldName) {
                 return {
                     ok: false,
@@ -607,7 +586,7 @@ class RenameSymbolProvider {
             if (classdefInfo == null) {
                 return { ok: false, status: 'unsupported', reason: 'Legacy non-classdef @Class folders are not supported for rename.' }
             }
-            const fileBase = getFileBasenameWithoutExt(defUri)
+            const fileBase = FileNameUtils.getFileBasenameWithoutExt(defUri)
             if (fileBase == null || fileBase !== oldName) {
                 return {
                     ok: false,
@@ -644,7 +623,7 @@ class RenameSymbolProvider {
                 })
             }
 
-            const parentFolder = getParentFolderName(defUri)
+            const parentFolder = FileNameUtils.getParentFolderName(defUri)
             const isClassFolder = codeInfo.classDefFolder != null || parentFolder?.startsWith('@') === true
             if (!isClassFolder) {
                 const newFsPath = joinNormalizedPath(path.dirname(defFsPath), `${newName}.m`)
@@ -835,7 +814,7 @@ class RenameSymbolProvider {
                 }
             }
 
-            const methodFileBase = getFileBasenameWithoutExt(methodUri)
+            const methodFileBase = FileNameUtils.getFileBasenameWithoutExt(methodUri)
             if (methodFileBase == null || methodFileBase !== oldName) {
                 return {
                     ok: false,

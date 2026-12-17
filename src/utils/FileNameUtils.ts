@@ -54,3 +54,26 @@ export function getFilePathFromUri (uri: string, shouldCoerceToMExt: boolean = f
     // For all other file types, replace the existing extension with '.m'
     return path.join(parsedPath.dir, `${parsedPath.name}.m`)
 }
+
+/** Returns the basename without its extension when `uri` identifies an M-file. */
+export function getFileBasenameWithoutExt (uri: string): string | null {
+    const fsPath = tryGetNormalizedFsPath(uri)
+    if (fsPath == null) {
+        return null
+    }
+    const base = path.basename(fsPath)
+    const ext = path.extname(base)
+    if (ext.toLowerCase() !== '.m') {
+        return null
+    }
+    return base.slice(0, base.length - ext.length)
+}
+
+/** Returns the parent folder basename when `uri` identifies a filesystem path. */
+export function getParentFolderName (uri: string): string | null {
+    const fsPath = tryGetNormalizedFsPath(uri)
+    if (fsPath == null) {
+        return null
+    }
+    return path.basename(path.dirname(fsPath))
+}

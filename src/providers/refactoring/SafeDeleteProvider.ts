@@ -43,6 +43,7 @@ import {
 } from '../../utils/CanonicalUriUtils'
 import { isPositionWithinRange } from '../../utils/PositionUtils'
 import { rangeContains } from '../../utils/RangeUtils'
+import * as FileNameUtils from '../../utils/FileNameUtils'
 
 const MAX_CLASS_FOLDER_ENTRIES = 1000
 
@@ -79,27 +80,6 @@ function isTrailingCommentOrWhitespace (segment: string): boolean {
 function isInPrivateFolder (uri: string): boolean {
     const normalized = uri.replace(/\\/g, '/')
     return /(?:^|\/)private\//i.test(normalized)
-}
-
-function getFileBasenameWithoutExt (uri: string): string | null {
-    const fsPath = tryGetNormalizedFsPath(uri)
-    if (fsPath == null) {
-        return null
-    }
-    const base = path.basename(fsPath)
-    const ext = path.extname(base)
-    if (ext.toLowerCase() !== '.m') {
-        return null
-    }
-    return base.slice(0, base.length - ext.length)
-}
-
-function getParentFolderName (uri: string): string | null {
-    const fsPath = tryGetNormalizedFsPath(uri)
-    if (fsPath == null) {
-        return null
-    }
-    return path.basename(path.dirname(fsPath))
 }
 
 /**
@@ -633,11 +613,11 @@ export default class SafeDeleteProvider {
             if (codeInfo.globalScopeInfo.classScope != null || codeInfo.associatedClassInfo != null) {
                 return { ok: false, status: 'unsupported', reason: 'Target file is a class or @Class member, not a standalone primary function.' }
             }
-            const parentFolder = getParentFolderName(defUri)
+            const parentFolder = FileNameUtils.getParentFolderName(defUri)
             if (parentFolder?.startsWith('@') === true) {
                 return { ok: false, status: 'unsupported', reason: 'Target file resides inside an @Class folder.' }
             }
-            const fileBase = getFileBasenameWithoutExt(defUri)
+            const fileBase = FileNameUtils.getFileBasenameWithoutExt(defUri)
             if (fileBase == null || fileBase !== target.name) {
                 return {
                     ok: false,
@@ -689,7 +669,7 @@ export default class SafeDeleteProvider {
             if (classdefInfo == null) {
                 return { ok: false, status: 'unsupported', reason: 'Legacy non-classdef @Class folders are not supported for safe delete.' }
             }
-            const fileBase = getFileBasenameWithoutExt(defUri)
+            const fileBase = FileNameUtils.getFileBasenameWithoutExt(defUri)
             if (fileBase == null || fileBase !== target.name) {
                 return {
                     ok: false,
@@ -706,7 +686,7 @@ export default class SafeDeleteProvider {
                 }
             }
 
-            const parentFolder = getParentFolderName(defUri)
+            const parentFolder = FileNameUtils.getParentFolderName(defUri)
             const isClassFolder = codeInfo.classDefFolder != null || parentFolder?.startsWith('@') === true
             if (!isClassFolder) {
                 const defFsPath = tryGetNormalizedFsPath(defUri)
@@ -1040,7 +1020,7 @@ export default class SafeDeleteProvider {
                 return { ok: false, status: 'unsupported', reason: methodPathCheck.reason, reasonCode: methodPathCheck.reasonCode }
             }
 
-            const methodFileBase = getFileBasenameWithoutExt(methodUri)
+            const methodFileBase = FileNameUtils.getFileBasenameWithoutExt(methodUri)
             if (methodFileBase == null || methodFileBase !== target.memberName) {
                 return {
                     ok: false,
