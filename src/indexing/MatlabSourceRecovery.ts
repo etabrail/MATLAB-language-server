@@ -25,6 +25,18 @@ const IDENT_CONT_RE = /[A-Za-z0-9_]/
 const EXACT_IMPORT_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/
 const WILDCARD_IMPORT_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*\.\*$/
 
+export function findOpenDocumentByUri (
+    documentManager: TextDocuments<TextDocument>,
+    uri: string
+): TextDocument | undefined {
+    const direct = documentManager.get(uri)
+    if (direct != null) {
+        return direct
+    }
+    const targetKey = canonicalFileKey(uri)
+    return documentManager.all().find(doc => canonicalFileKey(doc.uri) === targetKey)
+}
+
 interface CachedSourceIndex {
     readonly sourceText: string
     readonly sourceIndex: SourceIndex
@@ -90,8 +102,7 @@ export class SourceIndex {
         fileInfoIndex: FileInfoIndex,
         documents: TextDocuments<TextDocument>
     ): SourceIndex | null {
-        const targetKey = canonicalFileKey(uri)
-        const doc = documents.get(uri) ?? documents.all().find(d => canonicalFileKey(d.uri) === targetKey)
+        const doc = findOpenDocumentByUri(documents, uri)
         return doc != null ? SourceIndex.forDocument(doc) : SourceIndex.forUri(uri, fileInfoIndex, documents)
     }
 
@@ -100,8 +111,7 @@ export class SourceIndex {
         documents: TextDocuments<TextDocument>
     ): SourceIndex | null {
         if (entry == null) return null
-        const targetKey = canonicalFileKey(entry.uri)
-        const doc = documents.get(entry.uri) ?? documents.all().find(d => canonicalFileKey(d.uri) === targetKey)
+        const doc = findOpenDocumentByUri(documents, entry.uri)
         return doc != null ? SourceIndex.forDocument(doc) : SourceIndex.forEntry(entry)
     }
 

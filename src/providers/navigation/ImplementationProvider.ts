@@ -11,7 +11,7 @@ import {
 } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import { ExternalClassMetadataProvider } from '../../indexing/ClassHierarchyIndex'
-import { findOpenDocumentByUri } from '../../indexing/CrossFileReferenceEngine'
+import { findOpenDocumentByUri } from '../../indexing/MatlabSourceRecovery'
 import FileInfoIndex from '../../indexing/FileInfoIndex'
 import {
     EMPTY_IMPLEMENTATION_DIAGNOSTICS,

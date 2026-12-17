@@ -50,7 +50,6 @@ import {
 import {
     CrossFileReferencesDependencies,
     partialReferenceReason,
-    findOpenDocumentByUri,
     isStaticMethodTarget,
     resolveTargetDescriptor,
     TargetDescriptor
@@ -59,6 +58,7 @@ import { captureWorkspaceAnalysisSnapshot } from '../../indexing/WorkspaceAnalys
 import {
     classifyPropertyAttributes,
     extractAccessorPropertySuffixRange,
+    findOpenDocumentByUri,
     findPropertyAccessors,
     getScopeUri,
     SourceIndex

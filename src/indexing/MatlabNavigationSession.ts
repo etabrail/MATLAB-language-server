@@ -26,7 +26,6 @@ import FileInfoIndex, {
 } from './FileInfoIndex'
 import {
     CrossFileReferencesDependencies,
-    findOpenDocumentByUri,
     runSingleCrossFileReferencesAttempt
 } from './CrossFileReferenceEngine'
 import {
@@ -43,7 +42,7 @@ import {
     makeUnsupportedOutgoingResult,
     PreparedOutgoingCaller
 } from './OutgoingCallsEngine'
-import { getScopeUri } from './MatlabSourceRecovery'
+import { findOpenDocumentByUri, getScopeUri } from './MatlabSourceRecovery'
 import MatlabRunResolver, { isScriptEntry } from './MatlabRunResolver'
 import {
     addDeclarationEntities,

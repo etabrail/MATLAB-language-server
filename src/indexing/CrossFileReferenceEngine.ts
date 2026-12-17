@@ -59,6 +59,7 @@ import {
     EMPTY_SCOPE_IMPORT_TABLE,
     findAnonymousLambdaParamAtPosition,
     findEnclosingScopeContext,
+    findOpenDocumentByUri,
     functionScopeHasShadowingDeclaration,
     getBlockCommentMarkerOnLine,
     getDirectPresumedClassInstanceName,
@@ -336,18 +337,6 @@ const MAX_SNAPSHOT_ATTEMPTS = 2
 // ============================================================================
 // Document & Scope Helpers
 // ============================================================================
-
-export function findOpenDocumentByUri (
-    documentManager: TextDocuments<TextDocument>,
-    uri: string
-): TextDocument | undefined {
-    const direct = documentManager.get(uri)
-    if (direct != null) {
-        return direct
-    }
-    const targetKey = canonicalFileKey(uri)
-    return documentManager.all().find(doc => canonicalFileKey(doc.uri) === targetKey)
-}
 
 function deduplicateAndSortLocations (locations: readonly Location[]): Location[] {
     const seen = new Map<string, Location>()

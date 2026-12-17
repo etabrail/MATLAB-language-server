@@ -44,6 +44,7 @@ import {
     classifyMethodAttributes,
     collectOwnedScopes,
     findEnclosingScopeContext,
+    findOpenDocumentByUri,
     getScopeUri,
     parseEventDeclarations,
     parsePersistentDeclarations,
@@ -82,7 +83,6 @@ import {
     analyzeFileMetaClassReferences,
     parseTypedProperties
 } from '../../indexing/DynamicDispatchAnalyzer'
-import { findOpenDocumentByUri } from '../../indexing/CrossFileReferenceEngine'
 import * as SymbolSearchService from '../../indexing/SymbolSearchService'
 import { RequestType, reportTelemetry } from '../../indexing/SymbolSearchService'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'

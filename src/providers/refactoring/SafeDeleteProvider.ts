@@ -23,10 +23,11 @@ import FileInfoIndex, {
 } from '../../indexing/FileInfoIndex'
 import WorkspaceIndexer from '../../indexing/WorkspaceIndexer'
 import { ClassHierarchyIndex, getWorkspaceMethodAttributes } from '../../indexing/ClassHierarchyIndex'
-import { findOpenDocumentByUri, isStaticMethodTarget, partialReferenceReason, TargetDescriptor } from '../../indexing/CrossFileReferenceEngine'
+import { isStaticMethodTarget, partialReferenceReason, TargetDescriptor } from '../../indexing/CrossFileReferenceEngine'
 import { RecordedReferenceOccurrence } from '../../indexing/ReferenceOccurrences'
 import {
     classifyPropertyAttributes,
+    findOpenDocumentByUri,
     getScopeUri,
     SourceIndex
 } from '../../indexing/MatlabSourceRecovery'

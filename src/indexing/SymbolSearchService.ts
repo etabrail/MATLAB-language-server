@@ -29,7 +29,6 @@ import {
 export {
     CrossFileReferencesDependencies,
     findCrossFileReferences,
-    findOpenDocumentByUri,
     ReferenceCompletenessStatus,
     ReferenceSymbolScope,
     ReferencesWithStatusResult,
@@ -37,6 +36,7 @@ export {
     TargetDescriptor,
     UnresolvedCandidateInfo
 } from './CrossFileReferenceEngine'
+export { findOpenDocumentByUri } from './MatlabSourceRecovery'
 
 export enum RequestType {
     Definition,
