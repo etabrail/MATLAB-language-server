@@ -33,7 +33,7 @@ import {
     RequestType
 } from '../../src/indexing/SymbolSearchService'
 import { inspectTargetLocally, runSingleCrossFileReferencesAttempt } from '../../src/indexing/CrossFileReferenceEngine'
-import { ReferenceOccurrenceCollector } from '../../src/indexing/ReferenceOccurrences'
+import { ReferenceOccurrenceCollector, referenceLocationKey } from '../../src/indexing/ReferenceOccurrences'
 import { canonicalFileKey, toCanonicalFileUri } from '../../src/utils/CanonicalUriUtils'
 import ClientConnection from '../../src/ClientConnection'
 import getMockConnection from '../mocks/Connection.mock'
@@ -273,6 +273,14 @@ function resolved (uri: string): PathResolutionResult {
     }
 }
 
+function identified<T extends { location: Location }> (occurrence: T): T & { key: string, fileKey: string } {
+    return {
+        ...occurrence,
+        key: referenceLocationKey(occurrence.location),
+        fileKey: canonicalFileKey(occurrence.location.uri)
+    }
+}
+
 describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
     beforeEach(() => {
         ClientConnection._setConnection(getMockConnection())
@@ -318,7 +326,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                 assert.deepStrictEqual(attempt.occurrences.toLocations({ includeDeclaration }), includeDeclaration ? [declaration] : [])
                 assert.deepStrictEqual(
                     attempt.occurrences.filter({ includeDeclaration }),
-                    includeDeclaration ? [{ location: declaration, role: 'declaration' }] : []
+                    includeDeclaration ? [identified({ location: declaration, role: 'declaration' })] : []
                 )
                 assert.strictEqual(attempt.snapshot.closedFileHashes?.get(canonicalFileKey(uri)), computeRawByteSha256(Buffer.from(src)))
                 assert.match(attempt.snapshot.scannedFileSetDigest ?? '', /^[a-f0-9]{64}$/)
@@ -4569,15 +4577,38 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         assert.deepStrictEqual(occurrences.toRenameProjection(), {
             kind: 'blocked',
             blockers: [
-                { location: firstScript, role: 'run_script', expression: "run('run_demo.m')" },
-                { location: secondScript, role: 'run_script', expression: "run('other_demo.m')" },
-                { location: literalLoc, role: 'string_dispatch', expression: "feval('helper')" }
+                identified({ location: firstScript, role: 'run_script', expression: "run('run_demo.m')" }),
+                identified({ location: secondScript, role: 'run_script', expression: "run('other_demo.m')" }),
+                identified({ location: literalLoc, role: 'string_dispatch', expression: "feval('helper')" })
             ]
         })
         assert.deepStrictEqual(occurrences.toBlockingOccurrences(), [
-            { location: firstScript, role: 'run_script', expression: "run('run_demo.m')" },
-            { location: literalLoc, role: 'string_dispatch', expression: "feval('helper')" },
-            { location: secondScript, role: 'run_script', expression: "run('other_demo.m')" }
+            identified({ location: firstScript, role: 'run_script', expression: "run('run_demo.m')" }),
+            identified({ location: literalLoc, role: 'string_dispatch', expression: "feval('helper')" }),
+            identified({ location: secondScript, role: 'run_script', expression: "run('other_demo.m')" })
         ])
+    })
+
+    it('deduplicates URI aliases onto one stable keyed occurrence for every projection', () => {
+        const collector = new ReferenceOccurrenceCollector()
+        const encoded = Location.create('file:///ws/caller%20a.m', r([1, 4, 1, 20]))
+        const unescaped = Location.create('file:///ws/caller a.m', r([1, 4, 1, 20]))
+        collector.record({ location: encoded, role: 'identifier' })
+        collector.record({ location: unescaped, role: 'import' })
+
+        const occurrences = collector.finalize([])
+        const items = occurrences.filter({ includeDeclaration: true })
+        assert.strictEqual(items.length, 1)
+        const [item] = items
+        assert.strictEqual(item.role, 'import')
+        assert.strictEqual(item.fileKey, canonicalFileKey(encoded.uri))
+        assert.strictEqual(item.key, referenceLocationKey(encoded))
+        assert.strictEqual(item.location.uri, toCanonicalFileUri(encoded.uri))
+        assert.deepStrictEqual(occurrences.toLocations({ includeDeclaration: true }), [item.location])
+        assert.strictEqual(occurrences.toBlockingOccurrences()[0], item)
+
+        const rename = occurrences.toRenameProjection()
+        assert.ok(rename.kind === 'editable')
+        assert.strictEqual(rename.occurrences[0], item)
     })
 })

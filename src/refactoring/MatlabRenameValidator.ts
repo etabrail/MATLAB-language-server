@@ -999,7 +999,7 @@ function collectUneditedBareReferencesInScope (
     const seen = new Set<string>()
     const add = (r: Range): void => {
         const rk = referenceLocationKey({ uri: fileUri, range: r })
-        if (edits.has(fileUri, r) || seen.has(rk)) {
+        if (edits.has(rk) || seen.has(rk)) {
             return
         }
         if (isPrecededByMemberDot(sourceIndex, r)) {
@@ -1451,7 +1451,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                         continue
                     }
                     const refRange = ref.components[0].range
-                    if (edits.has(targetUri, refRange)) {
+                    if (edits.has(referenceLocationKey({ uri: targetUri, range: refRange }))) {
                         continue
                     }
                     emitSiteConflict(

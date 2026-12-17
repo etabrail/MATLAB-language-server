@@ -28,6 +28,9 @@ import FileInfoIndex, {
 } from './FileInfoIndex'
 import DocumentIndexer from './DocumentIndexer'
 import {
+    compareKeyedReferences,
+    KeyedReference,
+    keyReference,
     RecordedReferenceOccurrence,
     ReferenceOccurrenceCollector,
     ReferenceOccurrences,
@@ -338,32 +341,19 @@ const MAX_SNAPSHOT_ATTEMPTS = 2
 // Document & Scope Helpers
 // ============================================================================
 
-function deduplicateAndSortLocations (locations: readonly Location[]): Location[] {
-    const seen = new Map<string, Location>()
-    for (const loc of locations) {
-        const canonicalLoc = Location.create(toCanonicalFileUri(loc.uri), loc.range)
-        const key = referenceLocationKey(canonicalLoc)
-        if (!seen.has(key)) {
-            seen.set(key, canonicalLoc)
+function collectDeduplicatedSortedReferences (locations: readonly Location[]): KeyedReference[] {
+    const seen = new Map<string, KeyedReference>()
+    for (const location of locations) {
+        const reference = keyReference(location)
+        if (!seen.has(reference.key)) {
+            seen.set(reference.key, reference)
         }
     }
-    return Array.from(seen.values()).sort((a, b) => {
-        const keyA = canonicalFileKey(a.uri)
-        const keyB = canonicalFileKey(b.uri)
-        if (keyA !== keyB) {
-            return keyA.localeCompare(keyB)
-        }
-        if (a.range.start.line !== b.range.start.line) {
-            return a.range.start.line - b.range.start.line
-        }
-        if (a.range.start.character !== b.range.start.character) {
-            return a.range.start.character - b.range.start.character
-        }
-        if (a.range.end.line !== b.range.end.line) {
-            return a.range.end.line - b.range.end.line
-        }
-        return a.range.end.character - b.range.end.character
-    })
+    return Array.from(seen.values()).sort(compareKeyedReferences)
+}
+
+function deduplicateAndSortLocations (locations: readonly Location[]): Location[] {
+    return collectDeduplicatedSortedReferences(locations).map(reference => reference.location)
 }
 
 function filterDeclarationsIfExcluded (
@@ -371,12 +361,12 @@ function filterDeclarationsIfExcluded (
     declarations: readonly Location[],
     includeDeclaration: boolean
 ): Location[] {
-    const deduped = deduplicateAndSortLocations(locations)
+    const deduped = collectDeduplicatedSortedReferences(locations)
     if (includeDeclaration || declarations.length === 0) {
-        return deduped
+        return deduped.map(reference => reference.location)
     }
     const excluded = new Set(declarations.map(referenceLocationKey))
-    return deduped.filter(loc => !excluded.has(referenceLocationKey(loc)))
+    return deduped.filter(reference => !excluded.has(reference.key)).map(reference => reference.location)
 }
 
 // ============================================================================

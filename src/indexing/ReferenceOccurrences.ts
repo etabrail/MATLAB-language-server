@@ -1,21 +1,24 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { Location } from 'vscode-languageserver'
+import { Location, Range } from 'vscode-languageserver'
 import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
 
 export type ReferenceRole = 'declaration' | 'identifier' | 'import' | 'metaclass' | 'string_dispatch' | 'run_script'
 
-interface ReferenceOccurrenceBase {
+export interface KeyedReference {
+    readonly key: string
+    readonly fileKey: string
     readonly location: Location
 }
 
-export type ConfirmedReferenceOccurrence = ReferenceOccurrenceBase & (
+type ReferenceOccurrenceRoles =
     | { readonly role: 'identifier' | 'import' | 'metaclass' }
     | { readonly role: 'declaration' }
     | { readonly role: 'string_dispatch' | 'run_script', readonly expression: string }
-)
 
-export type RecordedReferenceOccurrence = Exclude<ConfirmedReferenceOccurrence, { role: 'declaration' }>
+export type ConfirmedReferenceOccurrence = KeyedReference & ReferenceOccurrenceRoles
+export type RecordedReferenceOccurrence = { readonly location: Location } & Exclude<ReferenceOccurrenceRoles, { role: 'declaration' }>
+export type KeyedRecordedReferenceOccurrence = Exclude<ConfirmedReferenceOccurrence, { role: 'declaration' }>
 export type RenameBlockingOccurrence = Extract<ConfirmedReferenceOccurrence, { role: 'string_dispatch' | 'run_script' }>
 export type RenameEditableOccurrence = Exclude<ConfirmedReferenceOccurrence, { role: 'string_dispatch' | 'run_script' }>
 export type RenameReferenceProjection =
@@ -27,18 +30,30 @@ export interface ReferenceOccurrenceProjectionOptions {
     readonly includeImports?: boolean
 }
 
-export function referenceLocationKey (location: Location): string {
-    return `${canonicalFileKey(location.uri)}|${location.range.start.line}:${location.range.start.character}-${location.range.end.line}:${location.range.end.character}`
+function formatReferenceKey (fileKey: string, range: Range): string {
+    return `${fileKey}|${range.start.line}:${range.start.character}-${range.end.line}:${range.end.character}`
 }
 
-function compareLocations (a: Location, b: Location): number {
-    const keyA = canonicalFileKey(a.uri)
-    const keyB = canonicalFileKey(b.uri)
-    if (keyA !== keyB) {
-        return keyA.localeCompare(keyB)
+export function referenceLocationKey (location: Location): string {
+    return formatReferenceKey(canonicalFileKey(location.uri), location.range)
+}
+
+export function keyReference (location: Location): KeyedReference {
+    const canonicalLocation = Location.create(toCanonicalFileUri(location.uri), location.range)
+    const fileKey = canonicalFileKey(canonicalLocation.uri)
+    return {
+        key: formatReferenceKey(fileKey, canonicalLocation.range),
+        fileKey,
+        location: canonicalLocation
     }
-    const ra = a.range
-    const rb = b.range
+}
+
+export function compareKeyedReferences (a: KeyedReference, b: KeyedReference): number {
+    if (a.fileKey !== b.fileKey) {
+        return a.fileKey.localeCompare(b.fileKey)
+    }
+    const ra = a.location.range
+    const rb = b.location.range
     if (ra.start.line !== rb.start.line) return ra.start.line - rb.start.line
     if (ra.start.character !== rb.start.character) return ra.start.character - rb.start.character
     if (ra.end.line !== rb.end.line) return ra.end.line - rb.end.line
@@ -62,22 +77,21 @@ export class ReferenceOccurrenceCollector {
     private readonly byKey = new Map<string, ConfirmedReferenceOccurrence>()
 
     record (occurrence: RecordedReferenceOccurrence): void {
-        const canonicalLoc = Location.create(toCanonicalFileUri(occurrence.location.uri), occurrence.location.range)
-        const key = referenceLocationKey(canonicalLoc)
-        const existing = this.byKey.get(key)
+        const reference = keyReference(occurrence.location)
+        const existing = this.byKey.get(reference.key)
         if (existing?.role === 'declaration') {
             return
         }
         if (existing != null && ROLE_SPECIFICITY[existing.role] >= ROLE_SPECIFICITY[occurrence.role]) {
             return
         }
-        this.byKey.set(key, { ...occurrence, location: canonicalLoc })
+        this.byKey.set(reference.key, { ...occurrence, ...reference })
     }
 
     finalize (targetDeclarations: readonly Location[]): ReferenceOccurrences {
-        for (const decl of targetDeclarations) {
-            const canonicalLoc = Location.create(toCanonicalFileUri(decl.uri), decl.range)
-            this.byKey.set(referenceLocationKey(canonicalLoc), { location: canonicalLoc, role: 'declaration' })
+        for (const declaration of targetDeclarations) {
+            const reference = keyReference(declaration)
+            this.byKey.set(reference.key, { ...reference, role: 'declaration' })
         }
         return new ReferenceOccurrences(Array.from(this.byKey.values()))
     }
@@ -87,7 +101,7 @@ export class ReferenceOccurrenceCollector {
 export class ReferenceOccurrences {
     constructor (private readonly items: readonly ConfirmedReferenceOccurrence[]) {}
 
-    filter ({ includeDeclaration, includeImports = true }: ReferenceOccurrenceProjectionOptions): readonly ConfirmedReferenceOccurrence[] {
+    filter ({ includeDeclaration, includeImports = true }: ReferenceOccurrenceProjectionOptions): ConfirmedReferenceOccurrence[] {
         return this.items.filter(item =>
             (includeDeclaration || item.role !== 'declaration') &&
             (includeImports || item.role !== 'import')
@@ -95,7 +109,7 @@ export class ReferenceOccurrences {
     }
 
     toLocations (options: ReferenceOccurrenceProjectionOptions): Location[] {
-        return this.filter(options).map(item => item.location).sort(compareLocations)
+        return this.filter(options).sort(compareKeyedReferences).map(item => item.location)
     }
 
     toRenameProjection (): RenameReferenceProjection {
@@ -107,13 +121,13 @@ export class ReferenceOccurrences {
         }
         const occurrences = this.items
             .filter((item): item is RenameEditableOccurrence => item.role !== 'string_dispatch' && item.role !== 'run_script')
-            .sort((a, b) => compareLocations(a.location, b.location))
+            .sort(compareKeyedReferences)
         return { kind: 'editable', occurrences }
     }
 
-    toBlockingOccurrences (): readonly RecordedReferenceOccurrence[] {
+    toBlockingOccurrences (): readonly KeyedRecordedReferenceOccurrence[] {
         return this.items
-            .filter((item): item is RecordedReferenceOccurrence => item.role !== 'declaration')
-            .sort((a, b) => compareLocations(a.location, b.location))
+            .filter((item): item is KeyedRecordedReferenceOccurrence => item.role !== 'declaration')
+            .sort(compareKeyedReferences)
     }
 }

@@ -24,7 +24,7 @@ import FileInfoIndex, {
 import WorkspaceIndexer from '../../indexing/WorkspaceIndexer'
 import { ClassHierarchyIndex, getWorkspaceMethodAttributes } from '../../indexing/ClassHierarchyIndex'
 import { isStaticMethodTarget, partialReferenceReason, TargetDescriptor } from '../../indexing/CrossFileReferenceEngine'
-import { RecordedReferenceOccurrence } from '../../indexing/ReferenceOccurrences'
+import { KeyedRecordedReferenceOccurrence } from '../../indexing/ReferenceOccurrences'
 import {
     classifyPropertyAttributes,
     findOpenDocumentByUri,
@@ -467,7 +467,7 @@ export default class SafeDeleteProvider {
         const { canonicalUri, documentManager, hierarchy, attempt } = analysis
         const { target, occurrences, coverage } = attempt
         // Declarations never block deletion; exclude only self-references inside accessors removed with the selected property.
-        let blockingSites: RecordedReferenceOccurrence[] = [...occurrences.toBlockingOccurrences()]
+        let blockingSites: KeyedRecordedReferenceOccurrence[] = [...occurrences.toBlockingOccurrences()]
         let coDeletedPropertyAccessors: MatlabFunctionInfo[] = []
         if (target.kind === 'local_class' && target.memberKind === 'property') {
             const classEntry = this.deps.fileInfoIndex.getEntryByCanonicalKey(target.canonicalClassDefKey)
@@ -477,7 +477,7 @@ export default class SafeDeleteProvider {
                 if (coDeletedPropertyAccessors.length > 0 && blockingSites.length > 0) {
                     const classDefKey = canonicalFileKey(classEntry.uri)
                     blockingSites = blockingSites.filter(site => {
-                        if (canonicalFileKey(site.location.uri) !== classDefKey) {
+                        if (site.fileKey !== classDefKey) {
                             return true
                         }
                         return !coDeletedPropertyAccessors.some(acc =>

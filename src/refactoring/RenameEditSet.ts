@@ -1,16 +1,15 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { Location, Range } from 'vscode-languageserver'
+import { Location } from 'vscode-languageserver'
 import {
-    RenameEditableOccurrence,
-    referenceLocationKey
+    KeyedReference,
+    keyReference,
+    RenameEditableOccurrence
 } from '../indexing/ReferenceOccurrences'
-import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
 
 export type RenameEditRole = RenameEditableOccurrence['role'] | 'layout'
 
-export interface RenameEdit {
-    readonly location: Location
+export interface RenameEdit extends KeyedReference {
     readonly role: RenameEditRole
 }
 
@@ -37,10 +36,10 @@ export class RenameEditSet {
         layoutLocations: readonly Location[]
     ) {
         for (const occurrence of occurrences) {
-            this.add(occurrence.location, occurrence.role)
+            this.add(occurrence, occurrence.role)
         }
         for (const location of layoutLocations) {
-            this.add(location, 'layout')
+            this.add(keyReference(location), 'layout')
         }
     }
 
@@ -56,24 +55,21 @@ export class RenameEditSet {
         return this.groupsByKey.get(fileKey)
     }
 
-    has (uri: string, range: Range): boolean {
-        return this.byLocation.has(referenceLocationKey({ uri, range }))
+    has (referenceKey: string): boolean {
+        return this.byLocation.has(referenceKey)
     }
 
-    private add (location: Location, role: RenameEditRole): void {
-        const canonicalLocation = Location.create(toCanonicalFileUri(location.uri), location.range)
-        const locationKey = referenceLocationKey(canonicalLocation)
-        if (this.byLocation.has(locationKey)) {
+    private add (reference: KeyedReference, role: RenameEditRole): void {
+        if (this.byLocation.has(reference.key)) {
             return
         }
 
-        const edit = { location: canonicalLocation, role }
-        this.byLocation.set(locationKey, edit)
-        const fileKey = canonicalFileKey(canonicalLocation.uri)
-        let group = this.groupsByKey.get(fileKey)
+        const edit = { ...reference, role }
+        this.byLocation.set(reference.key, edit)
+        let group = this.groupsByKey.get(reference.fileKey)
         if (group == null) {
-            group = { fileKey, uri: canonicalLocation.uri, edits: [] }
-            this.groupsByKey.set(fileKey, group)
+            group = { fileKey: reference.fileKey, uri: reference.location.uri, edits: [] }
+            this.groupsByKey.set(reference.fileKey, group)
             this.orderedGroups.push(group)
         }
         group.edits.push(edit)
