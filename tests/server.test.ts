@@ -1124,7 +1124,8 @@ describe('server lifecycle and diagnostics orchestration', () => {
             failedFiles: [],
             skippedFiles: [],
             unresolvedCandidates: [],
-            ...((params as { operation: string }).operation === 'rename' ? { collisions: [] } : { blockingReferences: [] })
+            blockingSites: [],
+            ...((params as { operation: string }).operation === 'rename' ? { collisions: [] } : {})
         }))
         const freshnessStub = sinon.stub(MutationPlanManager.prototype, 'validatePlanFreshness').resolves({
             outcome: 'stale',
@@ -1184,8 +1185,10 @@ describe('server lifecycle and diagnostics orchestration', () => {
         const plan = getCustomHandler(lsp, 'matlab/planMutation')
         const rename = { operation: 'rename', target, newName: 'b' }
         const safeDelete = { operation: 'safeDelete', target }
-        await plan(rename)
-        await plan(safeDelete)
+        const renameRefusal = await plan(rename)
+        const deleteRefusal = await plan(safeDelete)
+        assert.ok('blockingSites' in renameRefusal && 'collisions' in renameRefusal)
+        assert.ok('blockingSites' in deleteRefusal && !('collisions' in deleteRefusal))
         await getCustomHandler(lsp, 'matlab/validatePlanFreshness')({ planId: 'p1', editDigest: 'a'.repeat(64) })
         await getCustomHandler(lsp, 'matlab/syncAfterWorkspaceMutation')({ changedUris: [] })
         assert.deepStrictEqual(planStub.args.map(args => args[0]), [rename, safeDelete])

@@ -4548,7 +4548,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         })
     })
 
-    it('classifies a confirmed script match as run_script and preserves collision expressions in discovery order', () => {
+    it('classifies a confirmed script match as run_script and preserves rename blocker expressions in discovery order', () => {
         const collector = new ReferenceOccurrenceCollector()
         const scriptDecl = Location.create('file:///ws/run_demo.m', r([0, 0, 3, 3]))
         const firstScript = Location.create('file:///ws/caller_a.m', r([1, 4, 1, 20]))
@@ -4566,10 +4566,15 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         assert.strictEqual(occurrences.getRole(scriptDecl.uri, scriptDecl.range), 'declaration')
         assert.strictEqual(occurrences.getRole(firstScript.uri, firstScript.range), 'run_script')
         assert.strictEqual(occurrences.getRole(secondScript.uri, secondScript.range), 'run_script')
-        assert.deepStrictEqual(occurrences.getRenameCollisions(), [
+        assert.deepStrictEqual(occurrences.getRenameBlockers(), [
             { location: firstScript, role: 'run_script', expression: "run('run_demo.m')" },
             { location: secondScript, role: 'run_script', expression: "run('other_demo.m')" },
             { location: literalLoc, role: 'string_dispatch', expression: "feval('helper')" }
+        ])
+        assert.deepStrictEqual(occurrences.toBlockingOccurrences(), [
+            { location: firstScript, role: 'run_script', expression: "run('run_demo.m')" },
+            { location: literalLoc, role: 'string_dispatch', expression: "feval('helper')" },
+            { location: secondScript, role: 'run_script', expression: "run('other_demo.m')" }
         ])
     })
 })

@@ -20,6 +20,7 @@ import { WorkspaceIndexState, WorkspaceIndexTimeoutError } from '../indexing/Wor
 import ClientCapabilitiesManager from '../lifecycle/ClientCapabilitiesManager'
 import ConfigurationManager from '../lifecycle/ConfigurationManager'
 import { PlanMutationParams } from '../providers/navigation/MatlabNavigationProtocol'
+import { RecordedReferenceOccurrence } from '../indexing/ReferenceOccurrences'
 import { canonicalFileKey } from '../utils/CanonicalUriUtils'
 import { isMFile } from '../utils/FileNameUtils'
 import type { ContractReasonCode } from './MatlabContractGuards'
@@ -52,15 +53,14 @@ export interface Refusal extends Diagnostics {
     readonly code: RefusalCode
     readonly reasonCode: MutationReasonCode
     readonly reason: string
+    readonly blockingSites: readonly RecordedReferenceOccurrence[]
 }
 
 export interface RenameRefusal extends Refusal {
     readonly collisions: readonly RenameCollisionInfo[]
 }
 
-export interface SafeDeleteRefusal extends Refusal {
-    readonly blockingReferences: readonly Location[]
-}
+export type SafeDeleteRefusal = Refusal
 
 export function refuse (
     code: RefusalCode,
@@ -75,7 +75,8 @@ export function refuse (
         reason,
         failedFiles: evidence.failedFiles ?? [],
         skippedFiles: evidence.skippedFiles ?? [],
-        unresolvedCandidates: evidence.unresolvedCandidates ?? []
+        unresolvedCandidates: evidence.unresolvedCandidates ?? [],
+        blockingSites: []
     }
 }
 

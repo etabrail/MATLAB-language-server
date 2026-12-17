@@ -132,6 +132,8 @@ interface DiskTestHarness {
     readonly envInfo: { value: RenameEnvironmentInfo | null }
     readonly pathSynchronizer: PathSynchronizer
     readonly workspaceIndexer: WorkspaceIndexer
+    readonly pathResolver: { resolvePathDetailed: (name: string) => Promise<PathResolutionResult> }
+    readonly session: MutationPlanningSession
     readonly addDiskFile: (relPath: string, rawContent: string, codeInfo: CodeInfo) => Promise<string>
     readonly openDoc: (uri: string, overrideText?: string, version?: number) => Promise<TextDocument>
     readonly closeDoc: (uri: string) => Promise<void>
@@ -416,7 +418,7 @@ async function createDiskHarness (): Promise<DiskTestHarness> {
             }
             : { kind: 'position', source, position: Position.create(...selection) }
         const result = await session.plan({ operation: 'safeDelete', target }, documentManager, { cancellationToken })
-        assert.ok(result.outcome === 'planned' || 'blockingReferences' in result)
+        assert.ok(result.outcome === 'planned' || ('blockingSites' in result && !('collisions' in result)))
         return result
     }
 
@@ -434,6 +436,8 @@ async function createDiskHarness (): Promise<DiskTestHarness> {
         envInfo,
         pathSynchronizer,
         workspaceIndexer,
+        pathResolver,
+        session,
         addDiskFile,
         openDoc,
         closeDoc,
@@ -537,7 +541,9 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             })
             const result = await h.planSafeDelete(uri, 'Val')
             assertRefused(result, 'rejected')
-            assert.deepStrictEqual(result.blockingReferences.map(loc => loc.range.start.line), [9])
+            assert.deepStrictEqual(result.blockingSites, [
+                { uri, range: Range.create(9, 20, 9, 23), role: 'identifier' }
+            ])
         } finally {
             await h.cleanup()
         }
@@ -549,6 +555,113 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             const uri = await addLocalFunction(h)
             const result = await h.planSafeDelete(uri, [2, 0])
             assertRefused(result, 'unsupported')
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('reports mixed identifier and string-dispatch blockers with roles and expressions', async () => {
+        const h = await createDiskHarness()
+        try {
+            const fooUri = await h.addDiskFile('foo.m', 'function foo()\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('foo', [0, 9, 0, 12], [0, 0, 1, 3])]
+                }
+            }))
+            const callerSrc = 'function caller()\n    foo(); feval(\'foo\');\nend\n'
+            const callerUri = await h.addDiskFile('caller.m', callerSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('caller', [0, 9, 0, 15], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'foo'), makeRef(1, 11, 'feval')]
+                    })]
+                }
+            }))
+            h.resolveMap.set('foo', { status: 'resolved', uri: fooUri, canonicalKey: canonicalFileKey(fooUri), fsPath: path.join(h.rootDir, 'foo.m') })
+
+            const result = await h.planSafeDelete(fooUri, [0, 10])
+            assertRefused(result, 'rejected')
+            assert.strictEqual(result.reasonCode, 'blocking_references')
+            assert.deepStrictEqual(result.blockingSites, [
+                { uri: callerUri, range: Range.create(1, 4, 1, 7), role: 'identifier' },
+                { uri: callerUri, range: Range.create(1, 18, 1, 21), role: 'string_dispatch', expression: "feval('foo')" }
+            ])
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('retains only final-attempt blocking sites when a mid-attempt mutation retries safe delete', async () => {
+        const h = await createDiskHarness()
+        try {
+            const fooUri = await h.addDiskFile('foo.m', 'function foo()\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('foo', [0, 9, 0, 12], [0, 0, 1, 3])]
+                }
+            }))
+            const staleCallerUri = await h.addDiskFile('staleCaller.m', 'function staleCaller()\n    foo();\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('staleCaller', [0, 9, 0, 20], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'foo')]
+                    })]
+                }
+            }))
+            h.resolveMap.set('foo', { status: 'resolved', uri: fooUri, canonicalKey: canonicalFileKey(fooUri), fsPath: path.join(h.rootDir, 'foo.m') })
+
+            let mutated = false
+            const liveCallerSrc = 'function liveCaller()\n    foo();\nend\n'
+            const origResolve = h.pathResolver.resolvePathDetailed.bind(h.pathResolver)
+            h.pathResolver.resolvePathDetailed = async (name: string) => {
+                if (!mutated && name === 'foo') {
+                    mutated = true
+                    await fs.rm(path.join(h.rootDir, 'staleCaller.m'))
+                    await h.addDiskFile('liveCaller.m', liveCallerSrc, makeCodeInfo({
+                        globalScope: {
+                            variableDefinitions: [],
+                            variableReferences: [],
+                            functionOrUnboundReferences: [],
+                            globals: [],
+                            functionScopes: [makeFn('liveCaller', [0, 9, 0, 19], [0, 0, 2, 3], {
+                                functionOrUnboundReferences: [makeRef(1, 4, 'foo')]
+                            })]
+                        }
+                    }))
+                    await h.workspaceIndexer.syncChangedUrisFromDisk([staleCallerUri])
+                }
+                return await origResolve(name)
+            }
+
+            let attempts = 0
+            const source = buildCommittedSource(h.fileInfoIndex.getEntry(fooUri), canonicalFileKey(fooUri))
+            assert.ok(source != null)
+            const result = await h.session.plan({
+                operation: 'safeDelete',
+                target: { kind: 'position', source, position: Position.create(0, 10) }
+            }, h.documentManager, { onAttempt: () => { attempts++ } })
+            assert.strictEqual(attempts, 2, 'Mid-attempt mutation must trigger a second planning attempt')
+            assert.strictEqual('collisions' in result, false)
+            assertRefused(result, 'rejected')
+            assert.strictEqual(result.reasonCode, 'blocking_references')
+            assert.strictEqual(result.scan, 'complete')
+            const liveCallerUri = toCanonicalFileUri(path.join(h.rootDir, 'liveCaller.m'))
+            assert.deepStrictEqual(result.blockingSites, [
+                { uri: liveCallerUri, range: Range.create(1, 4, 1, 7), role: 'identifier' }
+            ])
         } finally {
             await h.cleanup()
         }
@@ -734,7 +847,9 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 assert.deepStrictEqual(Object.keys(candidate).sort(), ['causeCode', 'expression', 'range', 'uri'])
                 assert.strictEqual('reason' in candidate, false)
             }
-            assert.deepStrictEqual(result.blockingReferences.map(loc => loc.range.start.line), [2])
+            assert.deepStrictEqual(result.blockingSites, [
+                { uri, range: Range.create(2, 9, 2, 14), role: 'identifier' }
+            ])
             assert.deepStrictEqual(result.unresolvedCandidates.map(candidate => candidate.range.start.line), [3])
         } finally {
             await h.cleanup()
@@ -857,7 +972,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 }
             ])
 
-            // 1b. Referenced primary function -> refused with non-complete status + blockingReferences (#14)
+            // 1b. Referenced primary function -> refused with non-complete status + blockingSites (#14)
             const usedUri = await h.addDiskFile(
                 '+aa/usedFn.m',
                 'function y = usedFn(x)\n    y = x + 1;\nend\n',
@@ -896,8 +1011,9 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             await h.openDoc(usedUri)
             const referencedRes = await h.planSafeDelete(usedUri, [0, 15])
             assertRefused(referencedRes, 'rejected')
-            assert.strictEqual(referencedRes.blockingReferences.length, 1)
-            assert.strictEqual(canonicalFileKey(referencedRes.blockingReferences[0].uri), canonicalFileKey(callerUri))
+            assert.deepStrictEqual(referencedRes.blockingSites, [
+                { uri: callerUri, range: Range.create(1, 7, 1, 13), role: 'identifier' }
+            ])
             await h.closeDoc(usedUri)
 
             // 2. Local variable inside unusedFn -> refused ('unsupported')
@@ -1048,7 +1164,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                     assertRefused(res, 'unsupported')
                     assert.strictEqual(res.reasonCode, 'workspace_root_conflict')
                     assert.strictEqual(res.scan, 'complete')
-                    assert.deepStrictEqual(res.blockingReferences, [])
+                    assert.deepStrictEqual(res.blockingSites, [])
                     assert.deepStrictEqual(res.failedFiles, [])
                     assert.deepStrictEqual(res.skippedFiles, [])
                     assert.deepStrictEqual(res.unresolvedCandidates, [])
@@ -2633,7 +2749,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             const r19aRes = await h.planSafeDelete(pkgFUri, [0, 13])
             assertRefused(r19aRes, 'rejected')
             assert.ok(
-                r19aRes.blockingReferences.some(loc => canonicalFileKey(loc.uri) === canonicalFileKey(callerUri) && loc.range.start.line === 2),
+                r19aRes.blockingSites.some(site => canonicalFileKey(site.uri) === canonicalFileKey(callerUri) && site.range.start.line === 2 && site.role === 'identifier'),
                 `Expected blocking reference at caller.m:2 on R2019a, got ${JSON.stringify(r19aRes)}`
             )
 

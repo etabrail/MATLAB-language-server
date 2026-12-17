@@ -41,6 +41,7 @@ import {
     getWorkspaceMethodAttributes
 } from '../../indexing/ClassHierarchyIndex'
 import { ConsistencyInvalidatedError } from '../../indexing/MatlabNavigationSession'
+import { RecordedReferenceOccurrence } from '../../indexing/ReferenceOccurrences'
 import {
     analyzeMutation,
     MutationAnalysis,
@@ -96,9 +97,10 @@ function rejectRename (
     code: RefusalCode,
     reasonCode: MutationReasonCode,
     reason: string,
-    collisions: readonly RenameCollisionInfo[] = []
+    collisions: readonly RenameCollisionInfo[] = [],
+    blockingSites: readonly RecordedReferenceOccurrence[] = []
 ): RenameRefusal {
-    return { ...refuse(code, reasonCode, reason), collisions }
+    return { ...refuse(code, reasonCode, reason), collisions, blockingSites }
 }
 
 function getSourceIndexForEntry (
@@ -434,21 +436,17 @@ class RenameSymbolProvider {
         const { canonicalUri, position, documentManager, attempt, hierarchy, environment, eligibleWorkspaceKeys } = analysis
         const { target } = attempt
 
-        // Classify confirmed string dispatch even when other sites remain unresolved.
-        const collisions: RenameCollisionInfo[] = attempt.occurrences.getRenameCollisions().map(m => ({
-            uri: m.location.uri,
-            range: m.location.range,
-            expression: m.expression,
-            kind: m.role === 'string_dispatch' ? 'string_dispatch_reference' : 'run_script_reference',
-            message: m.role === 'string_dispatch'
-                ? `Literal string-dispatch reference (${m.expression}) cannot be safely renamed automatically.`
-                : `Resolved script execution (${m.expression}) references this file by path and cannot be safely renamed automatically.`
-        }))
+        // Keep confirmed string/script dispatch sites separate from name collisions.
+        const renameBlockers = attempt.occurrences.getRenameBlockers()
         if (attempt.coverage.status === 'partial') {
-            return { ...refuse('partial', 'references_incomplete', partialReferenceReason(attempt.coverage), attempt.coverage), collisions }
+            return { ...refuse('partial', 'references_incomplete', partialReferenceReason(attempt.coverage), attempt.coverage), collisions: [], blockingSites: renameBlockers }
         }
-        if (collisions.length > 0) {
-            return rejectRename('rejected', 'rename_collision', collisions[0].message, collisions)
+        if (renameBlockers.length > 0) {
+            const first = renameBlockers[0]
+            const message = first.role === 'string_dispatch'
+                ? `Literal string-dispatch reference (${first.expression}) cannot be safely renamed automatically.`
+                : `Resolved script execution (${first.expression}) references this file by path and cannot be safely renamed automatically.`
+            return rejectRename('rejected', 'blocking_references', message, [], renameBlockers)
         }
 
         const oldName = extractTargetOldName(target)
@@ -535,7 +533,7 @@ class RenameSymbolProvider {
         if (!validation.ok) {
             const reasonCode = validation.reasonCode ??
                 ((validation.collisions?.length ?? 0) > 0 ? 'rename_collision' : 'validation_incomplete')
-            return rejectRename(validation.status, reasonCode, validation.reason, validation.collisions)
+            return rejectRename(validation.status, reasonCode, validation.reason, validation.collisions, renameBlockers)
         }
 
         // Assemble deterministic `WorkspaceEdit.documentChanges`:

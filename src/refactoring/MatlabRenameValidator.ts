@@ -58,7 +58,6 @@ export type RenameCollisionKind =
     | 'path_shadowing'
     | 'pre_r2026a_class_precedence'
     | 'primary_function_collision'
-    | 'run_script_reference'
     | 'shadows_bare_reference'
     | 'simulink_model_shadowing'
     | 'step1_variable_capture'
@@ -77,13 +76,11 @@ export type RenameCollisionKind =
     | 'step9_current_folder_capture'
     | 'step10_builtin_capture'
     | 'step10_path_capture'
-    | 'string_dispatch_reference'
 
 export interface RenameCollisionInfo {
     readonly uri: string
     readonly range?: Range
     readonly kind: RenameCollisionKind
-    readonly expression?: string
     readonly relatedUri?: string
     readonly message: string
 }

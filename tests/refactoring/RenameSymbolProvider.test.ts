@@ -9,6 +9,7 @@ import {
     ErrorCodes,
     LSPErrorCodes,
     Position,
+    Range,
     RenameFile,
     ResponseError,
     TextDocumentEdit,
@@ -138,6 +139,8 @@ interface RenameTestHarness {
     readonly probeHandler: { fn: (req: SymbolCollisionProbeRequest) => SymbolCollisionProbeResult }
     readonly mutationPlanManager: MutationPlanManager
     readonly workspaceIndexer: WorkspaceIndexer
+    readonly pathResolver: { resolvePathDetailed: (name: string) => Promise<PathResolutionResult> }
+    readonly session: MutationPlanningSession
     readonly renameProvider: RenameSymbolProvider
     readonly addDiskFile: (relPath: string, rawContent: string, codeInfo: CodeInfo) => Promise<string>
     readonly addRawDiskFile: (relPath: string, rawContent: string) => Promise<string>
@@ -456,6 +459,8 @@ async function createRenameHarness (): Promise<RenameTestHarness> {
         probeHandler,
         mutationPlanManager,
         workspaceIndexer,
+        pathResolver,
+        session,
         renameProvider,
         addDiskFile,
         addRawDiskFile,
@@ -1091,7 +1096,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             assertRefused(dispRes, 'rejected')
             assert.ok(dispRes.collisions.some(c => c.kind === 'builtin_shadowing'))
 
-            // Literal string-dispatch (`feval('myFunc')`) -> rejected with string_dispatch_reference
+            // Literal string-dispatch (`feval('myFunc')`) -> rejected as a blocking site, not a name collision
             h.probeHandler.fn = (req) => ({
                 candidate: req.candidate,
                 contextDir: req.contextDir ?? '',
@@ -1101,7 +1106,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 hasLoadedSimulinkModel: false
             })
             const callerSrc = 'function callDyn()\n    feval(\'myFunc\', 1);\nend\n'
-            await h.addDiskFile('callDyn.m', callerSrc, makeCodeInfo({
+            const callerUri = await h.addDiskFile('callDyn.m', callerSrc, makeCodeInfo({
                 globalScope: {
                     variableDefinitions: [],
                     variableReferences: [],
@@ -1116,12 +1121,15 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }))
             const dynReject = await h.planRename(fnUri, [0, 14], 'cleanRenamedFn')
             assertRefused(dynReject, 'rejected')
-            assert.strictEqual(dynReject.reasonCode, 'rename_collision')
+            assert.strictEqual(dynReject.reasonCode, 'blocking_references')
             assert.strictEqual(dynReject.scan, 'complete')
-            const literal = dynReject.collisions.find(c => c.kind === 'string_dispatch_reference')
-            assert.ok(literal != null)
-            assert.deepStrictEqual(Object.keys(literal).sort(), ['expression', 'kind', 'range', 'uri'])
-            assert.match(literal.expression ?? '', /feval/)
+            assert.deepStrictEqual(dynReject.collisions, [])
+            assert.deepStrictEqual(dynReject.blockingSites, [{
+                uri: callerUri,
+                range: Range.create(1, 11, 1, 17),
+                role: 'string_dispatch',
+                expression: "feval('myFunc', 1)"
+            }])
 
             // Static method: `+FooCls/clashStatic.m` namespace precedence AND bidirectional `loadobj` guard
             const clsSrc = [
@@ -1187,6 +1195,154 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             const nsRes = await h.planRename(clsUri, [2, 23], 'nsClash')
             assertRefused(nsRes, 'rejected')
             assert.ok(nsRes.collisions.some(c => c.kind === 'namespace_precedence_shadowing'))
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('separates mixed string-dispatch blockers from name collisions before validating the destination', async () => {
+        const h = await createRenameHarness()
+        try {
+            const fooUri = await h.addDiskFile('foo.m', 'function foo()\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('foo', [0, 9, 0, 12], [0, 0, 1, 3])]
+                }
+            }))
+            const mixedCallerSrc = 'function caller()\n    foo(); feval(\'foo\');\nend\n'
+            const callerUri = await h.addDiskFile('caller.m', mixedCallerSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('caller', [0, 9, 0, 15], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'foo'), makeRef(1, 11, 'feval')]
+                    })]
+                }
+            }))
+            await h.addDiskFile('freshName.m', 'function freshName()\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('freshName', [0, 9, 0, 18], [0, 0, 1, 3])]
+                }
+            }))
+            h.resolveMap.set('foo', { status: 'resolved', uri: fooUri, canonicalKey: canonicalFileKey(fooUri), fsPath: path.join(h.rootDir, 'foo.m') })
+            await h.openDoc(fooUri)
+
+            const expectedBlocker = [{
+                uri: callerUri,
+                range: Range.create(1, 18, 1, 21),
+                role: 'string_dispatch',
+                expression: "feval('foo')"
+            }]
+            for (const newName of ['freshName', 'otherName']) {
+                const blocked = await h.planRename(fooUri, [0, 10], newName)
+                assertRefused(blocked, 'rejected')
+                assert.strictEqual(blocked.reasonCode, 'blocking_references')
+                assert.strictEqual(blocked.scan, 'complete')
+                assert.deepStrictEqual(blocked.collisions, [])
+                assert.deepStrictEqual(blocked.blockingSites, expectedBlocker)
+            }
+            await assert.rejects(
+                async () => await h.renameProvider.handleRenameRequest(
+                    { textDocument: { uri: fooUri }, position: Position.create(0, 10), newName: 'freshName' },
+                    h.documentManager
+                ),
+                (err: unknown) => err instanceof ResponseError &&
+                    err.code === ErrorCodes.InvalidRequest &&
+                    err.message === "Literal string-dispatch reference (feval('foo')) cannot be safely renamed automatically."
+            )
+
+            // Removing the literal leaves an editable direct call; the destination conflict is now checked.
+            const directCallerSrc = 'function caller()\n    foo();\nend\n'
+            await h.addDiskFile('caller.m', directCallerSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('caller', [0, 9, 0, 15], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'foo')]
+                    })]
+                }
+            }))
+            const collision = await h.planRename(fooUri, [0, 10], 'freshName')
+            assertRefused(collision, 'rejected')
+            assert.strictEqual(collision.reasonCode, 'rename_collision')
+            assert.deepStrictEqual(collision.blockingSites, [])
+            assert.ok(collision.collisions.length > 0)
+            const retiredKinds: Record<string, true> = { string_dispatch_reference: true, run_script_reference: true }
+            assert.ok(collision.collisions.every(c => !(c.kind in retiredKinds)))
+
+            const renamed = await h.planRename(fooUri, [0, 10], 'otherName')
+            assertPlanned(renamed)
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('discards stale string-dispatch blockers from an invalidated attempt and plans from the final attempt', async () => {
+        const h = await createRenameHarness()
+        try {
+            const fooUri = await h.addDiskFile('foo.m', 'function foo()\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('foo', [0, 9, 0, 12], [0, 0, 1, 3])]
+                }
+            }))
+            const callerUri = await h.addDiskFile('caller.m', 'function caller()\n    feval(\'foo\');\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('caller', [0, 9, 0, 15], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'feval')]
+                    })]
+                }
+            }))
+            h.resolveMap.set('foo', { status: 'resolved', uri: fooUri, canonicalKey: canonicalFileKey(fooUri), fsPath: path.join(h.rootDir, 'foo.m') })
+            await h.openDoc(fooUri)
+
+            let mutated = false
+            const origResolve = h.pathResolver.resolvePathDetailed.bind(h.pathResolver)
+            h.pathResolver.resolvePathDetailed = async (name: string) => {
+                if (!mutated && name === 'foo') {
+                    mutated = true
+                    await h.addDiskFile('caller.m', 'function caller()\nend\n', makeCodeInfo({
+                        globalScope: {
+                            variableDefinitions: [],
+                            variableReferences: [],
+                            functionOrUnboundReferences: [],
+                            globals: [],
+                            functionScopes: [makeFn('caller', [0, 9, 0, 15], [0, 0, 1, 3])]
+                        }
+                    }))
+                    await h.workspaceIndexer.syncChangedUrisFromDisk([callerUri])
+                }
+                return await origResolve(name)
+            }
+
+            let attempts = 0
+            const source = buildCommittedSource(h.fileInfoIndex.getEntry(fooUri), canonicalFileKey(fooUri))
+            assert.ok(source != null)
+            const result = await h.session.plan({
+                operation: 'rename',
+                target: { kind: 'position', source, position: Position.create(0, 10) },
+                newName: 'freshName'
+            }, h.documentManager, { onAttempt: () => { attempts++ } })
+            assert.strictEqual(attempts, 2, 'Mid-attempt caller removal must trigger a second planning attempt')
+            assertPlanned(result)
         } finally {
             await h.cleanup()
         }
@@ -4200,7 +4356,14 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             // Nested `caller()` does NOT inherit `import pkg.feval` on R2019a -> `feval('localFn')` is builtin feval -> REJECTED!
             const r19aFevalRes = await h.planRename(r19aFevalUri, [6, 19], 'localFnV2')
             assertRefused(r19aFevalRes, 'rejected')
-            assert.ok(r19aFevalRes.collisions.some(c => c.kind === 'string_dispatch_reference'))
+            assert.strictEqual(r19aFevalRes.reasonCode, 'blocking_references')
+            assert.deepStrictEqual(r19aFevalRes.collisions, [])
+            assert.deepStrictEqual(r19aFevalRes.blockingSites, [{
+                uri: r19aFevalUri,
+                range: Range.create(4, 19, 4, 26),
+                role: 'string_dispatch',
+                expression: "feval('localFn')"
+            }])
 
             const r19aSiblingSrc = [
                 'function y = outerSib()',

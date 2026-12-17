@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v41
+# MATLAB Analysis Protocol v42
 
 ## Overview
 
@@ -14,7 +14,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 
 Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
-Install both repositories as a matched v41 pair. Both sides reject v40. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v42 pair. Both sides reject v41. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -457,7 +457,7 @@ The response has one of two closed forms.
 | Outcome | Fields |
 | --- | --- |
 | `planned` | Require `outcome`, `workspaceEdit` and `planToken`. Permit an optional string `summary`. |
-| `refused` | Require `outcome`, `code`, `reasonCode`, `scan`, `failedFiles`, `skippedFiles`, `unresolvedCandidates` and the operation-specific array below. |
+| `refused` | Require `outcome`, `code`, `reasonCode`, `scan`, `failedFiles`, `skippedFiles`, `unresolvedCandidates`, `blockingSites`, and (rename only) `collisions`. |
 
 Only a planned response authorizes an edit. The edit contains only a nonempty `documentChanges` array. The token contains exactly `planId`, `editDigest` and `resources`. The server collects this evidence without registering the draft. After the final cancellation, source, dependency and revocation checks, the server publishes the plan synchronously. Only a successful publication may evict an older plan to make room. Standard LSP rename uses an unregistered edit.
 
@@ -478,14 +478,14 @@ Both rename and safe delete validate every source resource against the configure
 
 The server decides whether the operation can proceed. The `code` is `unsupported` for an unavailable operation, `partial` for an incomplete check or `rejected` for a confirmed conflict or invalid name. The `reasonCode` identifies the cause. Use exactly the [MutationReasonCode](../src/refactoring/MutationAnalysis.ts) values, including [ContractReasonCode](../src/refactoring/MatlabContractGuards.ts).
 
-When a directory move or deletion would move or delete a configured workspace root after an otherwise eligible layout and complete reference scan, the server returns `code: "unsupported"`, `reasonCode: "workspace_root_conflict"` and `scan: "complete"`, with empty `failedFiles`, `skippedFiles`, `unresolvedCandidates` and `collisions` (rename) or `blockingReferences` (safe delete). Serena renders this refusal as "The operation would move or delete a workspace root." without exposing filesystem paths. Keep `unsupported_layout` for unrelated layout refusals; there is no alias or translation between the two codes.
+When a directory move or deletion would move or delete a configured workspace root after an otherwise eligible layout and complete reference scan, the server returns `code: "unsupported"`, `reasonCode: "workspace_root_conflict"` and `scan: "complete"`, with empty `failedFiles`, `skippedFiles`, `unresolvedCandidates`, `blockingSites`, and `collisions` (rename). Serena renders this refusal as "The operation would move or delete a workspace root." without exposing filesystem paths. Keep `unsupported_layout` for unrelated layout refusals; there is no alias or translation between the two codes.
 
 The `scan` field describes reference analysis independently of the decision.
 
 | Scan | Meaning | Example |
 | --- | --- | --- |
 | `not_run` | Preparation or selection stopped before the server could scan references. The conflict and candidate arrays are empty. File diagnostics can still be present. | A skipped file prevents a complete workspace index. The server returns `partial` with `workspace_incomplete`. |
-| `partial` | Reference analysis was incomplete. Retain confirmed conflicts and unresolved candidates together. | A conditional import leaves possible callers unresolved. Safe delete still reports confirmed direct and literal calls. For a variable it returns `unsupported` with `variable_delete` even if some uses remain unresolved. |
+| `partial` | Reference analysis was incomplete. Retain confirmed blocking sites, collisions, and unresolved candidates together. | A conditional import leaves possible callers unresolved. Safe delete still reports confirmed direct and literal calls. For a variable it returns `unsupported` with `variable_delete` even if some uses remain unresolved. |
 | `complete` | The reference scan finished. Other checks can still prevent the operation. | Blocking references cause `rejected`. A later plan verification failure causes `partial` with `plan_unverified`. |
 
 #### Refusal evidence
@@ -496,12 +496,12 @@ Return all applicable arrays, even when empty. Each record has only the fields s
 | --- | --- | --- |
 | `failedFiles`, `skippedFiles` | Both operations | Absolute file URIs for files that failed to index or exceeded the analysis size limit, respectively. |
 | `unresolvedCandidates` | Both operations | On `referencesWithStatus`, each record has exact keys `uri`, `range`, `expression`, `causeCode` and `reason`; on `planMutation` refusals, exact keys `uri`, `range`, `expression` and `causeCode`. `causeCode` is one of `conditional_import`, `dynamic_dispatch`, `inheritance`, `unverified_reference`, `ambiguous_reference`, `script_argument_uncertain`, `script_target_unresolved`, `script_effects_unverified`, `script_variable_conflict`, `caller_variable_conflict` or `script_scope_uncertain`. |
-| `collisions` | Rename only | Each record has `kind` and `uri`. The closed set of kinds is [RenameCollisionKind](../src/refactoring/MatlabRenameValidator.ts). The optional `range` belongs to `uri`. Use `relatedUri` for a second file when identified. Require `expression` for `string_dispatch_reference` and `run_script_reference` and omit it for every other kind. |
-| `blockingReferences` | Safe delete only | Each location has `uri` and `range`. Exclude declarations and self-references inside property accessors removed with the property. |
+| `blockingSites` | Both operations | Each confirmed non-declaration reference preventing an edit has `uri`, `range`, and `role` (`identifier`, `import`, `metaclass`, `string_dispatch` or `run_script`). Require `expression` from the confirmed occurrence for `string_dispatch` and `run_script`, and omit it for the other roles. Exclude declarations and self-references inside property accessors removed with the property. |
+| `collisions` | Rename only | Each record has `kind` and `uri`. The closed set of kinds is [RenameCollisionKind](../src/refactoring/MatlabRenameValidator.ts) (name, layout, and precedence conflicts only; literal and script references are `blockingSites`). The optional `range` belongs to `uri`. Use `relatedUri` for a second file when identified. |
 
-Serena validates the evidence and counts each category before applying project rules. Check every collision URI, including any `relatedUri`, even when the collision has no range. If either location is excluded, withhold the whole collision and count it once. For excluded evidence, retain only its category and the reason for exclusion. Never build the heading or details from excluded records.
+Serena validates the evidence and counts each category before applying project rules. Check every site URI and collision URI (including any `relatedUri`), even when a collision has no range. If either location is excluded, withhold the whole record and count it once in its own category (`dropped_sites` or `dropped_collisions`). For excluded evidence, retain only its category and the reason for exclusion. Never build the heading or details from excluded records.
 
-Serena renders the explanation from the codes and admitted evidence. Each category total includes admitted and hidden records. Apply display limits after admission. Show up to five collisions and one unresolved candidate as examples. Use zero-based line numbers. If the only blocker is hidden, the refusal still stands. Filtering never authorizes an edit or triggers another search.
+Serena renders the explanation from the codes and admitted evidence. Each category total includes admitted and hidden records. Apply display limits after admission: safe delete shows every admitted blocking site, while rename shows up to five admitted blocking sites (each with `[role]`, zero-based start line and UTF-16 column, and optional expression), up to five collisions, and one unresolved candidate as examples. If the only blocker is hidden, the refusal still stands. Filtering never authorizes an edit or triggers another search.
 
 Selection failures, cancellation and stale sources use their existing JSON-RPC errors.
 
@@ -538,7 +538,7 @@ A stale result stops the transaction before any write. A synchronization failure
 
 Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in both `tests/fixtures/matlab-source-revision.json` and `tests/fixtures/matlab-navigation.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
-The gate requires all 184 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
+The gate requires all 192 cases to pass with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. The required pytest node IDs are in `scripts/verify_matlab_contract.py`.
 
 | Cases | Checks |
 | ---: | --- |
@@ -580,5 +580,13 @@ The gate requires all 184 cases to pass with zero skips. Each struct shape scena
 | 182 | Script executing in local helper scope preserves `script_scope_uncertain` |
 | 183 | Ignored script caller preserves partial coverage and `script_variable_conflict` on the wire while showing only the hidden count |
 | 184 | Unrelated script variable produces complete coverage, a rename plan, and a safe-delete blocker without candidates |
+| 185 | Mixed identifier and literal dispatch blocks rename for the literal alone and safe delete for both roles |
+| 186 | Two literal dispatches on one line remain two distinct `string_dispatch` blocking sites with separate columns |
+| 187 | Ignored literal and identifier blockers still refuse both operations with hidden site counts |
+| 188 | Partial scan keeps confirmed blockers separate from `dynamic_dispatch` candidates |
+| 189 | Direct identifier reference allows rename planning while blocking safe delete |
+| 190 | Name collision reaches validator checks only when no literal or script blocker exists |
+| 191 | Isolated recursive/import fixture plans rename and blocks safe delete for identifier and import sites |
+| 192 | Metaclass reference plans rename and blocks safe delete with role `metaclass` |
 
 Release or roll back the two builds together.

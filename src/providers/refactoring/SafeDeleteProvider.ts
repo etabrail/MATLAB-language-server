@@ -25,6 +25,7 @@ import FileInfoIndex, {
 import WorkspaceIndexer from '../../indexing/WorkspaceIndexer'
 import { ClassHierarchyIndex, getWorkspaceMethodAttributes } from '../../indexing/ClassHierarchyIndex'
 import { findOpenDocumentByUri, partialReferenceReason, TargetDescriptor } from '../../indexing/CrossFileReferenceEngine'
+import { RecordedReferenceOccurrence } from '../../indexing/ReferenceOccurrences'
 import {
     classifyPropertyAttributes,
     SourceIndex
@@ -526,23 +527,23 @@ export default class SafeDeleteProvider {
         const { canonicalUri, documentManager, hierarchy, attempt } = analysis
         const { target, occurrences, coverage } = attempt
         // Declarations never block deletion; exclude only self-references inside accessors removed with the selected property.
-        let blockingRefs: Location[] = occurrences.toLocations({ includeDeclaration: false })
+        let blockingSites: RecordedReferenceOccurrence[] = [...occurrences.toBlockingOccurrences()]
         let coDeletedPropertyAccessors: MatlabFunctionInfo[] = []
         if (target.kind === 'local_class' && target.memberKind === 'property') {
             const classEntry = this.deps.fileInfoIndex.getEntryByCanonicalKey(target.canonicalClassDefKey)
             const classInfo = classEntry?.status === 'ok' ? classEntry.codeInfo?.globalScopeInfo.classScope : undefined
             if (classEntry != null && classInfo != null) {
                 coDeletedPropertyAccessors = findPropertyAccessors(classInfo, target.memberName)
-                if (coDeletedPropertyAccessors.length > 0 && blockingRefs.length > 0) {
+                if (coDeletedPropertyAccessors.length > 0 && blockingSites.length > 0) {
                     const classDefKey = canonicalFileKey(classEntry.uri)
-                    blockingRefs = blockingRefs.filter(loc => {
-                        if (canonicalFileKey(loc.uri) !== classDefKey) {
+                    blockingSites = blockingSites.filter(site => {
+                        if (canonicalFileKey(site.location.uri) !== classDefKey) {
                             return true
                         }
                         return !coDeletedPropertyAccessors.some(acc =>
                             acc.functionScopeInfo != null &&
                             canonicalFileKey(getFunctionScopeUri(acc.functionScopeInfo)) === classDefKey &&
-                            rangeContains(acc.functionScopeInfo.range, loc.range)
+                            rangeContains(acc.functionScopeInfo.range, site.location.range)
                         )
                     })
                 }
@@ -552,12 +553,12 @@ export default class SafeDeleteProvider {
         if (target.kind === 'local_file' && target.localSubtype !== 'local_function' && target.localSubtype !== 'nested_function') {
             return {
                 ...refuse('unsupported', 'variable_delete', `Deleting ${target.localSubtype} variables is not supported by safe_delete_symbol.`, coverage),
-                blockingReferences: blockingRefs
+                blockingSites
             }
         }
 
         if (coverage.status === 'partial') {
-            return { ...refuse('partial', 'references_incomplete', partialReferenceReason(coverage), coverage), blockingReferences: blockingRefs }
+            return { ...refuse('partial', 'references_incomplete', partialReferenceReason(coverage), coverage), blockingSites }
         }
 
         const guard = evaluateMatlabContractGuards({
@@ -571,13 +572,13 @@ export default class SafeDeleteProvider {
         if (guard.blocked) {
             return {
                 ...refuse(guard.status, guard.reasonCode, guard.reason),
-                blockingReferences: blockingRefs
+                blockingSites
             }
         }
-        if (blockingRefs.length > 0) {
+        if (blockingSites.length > 0) {
             return {
-                ...refuse('rejected', 'blocking_references', `Cannot safely delete symbol because ${blockingRefs.length} active reference(s) remain.`),
-                blockingReferences: blockingRefs
+                ...refuse('rejected', 'blocking_references', `Cannot safely delete symbol because ${blockingSites.length} active reference(s) remain.`),
+                blockingSites
             }
         }
 
@@ -589,7 +590,7 @@ export default class SafeDeleteProvider {
             hierarchy
         )
         if (!editOutcome.ok) {
-            return { ...refuse(editOutcome.status, editOutcome.reasonCode ?? 'unsupported_layout', editOutcome.reason), blockingReferences: [] }
+            return { ...refuse(editOutcome.status, editOutcome.reasonCode ?? 'unsupported_layout', editOutcome.reason), blockingSites: [] }
         }
         return {
             outcome: 'draft',

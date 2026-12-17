@@ -103,11 +103,17 @@ export class ReferenceOccurrences {
         return this.filter(options).map(item => item.location).sort(compareLocations)
     }
 
-    getRenameCollisions (): ReadonlyArray<Extract<ConfirmedReferenceOccurrence, { role: 'string_dispatch' | 'run_script' }>> {
+    getRenameBlockers (): ReadonlyArray<Extract<ConfirmedReferenceOccurrence, { role: 'string_dispatch' | 'run_script' }>> {
         return this.items.filter(
             (item): item is Extract<ConfirmedReferenceOccurrence, { role: 'string_dispatch' | 'run_script' }> =>
                 item.role === 'string_dispatch' || item.role === 'run_script'
         )
+    }
+
+    toBlockingOccurrences (): readonly RecordedReferenceOccurrence[] {
+        return this.items
+            .filter((item): item is RecordedReferenceOccurrence => item.role !== 'declaration')
+            .sort((a, b) => compareLocations(a.location, b.location))
     }
 
     getRole (uri: string, range: Range): ReferenceRole | undefined {

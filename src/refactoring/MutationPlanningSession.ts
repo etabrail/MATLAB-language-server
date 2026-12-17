@@ -1,11 +1,12 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { ErrorCodes, ResponseError, TextDocuments, WorkspaceEdit } from 'vscode-languageserver'
+import { ErrorCodes, Range, ResponseError, TextDocuments, WorkspaceEdit } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import MatlabNavigationSession, {
     BoundAnalysisAttempt,
     BoundAnalysisOptions
 } from '../indexing/MatlabNavigationSession'
+import type { RecordedReferenceOccurrence } from '../indexing/ReferenceOccurrences'
 import {
     createTargetSelectionError,
     parsePlanMutationParams,
@@ -30,6 +31,13 @@ import type { MutationPlanToken, PreparedMutationPlan } from './MutationPlanMana
 
 type ScanStatus = 'not_run' | 'partial' | 'complete'
 
+interface WireBlockingSite {
+    readonly uri: string
+    readonly range: Range
+    readonly role: RecordedReferenceOccurrence['role']
+    readonly expression?: string
+}
+
 interface MutationRefusal {
     readonly outcome: 'refused'
     readonly code: Refusal['code']
@@ -38,15 +46,14 @@ interface MutationRefusal {
     readonly failedFiles: readonly string[]
     readonly skippedFiles: readonly string[]
     readonly unresolvedCandidates: ReadonlyArray<Pick<Refusal['unresolvedCandidates'][number], 'uri' | 'range' | 'expression' | 'causeCode'>>
+    readonly blockingSites: readonly WireBlockingSite[]
 }
 
 export interface RenameRefusal extends MutationRefusal {
-    readonly collisions: ReadonlyArray<Pick<InternalRenameRefusal['collisions'][number], 'uri' | 'range' | 'kind' | 'expression' | 'relatedUri'>>
+    readonly collisions: ReadonlyArray<Pick<InternalRenameRefusal['collisions'][number], 'uri' | 'range' | 'kind' | 'relatedUri'>>
 }
 
-export interface SafeDeleteRefusal extends MutationRefusal {
-    readonly blockingReferences: InternalSafeDeleteRefusal['blockingReferences']
-}
+export type SafeDeleteRefusal = MutationRefusal
 
 export interface PublishedMutation {
     readonly outcome: 'planned'
@@ -75,19 +82,24 @@ function encodeRefusal (
         failedFiles: failure.failedFiles,
         skippedFiles: failure.skippedFiles,
         unresolvedCandidates: failure.unresolvedCandidates.map(({ uri, range, expression, causeCode }) =>
-            ({ uri, range, expression, causeCode }))
+            ({ uri, range, expression, causeCode })),
+        blockingSites: failure.blockingSites.map((site): WireBlockingSite => ({
+            uri: site.location.uri,
+            range: site.location.range,
+            role: site.role,
+            ...('expression' in site ? { expression: site.expression } : {})
+        }))
     }
-    if ('blockingReferences' in failure) {
-        return { ...result, blockingReferences: failure.blockingReferences.map(({ uri, range }) => ({ uri, range })) }
+    if ('collisions' in failure) {
+        const collisions = failure.collisions.map(({ uri, range, kind, relatedUri }) => ({
+            uri,
+            kind,
+            ...(range != null ? { range } : {}),
+            ...(relatedUri != null ? { relatedUri } : {})
+        }))
+        return { ...result, collisions }
     }
-    const collisions = failure.collisions.map(({ uri, range, kind, expression, relatedUri }) => ({
-        uri,
-        kind,
-        ...(range != null ? { range } : {}),
-        ...(expression != null ? { expression } : {}),
-        ...(relatedUri != null ? { relatedUri } : {})
-    }))
-    return { ...result, collisions }
+    return result
 }
 
 function refuseOperation (
@@ -96,8 +108,8 @@ function refuseOperation (
     scan: ScanStatus
 ): RenameRefusal | SafeDeleteRefusal {
     return encodeRefusal(params.operation === 'rename'
-        ? { ...failure, collisions: [] }
-        : { ...failure, blockingReferences: [] }, scan)
+        ? { ...failure, collisions: [], blockingSites: [] }
+        : { ...failure, blockingSites: [] }, scan)
 }
 
 /** Bind one selection across retries. Only the final successful attempt can publish a token. */
