@@ -24,11 +24,23 @@ const IDENT_CONT_RE = /[A-Za-z0-9_]/
 const EXACT_IMPORT_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/
 const WILDCARD_IMPORT_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*\.\*$/
 
+interface CachedSourceIndex {
+    readonly sourceText: string
+    readonly sourceIndex: SourceIndex
+}
+
+interface CachedDocumentSourceIndex extends CachedSourceIndex {
+    readonly version: number
+}
+
 /**
  * Fast UTF-16 offset <-> LSP Position index over LF-normalized MATLAB source text
  * (single leading BOM already stripped, CRLF/CR already normalized to LF).
  */
 export class SourceIndex {
+    private static readonly entrySourceCache = new WeakMap<Readonly<FileIndexEntry>, CachedSourceIndex>()
+    private static readonly documentSourceCache = new WeakMap<TextDocument, CachedDocumentSourceIndex>()
+
     readonly lineStarts: readonly number[]
 
     constructor (readonly text: string) {
@@ -48,7 +60,18 @@ export class SourceIndex {
     ): SourceIndex | null {
         if (entry == null) return null
         if (trackedView != null) return trackedView.getPhysicalFile(entry.uri)?.sourceIndex ?? null
-        return SourceIndex.untracked(entry.uri, entry.normalizedSourceText, documents)
+
+        const sourceText = entry.normalizedSourceText
+        if (sourceText != null) {
+            const cached = SourceIndex.entrySourceCache.get(entry)
+            if (cached?.sourceText === sourceText) {
+                return cached.sourceIndex
+            }
+            const sourceIndex = new SourceIndex(sourceText)
+            SourceIndex.entrySourceCache.set(entry, { sourceText, sourceIndex })
+            return sourceIndex
+        }
+        return SourceIndex.untracked(entry.uri, undefined, documents)
     }
 
     static forUri (
@@ -70,7 +93,16 @@ export class SourceIndex {
         if (documents == null) return null
         const key = canonicalFileKey(uri)
         const doc = documents.get(uri) ?? documents.all().find(d => canonicalFileKey(d.uri) === key)
-        return doc != null ? new SourceIndex(normalizeMatlabSourceText(doc.getText())) : null
+        if (doc == null) return null
+
+        const sourceText = doc.getText()
+        const cached = SourceIndex.documentSourceCache.get(doc)
+        if (cached?.version === doc.version && cached.sourceText === sourceText) {
+            return cached.sourceIndex
+        }
+        const sourceIndex = new SourceIndex(normalizeMatlabSourceText(sourceText))
+        SourceIndex.documentSourceCache.set(doc, { version: doc.version, sourceText, sourceIndex })
+        return sourceIndex
     }
 
     positionToOffset (pos: Position): number {
