@@ -251,6 +251,20 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         }
     })
 
+    it('preserves struct conversion form through attempt-local call selection', async () => {
+        const ws = makeWorkspace()
+        const source = [
+            'function v = consumer(entries)',
+            's = struct(entries);',
+            'v = s.x;',
+            'end'
+        ].join('\n')
+        const uri = ws.addFile('/repo/consumer.m', source)
+        const result = await ws.tryQuery(uri, Position.create(2, 6))
+        assert.ok(result.outcome === 'analyzed', JSON.stringify(result))
+        assert.ok(result.unresolvedCandidates.some(candidate => candidate.reason.includes('struct(expr) conversion')))
+    })
+
     it('keeps a skipped workspace override distinct from the built-in on the same cached syntax', async () => {
         const pathMap: Record<string, string> = { setfield: '/repo/private/setfield.m' }
         const ws = makeWorkspace({ pathMap })
