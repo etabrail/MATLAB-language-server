@@ -571,6 +571,37 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         assert.deepStrictEqual(current?.fileEntity.range, Range.create(0, 0, 0, 8))
     })
 
+    it('keeps physical path snapshots intact across nested siblings', () => {
+        const h = createHarness()
+        const uri = toCanonicalFileUri('file:///ws/siblings.m')
+        const source = [
+            'function first()',
+            '    function nested()',
+            '    end',
+            'end',
+            'function second()',
+            '    function nested()',
+            '    end',
+            'end'
+        ].join('\n')
+        const codeInfo = buildNavigationCodeInfo(source)
+        const [first, firstNested, second, secondNested] = codeInfo.globalScope.functionScopes
+        first.range = [0, 0, 3, 3]
+        first.nestedScopes = [{ ...firstNested, range: [1, 4, 2, 7], isPublic: false }]
+        second.range = [4, 0, 7, 3]
+        second.nestedScopes = [{ ...secondNested, range: [5, 4, 6, 7], isPublic: false }]
+        codeInfo.globalScope.functionScopes = [first, second]
+        h.seedClosed(uri, source, { codeInfo })
+
+        const nested = physicalFileFor(h, uri).symbols.filter(node => node.namePath.endsWith('/nested'))
+        assert.strictEqual(nested.length, 2)
+        assert.deepStrictEqual(nested.map(node => node.namePath), ['first/nested', 'second/nested'])
+        assert.deepStrictEqual(nested.map(node => node.namePathSegments), [
+            [{ name: 'first' }, { name: 'nested' }],
+            [{ name: 'second' }, { name: 'nested' }]
+        ])
+    })
+
     it('rejects navigation entities and occurrences backed by another file', () => {
         const h = createHarness()
         const sourceUri = toCanonicalFileUri('file:///ws/main.m')

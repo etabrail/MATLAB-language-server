@@ -7,16 +7,11 @@ import { SourceIndex } from './MatlabSourceRecovery'
 import {
     buildPhysicalFileSymbolTree,
     CALLABLE_KINDS,
-    computeContainerNameFromChain,
-    computeQualifiedSegmentsFromChain,
-    formatNamePathSegments,
-    formatQualifiedSegments,
     MatlabPathContext,
-    nodeToSegment,
     parseMatlabPathContext,
-    PhysicalSymbolNode,
     StructuredQualifiedSegments,
-    SymbolPathSegment
+    SymbolPathSegment,
+    visitPhysicalSymbolTree
 } from './MatlabSymbolTree'
 import { canonicalFileKey, dirnameNormalizedPath, toCanonicalFileUri, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
 
@@ -406,20 +401,7 @@ export default class MatlabSymbolCatalog {
             const fsPath = tryGetNormalizedFsPath(sourceRecord.uri)
             const dirKey = fsPath != null ? normalizeDirKey(dirnameNormalizedPath(fsPath)) : null
 
-            const visit = (
-                node: PhysicalSymbolNode,
-                ancestors: readonly PhysicalSymbolNode[],
-                parentRecord: InternalCatalogRecord | undefined
-            ): void => {
-                const chain = [...ancestors, node]
-                const namePathSegments = chain.map(nodeToSegment)
-                const namePath = formatNamePathSegments(namePathSegments)
-                const structuredQualifiedSegments = computeQualifiedSegmentsFromChain(ctx, chain)
-                const qualifiedName = structuredQualifiedSegments != null
-                    ? formatQualifiedSegments(structuredQualifiedSegments)
-                    : undefined
-                const containerName = computeContainerNameFromChain(ctx, chain)
-
+            visitPhysicalSymbolTree<InternalCatalogRecord>(tree, ctx, (node, path, parentRecord) => {
                 const record: InternalCatalogRecord = {
                     id: '',
                     canonicalKey: entry.canonicalKey,
@@ -429,11 +411,11 @@ export default class MatlabSymbolCatalog {
                     name: node.symbol.name,
                     ...(node.overloadIndex != null ? { overloadIndex: node.overloadIndex } : {}),
                     kind: node.symbol.kind,
-                    namePathSegments,
-                    namePath,
-                    ...(structuredQualifiedSegments != null ? { structuredQualifiedSegments } : {}),
-                    ...(qualifiedName != null ? { qualifiedName } : {}),
-                    containerName,
+                    namePathSegments: path.namePathSegments,
+                    namePath: path.namePath,
+                    ...(path.structuredQualifiedSegments != null ? { structuredQualifiedSegments: path.structuredQualifiedSegments } : {}),
+                    ...(path.qualifiedName != null ? { qualifiedName: path.qualifiedName } : {}),
+                    containerName: path.containerName,
                     range: node.symbol.range,
                     selectionRange: node.symbol.selectionRange,
                     role: node.isPrototype ? 'prototype' : 'definition',
@@ -444,15 +426,8 @@ export default class MatlabSymbolCatalog {
                 if (parentRecord != null) {
                     parentRecordByChild.set(record, parentRecord)
                 }
-
-                for (const child of node.children) {
-                    visit(child, chain, record)
-                }
-            }
-
-            for (const root of tree) {
-                visit(root, [], undefined)
-            }
+                return record
+            })
         }
 
         // Assign deterministic response-local IDs in canonical sorted order.

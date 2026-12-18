@@ -5,15 +5,11 @@ import type { MatlabClassInfo, MatlabCodeInfo } from './FileInfoIndex'
 import { SourceIndex } from './MatlabSourceRecovery'
 import {
     buildPhysicalFileSymbolTree,
-    computeContainerNameFromChain,
-    computeQualifiedSegmentsFromChain,
-    formatNamePathSegments,
-    formatQualifiedSegments,
-    nodeToSegment,
     parseMatlabPathContext,
     PhysicalSymbolNode,
     StructuredQualifiedSegments,
-    SymbolPathSegment
+    SymbolPathSegment,
+    visitPhysicalSymbolTree
 } from './MatlabSymbolTree'
 import type { FileNavigationEntitySpec, NavigationDeclarationRole } from '../providers/navigation/MatlabNavigationProtocol'
 import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
@@ -110,32 +106,16 @@ function flattenPhysicalSymbolTree (codeInfo: MatlabCodeInfo, roots: readonly Ph
     const isExternalClassMethodFile = pathContext.classFolder != null && !pathContext.isClassdefFile
     const out: FlattenedPhysicalNode[] = []
 
-    const visit = (nodes: readonly PhysicalSymbolNode[], ancestors: readonly PhysicalSymbolNode[]): void => {
-        for (const node of nodes) {
-            const chain = [...ancestors, node]
-            const segments = chain.map(nodeToSegment)
-            const namePath = formatNamePathSegments(segments)
-            const structuredQual = computeQualifiedSegmentsFromChain(pathContext, chain)
-            const qualifiedName = structuredQual != null ? formatQualifiedSegments(structuredQual) : undefined
-            const containerName = computeContainerNameFromChain(pathContext, chain)
-            const { role, linkedMethodKey } = computeDeclarationRoleForNode(node, codeInfo, isExternalClassMethodFile)
-            out.push({
-                leaf: node,
-                namePathSegments: segments,
-                structuredQualifiedSegments: structuredQual,
-                isPrivateFolder: pathContext.isPrivate,
-                namePath,
-                qualifiedName,
-                containerName,
-                declarationRole: role,
-                linkedMethodKey
-            })
-            if (node.children.length > 0) {
-                visit(node.children, chain)
-            }
-        }
-    }
-
-    visit(roots, [])
+    visitPhysicalSymbolTree<undefined>(roots, pathContext, (node, path) => {
+        const { role, linkedMethodKey } = computeDeclarationRoleForNode(node, codeInfo, isExternalClassMethodFile)
+        out.push({
+            leaf: node,
+            ...path,
+            isPrivateFolder: pathContext.isPrivate,
+            declarationRole: role,
+            linkedMethodKey
+        })
+        return undefined
+    })
     return out
 }

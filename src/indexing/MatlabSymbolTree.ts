@@ -417,3 +417,49 @@ export function computeContainerNameFromChain (
     }
     return ctx.packageParts.join('.')
 }
+
+export interface PhysicalSymbolPathInfo {
+    readonly namePathSegments: readonly SymbolPathSegment[]
+    readonly namePath: string
+    readonly structuredQualifiedSegments: StructuredQualifiedSegments | undefined
+    readonly qualifiedName: string | undefined
+    readonly containerName: string
+}
+
+export function visitPhysicalSymbolTree<T> (
+    roots: readonly PhysicalSymbolNode[],
+    ctx: MatlabPathContext,
+    visit: (
+        node: PhysicalSymbolNode,
+        path: PhysicalSymbolPathInfo,
+        parentContext: T | undefined
+    ) => T
+): void {
+    const chain: PhysicalSymbolNode[] = []
+    const segments: SymbolPathSegment[] = []
+
+    const visitNodes = (nodes: readonly PhysicalSymbolNode[], parentContext: T | undefined): void => {
+        for (const node of nodes) {
+            chain.push(node)
+            segments.push(nodeToSegment(node))
+
+            const structuredQualifiedSegments = computeQualifiedSegmentsFromChain(ctx, chain)
+            const path: PhysicalSymbolPathInfo = {
+                namePathSegments: segments.slice(),
+                namePath: formatNamePathSegments(segments),
+                structuredQualifiedSegments,
+                qualifiedName: structuredQualifiedSegments != null ? formatQualifiedSegments(structuredQualifiedSegments) : undefined,
+                containerName: computeContainerNameFromChain(ctx, chain)
+            }
+            const context = visit(node, path, parentContext)
+            if (node.children.length > 0) {
+                visitNodes(node.children, context)
+            }
+
+            chain.pop()
+            segments.pop()
+        }
+    }
+
+    visitNodes(roots, undefined)
+}
