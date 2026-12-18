@@ -4612,5 +4612,25 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         const rename = occurrences.toRenameProjection()
         assert.ok(rename.kind === 'editable')
         assert.strictEqual(rename.occurrences[0], item)
+
+        const repeated = new ReferenceOccurrenceCollector()
+        const repeatedRanges = [r([1, 4, 1, 20]), r([2, 4, 2, 20]), r([3, 4, 3, 20])]
+        for (const range of repeatedRanges) {
+            repeated.record({ location: Location.create(encoded.uri, range), role: 'identifier' })
+            repeated.record({ location: Location.create(encoded.uri, range), role: 'identifier' })
+        }
+        const caseAliasUri = process.platform === 'win32' ? 'file:///ws/CALLER%20a.m' : unescaped.uri
+        repeated.record({
+            location: Location.create(caseAliasUri, repeatedRanges[1]),
+            role: 'import'
+        })
+
+        const repeatedItems = repeated.finalize([]).filter({ includeDeclaration: true })
+        assert.strictEqual(repeatedItems.length, repeatedRanges.length)
+        assert.deepStrictEqual(repeatedItems.map(entry => entry.location.range), repeatedRanges)
+        const specific = repeatedItems[1]
+        assert.strictEqual(specific.role, 'import')
+        assert.strictEqual(specific.location.uri, toCanonicalFileUri(caseAliasUri))
+        assert.strictEqual(specific.fileKey, canonicalFileKey(encoded.uri))
     })
 })

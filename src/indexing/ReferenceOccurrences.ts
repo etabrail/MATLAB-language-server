@@ -38,14 +38,26 @@ export function referenceLocationKey (location: Location): string {
     return formatReferenceKey(canonicalFileKey(location.uri), location.range)
 }
 
-export function keyReference (location: Location): KeyedReference {
-    const canonicalLocation = Location.create(toCanonicalFileUri(location.uri), location.range)
-    const fileKey = canonicalFileKey(canonicalLocation.uri)
+interface PreparedReferenceFile {
+    readonly canonicalUri: string
+    readonly fileKey: string
+}
+
+function prepareReferenceFile (uri: string): PreparedReferenceFile {
+    const canonicalUri = toCanonicalFileUri(uri)
+    return { canonicalUri, fileKey: canonicalFileKey(canonicalUri) }
+}
+
+function keyPreparedReference (location: Location, file: PreparedReferenceFile): KeyedReference {
     return {
-        key: formatReferenceKey(fileKey, canonicalLocation.range),
-        fileKey,
-        location: canonicalLocation
+        key: formatReferenceKey(file.fileKey, location.range),
+        fileKey: file.fileKey,
+        location: Location.create(file.canonicalUri, location.range)
     }
+}
+
+export function keyReference (location: Location): KeyedReference {
+    return keyPreparedReference(location, prepareReferenceFile(location.uri))
 }
 
 export function compareKeyedReferences (a: KeyedReference, b: KeyedReference): number {
@@ -75,9 +87,20 @@ const ROLE_SPECIFICITY: Record<RecordedReferenceOccurrence['role'], number> = {
  */
 export class ReferenceOccurrenceCollector {
     private readonly byKey = new Map<string, ConfirmedReferenceOccurrence>()
+    private readonly filesByInputUri = new Map<string, PreparedReferenceFile>()
+
+    private prepareFile (uri: string): PreparedReferenceFile {
+        const existing = this.filesByInputUri.get(uri)
+        if (existing != null) {
+            return existing
+        }
+        const prepared = prepareReferenceFile(uri)
+        this.filesByInputUri.set(uri, prepared)
+        return prepared
+    }
 
     record (occurrence: RecordedReferenceOccurrence): void {
-        const reference = keyReference(occurrence.location)
+        const reference = keyPreparedReference(occurrence.location, this.prepareFile(occurrence.location.uri))
         const existing = this.byKey.get(reference.key)
         if (existing?.role === 'declaration') {
             return
@@ -90,7 +113,7 @@ export class ReferenceOccurrenceCollector {
 
     finalize (targetDeclarations: readonly Location[]): ReferenceOccurrences {
         for (const declaration of targetDeclarations) {
-            const reference = keyReference(declaration)
+            const reference = keyPreparedReference(declaration, this.prepareFile(declaration.uri))
             this.byKey.set(reference.key, { ...reference, role: 'declaration' })
         }
         return new ReferenceOccurrences(Array.from(this.byKey.values()))

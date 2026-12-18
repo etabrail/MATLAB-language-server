@@ -9,6 +9,7 @@ import PathResolver, { PathResolutionResult } from '../../src/providers/navigati
 import {
     describeStructShape,
     FieldPathEngineDependencies,
+    FieldPathUsageAnalysis,
     findFieldPathUsages,
     StructShapeAnalysis
 } from '../../src/indexing/FieldPathEngine'
@@ -236,11 +237,11 @@ function makeWorkspace (options: {
         deps
     })
 
-    const tryQueryShape = async (uri: string, pos: Position, maxDepth = 4) => await describeStructShape({
+    const tryQueryShape = async (uri: string, pos: Position, maxDepth = 4, siteMode: 'sampled' | 'counts' = 'sampled') => await describeStructShape({
         targetUri: uri,
         position: pos,
         maxDepth,
-        siteMode: 'sampled',
+        siteMode,
         eligibleKeys,
         failedFiles: [],
         skippedFiles: [],
@@ -255,8 +256,8 @@ function makeWorkspace (options: {
         return result
     }
 
-    const queryShape = async (uri: string, pos: Position, maxDepth = 4) => {
-        const result = await tryQueryShape(uri, pos, maxDepth)
+    const queryShape = async (uri: string, pos: Position, maxDepth = 4, siteMode: 'sampled' | 'counts' = 'sampled') => {
+        const result = await tryQueryShape(uri, pos, maxDepth, siteMode)
         assert.ok(result.outcome === 'analyzed')
         return result
     }
@@ -2601,6 +2602,86 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const rM12Shape = await wsM12.tryQueryShape(uM12, findPos('function s = excluded()\ns = struct(\'a\', 1);\nend\n', 's', 0))
         assert.ok(rM12Shape.outcome === 'unsupported')
         assert.ok(rM12Shape.reason.includes('excluded'))
+    })
+
+    it('uses resolved error overrides to retain reachable writes in both file layouts', async () => {
+        const localConsumer = [
+            'function v = consumer(cond)',
+            's = struct(\'x\',1);',
+            'if cond',
+            '    stopHere();',
+            '    s.x = 99;',
+            'end',
+            'v = s.x;',
+            'end',
+            'function stopHere()',
+            'error(\'message\');',
+            'end'
+        ].join('\n')
+        const externalConsumer = localConsumer.split('\n').slice(0, 8).join('\n')
+        const stopHereSource = 'function stopHere()\nerror(\'message\');\nend'
+        const errorSource = 'function error(msg)\ndisp(msg);\nend'
+
+        const check = async (
+            ws: {
+                query: (uri: string, pos: Position) => Promise<FieldPathUsageAnalysis>
+                queryShape: (
+                    uri: string,
+                    pos: Position,
+                    maxDepth?: number,
+                    siteMode?: 'sampled' | 'counts'
+                ) => Promise<StructShapeAnalysis>
+            },
+            uri: string,
+            hasOverride: boolean
+        ): Promise<void> => {
+            const expectedProducers = hasOverride ? [1, 4] : [1]
+            const usage = await ws.query(uri, Position.create(6, 6))
+            assert.deepStrictEqual(usage.producers.map(p => p.range.start.line), expectedProducers)
+            assert.deepStrictEqual(usage.readers.map(r => r.range.start.line), [6])
+            assert.strictEqual(usage.coverageCauses.length, 0)
+
+            for (const siteMode of ['sampled', 'counts'] as const) {
+                const shape = await ws.queryShape(uri, Position.create(6, 4), 4, siteMode)
+                const field = shape.fields.x
+                assert.strictEqual(shape.coverageCauses.length, 0)
+                if (siteMode === 'sampled') {
+                    assert.deepStrictEqual(field.producers.map(p => p.range.start.line), expectedProducers)
+                    assert.deepStrictEqual(field.readers.map(r => r.range.start.line), [6])
+                } else {
+                    assert.strictEqual(field.producers.length, 0)
+                    assert.strictEqual(field.readers.length, 0)
+                    assert.strictEqual(
+                        field.omittedBySource?.reduce((total, row) => total + row.producers, 0),
+                        expectedProducers.length
+                    )
+                    assert.strictEqual(field.omittedBySource?.reduce((total, row) => total + row.readers, 0), 1)
+                }
+            }
+        }
+
+        for (const hasOverride of [false, true]) {
+            const ws = makeWorkspace(hasOverride ? { pathMap: { error: '/repo/error.m' } } : {})
+            const uri = ws.addFile('/repo/consumer.m', localConsumer)
+            if (hasOverride) {
+                ws.addFile('/repo/error.m', errorSource)
+            }
+            await check(ws, uri, hasOverride)
+        }
+
+        for (const errorFirst of [false, true]) {
+            const ws = makeWorkspace({
+                pathMap: { stopHere: '/repo/stopHere.m', error: '/repo/error.m' }
+            })
+            const uri = ws.addFile('/repo/consumer.m', externalConsumer)
+            const dependencies: Array<[string, string]> = errorFirst
+                ? [['/repo/error.m', errorSource], ['/repo/stopHere.m', stopHereSource]]
+                : [['/repo/stopHere.m', stopHereSource], ['/repo/error.m', errorSource]]
+            for (const [path, source] of dependencies) {
+                ws.addFile(path, source)
+            }
+            await check(ws, uri, true)
+        }
     })
 
     it('selects output, dotted, usage, empty, and repeated loop cursors by request position', async () => {

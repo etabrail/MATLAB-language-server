@@ -744,5 +744,6 @@ The gate requires every case in Serena's `test/solidlsp/matlab/paired_cases.txt`
 | 285 | Named and position diagnostics share one report per source revision across five owners, repeat three pulls per operation, and observe a changed report |
 | 286 | Committed `@Solo` → `@Fresh` folder move records one delete/create watcher batch and matching synchronization set, omits the transient inner path, preserves `@Solo2`, and rebinds the moved class and method |
 | 287 | Dense rename emits one ordered edit batch per file, preserves CRLF, UTF-16 positions and an untouched literal through commit, then resolves the new declaration after synchronization |
+| 288-293 | Field usages, sampled shapes and count-only shapes with built-in `error` and a returning workspace override. The override restores the second producer, every result is complete, sampled sites retain the consumer revision, and each operation sends one custom RPC. |
 
 Release or roll back the two builds together.

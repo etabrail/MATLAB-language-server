@@ -2208,11 +2208,6 @@ async function buildWorkspaceFieldGraph (
 
     // Cross-file transitive alwaysThrows fixed point across all resolved call edges
     const alwaysThrowsScopes = new Set<string>()
-    for (const sc of allScopesByKey.values()) {
-        if (sc.alwaysThrows) {
-            alwaysThrowsScopes.add(sc.scopeKey)
-        }
-    }
     const isDirectAlwaysThrowExprCrossFile = (sc: ScopeFieldIR, expr: FieldExpr): boolean => {
         if (expr.kind === 'call') {
             const cname = expr.calleeName

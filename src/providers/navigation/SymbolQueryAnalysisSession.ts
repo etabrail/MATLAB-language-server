@@ -33,8 +33,10 @@ import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import {
     canonicalFileKey,
+    classifyCanonicalFileKey,
     dirnameNormalizedPath,
     isPathWithinFolder,
+    prepareCanonicalFolderKey,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../../utils/CanonicalUriUtils'
@@ -333,9 +335,13 @@ export default class SymbolQueryAnalysisSession {
 
         let eligibleKeys = eligible.keysToIndex
         if (scope.kind !== 'workspace') {
+            const requestedFolder = prepareCanonicalFolderKey(classDefFolder ?? scope.uri)
             const filtered = new Set<string>()
             for (const key of eligibleKeys) {
-                if (inScope(keyToPathCandidate(key, fileInfoIndex))) {
+                if (classifyCanonicalFileKey(key, requestedFolder) === 'outside') {
+                    continue
+                }
+                if (scope.kind === 'directory' || inScope(keyToPathCandidate(key, fileInfoIndex))) {
                     filtered.add(key)
                 }
             }
