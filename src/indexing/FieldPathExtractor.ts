@@ -3701,20 +3701,73 @@ interface StructMergeMatchContext {
     readonly nestedMutatedVars: ReadonlySet<string>
 }
 
+class SuffixVarMentions implements ReadonlySet<string> {
+    constructor (
+        private readonly lastUseByName: ReadonlyMap<string, number>,
+        private readonly statementIndex: number,
+        private readonly baseFollowing: ReadonlySet<string>
+    ) {}
+
+    get size (): number {
+        let count = this.baseFollowing.size
+        for (const [name, lastUse] of this.lastUseByName) {
+            if (lastUse > this.statementIndex && !this.baseFollowing.has(name)) {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    has (name: string): boolean {
+        return this.baseFollowing.has(name) || (this.lastUseByName.get(name) ?? -1) > this.statementIndex
+    }
+
+    private materialize (): Set<string> {
+        const values = new Set<string>(this.baseFollowing)
+        for (const [name, lastUse] of this.lastUseByName) {
+            if (lastUse > this.statementIndex) {
+                values.add(name)
+            }
+        }
+        return values
+    }
+
+    values (): SetIterator<string> {
+        return this.materialize().values()
+    }
+
+    keys (): SetIterator<string> {
+        return this.materialize().keys()
+    }
+
+    entries (): SetIterator<[string, string]> {
+        return this.materialize().entries()
+    }
+
+    forEach (callbackfn: (value: string, value2: string, set: ReadonlySet<string>) => void, thisArg?: unknown): void {
+        for (const name of this) {
+            callbackfn.call(thisArg, name, name, this)
+        }
+    }
+
+    [Symbol.iterator] (): SetIterator<string> {
+        return this.values()
+    }
+}
+
 function buildSuffixVarMentions (
     stmts: readonly FieldStmt[],
     baseFollowing: ReadonlySet<string>
 ): ReadonlyArray<ReadonlySet<string>> {
-    // suffix[i] = union(baseFollowing, mentions(stmts[i+1..end])) in O(n) right-to-left
-    const suffix: Array<ReadonlySet<string>> = new Array(stmts.length)
-    let running: ReadonlySet<string> = baseFollowing
-    for (let i = stmts.length - 1; i >= 0; i--) {
-        suffix[i] = running
-        const nextSet = new Set<string>(running)
-        collectVarMentionsInStmts([stmts[i]], nextSet)
-        running = nextSet
+    const lastUseByName = new Map<string, number>()
+    for (let i = 0; i < stmts.length; i++) {
+        const mentions = new Set<string>()
+        collectVarMentionsInStmts([stmts[i]], mentions)
+        for (const name of mentions) {
+            lastUseByName.set(name, i)
+        }
     }
-    return suffix
+    return stmts.map((_, index) => new SuffixVarMentions(lastUseByName, index, baseFollowing))
 }
 
 function collectWholeReassignedVarsInStmts (stmts: readonly FieldStmt[], out: Set<string>): void {
