@@ -104,8 +104,7 @@ export interface OrderedBranchFacts {
     readonly hasBreakOrContinue: boolean
 }
 
-export interface OrderedBranchAnalysis<TOutcome> {
-    readonly bodyOutcomes: readonly TOutcome[]
+export interface OrderedBranchAnalysis {
     readonly conditionThrew: boolean
     readonly exit: OrderedBranchFacts
 }
@@ -117,9 +116,13 @@ export function analyzeOrderedBranches<TContext, TOutcome> (
     evaluateCondition: (condition: FieldExpr, context: TContext, branchIndex: number) => boolean,
     evaluateBody: (body: readonly FieldStmt[], context: TContext, branchIndex: number) => TOutcome,
     facts: (outcome: TOutcome) => OrderedBranchFacts
-): OrderedBranchAnalysis<TOutcome> {
-    const bodyOutcomes: TOutcome[] = []
+): OrderedBranchAnalysis {
     let conditionThrew = false
+    let bodyCount = 0
+    let canFallThrough = false
+    let allBodiesThrow = true
+    let hasNormalReturn = false
+    let hasBreakOrContinue = false
     for (let branchIndex = 0; branchIndex < statement.branches.length; branchIndex++) {
         const branch = statement.branches[branchIndex]
         const context = beginBranch(branchIndex)
@@ -127,19 +130,20 @@ export function analyzeOrderedBranches<TContext, TOutcome> (
             conditionThrew = true
             break
         }
-        bodyOutcomes.push(evaluateBody(branch.body, context, branchIndex))
+        const fact = facts(evaluateBody(branch.body, context, branchIndex))
+        bodyCount++
+        canFallThrough ||= fact.canFallThrough
+        allBodiesThrow &&= fact.allPathsThrow && !fact.canFallThrough && !fact.hasNormalReturn && !fact.hasBreakOrContinue
+        hasNormalReturn ||= fact.hasNormalReturn
+        hasBreakOrContinue ||= fact.hasBreakOrContinue
     }
 
-    const bodyFacts = bodyOutcomes.map(facts)
-    const hasNormalReturn = bodyFacts.some(fact => fact.hasNormalReturn)
-    const hasBreakOrContinue = bodyFacts.some(fact => fact.hasBreakOrContinue)
-    const canFallThrough = bodyFacts.some(fact => fact.canFallThrough) || (!statement.hasElseOrOtherwise && !conditionThrew)
+    canFallThrough ||= !statement.hasElseOrOtherwise && !conditionThrew
     const allPathsThrow =
         (statement.hasElseOrOtherwise || conditionThrew) &&
-        (conditionThrew || bodyFacts.length > 0) &&
-        bodyFacts.every(fact => fact.allPathsThrow && !fact.canFallThrough && !fact.hasNormalReturn && !fact.hasBreakOrContinue)
+        (conditionThrew || bodyCount > 0) &&
+        allBodiesThrow
     return {
-        bodyOutcomes,
         conditionThrew,
         exit: { canFallThrough, allPathsThrow, hasNormalReturn, hasBreakOrContinue }
     }
