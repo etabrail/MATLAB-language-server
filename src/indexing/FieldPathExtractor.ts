@@ -4103,8 +4103,28 @@ function detectKeyListParams (
     return { keyListParamIndices, keyListTargetSpecByParam }
 }
 
-/** Recomputes call-sensitive parameter facts for one attempt-local statement selection. */
-export function reanalyzeFieldScope (scope: ScopeFieldIR, statements: readonly FieldStmt[]): ScopeFieldIR {
+interface ScopeParameterFacts {
+    readonly inputParams: ReadonlyArray<string | null>
+    readonly outputParams: ReadonlyArray<string | null>
+    readonly hasSerialLoop: boolean
+    readonly shadowedBuiltins: ReadonlySet<string>
+    readonly hasWildcardImport: boolean
+    readonly nestedMutatedVars: ReadonlySet<string>
+    readonly persistentVars: ReadonlySet<string>
+    readonly globalVars: ReadonlySet<string>
+}
+
+interface ScopeParameterAnalysis {
+    readonly keyParamIndices: number[]
+    readonly keyTargetSpecByKeyParam: Map<number, KeyTargetSpec>
+    readonly keyListParamIndices: number[]
+    readonly keyListTargetSpecByParam: Map<number, KeyTargetSpec>
+}
+
+function analyzeScopeParameters (
+    facts: ScopeParameterFacts,
+    statements: readonly FieldStmt[]
+): ScopeParameterAnalysis {
     const writtenVars = new Set<string>()
     collectWrittenVarsInStmts(statements, writtenVars)
     const wholeReassignedVars = new Set<string>()
@@ -4115,19 +4135,19 @@ export function reanalyzeFieldScope (scope: ScopeFieldIR, statements: readonly F
     const keyParamIndices: number[] = []
     const keyTargetSpecByKeyParam = new Map<number, KeyTargetSpec>()
 
-    for (let k = 0; k < scope.inputParams.length; k++) {
-        const pName = scope.inputParams[k]
-        if (pName != null && dynamicKeyVars.has(pName) && !writtenVars.has(pName) && !scope.nestedMutatedVars.has(pName)) {
+    for (let k = 0; k < facts.inputParams.length; k++) {
+        const pName = facts.inputParams[k]
+        if (pName != null && dynamicKeyVars.has(pName) && !writtenVars.has(pName) && !facts.nestedMutatedVars.has(pName)) {
             keyParamIndices.push(k)
             const rawTarget = dynamicKeyTargets.get(pName)
             if (rawTarget == null || rawTarget === 'ambiguous') {
                 keyTargetSpecByKeyParam.set(k, 'ambiguous')
             } else {
-                const targetIdx = scope.inputParams.indexOf(rawTarget.root)
+                const targetIdx = facts.inputParams.indexOf(rawTarget.root)
                 if (
                     targetIdx >= 0 &&
                     !wholeReassignedVars.has(rawTarget.root) &&
-                    !scope.nestedMutatedVars.has(rawTarget.root)
+                    !facts.nestedMutatedVars.has(rawTarget.root)
                 ) {
                     keyTargetSpecByKeyParam.set(k, { paramIndex: targetIdx, prefix: rawTarget.prefix })
                 } else {
@@ -4137,32 +4157,30 @@ export function reanalyzeFieldScope (scope: ScopeFieldIR, statements: readonly F
         }
     }
 
-    const { keyListParamIndices, keyListTargetSpecByParam } = scope.hasSerialLoop
+    const { keyListParamIndices, keyListTargetSpecByParam } = facts.hasSerialLoop
         ? detectKeyListParams(
             statements,
-            scope.inputParams,
-            scope.outputParams,
+            facts.inputParams,
+            facts.outputParams,
             writtenVars,
             wholeReassignedVars,
             keyParamIndices,
             {
-                shadowedBuiltins: scope.shadowedBuiltins,
-                hasWildcardImport: scope.hasWildcardImport,
-                nestedMutatedVars: scope.nestedMutatedVars,
-                persistentVars: scope.persistentVars,
-                globalVars: scope.globalVars
+                shadowedBuiltins: facts.shadowedBuiltins,
+                hasWildcardImport: facts.hasWildcardImport,
+                nestedMutatedVars: facts.nestedMutatedVars,
+                persistentVars: facts.persistentVars,
+                globalVars: facts.globalVars
             }
         )
         : { keyListParamIndices: [], keyListTargetSpecByParam: new Map<number, KeyTargetSpec>() }
 
-    return {
-        ...scope,
-        statements,
-        keyParamIndices,
-        keyTargetSpecByKeyParam,
-        keyListParamIndices,
-        keyListTargetSpecByParam
-    }
+    return { keyParamIndices, keyTargetSpecByKeyParam, keyListParamIndices, keyListTargetSpecByParam }
+}
+
+/** Recomputes call-sensitive parameter facts for one attempt-local statement selection. */
+export function reanalyzeFieldScope (scope: ScopeFieldIR, statements: readonly FieldStmt[]): ScopeFieldIR {
+    return { ...scope, statements, ...analyzeScopeParameters(scope, statements) }
 }
 
 // ============================================================================
@@ -4588,55 +4606,16 @@ export function extractFileFieldPathIR (
             p.shadowedBuiltins,
             inputParamNames
         )
-        // Detect formal parameter indices used as dynamic field keys and never reassigned (including nested mutations)
-        const writtenVars = new Set<string>()
-        collectWrittenVarsInStmts(p.statements, writtenVars)
-        const wholeReassignedVars = new Set<string>()
-        collectWholeReassignedVarsInStmts(p.statements, wholeReassignedVars)
-        const dynamicKeyVars = new Set<string>()
-        const dynamicKeyTargets = new Map<string, RawKeyTarget>()
-        collectDynamicKeyVarsInStmts(p.statements, dynamicKeyVars, dynamicKeyTargets)
-        const keyParamIndices: number[] = []
-        const keyTargetSpecByKeyParam = new Map<number, KeyTargetSpec>()
-        for (let k = 0; k < p.entry.inputParams.length; k++) {
-            const pName = p.entry.inputParams[k]
-            if (pName != null && dynamicKeyVars.has(pName) && !writtenVars.has(pName) && !p.nestedMutatedVars.has(pName)) {
-                keyParamIndices.push(k)
-                const rawTarget = dynamicKeyTargets.get(pName)
-                if (rawTarget == null || rawTarget === 'ambiguous') {
-                    keyTargetSpecByKeyParam.set(k, 'ambiguous')
-                } else {
-                    const targetIdx = p.entry.inputParams.indexOf(rawTarget.root)
-                    if (
-                        targetIdx >= 0 &&
-                        !wholeReassignedVars.has(rawTarget.root) &&
-                        !p.nestedMutatedVars.has(rawTarget.root)
-                    ) {
-                        keyTargetSpecByKeyParam.set(k, { paramIndex: targetIdx, prefix: rawTarget.prefix })
-                    } else {
-                        keyTargetSpecByKeyParam.set(k, 'ambiguous')
-                    }
-                }
-            }
-        }
-
-        const { keyListParamIndices, keyListTargetSpecByParam } = p.hasSerialLoop
-            ? detectKeyListParams(
-                p.statements,
-                p.entry.inputParams,
-                p.entry.outputParams,
-                writtenVars,
-                wholeReassignedVars,
-                keyParamIndices,
-                {
-                    shadowedBuiltins: p.shadowedBuiltins,
-                    hasWildcardImport: p.hasWildcardImport,
-                    nestedMutatedVars: p.nestedMutatedVars,
-                    persistentVars: p.persistentVars,
-                    globalVars: p.globalVars
-                }
-            )
-            : { keyListParamIndices: [], keyListTargetSpecByParam: new Map<number, KeyTargetSpec>() }
+        const parameterAnalysis = analyzeScopeParameters({
+            inputParams: p.entry.inputParams,
+            outputParams: p.entry.outputParams,
+            hasSerialLoop: p.hasSerialLoop,
+            shadowedBuiltins: p.shadowedBuiltins,
+            hasWildcardImport: p.hasWildcardImport,
+            nestedMutatedVars: p.nestedMutatedVars,
+            persistentVars: p.persistentVars,
+            globalVars: p.globalVars
+        }, p.statements)
 
         // Route Pass 5 eval/assignin/run taint per scope
         const localEvalRanges: Array<{ range: Range, expression: string, reason: string }> = []
@@ -4709,10 +4688,7 @@ export function extractFileFieldPathIR (
             hasWildcardImport: p.hasWildcardImport,
             nestedMutatedVars: p.nestedMutatedVars,
             hasSerialLoop: p.hasSerialLoop,
-            keyParamIndices,
-            keyTargetSpecByKeyParam,
-            keyListParamIndices,
-            keyListTargetSpecByParam,
+            ...parameterAnalysis,
             nonStructDeclRanges: p.nonStructDeclRanges,
             statements: p.statements,
             syntaxIssues: p.syntaxIssues,
