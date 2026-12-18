@@ -5,7 +5,7 @@ import { buildCommittedSource, matchesIndexedFile, SymbolSourceRecord } from './
 import { FieldCandidates, FieldPathUnresolvedCandidate, FieldPathUnresolvedKind, UsageDimension } from './FieldCandidates'
 import { FieldCoverage, FieldCoverageResult, ShapeDimension, WorkspaceCoverage } from './FieldCoverage'
 import { FieldCallAnalysis } from './FieldCallAnalysis'
-import { FieldMatchRole, FieldOccurrence, FieldOccurrences, FieldOccurrenceSyntaxKind, FieldPathOccurrence } from './FieldOccurrences'
+import { FieldMatchRole, FieldOccurrence, FieldOccurrences, FieldOccurrenceSyntaxKind, FieldPathOccurrence, KeyedFieldOccurrence } from './FieldOccurrences'
 import FileInfoIndex from './FileInfoIndex'
 import { ExternalClassMetadataProvider } from './ClassHierarchyIndex'
 import PathResolver from '../providers/navigation/PathResolver'
@@ -187,6 +187,7 @@ type ValueVersionNode =
         readonly prev: VersionSet
         readonly path: readonly string[]
         readonly occurrence: FieldPathOccurrence
+        readonly siteId?: string
         readonly rhs: VersionSet
     }
     | {
@@ -2162,6 +2163,7 @@ async function buildWorkspaceFieldGraph (
                     : []
             )
             let activeKeySubst: ReadonlyMap<string, KeyLiteralItem> | null = keySubst
+            let activeLambdaParams: ReadonlySet<string> = new Set()
             let activeEnforcingIsfields: ReadonlySet<FieldExpr> | null = null
             let activeEnforcedVisits: RecordedAccessVisit[] | null = null
             let scopeUnrollSteps = 0
@@ -2375,7 +2377,7 @@ async function buildWorkspaceFieldGraph (
             const makeAccessSiteKey = (
                 effUri: string,
                 effRange: Range,
-                role: 'reader' | 'existence_check',
+                role: 'producer' | 'reader' | 'existence_check',
                 syntaxKind: FieldOccurrenceSyntaxKind,
                 sourceSiteRange: Range,
                 path: readonly string[]
@@ -2490,7 +2492,7 @@ async function buildWorkspaceFieldGraph (
                     case 'literal':
                         return new Set()
                     case 'var': {
-                        if (activeKeySubst?.has(expr.name) === true) {
+                        if (activeKeySubst?.has(expr.name) === true || activeLambdaParams.has(expr.name)) {
                             return new Set()
                         }
                         if (
@@ -3125,6 +3127,9 @@ async function buildWorkspaceFieldGraph (
                                 prev: baseVs,
                                 path,
                                 occurrence: occ,
+                                siteId: viaSubst
+                                    ? makeAccessSiteKey(occ.uri, occ.range, 'producer', occ.syntaxKind, expr.range, path)
+                                    : undefined,
                                 rhs: valVs
                             })
                             if (!viaSubst || helperContext == null) {
@@ -3328,12 +3333,24 @@ async function buildWorkspaceFieldGraph (
                                 }
                             }
                         }
+                        const lambdaEnv = expr.params.length > 0 ? cloneEnv(curEnv) : curEnv
+                        const prevLambdaParams = activeLambdaParams
+                        if (expr.params.length > 0) {
+                            const nextLambdaParams = new Set(activeLambdaParams)
+                            for (const p of expr.params) {
+                                lambdaEnv.delete(p)
+                                nextLambdaParams.add(p)
+                            }
+                            activeLambdaParams = nextLambdaParams
+                        }
                         try {
-                            evalExpr(expr.bodyExpr, true, curEnv)
+                            evalExpr(expr.bodyExpr, true, lambdaEnv)
                         } catch (error) {
                             if (error !== mandatoryThrow) {
                                 throw error
                             }
+                        } finally {
+                            activeLambdaParams = prevLambdaParams
                         }
                         // If handle is stored/escaped (returned as a value), attach conservative capture taint
                         const unkHandle = iterGraph.addNode({
@@ -4078,6 +4095,9 @@ async function buildWorkspaceFieldGraph (
                             prev: prevVs,
                             path: lhs.path,
                             occurrence: occ,
+                            siteId: helperContext != null
+                                ? makeAccessSiteKey(occ.uri, occ.range, 'producer', occ.syntaxKind, lhs.range, lhs.path)
+                                : undefined,
                             rhs: rhsVs
                         })
                         const nextSet = new Set([wrId])
@@ -4188,6 +4208,7 @@ async function buildWorkspaceFieldGraph (
                                 prev: prevVs,
                                 path: fullPath,
                                 occurrence: occ,
+                                siteId: makeAccessSiteKey(occ.uri, occ.range, 'producer', occ.syntaxKind, lhs.range, fullPath),
                                 rhs: rhsVs
                             })
                             if (helperContext == null) {
@@ -6580,14 +6601,14 @@ export async function findFieldPathUsages (
                 }
             }
             if (visitRole != null) {
-                if (
-                    visitRole === 'exact' ||
+                const strictlyHigher =
                     matchedRole == null ||
+                    (visitRole === 'exact' && matchedRole !== 'exact') ||
                     (visitRole === 'descendant_access' && matchedRole === 'ancestor_access')
-                ) {
+                if (strictlyHigher) {
                     matchedRole = visitRole
-                }
-                if (!visit.conditional) {
+                    matchedMandatory = !visit.conditional
+                } else if (visitRole === matchedRole && !visit.conditional) {
                     matchedMandatory = true
                 }
             }
@@ -6898,7 +6919,7 @@ function hasStructSpecificNodeTaint (graph: VersionGraph, vs: VersionSet, scopeK
 
 interface ProducedFieldAcc {
     presence: 'always' | 'conditional'
-    readonly sites: FieldPathOccurrence[]
+    readonly sites: KeyedFieldOccurrence[]
     readonly children: Map<string, ProducedFieldAcc>
     truncatedByDepth: boolean
     analysisLimited: boolean
@@ -7092,7 +7113,7 @@ function joinProducedFieldMaps (
                 childHasAbsent = true
                 continue
             }
-            sites.addAll(f.sites)
+            sites.addKeyed(f.sites)
             if (f.analysisLimited) analysisLimited = true
             unresolved.addAll(f.unresolved)
             if (f.truncatedByDepth) {
@@ -7107,7 +7128,7 @@ function joinProducedFieldMaps (
         const joinedChildren = joinProducedFieldMaps(childMaps, childHasAbsent, budget)
         out.set(k, {
             presence: alwaysPresent ? 'always' : 'conditional',
-            sites: [...sites.values()],
+            sites: [...sites.keyed()],
             children: joinedChildren,
             truncatedByDepth,
             analysisLimited,
@@ -8115,6 +8136,7 @@ export async function describeStructShape (
         base: ProducedTreeAcc,
         rel: readonly string[],
         occurrence: FieldPathOccurrence,
+        siteId: string | undefined,
         rhsVs: VersionSet,
         baseDepth: number,
         parentRelPrefix: readonly string[]
@@ -8174,7 +8196,7 @@ export async function describeStructShape (
         }
         // Exact write at rel: replace prior value, children, and subtree diagnostics at this node
         curField.sites.length = 0
-        curField.sites.push(occurrence)
+        curField.sites.push({ occurrence, siteId })
         curField.children.clear()
         curField.truncatedByDepth = false
         curField.analysisLimited = false
@@ -8318,7 +8340,7 @@ export async function describeStructShape (
                                 const fw = node.fieldWrites.get(k)
                                 const fieldAcc: ProducedFieldAcc = {
                                     presence: 'always',
-                                    sites: fw != null ? [fw] : [],
+                                    sites: fw != null ? [{ occurrence: fw }] : [],
                                     children: new Map(),
                                     truncatedByDepth: false,
                                     analysisLimited: false,
@@ -8366,6 +8388,7 @@ export async function describeStructShape (
                                 prevSub.tree,
                                 rel,
                                 node.occurrence,
+                                node.siteId,
                                 node.rhs,
                                 depth,
                                 relPrefix
@@ -8622,8 +8645,8 @@ export async function describeStructShape (
                                     break
                                 }
                                 const sites = new FieldOccurrences('shape')
-                                sites.addAll(primary.sites)
-                                sites.addAll(fallback.sites)
+                                sites.addKeyed(primary.sites)
+                                sites.addKeyed(fallback.sites)
                                 const unresolved = primary.unresolved.clone()
                                 unresolved.addAll(fallback.unresolved)
                                 if (primaryTainted) {
@@ -8632,7 +8655,7 @@ export async function describeStructShape (
                                 const children = joinProducedFieldMaps([primary.children, fallback.children], primaryTainted, materializationBudget)
                                 merged.fields.set(k, {
                                     presence: (primary.presence === 'always' || fallback.presence === 'always') ? 'always' : 'conditional',
-                                    sites: [...sites.values()],
+                                    sites: [...sites.keyed()],
                                     children,
                                     truncatedByDepth: primary.truncatedByDepth || fallback.truncatedByDepth,
                                     analysisLimited: primary.analysisLimited || fallback.analysisLimited || primaryTree.analysisLimited,
@@ -8866,7 +8889,7 @@ export async function describeStructShape (
             const hasExistenceCheck = cf?.hasExistenceCheck === true
             const nodeTruncated = pf?.truncatedByDepth === true || cf?.truncatedByDepth === true
 
-            const rawProducers = produced === 'never' ? [] : (pf?.sites ?? [])
+            const rawProducers = produced === 'never' ? [] : (pf?.sites.map(entry => entry.occurrence) ?? [])
             const rawReaders = consumed === 'never' ? [] : (cf?.readers.values() ?? [])
             const rawChecks = !hasExistenceCheck ? [] : (cf?.existenceChecks.values() ?? [])
 

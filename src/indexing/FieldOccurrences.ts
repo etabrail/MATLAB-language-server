@@ -35,9 +35,14 @@ export interface FieldPathOccurrence extends FieldOccurrence {
     readonly originLabel?: string
 }
 
+export interface KeyedFieldOccurrence {
+    readonly occurrence: FieldPathOccurrence
+    readonly siteId?: string
+}
+
 /** Keep one occurrence per identity within one field and role, letting mandatory visits take precedence. */
 export class FieldOccurrences {
-    private entries?: Map<string, FieldPathOccurrence>
+    private entries?: Map<string, KeyedFieldOccurrence>
 
     constructor (private readonly analysis: 'usage' | 'shape') {}
 
@@ -49,16 +54,23 @@ export class FieldOccurrences {
         const key = JSON.stringify([uri, syntaxKind, start.line, start.character, discriminator])
         this.entries ??= new Map()
         const existing = this.entries.get(key)
-        if (existing == null || (existing.conditional && !occurrence.conditional)) {
-            this.entries.set(key, occurrence)
+        if (existing == null || (existing.occurrence.conditional && !occurrence.conditional)) {
+            this.entries.set(key, { occurrence, siteId })
         }
     }
 
-    addAll (occurrences: readonly FieldPathOccurrence[]): void {
-        for (const occurrence of occurrences) this.add(occurrence)
+    addKeyed (entries: readonly KeyedFieldOccurrence[]): void {
+        for (const entry of entries) this.add(entry.occurrence, entry.siteId)
     }
 
-    values (): Iterable<FieldPathOccurrence> {
+    keyed (): Iterable<KeyedFieldOccurrence> {
         return this.entries?.values() ?? []
+    }
+
+    * values (): Iterable<FieldPathOccurrence> {
+        if (this.entries == null) return
+        for (const entry of this.entries.values()) {
+            yield entry.occurrence
+        }
     }
 }

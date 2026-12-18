@@ -32,6 +32,7 @@ export interface FieldCallAnalysisDependencies {
 
 interface BlockThrowOutcome {
     readonly alwaysThrows: boolean
+    readonly canFallThrough: boolean
     readonly mayReturn: boolean
     readonly mayBreakOrContinue: boolean
 }
@@ -433,15 +434,16 @@ export class FieldCallAnalysis {
         let sawMayBreakOrContinue = false
         const alwaysThrowOutcome = (): BlockThrowOutcome => ({
             alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue,
+            canFallThrough: false,
             mayReturn: sawMayReturn,
             mayBreakOrContinue: sawMayBreakOrContinue
         })
         for (const stmt of stmts) {
             if (stmt.kind === 'return') {
-                return { alwaysThrows: false, mayReturn: true, mayBreakOrContinue: sawMayBreakOrContinue }
+                return { alwaysThrows: false, canFallThrough: false, mayReturn: true, mayBreakOrContinue: sawMayBreakOrContinue }
             }
             if (stmt.kind === 'break' || stmt.kind === 'continue') {
-                return { alwaysThrows: false, mayReturn: sawMayReturn, mayBreakOrContinue: true }
+                return { alwaysThrows: false, canFallThrough: false, mayReturn: sawMayReturn, mayBreakOrContinue: true }
             }
             if (stmt.kind === 'expr' && this.isMandatoryAlwaysThrowExpr(sc, stmt.expr)) {
                 return alwaysThrowOutcome()
@@ -469,7 +471,7 @@ export class FieldCallAnalysis {
                     condition => this.analyzeExprOutcome(sc, condition),
                     body => this.analyzeBlockThrowOutcome(sc, body),
                     outcome => ({
-                        canFallThrough: !outcome.alwaysThrows,
+                        canFallThrough: outcome.canFallThrough,
                         allPathsThrow: outcome.alwaysThrows,
                         hasNormalReturn: outcome.mayReturn,
                         hasBreakOrContinue: outcome.mayBreakOrContinue
@@ -486,6 +488,14 @@ export class FieldCallAnalysis {
                 }
                 if (branchMayBreakOrContinue) {
                     sawMayBreakOrContinue = true
+                }
+                if (!branch.exit.canFallThrough) {
+                    return {
+                        alwaysThrows: false,
+                        canFallThrough: false,
+                        mayReturn: sawMayReturn,
+                        mayBreakOrContinue: sawMayBreakOrContinue
+                    }
                 }
             } else if (stmt.kind === 'loop') {
                 const headerOutcome = stmt.iterOrCondExpr != null
@@ -512,6 +522,18 @@ export class FieldCallAnalysis {
                 if (bodyOutcome.mayReturn) {
                     sawMayReturn = true
                 }
+                if (
+                    certainEntry &&
+                    !bodyOutcome.canFallThrough &&
+                    !bodyOutcome.mayBreakOrContinue
+                ) {
+                    return {
+                        alwaysThrows: false,
+                        canFallThrough: false,
+                        mayReturn: sawMayReturn,
+                        mayBreakOrContinue: sawMayBreakOrContinue
+                    }
+                }
             } else if (stmt.kind === 'try_catch') {
                 const tryOutcome = this.analyzeBlockThrowOutcome(sc, stmt.tryBody)
                 const catchOutcome = stmt.catchBody != null ? this.analyzeBlockThrowOutcome(sc, stmt.catchBody) : null
@@ -526,6 +548,6 @@ export class FieldCallAnalysis {
                 }
             }
         }
-        return { alwaysThrows: false, mayReturn: sawMayReturn, mayBreakOrContinue: sawMayBreakOrContinue }
+        return { alwaysThrows: false, canFallThrough: true, mayReturn: sawMayReturn, mayBreakOrContinue: sawMayBreakOrContinue }
     }
 }

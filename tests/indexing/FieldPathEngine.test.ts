@@ -4196,4 +4196,106 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
             assert.strictEqual(shapeSiteCount(res.sampled.fields.x, 'producers'), 2, label)
         }
     })
+
+    it('handles statement-written logical locals, lambda param shadowing of throwing helpers, helper-write loop dedupe, throwing-arm else, and non-falling-through helper blocks', async () => {
+        // 1. Statement-written `false` (for-loop var, catch var, multi-assign, multi-statement line) must NOT fold to literal false
+        for (const [label, consumer] of [
+            [
+                'for loop var',
+                'function v = consumer()\ns = struct(\'x\',1);\nfor false = 1:2\nv = false && s.x;\nend\nend'
+            ],
+            [
+                'catch var',
+                'function v = consumer()\ns = struct(\'x\',1);\ntry\nfoo();\ncatch false\nv = false && s.x;\nend\nend'
+            ],
+            [
+                'multi-assign',
+                'function v = consumer()\ns = struct(\'x\',1);\n[false, a] = deal(1, 2);\nv = false && s.x;\nend'
+            ],
+            [
+                'multi-statement line',
+                'function v = consumer(flag)\ns = struct(\'x\',1); false = flag;\nv = false && s.x;\nend'
+            ]
+        ] as const) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/consumer.m', consumer)
+            const usage = await ws.query(uri, Position.create(1, 12))
+            assert.strictEqual(usage.readers.length, 1, label)
+            assert.strictEqual(usage.readers[0].conditional, true, label)
+        }
+
+        // 2. Lambda parameter named `fail` or `false` must not invoke a throwing workspace helper in the same scope
+        const lambdaShadowWs = makeWorkspace({ pathMap: { false: '/repo/private/false.m' } })
+        lambdaShadowWs.addFile('/repo/private/false.m', 'function b = false()\nerror(\'stop\');\nend')
+        const lambdaShadowUri = lambdaShadowWs.addFile('/repo/consumer.m', [
+            'function h = consumer(flag)',
+            's = struct(\'x\',1);',
+            'if flag',
+            '    false;',
+            'end',
+            'h = @(false) false && s.x;',
+            'end'
+        ].join('\n'))
+        const lambdaShadowUsage = await lambdaShadowWs.query(lambdaShadowUri, Position.create(1, 12))
+        assert.deepStrictEqual(siteTuples(lambdaShadowUsage.readers), [[5, 24, 1]])
+
+        // 3. Keyed helper write inside a guaranteed-nonempty non-unrolled for-loop counts as 1 mandatory producer (not 2)
+        const helperWriteWs = makeWorkspace()
+        const helperWriteSrc = [
+            'function v = consumer()',
+            's = struct(\'x\',1);',
+            'for k = ["a","b"]',
+            '    s = setKey(s, \'x\', 0);',
+            'end',
+            'v = s.x;',
+            'disp(k);',
+            'end',
+            'function s = setKey(s, key, val)',
+            's.(key) = val;',
+            'end'
+        ].join('\n')
+        const helperWriteUri = helperWriteWs.addFile('/repo/consumer.m', helperWriteSrc)
+        const helperWriteShape = await helperWriteWs.queryShape(helperWriteUri, Position.create(5, 4))
+        assert.strictEqual(shapeSiteCount(helperWriteShape.fields.x, 'producers'), 1)
+        assert.strictEqual(helperWriteShape.fields.x.producers[0].conditional, false)
+
+        // 4. `else` after a strictly-throwing `if` arm runs unconditionally on all normal paths; `return` arm keeps `else` optional
+        const throwElse = await runReachabilityCase({
+            consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nif flag\nfail();\nelse\nv = s.x;\nend\nend',
+            usageAt: [1, 12],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(siteTuples(throwElse.usage.readers), [[5, 6, 0]])
+        assert.strictEqual(throwElse.sampled.fields.x.consumed, 'required')
+
+        const returnElse = await runReachabilityCase({
+            consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nif flag\nv = 1;\nreturn;\nelse\nv = s.x;\nend\nend',
+            usageAt: [1, 12],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(siteTuples(returnElse.usage.readers), [[6, 6, 1]])
+        assert.strictEqual(returnElse.sampled.fields.x.consumed, 'optional')
+
+        // 5. Helper with `try; if true; return; end; error(...); catch; error(...); end` returns normally and does not always throw
+        const returningTryHelper = [
+            'function fail()',
+            'try',
+            '    if true',
+            '        return;',
+            '    end',
+            '    error(\'unreachable\');',
+            'catch',
+            '    error(\'catch_stop\');',
+            'end',
+            'end'
+        ].join('\n')
+        const returningTryRes = await runReachabilityCase({
+            consumer: 'function v = consumer()\ns = struct(\'x\',1);\nfail();\nv = s.x;\nend',
+            helper: returningTryHelper,
+            usageAt: [1, 12],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(siteTuples(returningTryRes.usage.readers), [[3, 6, 0]])
+        assert.strictEqual(returningTryRes.sampled.fields.x.consumed, 'required')
+    })
 })

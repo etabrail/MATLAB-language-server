@@ -4548,6 +4548,15 @@ export function extractFileFieldPathIR (
             for (const v of parentFn.variables.keys()) {
                 localVarNames.add(v)
             }
+            for (const g of parentFn.globals) {
+                localVarNames.add(g)
+            }
+            for (const g of parseGlobalDeclarations(sourceIndex, parentFn).keys()) {
+                localVarNames.add(g)
+            }
+            for (const p of parsePersistentDeclarations(sourceIndex, parentFn).keys()) {
+                localVarNames.add(p)
+            }
             for (const inp of parentFn.inputArgs) {
                 localVarNames.add(inp)
             }
@@ -4627,6 +4636,14 @@ export function extractFileFieldPathIR (
             hasSerialLoop: false
         }
         const blockRes = parseStatementBlock(rawStmts, 0, new Set(), parseCtx, persistentVars)
+        const writtenStmtVars = new Set<string>()
+        collectWrittenVarsInStmts(blockRes.stmts, writtenStmtVars)
+        for (const w of writtenStmtVars) {
+            localVarNames.add(w)
+            if (SPECIAL_BUILTINS.has(w) || PROVEN_NON_CELL_BUILTINS.has(w)) {
+                shadowedBuiltins.add(w)
+            }
+        }
         const collapsedStatements = parseCtx.hasSerialLoop
             ? collapseCanonicalStructMerges(
                 blockRes.stmts,

@@ -299,11 +299,15 @@ export function analyzeOrderedBranches<TContext, TOutcome> (
             const bodyConditional = anyPriorBranchEntered || canContinueAfterCondition
             const fact = facts(evaluateBody(branch.body, context, branchIndex, bodyConditional))
             bodyCount++
+            const armStrictlyThrows =
+                fact.allPathsThrow && !fact.canFallThrough && !fact.hasNormalReturn && !fact.hasBreakOrContinue
             canFallThrough ||= fact.canFallThrough
-            allBodiesThrow &&= fact.allPathsThrow && !fact.canFallThrough && !fact.hasNormalReturn && !fact.hasBreakOrContinue
+            allBodiesThrow &&= armStrictlyThrows
             hasNormalReturn ||= fact.hasNormalReturn
             hasBreakOrContinue ||= fact.hasBreakOrContinue
-            anyPriorBranchEntered = true
+            if (!armStrictlyThrows) {
+                anyPriorBranchEntered = true
+            }
         }
 
         canReachNextArm = canContinueAfterCondition

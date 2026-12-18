@@ -141,7 +141,8 @@ export class FieldCallSelection {
                     operands,
                     value => isProvenNonCellValueExpr(
                         value,
-                        name => this.binding.get(scope, name) === 'external' &&
+                        name => !boundLambdaParams.has(name) &&
+                            this.binding.get(scope, name) === 'external' &&
                             !this.binding.isBuiltinShadowedInWorkspace(scope, name)
                     )
                 )

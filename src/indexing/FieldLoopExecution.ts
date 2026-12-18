@@ -243,9 +243,9 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
                 )
             }
 
-            // Budget exhausted mid-unroll: preserve partial progress and fall back to bounded fixed point.
+            // Budget exhausted mid-unroll: keep break exits separate and continue from completed progress.
             preSeededBreakEnvs.push(...unrollBreakEnvs)
-            curEnv = ops.joinEnvs([curEnv, iterEnv, ...unrollBreakEnvs])
+            curEnv = completedAnyUnrolledIter ? iterEnv : ops.joinEnvs([curEnv, iterEnv])
             if (unrollHadNormalReturn) {
                 sawNormalReturn = true
                 effConditional = true
@@ -335,11 +335,11 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
             }
 
             let nextEntry: TEnv
-            let prevComparableEntry: TEnv | null
+            let prevComparableEntry: TEnv
             if (certainEntry) {
                 if (subsequentEntry == null) {
                     nextEntry = nextBackEdgeState
-                    prevComparableEntry = null
+                    prevComparableEntry = preLoopEnv
                 } else {
                     nextEntry = ops.joinEnvs([subsequentEntry, nextBackEdgeState])
                     prevComparableEntry = subsequentEntry
@@ -355,15 +355,11 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
                 break
             }
 
-            if (prevComparableEntry != null) {
-                const cmp = ops.hasEnvChanged(prevComparableEntry, nextEntry)
-                bodyEntry = nextEntry
-                if (!cmp.changed && !cmp.hitDepthCap) {
-                    loopConverged = true
-                    break
-                }
-            } else {
-                bodyEntry = nextEntry
+            const cmp = ops.hasEnvChanged(prevComparableEntry, nextEntry)
+            bodyEntry = nextEntry
+            if (!cmp.changed && !cmp.hitDepthCap) {
+                loopConverged = true
+                break
             }
         }
     })
