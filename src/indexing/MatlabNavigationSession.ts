@@ -996,6 +996,10 @@ export default class MatlabNavigationSession {
 
         const file = analysis.fileEntity
         const flattened = analysis.symbols
+        let callableSymbols: typeof flattened | undefined
+        let classSymbols: typeof flattened | undefined
+        let sectionSymbols: typeof flattened | undefined
+        let boundarySymbols: typeof flattened | undefined
 
         // Resolve containment per site, but register each physical owner only once for this file.
         type OwnerNode = typeof flattened[number] | null
@@ -1048,13 +1052,12 @@ export default class MatlabNavigationSession {
             }
 
             // Priority 1: Deepest enclosing callable (function, method, constructor)
-            const callables = flattened.filter(f =>
-                (
-                    f.leaf.symbol.kind === SymbolKind.Function ||
-                    f.leaf.symbol.kind === SymbolKind.Method ||
-                    f.leaf.symbol.kind === SymbolKind.Constructor
-                ) && containsFullRange(f.leaf.symbol.range, occRange)
+            callableSymbols ??= flattened.filter(f =>
+                f.leaf.symbol.kind === SymbolKind.Function ||
+                f.leaf.symbol.kind === SymbolKind.Method ||
+                f.leaf.symbol.kind === SymbolKind.Constructor
             )
+            const callables = callableSymbols.filter(f => containsFullRange(f.leaf.symbol.range, occRange))
             const bestCallable = pickDeepest(callables)
             if (bestCallable.status === 'ambiguous') {
                 return { kind: 'unresolved', reason: 'Conflicting enclosing callable ranges for occurrence.' }
@@ -1063,15 +1066,13 @@ export default class MatlabNavigationSession {
                 return ownerFor(bestCallable.item)
             }
 
-            const enclosingClasses = flattened.filter(f =>
-                f.leaf.symbol.kind === SymbolKind.Class && containsFullRange(f.leaf.symbol.range, occRange)
-            )
+            classSymbols ??= flattened.filter(f => f.leaf.symbol.kind === SymbolKind.Class)
+            const enclosingClasses = classSymbols.filter(f => containsFullRange(f.leaf.symbol.range, occRange))
 
             // Priority 2: Explicit section for script-level code (never inside a callable or class)
             if (enclosingClasses.length === 0) {
-                const sections = flattened.filter(f =>
-                    f.leaf.symbol.kind === SymbolKind.Module && containsFullRange(f.leaf.symbol.range, occRange)
-                )
+                sectionSymbols ??= flattened.filter(f => f.leaf.symbol.kind === SymbolKind.Module)
+                const sections = sectionSymbols.filter(f => containsFullRange(f.leaf.symbol.range, occRange))
                 const bestSection = pickDeepest(sections)
                 if (bestSection.status === 'ambiguous') {
                     return { kind: 'unresolved', reason: 'Conflicting enclosing script section ranges for occurrence.' }
@@ -1091,17 +1092,15 @@ export default class MatlabNavigationSession {
             }
 
             // Priority 4: Actual file ONLY for proven top-level code (reject partial boundary straddles)
-            const straddlesBoundary = flattened.some(f => {
+            boundarySymbols ??= flattened.filter(f => {
                 const k = f.leaf.symbol.kind
-                if (
-                    k !== SymbolKind.Function &&
-                    k !== SymbolKind.Method &&
-                    k !== SymbolKind.Constructor &&
-                    k !== SymbolKind.Class &&
-                    k !== SymbolKind.Module
-                ) {
-                    return false
-                }
+                return k === SymbolKind.Function ||
+                    k === SymbolKind.Method ||
+                    k === SymbolKind.Constructor ||
+                    k === SymbolKind.Class ||
+                    k === SymbolKind.Module
+            })
+            const straddlesBoundary = boundarySymbols.some(f => {
                 const r = f.leaf.symbol.range
                 const startIn = isPositionWithinRange(occRange.start, r)
                 const endIn = isPositionWithinRange(occRange.end, r)
