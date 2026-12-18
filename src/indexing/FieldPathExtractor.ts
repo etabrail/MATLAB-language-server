@@ -303,7 +303,7 @@ export function someFieldExprChild (
                 }
                 if (expr.operator === '&' || expr.operator === '|') {
                     evaluation = 'eager'
-                } else if (evaluation === 'eager' && operand.kind === 'literal' && operand.logicalValue != null) {
+                } else if (operand.kind === 'literal' && operand.logicalValue != null) {
                     const evaluateNext = expr.operator === '&&' ? operand.logicalValue : !operand.logicalValue
                     if (!evaluateNext) {
                         return false
@@ -3146,6 +3146,18 @@ function exprHasPossibleThrowCall (
     )
 }
 
+function targetHasPossibleThrowCall (
+    target: AssignLhsTarget,
+    shadowedBuiltins: ReadonlySet<string>,
+    binding?: PersistentGuardBinding
+): boolean {
+    const hasThrow = (expr: FieldExpr): boolean => exprHasPossibleThrowCall(expr, shadowedBuiltins, binding)
+    if (target.kind === 'dynamic_field') {
+        return (target.trailingExprs ?? []).some(hasThrow) || hasThrow(target.keyExpr)
+    }
+    return target.kind === 'indexed' && target.indexExprs.some(hasThrow)
+}
+
 function hasPossibleEarlyExitInBlock (
     stmts: readonly FieldStmt[],
     shadowedBuiltins: ReadonlySet<string>,
@@ -3161,7 +3173,16 @@ function hasPossibleEarlyExitInBlock (
         if (s.kind === 'expr' && exprHasPossibleThrowCall(s.expr, shadowedBuiltins, binding)) {
             return true
         }
-        if ((s.kind === 'assign' || s.kind === 'multi_assign') && exprHasPossibleThrowCall(s.rhs, shadowedBuiltins, binding)) {
+        if (s.kind === 'assign' && (
+            targetHasPossibleThrowCall(s.lhs, shadowedBuiltins, binding) ||
+            exprHasPossibleThrowCall(s.rhs, shadowedBuiltins, binding)
+        )) {
+            return true
+        }
+        if (s.kind === 'multi_assign' && (
+            s.targets.some(target => targetHasPossibleThrowCall(target, shadowedBuiltins, binding)) ||
+            exprHasPossibleThrowCall(s.rhs, shadowedBuiltins, binding)
+        )) {
             return true
         }
     }

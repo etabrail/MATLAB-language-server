@@ -3317,6 +3317,7 @@ async function buildWorkspaceFieldGraph (
                                 if (error !== mandatoryThrow || evaluation === 'eager') {
                                     throw error
                                 }
+                                return true
                             }
                             return false
                         })
@@ -4602,7 +4603,8 @@ async function buildWorkspaceFieldGraph (
 
                             const liveBranchEnvs: VarEnv[] = []
                             let allTerminated = stmt.hasElseOrOtherwise && stmt.branches.length > 0
-                            let allBranchesThrow = stmt.hasElseOrOtherwise && stmt.branches.length > 0
+                            let allBranchesThrow = stmt.branches.length > 0
+                            let branchConditionThrew = false
                             let branchHadNormalReturn = false
                             let branchHadBreakOrContinue = false
                             const isSingleUncondIf =
@@ -4618,22 +4620,33 @@ async function buildWorkspaceFieldGraph (
                                 const enforcedCandidateIndices: number[] = []
 
                                 if (br.condExpr != null) {
-                                    if (isSingleUncondIf && brIdx === 0) {
-                                        const enforcingNodes = new Set<FieldExpr>()
-                                        collectEnforcingIsfieldNodes(br.condExpr, activeKeySubst, enforcingNodes, false)
-                                        const prevEnforcing = activeEnforcingIsfields
-                                        const prevIndices = activeEnforcedIndices
-                                        activeEnforcingIsfields = enforcingNodes.size > 0 ? enforcingNodes : null
-                                        activeEnforcedIndices = enforcedCandidateIndices
-                                        try {
+                                    try {
+                                        if (isSingleUncondIf && brIdx === 0) {
+                                            const enforcingNodes = new Set<FieldExpr>()
+                                            collectEnforcingIsfieldNodes(br.condExpr, activeKeySubst, enforcingNodes, false)
+                                            const prevEnforcing = activeEnforcingIsfields
+                                            const prevIndices = activeEnforcedIndices
+                                            activeEnforcingIsfields = enforcingNodes.size > 0 ? enforcingNodes : null
+                                            activeEnforcedIndices = enforcedCandidateIndices
+                                            try {
+                                                evalExpr(br.condExpr, condEvalConditional, brEnv)
+                                            } finally {
+                                                activeEnforcingIsfields = prevEnforcing
+                                                activeEnforcedIndices = prevIndices
+                                            }
+                                        } else {
                                             evalExpr(br.condExpr, condEvalConditional, brEnv)
-                                        } finally {
-                                            activeEnforcingIsfields = prevEnforcing
-                                            activeEnforcedIndices = prevIndices
                                         }
-                                    } else {
-                                        evalExpr(br.condExpr, condEvalConditional, brEnv)
+                                    } catch (error) {
+                                        if (error !== mandatoryThrow) {
+                                            throw error
+                                        }
+                                        branchConditionThrew = true
+                                        throwEnvs.push(cloneEnv(brEnv))
                                     }
+                                }
+                                if (branchConditionThrew) {
+                                    break
                                 }
                                 const brRes = execStmts(br.body, brEnv, true, captureThrowPoints)
                                 breakEnvs.push(...brRes.breakEnvs)
@@ -4667,18 +4680,21 @@ async function buildWorkspaceFieldGraph (
                                     liveBranchEnvs.push(brRes.env)
                                 }
                             }
-                            if (!stmt.hasElseOrOtherwise) {
-                                // Implicit fallthrough when condition is false
+                            if (!stmt.hasElseOrOtherwise && !branchConditionThrew) {
+                                // Implicit fallthrough when every condition can be false
                                 liveBranchEnvs.push(cloneEnv(curEnv))
                                 allTerminated = false
                                 allBranchesThrow = false
+                            }
+                            if (branchConditionThrew) {
+                                allTerminated = liveBranchEnvs.length === 0
                             }
                             if (allTerminated) {
                                 return {
                                     env: curEnv,
                                     canFallThrough: false,
                                     hasNormalReturn: sawNormalReturn || branchHadNormalReturn,
-                                    allPathsThrow: !sawNormalReturn && allBranchesThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
+                                    allPathsThrow: !sawNormalReturn && !branchHadNormalReturn && allBranchesThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
                                     breakEnvs,
                                     continueEnvs,
                                     throwEnvs

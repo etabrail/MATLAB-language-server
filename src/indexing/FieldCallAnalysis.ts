@@ -184,6 +184,14 @@ export class FieldCallAnalysis {
         )
     }
 
+    private isMandatoryAlwaysThrowTarget (sc: ScopeFieldIR, target: AssignLhsTarget): boolean {
+        const isThrow = (expr: FieldExpr): boolean => this.isMandatoryAlwaysThrowExpr(sc, expr)
+        if (target.kind === 'dynamic_field') {
+            return (target.trailingExprs ?? []).some(isThrow) || isThrow(target.keyExpr)
+        }
+        return target.kind === 'indexed' && target.indexExprs.some(isThrow)
+    }
+
     private isResolvedAlwaysThrow (resolved: FieldCallTarget | undefined): boolean {
         if (resolved == null || resolved === 'external' || resolved === 'ambiguous' || resolved === 'unavailable') {
             return false
@@ -508,9 +516,7 @@ export class FieldCallAnalysis {
             if (stmt.kind === 'break' || stmt.kind === 'continue') {
                 return { alwaysThrows: false, mayReturn: sawMayReturn, mayBreakOrContinue: true }
             }
-            const controlExpr = stmt.kind === 'branch'
-                ? stmt.switchExpr ?? stmt.branches[0]?.condExpr
-                : stmt.kind === 'loop' ? stmt.iterOrCondExpr : undefined
+            const controlExpr = stmt.kind === 'loop' ? stmt.iterOrCondExpr : undefined
             if (controlExpr != null && this.isMandatoryAlwaysThrowExpr(sc, controlExpr)) {
                 return {
                     alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue,
@@ -525,7 +531,19 @@ export class FieldCallAnalysis {
                     mayBreakOrContinue: sawMayBreakOrContinue
                 }
             }
-            if ((stmt.kind === 'assign' || stmt.kind === 'multi_assign') && this.isMandatoryAlwaysThrowExpr(sc, stmt.rhs)) {
+            if (stmt.kind === 'assign' && (
+                this.isMandatoryAlwaysThrowTarget(sc, stmt.lhs) || this.isMandatoryAlwaysThrowExpr(sc, stmt.rhs)
+            )) {
+                return {
+                    alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue,
+                    mayReturn: sawMayReturn,
+                    mayBreakOrContinue: sawMayBreakOrContinue
+                }
+            }
+            if (stmt.kind === 'multi_assign' && (
+                stmt.targets.some(target => this.isMandatoryAlwaysThrowTarget(sc, target)) ||
+                this.isMandatoryAlwaysThrowExpr(sc, stmt.rhs)
+            )) {
                 return {
                     alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue,
                     mayReturn: sawMayReturn,
@@ -539,8 +557,26 @@ export class FieldCallAnalysis {
                     mayBreakOrContinue: sawMayBreakOrContinue
                 }
             } else if (stmt.kind === 'branch') {
-                const bOutcomes = stmt.branches.map(b => this.analyzeBlockThrowOutcome(sc, b.body))
-                const branchAlwaysThrows = stmt.hasElseOrOtherwise && bOutcomes.length > 0 && bOutcomes.every(o => o.alwaysThrows)
+                if (stmt.switchExpr != null && this.isMandatoryAlwaysThrowExpr(sc, stmt.switchExpr)) {
+                    return {
+                        alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue,
+                        mayReturn: sawMayReturn,
+                        mayBreakOrContinue: sawMayBreakOrContinue
+                    }
+                }
+                const bOutcomes: BlockThrowOutcome[] = []
+                let conditionThrows = false
+                for (const branch of stmt.branches) {
+                    if (branch.condExpr != null && this.isMandatoryAlwaysThrowExpr(sc, branch.condExpr)) {
+                        conditionThrows = true
+                        break
+                    }
+                    bOutcomes.push(this.analyzeBlockThrowOutcome(sc, branch.body))
+                }
+                const branchAlwaysThrows =
+                    (stmt.hasElseOrOtherwise || conditionThrows) &&
+                    (conditionThrows || bOutcomes.length > 0) &&
+                    bOutcomes.every(o => o.alwaysThrows)
                 const branchMayReturn = bOutcomes.some(o => o.mayReturn)
                 const branchMayBreakOrContinue = bOutcomes.some(o => o.mayBreakOrContinue)
                 if (branchAlwaysThrows) {

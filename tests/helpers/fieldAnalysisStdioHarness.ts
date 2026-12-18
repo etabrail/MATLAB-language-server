@@ -60,13 +60,11 @@ export interface FieldAnalysisStdioFixture {
     readonly releaseAvailable?: boolean
     readonly consumer: {
         readonly uri: string
-        readonly source: string
         readonly replacementOnResolve?: string
     }
     readonly helper: {
         readonly symbolName: string
         readonly uri: string
-        readonly initial: FieldAnalysisScriptedRevision
         readonly revisionsOnResolve: readonly FieldAnalysisScriptedRevision[]
         readonly continuousInvalidation: boolean
         readonly skippedSizeLimit?: boolean

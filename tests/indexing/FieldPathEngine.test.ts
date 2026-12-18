@@ -3182,3 +3182,237 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         assert.deepStrictEqual(Object.keys(loopShape.fields).sort(), ['alpha', 'beta'])
     })
 })
+
+interface ReaderControlFlowFixture {
+    readonly name: string
+    readonly main: string
+    readonly helper: string
+    readonly readers: 0 | 1
+    readonly consumed: 'required' | 'optional' | 'never'
+}
+
+const throwingHelper = 'function r = fail()\nerror(\'x\');\nend'
+const helperCaller = 'function out = main(flag)\ns = struct(\'x\',1);\nfail();\nout = s.x;\nend'
+const logicalCaller = (expression: string): string => `function out = main(flag)\ns = struct('x',1);\nb = ${expression};\nout = b;\nend`
+
+const readerControlFlowFixtures: readonly ReaderControlFlowFixture[] = [
+    {
+        name: 'keeps the live arm before a throwing elseif',
+        main: 'function out = main(flag)\ns = struct(\'x\',1);\nif flag\na = 1;\nelseif fail()\na = 0;\nend\nout = s.x;\nend',
+        helper: throwingHelper,
+        readers: 1,
+        consumed: 'required'
+    },
+    {
+        name: 'keeps the equivalent nested-if control',
+        main: 'function out = main(flag)\ns = struct(\'x\',1);\nif flag\na = 1;\nelse\nif fail()\na = 0;\nend\nend\nout = s.x;\nend',
+        helper: throwingHelper,
+        readers: 1,
+        consumed: 'required'
+    },
+    {
+        name: 'keeps a matched switch arm before a throwing case',
+        main: 'function out = main(flag)\ns = struct(\'x\',1);\nswitch flag\ncase 1\na = 1;\ncase fail()\na = 0;\nend\nout = s.x;\nend',
+        helper: throwingHelper,
+        readers: 1,
+        consumed: 'required'
+    },
+    {
+        name: 'stops after a throwing first if condition',
+        main: 'function out = main(flag)\ns = struct(\'x\',1);\nif fail()\na = 0;\nend\nout = s.x;\nend',
+        helper: throwingHelper,
+        readers: 0,
+        consumed: 'never'
+    },
+    { name: 'stops an AND chain at a conditional throw', main: logicalCaller('flag && fail() && s.x'), helper: throwingHelper, readers: 0, consumed: 'never' },
+    { name: 'stops an OR chain at a conditional throw', main: logicalCaller('flag || fail() || s.x'), helper: throwingHelper, readers: 0, consumed: 'never' },
+    { name: 'stops an AND chain at a conditionally reached false literal', main: logicalCaller('flag && false && s.x'), helper: throwingHelper, readers: 0, consumed: 'never' },
+    { name: 'stops an OR chain at a conditionally reached true literal', main: logicalCaller('flag || true || s.x'), helper: throwingHelper, readers: 0, consumed: 'never' },
+    { name: 'keeps the parenthesized AND control', main: logicalCaller('flag && (fail() && s.x)'), helper: throwingHelper, readers: 0, consumed: 'never' },
+    { name: 'keeps a live outer OR reader', main: logicalCaller('flag && fail() || s.x'), helper: throwingHelper, readers: 1, consumed: 'optional' },
+    { name: 'keeps a reader before a possible throw', main: logicalCaller('flag && s.x && fail()'), helper: throwingHelper, readers: 1, consumed: 'optional' },
+    {
+        name: 'includes a dynamic assignment key in helper throws',
+        main: helperCaller,
+        helper: 'function fail()\na = struct();\na.(stop()) = 4;\nend\nfunction k = stop()\nerror(\'x\');\nend',
+        readers: 0,
+        consumed: 'never'
+    },
+    {
+        name: 'includes an assignment index in helper throws',
+        main: helperCaller,
+        helper: 'function fail()\na = zeros(1,1);\na(stop()) = 4;\nend\nfunction k = stop()\nerror(\'x\');\nend',
+        readers: 0,
+        consumed: 'never'
+    },
+    {
+        name: 'keeps the throwing assignment-value control',
+        main: helperCaller,
+        helper: 'function fail()\na = struct();\nk = stop();\nend\nfunction k = stop()\nerror(\'x\');\nend',
+        readers: 0,
+        consumed: 'never'
+    },
+    {
+        name: 'keeps the inline throwing-key control',
+        main: 'function out = main(flag)\ns = struct(\'x\',1);\na = struct();\na.(fail()) = 4;\nout = s.x;\nend',
+        helper: throwingHelper,
+        readers: 0,
+        consumed: 'never'
+    },
+    {
+        name: 'keeps a subsequent reader after a returning helper',
+        main: helperCaller,
+        helper: 'function fail()\na = struct();\na.z = 4;\nend\nfunction k = stop()\nerror(\'x\');\nend',
+        readers: 1,
+        consumed: 'required'
+    },
+    {
+        name: 'includes the first switch case expression in helper throws',
+        main: helperCaller,
+        helper: 'function fail()\na = struct();\nswitch 1\ncase stop()\nz=0;\nend\nend\nfunction k = stop()\nerror(\'x\');\nend',
+        readers: 0,
+        consumed: 'never'
+    },
+    {
+        name: 'closes every helper path when all branch alternatives throw',
+        main: 'function out = main(flag)\ns = struct(\'x\',1);\nfail(flag);\nout = s.x;\nend',
+        helper: 'function fail(flag)\na = struct();\nif flag\nerror(\'no\');\nelseif stop()\nz=0;\nend\nend\nfunction k = stop()\nerror(\'x\');\nend',
+        readers: 0,
+        consumed: 'never'
+    }
+]
+
+describe('FieldPathEngine ordered control flow', () => {
+    for (const fixture of readerControlFlowFixtures) {
+        it(fixture.name, async () => {
+            const ws = makeWorkspace({ pathMap: { fail: '/repo/fail.m' } })
+            const uri = ws.addFile('/repo/main.m', fixture.main)
+            ws.addFile('/repo/fail.m', fixture.helper)
+
+            const usage = await ws.query(uri, Position.create(1, 12))
+            assert.strictEqual(usage.readers.length, fixture.readers)
+            assert.strictEqual(usage.coverageCauses.length, 0)
+            const readOccurrence = fixture.main.split('s.x').length - 2
+            const readRoot = findPos(fixture.main, 's.x', readOccurrence)
+            const readPosition = Position.create(readRoot.line, readRoot.character + 2)
+            const reverse = await ws.tryQuery(uri, readPosition)
+            assert.strictEqual(reverse.outcome, fixture.readers === 1 ? 'analyzed' : 'unsupported')
+            if (fixture.readers === 1) {
+                assert.deepStrictEqual(usage.readers.map(reader => reader.range.start), [readPosition])
+            }
+
+            for (const mode of ['sampled', 'counts'] as const) {
+                const shape = await ws.queryShape(uri, Position.create(1, 0), 4, mode)
+                const field = shape.fields.x
+                const readerCount = field.readers.length + (field.omittedBySource?.reduce((total, row) => total + row.readers, 0) ?? 0)
+                assert.strictEqual(field.consumed, fixture.consumed)
+                assert.strictEqual(readerCount, fixture.readers)
+                assert.strictEqual(field.readers.length, mode === 'sampled' ? fixture.readers : 0)
+            }
+        })
+    }
+
+    it('keeps only the separate read after an interrupted logical chain', async () => {
+        const source = logicalCaller('flag && fail() && s.x').replace('out = b;', 'out = s.x;')
+        const ws = makeWorkspace({ pathMap: { fail: '/repo/fail.m' } })
+        const uri = ws.addFile('/repo/main.m', source)
+        ws.addFile('/repo/fail.m', throwingHelper)
+
+        const usage = await ws.query(uri, Position.create(1, 12))
+        assert.deepStrictEqual(usage.readers.map(reader => reader.range.start), [Position.create(3, 8)])
+    })
+
+    it('retains an earlier helper return when a later branch test throws', async () => {
+        const ws = makeWorkspace({ pathMap: { fail: '/repo/fail.m' } })
+        const uri = ws.addFile('/repo/main.m', helperCaller.replace('fail();', 'fail(flag);'))
+        ws.addFile('/repo/fail.m', 'function fail(flag)\nif flag\nreturn;\nelseif stop()\nz=0;\nend\nend\nfunction k = stop()\nerror(\'x\');\nend')
+
+        const usage = await ws.query(uri, Position.create(1, 12))
+        assert.deepStrictEqual(usage.readers.map(reader => reader.range.start), [Position.create(3, 8)])
+    })
+
+    it('retains catch reads and writes from before a branch-test throw', async () => {
+        const source = [
+            'function out = main(flag)',
+            's = struct(\'x\',1);',
+            'try',
+            'if flag',
+            'a = 1;',
+            'elseif fail()',
+            'a = 0;',
+            'end',
+            'catch',
+            'out = s.x;',
+            'end',
+            'out = s.x;',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace({ pathMap: { fail: '/repo/fail.m' } })
+        const uri = ws.addFile('/repo/main.m', source)
+        ws.addFile('/repo/fail.m', throwingHelper)
+
+        const usage = await ws.query(uri, Position.create(1, 12))
+        assert.deepStrictEqual(usage.readers.map(reader => reader.range.start), [Position.create(9, 8), Position.create(11, 8)])
+    })
+
+    it('includes multiple assignment targets but excludes deferred anonymous bodies', async () => {
+        const ws = makeWorkspace({ pathMap: { fail: '/repo/fail.m' } })
+        const uri = ws.addFile('/repo/main.m', helperCaller)
+        ws.addFile('/repo/fail.m', 'function fail()\na = struct();\n[a.(stop()), b] = deal(1, 2);\nend\nfunction k = stop()\nerror(\'x\');\nend')
+        const interrupted = await ws.query(uri, Position.create(1, 12))
+        assert.strictEqual(interrupted.readers.length, 0)
+
+        const returningWs = makeWorkspace({ pathMap: { fail: '/repo/fail.m' } })
+        const returningUri = returningWs.addFile('/repo/main.m', helperCaller)
+        returningWs.addFile('/repo/fail.m', 'function fail()\nf = @() stop();\na = struct();\na.z = 4;\nend\nfunction k = stop()\nerror(\'x\');\nend')
+        const returning = await returningWs.query(returningUri, Position.create(1, 12))
+        assert.deepStrictEqual(returning.readers.map(reader => reader.range.start), [Position.create(3, 8)])
+    })
+
+    const guardFixtures = [
+        { name: 'dynamic key', target: 'a.(fail()) = 1;', setup: 'a = struct();', partial: true },
+        { name: 'array index', target: 'a(fail()) = 1;', setup: 'a = zeros(1,1);', partial: true },
+        { name: 'multiple targets', target: '[a.(fail()), u] = deal(1, 2);', setup: 'a = struct();', partial: true },
+        { name: 'right-hand side', target: 'tmp = fail();', setup: 'a = struct();', partial: true },
+        { name: 'completed initialization', target: 'a.ok = 1;', setup: 'a = struct();', partial: false }
+    ] as const
+
+    for (const fixture of guardFixtures) {
+        it(`classifies persistent initialization interrupted by ${fixture.name}`, async () => {
+            const source = [
+                'function out = main()',
+                'persistent s',
+                'if isempty(s)',
+                's = struct(\'x\',1);',
+                fixture.setup,
+                fixture.target,
+                's.x = 3;',
+                'end',
+                'out = s.x;',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace({ pathMap: { fail: '/repo/fail.m' } })
+            const uri = ws.addFile('/repo/main.m', source)
+            ws.addFile('/repo/fail.m', throwingHelper)
+
+            const usage = await ws.query(uri, Position.create(8, 8))
+            assert.strictEqual(usage.producers.length, fixture.partial ? 0 : 1)
+            assert.strictEqual(
+                usage.unresolvedCandidates.some(candidate => candidate.kind === 'mutated_persistent_storage'),
+                fixture.partial
+            )
+            if (!fixture.partial) {
+                assert.deepStrictEqual(usage.producers.map(producer => producer.range.start), [Position.create(6, 2)])
+            }
+
+            for (const mode of ['sampled', 'counts'] as const) {
+                const shape = await ws.queryShape(uri, Position.create(8, 6), 4, mode)
+                const field = shape.fields.x
+                const producerCount = field.producers.length + (field.omittedBySource?.reduce((total, row) => total + row.producers, 0) ?? 0)
+                assert.strictEqual(field.produced, fixture.partial ? 'never' : 'always')
+                assert.strictEqual(producerCount, fixture.partial ? 0 : 1)
+                assert.strictEqual(field.producers.length, !fixture.partial && mode === 'sampled' ? 1 : 0)
+            }
+        })
+    }
+})

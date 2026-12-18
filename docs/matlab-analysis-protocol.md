@@ -753,5 +753,18 @@ The gate requires every case in Serena's `test/solidlsp/matlab/paired_cases.txt`
 | 286 | Committed `@Solo` → `@Fresh` folder move records one delete/create watcher batch and matching synchronization set, omits the transient inner path, preserves `@Solo2`, and rebinds the moved class and method |
 | 287 | Dense rename emits one ordered edit batch per file, preserves CRLF, UTF-16 positions and an untouched literal through commit, then resolves the new declaration after synchronization |
 | 288-293 | Field usages, sampled shapes and count-only shapes with built-in `error` and a returning workspace override. The override restores the second producer, every result is complete, sampled sites retain the consumer revision, and each operation sends one custom RPC. |
+| 294-302 | Bind `setfield` as a built-in, admitted helper or excluded helper in field, sampled and counts modes. Preserve producer identity and project filtering with one request per operation. |
+| 303-305 | A returning workspace `error` override permits persistent initialization to complete in all three modes. |
+| 306-314 | Direct, admitted and excluded constructor operands retain their physical reader locations and counts without exposing excluded source. |
+| 315-320 | A skipped `setfield` remains unresolved and a selected `zeros` override revokes the built-in non-cell proof in all three modes. |
+| 321-329 | Nested throwing values, interrupted persistent guards and selected `assignin` effects propagate through field, sampled and counts responses. |
+| 330-332 | A throwing `elseif` preserves the earlier live arm and its final reader in all three modes. |
+| 333-335 | A later throwing `case` preserves the reader reached by an earlier matching arm. |
+| 336-338 | A conditional throw in the middle of `&&` leaves no unreachable trailing field reader. |
+| 339-341 | A conditionally reached `false` operand stops the remainder of its `&&` chain. |
+| 342-344 | The mixed-operator control retains the live outer `||` reader as optional. |
+| 345-347 | A throwing first `case` expression makes the following caller reader unreachable. |
+| 348-350 | A throwing dynamic assignment key makes the following caller reader unreachable. |
+| 351-353 | A throwing key during persistent initialization reports `mutated_persistent_storage`, excludes the later write and preserves count-only coverage. |
 
 Release or roll back the two builds together.
