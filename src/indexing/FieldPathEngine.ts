@@ -9090,7 +9090,8 @@ export async function describeStructShape (
             }
         }
 
-        if (!hitCycle && !materializationBudget.exhausted) {
+        // Memoization costs a root clone and only pays off when another consumer can reuse it.
+        if (!hitCycle && !materializationBudget.exhausted && (graph.reverseAdj.get(nodeId)?.size ?? 0) > 1) {
             producedMemo.set(memoKey, shallowCloneProducedTreeAcc(resTree))
         }
         return { tree: resTree, hitCycle }
