@@ -348,6 +348,7 @@ export type KeyTargetSpec =
 
 export interface ScopeFieldIR {
     readonly scopeKey: string
+    readonly fileKey: string
     readonly qualifiedName: string
     readonly shortName: string
     readonly uri: string
@@ -4625,6 +4626,7 @@ export function extractFileFieldPathIR (
 
         const scopeIR: ScopeFieldIR = {
             scopeKey: p.entry.scopeKey,
+            fileKey: canonicalKey,
             qualifiedName: p.entry.qualifiedName,
             shortName: p.entry.shortName,
             uri,

@@ -57,7 +57,7 @@ export interface SelectedField {
 export interface FieldAnalysis<D> extends FieldCoverageResult<D> {
     readonly outcome: 'analyzed'
     readonly query: SelectedField
-    readonly sourcesByKey: ReadonlyMap<string, SymbolSourceRecord>
+    readonly sourcesByUri: ReadonlyMap<string, SymbolSourceRecord>
     readonly unresolvedCandidates: readonly FieldPathUnresolvedCandidate[]
     readonly failedFiles: readonly string[]
     readonly skippedFiles: readonly string[]
@@ -298,7 +298,6 @@ function fieldReceiver (base: FieldExpr | undefined): FieldReceiver {
 }
 
 interface RecordedCursorSite extends FieldReceiver {
-    readonly uri: string
     readonly range: Range
     /** Path relative to the recorded versions. */
     readonly path: readonly string[]
@@ -310,7 +309,6 @@ interface RecordedCursorSite extends FieldReceiver {
 }
 
 interface RecordedStructCursorSite {
-    readonly uri: string
     readonly range: Range
     readonly rootVarName: string
     readonly prefixPath: readonly string[]
@@ -1710,8 +1708,7 @@ export interface DescribeStructShapeOptions extends FindFieldPathUsagesOptions {
 }
 
 interface WorkspaceFieldGraphBuildResult {
-    readonly sourcesByKey: ReadonlyMap<string, SymbolSourceRecord>
-    readonly canonicalTargetUri: string
+    readonly sourcesByUri: ReadonlyMap<string, SymbolSourceRecord>
     readonly targetIR: FileFieldPathIR
     readonly graph: VersionGraph
     readonly recordedAccesses: readonly RecordedAccess[]
@@ -1740,14 +1737,14 @@ function fieldAnalysis<D> (
         outcome: 'analyzed',
         ...coverage,
         query: {
-            uri: data.canonicalTargetUri,
+            uri: data.targetIR.uri,
             range: selected.range,
             rootVariable: selected.rootVarName,
             segments: 'path' in selected ? [...(selected.basePath ?? []), ...selected.path] : selected.prefixPath,
             enclosingScope: selected.enclosingScope,
             origins: Array.from(origins).sort()
         },
-        sourcesByKey: data.sourcesByKey,
+        sourcesByUri: data.sourcesByUri,
         unresolvedCandidates: candidates.examples(),
         failedFiles,
         skippedFiles
@@ -1788,7 +1785,6 @@ function collectEnforcingIsfieldNodes (
 async function checkNonStructClassReceiver (
     rootVarName: string,
     scopeKey: string,
-    canonicalTargetUri: string,
     targetIR: FileFieldPathIR,
     deps: FieldPathEngineDependencies
 ): Promise<string | null> {
@@ -1819,7 +1815,7 @@ async function checkNonStructClassReceiver (
         rootVarName,
         curCtx,
         targetIR.codeInfo,
-        canonicalTargetUri,
+        targetIR.uri,
         targetIR.sourceIndex,
         ownedScopeContexts,
         classDeps
@@ -1841,7 +1837,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
     // 1. Extract cached FileFieldPathIR for every eligible indexed workspace file
     const fileIRs = new Map<string, FileFieldPathIR>()
     const allScopesByKey = new Map<string, ScopeFieldIR>()
-    const scopesByFileKey = new Map<string, ScopeFieldIR[]>()
     const workspaceCandidates = new FieldCandidates()
     const workspaceResolvableNamesLower = new Set<string>()
 
@@ -1854,7 +1849,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
         }
     }
 
-    const sourcesByKey = new Map<string, SymbolSourceRecord>()
+    const sourcesByUri = new Map<string, SymbolSourceRecord>()
     const failed = new Map(options.failedFiles.map(uri => [canonicalFileKey(uri), uri]))
     const skipped = new Map(options.skippedFiles.map(uri => [canonicalFileKey(uri), uri]))
 
@@ -1883,10 +1878,9 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
             if (!skipped.has(key)) failed.set(key, entry.uri)
             continue
         }
-        sourcesByKey.set(key, source)
         const ir = getCachedOrExtractFileFieldPathIR(entry.codeInfo, sourceText, entryFsPath, deps.inheritNestedImports)
+        sourcesByUri.set(ir.uri, source)
         fileIRs.set(key, ir)
-        scopesByFileKey.set(key, [...ir.scopes])
         for (const sc of ir.scopes) {
             allScopesByKey.set(sc.scopeKey, sc)
             if (sc.isPrimaryFunction || (sc.isClassMethod && sc.isStaticMethod)) {
@@ -1925,8 +1919,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
         callerScope: ScopeFieldIR,
         calleeName: string
     ): Promise<ScopeFieldIR | 'external' | 'ambiguous'> => {
-        const fileKey = canonicalFileKey(callerScope.uri)
-        const fileScopes = scopesByFileKey.get(fileKey) ?? []
+        const fileScopes = fileIRs.get(callerScope.fileKey)?.scopes ?? []
 
         // (a) Direct bare call to nested function in parent/own scope, then file-local helper
         if (!calleeName.includes('.')) {
@@ -1988,7 +1981,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
             }
             if (res.status === 'resolved' && deps.isUriInWorkspace(res.uri)) {
                 shadowedWorkspaceBuiltins.add(cacheKey)
-                const targetFileScopes = scopesByFileKey.get(res.canonicalKey) ?? []
+                const targetFileScopes = fileIRs.get(res.canonicalKey)?.scopes ?? []
                 // Primary function match
                 const primary = targetFileScopes.find(s => s.isPrimaryFunction)
                 if (primary != null && !seenScopeKeys.has(primary.scopeKey)) {
@@ -2461,6 +2454,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
             specializationDepth: number,
             callSiteConditional = false
         ): { readonly outputs: VersionSet[], readonly callerEvalMutated: boolean, readonly baseEvalMutated: boolean } => {
+            const recordTarget = isRecordable && sc.fileKey === targetKey
             const hasKeySpecParams = sc.keyParamIndices.length > 0 || sc.keyListParamIndices.length > 0
             const isUnspecializedLocalHelper =
                 helperContext == null &&
@@ -2491,7 +2485,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
             let baseEvalMutated = sc.hasBaseWorkspaceMutation
 
             const recordStructCursorIfTargetFile = (site: RecordedStructCursorSite): void => {
-                if (isRecordable && helperContext == null && canonicalFileKey(site.uri) === targetKey) {
+                if (recordTarget && helperContext == null) {
                     iterStructCursors.push(site)
                 }
             }
@@ -2528,7 +2522,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                 const paramRange = sc.inputParamRanges[k]
                 if (paramRange != null) {
                     recordStructCursorIfTargetFile({
-                        uri: sc.uri,
                         range: paramRange,
                         rootVarName: pName,
                         prefixPath: [],
@@ -2688,7 +2681,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
             }
 
             const recordSiteIfTargetFile = (site: RecordedCursorSite): void => {
-                if (isRecordable && canonicalFileKey(site.uri) === targetKey) {
+                if (recordTarget) {
                     iterCursors.push(site)
                 }
             }
@@ -2826,7 +2819,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             sc.persistentVars.has(expr.name)
                         ) {
                             recordStructCursorIfTargetFile({
-                                uri: sc.uri,
                                 range: expr.range,
                                 rootVarName: expr.name,
                                 prefixPath: [],
@@ -2841,7 +2833,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                     case 'dotted_access': {
                         const rootVs = getVar(expr.rootName, expr.componentRanges[0])
                         recordStructCursorIfTargetFile({
-                            uri: sc.uri,
                             range: expr.componentRanges[0],
                             rootVarName: expr.rootName,
                             prefixPath: [],
@@ -2854,7 +2845,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                         for (let i = 0; i < expr.path.length; i++) {
                             const prefixPath = expr.path.slice(0, i + 1)
                             recordSiteIfTargetFile({
-                                uri: sc.uri,
                                 range: expr.componentRanges[i + 1],
                                 rootVarName: expr.rootName,
                                 path: prefixPath,
@@ -2864,7 +2854,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                 versions: rootVs
                             })
                             recordStructCursorIfTargetFile({
-                                uri: sc.uri,
                                 range: expr.componentRanges[i + 1],
                                 rootVarName: expr.rootName,
                                 prefixPath,
@@ -2898,7 +2887,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             const receiver = fieldReceiver(expr.base)
                             if (helperContext == null) {
                                 recordSiteIfTargetFile({
-                                    uri: sc.uri,
                                     range: subst.range,
                                     ...receiver,
                                     path: [subst.key],
@@ -2917,7 +2905,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                         }
                         evalExpr(expr.keyExpr, conditional, curEnv)
                         recordSiteIfTargetFile({
-                            uri: sc.uri,
                             range: expr.keyRange,
                             rootVarName: expr.base.kind === 'var' ? expr.base.name : '<expr>',
                             path: [],
@@ -2972,7 +2959,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             if (seg.kind === 'static') {
                                 staticTrail.push(seg.name)
                                 recordSiteIfTargetFile({
-                                    uri: sc.uri,
                                     range: seg.range,
                                     rootVarName: expr.base.kind === 'var' ? expr.base.name : '<expr>',
                                     path: staticTrail,
@@ -3083,7 +3069,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                 continue
                             }
                             recordSiteIfTargetFile({
-                                uri: sc.uri,
                                 range: entry.keyRange,
                                 rootVarName: '<struct>',
                                 path: [entry.key],
@@ -3129,7 +3114,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                     continue
                                 }
                                 recordSiteIfTargetFile({
-                                    uri: sc.uri,
                                     range: lk.range,
                                     ...receiver,
                                     path: [lk.key],
@@ -3150,7 +3134,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                 if (isValidMatlabFieldName(subst.key)) {
                                     if (helperContext == null) {
                                         recordSiteIfTargetFile({
-                                            uri: sc.uri,
                                             range: subst.range,
                                             ...receiver,
                                             path: [subst.key],
@@ -3244,7 +3227,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                 }
                                 // Cursor on rmfield key selects pre-kill `(prev, [key])`!
                                 recordSiteIfTargetFile({
-                                    uri: sc.uri,
                                     range: lk.range,
                                     ...receiver,
                                     path: [lk.key],
@@ -3287,7 +3269,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             }
                             if (helperContext == null) {
                                 recordSiteIfTargetFile({
-                                    uri: sc.uri,
                                     range: subst.range,
                                     ...receiver,
                                     path: [subst.key],
@@ -3419,7 +3400,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             if (!viaSubst || helperContext == null) {
                                 for (let i = 0; i < resolvedLiteralPath.length; i++) {
                                     recordSiteIfTargetFile({
-                                        uri: sc.uri,
                                         range: resolvedLiteralPath[i].range,
                                         ...fieldReceiver(expr.base),
                                         path: path.slice(0, i + 1),
@@ -3529,7 +3509,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             if (!viaSubst || helperContext == null) {
                                 for (let i = 0; i < resolvedLiteralPath.length; i++) {
                                     recordSiteIfTargetFile({
-                                        uri: sc.uri,
                                         range: resolvedLiteralPath[i].range,
                                         ...receiver,
                                         path: path.slice(0, i + 1),
@@ -3986,7 +3965,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                 const targetSpec = callee.keyTargetSpecByKeyParam.get(kIdx)
                                 if (targetSpec == null || targetSpec === 'ambiguous') {
                                     recordSiteIfTargetFile({
-                                        uri: sc.uri,
                                         range: kArgExpr.innerRange ?? kArgExpr.range,
                                         rootVarName: '<expr>',
                                         path: [kArgExpr.stringValue],
@@ -4001,7 +3979,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                 const structArgIdx = targetSpec.paramIndex
                                 const targetStructVs = argVersions[structArgIdx] ?? new Set<VersionId>()
                                 recordSiteIfTargetFile({
-                                    uri: sc.uri,
                                     range: kArgExpr.innerRange ?? kArgExpr.range,
                                     ...fieldReceiver(callExpr.args[structArgIdx]),
                                     path: [...targetSpec.prefix, kArgExpr.stringValue],
@@ -4022,7 +3999,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             for (const item of items) {
                                 if (targetSpec == null || targetSpec === 'ambiguous') {
                                     recordSiteIfTargetFile({
-                                        uri: sc.uri,
                                         range: item.range,
                                         rootVarName: '<expr>',
                                         path: [item.key],
@@ -4037,7 +4013,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                 const structArgIdx = targetSpec.paramIndex
                                 const targetStructVs = argVersions[structArgIdx] ?? new Set<VersionId>()
                                 recordSiteIfTargetFile({
-                                    uri: sc.uri,
                                     range: item.range,
                                     ...fieldReceiver(callExpr.args[structArgIdx]),
                                     path: [...targetSpec.prefix, item.key],
@@ -4254,7 +4229,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                         if (rhsVs.size === 0) {
                             curEnv.delete(lhs.name)
                             recordStructCursorIfTargetFile({
-                                uri: sc.uri,
                                 range: lhs.range,
                                 rootVarName: lhs.name,
                                 prefixPath: [],
@@ -4276,7 +4250,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                         const nextSet = new Set([cpId])
                         curEnv.set(lhs.name, nextSet)
                         recordStructCursorIfTargetFile({
-                            uri: sc.uri,
                             range: lhs.range,
                             rootVarName: lhs.name,
                             prefixPath: [],
@@ -4338,7 +4311,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                         }
                         curEnv.set(lhs.rootName, nextSet)
                         recordStructCursorIfTargetFile({
-                            uri: sc.uri,
                             range: lhs.componentRanges[0],
                             rootVarName: lhs.rootName,
                             prefixPath: [],
@@ -4350,7 +4322,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                         for (let i = 0; i < lhs.path.length; i++) {
                             const prefixPath = lhs.path.slice(0, i + 1)
                             recordSiteIfTargetFile({
-                                uri: sc.uri,
                                 range: lhs.componentRanges[i + 1],
                                 rootVarName: lhs.rootName,
                                 path: prefixPath,
@@ -4360,7 +4331,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                 versions: nextSet
                             })
                             recordStructCursorIfTargetFile({
-                                uri: sc.uri,
                                 range: lhs.componentRanges[i + 1],
                                 rootVarName: lhs.rootName,
                                 prefixPath,
@@ -4423,7 +4393,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             })
                             if (helperContext == null) {
                                 recordSiteIfTargetFile({
-                                    uri: sc.uri,
                                     range: subst.range,
                                     rootVarName: lhs.rootName,
                                     path: fullPath,
@@ -4441,7 +4410,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                         }
                         evalExpr(lhs.keyExpr, conditional, curEnv)
                         recordSiteIfTargetFile({
-                            uri: sc.uri,
                             range: lhs.keyRange,
                             rootVarName: lhs.rootName,
                             path: lhs.staticPrefix,
@@ -5506,7 +5474,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                 if (outRange != null) {
                     if (returnExitEnvs.length === 0) {
                         recordStructCursorIfTargetFile({
-                            uri: sc.uri,
                             range: outRange,
                             rootVarName: outName,
                             prefixPath: [],
@@ -5518,7 +5485,6 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                         })
                     } else {
                         recordStructCursorIfTargetFile({
-                            uri: sc.uri,
                             range: outRange,
                             rootVarName: outName,
                             prefixPath: [],
@@ -5740,8 +5706,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
         ok: true,
         ...coverage,
         data: {
-            sourcesByKey,
-            canonicalTargetUri: targetIR.uri,
+            sourcesByUri,
             targetIR,
             graph,
             recordedAccesses,
@@ -5868,7 +5833,6 @@ export async function findFieldPathUsages (
     }
 
     const {
-        canonicalTargetUri,
         targetIR,
         graph,
         recordedAccesses,
@@ -5888,7 +5852,7 @@ export async function findFieldPathUsages (
         }
     }
 
-    // 4. Locate innermost cursor target at `(canonicalTargetUri, position)`
+    // 4. Locate innermost cursor target at `(targetIR.uri, position)`
     const matchingCursors = recordedCursors.filter(c => isPositionWithinRange(position, c.range))
     if (matchingCursors.length === 0) {
         return makeUnsupportedResult(
@@ -5942,7 +5906,6 @@ export async function findFieldPathUsages (
     const nonStructClass = await checkNonStructClassReceiver(
         selected.rootVarName,
         selected.scopeKey,
-        canonicalTargetUri,
         targetIR,
         deps
     )
@@ -5974,7 +5937,7 @@ export async function findFieldPathUsages (
         if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || (backProdActive.get(nodeId) ?? 0) >= MAX_SAME_NODE_ACTIVE_STACK) {
             backwardHasUncertainFieldPresence = true
             candidates.add({
-                uri: canonicalTargetUri,
+                uri: targetIR.uri,
                 range: selected.range,
                 expression: selected.rootVarName,
                 category: 'producer',
@@ -6246,7 +6209,7 @@ export async function findFieldPathUsages (
                     if (node.mode === 'mutated') {
                         backwardHasUncertainFieldPresence = true
                         candidates.add({
-                            uri: canonicalTargetUri,
+                            uri: targetIR.uri,
                             range: selected.range,
                             expression: node.label,
                             category: 'all',
@@ -6362,7 +6325,7 @@ export async function findFieldPathUsages (
         if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || (backVpActive.get(nodeId) ?? 0) >= MAX_SAME_NODE_ACTIVE_STACK) {
             const reason = 'Recursive or growing-prefix struct cycle encountered during version-preserving walk.'
             candidates.add({
-                uri: canonicalTargetUri,
+                uri: targetIR.uri,
                 range: selected.range,
                 expression: selected.rootVarName,
                 category: 'reader',
@@ -6370,7 +6333,7 @@ export async function findFieldPathUsages (
                 reason
             })
             candidates.add({
-                uri: canonicalTargetUri,
+                uri: targetIR.uri,
                 range: selected.range,
                 expression: selected.rootVarName,
                 category: 'existence_check',
@@ -6605,7 +6568,7 @@ export async function findFieldPathUsages (
         if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || (fwdVpActive.get(nodeId) ?? 0) >= MAX_SAME_NODE_ACTIVE_STACK) {
             const reason = 'Recursive or growing-prefix struct cycle encountered during forward version-preserving walk.'
             candidates.add({
-                uri: canonicalTargetUri,
+                uri: targetIR.uri,
                 range: selected.range,
                 expression: selected.rootVarName,
                 category: 'reader',
@@ -6613,7 +6576,7 @@ export async function findFieldPathUsages (
                 reason
             })
             candidates.add({
-                uri: canonicalTargetUri,
+                uri: targetIR.uri,
                 range: selected.range,
                 expression: selected.rootVarName,
                 category: 'existence_check',
@@ -7510,11 +7473,10 @@ function partitionShapeSites (
                 continue
             }
             const { uri } = site
-            const key = canonicalFileKey(uri)
-            let row = omitted.get(key)
+            let row = omitted.get(uri)
             if (row == null) {
-                row = { uri: toCanonicalFileUri(uri), producers: 0, readers: 0, existenceChecks: 0 }
-                omitted.set(key, row)
+                row = { uri, producers: 0, readers: 0, existenceChecks: 0 }
+                omitted.set(uri, row)
             }
             row[role]++
         }
@@ -7549,7 +7511,6 @@ export async function describeStructShape (
     }
 
     const {
-        canonicalTargetUri,
         targetIR,
         graph,
         recordedAccesses,
@@ -7642,7 +7603,6 @@ export async function describeStructShape (
     const nonStructClass = await checkNonStructClassReceiver(
         selected.rootVarName,
         selected.scopeKey,
-        canonicalTargetUri,
         targetIR,
         deps
     )
@@ -7655,7 +7615,7 @@ export async function describeStructShape (
     }
 
     const projVs = selected.prefixPath.length > 0
-        ? graph.projectVersions(selected.versions, selected.prefixPath, canonicalTargetUri, selected.range)
+        ? graph.projectVersions(selected.versions, selected.prefixPath, targetIR.uri, selected.range)
         : selected.versions
 
     // ========================================================================
@@ -7699,7 +7659,7 @@ export async function describeStructShape (
     ): void => {
         if (currentPath.length > MAX_TRAVERSAL_PREFIX_DEPTH || consumerRelPrefix.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
             addConsumedUnresolved({
-                uri: canonicalTargetUri,
+                uri: targetIR.uri,
                 range: selected.range,
                 expression: selected.rootVarName,
                 category: 'reader',
@@ -7860,7 +7820,7 @@ export async function describeStructShape (
                     } else {
                         consumedHasEscapeTaint = true
                         addConsumedUnresolved({
-                            uri: canonicalTargetUri,
+                            uri: targetIR.uri,
                             range: selected.range,
                             expression: child.label,
                             category: 'reader',
@@ -8531,7 +8491,7 @@ export async function describeStructShape (
             const cyc = makeEmptyProducedTree()
             const reason = 'Recursive or growing-prefix struct value cycle encountered while reconstructing produced shape.'
             cyc.unresolved.add({
-                uri: canonicalTargetUri,
+                uri: targetIR.uri,
                 range: selected.range,
                 expression: selected.rootVarName,
                 category: 'producer',
@@ -8550,7 +8510,7 @@ export async function describeStructShape (
             const cyc = makeEmptyProducedTree()
             const reason = 'Recursive struct value cycle encountered while reconstructing produced shape.'
             cyc.unresolved.add({
-                uri: canonicalTargetUri,
+                uri: targetIR.uri,
                 range: selected.range,
                 expression: selected.rootVarName,
                 category: 'producer',
@@ -8955,7 +8915,7 @@ export async function describeStructShape (
                             resTree.origins.add(node.label)
                             const reason = `Input parameter "${node.label}" has no statically linked callers in the indexed workspace.`
                             resTree.unresolved.add({
-                                uri: canonicalTargetUri,
+                                uri: targetIR.uri,
                                 range: selected.range,
                                 expression: node.label,
                                 category: 'producer',
@@ -8971,7 +8931,7 @@ export async function describeStructShape (
                             backwardHasEscapeTaint = true
                             const reason = `Persistent variable "${node.varName}" is mutated across invocations.`
                             resTree.unresolved.add({
-                                uri: canonicalTargetUri,
+                                uri: targetIR.uri,
                                 range: selected.range,
                                 expression: node.label,
                                 category: 'producer',

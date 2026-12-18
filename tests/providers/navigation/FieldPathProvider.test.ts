@@ -41,6 +41,94 @@ describe('FieldPathProvider (Wave 9a)', () => {
         })
     }
 
+    it('selects the indexed file when another file has matching cursor coordinates', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        h.addFile('/repo/decoy.m', [
+            'function out = decoy()',
+            'tmp = struct();',
+            'out = tmp.other;',
+            'end'
+        ].join('\n'))
+        const consumerSrc = [
+            'function out = consumer()',
+            'cfg = makeConfig();',
+            'out = cfg.value;',
+            'end'
+        ].join('\n')
+        const helperSrc = [
+            'function cfg = makeConfig()',
+            'cfg = struct();',
+            'cfg.value = 10;',
+            'end'
+        ].join('\n')
+        const consumerUri = h.addFile('/repo/consumer.m', consumerSrc)
+        const helperUri = h.addFile('/repo/makeConfig.m', helperSrc, { openInEditor: false })
+        const requestUri = process.platform === 'win32'
+            ? toCanonicalFileUri('/REPO/CONSUMER.m')
+            : consumerUri.replace('/consumer.m', '/%63onsumer.m')
+        const resolvedHelperUri = process.platform === 'win32'
+            ? toCanonicalFileUri('/REPO/MAKECONFIG.m')
+            : helperUri.replace('/makeConfig.m', '/%6DakeConfig.m')
+        h.setOnResolvePathDetailed(name => name === 'makeConfig'
+            ? makeResolvedPathResult(resolvedHelperUri)
+            : { status: 'not_found' }
+        )
+
+        const expectedSources = [
+            h.target(consumerUri, 2, 10).source,
+            { uri: helperUri, lifecycleState: 'closed', rawByteSha256: computeSourceDigest(helperSrc) }
+        ]
+        const producerRange = { start: { line: 2, character: 4 }, end: { line: 2, character: 9 } }
+        const readerRange = { start: { line: 2, character: 10 }, end: { line: 2, character: 15 } }
+        const usages = await h.provider.handleFieldPathUsagesWithStatusRequest({
+            target: h.target(requestUri, 2, 10)
+        }, h.documentManager)
+        assert.ok(usages.outcome === 'analyzed')
+        assert.deepStrictEqual(usages.sources, expectedSources)
+        assert.strictEqual(usages.query.sourceId, 0)
+        assert.strictEqual(usages.query.rootVariable, 'cfg')
+        assert.deepStrictEqual(usages.query.segments, ['value'])
+        assert.deepStrictEqual(usages.query.range, readerRange)
+        assert.deepStrictEqual(usages.producers.map(site => [
+            usages.siteContexts[site.contextId].sourceId,
+            site.range
+        ]), [[1, producerRange]])
+        assert.deepStrictEqual(usages.readers.map(site => [
+            usages.siteContexts[site.contextId].sourceId,
+            site.range
+        ]), [[0, readerRange]])
+        assert.deepStrictEqual(usages.existenceChecks, [])
+
+        for (const siteMode of ['sampled', 'counts'] as const) {
+            const shape = await h.provider.handleStructShapeWithStatusRequest({
+                target: h.target(requestUri, 2, 6), maxDepth: 4, siteMode
+            }, h.documentManager)
+            assert.ok(shape.outcome === 'analyzed')
+            assert.deepStrictEqual(shape.sources, expectedSources)
+            assert.strictEqual(shape.query.sourceId, 0)
+            assert.strictEqual(shape.query.rootVariable, 'cfg')
+            assert.deepStrictEqual(shape.query.segments, [])
+            assert.deepStrictEqual(Object.keys(shape.fields), ['value'])
+            if (siteMode === 'sampled') {
+                assert.ok('siteContexts' in shape)
+                assert.deepStrictEqual(shape.fields.value.producers.map(site => [
+                    shape.siteContexts[site.contextId].sourceId,
+                    site.range
+                ]), [[1, producerRange]])
+                assert.deepStrictEqual(shape.fields.value.readers.map(site => [
+                    shape.siteContexts[site.contextId].sourceId,
+                    site.range
+                ]), [[0, readerRange]])
+                assert.deepStrictEqual(shape.fields.value.existenceChecks, [])
+            } else {
+                assert.deepStrictEqual(shape.fields.value.omittedBySource, [
+                    { sourceId: 0, producers: 0, readers: 1, existenceChecks: 0 },
+                    { sourceId: 1, producers: 1, readers: 0, existenceChecks: 0 }
+                ])
+            }
+        }
+    })
+
     for (const call of [
         'isfield(cfg.radio.channel, \'gain\')',
         'rmfield(cfg.radio.channel, \'gain\')',

@@ -15,7 +15,6 @@ import type {
     UnsupportedFieldAnalysis
 } from '../../indexing/FieldPathEngine'
 import type { FieldMatchRole, FieldOccurrence, FieldPathOccurrence } from '../../indexing/FieldOccurrences'
-import { canonicalFileKey } from '../../utils/CanonicalUriUtils'
 
 type SourceReference<T> = Omit<T, 'uri'> & { readonly sourceId: number }
 type FieldSelection = SourceReference<SelectedField>
@@ -109,13 +108,12 @@ export class FieldAnalysisResponseEncoder<D> {
     }
 
     private sourceId (uri: string): number {
-        const key = canonicalFileKey(uri)
-        const id = this.sourceIds.get(key)
+        const id = this.sourceIds.get(uri)
         if (id != null) return id
-        const source = this.analysis.sourcesByKey.get(key)
-        if (source == null) throw new Error(`Field location has no committed source: ${key}`)
+        const source = this.analysis.sourcesByUri.get(uri)
+        if (source == null) throw new Error(`Field location has no committed source: ${uri}`)
         const next = this.sources.length
-        this.sourceIds.set(key, next)
+        this.sourceIds.set(uri, next)
         this.sources.push(source)
         return next
     }
