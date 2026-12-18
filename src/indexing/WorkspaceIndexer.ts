@@ -44,6 +44,8 @@ export interface WorkspaceIndexState extends WorkspaceIndexStatusView {
     skippedFiles: string[]
 }
 
+export type WorkspaceIndexDiagnosticState = Omit<WorkspaceIndexState, 'eligibleFileKeys'>
+
 export interface ClassFolderErrorState {
     readonly status: 'ok' | 'indexing' | 'partial' | 'failed'
     readonly error?: string
@@ -372,18 +374,22 @@ export default class WorkspaceIndexer {
         }
     }
 
+    /** Returns status and diagnostics without copying the workspace-wide eligible-file set. */
+    getDiagnosticState (): WorkspaceIndexDiagnosticState {
+        return {
+            ...this.getStatus(),
+            failedFiles: Array.from(this.failedFilesByKey.values()).sort(),
+            skippedFiles: Array.from(this.skippedFilesByKey.values()).sort()
+        }
+    }
+
     /**
      * Returns an immutable snapshot of the current workspace index state.
      */
     getState (): WorkspaceIndexState {
         return {
-            state: this.currentState,
-            epoch: this.epoch,
-            mutationEpoch: this.mutationEpoch,
-            eligibleFileKeys: new Set(this.eligibleFileKeys),
-            failedFiles: Array.from(this.failedFilesByKey.values()).sort(),
-            skippedFiles: Array.from(this.skippedFilesByKey.values()).sort(),
-            error: this.currentError
+            ...this.getDiagnosticState(),
+            eligibleFileKeys: new Set(this.eligibleFileKeys)
         }
     }
 

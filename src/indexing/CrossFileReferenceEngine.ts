@@ -36,7 +36,7 @@ import {
     ReferenceOccurrences,
     referenceLocationKey
 } from './ReferenceOccurrences'
-import WorkspaceIndexer, { WorkspaceIndexState, WorkspaceIndexStatusView } from './WorkspaceIndexer'
+import WorkspaceIndexer, { WorkspaceIndexDiagnosticState, WorkspaceIndexState, WorkspaceIndexStatusView } from './WorkspaceIndexer'
 import Indexer from './Indexer'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
 import ConfigurationManager from '../lifecycle/ConfigurationManager'
@@ -6010,7 +6010,7 @@ function collectClassFolderDiagnostics (
     classDefFolder: string | undefined,
     fileInfoIndex: FileInfoIndex,
     documentManager: TextDocuments<TextDocument>,
-    wsState: WorkspaceIndexState
+    wsState: WorkspaceIndexDiagnosticState
 ): ClassFolderDiagnostics {
     const validDirectMemberKeys = new Set<string>()
     const validPrivateHelperKeys = new Set<string>()
@@ -6191,7 +6191,7 @@ function collectUnresolvedPrivateHelperCandidates (
 function analyzeClassFolderReferences (
     target: Extract<TargetDescriptor, { kind: 'local_class' }>,
     deps: CrossFileReferencesDependencies,
-    wsState: WorkspaceIndexState
+    wsState: WorkspaceIndexDiagnosticState
 ): ReferenceFindings {
     const folderErrorState = resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, wsState)
     if (folderErrorState.status === 'indexing') {
@@ -6246,7 +6246,7 @@ function analyzeClassFolderReferences (
 async function analyzePrivateStaticMethodReferences (
     target: Extract<TargetDescriptor, { kind: 'private_static_method' }>,
     deps: CrossFileReferencesDependencies,
-    wsState: WorkspaceIndexState
+    wsState: WorkspaceIndexDiagnosticState
 ): Promise<ReferenceFindings> {
     const folderErrorState = resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, wsState)
     if (folderErrorState.status === 'indexing') {
@@ -6296,7 +6296,7 @@ async function analyzePrivateStaticMethodReferences (
 async function awaitActiveClassFolderIndexing (
     classDefFolder: string | undefined,
     deps: CrossFileReferencesDependencies
-): Promise<WorkspaceIndexState> {
+): Promise<WorkspaceIndexDiagnosticState> {
     const timeoutMs = deps.workspaceIndexTimeoutMs ?? DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS
     if (classDefFolder != null && typeof deps.workspaceIndexer.ensureClassFolderReady === 'function') {
         try {
@@ -6306,7 +6306,7 @@ async function awaitActiveClassFolderIndexing (
             throw new ResponseError(ErrorCodes.InternalError, msg)
         }
     }
-    let wsState = deps.workspaceIndexer.getState()
+    let wsState = deps.workspaceIndexer.getDiagnosticState()
     if (classDefFolder != null && wsState.state === 'indexing' && typeof deps.workspaceIndexer.ensureWorkspaceIndexed === 'function') {
         try {
             wsState = await deps.workspaceIndexer.ensureWorkspaceIndexed(timeoutMs)

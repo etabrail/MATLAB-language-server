@@ -245,6 +245,13 @@ async function createRenameHarness (): Promise<RenameTestHarness> {
             epoch: wsEpoch,
             mutationEpoch: mutEpoch
         }),
+        getDiagnosticState: () => ({
+            state: 'complete' as const,
+            epoch: wsEpoch,
+            mutationEpoch: mutEpoch,
+            failedFiles: [],
+            skippedFiles: []
+        }),
         getMutationEpoch: () => mutEpoch,
         getWorkspaceFolderUris: () => [rootUri],
         ensureWorkspaceIndexed: async () => ({

@@ -215,6 +215,13 @@ async function createDiskHarness (): Promise<DiskTestHarness> {
             epoch: wsEpoch,
             mutationEpoch: mutEpoch
         }),
+        getDiagnosticState: () => ({
+            state: wsStatus,
+            epoch: wsEpoch,
+            mutationEpoch: mutEpoch,
+            failedFiles: [...failedFiles],
+            skippedFiles: [...skippedFiles]
+        }),
         getMutationEpoch: () => mutEpoch,
         getWorkspaceFolderUris: () => [rootUri],
         ensureWorkspaceIndexed: async () => ({

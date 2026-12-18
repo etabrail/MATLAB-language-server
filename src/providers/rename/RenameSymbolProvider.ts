@@ -209,7 +209,8 @@ class RenameSymbolProvider {
             // For class-related targets, run hierarchy-backed contract guards if workspace index is already ready
             const wsState = deps.workspaceIndexer.getState()
             if (wsState.state === 'complete') {
-                const candidateKeys = new Set<string>(wsState.eligibleFileKeys)
+                // getState() returns a private snapshot, so extend it without another workspace-sized copy.
+                const candidateKeys = wsState.eligibleFileKeys
                 for (const doc of documentManager.all()) {
                     if (FileNameUtils.isMFile(doc.uri)) {
                         candidateKeys.add(canonicalFileKey(doc.uri))

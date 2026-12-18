@@ -160,7 +160,7 @@ export async function analyzeMutation (
     if (workspace.state !== 'complete') {
         // An open file can finish indexing during the final read of a closed target.
         selection?.guard.onValidate(() => {
-            const current = workspaceIndexer.getState()
+            const current = workspaceIndexer.getStatus()
             if (current.epoch !== workspace.epoch || current.mutationEpoch !== workspace.mutationEpoch) {
                 throw new ConsistencyInvalidatedError('Workspace coverage changed during mutation planning.')
             }

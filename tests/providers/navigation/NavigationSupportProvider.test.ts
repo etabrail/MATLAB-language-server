@@ -167,6 +167,13 @@ describe('NavigationSupportProvider', () => {
                 state: 'complete',
                 epoch: 1,
                 mutationEpoch: 0
+            }),
+            getDiagnosticState: sinon.stub().returns({
+                state: 'complete',
+                epoch: 1,
+                mutationEpoch: 0,
+                failedFiles: [],
+                skippedFiles: []
             })
         } as unknown as WorkspaceIndexer
         pathSynchronizer = {

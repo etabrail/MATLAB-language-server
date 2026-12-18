@@ -279,6 +279,7 @@ function createHarness (
         ensureWorkspaceIndexed: async () => workspaceState(),
         getState: workspaceState,
         getStatus: workspaceState,
+        getDiagnosticState: workspaceState,
         awaitPendingMutations: async () => {},
         indexClassFolderSiblings: async () => {},
         getMutationEpoch: () => workspaceMutationEpoch,
