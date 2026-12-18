@@ -391,6 +391,34 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         }
     })
 
+    it('propagates mandatory control-expression throws through helper summaries', async () => {
+        for (const control of ['if mustFail()', 'while mustFail()', 'switch mustFail()']) {
+            const ws = makeWorkspace({ pathMap: { mustFail: '/repo/mustFail.m' } })
+            const helperBody = control.startsWith('switch')
+                ? [control, 'case 1', "disp('never');", 'end']
+                : [control, "disp('never');", 'end']
+            const source = [
+                'function v = consumer()',
+                "s = struct('y',1);",
+                'try',
+                'stopInControl();',
+                's.y = 3;',
+                'catch',
+                'v = s.y;',
+                'end',
+                'end',
+                'function stopInControl()',
+                ...helperBody,
+                'end'
+            ].join('\n')
+            const uri = ws.addFile('/repo/consumer.m', source)
+            ws.addFile('/repo/mustFail.m', "function v = mustFail()\nerror('halt');\nend")
+            const result = await ws.query(uri, Position.create(6, 6))
+            assert.ok(!result.producers.some(producer => producer.range.start.line === 4), control)
+            assert.ok(result.producers.some(producer => producer.range.start.line === 1), control)
+        }
+    })
+
     it('invalidates persistent initialization after a nested throwing operand', async () => {
         const ws = makeWorkspace({ pathMap: { mustFail: '/repo/mustFail.m' } })
         const source = [

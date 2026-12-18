@@ -508,6 +508,16 @@ export class FieldCallAnalysis {
             if (stmt.kind === 'break' || stmt.kind === 'continue') {
                 return { alwaysThrows: false, mayReturn: sawMayReturn, mayBreakOrContinue: true }
             }
+            const controlExpr = stmt.kind === 'branch'
+                ? stmt.switchExpr ?? stmt.branches[0]?.condExpr
+                : stmt.kind === 'loop' ? stmt.iterOrCondExpr : undefined
+            if (controlExpr != null && this.isMandatoryAlwaysThrowExpr(sc, controlExpr)) {
+                return {
+                    alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue,
+                    mayReturn: sawMayReturn,
+                    mayBreakOrContinue: sawMayBreakOrContinue
+                }
+            }
             if (stmt.kind === 'expr' && this.isMandatoryAlwaysThrowExpr(sc, stmt.expr)) {
                 return {
                     alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue,
