@@ -215,7 +215,7 @@ describe('FieldPathExtractor (Wave 9a)', () => {
         assert.strictEqual(helperScope.statements.length, 1)
     })
 
-    it('recognizes shared persistent init groups, mutated persistent stores, and keyParamIndices', () => {
+    it('recognizes keyParamIndices with persistent and helper syntax', () => {
         const src = [
             'function out = validateLike(cfg)',
             'persistent expected expectedNames',
@@ -276,15 +276,8 @@ describe('FieldPathExtractor (Wave 9a)', () => {
             src
         )
         const ir = extractFileFieldPathIR(ci, src, '/repo/validateLike.m')
-        const valScope = ir.scopes.find(s => s.shortName === 'validateLike')!
-        assert.strictEqual(valScope.persistentClassifications.get('expected')?.mode, 'init_once')
-        assert.strictEqual(valScope.persistentClassifications.get('expectedNames')?.mode, 'init_once')
-
         const getFieldScope = ir.scopes.find(s => s.shortName === 'getField')!
         assert.deepStrictEqual(getFieldScope.keyParamIndices, [1])
-
-        const cacheScope = ir.scopes.find(s => s.shortName === 'cacheLike')!
-        assert.strictEqual(cacheScope.persistentClassifications.get('store')?.mode, 'mutated')
     })
 
     it('detects builtin shadowing, function-scope clear/load, numeric setfield/getfield indexing, and unsupported_syntax fail-closed', () => {
@@ -385,7 +378,7 @@ describe('FieldPathExtractor (Wave 9a)', () => {
         assert.notStrictEqual(ir1a, ir2)
     })
 
-    it('handles char-concat vs string-array keys, shadowed non-cell builtins, indexed-LHS tails, nested key mutation, throwing persistent guards, and fail-closed syntax issues', () => {
+    it('handles char-concat vs string-array keys, shadowed non-cell builtins, indexed-LHS tails, nested key mutation, and fail-closed syntax issues', () => {
         const idx = new FileInfoIndex()
         const extract = (fsPath: string, src: string, raw: Parameters<typeof makeCodeInfo>[0]) => {
             const ci = idx.parseAndStoreCodeInfo(toCanonicalFileUri(fsPath), makeCodeInfo(raw), src)
@@ -496,30 +489,6 @@ describe('FieldPathExtractor (Wave 9a)', () => {
         assert.ok(reasons.includes('Unterminated single-quoted character vector'), reasons)
         assert.ok(reasons.includes('Unterminated double-quoted string literal'), reasons)
         assert.ok(reasons.includes('Unterminated if block'), reasons)
-
-        // 5. Shared persistent guard with error(...) between writes is classified as mutated
-        const persThrowSrc = [
-            'function v = pThrow()',
-            'persistent a b',
-            'if isempty(a)',
-            '    a = struct(\'x\', 1);',
-            '    error(\'boom\');',
-            '    b = struct(\'x\', 2);',
-            'end',
-            'v = a.x;',
-            'end'
-        ].join('\n')
-        const irPers = extract('/repo/pThrow.m', persThrowSrc, {
-            globalScope: {
-                variableDefinitions: [],
-                variableReferences: [],
-                functionOrUnboundReferences: [],
-                globals: [],
-                functionScopes: [makeRawFunction('pThrow', [0, 13, 0, 19], [0, 0, 8, 3], { outputArgs: ['v'] })]
-            }
-        })
-        assert.strictEqual(irPers.scopes[0].persistentClassifications.get('a')?.mode, 'mutated')
-        assert.strictEqual(irPers.scopes[0].persistentClassifications.get('b')?.mode, 'mutated')
 
         // 6. Nested key mutation excludes key parameter from keyParamIndices (#5b)
         const nestedKeySrc = [
@@ -688,27 +657,5 @@ describe('FieldPathExtractor (Wave 9a)', () => {
         })
         assert.ok(irAdjOut.syntaxIssues.some(i => i.reason.includes('Malformed function output parameter list')))
 
-        // 13. Multi-assignment target `[p.(k), u] = deal(1, 2)` marks persistent `p` argDependent/mutated (Round 3 #5)
-        const multiPersSrc = [
-            'function out = cache(k)',
-            'persistent p',
-            'if isempty(p)',
-            '    p = struct();',
-            '    [p.(k), u] = deal(1, 2);',
-            'end',
-            'out = p;',
-            'end'
-        ].join('\n')
-        const irMultiPers = extract('/repo/multiPers.m', multiPersSrc, {
-            globalScope: {
-                variableDefinitions: [],
-                variableReferences: [],
-                functionOrUnboundReferences: [],
-                globals: [],
-                functionScopes: [makeRawFunction('cache', [0, 15, 0, 20], [0, 0, 7, 3], { inputArgs: ['k'], outputArgs: ['out'] })]
-            }
-        })
-        assert.strictEqual(irMultiPers.scopes[0].persistentClassifications.get('p')?.mode, 'mutated')
-        assert.strictEqual(irMultiPers.scopes[0].persistentClassifications.get('p')?.argDependent, true)
     })
 })

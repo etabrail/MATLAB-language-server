@@ -11,6 +11,7 @@ import { ExternalClassMetadataProvider } from './ClassHierarchyIndex'
 import PathResolver from '../providers/navigation/PathResolver'
 import {
     AssignLhsTarget,
+    BoundScopeFieldIR,
     collectVarMentionsInStmts,
     collectWrittenVarsInStmts,
     FieldExpr,
@@ -21,9 +22,9 @@ import {
     isValidMatlabFieldName,
     KeyLiteralItem,
     parseStaticRowStringArrayLiterals,
-    ScopeFieldIR,
-    someFieldExprChild
+    ScopeFieldIR
 } from './FieldPathExtractor'
+import { analyzeOrderedBranches, someAssignmentTargetExpr, someFieldExprChild } from './FieldControlFlow'
 import {
     ClassNameResolutionDeps,
     resolveStaticReceiverClass
@@ -1945,7 +1946,7 @@ async function buildWorkspaceFieldGraph (
 
     // 2. Resolve calls, select specialized or ordinary statements, and evaluate definite throws.
     const fieldCalls = await FieldCallAnalysis.create(fileIRs, allScopesByKey, workspaceResolvableNamesLower, deps)
-    const targetIR = fieldCalls.bindFile(indexedTargetIR)
+    const targetIR = indexedTargetIR
 
     // 3. Joint Bounded Fixed-Point Construction of Directed Value-Version Graph & Summaries
     //    Use a deterministic single-pass graph per iteration while tracking convergence by
@@ -2088,7 +2089,7 @@ async function buildWorkspaceFieldGraph (
         const currentIterSummaries = new Map<string, { readonly outputs: VersionSet[], readonly callerEvalMutated: boolean, readonly baseEvalMutated: boolean }>()
 
         const evaluateScope = (
-            sc: ScopeFieldIR,
+            sc: BoundScopeFieldIR,
             argBindings: readonly VersionSet[] | null,
             keySubst: ReadonlyMap<string, KeyLiteralItem> | null,
             keyListSubst: ReadonlyMap<string, readonly KeyLiteralItem[]> | null,
@@ -2429,7 +2430,7 @@ async function buildWorkspaceFieldGraph (
                             !sc.globalVars.has(expr.name) &&
                             !sc.persistentVars.has(expr.name)
                         ) {
-                            const resolvedBare = fieldCalls.get(sc, expr.name)
+                            const resolvedBare = fieldCalls.getBound(sc, expr.name)
                             if (resolvedBare != null && resolvedBare !== 'external' && resolvedBare !== 'ambiguous' && resolvedBare !== 'unavailable') {
                                 const outs = evalCallExpr({
                                     kind: 'call',
@@ -3371,7 +3372,7 @@ async function buildWorkspaceFieldGraph (
                 minOutputs: number
             ): VersionSet[] => {
                 const argVersions: VersionSet[] = callExpr.args.map(a => evalExpr(a, conditional, curEnv))
-                const resolved = fieldCalls.get(sc, callExpr.calleeName) ?? 'external'
+                const resolved = fieldCalls.getBound(sc, callExpr.calleeName) ?? 'external'
                 const outCount = Math.max(1, minOutputs)
 
                 if (resolved === 'ambiguous' || resolved === 'unavailable') {
@@ -4073,10 +4074,15 @@ async function buildWorkspaceFieldGraph (
                     }
                     case 'dynamic_field': {
                         const prevVs = curEnv.get(lhs.rootName) ?? new Set<VersionId>()
-                        for (const te of lhs.trailingExprs ?? []) {
-                            evalExpr(te, conditional, curEnv)
-                        }
                         const subst = lhs.keyVarName != null && lhs.hasTrailingDynamicOrIndex !== true ? activeKeySubst?.get(lhs.keyVarName) : undefined
+                        const skipSpecializedKey = lhs.keyVarName != null && specializedKeyParamNames.has(lhs.keyVarName) && hasParamDependency(prevVs)
+                        someAssignmentTargetExpr(lhs, targetExpr => {
+                            if (targetExpr === lhs.keyExpr && (subst != null || skipSpecializedKey)) {
+                                return false
+                            }
+                            evalExpr(targetExpr, conditional, curEnv)
+                            return false
+                        })
                         if (subst != null) {
                             if (!isValidMatlabFieldName(subst.key)) {
                                 return
@@ -4117,10 +4123,9 @@ async function buildWorkspaceFieldGraph (
                             curEnv.set(lhs.rootName, new Set([wrId]))
                             return
                         }
-                        if (lhs.keyVarName != null && specializedKeyParamNames.has(lhs.keyVarName) && hasParamDependency(prevVs)) {
+                        if (skipSpecializedKey) {
                             return
                         }
-                        evalExpr(lhs.keyExpr, conditional, curEnv)
                         if (shouldRecordUsageCursor(lhs.keyRange)) {
                             iterCursors.push({
                                 range: lhs.keyRange,
@@ -4165,9 +4170,10 @@ async function buildWorkspaceFieldGraph (
                         return
                     }
                     case 'indexed': {
-                        for (const idx of lhs.indexExprs) {
-                            evalExpr(idx, conditional, curEnv)
-                        }
+                        someAssignmentTargetExpr(lhs, targetExpr => {
+                            evalExpr(targetExpr, conditional, curEnv)
+                            return false
+                        })
                         const prevVs = curEnv.get(lhs.rootName) ?? new Set<VersionId>()
                         const shortRaw = rawText.replace(/\s+/g, ' ').trim()
                         const boundedRaw = shortRaw.length > 100 ? `${shortRaw.slice(0, 97)}...` : shortRaw
@@ -4602,109 +4608,92 @@ async function buildWorkspaceFieldGraph (
                             }
 
                             const liveBranchEnvs: VarEnv[] = []
-                            let allTerminated = stmt.hasElseOrOtherwise && stmt.branches.length > 0
-                            let allBranchesThrow = stmt.branches.length > 0
-                            let branchConditionThrew = false
-                            let branchHadNormalReturn = false
-                            let branchHadBreakOrContinue = false
                             const isSingleUncondIf =
                                 !effConditional &&
                                 stmt.branchKind === 'if' &&
                                 stmt.branches.length === 1 &&
                                 !stmt.hasElseOrOtherwise
-
-                            for (let brIdx = 0; brIdx < stmt.branches.length; brIdx++) {
-                                const br = stmt.branches[brIdx]
-                                const brEnv = cloneEnv(curEnv)
-                                const condEvalConditional = stmt.branchKind === 'if' && brIdx === 0 ? effConditional : true
-                                const enforcedCandidateIndices: number[] = []
-
-                                if (br.condExpr != null) {
+                            const branchAnalysis = analyzeOrderedBranches(
+                                stmt,
+                                () => ({ env: cloneEnv(curEnv), enforcedCandidateIndices: new Array<number>() }),
+                                (condition, context, brIdx) => {
+                                    const condEvalConditional = stmt.branchKind === 'if' && brIdx === 0 ? effConditional : true
                                     try {
                                         if (isSingleUncondIf && brIdx === 0) {
                                             const enforcingNodes = new Set<FieldExpr>()
-                                            collectEnforcingIsfieldNodes(br.condExpr, activeKeySubst, enforcingNodes, false)
+                                            collectEnforcingIsfieldNodes(condition, activeKeySubst, enforcingNodes, false)
                                             const prevEnforcing = activeEnforcingIsfields
                                             const prevIndices = activeEnforcedIndices
                                             activeEnforcingIsfields = enforcingNodes.size > 0 ? enforcingNodes : null
-                                            activeEnforcedIndices = enforcedCandidateIndices
+                                            activeEnforcedIndices = context.enforcedCandidateIndices
                                             try {
-                                                evalExpr(br.condExpr, condEvalConditional, brEnv)
+                                                evalExpr(condition, condEvalConditional, context.env)
                                             } finally {
                                                 activeEnforcingIsfields = prevEnforcing
                                                 activeEnforcedIndices = prevIndices
                                             }
                                         } else {
-                                            evalExpr(br.condExpr, condEvalConditional, brEnv)
+                                            evalExpr(condition, condEvalConditional, context.env)
                                         }
                                     } catch (error) {
                                         if (error !== mandatoryThrow) {
                                             throw error
                                         }
-                                        branchConditionThrew = true
-                                        throwEnvs.push(cloneEnv(brEnv))
+                                        throwEnvs.push(cloneEnv(context.env))
+                                        return true
                                     }
-                                }
-                                if (branchConditionThrew) {
-                                    break
-                                }
-                                const brRes = execStmts(br.body, brEnv, true, captureThrowPoints)
-                                breakEnvs.push(...brRes.breakEnvs)
-                                continueEnvs.push(...brRes.continueEnvs)
-                                throwEnvs.push(...brRes.throwEnvs)
-                                if (brRes.hasNormalReturn) {
-                                    branchHadNormalReturn = true
-                                }
-                                if (brRes.breakEnvs.length > 0 || brRes.continueEnvs.length > 0) {
-                                    branchHadBreakOrContinue = true
-                                }
-                                const brStrictlyThrows =
-                                    brRes.allPathsThrow &&
-                                    !brRes.canFallThrough &&
-                                    !brRes.hasNormalReturn &&
-                                    brRes.breakEnvs.length === 0 &&
-                                    brRes.continueEnvs.length === 0
-                                if (isSingleUncondIf && brIdx === 0 && brStrictlyThrows && enforcedCandidateIndices.length > 0) {
-                                    for (const idx of enforcedCandidateIndices) {
-                                        const prevAcc = iterAccesses[idx]
-                                        if (prevAcc != null) {
-                                            iterAccesses[idx] = { ...prevAcc, enforcesPresence: true }
+                                    return false
+                                },
+                                (body, context, brIdx) => {
+                                    const brRes = execStmts(body, context.env, true, captureThrowPoints)
+                                    breakEnvs.push(...brRes.breakEnvs)
+                                    continueEnvs.push(...brRes.continueEnvs)
+                                    throwEnvs.push(...brRes.throwEnvs)
+                                    const brStrictlyThrows =
+                                        brRes.allPathsThrow &&
+                                        !brRes.canFallThrough &&
+                                        !brRes.hasNormalReturn &&
+                                        brRes.breakEnvs.length === 0 &&
+                                        brRes.continueEnvs.length === 0
+                                    if (isSingleUncondIf && brIdx === 0 && brStrictlyThrows) {
+                                        for (const idx of context.enforcedCandidateIndices) {
+                                            const prevAcc = iterAccesses[idx]
+                                            if (prevAcc != null) {
+                                                iterAccesses[idx] = { ...prevAcc, enforcesPresence: true }
+                                            }
                                         }
                                     }
-                                }
-                                if (!brStrictlyThrows) {
-                                    allBranchesThrow = false
-                                }
-                                if (brRes.canFallThrough) {
-                                    allTerminated = false
-                                    liveBranchEnvs.push(brRes.env)
-                                }
-                            }
-                            if (!stmt.hasElseOrOtherwise && !branchConditionThrew) {
-                                // Implicit fallthrough when every condition can be false
+                                    if (brRes.canFallThrough) {
+                                        liveBranchEnvs.push(brRes.env)
+                                    }
+                                    return brRes
+                                },
+                                brRes => ({
+                                    canFallThrough: brRes.canFallThrough,
+                                    allPathsThrow: brRes.allPathsThrow,
+                                    hasNormalReturn: brRes.hasNormalReturn,
+                                    hasBreakOrContinue: brRes.breakEnvs.length > 0 || brRes.continueEnvs.length > 0
+                                })
+                            )
+                            if (!stmt.hasElseOrOtherwise && !branchAnalysis.conditionThrew) {
                                 liveBranchEnvs.push(cloneEnv(curEnv))
-                                allTerminated = false
-                                allBranchesThrow = false
                             }
-                            if (branchConditionThrew) {
-                                allTerminated = liveBranchEnvs.length === 0
-                            }
-                            if (allTerminated) {
+                            if (!branchAnalysis.exit.canFallThrough) {
                                 return {
                                     env: curEnv,
                                     canFallThrough: false,
-                                    hasNormalReturn: sawNormalReturn || branchHadNormalReturn,
-                                    allPathsThrow: !sawNormalReturn && !branchHadNormalReturn && allBranchesThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
+                                    hasNormalReturn: sawNormalReturn || branchAnalysis.exit.hasNormalReturn,
+                                    allPathsThrow: !sawNormalReturn && branchAnalysis.exit.allPathsThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
                                     breakEnvs,
                                     continueEnvs,
                                     throwEnvs
                                 }
                             }
-                            if (branchHadNormalReturn) {
+                            if (branchAnalysis.exit.hasNormalReturn) {
                                 sawNormalReturn = true
                                 effConditional = true
                             }
-                            if (branchHadBreakOrContinue) {
+                            if (branchAnalysis.exit.hasBreakOrContinue) {
                                 effConditional = true
                             }
                             curEnv = joinEnvs(liveBranchEnvs, iterGraph)

@@ -38,6 +38,7 @@ import {
 } from './DynamicDispatchAnalyzer'
 import { hasNestedMutationOfVar } from './StaticReceiverTypeResolver'
 import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
+import { someAssignmentTargetExpr, someFieldExprChild } from './FieldControlFlow'
 
 // ============================================================================
 // Public IR Types
@@ -244,85 +245,6 @@ export type FieldExpr =
         readonly rawText: string
     }
 
-export type FieldExprEvaluation = 'eager' | 'conditional' | 'deferred'
-
-/** Visits direct children in source evaluation order until one matches. */
-export function someFieldExprChild (
-    expr: FieldExpr,
-    predicate: (child: FieldExpr, evaluation: FieldExprEvaluation) => boolean
-): boolean {
-    switch (expr.kind) {
-        case 'call':
-            return expr.args.some(arg => predicate(arg, 'eager'))
-        case 'dynamic_field':
-            return predicate(expr.base, 'eager') || predicate(expr.keyExpr, 'eager')
-        case 'indexed_access':
-            if (predicate(expr.base, 'eager') || expr.indexExprs.some(index => predicate(index, 'eager'))) {
-                return true
-            }
-            return expr.trailingSegments.some(segment => {
-                if (segment.kind === 'dynamic') {
-                    return predicate(segment.keyExpr, 'eager')
-                }
-                if (segment.kind === 'index') {
-                    return segment.indexExprs.some(index => predicate(index, 'eager'))
-                }
-                return false
-            })
-        case 'struct_literal':
-            for (const operand of expr.operands) {
-                if (predicate(operand.keyExpr, 'eager')) {
-                    return true
-                }
-                if (operand.valueExpr != null && predicate(operand.valueExpr, 'eager')) {
-                    return true
-                }
-            }
-            return false
-        case 'struct_conversion':
-            return predicate(expr.valueExpr, 'eager')
-        case 'isfield':
-        case 'rmfield':
-            return predicate(expr.base, 'eager') ||
-                (expr.dynamicKey != null && predicate(expr.dynamicKey, 'eager'))
-        case 'fieldnames':
-            return predicate(expr.base, 'eager')
-        case 'setfield':
-        case 'getfield':
-        case 'orderfields':
-            return expr.allArgs.some(arg => predicate(arg, 'eager'))
-        case 'cell_literal':
-            return expr.elements.some(element => predicate(element, 'eager'))
-        case 'anonymous_func':
-            return predicate(expr.bodyExpr, 'deferred')
-        case 'short_circuit': {
-            let evaluation: FieldExprEvaluation = 'eager'
-            for (const operand of expr.operands) {
-                if (predicate(operand, evaluation)) {
-                    return true
-                }
-                if (expr.operator === '&' || expr.operator === '|') {
-                    evaluation = 'eager'
-                } else if (operand.kind === 'literal' && operand.logicalValue != null) {
-                    const evaluateNext = expr.operator === '&&' ? operand.logicalValue : !operand.logicalValue
-                    if (!evaluateNext) {
-                        return false
-                    }
-                } else {
-                    evaluation = 'conditional'
-                }
-            }
-            return false
-        }
-        case 'unary_not':
-            return predicate(expr.operand, 'eager')
-        case 'composite':
-            return expr.subExprs.some(sub => predicate(sub, 'eager'))
-        default:
-            return false
-    }
-}
-
 type SpecializedFieldExpr = Extract<FieldExpr, {
     kind: 'struct_literal' | 'struct_conversion' | 'isfield' | 'fieldnames' | 'rmfield' | 'setfield' | 'getfield' | 'orderfields'
 }>
@@ -476,7 +398,6 @@ export interface ScopeFieldIR {
     readonly hasVarargin: boolean
     readonly hasVarargout: boolean
     readonly persistentVars: ReadonlySet<string>
-    readonly persistentClassifications: ReadonlyMap<string, PersistentVarClassification>
     readonly globalVars: ReadonlySet<string>
     readonly localFunctionNames: ReadonlySet<string>
     readonly nestedFunctionNames: ReadonlySet<string>
@@ -492,6 +413,10 @@ export interface ScopeFieldIR {
     readonly statements: readonly FieldStmt[]
     readonly hasSerialLoop: boolean
     readonly syntaxIssues: readonly FieldSyntaxIssue[]
+}
+
+export interface BoundScopeFieldIR extends ScopeFieldIR {
+    readonly persistentClassifications: ReadonlyMap<string, PersistentVarClassification>
     readonly hasCallerWorkspaceMutation: boolean
     readonly hasBaseWorkspaceMutation: boolean
 }
@@ -3126,42 +3051,22 @@ export interface PersistentGuardBinding {
 
 function exprHasPossibleThrowCall (
     expr: FieldExpr,
-    shadowedBuiltins: ReadonlySet<string>,
-    binding?: PersistentGuardBinding
+    binding: PersistentGuardBinding
 ): boolean {
-    if (expr.kind === 'call') {
-        const isThrow = binding != null
-            ? binding.isAlwaysThrowExpr(expr)
-            : (expr.calleeName === 'error' || expr.calleeName === 'rethrow' || expr.calleeName === 'assert') &&
-                !shadowedBuiltins.has(expr.calleeName)
-        if (isThrow) {
+    if (expr.kind === 'call' || expr.kind === 'var') {
+        if (binding.isAlwaysThrowExpr(expr)) {
             return true
         }
-    } else if (expr.kind === 'var') {
-        return binding?.isAlwaysThrowExpr(expr) === true
     }
     return someFieldExprChild(
         expr,
-        (child, evaluation) => evaluation !== 'deferred' && exprHasPossibleThrowCall(child, shadowedBuiltins, binding)
+        (child, evaluation) => evaluation !== 'deferred' && exprHasPossibleThrowCall(child, binding)
     )
-}
-
-function targetHasPossibleThrowCall (
-    target: AssignLhsTarget,
-    shadowedBuiltins: ReadonlySet<string>,
-    binding?: PersistentGuardBinding
-): boolean {
-    const hasThrow = (expr: FieldExpr): boolean => exprHasPossibleThrowCall(expr, shadowedBuiltins, binding)
-    if (target.kind === 'dynamic_field') {
-        return (target.trailingExprs ?? []).some(hasThrow) || hasThrow(target.keyExpr)
-    }
-    return target.kind === 'indexed' && target.indexExprs.some(hasThrow)
 }
 
 function hasPossibleEarlyExitInBlock (
     stmts: readonly FieldStmt[],
-    shadowedBuiltins: ReadonlySet<string>,
-    binding?: PersistentGuardBinding
+    binding: PersistentGuardBinding
 ): boolean {
     for (const s of stmts) {
         if (s.kind === 'return' || s.kind === 'break' || s.kind === 'continue' || s.kind === 'syntax_error') {
@@ -3170,18 +3075,18 @@ function hasPossibleEarlyExitInBlock (
         if (s.kind === 'branch' || s.kind === 'loop' || s.kind === 'try_catch') {
             return true
         }
-        if (s.kind === 'expr' && exprHasPossibleThrowCall(s.expr, shadowedBuiltins, binding)) {
+        if (s.kind === 'expr' && exprHasPossibleThrowCall(s.expr, binding)) {
             return true
         }
         if (s.kind === 'assign' && (
-            targetHasPossibleThrowCall(s.lhs, shadowedBuiltins, binding) ||
-            exprHasPossibleThrowCall(s.rhs, shadowedBuiltins, binding)
+            someAssignmentTargetExpr(s.lhs, expr => exprHasPossibleThrowCall(expr, binding)) ||
+            exprHasPossibleThrowCall(s.rhs, binding)
         )) {
             return true
         }
         if (s.kind === 'multi_assign' && (
-            s.targets.some(target => targetHasPossibleThrowCall(target, shadowedBuiltins, binding)) ||
-            exprHasPossibleThrowCall(s.rhs, shadowedBuiltins, binding)
+            s.targets.some(target => someAssignmentTargetExpr(target, expr => exprHasPossibleThrowCall(expr, binding))) ||
+            exprHasPossibleThrowCall(s.rhs, binding)
         )) {
             return true
         }
@@ -3190,16 +3095,10 @@ function hasPossibleEarlyExitInBlock (
 }
 
 function collectReferencedVarsInTarget (lhs: AssignLhsTarget, empty: ReadonlySet<string>, out: Set<string>): void {
-    if (lhs.kind === 'dynamic_field') {
-        collectReferencedVarsInExpr(lhs.keyExpr, empty, out)
-        for (const te of lhs.trailingExprs ?? []) {
-            collectReferencedVarsInExpr(te, empty, out)
-        }
-    } else if (lhs.kind === 'indexed') {
-        for (const ie of lhs.indexExprs) {
-            collectReferencedVarsInExpr(ie, empty, out)
-        }
-    }
+    someAssignmentTargetExpr(lhs, expr => {
+        collectReferencedVarsInExpr(expr, empty, out)
+        return false
+    })
 }
 
 function collectReferencedVarsInStmts (stmts: readonly FieldStmt[], out: Set<string>): void {
@@ -3245,9 +3144,8 @@ function collectReferencedVarsInStmts (stmts: readonly FieldStmt[], out: Set<str
 function classifyPersistentVars (
     persistentVars: ReadonlySet<string>,
     stmts: readonly FieldStmt[],
-    shadowedBuiltins: ReadonlySet<string>,
     inputParamNames: ReadonlySet<string>,
-    binding?: PersistentGuardBinding
+    binding: PersistentGuardBinding
 ): Map<string, PersistentVarClassification> {
     const result = new Map<string, PersistentVarClassification>()
     if (persistentVars.size === 0) {
@@ -3268,12 +3166,13 @@ function classifyPersistentVars (
             stmt.branches.length === 1 &&
             !stmt.hasElseOrOtherwise &&
             stmt.branches[0].isEmptyPersistentGuard != null &&
-            (binding == null || (stmt.branches[0].condExpr != null && binding.isEmptyGuard(stmt.branches[0].condExpr)))
+            stmt.branches[0].condExpr != null &&
+            binding.isEmptyGuard(stmt.branches[0].condExpr)
         ) {
             const guardVar = stmt.branches[0].isEmptyPersistentGuard
             guardBlockCount.set(guardVar, (guardBlockCount.get(guardVar) ?? 0) + 1)
             const body = stmt.branches[0].body
-            const unsafeInitOrder = hasPossibleEarlyExitInBlock(body, shadowedBuiltins, binding)
+            const unsafeInitOrder = hasPossibleEarlyExitInBlock(body, binding)
             const bodyRefVars = new Set<string>()
             collectReferencedVarsInStmts(body, bodyRefVars)
             for (const rv of bodyRefVars) {
@@ -3341,7 +3240,7 @@ export function classifyBoundPersistentVars (
     if (scope.hasVarargin) {
         inputParamNames.add('varargin')
     }
-    return classifyPersistentVars(scope.persistentVars, scope.statements, scope.shadowedBuiltins, inputParamNames, binding)
+    return classifyPersistentVars(scope.persistentVars, scope.statements, inputParamNames, binding)
 }
 
 type RawKeyTarget = { readonly root: string, readonly prefix: readonly string[] } | 'ambiguous'
@@ -4701,16 +4600,6 @@ export function extractFileFieldPathIR (
     const allSyntaxIssues: FieldSyntaxIssue[] = []
 
     for (const p of parsedByScopeKey.values()) {
-        const inputParamNames = new Set<string>(p.entry.inputParams.filter((n): n is string => n != null))
-        if (p.entry.hasVarargin) {
-            inputParamNames.add('varargin')
-        }
-        const persistentClassifications = classifyPersistentVars(
-            p.persistentVars,
-            p.statements,
-            p.shadowedBuiltins,
-            inputParamNames
-        )
         const parameterAnalysis = analyzeScopeParameters({
             inputParams: p.entry.inputParams,
             outputParams: p.entry.outputParams,
@@ -4721,20 +4610,6 @@ export function extractFileFieldPathIR (
             persistentVars: p.persistentVars,
             globalVars: p.globalVars
         }, p.statements)
-
-        // Route Pass 5 workspace effects per scope; attempt-local binding retains only indirect evidence.
-        let hasCallerWorkspaceMutation = false
-        let hasBaseWorkspaceMutation = false
-        for (const ev of dynamicDispatch.evalCalls) {
-            if (ev.scopeKey !== p.entry.scopeKey || (ev.kind !== 'evalin' && ev.kind !== 'assignin')) {
-                continue
-            }
-            if (ev.targetsCallerOrDynamicWorkspace) {
-                hasCallerWorkspaceMutation = true
-            } else {
-                hasBaseWorkspaceMutation = true
-            }
-        }
 
         allSyntaxIssues.push(...p.syntaxIssues)
 
@@ -4761,7 +4636,6 @@ export function extractFileFieldPathIR (
             hasVarargin: p.entry.hasVarargin,
             hasVarargout: p.entry.hasVarargout,
             persistentVars: p.persistentVars,
-            persistentClassifications,
             globalVars: p.globalVars,
             localFunctionNames: localFnNames,
             nestedFunctionNames: p.nestedFnNames,
@@ -4773,9 +4647,7 @@ export function extractFileFieldPathIR (
             ...parameterAnalysis,
             nonStructDeclRanges: p.nonStructDeclRanges,
             statements: p.statements,
-            syntaxIssues: p.syntaxIssues,
-            hasCallerWorkspaceMutation,
-            hasBaseWorkspaceMutation
+            syntaxIssues: p.syntaxIssues
         }
 
         scopes.push(scopeIR)

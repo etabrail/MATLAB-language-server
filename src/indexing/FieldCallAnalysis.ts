@@ -4,16 +4,18 @@ import PathResolver from '../providers/navigation/PathResolver'
 import { FieldCallSelection } from './FieldCallSelection'
 import {
     AssignLhsTarget,
+    BoundScopeFieldIR,
     classifyBoundPersistentVars,
     FieldExpr,
     FieldStmt,
     FileFieldPathIR,
     parseStaticRowStringArrayLiterals,
-    ScopeFieldIR,
-    someFieldExprChild
+    ScopeFieldIR
 } from './FieldPathExtractor'
+import { analyzeOrderedBranches, someAssignmentTargetExpr, someFieldExprChild } from './FieldControlFlow'
 
 export type FieldCallTarget = ScopeFieldIR | 'external' | 'ambiguous' | 'unavailable'
+export type BoundFieldCallTarget = BoundScopeFieldIR | 'external' | 'ambiguous' | 'unavailable'
 
 export interface FieldCallAnalysisDependencies {
     readonly pathResolver: Pick<PathResolver, 'resolvePathDetailed'>
@@ -29,6 +31,7 @@ interface BlockThrowOutcome {
 /** Resolved calls and definite-throw facts owned by one field-analysis attempt. */
 export class FieldCallAnalysis {
     private selectedScopes: ReadonlyMap<string, ScopeFieldIR> = new Map()
+    private boundScopesByKey: ReadonlyMap<string, BoundScopeFieldIR> = new Map()
     private readonly resolvedCalls = new Map<string, FieldCallTarget>()
     private readonly shadowedWorkspaceBuiltins = new Set<string>()
     private readonly alwaysThrowsScopes = new Set<string>()
@@ -51,16 +54,15 @@ export class FieldCallAnalysis {
         await analysis.resolveCalls(scopes)
         analysis.selectedScopes = new FieldCallSelection(analysis).selectScopes(scopes)
         analysis.computeAlwaysThrows(analysis.selectedScopes)
-        analysis.selectedScopes = analysis.classifyPersistentScopes(analysis.selectedScopes)
-        analysis.selectedScopes = analysis.retainIndirectWorkspaceMutations(analysis.selectedScopes)
+        analysis.boundScopesByKey = analysis.bindScopes(analysis.selectedScopes)
         return analysis
     }
 
-    get boundScopes (): ReadonlyMap<string, ScopeFieldIR> {
-        return this.selectedScopes
+    get boundScopes (): ReadonlyMap<string, BoundScopeFieldIR> {
+        return this.boundScopesByKey
     }
 
-    private retainIndirectWorkspaceMutations (scopes: ReadonlyMap<string, ScopeFieldIR>): ReadonlyMap<string, ScopeFieldIR> {
+    private bindScopes (scopes: ReadonlyMap<string, ScopeFieldIR>): ReadonlyMap<string, BoundScopeFieldIR> {
         const callerMutationScopes = new Set<string>()
         const baseMutationScopes = new Set<string>()
         for (const fileIR of this.fileIRs.values()) {
@@ -73,34 +75,22 @@ export class FieldCallAnalysis {
             }
         }
 
-        const rebound = new Map<string, ScopeFieldIR>()
+        const bound = new Map<string, BoundScopeFieldIR>()
         for (const scope of scopes.values()) {
-            const hasCallerWorkspaceMutation = callerMutationScopes.has(scope.scopeKey)
-            const hasBaseWorkspaceMutation = baseMutationScopes.has(scope.scopeKey)
-            rebound.set(
-                scope.scopeKey,
-                hasCallerWorkspaceMutation === scope.hasCallerWorkspaceMutation && hasBaseWorkspaceMutation === scope.hasBaseWorkspaceMutation
-                    ? scope
-                    : { ...scope, hasCallerWorkspaceMutation, hasBaseWorkspaceMutation }
-            )
-        }
-        return rebound
-    }
-
-    private classifyPersistentScopes (scopes: ReadonlyMap<string, ScopeFieldIR>): ReadonlyMap<string, ScopeFieldIR> {
-        const classified = new Map<string, ScopeFieldIR>()
-        for (const scope of scopes.values()) {
-            if (scope.persistentVars.size === 0) {
-                classified.set(scope.scopeKey, scope)
-                continue
-            }
-            const persistentClassifications = classifyBoundPersistentVars(scope, {
-                isAlwaysThrowExpr: expr => this.isPersistentGuardExitExpr(scope, expr),
-                isEmptyGuard: expr => expr.kind === 'call' && expr.calleeName === 'isempty' && !this.isBuiltinShadowedInWorkspace(scope, 'isempty')
+            const persistentClassifications = scope.persistentVars.size === 0
+                ? new Map()
+                : classifyBoundPersistentVars(scope, {
+                    isAlwaysThrowExpr: expr => this.isPersistentGuardExitExpr(scope, expr),
+                    isEmptyGuard: expr => expr.kind === 'call' && expr.calleeName === 'isempty' && !this.isBuiltinShadowedInWorkspace(scope, 'isempty')
+                })
+            bound.set(scope.scopeKey, {
+                ...scope,
+                persistentClassifications,
+                hasCallerWorkspaceMutation: callerMutationScopes.has(scope.scopeKey),
+                hasBaseWorkspaceMutation: baseMutationScopes.has(scope.scopeKey)
             })
-            classified.set(scope.scopeKey, { ...scope, persistentClassifications })
         }
-        return classified
+        return bound
     }
 
     private isPersistentGuardExitExpr (scope: ScopeFieldIR, expr: FieldExpr): boolean {
@@ -125,21 +115,20 @@ export class FieldCallAnalysis {
         return false
     }
 
-    bindFile (fileIR: FileFieldPathIR): FileFieldPathIR {
-        const scopes = fileIR.scopes.map(scope => this.selectedScopes.get(scope.scopeKey) ?? scope)
-        return {
-            ...fileIR,
-            scopes,
-            scopesByKey: new Map(scopes.map(scope => [scope.scopeKey, scope]))
-        }
-    }
-
     get (callerScope: ScopeFieldIR, calleeName: string): FieldCallTarget | undefined {
         const target = this.resolvedCalls.get(FieldCallAnalysis.key(callerScope, calleeName))
         if (target == null || target === 'external' || target === 'ambiguous' || target === 'unavailable') {
             return target
         }
-        return this.selectedScopes.get(target.scopeKey) ?? target
+        return this.selectedScopes.get(target.scopeKey)
+    }
+
+    getBound (callerScope: ScopeFieldIR, calleeName: string): BoundFieldCallTarget | undefined {
+        const target = this.resolvedCalls.get(FieldCallAnalysis.key(callerScope, calleeName))
+        if (target == null || target === 'external' || target === 'ambiguous' || target === 'unavailable') {
+            return target
+        }
+        return this.boundScopesByKey.get(target.scopeKey)
     }
 
     isBuiltinShadowedInWorkspace (sc: ScopeFieldIR, builtinName: string): boolean {
@@ -185,11 +174,7 @@ export class FieldCallAnalysis {
     }
 
     private isMandatoryAlwaysThrowTarget (sc: ScopeFieldIR, target: AssignLhsTarget): boolean {
-        const isThrow = (expr: FieldExpr): boolean => this.isMandatoryAlwaysThrowExpr(sc, expr)
-        if (target.kind === 'dynamic_field') {
-            return (target.trailingExprs ?? []).some(isThrow) || isThrow(target.keyExpr)
-        }
-        return target.kind === 'indexed' && target.indexExprs.some(isThrow)
+        return someAssignmentTargetExpr(target, expr => this.isMandatoryAlwaysThrowExpr(sc, expr))
     }
 
     private isResolvedAlwaysThrow (resolved: FieldCallTarget | undefined): boolean {
@@ -408,16 +393,10 @@ export class FieldCallAnalysis {
     }
 
     private collectCallsInTarget (lhs: AssignLhsTarget, localVars: ReadonlySet<string>, out: Set<string>): void {
-        if (lhs.kind === 'dynamic_field') {
-            this.collectCallsInExpr(lhs.keyExpr, localVars, out)
-            for (const te of lhs.trailingExprs ?? []) {
-                this.collectCallsInExpr(te, localVars, out)
-            }
-        } else if (lhs.kind === 'indexed') {
-            for (const idx of lhs.indexExprs) {
-                this.collectCallsInExpr(idx, localVars, out)
-            }
-        }
+        someAssignmentTargetExpr(lhs, expr => {
+            this.collectCallsInExpr(expr, localVars, out)
+            return false
+        })
     }
 
     private collectCallsInStmts (stmts: readonly FieldStmt[], localVars: ReadonlySet<string>, out: Set<string>): void {
@@ -564,21 +543,21 @@ export class FieldCallAnalysis {
                         mayBreakOrContinue: sawMayBreakOrContinue
                     }
                 }
-                const bOutcomes: BlockThrowOutcome[] = []
-                let conditionThrows = false
-                for (const branch of stmt.branches) {
-                    if (branch.condExpr != null && this.isMandatoryAlwaysThrowExpr(sc, branch.condExpr)) {
-                        conditionThrows = true
-                        break
-                    }
-                    bOutcomes.push(this.analyzeBlockThrowOutcome(sc, branch.body))
-                }
-                const branchAlwaysThrows =
-                    (stmt.hasElseOrOtherwise || conditionThrows) &&
-                    (conditionThrows || bOutcomes.length > 0) &&
-                    bOutcomes.every(o => o.alwaysThrows)
-                const branchMayReturn = bOutcomes.some(o => o.mayReturn)
-                const branchMayBreakOrContinue = bOutcomes.some(o => o.mayBreakOrContinue)
+                const branch = analyzeOrderedBranches(
+                    stmt,
+                    () => undefined,
+                    condition => this.isMandatoryAlwaysThrowExpr(sc, condition),
+                    body => this.analyzeBlockThrowOutcome(sc, body),
+                    outcome => ({
+                        canFallThrough: !outcome.alwaysThrows,
+                        allPathsThrow: outcome.alwaysThrows,
+                        hasNormalReturn: outcome.mayReturn,
+                        hasBreakOrContinue: outcome.mayBreakOrContinue
+                    })
+                )
+                const branchAlwaysThrows = branch.exit.allPathsThrow
+                const branchMayReturn = branch.exit.hasNormalReturn
+                const branchMayBreakOrContinue = branch.exit.hasBreakOrContinue
                 if (branchAlwaysThrows) {
                     return {
                         alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue,
