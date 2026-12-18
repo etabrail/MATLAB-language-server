@@ -2457,6 +2457,8 @@ async function buildWorkspaceFieldGraph (
 
         const isRecordable = recordSites
         const versionSetSigMemo = new Map<string, string>()
+        const envVarSigNodeMemo = new Map<string, string>()
+        const truncatedEnvVarSigKeys = new Set<string>()
         // Pre-compute symbolic output summaries in the current iterGraph on demand (memoized per scopeKey)
         const currentIterSummaries = new Map<string, { readonly outputs: VersionSet[], readonly callerEvalMutated: boolean, readonly baseEvalMutated: boolean }>()
 
@@ -4659,21 +4661,23 @@ async function buildWorkspaceFieldGraph (
                 if (vs == null || vs.size === 0) {
                     return { sig: '', truncated: false }
                 }
-                let truncated = false
-                const nodeMemo = new Map<string, string>()
+                let truncationCount = 0
                 const walkSig = (s: VersionSet, d: number): string => {
                     if (s.size === 0) {
                         return ''
                     }
                     if (d > 5) {
-                        truncated = true
+                        truncationCount += 1
                         return '#TRUNC'
                     }
                     const parts: string[] = []
                     for (const id of s) {
                         const mKey = `${id}|${d}`
-                        const cached = nodeMemo.get(mKey)
+                        const cached = envVarSigNodeMemo.get(mKey)
                         if (cached != null) {
+                            if (truncatedEnvVarSigKeys.has(mKey)) {
+                                truncationCount += 1
+                            }
                             if (cached.length > 0) {
                                 parts.push(cached)
                             }
@@ -4683,7 +4687,8 @@ async function buildWorkspaceFieldGraph (
                         if (n == null) {
                             continue
                         }
-                        nodeMemo.set(mKey, '')
+                        envVarSigNodeMemo.set(mKey, '')
+                        const truncationBefore = truncationCount
                         let sig = ''
                         switch (n.kind) {
                             case 'struct_literal':
@@ -4733,14 +4738,17 @@ async function buildWorkspaceFieldGraph (
                                 sig = `u:${n.originClass}`
                                 break
                         }
-                        nodeMemo.set(mKey, sig)
+                        envVarSigNodeMemo.set(mKey, sig)
+                        if (truncationCount > truncationBefore) {
+                            truncatedEnvVarSigKeys.add(mKey)
+                        }
                         if (sig.length > 0) {
                             parts.push(sig)
                         }
                     }
                     return Array.from(new Set(parts)).sort().join(';')
                 }
-                return { sig: walkSig(vs, 0), truncated }
+                return { sig: walkSig(vs, 0), truncated: truncationCount > 0 }
             }
 
             const execStmts = (
