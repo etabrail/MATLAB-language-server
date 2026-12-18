@@ -38,6 +38,7 @@ import {
     SourceIndex
 } from './MatlabSourceRecovery'
 import { isStaticMethodTarget, resolveTargetDescriptor } from './CrossFileReferenceEngine'
+import { keyReference } from './ReferenceOccurrences'
 import {
     classifyClassFolderRelation,
     collectEligibleWorkspaceKeys,
@@ -288,13 +289,10 @@ function declarationSites (
     const seen = new Set<string>()
     const unique: Array<{ key: string, location: Location }> = []
     for (const loc of locations) {
-        const uri = toCanonicalFileUri(loc.uri)
-        const key = canonicalFileKey(uri)
-        const { start, end } = loc.range
-        const identity = JSON.stringify([key, start.line, start.character, end.line, end.character])
-        if (seen.has(identity)) continue
-        seen.add(identity)
-        unique.push({ key, location: Location.create(uri, loc.range) })
+        const reference = keyReference(loc)
+        if (seen.has(reference.key)) continue
+        seen.add(reference.key)
+        unique.push({ key: reference.fileKey, location: reference.location })
     }
 
     unique.sort((a, b) => {

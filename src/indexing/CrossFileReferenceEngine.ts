@@ -753,11 +753,13 @@ function mergeUniqueLocations (
     }
     const merged: Location[] = []
     const seen = new Set<string>()
-    for (const loc of [...base, ...extra]) {
-        const key = `${canonicalFileKey(loc.uri)}:${loc.range.start.line}:${loc.range.start.character}-${loc.range.end.line}:${loc.range.end.character}`
-        if (!seen.has(key)) {
-            seen.add(key)
-            merged.push(loc)
+    for (const locations of [base, extra]) {
+        for (const loc of locations) {
+            const key = referenceLocationKey(loc)
+            if (!seen.has(key)) {
+                seen.add(key)
+                merged.push(loc)
+            }
         }
     }
     return merged
