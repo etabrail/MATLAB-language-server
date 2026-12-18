@@ -14,7 +14,7 @@ import {
     WorkspaceEdit
 } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import FileInfoIndex from '../indexing/FileInfoIndex'
+import FileInfoIndex, { FileIndexEntriesByFolder, FileIndexEntry } from '../indexing/FileInfoIndex'
 import DocumentIndexer from '../indexing/DocumentIndexer'
 import WorkspaceIndexer from '../indexing/WorkspaceIndexer'
 import Indexer, { computeRawByteSha256 } from '../indexing/Indexer'
@@ -31,6 +31,7 @@ import {
     isPathWithinFolder,
     normalizeFileSystemPath,
     normalizeMatlabSourceText,
+    PreparedCanonicalFolderKey,
     prepareCanonicalFolderKey,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
@@ -1117,10 +1118,22 @@ export default class MutationPlanManager {
                 ignoredPathsBaseUri: config.ignoredPathsBaseUri,
                 workspaceFolderUris: workspaceRoots
             })
+            const terminalFolderKeys = changedUris.map(uri => prepareCanonicalFolderKey(uri))
+            let terminalEntriesRevision = -1
+            let terminalDescendants: FileIndexEntriesByFolder = new Map()
+            const getTerminalDescendants = (folder: PreparedCanonicalFolderKey): ReadonlyArray<Readonly<FileIndexEntry>> => {
+                const revision = this.deps.fileInfoIndex.getContentRevision()
+                if (revision !== terminalEntriesRevision) {
+                    terminalDescendants = this.deps.fileInfoIndex.getEntriesWithinFolders(terminalFolderKeys, false)
+                    terminalEntriesRevision = revision
+                }
+                return terminalDescendants.get(folder) ?? []
+            }
 
-            for (const uri of changedUris) {
+            for (let changedIndex = 0; changedIndex < changedUris.length; changedIndex++) {
+                const uri = changedUris[changedIndex]
                 const key = canonicalFileKey(uri)
-                const canonicalFolderKey = prepareCanonicalFolderKey(uri)
+                const canonicalFolderKey = terminalFolderKeys[changedIndex]
                 const fsPath = tryGetNormalizedFsPath(uri)
                 if (fsPath == null) {
                     failedUris.push(uri)
@@ -1151,7 +1164,7 @@ export default class MutationPlanManager {
                 if (stat == null) {
                     // Deleted file or directory: must be absent from index and eligible set (including descendants)
                     const residualEntry = this.deps.fileInfoIndex.getEntryByCanonicalKey(key)
-                    const hasResidualDescendant = this.deps.fileInfoIndex.hasEntriesWithinFolder(canonicalFolderKey, false)
+                    const hasResidualDescendant = getTerminalDescendants(canonicalFolderKey).length > 0
                     if (residualEntry != null || wsState.eligibleFileKeys.has(key) || hasResidualDescendant) {
                         failedUris.push(uri)
                     }
@@ -1212,7 +1225,7 @@ export default class MutationPlanManager {
                     }
                     if (dirConverged) {
                         // Verify ZERO stale tracked closed descendants remain under this directory
-                        for (const tracked of this.deps.fileInfoIndex.getEntriesWithinFolder(canonicalFolderKey, false)) {
+                        for (const tracked of getTerminalDescendants(canonicalFolderKey)) {
                             if (
                                 tracked.lifecycleState === 'closed' &&
                                 !discoveredKeys.has(tracked.canonicalKey)
@@ -1235,7 +1248,7 @@ export default class MutationPlanManager {
                     failedUris.push(uri)
                     continue
                 }
-                const hasResidualDescendant = this.deps.fileInfoIndex.hasEntriesWithinFolder(canonicalFolderKey, false)
+                const hasResidualDescendant = getTerminalDescendants(canonicalFolderKey).length > 0
                 if (hasResidualDescendant) {
                     failedUris.push(uri)
                     continue

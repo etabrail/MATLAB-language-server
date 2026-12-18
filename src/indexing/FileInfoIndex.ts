@@ -205,6 +205,8 @@ export interface ClearFolderOptions {
     preserveOpen?: boolean
 }
 
+export type FileIndexEntriesByFolder = ReadonlyMap<PreparedCanonicalFolderKey, ReadonlyArray<Readonly<FileIndexEntry>>>
+
 function matchesCanonicalFolder (
     entry: Readonly<FileIndexEntry>,
     folder: PreparedCanonicalFolderKey,
@@ -836,6 +838,54 @@ class FileInfoIndex {
             }
         }
         return false
+    }
+
+    /** Matches every requested folder in one index walk, preserving per-folder index order. */
+    getEntriesWithinFolders (
+        folders: readonly PreparedCanonicalFolderKey[],
+        includeExact = true
+    ): FileIndexEntriesByFolder {
+        const results = new Map<PreparedCanonicalFolderKey, Array<Readonly<FileIndexEntry>>>()
+        const exactFolders = new Map<string, PreparedCanonicalFolderKey[]>()
+        const prefixFolders = new Map<string, PreparedCanonicalFolderKey[]>()
+        const addFolder = (map: Map<string, PreparedCanonicalFolderKey[]>, key: string, folder: PreparedCanonicalFolderKey): void => {
+            const matches = map.get(key)
+            if (matches == null) {
+                map.set(key, [folder])
+            } else {
+                matches.push(folder)
+            }
+        }
+        for (const folder of folders) {
+            results.set(folder, [])
+            if (folder.descendantPrefix == null) {
+                continue
+            }
+            if (includeExact) {
+                addFolder(exactFolders, folder.folderKey, folder)
+            }
+            addFolder(prefixFolders, folder.descendantPrefix, folder)
+        }
+
+        const sep = process.platform === 'win32' ? '\\' : '/'
+        for (const entry of this.entriesByKey.values()) {
+            if (includeExact) {
+                for (const folder of exactFolders.get(entry.canonicalKey) ?? []) {
+                    if (classifyCanonicalFileKey(entry.canonicalKey, folder) === 'exact') {
+                        results.get(folder)?.push(entry)
+                    }
+                }
+            }
+            for (let index = entry.canonicalKey.lastIndexOf(sep); index >= 0; index = entry.canonicalKey.lastIndexOf(sep, index - 1)) {
+                const prefix = entry.canonicalKey.slice(0, index + 1)
+                for (const folder of prefixFolders.get(prefix) ?? []) {
+                    if (classifyCanonicalFileKey(entry.canonicalKey, folder) === 'descendant') {
+                        results.get(folder)?.push(entry)
+                    }
+                }
+            }
+        }
+        return results
     }
 
     getCurrentGeneration (uri: string): number | undefined {

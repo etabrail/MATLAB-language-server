@@ -8,6 +8,7 @@ import FileInfoIndex, {
 } from '../../src/indexing/FileInfoIndex'
 
 import { Range } from 'vscode-languageserver'
+import { canonicalFileKey, prepareCanonicalFolderKey } from '../../src/utils/CanonicalUriUtils'
 
 describe('FileInfoIndex', () => {
     let fileInfoIndex: FileInfoIndex
@@ -958,6 +959,30 @@ describe('FileInfoIndex', () => {
             fileInfoIndex.parseAndStoreCodeInfo(loseClassdef, createAtClassdefRaw('LoseScope', 'h2', loseDir))
             assert.ok(fileInfoIndex.getClassInfo(loseClassdef) != null)
             assert.strictEqual(fileInfoIndex.hasCodeInfo(h2), true)
+        })
+
+        it('matches multiple folders in one index walk with exact, strict-descendant, and sibling boundaries', () => {
+            const solo = 'file:///C:/repo/%40Solo/Solo.m'
+            const nested = 'file:///C:/repo/%40Solo/nested/helper.m'
+            const sibling = 'file:///C:/repo/%40Solo2/Solo2.m'
+            fileInfoIndex.parseAndStoreCodeInfo(sibling, createSimpleFunctionRaw('Solo2'))
+            fileInfoIndex.parseAndStoreCodeInfo(nested, createSimpleFunctionRaw('helper'))
+            fileInfoIndex.parseAndStoreCodeInfo(solo, createSimpleFunctionRaw('Solo'))
+            fileInfoIndex.parseAndStoreCodeInfo('untitled:Untitled-1', createSimpleFunctionRaw('untitled'))
+
+            const soloFolder = prepareCanonicalFolderKey('file:///C:/repo/%40Solo')
+            const nestedFolder = prepareCanonicalFolderKey('file:///C:/repo/%40Solo/nested')
+            const siblingFolder = prepareCanonicalFolderKey('file:///C:/repo/%40Solo2')
+            const descendants = fileInfoIndex.getEntriesWithinFolders([soloFolder, nestedFolder, siblingFolder], false)
+            const keys = (folder: typeof soloFolder): string[] =>
+                (descendants.get(folder) ?? []).map(entry => entry.canonicalKey)
+            assert.deepStrictEqual(keys(soloFolder), [canonicalFileKey(nested), canonicalFileKey(solo)])
+            assert.deepStrictEqual(keys(nestedFolder), [canonicalFileKey(nested)])
+            assert.deepStrictEqual(keys(siblingFolder), [canonicalFileKey(sibling)])
+
+            const soloFile = prepareCanonicalFolderKey(solo)
+            const withExact = fileInfoIndex.getEntriesWithinFolders([soloFile], true)
+            assert.deepStrictEqual((withExact.get(soloFile) ?? []).map(entry => entry.canonicalKey), [canonicalFileKey(solo)])
         })
 
         it('evicts stale CodeInfo on markFileFailed and markFileSkipped and enforces path boundaries on clearFolder', () => {
