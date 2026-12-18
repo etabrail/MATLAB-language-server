@@ -4500,18 +4500,27 @@ export function extractFileFieldPathIR (
         })
     }
 
-    // Fixed-point alwaysThrows detection so arbitrary-depth local helper chains propagate across sibling scopes
+    // Persistent guards need local helper throw facts; files without persistent variables do not.
+    let needsLocalThrowAnalysis = false
+    for (const p of parsedByScopeKey.values()) {
+        if (p.persistentVars.size > 0) {
+            needsLocalThrowAnalysis = true
+            break
+        }
+    }
     const alwaysThrowsLocalNames = new Set<string>()
-    let alwaysThrowsChanged = true
-    while (alwaysThrowsChanged) {
-        alwaysThrowsChanged = false
-        for (const p of parsedByScopeKey.values()) {
-            if (p.entry.isScriptGlobal || alwaysThrowsLocalNames.has(p.entry.shortName)) {
-                continue
-            }
-            if (stmtBlockAlwaysThrows(p.statements, p.shadowedBuiltins, alwaysThrowsLocalNames, p.localVarNames)) {
-                alwaysThrowsLocalNames.add(p.entry.shortName)
-                alwaysThrowsChanged = true
+    if (needsLocalThrowAnalysis) {
+        let alwaysThrowsChanged = true
+        while (alwaysThrowsChanged) {
+            alwaysThrowsChanged = false
+            for (const p of parsedByScopeKey.values()) {
+                if (p.entry.isScriptGlobal || alwaysThrowsLocalNames.has(p.entry.shortName)) {
+                    continue
+                }
+                if (stmtBlockAlwaysThrows(p.statements, p.shadowedBuiltins, alwaysThrowsLocalNames, p.localVarNames)) {
+                    alwaysThrowsLocalNames.add(p.entry.shortName)
+                    alwaysThrowsChanged = true
+                }
             }
         }
     }
