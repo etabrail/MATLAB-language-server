@@ -9,8 +9,9 @@ import type {
     FieldPathUsageAnalysis,
     FieldSourceCounts,
     SelectedField,
+    StructFieldConsumption,
+    StructFieldPresence,
     StructShapeAnalysis,
-    StructShapeFieldNode,
     StructShapeSites,
     UnsupportedFieldAnalysis
 } from '../../indexing/FieldPathEngine'
@@ -47,7 +48,25 @@ interface EncodedUsages extends FieldResponse<UsageDimension> {
     readonly existenceChecks: readonly FieldUsageSite[]
 }
 
-type EncodedFields<TSites> = Readonly<Record<string, StructShapeFieldNode<TSites, SourceReference<FieldSourceCounts>>>>
+interface EncodedSourceCounts {
+    readonly sourceId: number
+    readonly producers?: number
+    readonly readers?: number
+    readonly existenceChecks?: number
+}
+
+type EncodedShapeNode<TSites> = TSites & {
+    readonly produced?: StructFieldPresence
+    readonly consumed?: StructFieldConsumption
+    readonly hasExistenceCheck?: boolean
+    readonly status?: 'partial'
+    readonly truncatedByDepth?: boolean
+    readonly omittedBySource?: readonly EncodedSourceCounts[]
+    readonly children?: Readonly<Record<string, EncodedShapeNode<TSites>>>
+}
+
+type EncodedFields<TSites> = Readonly<Record<string, EncodedShapeNode<TSites>>>
+type SampledShapeSites = { readonly [K in keyof StructShapeSites<FieldSite>]?: StructShapeSites<FieldSite>[K] }
 type NoSamples = { readonly [K in keyof StructShapeSites<never>]?: never }
 
 interface ShapeResponse extends FieldResponse<ShapeDimension> {
@@ -57,7 +76,7 @@ interface ShapeResponse extends FieldResponse<ShapeDimension> {
 
 type EncodedShape = ShapeResponse & (
     | { readonly fields: EncodedFields<NoSamples> }
-    | { readonly fields: EncodedFields<StructShapeSites<FieldSite>>, readonly siteContexts: readonly FieldSiteContext[] }
+    | { readonly fields: EncodedFields<SampledShapeSites>, readonly siteContexts: readonly FieldSiteContext[] }
 )
 
 export type FieldPathUsagesWithStatusResult = EncodedUsages | UnsupportedFieldAnalysis
@@ -100,9 +119,9 @@ export class FieldAnalysisResponseEncoder<D> {
             truncatedByDepth,
             siteContexts: encoder.siteContexts,
             fields: encoder.fields(fields, sites => ({
-                producers: sites.producers.map(item => encoder.site(item)),
-                readers: sites.readers.map(item => encoder.site(item)),
-                existenceChecks: sites.existenceChecks.map(item => encoder.site(item))
+                ...(sites.producers.length > 0 ? { producers: sites.producers.map(item => encoder.site(item)) } : {}),
+                ...(sites.readers.length > 0 ? { readers: sites.readers.map(item => encoder.site(item)) } : {}),
+                ...(sites.existenceChecks.length > 0 ? { existenceChecks: sites.existenceChecks.map(item => encoder.site(item)) } : {})
             }))
         })
     }
@@ -153,17 +172,44 @@ export class FieldAnalysisResponseEncoder<D> {
         return { ...this.site(item), matchRole, ...(originLabel != null ? { originLabel } : {}) }
     }
 
+    private omittedCounts (row: FieldSourceCounts): EncodedSourceCounts {
+        return {
+            sourceId: this.sourceId(row.uri),
+            ...(row.producers > 0 ? { producers: row.producers } : {}),
+            ...(row.readers > 0 ? { readers: row.readers } : {}),
+            ...(row.existenceChecks > 0 ? { existenceChecks: row.existenceChecks } : {})
+        }
+    }
+
     private fields<TSites> (
         fields: StructShapeAnalysis['fields'],
         encodeSites: (sites: StructShapeSites<FieldOccurrence>) => TSites
     ): EncodedFields<TSites> {
         return Object.fromEntries(Object.entries(fields).map(([key, field]) => {
-            const { omittedBySource, producers, readers, existenceChecks, children, ...metadata } = field
+            const {
+                produced,
+                consumed,
+                hasExistenceCheck,
+                status,
+                truncatedByDepth,
+                omittedBySource,
+                producers,
+                readers,
+                existenceChecks,
+                children
+            } = field
+            const encodedSites = encodeSites({ producers, readers, existenceChecks })
+            const encodedOmissions = omittedBySource?.map(row => this.omittedCounts(row))
+            const encodedChildren = Object.keys(children).length > 0 ? this.fields(children, encodeSites) : undefined
             return [key, {
-                ...metadata,
-                ...encodeSites({ producers, readers, existenceChecks }),
-                ...(omittedBySource != null ? { omittedBySource: omittedBySource.map(row => this.locate(row)) } : {}),
-                children: this.fields(children, encodeSites)
+                ...(produced !== 'never' ? { produced } : {}),
+                ...(consumed !== 'never' ? { consumed } : {}),
+                ...(hasExistenceCheck ? { hasExistenceCheck: true } : {}),
+                ...(status !== 'complete' ? { status } : {}),
+                ...(truncatedByDepth === true ? { truncatedByDepth: true } : {}),
+                ...encodedSites,
+                ...(encodedOmissions != null ? { omittedBySource: encodedOmissions } : {}),
+                ...(encodedChildren != null ? { children: encodedChildren } : {})
             }]
         }))
     }

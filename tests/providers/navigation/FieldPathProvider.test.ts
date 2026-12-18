@@ -111,19 +111,19 @@ describe('FieldPathProvider (Wave 9a)', () => {
             assert.deepStrictEqual(Object.keys(shape.fields), ['value'])
             if (siteMode === 'sampled') {
                 assert.ok('siteContexts' in shape)
-                assert.deepStrictEqual(shape.fields.value.producers.map(site => [
+                assert.deepStrictEqual(shape.fields.value.producers?.map(site => [
                     shape.siteContexts[site.contextId].sourceId,
                     site.range
                 ]), [[1, producerRange]])
-                assert.deepStrictEqual(shape.fields.value.readers.map(site => [
+                assert.deepStrictEqual(shape.fields.value.readers?.map(site => [
                     shape.siteContexts[site.contextId].sourceId,
                     site.range
                 ]), [[0, readerRange]])
-                assert.deepStrictEqual(shape.fields.value.existenceChecks, [])
+                assert.strictEqual(shape.fields.value.existenceChecks, undefined)
             } else {
                 assert.deepStrictEqual(shape.fields.value.omittedBySource, [
-                    { sourceId: 0, producers: 0, readers: 1, existenceChecks: 0 },
-                    { sourceId: 1, producers: 1, readers: 0, existenceChecks: 0 }
+                    { sourceId: 0, readers: 1 },
+                    { sourceId: 1, producers: 1 }
                 ])
             }
         }

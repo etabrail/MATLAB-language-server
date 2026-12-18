@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v52
+# MATLAB Analysis Protocol v53
 
 ## Overview
 
@@ -7,7 +7,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 ```json
 {
   "experimental": {
-    "matlabAnalysisProtocol": { "version": 52 }
+    "matlabAnalysisProtocol": { "version": 53 }
   }
 }
 ```
@@ -16,7 +16,7 @@ Serena and the server accept only the exact version object shown above. Other ve
 
 Both peers require Node.js `>=26.0.0` with no support for older Node.js releases. The server refuses to start on Node.js 25 or earlier.
 
-Install both repositories as a matched v52 pair. Both sides reject v45, v46, v47, v48, v49, v50 and v51. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v53 pair. Both sides reject v45, v46, v47, v48, v49, v50, v51 and v52. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -270,7 +270,7 @@ Serena resolves the references before rendering. Its Python sites retain their f
 
 The keys of `fields` and `children` are field names. Join successive keys with dots to form a path relative to the selection. For example, when the selection is `cfg.radio`, a field `channel` with child `gain` gives the path `channel.gain`. The query prefix is `radio`.
 
-Each node requires `produced`, `consumed`, `hasExistenceCheck`, `status` and `children`. The boolean `truncatedByDepth` and array `omittedBySource` are optional. The requested site mode determines the remaining keys at every level. A leaf has an empty `children` object. Reject extra keys in a shape response, query or node.
+Each node uses sparse wire metadata. Omit `produced` when it is `never`, `consumed` when it is `never`, `hasExistenceCheck` when it is false, `status` when it is `complete`, and `children` for a leaf. Restore those defaults while decoding. The boolean `truncatedByDepth` remains optional and independent of the field limit. The requested site mode determines the remaining keys at every level. Reject extra keys in a shape response, query or node.
 
 #### Struct shape limits
 
@@ -284,19 +284,19 @@ For each field, partition confirmed occurrences by role before project filtering
 
 | `siteMode` | Confirmed sites | Counts per source |
 | --- | --- | --- |
-| `sampled` | Require a top-level `siteContexts` table. Every node must include the arrays `producers`, `readers` and `existenceChecks`, even when empty. | Count each occurrence beyond the sample limit. |
+| `sampled` | Require a top-level `siteContexts` table, including an empty table when there are no sites. Include each node's `producers`, `readers` and `existenceChecks` arrays only when nonempty. | Count each occurrence beyond the sample limit. |
 | `counts` | Omit the top-level `siteContexts` table. Omit all three site arrays on every node. Skip ranking. | Count every occurrence. |
 
 In `sampled` mode, rank unconditional sites first. Then order by URI, start line, start character and syntax kind. Keep the first three producers, three readers and two existence checks, or all available occurrences if fewer. The limits for `counts` mode are zero. The mode does not change unresolved examples, coverage, source verification or tree limits.
 
-Group unsampled occurrences by canonical file in `omittedBySource`. Omit this property when there are no such occurrences. Otherwise return one row per contributing file in canonical URI order. Each row has exactly `sourceId`, `producers`, `readers` and `existenceChecks`. Counts are nonnegative integers. At least one count in each row must be positive. In `sampled` mode, a positive count requires a full sample for that role. A source can supply both sites and omitted counts.
+Group unsampled occurrences by canonical file in `omittedBySource`. Omit this property when there are no such occurrences. Otherwise return one row per contributing file in canonical URI order. Every row has `sourceId` and only the positive members among `producers`, `readers` and `existenceChecks`; omitted role counts decode as zero. Each row retains at least one positive count. In `sampled` mode, a positive count requires a full sample for that role. A source can supply both sites and omitted counts.
 
 Suppose the selected file supplies three reads and a helper supplies a fourth. In `sampled` mode, the selected file supplies the three sampled reads. The field includes the following omission.
 
 ```json
 {
   "omittedBySource": [
-    {"sourceId": 1, "producers": 0, "readers": 1, "existenceChecks": 0}
+    {"sourceId": 1, "readers": 1}
   ]
 }
 ```
@@ -306,8 +306,8 @@ In `counts` mode, the same field reports both sources.
 ```json
 {
   "omittedBySource": [
-    {"sourceId": 0, "producers": 0, "readers": 3, "existenceChecks": 0},
-    {"sourceId": 1, "producers": 0, "readers": 1, "existenceChecks": 0}
+    {"sourceId": 0, "readers": 3},
+    {"sourceId": 1, "readers": 1}
   ]
 }
 ```
