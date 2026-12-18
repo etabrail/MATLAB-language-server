@@ -1265,14 +1265,13 @@ export default class MatlabNavigationSession {
             group.matches.push({ range, role: occurrence.role })
         }
 
-        // The builder orders groups by indexed URI and includes the target even without sites.
-        const sitesByKey = new Map<string, ReferenceSite[]>()
-        for (const { fileKey, revision } of builder.getPinnedFiles()) {
+        // Prepare sites while the builder emits files in indexed URI order.
+        const files = builder.buildReferenceFiles(pinned => {
+            const { fileKey, revision } = pinned
             const group = groups.get(fileKey)
-            if (group == null) continue
+            if (group == null) return []
 
             const sites: ReferenceSite[] = []
-            sitesByKey.set(fileKey, sites)
             const resolveOwner = this.preparePhysicalOwners(
                 revision.uri,
                 group.entry,
@@ -1293,7 +1292,8 @@ export default class MatlabNavigationSession {
                 }
                 sites.push({ ...match, owner })
             }
-        }
+            return sites
+        })
 
         const failedFiles = Array.from(failedFilesSet).sort()
         const skippedFiles = Array.from(skippedFilesSet).sort()
@@ -1302,7 +1302,7 @@ export default class MatlabNavigationSession {
             limitations: workspaceLimitations(coverage.discoveryError, missingReleaseEnv),
             targetEntityId,
             symbolScope: coverage.symbolScope,
-            files: builder.buildReferenceFiles(sitesByKey),
+            files,
             failedFiles,
             skippedFiles,
             unresolvedCandidates: encodeReferenceCandidates(coverage.unresolvedCandidates ?? [])

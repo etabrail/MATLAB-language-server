@@ -101,10 +101,12 @@ export class NavigationFileBuilder {
         return files
     }
 
-    buildReferenceFiles (sitesByKey: ReadonlyMap<string, readonly ReferenceSite[]> = new Map()): ReferenceFile[] {
+    buildReferenceFiles (
+        sitesForFile: (file: PinnedNavigationSource) => readonly ReferenceSite[] = () => []
+    ): ReferenceFile[] {
         const files: ReferenceFile[] = []
         for (const file of this.sortedFiles()) {
-            const sites = sitesByKey.get(file.fileKey) ?? []
+            const sites = sitesForFile(file)
             if (file.entities.length === 0 && sites.length === 0) {
                 continue
             }
