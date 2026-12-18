@@ -2967,6 +2967,108 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             assert.strictEqual(h.getResolveCalls(), 1)
         })
 
+        it('distinguishes equal declaration coordinates across files while preserving per-site edge kinds', async () => {
+            const h = createHarness(false, 'C:/fixture')
+            const callerUri = toCanonicalFileUri('C:/fixture/caller.m')
+            const firstUri = toCanonicalFileUri('C:/fixture/first.m')
+            const otherUri = toCanonicalFileUri('C:/fixture/other.m')
+            const callerText = 'first();\nother();\nf = @first;'
+            const callerInfo = buildNavigationCodeInfo(callerText)
+            callerInfo.globalScope.functionOrUnboundReferences = [
+                makeRawIdentifier(0, 0, 'first'),
+                makeRawIdentifier(1, 0, 'other'),
+                makeRawIdentifier(2, 5, 'first')
+            ]
+            h.seedClosed(callerUri, callerText, { codeInfo: callerInfo })
+            h.seedClosed(firstUri, 'function y = first()\ny = 1;\nend')
+            h.seedClosed(otherUri, 'function y = other()\ny = 1;\nend')
+            h.pathMap.set('first', firstUri)
+            h.pathMap.set('other', otherUri)
+
+            const res = await h.session.resolveOutgoingCalls({
+                target: { kind: 'script', source: sourceFor(h, callerUri) }
+            }, h.documentManager)
+
+            assertAnalyzedCalls(res)
+            const targets = res.callees.map(callee => {
+                assert.ok(callee.kind === 'entity')
+                const entity = entityById(res, callee.entityId)
+                assert.ok(entity != null)
+                return entity
+            })
+            assert.deepStrictEqual(targets.map(entity => entityUri(res, entity.id)), [firstUri, otherUri])
+            assert.deepStrictEqual(targets.map(entity => entity.selectionRange), [
+                Range.create(0, 13, 0, 18),
+                Range.create(0, 13, 0, 18)
+            ])
+            assert.deepStrictEqual(res.sites.map(site => {
+                assert.ok('edges' in site)
+                assert.strictEqual(site.edges.length, 1)
+                return site.edges[0]
+            }), [
+                { calleeId: 0, edgeKind: 'direct_call', isVirtualDispatch: false },
+                { calleeId: 1, edgeKind: 'direct_call', isVirtualDispatch: false },
+                { calleeId: 0, edgeKind: 'function_handle', isVirtualDispatch: false }
+            ])
+        })
+
+        it('refreshes a reused declaration after a dependency retry', async () => {
+            const h = createHarness(false, 'C:/fixture')
+            const callerUri = toCanonicalFileUri('C:/fixture/caller.m')
+            const firstUri = toCanonicalFileUri('C:/fixture/first.m')
+            const otherUri = toCanonicalFileUri('C:/fixture/other.m')
+            const callerText = 'first();\nother();\nf = @first;'
+            const callerInfo = buildNavigationCodeInfo(callerText)
+            callerInfo.globalScope.functionOrUnboundReferences = [
+                makeRawIdentifier(0, 0, 'first'),
+                makeRawIdentifier(1, 0, 'other'),
+                makeRawIdentifier(2, 5, 'first')
+            ]
+            h.seedClosed(callerUri, callerText, { codeInfo: callerInfo })
+            h.seedClosed(firstUri, 'function y = first()\ny = 1;\nend')
+            h.seedClosed(otherUri, 'function y = other()\ny = 1;\nend')
+            h.pathMap.set('first', firstUri)
+            h.pathMap.set('other', otherUri)
+
+            let reseeded = false
+            h.setResolveHook(expr => {
+                if (expr === 'other' && !reseeded) {
+                    reseeded = true
+                    h.seedClosed(firstUri, 'function y = first()\ny = 2;\ny = y + 1;\nend')
+                }
+            })
+            let attempts = 0
+            const res = await h.session.resolveOutgoingCalls(
+                { target: { kind: 'script', source: sourceFor(h, callerUri) } },
+                h.documentManager,
+                { onAttempt: () => { attempts += 1 } }
+            )
+
+            assert.strictEqual(attempts, 2)
+            assertAnalyzedCalls(res)
+            assert.strictEqual(res.callees.length, 2)
+            const firstCallee = res.callees[0]
+            assert.ok(firstCallee.kind === 'entity')
+            assert.strictEqual(entityUri(res, firstCallee.entityId), firstUri)
+            const firstEntity = entityById(res, firstCallee.entityId)
+            assert.ok(firstEntity != null)
+            assert.deepStrictEqual(firstEntity.range.end, Position.create(3, 3))
+            assert.deepStrictEqual(res.sites.map(site => {
+                assert.ok('edges' in site)
+                assert.strictEqual(site.edges.length, 1)
+                return site.edges[0].calleeId
+            }), [0, 1, 0])
+            for (const siteIndex of [0, 2]) {
+                const site = res.sites[siteIndex]
+                assert.ok('edges' in site)
+                assert.deepStrictEqual(resolveEdgeCallee(res, site.edges[0]), {
+                    kind: 'entity',
+                    entityId: firstEntity.id,
+                    targetKind: 'function'
+                })
+            }
+        })
+
         it('handles arguments validators, feval/str2func/eval, indirect handles, typed virtual vs superclass dispatch, builtins, and unsupported targets', async () => {
             const h = createHarness(false)
             h.builtins.add('nargin')

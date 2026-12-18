@@ -40,6 +40,7 @@ import MatlabRunResolver, {
     isScriptEntry
 } from './MatlabRunResolver'
 import OutgoingCallSites from './OutgoingCallSites'
+import { keyReference, KeyedReference } from './ReferenceOccurrences'
 import {
     classifyMethodAttributes,
     getScopeUri,
@@ -888,13 +889,25 @@ function extractArgumentsBlockCalls (
 // Workspace Target Classification Helper
 // ============================================================================
 
-interface ClassifiedWorkspaceTarget {
+interface ClassifiedLocalDeclaration {
     readonly isCallable: boolean
     readonly uri: string
     readonly qualifiedName: string
     readonly kind: OutgoingCallTargetKind
     readonly isVirtualEligible: boolean
 }
+
+interface VerifiedTarget {
+    readonly kind: 'verified'
+    readonly entityId: string
+    readonly targetKind: Exclude<OutgoingCallTargetKind, 'unknown'>
+    readonly isVirtualEligible: boolean
+}
+
+type LocalTargetResolution =
+    | { readonly kind: 'non_callable' }
+    | { readonly kind: 'unverified', readonly reason: string }
+    | VerifiedTarget
 
 function isClassSealed (classdefInfo: MatlabClassdefInfo, sourceIndex: SourceIndex | null): boolean {
     if (sourceIndex == null) {
@@ -917,13 +930,13 @@ function isZeroEmptyRange (r: Range): boolean {
     return r.start.line === 0 && r.start.character === 0 && r.end.line === 0 && r.end.character === 0
 }
 
-function classifyWorkspaceLocation (
-    uri: string,
-    selectionRange: Range,
+function classifyLocalDeclaration (
+    ref: KeyedReference,
+    entry: Readonly<FileIndexEntry> | undefined,
     trackedView: TrackedFileInfoView
-): ClassifiedWorkspaceTarget {
-    const canonicalUri = toCanonicalFileUri(uri)
-    const entry = trackedView.getEntry(canonicalUri)
+): ClassifiedLocalDeclaration {
+    const canonicalUri = ref.location.uri
+    const selectionRange = ref.location.range
     const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
     const fallbackStem = buildFileStem(canonicalUri)
 
@@ -1007,7 +1020,7 @@ function classifyWorkspaceLocation (
     const matchFunctionRecursive = (
         fnScope: MatlabFunctionScopeInfo,
         parents: readonly MatlabFunctionScopeInfo[]
-    ): ClassifiedWorkspaceTarget | null => {
+    ): ClassifiedLocalDeclaration | null => {
         if (isPositionWithinRange(selectionRange.start, fnScope.declarationNameId.range)) {
             const fnInfo = fnScope.functionInfo
             let kind: OutgoingCallTargetKind
@@ -1064,14 +1077,14 @@ function classifyWorkspaceLocation (
 
     if (classScope != null) {
         for (const methodInfo of classScope.functionScopes.values()) {
-            if (methodInfo.functionScopeInfo != null && canonicalFileKey(getScopeUri(methodInfo.functionScopeInfo)) === canonicalFileKey(canonicalUri)) {
+            if (methodInfo.functionScopeInfo != null && canonicalFileKey(getScopeUri(methodInfo.functionScopeInfo)) === ref.fileKey) {
                 const hit = matchFunctionRecursive(methodInfo.functionScopeInfo, [])
                 if (hit != null) {
                     return hit
                 }
             }
             const proto = methodInfo.prototypeDeclaration
-            if (proto != null && canonicalFileKey(proto.uri) === canonicalFileKey(canonicalUri) && isPositionWithinRange(selectionRange.start, proto.declarationNameId.range)) {
+            if (proto != null && canonicalFileKey(proto.uri) === ref.fileKey && isPositionWithinRange(selectionRange.start, proto.declarationNameId.range)) {
                 const name = proto.declarationNameId.name
                 const clsName = classdefInfo?.declarationNameId.name ?? fallbackStem
                 const sourceIndex = trackedView.getPhysicalFile(canonicalUri)?.sourceIndex ?? null
@@ -1175,6 +1188,7 @@ export async function analyzeOutgoingCalls (
     const callerScope = caller.scope
 
     const builder = new NavigationFileBuilder()
+    const verifiedTargetByDeclaration = new Map<string, VerifiedTarget>()
     const entityLabelById = new Map<string, string>()
 
     const registerEntity = (
@@ -1188,6 +1202,58 @@ export async function analyzeOutgoingCalls (
             entityLabelById.set(id, label ?? ('qualifiedName' in spec && spec.qualifiedName != null ? spec.qualifiedName : spec.namePath))
         }
         return id
+    }
+
+    const resolveLocalTarget = (location: Location): LocalTargetResolution => {
+        const ref = keyReference(location)
+        const targetEntry = trackedView.getEntryByCanonicalKey(ref.fileKey)
+        const cached = verifiedTargetByDeclaration.get(ref.key)
+        if (cached != null) {
+            return cached
+        }
+
+        const classified = classifyLocalDeclaration(ref, targetEntry, trackedView)
+        if (!classified.isCallable) {
+            return { kind: 'non_callable' }
+        }
+
+        const verificationReason = `Local target "${classified.qualifiedName}" in "${classified.uri}" could not be verified as a callable symbol or script.`
+        if (classified.kind === 'unknown') {
+            return { kind: 'unverified', reason: verificationReason }
+        }
+
+        let spec: NavigationEntitySpec | null = null
+        if (classified.kind === 'script') {
+            spec = trackedView.getPhysicalFile(classified.uri)?.fileEntity ?? null
+        } else {
+            const exact = materializeExactSymbolEntityForLocation(ref.location, trackedView.getPhysicalFile(classified.uri), {
+                expectedKinds: CALLABLE_SYMBOL_KINDS,
+                allowSection: false
+            })
+            if (exact != null && exact.entityKind === 'symbol') {
+                spec = exact
+            }
+        }
+        if (spec == null) {
+            return { kind: 'unverified', reason: verificationReason }
+        }
+
+        const entityId = registerEntity(spec, targetEntry, classified.qualifiedName)
+        if (entityId == null) {
+            return {
+                kind: 'unverified',
+                reason: `Local target "${classified.qualifiedName}" in "${classified.uri}" lacks committed source evidence.`
+            }
+        }
+
+        const verified: VerifiedTarget = {
+            kind: 'verified',
+            entityId,
+            targetKind: classified.kind,
+            isVirtualEligible: classified.isVirtualEligible
+        }
+        verifiedTargetByDeclaration.set(ref.key, verified)
+        return verified
     }
 
     const callerId = registerEntity(caller.callerEntity, caller.callerEntry, caller.callerLabel)
@@ -1335,6 +1401,58 @@ export async function analyzeOutgoingCalls (
         }
     }
 
+    const recordLocalCalls = (
+        locations: readonly Location[],
+        range: Range,
+        expression: string,
+        edgeKind: OutgoingCallEdgeKind,
+        viaInstanceDispatch: boolean
+    ): boolean => {
+        const edges: ProvenCallEdge[] = []
+        let unverifiedReason: string | undefined
+        for (const location of locations) {
+            const resolution = resolveLocalTarget(location)
+            if (resolution.kind === 'non_callable') {
+                continue
+            }
+            if (resolution.kind === 'unverified') {
+                if (unverifiedReason == null) {
+                    unverifiedReason = resolution.reason
+                }
+                continue
+            }
+
+            const effectiveEdgeKind: OutgoingCallEdgeKind =
+                edgeKind === 'direct_call' && (resolution.targetKind === 'class' || resolution.targetKind === 'constructor')
+                    ? 'constructor'
+                    : edgeKind
+            const isVirtual = viaInstanceDispatch && edgeKind !== 'superclass_call' && resolution.isVirtualEligible
+            edges.push({
+                kind: 'entity',
+                entityId: resolution.entityId,
+                targetKind: resolution.targetKind,
+                edgeKind: effectiveEdgeKind,
+                isVirtualDispatch: isVirtual
+            })
+        }
+
+        if (unverifiedReason != null) {
+            recordUnresolvedSite(
+                range,
+                expression,
+                { issue: 'unverified_target', reason: unverifiedReason, candidates: [] },
+                edges
+            )
+            return true
+        }
+        if (edges.length === 0) {
+            return false
+        }
+
+        recordResolvedSite(range, expression, edges)
+        return true
+    }
+
     const recordResolutionOutcome = (
         res: DefinitionWithStatusResult,
         fromRange: Range,
@@ -1343,62 +1461,7 @@ export async function analyzeOutgoingCalls (
         viaInstanceDispatch: boolean
     ): void => {
         if (res.status === 'resolved') {
-            const edges: ProvenCallEdge[] = []
-            const unverifiedReasons: string[] = []
-            for (const loc of res.locations) {
-                const classified = classifyWorkspaceLocation(loc.uri, loc.range, trackedView)
-                if (!classified.isCallable) {
-                    continue
-                }
-                const targetEntry = trackedView.getEntry(classified.uri)
-                let spec: NavigationEntitySpec | null = null
-                if (classified.kind === 'script') {
-                    spec = trackedView.getPhysicalFile(classified.uri)?.fileEntity ?? null
-                } else if (classified.kind !== 'unknown') {
-                    const exact = materializeExactSymbolEntityForLocation(loc, trackedView.getPhysicalFile(classified.uri), {
-                        expectedKinds: CALLABLE_SYMBOL_KINDS,
-                        allowSection: false
-                    })
-                    if (exact != null && exact.entityKind === 'symbol') {
-                        spec = exact
-                    }
-                }
-                if (spec == null) {
-                    unverifiedReasons.push(`Local target "${classified.qualifiedName}" in "${classified.uri}" could not be verified as a callable symbol or script.`)
-                    continue
-                }
-                const entityId = registerEntity(spec, targetEntry, classified.qualifiedName)
-                if (entityId == null) {
-                    unverifiedReasons.push(`Local target "${classified.qualifiedName}" in "${classified.uri}" lacks committed source evidence.`)
-                    continue
-                }
-                const effectiveEdgeKind: OutgoingCallEdgeKind =
-                    edgeKind === 'direct_call' && (classified.kind === 'class' || classified.kind === 'constructor')
-                        ? 'constructor'
-                        : edgeKind
-                const isVirtual = viaInstanceDispatch && edgeKind !== 'superclass_call' && classified.isVirtualEligible
-                edges.push({
-                    kind: 'entity',
-                    entityId,
-                    targetKind: classified.kind,
-                    edgeKind: effectiveEdgeKind,
-                    isVirtualDispatch: isVirtual
-                })
-            }
-
-            if (unverifiedReasons.length > 0) {
-                recordUnresolvedSite(
-                    fromRange,
-                    expression,
-                    { issue: 'unverified_target', reason: unverifiedReasons[0], candidates: [] },
-                    edges
-                )
-                return
-            }
-
-            if (edges.length > 0) {
-                recordResolvedSite(fromRange, expression, edges)
-            }
+            recordLocalCalls(res.locations, fromRange, expression, edgeKind, viaInstanceDispatch)
             return
         }
         if (res.status === 'external') {
@@ -1462,6 +1525,30 @@ export async function analyzeOutgoingCalls (
             expression,
             { issue: 'not_found', reason: res.reason ?? `Could not resolve call target "${expression}".`, candidates: [] }
         )
+    }
+
+    const recordTypedReceiver = (
+        res: DefinitionWithStatusResult,
+        range: Range,
+        expression: string,
+        hasParens: boolean
+    ): boolean => {
+        if (res.status === 'resolved') {
+            return recordLocalCalls(res.locations, range, expression, 'direct_call', true)
+        }
+        if (res.status === 'external' && res.externalTarget != null) {
+            if (isNonCallableExternalKind(res.externalTarget.kind)) {
+                return false
+            }
+            recordResolutionOutcome(res, range, expression, 'direct_call', true)
+            return true
+        }
+        if (!hasParens) {
+            return false
+        }
+
+        recordResolutionOutcome(res, range, expression, 'direct_call', true)
+        return true
     }
 
     // Per-caller memoization for identical bare/dotted names resolved via resolveNameInScope
@@ -1747,22 +1834,8 @@ export async function analyzeOutgoingCalls (
                 const isExplicitStructClass = receiverClass.kind === 'primitive_type' && receiverClass.qualifiedName.toLowerCase() === 'struct'
                 if ((receiverClass.kind === 'workspace_class' || receiverClass.kind === 'external_class' || receiverClass.kind === 'primitive_type') && !isExplicitStructClass) {
                     const res = await session.resolveAtPosition(lastComp.range.start)
-                    if (res.status === 'resolved') {
-                        const anyCallable = res.locations.some(loc =>
-                            classifyWorkspaceLocation(loc.uri, loc.range, trackedView).isCallable
-                        )
-                        if (anyCallable) {
-                            markHandledPos(callRange.start)
-                            recordResolutionOutcome(res, callRange, exprText, 'direct_call', true)
-                        }
-                    } else if (res.status === 'external' && res.externalTarget != null) {
-                        if (!isNonCallableExternalKind(res.externalTarget.kind)) {
-                            markHandledPos(callRange.start)
-                            recordResolutionOutcome(res, callRange, exprText, 'direct_call', true)
-                        }
-                    } else if (hasParens) {
+                    if (recordTypedReceiver(res, callRange, exprText, hasParens)) {
                         markHandledPos(callRange.start)
-                        recordResolutionOutcome(res, callRange, exprText, 'direct_call', true)
                     }
                     continue
                 }
@@ -1941,22 +2014,8 @@ export async function analyzeOutgoingCalls (
 
             if ((receiverClass.kind === 'workspace_class' || receiverClass.kind === 'external_class' || receiverClass.kind === 'primitive_type') && !isExplicitStructClass) {
                 const res = await session.resolveAtPosition(lastComp.range.start)
-                if (res.status === 'resolved') {
-                    const anyCallable = res.locations.some(loc =>
-                        classifyWorkspaceLocation(loc.uri, loc.range, trackedView).isCallable
-                    )
-                    if (anyCallable) {
-                        markHandledPos(chainRange.start)
-                        recordResolutionOutcome(res, chainRange, chainText, 'direct_call', true)
-                    }
-                } else if (res.status === 'external' && res.externalTarget != null) {
-                    if (!isNonCallableExternalKind(res.externalTarget.kind)) {
-                        markHandledPos(chainRange.start)
-                        recordResolutionOutcome(res, chainRange, chainText, 'direct_call', true)
-                    }
-                } else if (hasParens) {
+                if (recordTypedReceiver(res, chainRange, chainText, hasParens)) {
                     markHandledPos(chainRange.start)
-                    recordResolutionOutcome(res, chainRange, chainText, 'direct_call', true)
                 }
                 continue
             }
