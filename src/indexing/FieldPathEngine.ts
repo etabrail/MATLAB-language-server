@@ -2456,6 +2456,7 @@ async function buildWorkspaceFieldGraph (
         let iterUnrollSteps = 0
 
         const isRecordable = recordSites
+        const versionSetSigMemo = new Map<string, string>()
         // Pre-compute symbolic output summaries in the current iterGraph on demand (memoized per scopeKey)
         const currentIterSummaries = new Map<string, { readonly outputs: VersionSet[], readonly callerEvalMutated: boolean, readonly baseEvalMutated: boolean }>()
 
@@ -3987,7 +3988,7 @@ async function buildWorkspaceFieldGraph (
                                 ) {
                                     const paramId = iterGraph.getOrCreateParam(callee.scopeKey, k, `${callee.qualifiedName}#param[${k}](${pName})`)
                                     iterGraph.linkCallArgToParam(paramId, argVersions[k], conditional, specializedOnly)
-                                    const edgeSig = `${callSiteId}|${k}|${conditional ? '1' : '0'}|${specializedOnly ? 's' : 'u'}|${describeVersionSetSig(iterGraph, argVersions[k])}`
+                                    const edgeSig = `${callSiteId}|${k}|${conditional ? '1' : '0'}|${specializedOnly ? 's' : 'u'}|${describeVersionSetSig(iterGraph, argVersions[k], 0, versionSetSigMemo)}`
                                     iterCallEdgeSigs.add(edgeSig)
                                     if (!prevCallEdgeSigs.has(edgeSig)) {
                                         changed = true
@@ -4146,7 +4147,7 @@ async function buildWorkspaceFieldGraph (
                         if (pName != null && argVersions[k].size > 0) {
                             const paramId = iterGraph.getOrCreateParam(callee.scopeKey, k, `${callee.qualifiedName}#param[${k}](${pName})`)
                             iterGraph.linkCallArgToParam(paramId, argVersions[k], conditional)
-                            const edgeSig = `${callSiteId}|${k}|${conditional ? '1' : '0'}|${describeVersionSetSig(iterGraph, argVersions[k])}`
+                            const edgeSig = `${callSiteId}|${k}|${conditional ? '1' : '0'}|${describeVersionSetSig(iterGraph, argVersions[k], 0, versionSetSigMemo)}`
                             iterCallEdgeSigs.add(edgeSig)
                             if (!prevCallEdgeSigs.has(edgeSig)) {
                                 changed = true
@@ -5574,7 +5575,7 @@ async function buildWorkspaceFieldGraph (
                 res = evaluateScope(sc, null, null, null, null, new Set([sc.scopeKey]), 0, false)
                 currentIterSummaries.set(sc.scopeKey, res)
             }
-            const outKindsSig = res.outputs.map(o => describeVersionSetSig(iterGraph, o)).join(',')
+            const outKindsSig = res.outputs.map(o => describeVersionSetSig(iterGraph, o, 0, versionSetSigMemo)).join(',')
             const sig = `${outKindsSig}|${res.callerEvalMutated ? '1' : '0'}|${res.baseEvalMutated ? '1' : '0'}|${scopeCallerEvalTainted.has(sc.scopeKey) ? '1' : '0'}|${scopeBaseEvalTainted.has(sc.scopeKey) ? '1' : '0'}`
             const prev = summaries.get(sc.scopeKey)
             if (prev == null || prev.signature !== sig) {
