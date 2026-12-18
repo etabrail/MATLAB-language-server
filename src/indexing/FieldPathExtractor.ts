@@ -63,6 +63,16 @@ export interface StructLiteralEntry {
     readonly value: FieldExpr
 }
 
+export interface FieldCallExpr {
+    readonly kind: 'call'
+    readonly calleeName: string
+    readonly calleeComponents: readonly NamedRange[]
+    readonly args: readonly FieldExpr[]
+    readonly isCommandSyntax: boolean
+    readonly range: Range
+    readonly rawText: string
+}
+
 export type FieldExpr =
     | {
         readonly kind: 'literal'
@@ -114,6 +124,7 @@ export type FieldExpr =
     }
     | {
         readonly kind: 'struct_literal'
+        readonly originalCall?: FieldCallExpr
         readonly shape: StructLiteralShape
         readonly entries: readonly StructLiteralEntry[]
         readonly dynamicKeyExprs: readonly FieldExpr[]
@@ -124,6 +135,7 @@ export type FieldExpr =
     }
     | {
         readonly kind: 'isfield'
+        readonly originalCall?: FieldCallExpr
         readonly base: FieldExpr
         readonly literalKeys?: readonly KeyLiteralItem[]
         readonly dynamicKey?: FieldExpr
@@ -133,12 +145,14 @@ export type FieldExpr =
     }
     | {
         readonly kind: 'fieldnames'
+        readonly originalCall?: FieldCallExpr
         readonly base: FieldExpr
         readonly range: Range
         readonly rawText: string
     }
     | {
         readonly kind: 'rmfield'
+        readonly originalCall?: FieldCallExpr
         readonly base: FieldExpr
         readonly literalKeys?: readonly KeyLiteralItem[]
         readonly dynamicKey?: FieldExpr
@@ -148,6 +162,7 @@ export type FieldExpr =
     }
     | {
         readonly kind: 'setfield'
+        readonly originalCall?: FieldCallExpr
         readonly base: FieldExpr
         readonly literalPath?: readonly KeyLiteralItem[]
         readonly valueExpr?: FieldExpr
@@ -160,6 +175,7 @@ export type FieldExpr =
     }
     | {
         readonly kind: 'getfield'
+        readonly originalCall?: FieldCallExpr
         readonly base: FieldExpr
         readonly literalPath?: readonly KeyLiteralItem[]
         readonly isDynamicOrIndexed: boolean
@@ -171,20 +187,13 @@ export type FieldExpr =
     }
     | {
         readonly kind: 'orderfields'
+        readonly originalCall?: FieldCallExpr
         readonly base: FieldExpr
         readonly allArgs: readonly FieldExpr[]
         readonly range: Range
         readonly rawText: string
     }
-    | {
-        readonly kind: 'call'
-        readonly calleeName: string
-        readonly calleeComponents: readonly NamedRange[]
-        readonly args: readonly FieldExpr[]
-        readonly isCommandSyntax: boolean
-        readonly range: Range
-        readonly rawText: string
-    }
+    | FieldCallExpr
     | {
         readonly kind: 'anonymous_func'
         readonly params: readonly string[]
@@ -219,6 +228,10 @@ export type FieldExpr =
         readonly range: Range
         readonly rawText: string
     }
+
+type SpecializedFieldExpr = Extract<FieldExpr, {
+    kind: 'struct_literal' | 'isfield' | 'fieldnames' | 'rmfield' | 'setfield' | 'getfield' | 'orderfields'
+}>
 
 export type AssignLhsTarget =
     | { readonly kind: 'discard', readonly range: Range }
@@ -1250,7 +1263,7 @@ function parseSpecialBuiltinCall (
     fullRange: Range,
     rawText: string,
     ctx: ParseContext
-): FieldExpr | null {
+): SpecializedFieldExpr | null {
     if (!isUnshadowedBuiltin(calleeName, ctx)) {
         return null
     }
@@ -1694,31 +1707,28 @@ function parsePostfixChainFromAtom (
                 const isVar = ctx.localVarNames.has(firstName) || ctx.lambdaParams.has(firstName)
                 if (!isVar) {
                     const calleeName = current.kind === 'var' ? current.name : `${current.rootName}.${current.path.join('.')}`
+                    const calleeComponents: NamedRange[] = current.kind === 'var'
+                        ? [{ name: current.name, range: current.range }]
+                        : (() => {
+                                const dottedCurrent = current
+                                return [
+                                    { name: dottedCurrent.rootName, range: dottedCurrent.componentRanges[0] },
+                                    ...dottedCurrent.path.map((p, idx) => ({ name: p, range: dottedCurrent.componentRanges[idx + 1] }))
+                                ]
+                            })()
+                    const ordinaryCall: FieldCallExpr = {
+                        kind: 'call',
+                        calleeName,
+                        calleeComponents,
+                        args: argExprs,
+                        isCommandSyntax: false,
+                        range: chainRange,
+                        rawText
+                    }
                     const special = current.kind === 'var'
                         ? parseSpecialBuiltinCall(calleeName, argExprs, spans, chainRange, rawText, ctx)
                         : null
-                    if (special != null) {
-                        current = special
-                    } else {
-                        const calleeComponents: NamedRange[] = current.kind === 'var'
-                            ? [{ name: current.name, range: current.range }]
-                            : (() => {
-                                    const dottedCurrent = current
-                                    return [
-                                        { name: dottedCurrent.rootName, range: dottedCurrent.componentRanges[0] },
-                                        ...dottedCurrent.path.map((p, idx) => ({ name: p, range: dottedCurrent.componentRanges[idx + 1] }))
-                                    ]
-                                })()
-                        current = {
-                            kind: 'call',
-                            calleeName,
-                            calleeComponents,
-                            args: argExprs,
-                            isCommandSyntax: false,
-                            range: chainRange,
-                            rawText
-                        }
-                    }
+                    current = special != null ? { ...special, originalCall: ordinaryCall } : ordinaryCall
                     cur = closeOff
                     continue
                 }
@@ -4096,6 +4106,66 @@ function detectKeyListParams (
     }
 
     return { keyListParamIndices, keyListTargetSpecByParam }
+}
+
+/** Recomputes call-sensitive parameter facts for one attempt-local statement selection. */
+export function reanalyzeFieldScope (scope: ScopeFieldIR, statements: readonly FieldStmt[]): ScopeFieldIR {
+    const writtenVars = new Set<string>()
+    collectWrittenVarsInStmts(statements, writtenVars)
+    const wholeReassignedVars = new Set<string>()
+    collectWholeReassignedVarsInStmts(statements, wholeReassignedVars)
+    const dynamicKeyVars = new Set<string>()
+    const dynamicKeyTargets = new Map<string, RawKeyTarget>()
+    collectDynamicKeyVarsInStmts(statements, dynamicKeyVars, dynamicKeyTargets)
+    const keyParamIndices: number[] = []
+    const keyTargetSpecByKeyParam = new Map<number, KeyTargetSpec>()
+
+    for (let k = 0; k < scope.inputParams.length; k++) {
+        const pName = scope.inputParams[k]
+        if (pName != null && dynamicKeyVars.has(pName) && !writtenVars.has(pName) && !scope.nestedMutatedVars.has(pName)) {
+            keyParamIndices.push(k)
+            const rawTarget = dynamicKeyTargets.get(pName)
+            if (rawTarget == null || rawTarget === 'ambiguous') {
+                keyTargetSpecByKeyParam.set(k, 'ambiguous')
+            } else {
+                const targetIdx = scope.inputParams.indexOf(rawTarget.root)
+                if (
+                    targetIdx >= 0 &&
+                    !wholeReassignedVars.has(rawTarget.root) &&
+                    !scope.nestedMutatedVars.has(rawTarget.root)
+                ) {
+                    keyTargetSpecByKeyParam.set(k, { paramIndex: targetIdx, prefix: rawTarget.prefix })
+                } else {
+                    keyTargetSpecByKeyParam.set(k, 'ambiguous')
+                }
+            }
+        }
+    }
+
+    const { keyListParamIndices, keyListTargetSpecByParam } = detectKeyListParams(
+        statements,
+        scope.inputParams,
+        scope.outputParams,
+        writtenVars,
+        wholeReassignedVars,
+        keyParamIndices,
+        {
+            shadowedBuiltins: scope.shadowedBuiltins,
+            hasWildcardImport: scope.hasWildcardImport,
+            nestedMutatedVars: scope.nestedMutatedVars,
+            persistentVars: scope.persistentVars,
+            globalVars: scope.globalVars
+        }
+    )
+
+    return {
+        ...scope,
+        statements,
+        keyParamIndices,
+        keyTargetSpecByKeyParam,
+        keyListParamIndices,
+        keyListTargetSpecByParam
+    }
 }
 
 // ============================================================================

@@ -2762,6 +2762,126 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         }
     })
 
+    it('binds setfield before specialization and rebinds the same parse when the path changes', async () => {
+        const pathMap: Record<string, string> = { setfield: '/repo/private/setfield.m' }
+        const ws = makeWorkspace({ pathMap })
+        const source = [
+            'function v = consumer()',
+            's = struct(\'x\',1);',
+            's = setfield(s,\'y\',2);',
+            'v = s.x;',
+            'end'
+        ].join('\n')
+        const helperSource = [
+            'function s = setfield(s,key,val)',
+            's.x = val;',
+            'end'
+        ].join('\n')
+        const uri = ws.addFile('/repo/consumer.m', source)
+        const helperUri = ws.addFile('/repo/private/setfield.m', helperSource)
+
+        const overridden = await ws.query(uri, Position.create(3, 6))
+        assert.deepStrictEqual(overridden.producers.map(p => [p.uri, p.range.start.line, p.range.start.character]), [
+            [helperUri, 1, 2]
+        ])
+        assert.deepStrictEqual(overridden.coverageCauses, [])
+        const overriddenShape = await ws.queryShape(uri, Position.create(3, 4))
+        assert.deepStrictEqual(Object.keys(overriddenShape.fields), ['x'])
+        assert.strictEqual(overriddenShape.fields.x.produced, 'always')
+        assert.deepStrictEqual(overriddenShape.coverageCauses, [])
+
+        delete pathMap.setfield
+        const builtin = await ws.query(uri, Position.create(3, 6))
+        assert.deepStrictEqual(builtin.producers.map(p => [p.uri, p.range.start.line, p.range.start.character]), [
+            [uri, 1, 12]
+        ])
+        const builtinShape = await ws.queryShape(uri, Position.create(3, 4))
+        assert.deepStrictEqual(Object.keys(builtinShape.fields).sort(), ['x', 'y'])
+        assert.strictEqual(builtinShape.fields.x.produced, 'always')
+        assert.strictEqual(builtinShape.fields.y.produced, 'always')
+        assert.deepStrictEqual(builtinShape.coverageCauses, [])
+
+        pathMap.setfield = '/repo/private/setfield.m'
+        const rebound = await ws.query(uri, Position.create(3, 6))
+        assert.deepStrictEqual(rebound.producers.map(p => p.uri), [helperUri])
+    })
+
+    it('uses ordinary helper semantics for every specialized field operation', async () => {
+        const cases = [
+            {
+                name: 'struct',
+                initial: null,
+                call: 's = struct(\'y\',2);',
+                helper: 'function s = struct(varargin)\ns.x = 1;\nend',
+                fields: ['x']
+            },
+            {
+                name: 'setfield',
+                initial: 's = struct(\'x\',0);',
+                call: 's = setfield(s,\'y\',2);',
+                helper: 'function s = setfield(s,key,val)\ns.x = val;\nend',
+                fields: ['x']
+            },
+            {
+                name: 'orderfields',
+                initial: 's = struct(\'x\',0,\'y\',2);',
+                call: 's = orderfields(s);',
+                helper: 'function s = orderfields(s,varargin)\ns.x = 1;\nend',
+                fields: ['x', 'y']
+            },
+            {
+                name: 'rmfield',
+                initial: 's = struct(\'x\',0,\'y\',2);',
+                call: 's = rmfield(s,\'y\');',
+                helper: 'function s = rmfield(s,key)\ns.x = 1;\nend',
+                fields: ['x', 'y']
+            }
+        ]
+
+        for (const testCase of cases) {
+            const pathMap = { [testCase.name]: `/repo/private/${testCase.name}.m` }
+            const ws = makeWorkspace({ pathMap })
+            const lines = [
+                'function v = consumer()',
+                ...(testCase.initial != null ? [testCase.initial] : []),
+                testCase.call,
+                'v = s.x;',
+                'end'
+            ]
+            const source = lines.join('\n')
+            const uri = ws.addFile(`/repo/${testCase.name}Consumer.m`, source)
+            const helperUri = ws.addFile(`/repo/private/${testCase.name}.m`, testCase.helper)
+            const readLine = lines.length - 2
+            const result = await ws.query(uri, Position.create(readLine, 6))
+            assert.deepStrictEqual(result.producers.map(p => p.uri), [helperUri], testCase.name)
+            assert.deepStrictEqual(result.coverageCauses, [], testCase.name)
+            const shape = await ws.queryShape(uri, Position.create(readLine, 4))
+            assert.deepStrictEqual(Object.keys(shape.fields).sort(), testCase.fields, testCase.name)
+            assert.strictEqual(shape.fields.x.produced, 'always', testCase.name)
+        }
+
+        for (const name of ['getfield', 'isfield', 'fieldnames']) {
+            const pathMap = { [name]: `/repo/private/${name}.m` }
+            const ws = makeWorkspace({ pathMap })
+            const source = [
+                'function v = consumer()',
+                's = struct(\'x\',1,\'y\',2);',
+                `v = ${name}(s${name === 'fieldnames' ? '' : ',\'y\''});`,
+                'end'
+            ].join('\n')
+            const helperSource = [
+                `function v = ${name}(s${name === 'fieldnames' ? '' : ',varargin'})`,
+                'v = s.x;',
+                'end'
+            ].join('\n')
+            const uri = ws.addFile(`/repo/${name}Consumer.m`, source)
+            const helperUri = ws.addFile(`/repo/private/${name}.m`, helperSource)
+            const result = await ws.query(uri, Position.create(1, 12))
+            assert.ok(result.readers.some(reader => reader.uri === helperUri && reader.range.start.line === 1), name)
+            assert.ok(!result.readers.some(reader => reader.uri === uri && reader.range.start.line === 2), name)
+        }
+    })
+
     it('selects output, dotted, usage, empty, and repeated loop cursors by request position', async () => {
         const source = [
             'function cfg = build()',

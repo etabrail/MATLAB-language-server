@@ -90,6 +90,40 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.strictEqual(h.ensureWorkspaceIndexedStub.callCount, 2)
     })
 
+    it('retries counted results when a counts-only helper changes during resolution', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const uri = h.addFile('/repo/consumer.m', 'function out = consumer()\ncfg = makeConfig();\nout = cfg.value;\nend')
+        const helper = h.addFile('/repo/makeConfig.m', 'function cfg = makeConfig()\ncfg = struct();\ncfg.value = 10;\nend', { openInEditor: false })
+        const helperV2 = 'function cfg = makeConfig()\ncfg = struct();\ncfg.extra = 2;\ncfg.value = 20;\nend'
+        let changed = false
+        h.setOnResolvePathDetailed(name => {
+            if (name === 'makeConfig') {
+                if (!changed) {
+                    changed = true
+                    h.commitClosedFile(helper, helperV2)
+                }
+                return makeResolvedPathResult(helper)
+            }
+            return { status: 'not_found' }
+        })
+
+        const result = await h.provider.handleStructShapeWithStatusRequest(
+            { target: h.target(uri, 1, 0), maxDepth: 4, siteMode: 'counts' },
+            h.documentManager
+        )
+        assert.ok(result.outcome === 'analyzed')
+        assert.strictEqual(h.ensureWorkspaceIndexedStub.callCount, 2)
+        assert.deepStrictEqual(result.sources, [
+            h.target(uri, 1, 0).source,
+            { uri: helper, lifecycleState: 'closed', rawByteSha256: computeSourceDigest(helperV2) }
+        ])
+        assert.ok(!('siteContexts' in result))
+        assert.deepStrictEqual(result.fields.value.omittedBySource, [
+            { sourceId: 0, readers: 1 },
+            { sourceId: 1, producers: 1 }
+        ])
+    })
+
     it('returns typed StructShapeWithStatusResult unsupported when indexWorkspace is false or wsState is idle', async () => {
         const hDisabled = createFieldAnalysisProviderHarness({ indexWorkspace: false })
         const uri = hDisabled.addFile('/repo/f.m', 'function s = f()\ns = struct(\'a\', 1);\nend')

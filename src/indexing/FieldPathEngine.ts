@@ -1933,8 +1933,8 @@ async function buildWorkspaceFieldGraph (
         failedFiles: Array.from(failed.values()).sort(),
         skippedFiles: Array.from(skipped.values()).sort()
     }
-    const targetIR = fileIRs.get(targetKey)
-    if (targetIR == null) {
+    const indexedTargetIR = fileIRs.get(targetKey)
+    if (indexedTargetIR == null) {
         return {
             ok: false,
             ...coverage,
@@ -1942,8 +1942,13 @@ async function buildWorkspaceFieldGraph (
         }
     }
 
-    // 2. Resolve calls and definite throws with attempt-local workspace evidence
+    // 2. Resolve calls, select specialized or ordinary statements, and evaluate definite throws.
     const fieldCalls = await FieldCallAnalysis.create(fileIRs, allScopesByKey, workspaceResolvableNamesLower, deps)
+    allScopesByKey.clear()
+    for (const [key, scope] of fieldCalls.boundScopes) {
+        allScopesByKey.set(key, scope)
+    }
+    const targetIR = fieldCalls.bindFile(indexedTargetIR)
 
     // 3. Joint Bounded Fixed-Point Construction of Directed Value-Version Graph & Summaries
     //    Use a deterministic single-pass graph per iteration while tracking convergence by
