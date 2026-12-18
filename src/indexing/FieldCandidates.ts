@@ -83,10 +83,45 @@ export class FieldCandidates {
     }
 
     examples (): FieldPathUnresolvedCandidate[] {
-        return Array.from(this.entries.values())
-            .sort(FieldCandidates.compare)
-            .slice(0, FieldCandidates.MAX_EXAMPLES)
-            .map(entry => entry.candidate)
+        const heap: Entry[] = []
+        const siftDown = (start: number): void => {
+            let index = start
+            while (index < heap.length) {
+                const left = index * 2 + 1
+                const right = left + 1
+                let largest = index
+                if (left < heap.length && FieldCandidates.compare(heap[left], heap[largest]) > 0) {
+                    largest = left
+                }
+                if (right < heap.length && FieldCandidates.compare(heap[right], heap[largest]) > 0) {
+                    largest = right
+                }
+                if (largest === index) {
+                    break
+                }
+                const displaced = heap[index]
+                heap[index] = heap[largest]
+                heap[largest] = displaced
+                index = largest
+            }
+        }
+
+        for (const entry of this.entries.values()) {
+            if (heap.length < FieldCandidates.MAX_EXAMPLES) {
+                heap.push(entry)
+                if (heap.length === FieldCandidates.MAX_EXAMPLES) {
+                    for (let index = Math.floor(heap.length / 2) - 1; index >= 0; index--) {
+                        siftDown(index)
+                    }
+                }
+                continue
+            }
+            if (FieldCandidates.compare(entry, heap[0]) < 0) {
+                heap[0] = entry
+                siftDown(0)
+            }
+        }
+        return heap.sort(FieldCandidates.compare).map(entry => entry.candidate)
     }
 
     private static compare (left: Entry, right: Entry): number {
