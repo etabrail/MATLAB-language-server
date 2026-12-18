@@ -9,7 +9,8 @@ import {
     FieldStmt,
     FileFieldPathIR,
     parseStaticRowStringArrayLiterals,
-    ScopeFieldIR
+    ScopeFieldIR,
+    someFieldExprChild
 } from './FieldPathExtractor'
 
 export type FieldCallTarget = ScopeFieldIR | 'external' | 'ambiguous' | 'unavailable'
@@ -166,49 +167,10 @@ export class FieldCallAnalysis {
         if (this.isDirectAlwaysThrowExpr(sc, expr)) {
             return true
         }
-        switch (expr.kind) {
-            case 'call':
-                return expr.args.some(arg => this.isMandatoryAlwaysThrowExpr(sc, arg))
-            case 'struct_literal':
-                return expr.operands.some(operand =>
-                    this.isMandatoryAlwaysThrowExpr(sc, operand.keyExpr) ||
-                    (operand.valueExpr != null && this.isMandatoryAlwaysThrowExpr(sc, operand.valueExpr))
-                ) || (expr.conversionArg != null && this.isMandatoryAlwaysThrowExpr(sc, expr.conversionArg))
-            case 'dynamic_field':
-                return this.isMandatoryAlwaysThrowExpr(sc, expr.base) || this.isMandatoryAlwaysThrowExpr(sc, expr.keyExpr)
-            case 'indexed_access':
-                return this.isMandatoryAlwaysThrowExpr(sc, expr.base) ||
-                    expr.indexExprs.some(index => this.isMandatoryAlwaysThrowExpr(sc, index)) ||
-                    expr.trailingSegments.some(segment => {
-                        if (segment.kind === 'dynamic') {
-                            return this.isMandatoryAlwaysThrowExpr(sc, segment.keyExpr)
-                        }
-                        if (segment.kind === 'index') {
-                            return segment.indexExprs.some(index => this.isMandatoryAlwaysThrowExpr(sc, index))
-                        }
-                        return false
-                    })
-            case 'isfield':
-            case 'rmfield':
-                return this.isMandatoryAlwaysThrowExpr(sc, expr.base) ||
-                    (expr.dynamicKey != null && this.isMandatoryAlwaysThrowExpr(sc, expr.dynamicKey))
-            case 'fieldnames':
-                return this.isMandatoryAlwaysThrowExpr(sc, expr.base)
-            case 'setfield':
-            case 'getfield':
-            case 'orderfields':
-                return expr.allArgs.some(arg => this.isMandatoryAlwaysThrowExpr(sc, arg))
-            case 'cell_literal':
-                return expr.elements.some(element => this.isMandatoryAlwaysThrowExpr(sc, element))
-            case 'short_circuit':
-                return expr.operands.length > 0 && this.isMandatoryAlwaysThrowExpr(sc, expr.operands[0])
-            case 'unary_not':
-                return this.isMandatoryAlwaysThrowExpr(sc, expr.operand)
-            case 'composite':
-                return expr.subExprs.some(sub => this.isMandatoryAlwaysThrowExpr(sc, sub))
-            default:
-                return false
-        }
+        return someFieldExprChild(
+            expr,
+            (child, evaluation) => evaluation === 'eager' && this.isMandatoryAlwaysThrowExpr(sc, child)
+        )
     }
 
     private isResolvedAlwaysThrow (resolved: FieldCallTarget | undefined): boolean {

@@ -236,6 +236,66 @@ export type FieldExpr =
         readonly rawText: string
     }
 
+export type FieldExprEvaluation = 'eager' | 'conditional' | 'deferred'
+
+/** Visits direct children in source evaluation order until one matches. */
+export function someFieldExprChild (
+    expr: FieldExpr,
+    predicate: (child: FieldExpr, evaluation: FieldExprEvaluation) => boolean
+): boolean {
+    switch (expr.kind) {
+        case 'call':
+            return expr.args.some(arg => predicate(arg, 'eager'))
+        case 'dynamic_field':
+            return predicate(expr.base, 'eager') || predicate(expr.keyExpr, 'eager')
+        case 'indexed_access':
+            if (predicate(expr.base, 'eager') || expr.indexExprs.some(index => predicate(index, 'eager'))) {
+                return true
+            }
+            return expr.trailingSegments.some(segment => {
+                if (segment.kind === 'dynamic') {
+                    return predicate(segment.keyExpr, 'eager')
+                }
+                if (segment.kind === 'index') {
+                    return segment.indexExprs.some(index => predicate(index, 'eager'))
+                }
+                return false
+            })
+        case 'struct_literal':
+            for (const operand of expr.operands) {
+                if (predicate(operand.keyExpr, 'eager')) {
+                    return true
+                }
+                if (operand.valueExpr != null && predicate(operand.valueExpr, 'eager')) {
+                    return true
+                }
+            }
+            return expr.conversionArg != null && predicate(expr.conversionArg, 'eager')
+        case 'isfield':
+        case 'rmfield':
+            return predicate(expr.base, 'eager') ||
+                (expr.dynamicKey != null && predicate(expr.dynamicKey, 'eager'))
+        case 'fieldnames':
+            return predicate(expr.base, 'eager')
+        case 'setfield':
+        case 'getfield':
+        case 'orderfields':
+            return expr.allArgs.some(arg => predicate(arg, 'eager'))
+        case 'cell_literal':
+            return expr.elements.some(element => predicate(element, 'eager'))
+        case 'anonymous_func':
+            return predicate(expr.bodyExpr, 'deferred')
+        case 'short_circuit':
+            return expr.operands.some((operand, index) => predicate(operand, index === 0 ? 'eager' : 'conditional'))
+        case 'unary_not':
+            return predicate(expr.operand, 'eager')
+        case 'composite':
+            return expr.subExprs.some(sub => predicate(sub, 'eager'))
+        default:
+            return false
+    }
+}
+
 type SpecializedFieldExpr = Extract<FieldExpr, {
     kind: 'struct_literal' | 'isfield' | 'fieldnames' | 'rmfield' | 'setfield' | 'getfield' | 'orderfields'
 }>
@@ -3040,57 +3100,21 @@ function exprHasPossibleThrowCall (
     shadowedBuiltins: ReadonlySet<string>,
     binding?: PersistentGuardBinding
 ): boolean {
-    switch (expr.kind) {
-        case 'call': {
-            const isThrow = binding != null
-                ? binding.isAlwaysThrowExpr(expr)
-                : (expr.calleeName === 'error' || expr.calleeName === 'rethrow' || expr.calleeName === 'assert') &&
-                    !shadowedBuiltins.has(expr.calleeName)
-            return isThrow || expr.args.some(arg => exprHasPossibleThrowCall(arg, shadowedBuiltins, binding))
+    if (expr.kind === 'call') {
+        const isThrow = binding != null
+            ? binding.isAlwaysThrowExpr(expr)
+            : (expr.calleeName === 'error' || expr.calleeName === 'rethrow' || expr.calleeName === 'assert') &&
+                !shadowedBuiltins.has(expr.calleeName)
+        if (isThrow) {
+            return true
         }
-        case 'var':
-            return binding?.isAlwaysThrowExpr(expr) === true
-        case 'short_circuit':
-            return expr.operands.some(op => exprHasPossibleThrowCall(op, shadowedBuiltins, binding))
-        case 'unary_not':
-            return exprHasPossibleThrowCall(expr.operand, shadowedBuiltins, binding)
-        case 'composite':
-            return expr.subExprs.some(s => exprHasPossibleThrowCall(s, shadowedBuiltins, binding))
-        case 'cell_literal':
-            return expr.elements.some(e => exprHasPossibleThrowCall(e, shadowedBuiltins, binding))
-        case 'struct_literal':
-            return expr.operands.some(operand =>
-                exprHasPossibleThrowCall(operand.keyExpr, shadowedBuiltins, binding) ||
-                (operand.valueExpr != null && exprHasPossibleThrowCall(operand.valueExpr, shadowedBuiltins, binding))
-            ) || (expr.conversionArg != null && exprHasPossibleThrowCall(expr.conversionArg, shadowedBuiltins, binding))
-        case 'setfield':
-        case 'getfield':
-        case 'orderfields':
-            return expr.allArgs.some(arg => exprHasPossibleThrowCall(arg, shadowedBuiltins, binding))
-        case 'isfield':
-        case 'rmfield':
-            return exprHasPossibleThrowCall(expr.base, shadowedBuiltins, binding) ||
-                (expr.dynamicKey != null && exprHasPossibleThrowCall(expr.dynamicKey, shadowedBuiltins, binding))
-        case 'fieldnames':
-            return exprHasPossibleThrowCall(expr.base, shadowedBuiltins, binding)
-        case 'dynamic_field':
-            return exprHasPossibleThrowCall(expr.base, shadowedBuiltins, binding) ||
-                exprHasPossibleThrowCall(expr.keyExpr, shadowedBuiltins, binding)
-        case 'indexed_access':
-            return exprHasPossibleThrowCall(expr.base, shadowedBuiltins, binding) ||
-                expr.indexExprs.some(index => exprHasPossibleThrowCall(index, shadowedBuiltins, binding)) ||
-                expr.trailingSegments.some(segment => {
-                    if (segment.kind === 'dynamic') {
-                        return exprHasPossibleThrowCall(segment.keyExpr, shadowedBuiltins, binding)
-                    }
-                    if (segment.kind === 'index') {
-                        return segment.indexExprs.some(index => exprHasPossibleThrowCall(index, shadowedBuiltins, binding))
-                    }
-                    return false
-                })
-        default:
-            return false
+    } else if (expr.kind === 'var') {
+        return binding?.isAlwaysThrowExpr(expr) === true
     }
+    return someFieldExprChild(
+        expr,
+        (child, evaluation) => evaluation !== 'deferred' && exprHasPossibleThrowCall(child, shadowedBuiltins, binding)
+    )
 }
 
 function hasPossibleEarlyExitInBlock (
