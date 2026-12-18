@@ -491,12 +491,15 @@ describe('MatlabSymbolCatalog', () => {
 
         const compileSym = byUriAndPath.get(`${canonicalFileKey(COMPILE_URI)}#compile`)
         assert.strictEqual(compileSym?.qualifiedName, 'aa.scenario.compile')
+        assert.strictEqual(compileSym?.containerName, 'aa.scenario')
 
         const innerSym = byUriAndPath.get(`${canonicalFileKey(COMPILE_URI)}#compile/inner`)
         assert.strictEqual(innerSym?.qualifiedName, 'aa.scenario.compile/inner')
+        assert.strictEqual(innerSym?.containerName, 'aa.scenario.compile')
 
         const buildResultSym = byUriAndPath.get(`${canonicalFileKey(COMPILE_URI)}#buildResult`)
         assert.strictEqual(buildResultSym?.qualifiedName, 'aa.scenario.compile/buildResult')
+        assert.strictEqual(buildResultSym?.containerName, 'aa.scenario')
 
         assert.strictEqual(byUriAndPath.get(`${canonicalFileKey(CODEC_URI)}#typedJsonCodec`)?.qualifiedName, 'testutil.typedJsonCodec')
         assert.strictEqual(byUriAndPath.get(`${canonicalFileKey(CODEC_URI)}#typedJsonCodec/encode`)?.qualifiedName, 'testutil.typedJsonCodec.encode')

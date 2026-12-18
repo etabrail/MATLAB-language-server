@@ -280,10 +280,6 @@ export function formatPathSegment (seg: SymbolPathSegment): string {
     return seg.overloadIndex != null ? `${seg.name}[${seg.overloadIndex}]` : seg.name
 }
 
-export function formatNamePathSegments (segments: readonly SymbolPathSegment[]): string {
-    return segments.map(formatPathSegment).join('/')
-}
-
 export function nodeToSegment (node: PhysicalSymbolNode): SymbolPathSegment {
     return node.overloadIndex != null
         ? { name: node.symbol.name, overloadIndex: node.overloadIndex }
@@ -295,7 +291,7 @@ export function nodeToSegment (node: PhysicalSymbolNode): SymbolPathSegment {
  * from a file's path context and a lexical symbol chain, preserving opaque dotted names
  * such as `get.Prop`, `set.Prop`, and converter methods (`pkg.Type`).
  */
-export function computeQualifiedSegmentsFromChain (
+function computeQualifiedSegmentsFromChain (
     ctx: MatlabPathContext,
     chain: readonly PhysicalSymbolNode[]
 ): StructuredQualifiedSegments | undefined {
@@ -396,28 +392,6 @@ export function formatQualifiedSegments (segments: StructuredQualifiedSegments):
     return `${dotPart}/${slashPart}`
 }
 
-export function computeContainerNameFromChain (
-    ctx: MatlabPathContext,
-    chain: readonly PhysicalSymbolNode[]
-): string {
-    if (chain.length > 1) {
-        const parentChain = chain.slice(0, -1)
-        const parentSegs = computeQualifiedSegmentsFromChain(ctx, parentChain)
-        return parentSegs != null
-            ? formatQualifiedSegments(parentSegs)
-            : parentChain.map(c => c.symbol.name).join('/')
-    }
-    if (ctx.isPrivate) {
-        return 'private'
-    }
-    if (ctx.classFolder != null && !ctx.isClassdefFile) {
-        return ctx.packageParts.length > 0
-            ? `${ctx.packageParts.join('.')}.${ctx.classFolder}`
-            : ctx.classFolder
-    }
-    return ctx.packageParts.join('.')
-}
-
 export interface PhysicalSymbolPathInfo {
     readonly namePathSegments: readonly SymbolPathSegment[]
     readonly namePath: string
@@ -437,23 +411,37 @@ export function visitPhysicalSymbolTree<T> (
 ): void {
     const chain: PhysicalSymbolNode[] = []
     const segments: SymbolPathSegment[] = []
+    const rootContainerName = ctx.isPrivate
+        ? 'private'
+        : (ctx.classFolder != null && !ctx.isClassdefFile
+                ? [...ctx.packageParts, ctx.classFolder].join('.')
+                : ctx.packageParts.join('.'))
 
-    const visitNodes = (nodes: readonly PhysicalSymbolNode[], parentContext: T | undefined): void => {
+    const visitNodes = (
+        nodes: readonly PhysicalSymbolNode[],
+        parentContext: T | undefined,
+        parentPath: PhysicalSymbolPathInfo | undefined,
+        parentRawNamePath: string
+    ): void => {
         for (const node of nodes) {
+            const segment = nodeToSegment(node)
             chain.push(node)
-            segments.push(nodeToSegment(node))
+            segments.push(segment)
 
             const structuredQualifiedSegments = computeQualifiedSegmentsFromChain(ctx, chain)
+            const qualifiedName = structuredQualifiedSegments != null ? formatQualifiedSegments(structuredQualifiedSegments) : undefined
+            const formattedSegment = formatPathSegment(segment)
+            const rawNamePath = parentPath == null ? node.symbol.name : `${parentRawNamePath}/${node.symbol.name}`
             const path: PhysicalSymbolPathInfo = {
                 namePathSegments: segments.slice(),
-                namePath: formatNamePathSegments(segments),
+                namePath: parentPath == null ? formattedSegment : `${parentPath.namePath}/${formattedSegment}`,
                 structuredQualifiedSegments,
-                qualifiedName: structuredQualifiedSegments != null ? formatQualifiedSegments(structuredQualifiedSegments) : undefined,
-                containerName: computeContainerNameFromChain(ctx, chain)
+                qualifiedName,
+                containerName: parentPath == null ? rootContainerName : parentPath.qualifiedName ?? parentRawNamePath
             }
             const context = visit(node, path, parentContext)
             if (node.children.length > 0) {
-                visitNodes(node.children, context)
+                visitNodes(node.children, context, path, rawNamePath)
             }
 
             chain.pop()
@@ -461,5 +449,5 @@ export function visitPhysicalSymbolTree<T> (
         }
     }
 
-    visitNodes(roots, undefined)
+    visitNodes(roots, undefined, undefined, '')
 }

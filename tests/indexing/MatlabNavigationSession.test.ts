@@ -577,6 +577,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         const source = [
             'function first()',
             '    function nested()',
+            '        function inner()',
+            '        end',
             '    end',
             'end',
             'function second()',
@@ -585,21 +587,32 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             'end'
         ].join('\n')
         const codeInfo = buildNavigationCodeInfo(source)
-        const [first, firstNested, second, secondNested] = codeInfo.globalScope.functionScopes
-        first.range = [0, 0, 3, 3]
-        first.nestedScopes = [{ ...firstNested, range: [1, 4, 2, 7], isPublic: false }]
-        second.range = [4, 0, 7, 3]
-        second.nestedScopes = [{ ...secondNested, range: [5, 4, 6, 7], isPublic: false }]
+        const [first, firstNested, firstInner, second, secondNested] = codeInfo.globalScope.functionScopes
+        first.range = [0, 0, 5, 3]
+        first.nestedScopes = [{
+            ...firstNested,
+            range: [1, 4, 4, 7],
+            isPublic: false,
+            nestedScopes: [{ ...firstInner, range: [2, 8, 3, 11], isPublic: false }]
+        }]
+        second.range = [6, 0, 9, 3]
+        second.nestedScopes = [{ ...secondNested, range: [7, 4, 8, 7], isPublic: false }]
         codeInfo.globalScope.functionScopes = [first, second]
         h.seedClosed(uri, source, { codeInfo })
 
-        const nested = physicalFileFor(h, uri).symbols.filter(node => node.namePath.endsWith('/nested'))
+        const symbols = physicalFileFor(h, uri).symbols
+        const nested = symbols.filter(node => node.namePath.endsWith('/nested'))
         assert.strictEqual(nested.length, 2)
         assert.deepStrictEqual(nested.map(node => node.namePath), ['first/nested', 'second/nested'])
         assert.deepStrictEqual(nested.map(node => node.namePathSegments), [
             [{ name: 'first' }, { name: 'nested' }],
             [{ name: 'second' }, { name: 'nested' }]
         ])
+        assert.deepStrictEqual(nested.map(node => node.containerName), ['first', 'second'])
+        const inner = symbols.find(node => node.namePath === 'first/nested/inner')
+        assert.ok(inner != null)
+        assert.deepStrictEqual(inner.namePathSegments, [{ name: 'first' }, { name: 'nested' }, { name: 'inner' }])
+        assert.strictEqual(inner.containerName, 'first/nested')
     })
 
     it('rejects navigation entities and occurrences backed by another file', () => {
