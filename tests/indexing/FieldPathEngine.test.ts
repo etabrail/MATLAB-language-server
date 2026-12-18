@@ -14,6 +14,7 @@ import {
     StructShapeAnalysis
 } from '../../src/indexing/FieldPathEngine'
 import { canonicalFileKey, toCanonicalFileUri } from '../../src/utils/CanonicalUriUtils'
+import { buildFunctionCodeInfo } from '../helpers/fieldAnalysisTestSupport'
 
 type RangeTuple = [number, number, number, number]
 type RawFunctionInfo = CodeInfo['globalScope']['functionScopes'][number]
@@ -77,85 +78,6 @@ function findPos (source: string, needle: string, occurrence = 0): Position {
     return Position.create(lines.length - 1, lines[lines.length - 1].length)
 }
 
-/**
- * Automatically builds minimal CodeInfo for simple function-only MATLAB test fixtures by scanning
- * `function ...` headers and local variable assignments (mirroring MATLAB's MTree scope boundaries).
- */
-function autoCodeInfoForFunctions (source: string, pkg = '', extra: Partial<CodeInfo> = {}): CodeInfo {
-    const lines = source.split('\n')
-    const fnStarts: Array<{ line: number, name: string, nameCol: number, inputs: string[], outputs: string[] }> = []
-
-    for (let li = 0; li < lines.length; li++) {
-        const m = /^\s*function\s+(?:(?:\[([^\]]*)\]|([A-Za-z]\w*))\s*=\s*)?([A-Za-z]\w*)(?:\s*\(([^)]*)\))?/.exec(lines[li])
-        if (m != null) {
-            const name = m[3]
-            const nameCol = lines[li].indexOf(name, lines[li].indexOf('function') + 8)
-            const outRaw = m[1] ?? m[2] ?? ''
-            const outputs = outRaw.split(/[\s,]+/).filter(x => /^[A-Za-z]\w*$/.test(x))
-            const inRaw = m[4] ?? ''
-            const inputs = inRaw.split(/[\s,]+/).filter(x => /^[A-Za-z]\w*$/.test(x))
-            fnStarts.push({ line: li, name, nameCol, inputs, outputs })
-        }
-    }
-
-    const functionScopes: RawFunctionInfo[] = []
-    for (let i = 0; i < fnStarts.length; i++) {
-        const cur = fnStarts[i]
-        const endLine = i + 1 < fnStarts.length ? fnStarts[i + 1].line - 1 : lines.length - 1
-        const varDefs: RawFunctionInfo['variableDefinitions'] = []
-        const unboundRefs: RawFunctionInfo['functionOrUnboundReferences'] = []
-
-        for (let li = cur.line + 1; li <= endLine; li++) {
-            const assignMatch = /^\s*([A-Za-z]\w*)\s*=(?!=)/.exec(lines[li])
-            if (assignMatch != null) {
-                const vName = assignMatch[1]
-                const col = lines[li].indexOf(vName)
-                varDefs.push({
-                    name: vName,
-                    range: [li, col, li, col + vName.length],
-                    components: [{ name: vName, range: [li, col, li, col + vName.length] }]
-                })
-            }
-            for (const builtin of ['eval', 'evalc', 'evalin', 'assignin', 'run', 'import']) {
-                const re = new RegExp(`\\b${builtin}\\b`, 'g')
-                let bm = re.exec(lines[li])
-                while (bm != null) {
-                    unboundRefs.push({
-                        name: builtin,
-                        range: [li, bm.index, li, bm.index + builtin.length],
-                        components: [{ name: builtin, range: [li, bm.index, li, bm.index + builtin.length] }]
-                    })
-                    bm = re.exec(lines[li])
-                }
-            }
-        }
-
-        functionScopes.push(makeRawFunction(
-            cur.name,
-            [cur.line, cur.nameCol, cur.line, cur.nameCol + cur.name.length],
-            [cur.line, 0, endLine, lines[endLine].length],
-            {
-                inputArgs: cur.inputs,
-                outputArgs: cur.outputs,
-                variableDefinitions: varDefs,
-                functionOrUnboundReferences: unboundRefs
-            }
-        ))
-    }
-
-    return makeCodeInfo({
-        package: pkg,
-        globalScope: {
-            variableDefinitions: [],
-            variableReferences: [],
-            functionOrUnboundReferences: [],
-            globals: [],
-            functionScopes
-        },
-        ...extra
-    })
-}
-
 function makeWorkspace (options: {
     pathMap?: Record<string, string>
     externalMetadata?: Record<string, { name: string, isSealed?: boolean, transitiveSuperclasses?: string[] }>
@@ -167,7 +89,7 @@ function makeWorkspace (options: {
 
     const addFile = (fsPath: string, source: string, pkg = '', customCodeInfo?: CodeInfo): string => {
         const uri = toCanonicalFileUri(fsPath)
-        const ci = customCodeInfo ?? autoCodeInfoForFunctions(source, pkg)
+        const ci = customCodeInfo ?? buildFunctionCodeInfo(source, pkg)
         const digest = createHash('sha256').update(source, 'utf8').digest('hex')
         fileInfoIndex.parseAndStoreCodeInfo(uri, ci, source, digest)
         const key = canonicalFileKey(uri)
@@ -298,6 +220,231 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         assert.deepStrictEqual(result.readers.map(r => r.expression), ['s.value'])
         assert.deepStrictEqual(result.unresolvedCandidates.map(c => c.expression), ['cfg.(key)'])
         assert.deepStrictEqual(result.coverageCauses, [{ kind: 'unresolved_candidates', affects: ['reader'] }])
+    })
+
+    it('preserves dynamic constructor values and their reader cursors', async () => {
+        const cases = [
+            { thirdLine: "t = struct('out',s.x);", readerCharacter: 19 },
+            { thirdLine: 't = struct(key,s.x);', readerCharacter: 17 },
+            { thirdLine: 't = struct(s.name,s.x);', readerCharacter: 20 },
+            { thirdLine: 't = struct(key,{s.x});', readerCharacter: 18 },
+            { thirdLine: "t = struct(key,s.x,'other',s.z);", readerCharacter: 17 }
+        ]
+        for (const fixture of cases) {
+            const ws = makeWorkspace()
+            const source = [
+                'function t = consumer(key)',
+                "s = struct('x',1,'name','new','z',2);",
+                fixture.thirdLine,
+                'end'
+            ].join('\n')
+            const uri = ws.addFile('/repo/consumer.m', source)
+            const result = await ws.query(uri, Position.create(1, 12))
+            assert.deepStrictEqual(result.readers.map(reader => [reader.range.start.line, reader.range.start.character]), [[2, fixture.readerCharacter]])
+
+            const reverse = await ws.query(uri, Position.create(2, fixture.readerCharacter))
+            assert.deepStrictEqual(reverse.producers.map(producer => [producer.range.start.line, producer.range.start.character]), [[1, 12]])
+
+            const shape = await ws.queryShape(uri, Position.create(1, 0))
+            assert.strictEqual(shape.fields.x.consumed, 'required')
+            assert.strictEqual(shape.fields.x.readers.length, 1)
+        }
+    })
+
+    it('keeps a skipped workspace override distinct from the built-in on the same cached syntax', async () => {
+        const pathMap: Record<string, string> = { setfield: '/repo/private/setfield.m' }
+        const ws = makeWorkspace({ pathMap })
+        const consumer = [
+            'function v = consumer()',
+            "s = struct('x',1);",
+            "s = setfield(s,'y',2);",
+            'v = s.y;',
+            'end'
+        ].join('\n')
+        const helper = [
+            'function s = setfield(s,key,val)',
+            's.x = val;',
+            'end'
+        ].join('\n')
+        const consumerUri = ws.addFile('/repo/consumer.m', consumer)
+        const helperUri = ws.addFile('/repo/private/setfield.m', helper)
+
+        const indexed = await ws.query(consumerUri, findPos(consumer, 'y', 1))
+        assert.ok(indexed.producers.every(producer => producer.expression !== 's.x = val;'))
+
+        ws.deps.fileInfoIndex.markFileSkipped(helperUri, 'size limit')
+        const skipped = await ws.query(consumerUri, findPos(consumer, 'y', 1))
+        assert.strictEqual(skipped.producers.length, 0)
+        assert.ok(skipped.unresolvedCandidates.some(candidate => candidate.kind === 'unresolved_call_edge'))
+        assert.ok(skipped.skippedFiles.includes(helperUri))
+
+        delete pathMap.setfield
+        const builtin = await ws.query(consumerUri, findPos(consumer, 'y', 1))
+        assert.ok(builtin.producers.some(producer => producer.range.start.line === 2 && producer.syntaxKind === 'setfield_literal'))
+    })
+
+    it('recomputes constructor cell proofs from the selected zeros target', async () => {
+        const pathMap: Record<string, string> = { zeros: '/repo/private/zeros.m' }
+        const ws = makeWorkspace({ pathMap })
+        const source = [
+            'function v = consumer()',
+            "s = struct('x',zeros(1,2));",
+            'v = [s.x];',
+            'end'
+        ].join('\n')
+        const helper = [
+            'function v = zeros(a,b)',
+            'v = {a,b};',
+            'end'
+        ].join('\n')
+        const uri = ws.addFile('/repo/consumer.m', source)
+        ws.addFile('/repo/private/zeros.m', helper)
+
+        const overridden = await ws.query(uri, findPos(source, 'x', 1))
+        assert.ok(overridden.unresolvedCandidates.some(candidate => candidate.kind === 'non_scalar_indexing'))
+        const overriddenShape = await ws.queryShape(uri, Position.create(1, 0))
+        assert.ok(overriddenShape.unresolvedCandidates.some(candidate => candidate.kind === 'non_scalar_indexing'))
+        assert.ok(overriddenShape.coverageCauses.some(cause => cause.kind === 'unresolved_candidates'))
+
+        delete pathMap.zeros
+        const builtin = await ws.query(uri, findPos(source, 'x', 1))
+        assert.ok(!builtin.unresolvedCandidates.some(candidate => candidate.kind === 'non_scalar_indexing'))
+        const builtinShape = await ws.queryShape(uri, Position.create(1, 0))
+        assert.ok(!builtinShape.unresolvedCandidates.some(candidate => candidate.kind === 'non_scalar_indexing'))
+    })
+
+    it('stops eager operands at a mandatory throw but keeps deferred and short-circuit controls reachable', async () => {
+        for (const assignment of [
+            "t = setfield(s,'y',mustFail());",
+            "t = struct('y',mustFail());"
+        ]) {
+            const ws = makeWorkspace({ pathMap: { mustFail: '/repo/mustFail.m' } })
+            const consumer = [
+                'function v = consumer(cond)',
+                "s = struct('y',1);",
+                'if cond',
+                assignment,
+                's.y = 3;',
+                'end',
+                'v = s.y;',
+                'end'
+            ].join('\n')
+            const helper = "function v = mustFail()\nerror('halt');\nend"
+            const uri = ws.addFile('/repo/consumer.m', consumer)
+            ws.addFile('/repo/mustFail.m', helper)
+            const result = await ws.query(uri, findPos(consumer, 'y', 3))
+            assert.ok(!result.producers.some(producer => producer.range.start.line === 4))
+            assert.ok(result.producers.some(producer => producer.range.start.line === 1))
+        }
+
+        for (const assignment of ['t = @()mustFail();', 't = false && mustFail();']) {
+            const ws = makeWorkspace({ pathMap: { mustFail: '/repo/mustFail.m' } })
+            const consumer = [
+                'function v = consumer()',
+                "s = struct('y',1);",
+                assignment,
+                's.y = 3;',
+                'v = s.y;',
+                'end'
+            ].join('\n')
+            const uri = ws.addFile('/repo/consumer.m', consumer)
+            ws.addFile('/repo/mustFail.m', "function v = mustFail()\nerror('halt');\nend")
+            const result = await ws.query(uri, findPos(consumer, 'y', 2))
+            assert.ok(result.producers.some(producer => producer.range.start.line === 3), assignment)
+        }
+    })
+
+    it('invalidates persistent initialization after a nested throwing operand', async () => {
+        const ws = makeWorkspace({ pathMap: { mustFail: '/repo/mustFail.m' } })
+        const source = [
+            'function v = consumer()',
+            'persistent s',
+            'if isempty(s)',
+            "s = struct('y',1);",
+            "t = setfield(s,'y',mustFail());",
+            's.y = 3;',
+            'end',
+            'v = s.y;',
+            'end'
+        ].join('\n')
+        const uri = ws.addFile('/repo/consumer.m', source)
+        ws.addFile('/repo/mustFail.m', "function v = mustFail()\nerror('halt');\nend")
+        const result = await ws.tryQuery(uri, Position.create(7, 6))
+        assert.ok(result.outcome === 'analyzed', JSON.stringify(result))
+        assert.ok(result.unresolvedCandidates.some(candidate => candidate.kind === 'mutated_persistent_storage'))
+        assert.ok(!result.producers.some(producer => producer.range.start.line === 5))
+    })
+
+    it('preserves pre-throw reads and catch state without evaluating later operands', async () => {
+        const ws = makeWorkspace({
+            pathMap: { combine: '/repo/combine.m', mustFail: '/repo/mustFail.m' }
+        })
+        const source = [
+            'function v = consumer()',
+            "s = struct('x',1,'z',2);",
+            'try',
+            '[a,b] = combine(s.x,mustFail(),s.z);',
+            'catch',
+            'v = s.x;',
+            'end',
+            'end'
+        ].join('\n')
+        const uri = ws.addFile('/repo/consumer.m', source)
+        ws.addFile('/repo/combine.m', 'function v = combine(varargin)\nv = 1;\nend')
+        ws.addFile('/repo/mustFail.m', "function v = mustFail()\nerror('halt');\nend")
+
+        const x = await ws.query(uri, Position.create(1, 12))
+        assert.deepStrictEqual(x.readers.map(reader => [reader.range.start.line, reader.range.start.character]), [[3, 18], [5, 6]])
+        const z = await ws.query(uri, Position.create(1, 18))
+        assert.strictEqual(z.readers.length, 0)
+
+        const dynamicWs = makeWorkspace({ pathMap: { mustFail: '/repo/mustFail.m' } })
+        const dynamicSource = [
+            'function v = consumer()',
+            "s = struct('x',1);",
+            'try',
+            's.(mustFail()) = 3;',
+            'catch',
+            'v = s.x;',
+            'end',
+            'end'
+        ].join('\n')
+        const dynamicUri = dynamicWs.addFile('/repo/consumer.m', dynamicSource)
+        dynamicWs.addFile('/repo/mustFail.m', "function v = mustFail()\nerror('halt');\nend")
+        const dynamic = await dynamicWs.query(dynamicUri, Position.create(1, 12))
+        assert.deepStrictEqual(dynamic.readers.map(reader => [reader.range.start.line, reader.range.start.character]), [[5, 6]])
+    })
+
+    it('does not apply built-in caller workspace effects to returning workspace overrides', async () => {
+        for (const calleeName of ['assignin', 'evalin']) {
+            const pathMap: Record<string, string> = { [calleeName]: `/repo/private/${calleeName}.m` }
+            const ws = makeWorkspace({ pathMap })
+            const call = calleeName === 'assignin'
+                ? "assignin('caller','cfg',struct('x',99));"
+                : "evalin('caller','cfg.x');"
+            const consumer = [
+                'function v = consumer()',
+                "cfg = struct('x',1);",
+                'step();',
+                'v = cfg.x;',
+                'end',
+                'function step()',
+                call,
+                'end'
+            ].join('\n')
+            const helper = calleeName === 'assignin'
+                ? "function varargout = assignin(varargin)\ndisp('ok');\nend"
+                : 'function v = evalin(varargin)\nv = 1;\nend'
+            const uri = ws.addFile('/repo/consumer.m', consumer)
+            ws.addFile(`/repo/private/${calleeName}.m`, helper)
+
+            const overridden = await ws.query(uri, findPos(consumer, 'x', 1))
+            assert.ok(!overridden.unresolvedCandidates.some(candidate => candidate.kind === 'eval_or_assignin_taint'))
+
+            delete pathMap[calleeName]
+            const builtin = await ws.query(uri, findPos(consumer, 'x', 1))
+            assert.ok(builtin.unresolvedCandidates.some(candidate => candidate.kind === 'eval_or_assignin_taint'))
+        }
     })
 
     it('keeps overlapping unlinked field reads when querying a nested path', async () => {

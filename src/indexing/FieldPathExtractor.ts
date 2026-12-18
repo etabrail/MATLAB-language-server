@@ -57,10 +57,18 @@ export interface KeyLiteralItem {
 
 export type StructLiteralShape = 'scalar' | 'non_scalar' | 'unknown_cell' | 'conversion'
 
-export interface StructLiteralEntry {
-    readonly key: string
-    readonly keyRange: Range
-    readonly value: FieldExpr
+export type StructLiteralValueWrapper = 'direct' | 'singleton_cell' | 'empty_cell' | 'multi_cell'
+
+export interface StructLiteralOperand {
+    readonly keyExpr: FieldExpr
+    readonly valueExpr?: FieldExpr
+    readonly knownKey?: KeyLiteralItem
+    readonly valueWrapper: StructLiteralValueWrapper
+}
+
+export interface StructLiteralShapeResult {
+    readonly shape: StructLiteralShape
+    readonly shapeReason?: string
 }
 
 export interface FieldCallExpr {
@@ -126,8 +134,7 @@ export type FieldExpr =
         readonly kind: 'struct_literal'
         readonly originalCall?: FieldCallExpr
         readonly shape: StructLiteralShape
-        readonly entries: readonly StructLiteralEntry[]
-        readonly dynamicKeyExprs: readonly FieldExpr[]
+        readonly operands: readonly StructLiteralOperand[]
         readonly conversionArg?: FieldExpr
         readonly shapeReason?: string
         readonly range: Range
@@ -398,12 +405,8 @@ export interface ScopeFieldIR {
     readonly statements: readonly FieldStmt[]
     readonly hasSerialLoop: boolean
     readonly syntaxIssues: readonly FieldSyntaxIssue[]
-    readonly hasLocalEvalTaint: boolean
     readonly hasCallerWorkspaceMutation: boolean
     readonly hasBaseWorkspaceMutation: boolean
-    readonly localEvalRanges: ReadonlyArray<{ readonly range: Range, readonly expression: string, readonly reason: string }>
-    readonly callerEvalRanges: ReadonlyArray<{ readonly range: Range, readonly expression: string, readonly reason: string }>
-    readonly baseEvalRanges: ReadonlyArray<{ readonly range: Range, readonly expression: string, readonly reason: string }>
 }
 
 export interface FileFieldPathIR {
@@ -1023,7 +1026,7 @@ export function parseStaticRowStringArrayLiterals (expr: FieldExpr): readonly Ke
     return keys.length > 0 ? keys : null
 }
 
-function isProvenNonCellValueExpr (expr: FieldExpr, ctx: ParseContext): boolean {
+export function isProvenNonCellValueExpr (expr: FieldExpr, isUnshadowedBuiltin: (name: string) => boolean): boolean {
     if (expr.kind === 'literal') {
         return true
     }
@@ -1037,15 +1040,36 @@ function isProvenNonCellValueExpr (expr: FieldExpr, ctx: ParseContext): boolean 
         return expr.isProvenNonCellScalar
     }
     if (expr.kind === 'call') {
-        return (
-            PROVEN_NON_CELL_BUILTINS.has(expr.calleeName) &&
-            !ctx.shadowedBuiltins.has(expr.calleeName) &&
-            !ctx.localVarNames.has(expr.calleeName) &&
-            !ctx.lambdaParams.has(expr.calleeName) &&
-            !ctx.hasWildcardImport
-        )
+        return PROVEN_NON_CELL_BUILTINS.has(expr.calleeName) && isUnshadowedBuiltin(expr.calleeName)
     }
     return false
+}
+
+export function deriveStructLiteralShape (
+    operands: readonly StructLiteralOperand[],
+    isProvenNonCell: (expr: FieldExpr) => boolean
+): StructLiteralShapeResult {
+    let shape: StructLiteralShape = 'scalar'
+    let shapeReason: string | undefined
+    for (const operand of operands) {
+        const value = operand.valueExpr
+        if (value == null) {
+            return {
+                shape: 'unknown_cell',
+                shapeReason: 'Odd argument count in struct(...) call (possible varargin/cell expansion).'
+            }
+        }
+        if (operand.valueWrapper === 'empty_cell' || operand.valueWrapper === 'multi_cell') {
+            shape = 'non_scalar'
+            shapeReason = operand.valueWrapper === 'empty_cell'
+                ? 'Empty cell argument in struct(...) creates a 0x0 non-scalar struct array.'
+                : 'Multi-element cell argument in struct(...) creates a non-scalar struct array.'
+        } else if (operand.valueWrapper === 'direct' && !isProvenNonCell(value) && shape === 'scalar') {
+            shape = 'unknown_cell'
+            shapeReason = `Value argument "${value.range.start.line + 1}:${value.range.start.character + 1}" in struct(...) is not statically proven non-cell.`
+        }
+    }
+    return { shape, shapeReason }
 }
 
 function isProvenLiteralOne (expr: FieldExpr): boolean {
@@ -1087,11 +1111,11 @@ function collectReferencedVarsInExpr (expr: FieldExpr, boundParams: ReadonlySet<
             }
             break
         case 'struct_literal':
-            for (const entry of expr.entries) {
-                collectReferencedVarsInExpr(entry.value, boundParams, out)
-            }
-            for (const dk of expr.dynamicKeyExprs) {
-                collectReferencedVarsInExpr(dk, boundParams, out)
+            for (const operand of expr.operands) {
+                collectReferencedVarsInExpr(operand.keyExpr, boundParams, out)
+                if (operand.valueExpr != null) {
+                    collectReferencedVarsInExpr(operand.valueExpr, boundParams, out)
+                }
             }
             if (expr.conversionArg != null) {
                 collectReferencedVarsInExpr(expr.conversionArg, boundParams, out)
@@ -1275,8 +1299,7 @@ function parseSpecialBuiltinCall (
             return {
                 kind: 'struct_literal',
                 shape: 'scalar',
-                entries: [],
-                dynamicKeyExprs: [],
+                operands: [],
                 range: fullRange,
                 rawText
             }
@@ -1285,70 +1308,48 @@ function parseSpecialBuiltinCall (
             return {
                 kind: 'struct_literal',
                 shape: 'conversion',
-                entries: [],
-                dynamicKeyExprs: [],
+                operands: [],
                 conversionArg: args[0],
                 shapeReason: 'struct(expr) conversion cannot be statically decomposed into scalar literal fields.',
                 range: fullRange,
                 rawText
             }
         }
-        if (args.length % 2 !== 0) {
-            return {
-                kind: 'struct_literal',
-                shape: 'unknown_cell',
-                entries: [],
-                dynamicKeyExprs: args,
-                shapeReason: 'Odd argument count in struct(...) call (possible varargin/cell expansion).',
-                range: fullRange,
-                rawText
-            }
-        }
 
-        const entries: StructLiteralEntry[] = []
-        const dynamicKeyExprs: FieldExpr[] = []
-        let shape: StructLiteralShape = 'scalar'
-        let shapeReason: string | undefined
-
+        const operands: StructLiteralOperand[] = []
         for (let idx = 0; idx < args.length; idx += 2) {
             const keyArg = args[idx]
             const valArg = args[idx + 1]
-            let unwrappedVal = valArg
-
-            if (valArg.kind === 'cell_literal') {
+            let valueExpr = valArg
+            let valueWrapper: StructLiteralValueWrapper = 'direct'
+            if (valArg?.kind === 'cell_literal') {
                 if (valArg.isSingleton && valArg.elements.length === 1) {
-                    // Singleton cell `{entries}` produces a SCALAR struct whose field holds `entries`
-                    unwrappedVal = valArg.elements[0]
+                    valueExpr = valArg.elements[0]
+                    valueWrapper = 'singleton_cell'
                 } else {
-                    // Empty `{}` or multi-element `{1, 2}` creates a non-scalar struct array
-                    shape = 'non_scalar'
-                    shapeReason = valArg.isEmpty
-                        ? 'Empty cell argument in struct(...) creates a 0x0 non-scalar struct array.'
-                        : 'Multi-element cell argument in struct(...) creates a non-scalar struct array.'
-                }
-            } else if (!isProvenNonCellValueExpr(valArg, ctx)) {
-                if (shape === 'scalar') {
-                    shape = 'unknown_cell'
-                    shapeReason = `Value argument "${ctx.text.slice(argSpans[idx + 1].startOffset, argSpans[idx + 1].endOffset).trim()}" in struct(...) is not statically proven non-cell.`
+                    valueWrapper = valArg.isEmpty ? 'empty_cell' : 'multi_cell'
                 }
             }
-
-            if (keyArg.kind === 'literal' && keyArg.scalarType === 'string' && keyArg.stringValue != null) {
-                entries.push({
-                    key: keyArg.stringValue,
-                    keyRange: keyArg.innerRange ?? keyArg.range,
-                    value: unwrappedVal
-                })
-            } else {
-                dynamicKeyExprs.push(keyArg)
-            }
+            const knownKey = keyArg.kind === 'literal' && keyArg.scalarType === 'string' && keyArg.stringValue != null
+                ? { key: keyArg.stringValue, range: keyArg.innerRange ?? keyArg.range }
+                : undefined
+            operands.push({ keyExpr: keyArg, valueExpr, knownKey, valueWrapper })
         }
+        const { shape, shapeReason } = deriveStructLiteralShape(
+            operands,
+            value => isProvenNonCellValueExpr(
+                value,
+                name => !ctx.shadowedBuiltins.has(name) &&
+                    !ctx.localVarNames.has(name) &&
+                    !ctx.lambdaParams.has(name) &&
+                    !ctx.hasWildcardImport
+            )
+        )
 
         return {
             kind: 'struct_literal',
             shape,
-            entries,
-            dynamicKeyExprs,
+            operands,
             shapeReason,
             range: fullRange,
             rawText
@@ -3058,8 +3059,35 @@ function exprHasPossibleThrowCall (
         case 'cell_literal':
             return expr.elements.some(e => exprHasPossibleThrowCall(e, shadowedBuiltins, binding))
         case 'struct_literal':
-            return expr.entries.some(e => exprHasPossibleThrowCall(e.value, shadowedBuiltins, binding)) ||
-                expr.dynamicKeyExprs.some(e => exprHasPossibleThrowCall(e, shadowedBuiltins, binding))
+            return expr.operands.some(operand =>
+                exprHasPossibleThrowCall(operand.keyExpr, shadowedBuiltins, binding) ||
+                (operand.valueExpr != null && exprHasPossibleThrowCall(operand.valueExpr, shadowedBuiltins, binding))
+            ) || (expr.conversionArg != null && exprHasPossibleThrowCall(expr.conversionArg, shadowedBuiltins, binding))
+        case 'setfield':
+        case 'getfield':
+        case 'orderfields':
+            return expr.allArgs.some(arg => exprHasPossibleThrowCall(arg, shadowedBuiltins, binding))
+        case 'isfield':
+        case 'rmfield':
+            return exprHasPossibleThrowCall(expr.base, shadowedBuiltins, binding) ||
+                (expr.dynamicKey != null && exprHasPossibleThrowCall(expr.dynamicKey, shadowedBuiltins, binding))
+        case 'fieldnames':
+            return exprHasPossibleThrowCall(expr.base, shadowedBuiltins, binding)
+        case 'dynamic_field':
+            return exprHasPossibleThrowCall(expr.base, shadowedBuiltins, binding) ||
+                exprHasPossibleThrowCall(expr.keyExpr, shadowedBuiltins, binding)
+        case 'indexed_access':
+            return exprHasPossibleThrowCall(expr.base, shadowedBuiltins, binding) ||
+                expr.indexExprs.some(index => exprHasPossibleThrowCall(index, shadowedBuiltins, binding)) ||
+                expr.trailingSegments.some(segment => {
+                    if (segment.kind === 'dynamic') {
+                        return exprHasPossibleThrowCall(segment.keyExpr, shadowedBuiltins, binding)
+                    }
+                    if (segment.kind === 'index') {
+                        return segment.indexExprs.some(index => exprHasPossibleThrowCall(index, shadowedBuiltins, binding))
+                    }
+                    return false
+                })
         default:
             return false
     }
@@ -3331,15 +3359,15 @@ function collectDynamicKeyVarsInExpr (expr: FieldExpr, out: Set<string>, targets
             }
             break
         case 'struct_literal':
-            for (const e of expr.entries) {
-                collectDynamicKeyVarsInExpr(e.value, out, targets)
-            }
-            for (const dk of expr.dynamicKeyExprs) {
-                if (dk.kind === 'var') {
-                    out.add(dk.name)
-                    recordKeyTarget(targets, dk.name, null)
+            for (const operand of expr.operands) {
+                if (operand.knownKey == null && operand.keyExpr.kind === 'var') {
+                    out.add(operand.keyExpr.name)
+                    recordKeyTarget(targets, operand.keyExpr.name, null)
                 }
-                collectDynamicKeyVarsInExpr(dk, out, targets)
+                collectDynamicKeyVarsInExpr(operand.keyExpr, out, targets)
+                if (operand.valueExpr != null) {
+                    collectDynamicKeyVarsInExpr(operand.valueExpr, out, targets)
+                }
             }
             break
         case 'fieldnames':
@@ -4617,40 +4645,17 @@ export function extractFileFieldPathIR (
             globalVars: p.globalVars
         }, p.statements)
 
-        // Route Pass 5 eval/assignin/run taint per scope
-        const localEvalRanges: Array<{ range: Range, expression: string, reason: string }> = []
-        const callerEvalRanges: Array<{ range: Range, expression: string, reason: string }> = []
-        const baseEvalRanges: Array<{ range: Range, expression: string, reason: string }> = []
+        // Route Pass 5 workspace effects per scope; attempt-local binding retains only indirect evidence.
+        let hasCallerWorkspaceMutation = false
         let hasBaseWorkspaceMutation = false
-
         for (const ev of dynamicDispatch.evalCalls) {
-            if (ev.scopeKey !== p.entry.scopeKey) {
+            if (ev.scopeKey !== p.entry.scopeKey || (ev.kind !== 'evalin' && ev.kind !== 'assignin')) {
                 continue
             }
-            const evReason = `${ev.kind}(...) executes or mutates dynamic workspace state.`
-            if (ev.kind === 'evalin' || ev.kind === 'assignin') {
-                if (!ev.targetsCallerOrDynamicWorkspace) {
-                    hasBaseWorkspaceMutation = true
-                    baseEvalRanges.push({ range: ev.range, expression: ev.expression, reason: evReason })
-                    if (p.entry.isScriptGlobal) {
-                        localEvalRanges.push({ range: ev.range, expression: ev.expression, reason: evReason })
-                    }
-                } else {
-                    // `'caller'` or dynamic workspace -> propagates to callers!
-                    callerEvalRanges.push({ range: ev.range, expression: ev.expression, reason: evReason })
-                    localEvalRanges.push({ range: ev.range, expression: ev.expression, reason: evReason })
-                }
+            if (ev.targetsCallerOrDynamicWorkspace) {
+                hasCallerWorkspaceMutation = true
             } else {
-                localEvalRanges.push({ range: ev.range, expression: ev.expression, reason: evReason })
-            }
-        }
-        for (const runCall of dynamicDispatch.runCalls) {
-            if (runCall.scopeKey === p.entry.scopeKey) {
-                localEvalRanges.push({
-                    range: runCall.range,
-                    expression: runCall.expression,
-                    reason: 'run(...) executes a script in the caller workspace and may read or mutate struct variables.'
-                })
+                hasBaseWorkspaceMutation = true
             }
         }
 
@@ -4692,12 +4697,8 @@ export function extractFileFieldPathIR (
             nonStructDeclRanges: p.nonStructDeclRanges,
             statements: p.statements,
             syntaxIssues: p.syntaxIssues,
-            hasLocalEvalTaint: localEvalRanges.length > 0,
-            hasCallerWorkspaceMutation: callerEvalRanges.length > 0,
-            hasBaseWorkspaceMutation,
-            localEvalRanges,
-            callerEvalRanges,
-            baseEvalRanges
+            hasCallerWorkspaceMutation,
+            hasBaseWorkspaceMutation
         }
 
         scopes.push(scopeIR)

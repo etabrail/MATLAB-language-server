@@ -69,6 +69,7 @@ export interface FieldAnalysisStdioFixture {
         readonly initial: FieldAnalysisScriptedRevision
         readonly revisionsOnResolve: readonly FieldAnalysisScriptedRevision[]
         readonly continuousInvalidation: boolean
+        readonly skippedSizeLimit?: boolean
     }
 }
 
@@ -175,6 +176,9 @@ export function startFieldAnalysisStdioHarness (options: FieldAnalysisStdioHarne
     // Seed initial closed-file index entries for consumer and helper.
     commitClosedSource(consumerUri, fs.readFileSync(consumerFsPath, 'utf8'))
     commitClosedSource(helperUri, fs.readFileSync(helperFsPath, 'utf8'))
+    if (fixture.helper.skippedSizeLimit === true) {
+        fileInfoIndex.markFileSkipped(helperUri, 'Scripted size limit')
+    }
     eligibleFileKeys.add(canonicalFileKey(consumerUri))
     eligibleFileKeys.add(canonicalFileKey(helperUri))
 
@@ -186,7 +190,7 @@ export function startFieldAnalysisStdioHarness (options: FieldAnalysisStdioHarne
         mutationEpoch: 1,
         eligibleFileKeys,
         failedFiles: [],
-        skippedFiles: []
+        skippedFiles: fixture.helper.skippedSizeLimit === true ? [helperUri] : []
     }
 
     const matlabLifecycleManager = {

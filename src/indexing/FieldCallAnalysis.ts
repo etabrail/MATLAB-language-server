@@ -12,7 +12,7 @@ import {
     ScopeFieldIR
 } from './FieldPathExtractor'
 
-export type FieldCallTarget = ScopeFieldIR | 'external' | 'ambiguous'
+export type FieldCallTarget = ScopeFieldIR | 'external' | 'ambiguous' | 'unavailable'
 
 export interface FieldCallAnalysisDependencies {
     readonly pathResolver: Pick<PathResolver, 'resolvePathDetailed'>
@@ -49,10 +49,9 @@ export class FieldCallAnalysis {
         const analysis = new FieldCallAnalysis(fileIRs, workspaceResolvableNamesLower, deps)
         await analysis.resolveCalls(scopes)
         analysis.selectedScopes = new FieldCallSelection(analysis).selectScopes(scopes)
-        analysis.rebindResolvedTargets()
         analysis.computeAlwaysThrows(analysis.selectedScopes)
         analysis.selectedScopes = analysis.classifyPersistentScopes(analysis.selectedScopes)
-        analysis.rebindResolvedTargets()
+        analysis.selectedScopes = analysis.retainIndirectWorkspaceMutations(analysis.selectedScopes)
         return analysis
     }
 
@@ -60,12 +59,20 @@ export class FieldCallAnalysis {
         return this.selectedScopes
     }
 
-    private rebindResolvedTargets (): void {
-        for (const [key, target] of this.resolvedCalls) {
-            if (target !== 'external' && target !== 'ambiguous') {
-                this.resolvedCalls.set(key, this.selectedScopes.get(target.scopeKey) ?? target)
-            }
+    private retainIndirectWorkspaceMutations (scopes: ReadonlyMap<string, ScopeFieldIR>): ReadonlyMap<string, ScopeFieldIR> {
+        const rebound = new Map<string, ScopeFieldIR>()
+        for (const scope of scopes.values()) {
+            const events = this.fileIRs.get(scope.fileKey)?.dynamicDispatch.evalCalls ?? []
+            const indirect = events.filter(event => event.scopeKey === scope.scopeKey && !event.isDirect)
+            const hasCallerWorkspaceMutation = indirect.some(event =>
+                (event.kind === 'evalin' || event.kind === 'assignin') && event.targetsCallerOrDynamicWorkspace
+            )
+            const hasBaseWorkspaceMutation = indirect.some(event =>
+                (event.kind === 'evalin' || event.kind === 'assignin') && !event.targetsCallerOrDynamicWorkspace
+            )
+            rebound.set(scope.scopeKey, { ...scope, hasCallerWorkspaceMutation, hasBaseWorkspaceMutation })
         }
+        return rebound
     }
 
     private classifyPersistentScopes (scopes: ReadonlyMap<string, ScopeFieldIR>): ReadonlyMap<string, ScopeFieldIR> {
@@ -116,7 +123,11 @@ export class FieldCallAnalysis {
     }
 
     get (callerScope: ScopeFieldIR, calleeName: string): FieldCallTarget | undefined {
-        return this.resolvedCalls.get(FieldCallAnalysis.key(callerScope, calleeName))
+        const target = this.resolvedCalls.get(FieldCallAnalysis.key(callerScope, calleeName))
+        if (target == null || target === 'external' || target === 'ambiguous' || target === 'unavailable') {
+            return target
+        }
+        return this.selectedScopes.get(target.scopeKey) ?? target
     }
 
     isBuiltinShadowedInWorkspace (sc: ScopeFieldIR, builtinName: string): boolean {
@@ -151,8 +162,57 @@ export class FieldCallAnalysis {
         return false
     }
 
+    private isMandatoryAlwaysThrowExpr (sc: ScopeFieldIR, expr: FieldExpr): boolean {
+        if (this.isDirectAlwaysThrowExpr(sc, expr)) {
+            return true
+        }
+        switch (expr.kind) {
+            case 'call':
+                return expr.args.some(arg => this.isMandatoryAlwaysThrowExpr(sc, arg))
+            case 'struct_literal':
+                return expr.operands.some(operand =>
+                    this.isMandatoryAlwaysThrowExpr(sc, operand.keyExpr) ||
+                    (operand.valueExpr != null && this.isMandatoryAlwaysThrowExpr(sc, operand.valueExpr))
+                ) || (expr.conversionArg != null && this.isMandatoryAlwaysThrowExpr(sc, expr.conversionArg))
+            case 'dynamic_field':
+                return this.isMandatoryAlwaysThrowExpr(sc, expr.base) || this.isMandatoryAlwaysThrowExpr(sc, expr.keyExpr)
+            case 'indexed_access':
+                return this.isMandatoryAlwaysThrowExpr(sc, expr.base) ||
+                    expr.indexExprs.some(index => this.isMandatoryAlwaysThrowExpr(sc, index)) ||
+                    expr.trailingSegments.some(segment => {
+                        if (segment.kind === 'dynamic') {
+                            return this.isMandatoryAlwaysThrowExpr(sc, segment.keyExpr)
+                        }
+                        if (segment.kind === 'index') {
+                            return segment.indexExprs.some(index => this.isMandatoryAlwaysThrowExpr(sc, index))
+                        }
+                        return false
+                    })
+            case 'isfield':
+            case 'rmfield':
+                return this.isMandatoryAlwaysThrowExpr(sc, expr.base) ||
+                    (expr.dynamicKey != null && this.isMandatoryAlwaysThrowExpr(sc, expr.dynamicKey))
+            case 'fieldnames':
+                return this.isMandatoryAlwaysThrowExpr(sc, expr.base)
+            case 'setfield':
+            case 'getfield':
+            case 'orderfields':
+                return expr.allArgs.some(arg => this.isMandatoryAlwaysThrowExpr(sc, arg))
+            case 'cell_literal':
+                return expr.elements.some(element => this.isMandatoryAlwaysThrowExpr(sc, element))
+            case 'short_circuit':
+                return expr.operands.length > 0 && this.isMandatoryAlwaysThrowExpr(sc, expr.operands[0])
+            case 'unary_not':
+                return this.isMandatoryAlwaysThrowExpr(sc, expr.operand)
+            case 'composite':
+                return expr.subExprs.some(sub => this.isMandatoryAlwaysThrowExpr(sc, sub))
+            default:
+                return false
+        }
+    }
+
     private isResolvedAlwaysThrow (resolved: FieldCallTarget | undefined): boolean {
-        if (resolved == null || resolved === 'external' || resolved === 'ambiguous') {
+        if (resolved == null || resolved === 'external' || resolved === 'ambiguous' || resolved === 'unavailable') {
             return false
         }
         if (this.alwaysThrowsScopes.has(resolved.scopeKey)) {
@@ -222,6 +282,7 @@ export class FieldCallAnalysis {
 
         const resolvedTargets: ScopeFieldIR[] = []
         const seenScopeKeys = new Set<string>()
+        let sawUnavailableWorkspaceTarget = false
         for (const expr of candidateExprs) {
             const exprParts = expr.split('.')
             const lastLower = exprParts[exprParts.length - 1].toLowerCase()
@@ -241,26 +302,35 @@ export class FieldCallAnalysis {
                 this.shadowedWorkspaceBuiltins.add(cacheKey)
                 const targetFileScopes = this.fileIRs.get(res.canonicalKey)?.scopes ?? []
                 const primary = targetFileScopes.find(s => s.isPrimaryFunction)
-                if (primary != null && !seenScopeKeys.has(primary.scopeKey)) {
-                    seenScopeKeys.add(primary.scopeKey)
-                    resolvedTargets.push(primary)
+                if (primary != null) {
+                    if (!seenScopeKeys.has(primary.scopeKey)) {
+                        seenScopeKeys.add(primary.scopeKey)
+                        resolvedTargets.push(primary)
+                    }
                     continue
                 }
                 const lastSeg = expr.split('.').pop()
                 if (lastSeg != null) {
                     const staticMethod = targetFileScopes.find(s => s.isClassMethod && s.isStaticMethod && s.shortName === lastSeg)
-                    if (staticMethod != null && !seenScopeKeys.has(staticMethod.scopeKey)) {
-                        seenScopeKeys.add(staticMethod.scopeKey)
-                        resolvedTargets.push(staticMethod)
+                    if (staticMethod != null) {
+                        if (!seenScopeKeys.has(staticMethod.scopeKey)) {
+                            seenScopeKeys.add(staticMethod.scopeKey)
+                            resolvedTargets.push(staticMethod)
+                        }
+                        continue
                     }
                 }
+                sawUnavailableWorkspaceTarget = true
             }
         }
 
-        if (resolvedTargets.length === 1) {
+        if (resolvedTargets.length === 1 && !sawUnavailableWorkspaceTarget) {
             return resolvedTargets[0]
         }
-        return resolvedTargets.length > 1 ? 'ambiguous' : 'external'
+        if (resolvedTargets.length > 0) {
+            return 'ambiguous'
+        }
+        return sawUnavailableWorkspaceTarget ? 'unavailable' : 'external'
     }
 
     private collectCallsInExpr (expr: FieldExpr, localVars: ReadonlySet<string>, out: Set<string>): void {
@@ -303,11 +373,11 @@ export class FieldCallAnalysis {
                 }
                 break
             case 'struct_literal':
-                for (const e of expr.entries) {
-                    this.collectCallsInExpr(e.value, localVars, out)
-                }
-                for (const dk of expr.dynamicKeyExprs) {
-                    this.collectCallsInExpr(dk, localVars, out)
+                for (const operand of expr.operands) {
+                    this.collectCallsInExpr(operand.keyExpr, localVars, out)
+                    if (operand.valueExpr != null) {
+                        this.collectCallsInExpr(operand.valueExpr, localVars, out)
+                    }
                 }
                 if (expr.conversionArg != null) {
                     this.collectCallsInExpr(expr.conversionArg, localVars, out)
@@ -465,34 +535,25 @@ export class FieldCallAnalysis {
             if (stmt.kind === 'break' || stmt.kind === 'continue') {
                 return { alwaysThrows: false, mayReturn: sawMayReturn, mayBreakOrContinue: true }
             }
-            if (stmt.kind === 'expr' && this.isDirectAlwaysThrowExpr(sc, stmt.expr)) {
+            if (stmt.kind === 'expr' && this.isMandatoryAlwaysThrowExpr(sc, stmt.expr)) {
                 return {
                     alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue,
                     mayReturn: sawMayReturn,
                     mayBreakOrContinue: sawMayBreakOrContinue
                 }
             }
-            if ((stmt.kind === 'assign' || stmt.kind === 'multi_assign') && this.isDirectAlwaysThrowExpr(sc, stmt.rhs)) {
+            if ((stmt.kind === 'assign' || stmt.kind === 'multi_assign') && this.isMandatoryAlwaysThrowExpr(sc, stmt.rhs)) {
                 return {
                     alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue,
                     mayReturn: sawMayReturn,
                     mayBreakOrContinue: sawMayBreakOrContinue
                 }
             }
-            if (stmt.kind === 'struct_merge' && stmt.requiredBuiltins.some(b => this.isBuiltinShadowedInWorkspace(sc, b))) {
-                const fbOutcome = this.analyzeBlockThrowOutcome(sc, stmt.fallbackStmts)
-                if (fbOutcome.alwaysThrows) {
-                    return {
-                        alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue,
-                        mayReturn: sawMayReturn || fbOutcome.mayReturn,
-                        mayBreakOrContinue: sawMayBreakOrContinue || fbOutcome.mayBreakOrContinue
-                    }
-                }
-                if (fbOutcome.mayReturn) {
-                    sawMayReturn = true
-                }
-                if (fbOutcome.mayBreakOrContinue) {
-                    sawMayBreakOrContinue = true
+            if (stmt.kind === 'struct_merge' && this.isMandatoryAlwaysThrowExpr(sc, stmt.srcExpr)) {
+                return {
+                    alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue,
+                    mayReturn: sawMayReturn,
+                    mayBreakOrContinue: sawMayBreakOrContinue
                 }
             } else if (stmt.kind === 'branch') {
                 const bOutcomes = stmt.branches.map(b => this.analyzeBlockThrowOutcome(sc, b.body))

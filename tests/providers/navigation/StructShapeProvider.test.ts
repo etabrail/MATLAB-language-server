@@ -301,19 +301,27 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             'b = cfg.value;',
             'c = cfg.value;',
             'd = cfg.value;',
+            'e = aRead(cfg);',
             'end'
         ].join('\n'))
+        const helperSource = 'function out = aRead(cfg)\nout = cfg.value;\nend'
+        const helper = h.addFile('/repo/aRead.m', helperSource, { openInEditor: false })
+        h.setOnResolvePathDetailed(name => name === 'aRead' ? makeResolvedPathResult(helper) : { status: 'not_found' })
         const target = h.target(uri, 1, 0)
         const sampled = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
         assert.ok(sampled.outcome === 'analyzed' && 'siteContexts' in sampled)
-        assert.deepStrictEqual(sampled.fields.value.readers?.map(site => site.range.start.line), [5, 6, 7])
+        assert.deepStrictEqual(
+            sampled.fields.value.readers?.map(site => [sampled.sources[sampled.siteContexts[site.contextId].sourceId].uri, site.range.start.line]),
+            [[helper, 1], [uri, 5], [uri, 6]]
+        )
         assert.deepStrictEqual(sampled.fields.value.omittedBySource, [
-            { sourceId: 0, readers: 1 }
+            { sourceId: 0, readers: 2 }
         ])
 
         const counts = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'counts' }, h.documentManager)
         assert.ok(counts.outcome === 'analyzed')
         assert.deepStrictEqual(counts.fields.value.omittedBySource, [
+            { sourceId: 1, readers: 1 },
             { sourceId: 0, producers: 1, readers: 4 }
         ])
     })

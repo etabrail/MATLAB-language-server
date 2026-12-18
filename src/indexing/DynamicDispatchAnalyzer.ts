@@ -1087,6 +1087,7 @@ export function evaluatePurePathExpression (
 
 export interface EvalDispatchCall {
     readonly kind: 'eval' | 'evalin' | 'evalc' | 'assignin'
+    readonly isDirect: boolean
     readonly range: Range
     readonly expression: string
     readonly scopeKey: string
@@ -1331,6 +1332,7 @@ export function analyzeFileDynamicDispatch (
                 expression: exprText,
                 scopeKey: ctx.scopeKey,
                 scope: ctx.scope,
+                isDirect: false,
                 targetsCallerOrDynamicWorkspace: CALLER_CAPABLE_DISPATCH_BUILTINS.has(targetName)
             })
             stringDispatchCalls.push({
@@ -1373,6 +1375,7 @@ export function analyzeFileDynamicDispatch (
                 expression: exprText,
                 scopeKey: ctx.scopeKey,
                 scope: ctx.scope,
+                isDirect: false,
                 targetsCallerOrDynamicWorkspace: CALLER_CAPABLE_DISPATCH_BUILTINS.has(targetName)
             })
             stringDispatchCalls.push({
@@ -1485,6 +1488,7 @@ export function analyzeFileDynamicDispatch (
                         expression: text.slice(refStartOffset, endOffset),
                         scopeKey: ctx.scopeKey,
                         scope: ctx.scope,
+                        isDirect: true,
                         targetsCallerOrDynamicWorkspace
                     })
                     continue
@@ -1782,6 +1786,7 @@ export function analyzeFileDynamicDispatch (
                                 expression: fnName,
                                 scopeKey: ctx.scopeKey,
                                 scope: ctx.scope,
+                                isDirect: false,
                                 targetsCallerOrDynamicWorkspace: true
                             })
                         }
@@ -1815,6 +1820,7 @@ export function analyzeFileDynamicDispatch (
                                 expression: exprText,
                                 scopeKey: ctx.scopeKey,
                                 scope: ctx.scope,
+                                isDirect: false,
                                 targetsCallerOrDynamicWorkspace: true
                             })
                             stringDispatchCalls.push({
@@ -1851,6 +1857,7 @@ export function analyzeFileDynamicDispatch (
                             expression: exprText,
                             scopeKey: ctx.scopeKey,
                             scope: ctx.scope,
+                            isDirect: false,
                             targetsCallerOrDynamicWorkspace: true
                         })
                         stringDispatchCalls.push({

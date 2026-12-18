@@ -2,9 +2,11 @@
 
 import {
     AssignLhsTarget,
+    deriveStructLiteralShape,
     FieldCallExpr,
     FieldExpr,
     FieldStmt,
+    isProvenNonCellValueExpr,
     reanalyzeFieldScope,
     ScopeFieldIR
 } from './FieldPathExtractor'
@@ -44,39 +46,42 @@ export class FieldCallSelection {
     }
 
     private selectExpr (scope: ScopeFieldIR, expr: FieldExpr): FieldExpr {
-        if (
-            'originalCall' in expr &&
-            expr.originalCall != null &&
-            this.binding.get(scope, expr.originalCall.calleeName) !== 'external'
-        ) {
-            return this.selectCall(scope, expr.originalCall)
+        if ('originalCall' in expr && expr.originalCall != null) {
+            const calleeName = expr.originalCall.calleeName
+            if (
+                this.binding.get(scope, calleeName) !== 'external' ||
+                this.binding.isBuiltinShadowedInWorkspace(scope, calleeName)
+            ) {
+                return this.selectCall(scope, expr.originalCall)
+            }
         }
 
         switch (expr.kind) {
             case 'call':
                 return this.selectCall(scope, expr)
             case 'struct_literal': {
-                let entriesChanged = false
-                const entries = expr.entries.map(entry => {
-                    const value = this.selectExpr(scope, entry.value)
-                    if (value === entry.value) {
-                        return entry
+                let operandsChanged = false
+                const operands = expr.operands.map(operand => {
+                    const keyExpr = this.selectExpr(scope, operand.keyExpr)
+                    const valueExpr = operand.valueExpr != null ? this.selectExpr(scope, operand.valueExpr) : undefined
+                    if (keyExpr === operand.keyExpr && valueExpr === operand.valueExpr) {
+                        return operand
                     }
-                    entriesChanged = true
-                    return { ...entry, value }
+                    operandsChanged = true
+                    return { ...operand, keyExpr, valueExpr }
                 })
-                const dynamicKeyExprs = this.selectExprs(scope, expr.dynamicKeyExprs)
                 const conversionArg = expr.conversionArg != null ? this.selectExpr(scope, expr.conversionArg) : undefined
-                if (!entriesChanged && dynamicKeyExprs === expr.dynamicKeyExprs && conversionArg === expr.conversionArg) {
-                    return expr
-                }
-                let shape = expr.shape
-                let shapeReason = expr.shapeReason
-                if (shape === 'scalar' && entries.some((entry, index) => entry.value !== expr.entries[index].value && entry.value.kind === 'call')) {
-                    shape = 'unknown_cell'
-                    shapeReason = 'A resolved workspace override is not statically proven to return a non-cell value.'
-                }
-                return { ...expr, entries, dynamicKeyExprs, conversionArg, shape, shapeReason }
+                const { shape, shapeReason } = deriveStructLiteralShape(
+                    operands,
+                    value => isProvenNonCellValueExpr(
+                        value,
+                        name => this.binding.get(scope, name) === 'external' &&
+                            !this.binding.isBuiltinShadowedInWorkspace(scope, name)
+                    )
+                )
+                return !operandsChanged && conversionArg === expr.conversionArg && shape === expr.shape && shapeReason === expr.shapeReason
+                    ? expr
+                    : { ...expr, operands, conversionArg, shape, shapeReason }
             }
             case 'isfield':
             case 'rmfield': {

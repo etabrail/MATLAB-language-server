@@ -1944,10 +1944,6 @@ async function buildWorkspaceFieldGraph (
 
     // 2. Resolve calls, select specialized or ordinary statements, and evaluate definite throws.
     const fieldCalls = await FieldCallAnalysis.create(fileIRs, allScopesByKey, workspaceResolvableNamesLower, deps)
-    allScopesByKey.clear()
-    for (const [key, scope] of fieldCalls.boundScopes) {
-        allScopesByKey.set(key, scope)
-    }
     const targetIR = fieldCalls.bindFile(indexedTargetIR)
 
     // 3. Joint Bounded Fixed-Point Construction of Directed Value-Version Graph & Summaries
@@ -2082,6 +2078,7 @@ async function buildWorkspaceFieldGraph (
         const dirtyScopes = new Set<string>()
         let changed = false
         let iterUnrollSteps = 0
+        const mandatoryThrow = new Error('Mandatory operand evaluation terminated')
 
         const versionSetSigMemo = new Map<string, string>()
         const envVarSigNodeMemo = new Map<string, string>()
@@ -2432,7 +2429,7 @@ async function buildWorkspaceFieldGraph (
                             !sc.persistentVars.has(expr.name)
                         ) {
                             const resolvedBare = fieldCalls.get(sc, expr.name)
-                            if (resolvedBare != null && resolvedBare !== 'external' && resolvedBare !== 'ambiguous') {
+                            if (resolvedBare != null && resolvedBare !== 'external' && resolvedBare !== 'ambiguous' && resolvedBare !== 'unavailable') {
                                 const outs = evalCallExpr({
                                     kind: 'call',
                                     calleeName: expr.name,
@@ -2681,15 +2678,24 @@ async function buildWorkspaceFieldGraph (
                         const fieldWrites = new Map<string, FieldPathOccurrence>()
                         const slId = iterGraph.allocId('sl')
 
-                        for (const entry of expr.entries) {
-                            const valVs = evalExpr(entry.value, conditional, curEnv)
-                            if (!isValidMatlabFieldName(entry.key)) {
+                        let hasDynamicKey = false
+                        for (const operand of expr.operands) {
+                            evalExpr(operand.keyExpr, conditional, curEnv)
+                            const valVs = operand.valueExpr != null
+                                ? evalExpr(operand.valueExpr, conditional, curEnv)
+                                : new Set<VersionId>()
+                            const knownKey = operand.knownKey
+                            if (knownKey == null) {
+                                hasDynamicKey = true
                                 continue
                             }
-                            fields.set(entry.key, valVs)
-                            fieldWrites.set(entry.key, {
+                            if (!isValidMatlabFieldName(knownKey.key) || operand.valueExpr == null) {
+                                continue
+                            }
+                            fields.set(knownKey.key, valVs)
+                            fieldWrites.set(knownKey.key, {
                                 uri: sc.uri,
-                                range: entry.keyRange,
+                                range: knownKey.range,
                                 expression: expr.rawText,
                                 enclosingScope: sc.qualifiedName,
                                 syntaxKind: 'struct_literal',
@@ -2697,9 +2703,6 @@ async function buildWorkspaceFieldGraph (
                                 conditional,
                                 originLabel: `${sc.qualifiedName}#struct`
                             })
-                        }
-                        for (const dk of expr.dynamicKeyExprs) {
-                            evalExpr(dk, conditional, curEnv)
                         }
 
                         iterGraph.addNode({
@@ -2714,15 +2717,16 @@ async function buildWorkspaceFieldGraph (
                         })
 
                         // Register cursor sites directly on StructLiteralVersion.fields/fieldWrites (not synthetic WriteVersion!)
-                        for (const entry of expr.entries) {
-                            if (!isValidMatlabFieldName(entry.key)) {
+                        for (const operand of expr.operands) {
+                            const knownKey = operand.knownKey
+                            if (knownKey == null || !isValidMatlabFieldName(knownKey.key)) {
                                 continue
                             }
-                            if (shouldRecordUsageCursor(entry.keyRange)) {
+                            if (shouldRecordUsageCursor(knownKey.range)) {
                                 iterCursors.push({
-                                    range: entry.keyRange,
+                                    range: knownKey.range,
                                     rootVarName: '<struct>',
-                                    path: [entry.key],
+                                    path: [knownKey.key],
                                     enclosingScope: sc.qualifiedName,
                                     scopeKey: sc.scopeKey,
                                     cursorKind: 'struct_key',
@@ -2742,7 +2746,7 @@ async function buildWorkspaceFieldGraph (
                                 reason: expr.shapeReason ?? 'struct(...) literal is not provably scalar.'
                             })
                         }
-                        if (expr.dynamicKeyExprs.length > 0) {
+                        if (hasDynamicKey) {
                             iterGraph.addTaint(new Set([slId]), {
                                 uri: sc.uri,
                                 range: expr.range,
@@ -3256,7 +3260,13 @@ async function buildWorkspaceFieldGraph (
                                 }
                             }
                         }
-                        evalExpr(expr.bodyExpr, true, curEnv)
+                        try {
+                            evalExpr(expr.bodyExpr, true, curEnv)
+                        } catch (error) {
+                            if (error !== mandatoryThrow) {
+                                throw error
+                            }
+                        }
                         // If handle is stored/escaped (returned as a value), attach conservative capture taint
                         const unkHandle = iterGraph.addNode({
                             kind: 'unknown',
@@ -3301,7 +3311,13 @@ async function buildWorkspaceFieldGraph (
                     }
                     case 'short_circuit': {
                         for (let i = 0; i < expr.operands.length; i++) {
-                            evalExpr(expr.operands[i], i === 0 ? conditional : true, curEnv)
+                            try {
+                                evalExpr(expr.operands[i], i === 0 ? conditional : true, curEnv)
+                            } catch (error) {
+                                if (error !== mandatoryThrow || i === 0) {
+                                    throw error
+                                }
+                            }
                         }
                         return new Set()
                     }
@@ -3346,7 +3362,7 @@ async function buildWorkspaceFieldGraph (
                 }
             }
 
-            const evalCallExpr = (
+            const evalCallExprUnchecked = (
                 callExpr: Extract<FieldExpr, { kind: 'call' }>,
                 conditional: boolean,
                 curEnv: VarEnv,
@@ -3356,9 +3372,11 @@ async function buildWorkspaceFieldGraph (
                 const resolved = fieldCalls.get(sc, callExpr.calleeName) ?? 'external'
                 const outCount = Math.max(1, minOutputs)
 
-                if (resolved === 'ambiguous') {
+                if (resolved === 'ambiguous' || resolved === 'unavailable') {
                     const allInputs = unionSets(...argVersions)
-                    const reason = `Ambiguous call target "${callExpr.calleeName}" (conflicting imports).`
+                    const reason = resolved === 'ambiguous'
+                        ? `Ambiguous call target "${callExpr.calleeName}" (conflicting imports).`
+                        : `Selected workspace target "${callExpr.calleeName}" has no analyzed body.`
                     iterGraph.addTaint(allInputs, {
                         uri: sc.uri,
                         range: callExpr.range,
@@ -3882,6 +3900,19 @@ async function buildWorkspaceFieldGraph (
                 })
             }
 
+            const evalCallExpr = (
+                callExpr: Extract<FieldExpr, { kind: 'call' }>,
+                conditional: boolean,
+                curEnv: VarEnv,
+                minOutputs: number
+            ): VersionSet[] => {
+                const outputs = evalCallExprUnchecked(callExpr, conditional, curEnv, minOutputs)
+                if (fieldCalls.isDirectAlwaysThrowExpr(sc, callExpr)) {
+                    throw mandatoryThrow
+                }
+                return outputs
+            }
+
             const applyAssignTarget = (
                 lhs: AssignLhsTarget,
                 rhsVs: VersionSet,
@@ -4384,11 +4415,7 @@ async function buildWorkspaceFieldGraph (
                         .filter((n): n is string => n != null)
                 )
 
-                for (let stmtIdx = 0; stmtIdx < stmts.length; stmtIdx++) {
-                    const stmt = stmts[stmtIdx]
-                    if (captureThrowPoints) {
-                        throwEnvs.push(cloneEnv(curEnv))
-                    }
+                const execStatement = (stmt: FieldStmt, stmtIdx: number): ExecResult | null => {
                     switch (stmt.kind) {
                         case 'return': {
                             attachScopeTaints(curEnv)
@@ -4457,34 +4484,10 @@ async function buildWorkspaceFieldGraph (
                             break
                         case 'expr': {
                             evalExpr(stmt.expr, effConditional, curEnv)
-                            if (fieldCalls.isDirectAlwaysThrowExpr(sc, stmt.expr)) {
-                                throwEnvs.push(cloneEnv(curEnv))
-                                return {
-                                    env: curEnv,
-                                    canFallThrough: false,
-                                    hasNormalReturn: sawNormalReturn,
-                                    allPathsThrow: !sawNormalReturn && breakEnvs.length === 0 && continueEnvs.length === 0,
-                                    breakEnvs,
-                                    continueEnvs,
-                                    throwEnvs
-                                }
-                            }
                             break
                         }
                         case 'assign': {
                             const rhsVs = evalExpr(stmt.rhs, effConditional, curEnv)
-                            if (fieldCalls.isDirectAlwaysThrowExpr(sc, stmt.rhs)) {
-                                throwEnvs.push(cloneEnv(curEnv))
-                                return {
-                                    env: curEnv,
-                                    canFallThrough: false,
-                                    hasNormalReturn: sawNormalReturn,
-                                    allPathsThrow: !sawNormalReturn && breakEnvs.length === 0 && continueEnvs.length === 0,
-                                    breakEnvs,
-                                    continueEnvs,
-                                    throwEnvs
-                                }
-                            }
                             applyAssignTarget(stmt.lhs, rhsVs, stmt.rawText, effConditional, curEnv)
                             break
                         }
@@ -4496,50 +4499,12 @@ async function buildWorkspaceFieldGraph (
                                 const single = evalExpr(stmt.rhs, effConditional, curEnv)
                                 outs = [single]
                             }
-                            if (fieldCalls.isDirectAlwaysThrowExpr(sc, stmt.rhs)) {
-                                throwEnvs.push(cloneEnv(curEnv))
-                                return {
-                                    env: curEnv,
-                                    canFallThrough: false,
-                                    hasNormalReturn: sawNormalReturn,
-                                    allPathsThrow: !sawNormalReturn && breakEnvs.length === 0 && continueEnvs.length === 0,
-                                    breakEnvs,
-                                    continueEnvs,
-                                    throwEnvs
-                                }
-                            }
                             for (let i = 0; i < stmt.targets.length; i++) {
                                 applyAssignTarget(stmt.targets[i], outs[i] ?? new Set(), stmt.rawText, effConditional, curEnv)
                             }
                             break
                         }
                         case 'struct_merge': {
-                            if (stmt.requiredBuiltins.some(b => fieldCalls.isBuiltinShadowedInWorkspace(sc, b))) {
-                                const fbRes = execStmts(stmt.fallbackStmts, curEnv, effConditional, captureThrowPoints)
-                                curEnv = fbRes.env
-                                breakEnvs.push(...fbRes.breakEnvs)
-                                continueEnvs.push(...fbRes.continueEnvs)
-                                throwEnvs.push(...fbRes.throwEnvs)
-                                if (!fbRes.canFallThrough) {
-                                    return {
-                                        env: curEnv,
-                                        canFallThrough: false,
-                                        hasNormalReturn: sawNormalReturn || fbRes.hasNormalReturn,
-                                        allPathsThrow: !sawNormalReturn && fbRes.allPathsThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
-                                        breakEnvs,
-                                        continueEnvs,
-                                        throwEnvs
-                                    }
-                                }
-                                if (fbRes.hasNormalReturn) {
-                                    sawNormalReturn = true
-                                    effConditional = true
-                                }
-                                if (fbRes.breakEnvs.length > 0 || fbRes.continueEnvs.length > 0) {
-                                    effConditional = true
-                                }
-                                break
-                            }
                             const dstVs = curEnv.get(stmt.dstVar) ?? new Set<VersionId>()
                             const srcVs = evalExpr(stmt.srcExpr, effConditional, curEnv, true)
                             const mergeId = iterGraph.addNode({
@@ -5133,6 +5098,34 @@ async function buildWorkspaceFieldGraph (
                             break
                         }
                     }
+                    return null
+                }
+
+                for (let stmtIdx = 0; stmtIdx < stmts.length; stmtIdx++) {
+                    const stmt = stmts[stmtIdx]
+                    if (captureThrowPoints) {
+                        throwEnvs.push(cloneEnv(curEnv))
+                    }
+                    try {
+                        const result = execStatement(stmt, stmtIdx)
+                        if (result != null) {
+                            return result
+                        }
+                    } catch (error) {
+                        if (error !== mandatoryThrow) {
+                            throw error
+                        }
+                        throwEnvs.push(cloneEnv(curEnv))
+                        return {
+                            env: curEnv,
+                            canFallThrough: false,
+                            hasNormalReturn: sawNormalReturn,
+                            allPathsThrow: !sawNormalReturn && breakEnvs.length === 0 && continueEnvs.length === 0,
+                            breakEnvs,
+                            continueEnvs,
+                            throwEnvs
+                        }
+                    }
                 }
                 return {
                     env: curEnv,
@@ -5191,7 +5184,7 @@ async function buildWorkspaceFieldGraph (
             return { outputs, callerEvalMutated, baseEvalMutated }
         }
 
-        for (const sc of allScopesByKey.values()) {
+        for (const sc of fieldCalls.boundScopes.values()) {
             let res = currentIterSummaries.get(sc.scopeKey)
             if (res == null) {
                 res = evaluateScope(sc, null, null, null, null, new Set([sc.scopeKey]), 0, false)
@@ -5410,7 +5403,7 @@ async function buildWorkspaceFieldGraph (
     }
 
     for (const dk of lastDirty) {
-        const sc = allScopesByKey.get(dk)
+        const sc = fieldCalls.boundScopes.get(dk)
         if (sc == null) continue
         workspaceCandidates.add({
             uri: sc.uri,
@@ -7180,13 +7173,8 @@ function partitionShapeSites (
     const omitted = new Map<string, ShapeCounts>()
     const groups = { producers, readers, existenceChecks }
     const sample = (role: keyof typeof groups, limit: number): readonly FieldOccurrence[] => {
-        const selected: FieldOccurrence[] | undefined = siteMode === 'sampled' ? [] : undefined
-        const sites = selected == null ? groups[role] : [...groups[role]].sort(compareShapeSites)
-        for (const site of sites) {
-            if (selected != null && selected.length < limit) {
-                selected.push(site)
-                continue
-            }
+        const selected: FieldOccurrence[] = []
+        const countOmitted = (site: FieldOccurrence): void => {
             const { uri } = site
             let row = omitted.get(uri)
             if (row == null) {
@@ -7195,7 +7183,32 @@ function partitionShapeSites (
             }
             row[role]++
         }
-        return selected ?? NO_SHAPE_SITES
+        for (const site of groups[role]) {
+            if (siteMode === 'counts') {
+                countOmitted(site)
+                continue
+            }
+            let low = 0
+            let high = selected.length
+            while (low < high) {
+                const mid = (low + high) >>> 1
+                if (compareShapeSites(site, selected[mid]) < 0) {
+                    high = mid
+                } else {
+                    low = mid + 1
+                }
+            }
+            if (low >= limit) {
+                countOmitted(site)
+                continue
+            }
+            const displaced = selected.length === limit ? selected.pop() : undefined
+            selected.splice(low, 0, site)
+            if (displaced != null) {
+                countOmitted(displaced)
+            }
+        }
+        return siteMode === 'sampled' ? selected : NO_SHAPE_SITES
     }
     const sites = {
         producers: sample('producers', 3),
