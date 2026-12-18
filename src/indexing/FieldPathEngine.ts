@@ -458,6 +458,9 @@ function unionSets<T> (...sets: Array<ReadonlySet<T>>): Set<T> {
 }
 
 function setsEqual<T> (a: ReadonlySet<T>, b: ReadonlySet<T>): boolean {
+    if (a === b) {
+        return true
+    }
     if (a.size !== b.size) {
         return false
     }
@@ -1650,7 +1653,7 @@ function joinEnvs (envs: readonly VarEnv[], graph: VersionGraph): VarEnv {
             firstVs.size > 0 &&
             envs.every(e => {
                 const cur = e.get(v)
-                return cur != null && (cur === firstVs || setsEqual(cur, firstVs))
+                return cur != null && setsEqual(cur, firstVs)
             })
         ) {
             joined.set(v, firstVs)
@@ -1668,7 +1671,7 @@ function joinEnvs (envs: readonly VarEnv[], graph: VersionGraph): VarEnv {
             // Retain nested branch_join nodes directly so intermediate join identity and node-local
             // taints (try_catch_ambiguous, loop_carried_taint) are never bypassed or discarded;
             // convergence signatures normalize nested joins read-only instead.
-            if (!distinctBranches.some(b => b === bSet || setsEqual(b, bSet))) {
+            if (!distinctBranches.some(b => setsEqual(b, bSet))) {
                 distinctBranches.push(bSet)
             }
         }
