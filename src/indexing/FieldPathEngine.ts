@@ -2503,11 +2503,6 @@ async function buildWorkspaceFieldGraph (
                 recordTarget && cursorRequest.kind === 'usage' && isPositionWithinRange(cursorRequest.position, range)
             const shouldRecordStructCursor = (range: Range): boolean =>
                 recordTarget && cursorRequest.kind === 'shape' && helperContext == null && isPositionWithinRange(cursorRequest.position, range)
-            const recordStructCursorIfTargetFile = (site: RecordedStructCursorSite): void => {
-                if (shouldRecordStructCursor(site.range)) {
-                    iterCursors.push(site)
-                }
-            }
 
             // Initialize formal input parameters
             const isGuaranteedSelfReceiver =
@@ -2541,7 +2536,7 @@ async function buildWorkspaceFieldGraph (
                 const paramRange = sc.inputParamRanges[k]
                 if (paramRange != null) {
                     if (shouldRecordStructCursor(paramRange)) {
-                        recordStructCursorIfTargetFile({
+                        iterCursors.push({
                             range: paramRange,
                             rootVarName: pName,
                             prefixPath: [],
@@ -2701,12 +2696,6 @@ async function buildWorkspaceFieldGraph (
                 return new Set([unkId])
             }
 
-            const recordSiteIfTargetFile = (site: RecordedCursorSite): void => {
-                if (shouldRecordUsageCursor(site.range)) {
-                    iterCursors.push(site)
-                }
-            }
-
             const emitRead = (
                 baseVersions: VersionSet,
                 path: readonly string[],
@@ -2840,7 +2829,7 @@ async function buildWorkspaceFieldGraph (
                             sc.persistentVars.has(expr.name)
                         ) {
                             if (shouldRecordStructCursor(expr.range)) {
-                                recordStructCursorIfTargetFile({
+                                iterCursors.push({
                                     range: expr.range,
                                     rootVarName: expr.name,
                                     prefixPath: [],
@@ -2856,7 +2845,7 @@ async function buildWorkspaceFieldGraph (
                     case 'dotted_access': {
                         const rootVs = getVar(expr.rootName, expr.componentRanges[0])
                         if (shouldRecordStructCursor(expr.componentRanges[0])) {
-                            recordStructCursorIfTargetFile({
+                            iterCursors.push({
                                 range: expr.componentRanges[0],
                                 rootVarName: expr.rootName,
                                 prefixPath: [],
@@ -2872,7 +2861,7 @@ async function buildWorkspaceFieldGraph (
                             if (!shouldRecordUsageCursor(componentRange) && !shouldRecordStructCursor(componentRange)) continue
                             const prefixPath = expr.path.slice(0, i + 1)
                             if (shouldRecordUsageCursor(componentRange)) {
-                                recordSiteIfTargetFile({
+                                iterCursors.push({
                                     range: componentRange,
                                     rootVarName: expr.rootName,
                                     path: prefixPath,
@@ -2883,7 +2872,7 @@ async function buildWorkspaceFieldGraph (
                                 })
                             }
                             if (shouldRecordStructCursor(componentRange)) {
-                                recordStructCursorIfTargetFile({
+                                iterCursors.push({
                                     range: componentRange,
                                     rootVarName: expr.rootName,
                                     prefixPath,
@@ -2918,7 +2907,7 @@ async function buildWorkspaceFieldGraph (
                             const receiver = fieldReceiver(expr.base)
                             if (helperContext == null) {
                                 if (shouldRecordUsageCursor(subst.range)) {
-                                    recordSiteIfTargetFile({
+                                    iterCursors.push({
                                         range: subst.range,
                                         ...receiver,
                                         path: [subst.key],
@@ -2938,7 +2927,7 @@ async function buildWorkspaceFieldGraph (
                         }
                         evalExpr(expr.keyExpr, conditional, curEnv)
                         if (shouldRecordUsageCursor(expr.keyRange)) {
-                            recordSiteIfTargetFile({
+                            iterCursors.push({
                                 range: expr.keyRange,
                                 rootVarName: expr.base.kind === 'var' ? expr.base.name : '<expr>',
                                 path: [],
@@ -2994,7 +2983,7 @@ async function buildWorkspaceFieldGraph (
                             if (seg.kind === 'static') {
                                 staticTrail.push(seg.name)
                                 if (shouldRecordUsageCursor(seg.range)) {
-                                    recordSiteIfTargetFile({
+                                    iterCursors.push({
                                         range: seg.range,
                                         rootVarName: expr.base.kind === 'var' ? expr.base.name : '<expr>',
                                         path: staticTrail,
@@ -3106,7 +3095,7 @@ async function buildWorkspaceFieldGraph (
                                 continue
                             }
                             if (shouldRecordUsageCursor(entry.keyRange)) {
-                                recordSiteIfTargetFile({
+                                iterCursors.push({
                                     range: entry.keyRange,
                                     rootVarName: '<struct>',
                                     path: [entry.key],
@@ -3153,7 +3142,7 @@ async function buildWorkspaceFieldGraph (
                                     continue
                                 }
                                 if (shouldRecordUsageCursor(lk.range)) {
-                                    recordSiteIfTargetFile({
+                                    iterCursors.push({
                                         range: lk.range,
                                         ...receiver,
                                         path: [lk.key],
@@ -3175,7 +3164,7 @@ async function buildWorkspaceFieldGraph (
                                 if (isValidMatlabFieldName(subst.key)) {
                                     if (helperContext == null) {
                                         if (shouldRecordUsageCursor(subst.range)) {
-                                            recordSiteIfTargetFile({
+                                            iterCursors.push({
                                                 range: subst.range,
                                                 ...receiver,
                                                 path: [subst.key],
@@ -3270,7 +3259,7 @@ async function buildWorkspaceFieldGraph (
                                 }
                                 // Cursor on rmfield key selects pre-kill `(prev, [key])`!
                                 if (shouldRecordUsageCursor(lk.range)) {
-                                    recordSiteIfTargetFile({
+                                    iterCursors.push({
                                         range: lk.range,
                                         ...receiver,
                                         path: [lk.key],
@@ -3314,7 +3303,7 @@ async function buildWorkspaceFieldGraph (
                             }
                             if (helperContext == null) {
                                 if (shouldRecordUsageCursor(subst.range)) {
-                                    recordSiteIfTargetFile({
+                                    iterCursors.push({
                                         range: subst.range,
                                         ...receiver,
                                         path: [subst.key],
@@ -3447,7 +3436,7 @@ async function buildWorkspaceFieldGraph (
                             if (!viaSubst || helperContext == null) {
                                 for (let i = 0; i < resolvedLiteralPath.length; i++) {
                                     if (shouldRecordUsageCursor(resolvedLiteralPath[i].range)) {
-                                        recordSiteIfTargetFile({
+                                        iterCursors.push({
                                             range: resolvedLiteralPath[i].range,
                                             ...fieldReceiver(expr.base),
                                             path: path.slice(0, i + 1),
@@ -3558,7 +3547,7 @@ async function buildWorkspaceFieldGraph (
                             if (!viaSubst || helperContext == null) {
                                 for (let i = 0; i < resolvedLiteralPath.length; i++) {
                                     if (shouldRecordUsageCursor(resolvedLiteralPath[i].range)) {
-                                        recordSiteIfTargetFile({
+                                        iterCursors.push({
                                             range: resolvedLiteralPath[i].range,
                                             ...receiver,
                                             path: path.slice(0, i + 1),
@@ -4016,7 +4005,7 @@ async function buildWorkspaceFieldGraph (
                                 const targetSpec = callee.keyTargetSpecByKeyParam.get(kIdx)
                                 if (targetSpec == null || targetSpec === 'ambiguous') {
                                     if (shouldRecordUsageCursor(kArgExpr.innerRange ?? kArgExpr.range)) {
-                                        recordSiteIfTargetFile({
+                                        iterCursors.push({
                                             range: kArgExpr.innerRange ?? kArgExpr.range,
                                             rootVarName: '<expr>',
                                             path: [kArgExpr.stringValue],
@@ -4032,7 +4021,7 @@ async function buildWorkspaceFieldGraph (
                                 const structArgIdx = targetSpec.paramIndex
                                 const targetStructVs = argVersions[structArgIdx] ?? new Set<VersionId>()
                                 if (shouldRecordUsageCursor(kArgExpr.innerRange ?? kArgExpr.range)) {
-                                    recordSiteIfTargetFile({
+                                    iterCursors.push({
                                         range: kArgExpr.innerRange ?? kArgExpr.range,
                                         ...fieldReceiver(callExpr.args[structArgIdx]),
                                         path: [...targetSpec.prefix, kArgExpr.stringValue],
@@ -4054,7 +4043,7 @@ async function buildWorkspaceFieldGraph (
                             for (const item of items) {
                                 if (targetSpec == null || targetSpec === 'ambiguous') {
                                     if (shouldRecordUsageCursor(item.range)) {
-                                        recordSiteIfTargetFile({
+                                        iterCursors.push({
                                             range: item.range,
                                             rootVarName: '<expr>',
                                             path: [item.key],
@@ -4070,7 +4059,7 @@ async function buildWorkspaceFieldGraph (
                                 const structArgIdx = targetSpec.paramIndex
                                 const targetStructVs = argVersions[structArgIdx] ?? new Set<VersionId>()
                                 if (shouldRecordUsageCursor(item.range)) {
-                                    recordSiteIfTargetFile({
+                                    iterCursors.push({
                                         range: item.range,
                                         ...fieldReceiver(callExpr.args[structArgIdx]),
                                         path: [...targetSpec.prefix, item.key],
@@ -4288,7 +4277,7 @@ async function buildWorkspaceFieldGraph (
                         if (rhsVs.size === 0) {
                             curEnv.delete(lhs.name)
                             if (shouldRecordStructCursor(lhs.range)) {
-                                recordStructCursorIfTargetFile({
+                                iterCursors.push({
                                     range: lhs.range,
                                     rootVarName: lhs.name,
                                     prefixPath: [],
@@ -4311,7 +4300,7 @@ async function buildWorkspaceFieldGraph (
                         const nextSet = new Set([cpId])
                         curEnv.set(lhs.name, nextSet)
                         if (shouldRecordStructCursor(lhs.range)) {
-                            recordStructCursorIfTargetFile({
+                            iterCursors.push({
                                 range: lhs.range,
                                 rootVarName: lhs.name,
                                 prefixPath: [],
@@ -4374,7 +4363,7 @@ async function buildWorkspaceFieldGraph (
                         }
                         curEnv.set(lhs.rootName, nextSet)
                         if (shouldRecordStructCursor(lhs.componentRanges[0])) {
-                            recordStructCursorIfTargetFile({
+                            iterCursors.push({
                                 range: lhs.componentRanges[0],
                                 rootVarName: lhs.rootName,
                                 prefixPath: [],
@@ -4389,7 +4378,7 @@ async function buildWorkspaceFieldGraph (
                             if (!shouldRecordUsageCursor(componentRange) && !shouldRecordStructCursor(componentRange)) continue
                             const prefixPath = lhs.path.slice(0, i + 1)
                             if (shouldRecordUsageCursor(componentRange)) {
-                                recordSiteIfTargetFile({
+                                iterCursors.push({
                                     range: componentRange,
                                     rootVarName: lhs.rootName,
                                     path: prefixPath,
@@ -4400,7 +4389,7 @@ async function buildWorkspaceFieldGraph (
                                 })
                             }
                             if (shouldRecordStructCursor(componentRange)) {
-                                recordStructCursorIfTargetFile({
+                                iterCursors.push({
                                     range: componentRange,
                                     rootVarName: lhs.rootName,
                                     prefixPath,
@@ -4464,7 +4453,7 @@ async function buildWorkspaceFieldGraph (
                             })
                             if (helperContext == null) {
                                 if (shouldRecordUsageCursor(subst.range)) {
-                                    recordSiteIfTargetFile({
+                                    iterCursors.push({
                                         range: subst.range,
                                         rootVarName: lhs.rootName,
                                         path: fullPath,
@@ -4483,7 +4472,7 @@ async function buildWorkspaceFieldGraph (
                         }
                         evalExpr(lhs.keyExpr, conditional, curEnv)
                         if (shouldRecordUsageCursor(lhs.keyRange)) {
-                            recordSiteIfTargetFile({
+                            iterCursors.push({
                                 range: lhs.keyRange,
                                 rootVarName: lhs.rootName,
                                 path: lhs.staticPrefix,
@@ -5549,7 +5538,7 @@ async function buildWorkspaceFieldGraph (
                 if (outRange != null) {
                     if (returnExitEnvs.length === 0) {
                         if (shouldRecordStructCursor(outRange)) {
-                            recordStructCursorIfTargetFile({
+                            iterCursors.push({
                                 range: outRange,
                                 rootVarName: outName,
                                 prefixPath: [],
@@ -5562,7 +5551,7 @@ async function buildWorkspaceFieldGraph (
                         }
                     } else {
                         if (shouldRecordStructCursor(outRange)) {
-                            recordStructCursorIfTargetFile({
+                            iterCursors.push({
                                 range: outRange,
                                 rootVarName: outName,
                                 prefixPath: [],
