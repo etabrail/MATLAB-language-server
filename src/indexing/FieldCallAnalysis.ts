@@ -352,9 +352,9 @@ export class FieldCallAnalysis {
                         this.collectCallsInExpr(operand.valueExpr, localVars, out)
                     }
                 }
-                if (expr.conversionArg != null) {
-                    this.collectCallsInExpr(expr.conversionArg, localVars, out)
-                }
+                break
+            case 'struct_conversion':
+                this.collectCallsInExpr(expr.valueExpr, localVars, out)
                 break
             case 'isfield':
             case 'rmfield':

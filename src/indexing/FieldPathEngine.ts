@@ -2660,21 +2660,20 @@ async function buildWorkspaceFieldGraph (
                         })
                         return new Set([unkElem])
                     }
+                    case 'struct_conversion': {
+                        const convVs = evalExpr(expr.valueExpr, conditional, curEnv)
+                        const unkId = iterGraph.addNode({
+                            kind: 'unknown',
+                            id: iterGraph.allocId('struct_conv'),
+                            uri: sc.uri,
+                            range: expr.range,
+                            originClass: convVs.size > 0 ? 'dependent_external_api' : 'opaque_expr',
+                            inputVersions: convVs,
+                            reason: expr.reason
+                        })
+                        return new Set([unkId])
+                    }
                     case 'struct_literal': {
-                        if (expr.shape === 'conversion') {
-                            const convVs = expr.conversionArg != null ? evalExpr(expr.conversionArg, conditional, curEnv) : new Set<VersionId>()
-                            const unkId = iterGraph.addNode({
-                                kind: 'unknown',
-                                id: iterGraph.allocId('struct_conv'),
-                                uri: sc.uri,
-                                range: expr.range,
-                                originClass: convVs.size > 0 ? 'dependent_external_api' : 'opaque_expr',
-                                inputVersions: convVs,
-                                reason: expr.shapeReason ?? 'struct(expr) conversion.'
-                            })
-                            return new Set([unkId])
-                        }
-
                         const fields = new Map<string, VersionSet>()
                         const fieldWrites = new Map<string, FieldPathOccurrence>()
                         const slId = iterGraph.allocId('sl')

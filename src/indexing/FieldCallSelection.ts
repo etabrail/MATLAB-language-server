@@ -70,20 +70,21 @@ export class FieldCallSelection {
                     operandsChanged = true
                     return { ...operand, keyExpr, valueExpr }
                 })
-                const conversionArg = expr.conversionArg != null ? this.selectExpr(scope, expr.conversionArg) : undefined
-                const { shape, shapeReason } = expr.shape === 'conversion'
-                    ? { shape: expr.shape, shapeReason: expr.shapeReason }
-                    : deriveStructLiteralShape(
-                        operands,
-                        value => isProvenNonCellValueExpr(
-                            value,
-                            name => this.binding.get(scope, name) === 'external' &&
-                                !this.binding.isBuiltinShadowedInWorkspace(scope, name)
-                        )
+                const { shape, shapeReason } = deriveStructLiteralShape(
+                    operands,
+                    value => isProvenNonCellValueExpr(
+                        value,
+                        name => this.binding.get(scope, name) === 'external' &&
+                            !this.binding.isBuiltinShadowedInWorkspace(scope, name)
                     )
-                return !operandsChanged && conversionArg === expr.conversionArg && shape === expr.shape && shapeReason === expr.shapeReason
+                )
+                return !operandsChanged && shape === expr.shape && shapeReason === expr.shapeReason
                     ? expr
-                    : { ...expr, operands, conversionArg, shape, shapeReason }
+                    : { ...expr, operands, shape, shapeReason }
+            }
+            case 'struct_conversion': {
+                const valueExpr = this.selectExpr(scope, expr.valueExpr)
+                return valueExpr === expr.valueExpr ? expr : { ...expr, valueExpr }
             }
             case 'isfield':
             case 'rmfield': {

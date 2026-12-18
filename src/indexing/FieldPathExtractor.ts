@@ -55,7 +55,7 @@ export interface KeyLiteralItem {
     readonly range: Range
 }
 
-export type StructLiteralShape = 'scalar' | 'non_scalar' | 'unknown_cell' | 'conversion'
+export type StructLiteralShape = 'scalar' | 'non_scalar' | 'unknown_cell'
 
 export type StructLiteralValueWrapper = 'direct' | 'singleton_cell' | 'empty_cell' | 'multi_cell'
 
@@ -136,8 +136,15 @@ export type FieldExpr =
         readonly originalCall?: FieldCallExpr
         readonly shape: StructLiteralShape
         readonly operands: readonly StructLiteralOperand[]
-        readonly conversionArg?: FieldExpr
         readonly shapeReason?: string
+        readonly range: Range
+        readonly rawText: string
+    }
+    | {
+        readonly kind: 'struct_conversion'
+        readonly originalCall?: FieldCallExpr
+        readonly valueExpr: FieldExpr
+        readonly reason: string
         readonly range: Range
         readonly rawText: string
     }
@@ -271,7 +278,9 @@ export function someFieldExprChild (
                     return true
                 }
             }
-            return expr.conversionArg != null && predicate(expr.conversionArg, 'eager')
+            return false
+        case 'struct_conversion':
+            return predicate(expr.valueExpr, 'eager')
         case 'isfield':
         case 'rmfield':
             return predicate(expr.base, 'eager') ||
@@ -315,7 +324,7 @@ export function someFieldExprChild (
 }
 
 type SpecializedFieldExpr = Extract<FieldExpr, {
-    kind: 'struct_literal' | 'isfield' | 'fieldnames' | 'rmfield' | 'setfield' | 'getfield' | 'orderfields'
+    kind: 'struct_literal' | 'struct_conversion' | 'isfield' | 'fieldnames' | 'rmfield' | 'setfield' | 'getfield' | 'orderfields'
 }>
 
 export type AssignLhsTarget =
@@ -1195,9 +1204,9 @@ function collectReferencedVarsInExpr (expr: FieldExpr, boundParams: ReadonlySet<
                     collectReferencedVarsInExpr(operand.valueExpr, boundParams, out)
                 }
             }
-            if (expr.conversionArg != null) {
-                collectReferencedVarsInExpr(expr.conversionArg, boundParams, out)
-            }
+            break
+        case 'struct_conversion':
+            collectReferencedVarsInExpr(expr.valueExpr, boundParams, out)
             break
         case 'isfield':
         case 'rmfield':
@@ -1363,7 +1372,6 @@ function splitWhitespaceMatrixItems (text: string, start: number, end: number): 
 function parseSpecialBuiltinCall (
     calleeName: string,
     args: readonly FieldExpr[],
-    argSpans: readonly TextSpan[],
     fullRange: Range,
     rawText: string,
     ctx: ParseContext
@@ -1384,11 +1392,9 @@ function parseSpecialBuiltinCall (
         }
         if (args.length === 1) {
             return {
-                kind: 'struct_literal',
-                shape: 'conversion',
-                operands: [],
-                conversionArg: args[0],
-                shapeReason: 'struct(expr) conversion cannot be statically decomposed into scalar literal fields.',
+                kind: 'struct_conversion',
+                valueExpr: args[0],
+                reason: 'struct(expr) conversion cannot be statically decomposed into scalar literal fields.',
                 range: fullRange,
                 rawText
             }
@@ -1807,7 +1813,7 @@ function parsePostfixChainFromAtom (
                         rawText
                     }
                     const special = current.kind === 'var'
-                        ? parseSpecialBuiltinCall(calleeName, argExprs, spans, chainRange, rawText, ctx)
+                        ? parseSpecialBuiltinCall(calleeName, argExprs, chainRange, rawText, ctx)
                         : null
                     current = special != null ? { ...special, originalCall: ordinaryCall } : ordinaryCall
                     cur = closeOff
@@ -3416,6 +3422,9 @@ function collectDynamicKeyVarsInExpr (expr: FieldExpr, out: Set<string>, targets
                     collectDynamicKeyVarsInExpr(operand.valueExpr, out, targets)
                 }
             }
+            break
+        case 'struct_conversion':
+            collectDynamicKeyVarsInExpr(expr.valueExpr, out, targets)
             break
         case 'fieldnames':
             collectDynamicKeyVarsInExpr(expr.base, out, targets)

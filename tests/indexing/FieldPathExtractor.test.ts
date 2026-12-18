@@ -124,8 +124,12 @@ describe('FieldPathExtractor (Wave 9a)', () => {
         assert.strictEqual(scope.syntaxIssues.length, 0)
         const shapes = new Map<string, string>()
         for (const stmt of scope.statements) {
-            if (stmt.kind === 'assign' && stmt.lhs.kind === 'var' && stmt.rhs.kind === 'struct_literal') {
-                shapes.set(stmt.lhs.name, stmt.rhs.shape)
+            if (stmt.kind === 'assign' && stmt.lhs.kind === 'var') {
+                if (stmt.rhs.kind === 'struct_literal') {
+                    shapes.set(stmt.lhs.name, stmt.rhs.shape)
+                } else if (stmt.rhs.kind === 'struct_conversion') {
+                    shapes.set(stmt.lhs.name, 'conversion')
+                }
             }
         }
         assert.strictEqual(shapes.get('sScalar'), 'scalar')
