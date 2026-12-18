@@ -396,6 +396,7 @@ export interface ScopeFieldIR {
     readonly keyListTargetSpecByParam: ReadonlyMap<number, KeyTargetSpec>
     readonly nonStructDeclRanges: readonly Range[]
     readonly statements: readonly FieldStmt[]
+    readonly hasSerialLoop: boolean
     readonly syntaxIssues: readonly FieldSyntaxIssue[]
     readonly hasLocalEvalTaint: boolean
     readonly hasCallerWorkspaceMutation: boolean
@@ -872,6 +873,7 @@ interface ParseContext {
     readonly allowTrailingFunctionEnd: boolean
     readonly syntaxIssues: FieldSyntaxIssue[]
     readonly nonStructDeclRanges: Range[]
+    hasSerialLoop: boolean
 }
 
 function isUnshadowedBuiltin (name: string, ctx: ParseContext): boolean {
@@ -2830,6 +2832,9 @@ function parseStatementBlock (
         }
 
         if ((kw === 'for' || kw === 'parfor' || kw === 'while') && lead != null) {
+            if (kw === 'for') {
+                ctx.hasSerialLoop = true
+            }
             const loopStart = raw.startOffset
             let loopEnd = raw.endOffset
             let loopVar: string | undefined
@@ -4142,21 +4147,23 @@ export function reanalyzeFieldScope (scope: ScopeFieldIR, statements: readonly F
         }
     }
 
-    const { keyListParamIndices, keyListTargetSpecByParam } = detectKeyListParams(
-        statements,
-        scope.inputParams,
-        scope.outputParams,
-        writtenVars,
-        wholeReassignedVars,
-        keyParamIndices,
-        {
-            shadowedBuiltins: scope.shadowedBuiltins,
-            hasWildcardImport: scope.hasWildcardImport,
-            nestedMutatedVars: scope.nestedMutatedVars,
-            persistentVars: scope.persistentVars,
-            globalVars: scope.globalVars
-        }
-    )
+    const { keyListParamIndices, keyListTargetSpecByParam } = scope.hasSerialLoop
+        ? detectKeyListParams(
+            statements,
+            scope.inputParams,
+            scope.outputParams,
+            writtenVars,
+            wholeReassignedVars,
+            keyParamIndices,
+            {
+                shadowedBuiltins: scope.shadowedBuiltins,
+                hasWildcardImport: scope.hasWildcardImport,
+                nestedMutatedVars: scope.nestedMutatedVars,
+                persistentVars: scope.persistentVars,
+                globalVars: scope.globalVars
+            }
+        )
+        : { keyListParamIndices: [], keyListTargetSpecByParam: new Map<number, KeyTargetSpec>() }
 
     return {
         ...scope,
@@ -4420,6 +4427,7 @@ export function extractFileFieldPathIR (
         hasWildcardImport: boolean
         nestedMutatedVars: Set<string>
         nonStructDeclRanges: Range[]
+        hasSerialLoop: boolean
     }>()
 
     for (const entry of ownedScopeEntries) {
@@ -4539,21 +4547,24 @@ export function extractFileFieldPathIR (
             lambdaParams: new Set(),
             allowTrailingFunctionEnd: !entry.isScriptGlobal,
             syntaxIssues,
-            nonStructDeclRanges
+            nonStructDeclRanges,
+            hasSerialLoop: false
         }
         const blockRes = parseStatementBlock(rawStmts, 0, new Set(), parseCtx, persistentVars)
-        const collapsedStatements = collapseCanonicalStructMerges(
-            blockRes.stmts,
-            {
-                shadowedBuiltins,
-                hasWildcardImport,
-                persistentVars,
-                globalVars,
-                outputParams: new Set(entry.outputParams.filter((o): o is string => o != null)),
-                nestedMutatedVars
-            },
-            new Set()
-        )
+        const collapsedStatements = parseCtx.hasSerialLoop
+            ? collapseCanonicalStructMerges(
+                blockRes.stmts,
+                {
+                    shadowedBuiltins,
+                    hasWildcardImport,
+                    persistentVars,
+                    globalVars,
+                    outputParams: new Set(entry.outputParams.filter((o): o is string => o != null)),
+                    nestedMutatedVars
+                },
+                new Set()
+            )
+            : blockRes.stmts
 
         parsedByScopeKey.set(entry.scopeKey, {
             entry,
@@ -4566,7 +4577,8 @@ export function extractFileFieldPathIR (
             shadowedBuiltins,
             hasWildcardImport,
             nestedMutatedVars,
-            nonStructDeclRanges
+            nonStructDeclRanges,
+            hasSerialLoop: parseCtx.hasSerialLoop
         })
     }
 
@@ -4645,21 +4657,23 @@ export function extractFileFieldPathIR (
             }
         }
 
-        const { keyListParamIndices, keyListTargetSpecByParam } = detectKeyListParams(
-            p.statements,
-            p.entry.inputParams,
-            p.entry.outputParams,
-            writtenVars,
-            wholeReassignedVars,
-            keyParamIndices,
-            {
-                shadowedBuiltins: p.shadowedBuiltins,
-                hasWildcardImport: p.hasWildcardImport,
-                nestedMutatedVars: p.nestedMutatedVars,
-                persistentVars: p.persistentVars,
-                globalVars: p.globalVars
-            }
-        )
+        const { keyListParamIndices, keyListTargetSpecByParam } = p.hasSerialLoop
+            ? detectKeyListParams(
+                p.statements,
+                p.entry.inputParams,
+                p.entry.outputParams,
+                writtenVars,
+                wholeReassignedVars,
+                keyParamIndices,
+                {
+                    shadowedBuiltins: p.shadowedBuiltins,
+                    hasWildcardImport: p.hasWildcardImport,
+                    nestedMutatedVars: p.nestedMutatedVars,
+                    persistentVars: p.persistentVars,
+                    globalVars: p.globalVars
+                }
+            )
+            : { keyListParamIndices: [], keyListTargetSpecByParam: new Map<number, KeyTargetSpec>() }
 
         // Route Pass 5 eval/assignin/run taint per scope
         const localEvalRanges: Array<{ range: Range, expression: string, reason: string }> = []
@@ -4731,6 +4745,7 @@ export function extractFileFieldPathIR (
             shadowedBuiltins: p.shadowedBuiltins,
             hasWildcardImport: p.hasWildcardImport,
             nestedMutatedVars: p.nestedMutatedVars,
+            hasSerialLoop: p.hasSerialLoop,
             keyParamIndices,
             keyTargetSpecByKeyParam,
             keyListParamIndices,
