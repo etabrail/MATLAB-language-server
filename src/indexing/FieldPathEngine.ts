@@ -1624,11 +1624,7 @@ class VersionGraph {
 type VarEnv = Map<string, VersionSet>
 
 function cloneEnv (env: VarEnv): VarEnv {
-    const copy: VarEnv = new Map()
-    for (const [k, v] of env.entries()) {
-        copy.set(k, new Set(v))
-    }
-    return copy
+    return new Map(env)
 }
 
 function joinEnvs (envs: readonly VarEnv[], graph: VersionGraph): VarEnv {
@@ -1654,10 +1650,10 @@ function joinEnvs (envs: readonly VarEnv[], graph: VersionGraph): VarEnv {
             firstVs.size > 0 &&
             envs.every(e => {
                 const cur = e.get(v)
-                return cur != null && setsEqual(cur, firstVs)
+                return cur != null && (cur === firstVs || setsEqual(cur, firstVs))
             })
         ) {
-            joined.set(v, new Set(firstVs))
+            joined.set(v, firstVs)
             continue
         }
 
@@ -1672,7 +1668,7 @@ function joinEnvs (envs: readonly VarEnv[], graph: VersionGraph): VarEnv {
             // Retain nested branch_join nodes directly so intermediate join identity and node-local
             // taints (try_catch_ambiguous, loop_carried_taint) are never bypassed or discarded;
             // convergence signatures normalize nested joins read-only instead.
-            if (!distinctBranches.some(b => setsEqual(b, bSet))) {
+            if (!distinctBranches.some(b => b === bSet || setsEqual(b, bSet))) {
                 distinctBranches.push(bSet)
             }
         }
@@ -1686,7 +1682,7 @@ function joinEnvs (envs: readonly VarEnv[], graph: VersionGraph): VarEnv {
             }
         }
         if (distinctBranches.length === 1 && !hasAbsentBranch) {
-            joined.set(v, new Set(distinctBranches[0]))
+            joined.set(v, distinctBranches[0])
         } else if (distinctBranches.length > 0) {
             const joinId = graph.addNode({
                 kind: 'branch_join',
