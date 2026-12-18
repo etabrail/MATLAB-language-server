@@ -369,19 +369,30 @@ export function materializeExactSymbolEntityForLocation (
         return expectedKinds == null || expectedKinds.has(f.leaf.symbol.kind)
     }
 
-    const selectionMatches = file.symbols.filter(f => isEligible(f) && areRangesEqual(f.leaf.symbol.selectionRange, location.range))
-    if (selectionMatches.length === 1) {
-        return buildEntityFromFlattenedNode(canonicalUri, selectionMatches[0])
-    }
-    if (selectionMatches.length > 1) {
-        return null
+    const findUniqueMatch = (rangeFor: (node: FlattenedPhysicalNode) => Range): FlattenedPhysicalNode | null | undefined => {
+        let match: FlattenedPhysicalNode | undefined
+        for (const node of file.symbols) {
+            if (!isEligible(node) || !areRangesEqual(rangeFor(node), location.range)) {
+                continue
+            }
+            if (match != null) {
+                return null
+            }
+            match = node
+        }
+        return match
     }
 
-    const fullRangeMatches = file.symbols.filter(f => isEligible(f) && areRangesEqual(f.leaf.symbol.range, location.range))
-    if (fullRangeMatches.length === 1) {
-        return buildEntityFromFlattenedNode(canonicalUri, fullRangeMatches[0])
+    const selectionMatch = findUniqueMatch(node => node.leaf.symbol.selectionRange)
+    if (selectionMatch === null) {
+        return null
     }
-    return null
+    if (selectionMatch != null) {
+        return buildEntityFromFlattenedNode(canonicalUri, selectionMatch)
+    }
+
+    const fullRangeMatch = findUniqueMatch(node => node.leaf.symbol.range)
+    return fullRangeMatch != null ? buildEntityFromFlattenedNode(canonicalUri, fullRangeMatch) : null
 }
 
 /**

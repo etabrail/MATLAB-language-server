@@ -18,7 +18,7 @@ import { ExternalClassMetadataProvider, ExternalClassMetadataResult } from '../.
 import DocumentIndexer from '../../src/indexing/DocumentIndexer'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import Indexer, { IndexSingleResult } from '../../src/indexing/Indexer'
-import { addDeclarationEntities, buildDefinitionFromOutcome } from '../../src/indexing/MatlabDefinitionResolver'
+import { addDeclarationEntities, buildDefinitionFromOutcome, materializeExactSymbolEntityForLocation } from '../../src/indexing/MatlabDefinitionResolver'
 import MatlabNavigationSession, { NavigationReadTracker } from '../../src/indexing/MatlabNavigationSession'
 import { NavigationFileBuilder } from '../../src/indexing/NavigationFileBuilder'
 import PhysicalFileAnalysis from '../../src/indexing/PhysicalFileAnalysis'
@@ -588,6 +588,44 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         assert.deepStrictEqual(builder.getMissingSourceUris(), [wrongUri])
         assert.deepStrictEqual(builder.buildFiles(), [])
         assert.deepStrictEqual(builder.buildReferenceFiles(), [])
+    })
+
+    it('preserves exact-symbol range precedence and rejects ambiguous matches', () => {
+        const h = createHarness()
+        const uri = toCanonicalFileUri('file:///ws/main.m')
+        h.seedClosed(uri, 'function y = main()\n    y = 1;\nend\nfunction y = helper()\n    y = 2;\nend\n')
+        const file = physicalFileFor(h, uri)
+        const functions = file.symbols.filter(node => node.leaf.symbol.kind === SymbolKind.Function)
+        assert.strictEqual(functions.length, 2)
+        const [main, helper] = functions
+        const withSymbols = (symbols: typeof file.symbols): PhysicalFileAnalysis => {
+            return { codeInfo: file.codeInfo, symbols } as unknown as PhysicalFileAnalysis
+        }
+
+        const fullRangeCompetitor = {
+            ...helper,
+            leaf: {
+                ...helper.leaf,
+                symbol: { ...helper.leaf.symbol, range: main.leaf.symbol.selectionRange }
+            }
+        }
+        const selected = materializeExactSymbolEntityForLocation(
+            Location.create(uri, main.leaf.symbol.selectionRange),
+            withSymbols([fullRangeCompetitor, main])
+        )
+        assert.strictEqual(selected?.namePath, main.namePath)
+
+        const fullRange = materializeExactSymbolEntityForLocation(
+            Location.create(uri, main.leaf.symbol.range),
+            file
+        )
+        assert.strictEqual(fullRange?.namePath, main.namePath)
+
+        const ambiguous = materializeExactSymbolEntityForLocation(
+            Location.create(uri, main.leaf.symbol.selectionRange),
+            withSymbols([main, { ...main, namePath: 'duplicate' }])
+        )
+        assert.strictEqual(ambiguous, null)
     })
 
     it('reports missing source evidence when physical file analysis is unavailable for a declaration', () => {
