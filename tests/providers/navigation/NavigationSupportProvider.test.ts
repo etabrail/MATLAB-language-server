@@ -665,7 +665,7 @@ describe('NavigationSupportProvider', () => {
             )
             assertCompleteNavigation(r19aRefs)
             assert.deepStrictEqual(r19aRefs.files.filter(file => file.sites.length > 0).map(file => [
-                canonicalFileKey(file.revision.uri), file.sites.map(site => site.range.start.line)
+                canonicalFileKey(file.revision.uri), file.sites.map(site => site.span.start.line)
             ]), [[canonicalFileKey(callerUri), [2]]])
 
             currentEnv = null

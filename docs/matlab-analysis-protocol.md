@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v53
+# MATLAB Analysis Protocol v54
 
 ## Overview
 
@@ -7,7 +7,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 ```json
 {
   "experimental": {
-    "matlabAnalysisProtocol": { "version": 53 }
+    "matlabAnalysisProtocol": { "version": 54 }
   }
 }
 ```
@@ -16,7 +16,7 @@ Serena and the server accept only the exact version object shown above. Other ve
 
 Both peers require Node.js `>=26.0.0` with no support for older Node.js releases. The server refuses to start on Node.js 25 or earlier.
 
-Install both repositories as a matched v53 pair. Both sides reject v45, v46, v47, v48, v49, v50, v51 and v52. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v54 pair. Both sides reject v45, v46, v47, v48, v49, v50, v51, v52 and v53. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -378,6 +378,8 @@ Any cause or rejected match makes an analyzed result `partial`. All other analyz
 Serena counts rejected matches in `dropped_locations` and rejected diagnostics in `dropped_diagnostics`. Each rejected diagnostic carries only its category and the reason for rejection. If a cycle includes a rejected file, Serena withholds the entire cycle because the names can identify the rejected class. The REPL and tools use one warning with the retained counts, rejection counts and independent limitations.
 
 ### `matlab/referencesWithStatus`
+
+Each site has exactly `span`, `role`, and one owner field. `span` is the UTF-16 occurrence range. A resolved physical owner uses `ownerId` with a response-wide entity ID; an unresolved owner uses a nonblank `ownerReason`. The former `range` and nested `owner` representation is invalid. Owner attribution and site ordering are unchanged.
 
 If a position selects no symbol, for example in a comment or in whitespace, return `RequestFailed` with `data.reason` set to `target_not_found`. Recheck the bound source first. A change to that source takes precedence and returns `ContentModified`. A verified named selection such as a script section remains valid even if its heading has no selectable token. A verified target with no references can have complete coverage.
 

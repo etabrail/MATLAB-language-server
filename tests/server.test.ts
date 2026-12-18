@@ -1172,14 +1172,14 @@ describe('server lifecycle and diagnostics orchestration', () => {
         assert.strictEqual(stdRenameStub.calledOnce, true)
         await assertAllCustomRejected(lsp)
 
-        // 3. Matching matlabAnalysisProtocol v53 accepts and routes mutation endpoints
-        assert.strictEqual(MATLAB_ANALYSIS_PROTOCOL_VERSION, 53)
+        // 3. Matching matlabAnalysisProtocol v54 accepts and routes mutation endpoints
+        assert.strictEqual(MATLAB_ANALYSIS_PROTOCOL_VERSION, 54)
         const protoInit = lsp.triggerInitialize({
             workspace: { workspaceFolders: true, configuration: true },
             textDocument: { diagnostic: { dynamicRegistration: false } },
-            experimental: { matlabAnalysisProtocol: { version: 53 } }
+            experimental: { matlabAnalysisProtocol: { version: 54 } }
         })
-        assert.deepStrictEqual(protoInit.capabilities.experimental, { matlabAnalysisProtocol: { version: 53 } })
+        assert.deepStrictEqual(protoInit.capabilities.experimental, { matlabAnalysisProtocol: { version: 54 } })
         assert.strictEqual(ClientCapabilitiesManager.hasPullDiagnostics(), true)
 
         const source = { uri: 'file:///C:/repo/a.m', lifecycleState: 'closed', rawByteSha256: 'a'.repeat(64) }
@@ -1197,7 +1197,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
         assert.strictEqual(freshnessStub.calledOnce, true)
         assert.strictEqual(syncStub.calledOnce, true)
 
-        // 4. Malformed or mismatched matlabAnalysisProtocol (including retired v44 through v51) throws
+        // 4. Malformed or mismatched matlabAnalysisProtocol (including all retired versions) throws
         //    ResponseError(InvalidParams, retry=false), does NOT overwrite ClientCapabilitiesManager,
         //    and revokes any previously accepted session
         const invalidProtocolValues: unknown[] = [

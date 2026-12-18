@@ -348,21 +348,15 @@ export type DefinitionV6Result =
         readonly files: readonly []
     }
 
-export type ReferenceOwner =
-    | {
-        readonly kind: 'entity'
-        readonly entityId: string
-    }
-    | {
-        readonly kind: 'unresolved'
-        readonly reason: string
-    }
-
-export interface ReferenceSite {
-    readonly range: Range
+interface ReferenceSiteBase {
+    readonly span: Range
     readonly role: ReferenceRole
-    readonly owner: ReferenceOwner
 }
+
+export type ReferenceSite = ReferenceSiteBase & (
+    | { readonly ownerId: string }
+    | { readonly ownerReason: string }
+)
 
 export interface ReferenceFile extends NavigationFile {
     readonly sites: readonly ReferenceSite[]

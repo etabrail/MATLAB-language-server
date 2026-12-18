@@ -1439,17 +1439,17 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         assert.deepStrictEqual(callerFile.entities.map(entity => [entity.name, entity.namePath]), [['caller', 'caller']])
         const callerId = callerFile.entities[0].id
         assert.deepStrictEqual(callerFile.sites, [1, 2].map(line => ({
-            range: Range.create(line, 8, line, 14),
+            span: Range.create(line, 8, line, 14),
             role: 'identifier',
-            owner: { kind: 'entity', entityId: callerId }
+            ownerId: callerId
         })))
         const scriptOwners = new Map(scriptFile.entities.map(entity => [entity.id, entity]))
-        assert.deepStrictEqual(scriptFile.sites.map(({ range, owner }) => {
-            assert.ok(owner.kind === 'entity')
-            const entity = scriptOwners.get(owner.entityId)
+        assert.deepStrictEqual(scriptFile.sites.map(site => {
+            assert.ok('ownerId' in site)
+            const entity = scriptOwners.get(site.ownerId)
             assert.ok(entity != null)
-            assert.strictEqual(entityUri(result, owner.entityId), script)
-            return [range.start.line, entityUri(result, owner.entityId), entity.entityKind]
+            assert.strictEqual(entityUri(result, site.ownerId), script)
+            return [site.span.start.line, entityUri(result, site.ownerId), entity.entityKind]
         }), [[0, script, 'file'], [2, script, 'section']])
     })
 
@@ -1482,9 +1482,9 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         const [callerFile, targetFile] = result.files
         assert.deepStrictEqual(callerFile.entities, [])
         assert.deepStrictEqual(callerFile.sites, [{
-            range: Range.create(1, 8, 1, 14),
+            span: Range.create(1, 8, 1, 14),
             role: 'identifier',
-            owner: { kind: 'unresolved', reason: 'Conflicting enclosing callable ranges for occurrence.' }
+            ownerReason: 'Conflicting enclosing callable ranges for occurrence.'
         }])
         assert.deepStrictEqual(targetFile.sites, [])
         assert.deepStrictEqual(targetFile.entities.map(entity => entity.id), [result.targetEntityId])
@@ -1547,18 +1547,16 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 }
                 assert.strictEqual(expectedSites.length, expectedCount)
                 assert.deepStrictEqual(
-                    result.files.flatMap(file => file.sites.map(site => ({
-                        uri: file.revision.uri,
-                        range: site.range,
-                        role: site.role,
-                        owner: site.owner
-                    }))),
-                    expectedSites.map(site => ({
-                        uri: site.uri,
-                        range: site.range,
-                        role: site.role,
-                        owner: { kind: 'entity', entityId: site.ownerId }
-                    }))
+                    result.files.flatMap(file => file.sites.map(site => {
+                        assert.ok('ownerId' in site)
+                        return {
+                            uri: file.revision.uri,
+                            range: site.span,
+                            role: site.role,
+                            ownerId: site.ownerId
+                        }
+                    })),
+                    expectedSites
                 )
             }
         }
@@ -1601,11 +1599,11 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         const callerOwnerId = liveCallerFile.entities.find(entity => entity.entityKind === 'symbol')?.id
         assert.ok(targetOwnerId != null && callerOwnerId != null)
         assert.deepStrictEqual(targetFile.sites, [
-            { range: Range.create(0, 13, 0, 19), role: 'declaration', owner: { kind: 'entity', entityId: targetOwnerId } },
-            { range: Range.create(1, 8, 1, 14), role: 'identifier', owner: { kind: 'entity', entityId: targetOwnerId } }
+            { span: Range.create(0, 13, 0, 19), role: 'declaration', ownerId: targetOwnerId },
+            { span: Range.create(1, 8, 1, 14), role: 'identifier', ownerId: targetOwnerId }
         ])
         assert.deepStrictEqual(liveCallerFile.sites, [
-            { range: Range.create(1, 8, 1, 14), role: 'identifier', owner: { kind: 'entity', entityId: callerOwnerId } }
+            { span: Range.create(1, 8, 1, 14), role: 'identifier', ownerId: callerOwnerId }
         ])
     })
 

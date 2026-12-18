@@ -53,6 +53,7 @@ import {
     materializeExactSymbolEntityForLocation
 } from './MatlabDefinitionResolver'
 import { NavigationFileBuilder } from './NavigationFileBuilder'
+import type { ReferenceRole } from './ReferenceOccurrences'
 import ConfigurationManager from '../lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
 import LifecycleNotificationHelper from '../lifecycle/LifecycleNotificationHelper'
@@ -81,7 +82,6 @@ import {
     NavigationSourceRecord,
     OutgoingParams,
     OutgoingResult,
-    ReferenceOwner,
     ReferenceSite,
     ReferencesParams,
     ReferencesResult,
@@ -103,6 +103,10 @@ import { areRangesEqual } from '../utils/RangeUtils'
 
 const MAX_CONSISTENCY_ATTEMPTS = 2
 const DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS = 60_000
+
+type ReferenceOwner =
+    | { readonly kind: 'entity', readonly entityId: string }
+    | { readonly kind: 'unresolved', readonly reason: string }
 
 export interface NavigationSessionDependencies extends DefinitionDependencies {
     readonly readDiskBytes?: (fsPath: string) => Promise<Buffer>
@@ -1244,7 +1248,7 @@ export default class MatlabNavigationSession {
         // Pin each retained file once, including sites supplied through URI aliases.
         const groups = new Map<string, {
             entry: Readonly<FileIndexEntry>
-            matches: Array<Omit<ReferenceSite, 'owner'>>
+            matches: Array<{ range: Range, role: ReferenceRole }>
         }>()
         for (const occurrence of retainedOccurrences) {
             const { uri, range } = occurrence.location
@@ -1288,7 +1292,11 @@ export default class MatlabNavigationSession {
                     failedFilesSet.add(revision.uri)
                     continue
                 }
-                sites.push({ ...match, owner })
+                if (owner.kind === 'entity') {
+                    sites.push({ span: match.range, role: match.role, ownerId: owner.entityId })
+                } else {
+                    sites.push({ span: match.range, role: match.role, ownerReason: owner.reason })
+                }
             }
             return sites
         })

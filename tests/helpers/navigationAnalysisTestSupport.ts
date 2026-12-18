@@ -25,7 +25,7 @@ export function assertCompleteNavigation<T extends ReferencesResult | Implementa
         assert.deepStrictEqual(result.unresolvedCandidates, [])
         for (const file of result.files) {
             for (const site of file.sites) {
-                assert.strictEqual(site.owner.kind, 'entity', file.revision.uri)
+                assert.deepStrictEqual(Object.keys(site).sort(), ['ownerId', 'role', 'span'], file.revision.uri)
             }
         }
     } else {
