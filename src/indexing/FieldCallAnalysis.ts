@@ -9,10 +9,18 @@ import {
     FieldExpr,
     FieldStmt,
     FileFieldPathIR,
-    parseStaticRowStringArrayLiterals,
     ScopeFieldIR
 } from './FieldPathExtractor'
-import { analyzeOrderedBranches, someAssignmentTargetExpr, someFieldExprChild } from './FieldControlFlow'
+import {
+    alwaysThrowsOutcome,
+    analyzeExprLogicalOutcome,
+    analyzeOrderedBranches,
+    LogicalOutcome,
+    someAssignmentTargetExpr,
+    someFieldExprChild,
+    UNKNOWN_LOGICAL_OUTCOME
+} from './FieldControlFlow'
+import { analyzeForLoopIteration } from './FieldLoopExecution'
 
 export type FieldCallTarget = ScopeFieldIR | 'external' | 'ambiguous' | 'unavailable'
 export type BoundFieldCallTarget = BoundScopeFieldIR | 'external' | 'ambiguous' | 'unavailable'
@@ -163,14 +171,12 @@ export class FieldCallAnalysis {
         return false
     }
 
+    private analyzeExprOutcome (sc: ScopeFieldIR, expr: FieldExpr): LogicalOutcome {
+        return analyzeExprLogicalOutcome(expr, target => this.isDirectAlwaysThrowExpr(sc, target))
+    }
+
     private isMandatoryAlwaysThrowExpr (sc: ScopeFieldIR, expr: FieldExpr): boolean {
-        if (this.isDirectAlwaysThrowExpr(sc, expr)) {
-            return true
-        }
-        return someFieldExprChild(
-            expr,
-            (child, evaluation) => evaluation === 'eager' && this.isMandatoryAlwaysThrowExpr(sc, child)
-        )
+        return alwaysThrowsOutcome(this.analyzeExprOutcome(sc, expr))
     }
 
     private isMandatoryAlwaysThrowTarget (sc: ScopeFieldIR, target: AssignLhsTarget): boolean {
@@ -316,10 +322,17 @@ export class FieldCallAnalysis {
         if (expr.kind === 'call') {
             out.add(expr.calleeName)
         }
+        if (expr.kind === 'anonymous_func') {
+            const innerLocals = expr.params.length > 0
+                ? new Set([...localVars, ...expr.params])
+                : localVars
+            this.collectCallsInExpr(expr.bodyExpr, innerLocals, out)
+            return
+        }
         someFieldExprChild(expr, child => {
             this.collectCallsInExpr(child, localVars, out)
             return false
-        }, 'exhaustive')
+        })
     }
 
     private collectCallsInTarget (lhs: AssignLhsTarget, localVars: ReadonlySet<string>, out: Set<string>): void {
@@ -430,10 +443,6 @@ export class FieldCallAnalysis {
             if (stmt.kind === 'break' || stmt.kind === 'continue') {
                 return { alwaysThrows: false, mayReturn: sawMayReturn, mayBreakOrContinue: true }
             }
-            const controlExpr = stmt.kind === 'loop' ? stmt.iterOrCondExpr : undefined
-            if (controlExpr != null && this.isMandatoryAlwaysThrowExpr(sc, controlExpr)) {
-                return alwaysThrowOutcome()
-            }
             if (stmt.kind === 'expr' && this.isMandatoryAlwaysThrowExpr(sc, stmt.expr)) {
                 return alwaysThrowOutcome()
             }
@@ -457,7 +466,7 @@ export class FieldCallAnalysis {
                 const branch = analyzeOrderedBranches(
                     stmt,
                     () => undefined,
-                    condition => this.isMandatoryAlwaysThrowExpr(sc, condition),
+                    condition => this.analyzeExprOutcome(sc, condition),
                     body => this.analyzeBlockThrowOutcome(sc, body),
                     outcome => ({
                         canFallThrough: !outcome.alwaysThrows,
@@ -479,18 +488,26 @@ export class FieldCallAnalysis {
                     sawMayBreakOrContinue = true
                 }
             } else if (stmt.kind === 'loop') {
+                const headerOutcome = stmt.iterOrCondExpr != null
+                    ? this.analyzeExprOutcome(sc, stmt.iterOrCondExpr)
+                    : UNKNOWN_LOGICAL_OUTCOME
+                if (alwaysThrowsOutcome(headerOutcome)) {
+                    return alwaysThrowOutcome()
+                }
+                if (stmt.loopKind === 'while' && !headerOutcome.canBeTrue) {
+                    continue
+                }
                 const bodyOutcome = this.analyzeBlockThrowOutcome(sc, stmt.body)
-                if (stmt.loopKind === 'for' && stmt.isParfor !== true && stmt.iterOrCondExpr != null) {
-                    const staticKeys = parseStaticRowStringArrayLiterals(stmt.iterOrCondExpr)
-                    if (
-                        staticKeys != null &&
-                        staticKeys.length >= 1 &&
-                        bodyOutcome.alwaysThrows &&
-                        !bodyOutcome.mayReturn &&
-                        !bodyOutcome.mayBreakOrContinue
-                    ) {
-                        return alwaysThrowOutcome()
-                    }
+                const certainEntry = stmt.loopKind === 'while'
+                    ? !headerOutcome.canBeFalse
+                    : analyzeForLoopIteration(stmt).isGuaranteedNonEmpty
+                if (
+                    certainEntry &&
+                    bodyOutcome.alwaysThrows &&
+                    !bodyOutcome.mayReturn &&
+                    !bodyOutcome.mayBreakOrContinue
+                ) {
+                    return alwaysThrowOutcome()
                 }
                 if (bodyOutcome.mayReturn) {
                     sawMayReturn = true

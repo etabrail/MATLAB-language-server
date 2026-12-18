@@ -2766,7 +2766,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         assert.deepStrictEqual(rM6b.coverageCauses, [])
         assert.strictEqual(rM6b.truncatedByDepth, false)
 
-        // M7: eager single & / | operands in `if` + nonempty throwing literal-loop helper summary
+        // M7: short-circuit single & / | operands in `if` + nonempty throwing literal-loop helper summary
         const m7Src = [
             'function checkGuard(s)',
             'if isfield(s, \'optAnd\') & s.optAnd > 0',
@@ -2785,7 +2785,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wsM7 = makeWorkspace()
         const uM7 = wsM7.addFile('/repo/m7.m', m7Src)
         const rM7 = await wsM7.queryShape(uM7, findPos(m7Src, 's', 0))
-        assert.strictEqual(rM7.fields.optAnd.consumed, 'required')
+        assert.strictEqual(rM7.fields.optAnd.consumed, 'optional')
         assert.strictEqual(rM7.fields.reqOr1.consumed, 'required')
         assert.strictEqual(rM7.fields.reqOr2.consumed, 'required')
 
@@ -3432,4 +3432,768 @@ describe('FieldPathEngine ordered control flow', () => {
             }
         })
     }
+})
+
+describe('FieldPathEngine logical reachability and loop evidence', () => {
+    const stopHelper = 'function b = fail()\nerror(\'stop\');\nend'
+    const nestedHelper = 'function fail()\nv = (false || false) || stop();\nend\nfunction stop()\nerror(\'stop\');\nend'
+    const loopHelper = 'function fail()\nfor k = ["a","b"]\nerror(\'stop\');\nend\ndisp(k);\nend'
+
+    const siteTuples = (sites: ReadonlyArray<{ readonly range: { readonly start: Position }, readonly conditional: boolean }>): Array<[number, number, number]> =>
+        sites.map(site => [site.range.start.line, site.range.start.character, site.conditional ? 1 : 0])
+
+    const shapeSiteCount = (
+        field: StructShapeAnalysis['fields'][string],
+        kind: 'producers' | 'readers' | 'existenceChecks'
+    ): number => field[kind].length + (field.omittedBySource?.reduce((sum, row) => sum + row[kind], 0) ?? 0)
+
+    const runReachabilityCase = async (spec: {
+        readonly consumer: string
+        readonly helper?: string
+        readonly usageAt: readonly [number, number]
+        readonly shapeAt: readonly [number, number]
+        readonly reverseFileOrder?: boolean
+    }) => {
+        const ws = makeWorkspace({ pathMap: { fail: '/repo/private/fail.m' } })
+        const helperSource = spec.helper ?? stopHelper
+        let consumerUri: string
+        if (spec.reverseFileOrder === true) {
+            ws.addFile('/repo/private/fail.m', helperSource)
+            consumerUri = ws.addFile('/repo/consumer.m', spec.consumer)
+        } else {
+            consumerUri = ws.addFile('/repo/consumer.m', spec.consumer)
+            ws.addFile('/repo/private/fail.m', helperSource)
+        }
+        const usage = await ws.query(consumerUri, Position.create(spec.usageAt[0], spec.usageAt[1]))
+        const sampled = await ws.queryShape(consumerUri, Position.create(spec.shapeAt[0], spec.shapeAt[1]), 4, 'sampled')
+        const counts = await ws.queryShape(consumerUri, Position.create(spec.shapeAt[0], spec.shapeAt[1]), 4, 'counts')
+        return { usage, sampled, counts }
+    }
+
+    it('binds true/false names across formals, locals, lambdas, local functions, private overrides, unavailable overrides, and workspace rebinding', async () => {
+        // 1. Formal parameters named `false` and `true` behave like ordinary flags
+        for (const [param, expr, expectedCol] of [
+            ['false', 'false && s.x', 15],
+            ['true', 'true || s.x', 14]
+        ] as const) {
+            const consumer = [
+                `function v = consumer(${param})`,
+                's = struct(\'x\',1);',
+                `v = ${expr};`,
+                'end'
+            ].join('\n')
+            const { usage, sampled, counts } = await runReachabilityCase({
+                consumer,
+                usageAt: [1, 12],
+                shapeAt: [1, 0]
+            })
+            assert.deepStrictEqual(usage.coverageCauses, [])
+            assert.deepStrictEqual(siteTuples(usage.readers), [[2, expectedCol, 1]])
+            assert.strictEqual(sampled.fields.x.consumed, 'optional')
+            assert.strictEqual(counts.fields.x.consumed, 'optional')
+            assert.strictEqual(shapeSiteCount(counts.fields.x, 'readers'), 1)
+            assert.strictEqual(counts.fields.x.readers.length, 0)
+        }
+
+        // 2. Local variable shadowing `false`
+        const localSrc = [
+            'function v = consumer(flag)',
+            's = struct(\'x\',1);',
+            'false = flag;',
+            'v = false && s.x;',
+            'end'
+        ].join('\n')
+        const localRes = await runReachabilityCase({ consumer: localSrc, usageAt: [1, 12], shapeAt: [1, 0] })
+        assert.deepStrictEqual(siteTuples(localRes.usage.readers), [[3, 15, 1]])
+        assert.strictEqual(localRes.sampled.fields.x.consumed, 'optional')
+
+        // 3. Lambda parameter shadowing `false`
+        const lambdaSrc = [
+            'function h = consumer()',
+            's = struct(\'x\',1);',
+            'h = @(false) false && s.x;',
+            'end'
+        ].join('\n')
+        const lambdaWs = makeWorkspace()
+        const lambdaUri = lambdaWs.addFile('/repo/consumer.m', lambdaSrc)
+        const lambdaUsage = await lambdaWs.query(lambdaUri, Position.create(1, 12))
+        assert.deepStrictEqual(siteTuples(lambdaUsage.readers), [[2, 24, 1]])
+
+        // 4. Local function overriding `false`
+        const localFnSrc = [
+            'function v = consumer()',
+            's = struct(\'x\',1);',
+            'v = false && s.x;',
+            'end',
+            'function b = false()',
+            'b = 1;',
+            'end'
+        ].join('\n')
+        const localFnWs = makeWorkspace()
+        const localFnUri = localFnWs.addFile('/repo/consumer.m', localFnSrc)
+        const localFnUsage = await localFnWs.query(localFnUri, Position.create(1, 12))
+        assert.deepStrictEqual(siteTuples(localFnUsage.readers), [[2, 15, 1]])
+
+        // 5. Private override + unavailable override + rebinding on the SAME cached parse
+        const pathMap: Record<string, string> = {}
+        const ws = makeWorkspace({ pathMap })
+        const rebindSrc = [
+            'function v = consumer()',
+            's = struct(\'x\',1);',
+            'v = false && s.x;',
+            'v = s.x;',
+            'end'
+        ].join('\n')
+        const consumerUri = ws.addFile('/repo/consumer.m', rebindSrc)
+
+        // 5a. Unshadowed built-in `false`: skips line 2 s.x, reaches line 3 s.x unconditionally
+        const unshadowed = await ws.query(consumerUri, Position.create(1, 12))
+        assert.deepStrictEqual(siteTuples(unshadowed.readers), [[3, 6, 0]])
+
+        // 5b. Private helper returning normal value: line 2 s.x becomes conditional, line 3 still unconditional
+        ws.addFile('/repo/private/false.m', 'function b = false()\nb = 1;\nend')
+        pathMap.false = '/repo/private/false.m'
+        const normalOverride = await ws.query(consumerUri, Position.create(1, 12))
+        assert.deepStrictEqual(siteTuples(normalOverride.readers), [[2, 15, 1], [3, 6, 0]])
+
+        // 5c. Private helper that always throws: skips BOTH line 2 s.x and line 3 s.x
+        ws.addFile('/repo/private/false.m', 'function b = false()\nerror(\'stop\');\nend')
+        const throwingOverride = await ws.query(consumerUri, Position.create(1, 12))
+        assert.deepStrictEqual(siteTuples(throwingOverride.readers), [])
+
+        // 5d. Unavailable override (script without primary function): preserves uncertainty
+        ws.addFile('/repo/private/false.m', 'x = 1;\n', '', makeCodeInfo())
+        const unavailableOverride = await ws.query(consumerUri, Position.create(1, 12))
+        assert.deepStrictEqual(siteTuples(unavailableOverride.readers), [[2, 15, 1], [3, 6, 0]])
+
+        // 5e. Removing override restores built-in constant `false` on the same parsed consumer
+        delete pathMap.false
+        const restored = await ws.query(consumerUri, Position.create(1, 12))
+        assert.deepStrictEqual(siteTuples(restored.readers), [[3, 6, 0]])
+    })
+
+    it('unifies logical expression evaluation, branch reachability, and throw propagation across paired cases', async () => {
+        const logicalCases: ReadonlyArray<{
+            readonly id: string
+            readonly consumer: string
+            readonly helper?: string
+            readonly readers: ReadonlyArray<readonly [number, number, number]>
+            readonly checks?: ReadonlyArray<readonly [number, number, number]>
+            readonly consumed: 'required' | 'optional' | 'never'
+        }> = [
+            {
+                id: 'throwAnd',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nif false & fail()\nz=1;\nend\nv = s.x;\nend',
+                readers: [[5, 6, 0]],
+                consumed: 'required'
+            },
+            {
+                id: 'throwOr',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nif true | fail()\nz=1;\nend\nv = s.x;\nend',
+                readers: [[5, 6, 0]],
+                consumed: 'required'
+            },
+            {
+                id: 'ifAnd',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nif false & s.x\nz=1;\nend\nv = 1;\nend',
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'ifOr',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nif true | s.x\nz=1;\nend\nv = 1;\nend',
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'eager',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nv = false & s.x;\nend',
+                readers: [[2, 14, 0]],
+                consumed: 'required'
+            },
+            {
+                id: 'eagerOr',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nv = true | s.x;\nend',
+                readers: [[2, 13, 0]],
+                consumed: 'required'
+            },
+            {
+                id: 'guardAnd',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nif isfield(s,\'x\') & s.x\nz=1;\nend\nv = 1;\nend',
+                readers: [[2, 22, 1]],
+                checks: [[2, 14, 0]],
+                consumed: 'optional'
+            },
+            {
+                id: 'nest',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nv = (flag && false) && s.x;\nend',
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'nestedOr',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nv = (flag || true) || s.x;\nend',
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'failAnd',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nv = (flag && fail()) && s.x;\nend',
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'failOr',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nv = (flag || fail()) || s.x;\nend',
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'mixed',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nv = (flag && fail()) || s.x;\nend',
+                readers: [[2, 26, 1]],
+                consumed: 'optional'
+            },
+            {
+                id: 'mixed2',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nv = (flag || fail()) && s.x;\nend',
+                readers: [[2, 26, 1]],
+                consumed: 'optional'
+            },
+            {
+                id: 'not',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nv = ~true && s.x;\nend',
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'not2',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nv = ~(false) && s.x;\nend',
+                readers: [[2, 18, 0]],
+                consumed: 'required'
+            },
+            {
+                id: 'forced',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nv = (false || false) || s.x;\nend',
+                readers: [[2, 26, 0]],
+                consumed: 'required'
+            },
+            {
+                id: 'throwNested',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nv = (false || false) || fail() || s.x;\nv = s.x;\nend',
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'callNested',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nfail();\nv = s.x;\nend',
+                helper: nestedHelper,
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'ifguard',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nif flag & s.x\nz = 1;\nend\nv = 1;\nend',
+                readers: [[2, 12, 1]],
+                consumed: 'optional'
+            },
+            {
+                id: 'whileguard',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nwhile false & s.x\nbreak;\nend\nv = 1;\nend',
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'whileOr',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nwhile true | s.x\nbreak;\nend\nv = 1;\nend',
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'elseIf',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nif flag\nz=1;\nelseif false & s.x\nz=2;\nend\nv=1;\nend',
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'guardFail',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nif flag & fail()\nz=1;\nend\nv = s.x;\nend',
+                readers: [[5, 6, 0]],
+                consumed: 'required'
+            },
+            {
+                id: 'ifFalse',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nif false\nz=s.x;\nend\nv = 1;\nend',
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'whileFalse',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nwhile false\nz=s.x;\nend\nv = 1;\nend',
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'ifAlwaysStop',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nif true\nfail();\nend\nv = s.x;\nend',
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'skip-body',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nif false & fail()\nz = s.x;\nend\nv = 1;\nend',
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'skipBodyTrue',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nif true | fail()\nz=s.x;\nend\nv = 1;\nend',
+                readers: [[3, 4, 0]],
+                consumed: 'required'
+            },
+            {
+                id: 'ret-branch',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nif true\nv = 1;\nreturn;\nend\nv = s.x;\nend',
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'pos-branch',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nif true\nz=s.x;\nend\nv = 1;\nend',
+                readers: [[3, 4, 0]],
+                consumed: 'required'
+            }
+        ]
+
+        for (const c of logicalCases) {
+            const { usage, sampled, counts } = await runReachabilityCase({
+                consumer: c.consumer,
+                helper: c.helper,
+                usageAt: [1, 12],
+                shapeAt: [1, 0]
+            })
+            assert.deepStrictEqual(usage.coverageCauses, [], c.id)
+            assert.deepStrictEqual(siteTuples(usage.readers), c.readers, c.id)
+            assert.deepStrictEqual(siteTuples(usage.existenceChecks), c.checks ?? [], c.id)
+            assert.strictEqual(sampled.fields.x.consumed, c.consumed, c.id)
+            assert.strictEqual(counts.fields.x.consumed, c.consumed, c.id)
+            assert.strictEqual(shapeSiteCount(sampled.fields.x, 'readers'), c.readers.length, c.id)
+            assert.strictEqual(shapeSiteCount(counts.fields.x, 'readers'), c.readers.length, c.id)
+            assert.strictEqual(counts.fields.x.readers.length, 0, c.id)
+        }
+
+        // Prefix effects retained even when a later operand fixes the logical result
+        const prefixRes = await runReachabilityCase({
+            consumer: 'function v = consumer()\ns = struct(\'x\',1);\nif (s.x || true)\nz = 1;\nelse\nz = s.x;\nend\nv = 1;\nend',
+            usageAt: [1, 12],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(siteTuples(prefixRes.usage.readers), [[2, 6, 0]])
+        assert.strictEqual(prefixRes.sampled.fields.x.consumed, 'required')
+
+        // `switch` case matching stays distinct from logical truth (`case false` still reachable)
+        const switchRes = await runReachabilityCase({
+            consumer: 'function v = consumer(x)\ns = struct(\'x\',1);\nswitch x\ncase false\nv = s.x;\nend\nend',
+            usageAt: [1, 12],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(siteTuples(switchRes.usage.readers), [[4, 6, 1]])
+        assert.strictEqual(switchRes.sampled.fields.x.consumed, 'optional')
+
+        // Direct, helper, and persistent-guard parity for `if true | fail()` and `false && assert(flag)`
+        const helperSkipTrue = await runReachabilityCase({
+            consumer: 'function v = consumer()\ns = struct(\'x\',1);\nfail();\nv = s.x;\nend',
+            helper: 'function fail()\nif true | stop()\nstop();\nend\nend\nfunction stop()\nerror(\'stop\');\nend',
+            usageAt: [1, 12],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(siteTuples(helperSkipTrue.usage.readers), [])
+
+        const persSafeWs = makeWorkspace({ pathMap: { fail: '/repo/private/fail.m' } })
+        persSafeWs.addFile('/repo/private/fail.m', stopHelper)
+        const persSafeUri = persSafeWs.addFile('/repo/persSafe.m', [
+            'function v = persSafe()',
+            'persistent s',
+            'if isempty(s)',
+            '    t1 = false && fail();',
+            '    t2 = false && assert(1);',
+            '    if false & fail()',
+            '        fail();',
+            '    end',
+            '    s = struct(\'x\',1);',
+            'end',
+            'v = s.x;',
+            'end'
+        ].join('\n'))
+        const persSafe = await persSafeWs.query(persSafeUri, Position.create(10, 6))
+        assert.deepStrictEqual(persSafe.coverageCauses, [])
+        assert.deepStrictEqual(siteTuples(persSafe.producers), [[8, 16, 0]])
+
+        const persAssertWs = makeWorkspace()
+        const persAssertUri = persAssertWs.addFile('/repo/persAssert.m', [
+            'function v = persAssert()',
+            'persistent s',
+            'if isempty(s)',
+            '    assert(1);',
+            '    s = struct(\'x\',1);',
+            'end',
+            'v = s.x;',
+            'end'
+        ].join('\n'))
+        const persAssert = await persAssertWs.query(persAssertUri, Position.create(6, 6))
+        assert.ok(persAssert.unresolvedCandidates.some(c => c.kind === 'mutated_persistent_storage'))
+
+        const persUnsafeWs = makeWorkspace({ pathMap: { fail: '/repo/private/fail.m' } })
+        persUnsafeWs.addFile('/repo/private/fail.m', stopHelper)
+        const persUnsafeUri = persUnsafeWs.addFile('/repo/persUnsafe.m', [
+            'function v = persUnsafe()',
+            'persistent s',
+            'if isempty(s)',
+            '    if true | fail()',
+            '        fail();',
+            '    end',
+            '    s = struct(\'x\',1);',
+            'end',
+            'v = s.x;',
+            'end'
+        ].join('\n'))
+        const persUnsafe = await persUnsafeWs.query(persUnsafeUri, Position.create(8, 6))
+        assert.ok(persUnsafe.unresolvedCandidates.some(c => c.kind === 'mutated_persistent_storage'))
+    })
+
+    it('re-evaluates while conditions across normal and continue paths without double-counting sites', async () => {
+        const whileCases: ReadonlyArray<{
+            readonly id: string
+            readonly consumer: string
+            readonly usageAt: readonly [number, number]
+            readonly shapeAt: readonly [number, number]
+            readonly usageProducers: ReadonlyArray<readonly [number, number, number]>
+            readonly usageReaders: ReadonlyArray<readonly [number, number, number]>
+            readonly shapeProducerCount: number
+            readonly shapeReaderCount: number
+            readonly consumed: 'required' | 'optional' | 'never'
+        }> = [
+            {
+                id: 'back-head',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nwhile s.x\ns = struct(\'x\',0);\nend\nv=1;\nend',
+                usageAt: [2, 8],
+                shapeAt: [1, 0],
+                usageProducers: [[1, 12, 0], [3, 12, 1]],
+                usageReaders: [[2, 8, 0]],
+                shapeProducerCount: 1,
+                shapeReaderCount: 1,
+                consumed: 'required'
+            },
+            {
+                id: 'back-new',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nwhile s.x\ns = struct(\'x\',0);\nend\nv=1;\nend',
+                usageAt: [3, 12],
+                shapeAt: [3, 0],
+                usageProducers: [[3, 12, 1]],
+                usageReaders: [[2, 8, 1]],
+                shapeProducerCount: 1,
+                shapeReaderCount: 1,
+                consumed: 'optional'
+            },
+            {
+                id: 'mixed-head',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nwhile s.x\ns = struct(\'x\',0);\nend\nv = 1;\nend',
+                usageAt: [2, 8],
+                shapeAt: [2, 6],
+                usageProducers: [[1, 12, 0], [3, 12, 1]],
+                usageReaders: [[2, 8, 0]],
+                shapeProducerCount: 2,
+                shapeReaderCount: 1,
+                consumed: 'required'
+            },
+            {
+                id: 'cont-head',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nwhile s.x\ns = struct(\'x\',0);\ncontinue;\nend\nv=1;\nend',
+                usageAt: [2, 8],
+                shapeAt: [1, 0],
+                usageProducers: [[1, 12, 0], [3, 12, 1]],
+                usageReaders: [[2, 8, 0]],
+                shapeProducerCount: 1,
+                shapeReaderCount: 1,
+                consumed: 'required'
+            },
+            {
+                id: 'cont-new',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nwhile s.x\ns = struct(\'x\',0);\ncontinue;\nend\nv=1;\nend',
+                usageAt: [3, 12],
+                shapeAt: [3, 0],
+                usageProducers: [[3, 12, 1]],
+                usageReaders: [[2, 8, 1]],
+                shapeProducerCount: 1,
+                shapeReaderCount: 1,
+                consumed: 'optional'
+            },
+            {
+                id: 'break-new',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nwhile s.x\ns = struct(\'x\',0);\nbreak;\nend\nv=1;\nend',
+                usageAt: [3, 12],
+                shapeAt: [3, 0],
+                usageProducers: [[3, 12, 1]],
+                usageReaders: [],
+                shapeProducerCount: 1,
+                shapeReaderCount: 0,
+                consumed: 'never'
+            },
+            {
+                id: 'ret-new',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nwhile s.x\ns = struct(\'x\',0);\nv = 1;\nreturn;\nend\nv=1;\nend',
+                usageAt: [3, 12],
+                shapeAt: [3, 0],
+                usageProducers: [[3, 12, 1]],
+                usageReaders: [],
+                shapeProducerCount: 1,
+                shapeReaderCount: 0,
+                consumed: 'never'
+            },
+            {
+                id: 'unchanged',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nwhile s.x && flag\nflag = false;\nend\nv=1;\nend',
+                usageAt: [1, 12],
+                shapeAt: [1, 0],
+                usageProducers: [[1, 12, 0]],
+                usageReaders: [[2, 8, 0]],
+                shapeProducerCount: 1,
+                shapeReaderCount: 1,
+                consumed: 'required'
+            },
+            {
+                id: 'after',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nwhile s.x\ns = struct(\'x\',0);\nend\nv=s.x;\nend',
+                usageAt: [5, 4],
+                shapeAt: [5, 2],
+                usageProducers: [[1, 12, 0], [3, 12, 1]],
+                usageReaders: [[2, 8, 0], [5, 4, 0]],
+                shapeProducerCount: 2,
+                shapeReaderCount: 1,
+                consumed: 'required'
+            },
+            {
+                id: 'guardLoop',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nwhile s.x\ns = struct(\'x\',0);\nif flag\ncontinue;\nend\ns = struct(\'x\',0);\nend\nv=1;\nend',
+                usageAt: [2, 8],
+                shapeAt: [2, 6],
+                usageProducers: [[1, 12, 0], [3, 12, 1], [7, 12, 1]],
+                usageReaders: [[2, 8, 0]],
+                shapeProducerCount: 3,
+                shapeReaderCount: 1,
+                consumed: 'required'
+            }
+        ]
+
+        for (const c of whileCases) {
+            const { usage, sampled, counts } = await runReachabilityCase({
+                consumer: c.consumer,
+                usageAt: c.usageAt,
+                shapeAt: c.shapeAt
+            })
+            assert.deepStrictEqual(usage.coverageCauses, [], c.id)
+            assert.deepStrictEqual(siteTuples(usage.producers), c.usageProducers, c.id)
+            assert.deepStrictEqual(siteTuples(usage.readers), c.usageReaders, c.id)
+            assert.strictEqual(sampled.fields.x.consumed, c.consumed, c.id)
+            assert.strictEqual(counts.fields.x.consumed, c.consumed, c.id)
+            assert.strictEqual(shapeSiteCount(sampled.fields.x, 'producers'), c.shapeProducerCount, c.id)
+            assert.strictEqual(shapeSiteCount(counts.fields.x, 'producers'), c.shapeProducerCount, c.id)
+            assert.strictEqual(shapeSiteCount(sampled.fields.x, 'readers'), c.shapeReaderCount, c.id)
+            assert.strictEqual(shapeSiteCount(counts.fields.x, 'readers'), c.shapeReaderCount, c.id)
+        }
+
+        // Direct field update `s.x = 0` inside `while s.x` restores the header reader while preserving loop_carried_taint
+        const directUpdateSrc = [
+            'function v = consumer()',
+            's = struct(\'x\',1);',
+            'while s.x',
+            's.x = 0;',
+            'end',
+            'v = 1;',
+            'end'
+        ].join('\n')
+        const directRes = await runReachabilityCase({ consumer: directUpdateSrc, usageAt: [3, 2], shapeAt: [2, 6] })
+        assert.deepStrictEqual(siteTuples(directRes.usage.readers), [[2, 8, 1]])
+        assert.ok(directRes.sampled.unresolvedCandidates.some(c => c.kind === 'loop_carried_taint'))
+
+        // `isfield`, helper read without double-counting, nested loops, and throwing helper in `while` condition
+        const isfieldWhileSrc = [
+            'function v = consumer()',
+            's = struct(\'x\',1);',
+            'while isfield(s,\'x\') && s.x',
+            's = struct(\'x\',0);',
+            'end',
+            'v = 1;',
+            'end'
+        ].join('\n')
+        const isfieldWhile = await runReachabilityCase({ consumer: isfieldWhileSrc, usageAt: [3, 12], shapeAt: [2, 14] })
+        assert.deepStrictEqual(siteTuples(isfieldWhile.usage.existenceChecks), [[2, 17, 1]])
+        assert.deepStrictEqual(siteTuples(isfieldWhile.usage.readers), [[2, 26, 1]])
+        assert.strictEqual(shapeSiteCount(isfieldWhile.sampled.fields.x, 'existenceChecks'), 1)
+        assert.strictEqual(shapeSiteCount(isfieldWhile.sampled.fields.x, 'readers'), 1)
+
+        const helperWhileWs = makeWorkspace({ pathMap: { checkX: '/repo/checkX.m' } })
+        const helperWhileUri = helperWhileWs.addFile('/repo/consumer.m', [
+            'function v = consumer()',
+            's = struct(\'x\',1);',
+            'while checkX(s)',
+            's = struct(\'x\',0);',
+            'end',
+            'v = 1;',
+            'end'
+        ].join('\n'))
+        helperWhileWs.addFile('/repo/checkX.m', 'function tf = checkX(a)\ntf = a.x;\nend')
+        const helperWhileShape = await helperWhileWs.queryShape(helperWhileUri, Position.create(2, 13))
+        assert.strictEqual(shapeSiteCount(helperWhileShape.fields.x, 'readers'), 1)
+        assert.strictEqual(helperWhileShape.fields.x.consumed, 'required')
+
+        const nestedWhileRes = await runReachabilityCase({
+            consumer: [
+                'function v = consumer(flag)',
+                's = struct(\'x\',1);',
+                'while s.x',
+                'while flag',
+                's = struct(\'x\',0);',
+                'end',
+                'end',
+                'v = 1;',
+                'end'
+            ].join('\n'),
+            usageAt: [4, 12],
+            shapeAt: [4, 0]
+        })
+        assert.deepStrictEqual(siteTuples(nestedWhileRes.usage.readers), [[2, 8, 1]])
+        assert.strictEqual(nestedWhileRes.sampled.fields.x.consumed, 'optional')
+
+        const throwWhileRes = await runReachabilityCase({
+            consumer: 'function v = consumer()\ns = struct(\'x\',1);\nwhile fail()\nend\nv = s.x;\nend',
+            usageAt: [1, 12],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(siteTuples(throwWhileRes.usage.readers), [])
+        assert.strictEqual(throwWhileRes.sampled.fields.x.consumed, 'never')
+    })
+
+    it('preserves first iteration of guaranteed-nonempty for-loops independently of unrolling and file order', async () => {
+        const forCases: ReadonlyArray<{
+            readonly id: string
+            readonly consumer: string
+            readonly helper?: string
+            readonly usageAt: readonly [number, number]
+            readonly shapeAt: readonly [number, number]
+            readonly producers: ReadonlyArray<readonly [number, number, number]>
+            readonly readers: ReadonlyArray<readonly [number, number, number]>
+            readonly consumed: 'required' | 'optional' | 'never'
+        }> = [
+            {
+                id: 'forUsed',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nfor k = ["a","b"]\nfail();\nend\nv = s.x;\ndisp(k);\nend',
+                usageAt: [1, 12],
+                shapeAt: [1, 0],
+                producers: [[1, 12, 0]],
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'forHelp',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nfail();\nv = s.x;\nend',
+                helper: loopHelper,
+                usageAt: [1, 12],
+                shapeAt: [1, 0],
+                producers: [[1, 12, 0]],
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'retFirst',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nfor k = ["a","b"]\nv = 1;\nreturn;\nend\nv = s.x;\ndisp(k);\nend',
+                usageAt: [1, 12],
+                shapeAt: [1, 0],
+                producers: [[1, 12, 0]],
+                readers: [],
+                consumed: 'never'
+            },
+            {
+                id: 'forReadUsed',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nfor k = ["a","b"]\nv = s.x;\nend\ndisp(k);\nend',
+                usageAt: [1, 12],
+                shapeAt: [1, 0],
+                producers: [[1, 12, 0]],
+                readers: [[3, 6, 0]],
+                consumed: 'required'
+            },
+            {
+                id: 'forWriteUsed',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nfor k = ["a","b"]\ns = struct(\'x\',0);\nend\nv=s.x;\ndisp(k);\nend',
+                usageAt: [5, 4],
+                shapeAt: [5, 2],
+                producers: [[3, 12, 0]],
+                readers: [[5, 4, 0]],
+                consumed: 'required'
+            },
+            {
+                id: 'forBreak',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nfor k = ["a","b"]\nbreak;\nend\nv=s.x;\ndisp(k);\nend',
+                usageAt: [1, 12],
+                shapeAt: [1, 0],
+                producers: [[1, 12, 0]],
+                readers: [[5, 4, 0]],
+                consumed: 'required'
+            },
+            {
+                id: 'forBreakThrow',
+                consumer: 'function v = consumer(flag)\ns = struct(\'x\',1);\nfor k = ["a","b"]\nif flag\nbreak;\nend\nfail();\nend\nv=s.x;\ndisp(k);\nend',
+                usageAt: [1, 12],
+                shapeAt: [1, 0],
+                producers: [[1, 12, 0]],
+                readers: [[8, 4, 0]],
+                consumed: 'required'
+            },
+            {
+                id: 'forBodyMutatesKey',
+                consumer: 'function v = consumer()\ns = struct(\'x\',1);\nfor k = ["a","b"]\nk = "z";\ns = struct(\'x\',0);\nend\nv = s.x;\nend',
+                usageAt: [6, 6],
+                shapeAt: [6, 4],
+                producers: [[4, 12, 0]],
+                readers: [[6, 6, 0]],
+                consumed: 'required'
+            }
+        ]
+
+        for (const c of forCases) {
+            for (const reverseFileOrder of [false, true]) {
+                const { usage, sampled, counts } = await runReachabilityCase({
+                    consumer: c.consumer,
+                    helper: c.helper,
+                    usageAt: c.usageAt,
+                    shapeAt: c.shapeAt,
+                    reverseFileOrder
+                })
+                const label = `${c.id} (reverse=${String(reverseFileOrder)})`
+                assert.deepStrictEqual(usage.coverageCauses, [], label)
+                assert.deepStrictEqual(siteTuples(usage.producers), c.producers, label)
+                assert.deepStrictEqual(siteTuples(usage.readers), c.readers, label)
+                assert.strictEqual(sampled.fields.x.consumed, c.consumed, label)
+                assert.strictEqual(counts.fields.x.consumed, c.consumed, label)
+                assert.strictEqual(shapeSiteCount(sampled.fields.x, 'producers'), c.producers.length, label)
+                assert.strictEqual(shapeSiteCount(counts.fields.x, 'producers'), c.producers.length, label)
+                assert.strictEqual(shapeSiteCount(sampled.fields.x, 'readers'), c.readers.length, label)
+                assert.strictEqual(shapeSiteCount(counts.fields.x, 'readers'), c.readers.length, label)
+            }
+        }
+
+        // `parfor` and unknown iterables stay conservative (zero-trip remains possible)
+        for (const [label, header] of [
+            ['parfor', 'parfor k = ["a","b"]'],
+            ['unknown iterable', 'for k = items']
+        ] as const) {
+            const res = await runReachabilityCase({
+                consumer: `function v = consumer(items)\ns = struct('x',1);\n${header}\ns = struct('x',0);\nend\nv = s.x;\nend`,
+                usageAt: [5, 6],
+                shapeAt: [5, 4]
+            })
+            assert.deepStrictEqual(siteTuples(res.usage.producers), [[1, 12, 0], [3, 12, 1]], label)
+            assert.strictEqual(shapeSiteCount(res.sampled.fields.x, 'producers'), 2, label)
+        }
+    })
 })

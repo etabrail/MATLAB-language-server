@@ -24,7 +24,16 @@ import {
     parseStaticRowStringArrayLiterals,
     ScopeFieldIR
 } from './FieldPathExtractor'
-import { analyzeOrderedBranches, someAssignmentTargetExpr, someFieldExprChild } from './FieldControlFlow'
+import {
+    ALWAYS_THROW_OUTCOME,
+    alwaysThrowsOutcome,
+    analyzeOrderedBranches,
+    evaluateLogicalExpr,
+    LogicalOutcome,
+    someAssignmentTargetExpr,
+    UNKNOWN_LOGICAL_OUTCOME
+} from './FieldControlFlow'
+import { analyzeForLoopIteration, executeFieldLoop } from './FieldLoopExecution'
 import {
     ClassNameResolutionDeps,
     resolveStaticReceiverClass
@@ -277,14 +286,20 @@ interface NodeTaint {
     readonly onlyForScopeKey?: string
 }
 
-interface RecordedAccess {
-    readonly role: 'reader' | 'existence_check'
+interface RecordedAccessVisit {
     readonly baseVersions: VersionSet
+    readonly conditional: boolean
+    enforcesPresence?: boolean
+}
+
+interface RecordedAccess {
+    readonly siteKey: string
+    readonly role: 'reader' | 'existence_check'
     readonly path: readonly string[]
     readonly occurrence: FieldPathOccurrence
     readonly rootVarName: string
-    readonly enforcesPresence?: boolean
     readonly onlyForFormalQueryScope?: string
+    readonly visits: RecordedAccessVisit[]
 }
 
 interface FieldReceiver {
@@ -2071,6 +2086,36 @@ async function buildWorkspaceFieldGraph (
         const nextSummaries = new Map<string, ScopeSummary>()
         const iterCallEdgeSigs = new Set<string>()
         const iterAccesses: RecordedAccess[] = []
+        const iterAccessesBySiteKey = new Map<string, RecordedAccess>()
+        const recordAccessVisit = (
+            siteKey: string,
+            role: 'reader' | 'existence_check',
+            baseVersions: VersionSet,
+            path: readonly string[],
+            occurrence: FieldPathOccurrence,
+            rootVarName: string,
+            conditional: boolean,
+            onlyForFormalQueryScope?: string
+        ): RecordedAccessVisit => {
+            const visit: RecordedAccessVisit = { baseVersions, conditional }
+            const existing = iterAccessesBySiteKey.get(siteKey)
+            if (existing != null) {
+                existing.visits.push(visit)
+                return visit
+            }
+            const created: RecordedAccess = {
+                siteKey,
+                role,
+                path,
+                occurrence,
+                rootVarName,
+                onlyForFormalQueryScope,
+                visits: [visit]
+            }
+            iterAccessesBySiteKey.set(siteKey, created)
+            iterAccesses.push(created)
+            return visit
+        }
         const iterCursors: RecordedFieldCursor[] = []
         const iterUnlinked: UnlinkedAccessRecord[] = []
         const iterPendingMerges: PendingStructMerge[] = []
@@ -2118,7 +2163,7 @@ async function buildWorkspaceFieldGraph (
             )
             let activeKeySubst: ReadonlyMap<string, KeyLiteralItem> | null = keySubst
             let activeEnforcingIsfields: ReadonlySet<FieldExpr> | null = null
-            let activeEnforcedIndices: number[] | null = null
+            let activeEnforcedVisits: RecordedAccessVisit[] | null = null
             let scopeUnrollSteps = 0
             let scopeLoopIters = 0
             const emitUnlinkedHere = !isUnspecializedLocalHelper
@@ -2324,6 +2369,23 @@ async function buildWorkspaceFieldGraph (
                 return new Set([unkId])
             }
 
+            const rangeKey = (r: Range): string =>
+                `${r.start.line}:${r.start.character}-${r.end.line}:${r.end.character}`
+
+            const makeAccessSiteKey = (
+                effUri: string,
+                effRange: Range,
+                role: 'reader' | 'existence_check',
+                syntaxKind: FieldOccurrenceSyntaxKind,
+                sourceSiteRange: Range,
+                path: readonly string[]
+            ): string => {
+                const callCtx = helperContext != null
+                    ? `${helperContext.callSiteUri}|${rangeKey(helperContext.callSiteRange)}|${helperContext.helperName}`
+                    : ''
+                return `${effUri}|${rangeKey(effRange)}|${sc.scopeKey}|${rangeKey(sourceSiteRange)}|${callCtx}|${role}|${syntaxKind}|${pathToKey(path)}`
+            }
+
             const emitRead = (
                 baseVersions: VersionSet,
                 path: readonly string[],
@@ -2331,7 +2393,8 @@ async function buildWorkspaceFieldGraph (
                 occRange: Range,
                 exprText: string,
                 syntaxKind: FieldOccurrenceSyntaxKind,
-                conditional: boolean
+                conditional: boolean,
+                sourceSiteRange: Range = occRange
             ): void => {
                 const effUri = helperContext?.callSiteUri ?? sc.uri
                 const effRange = helperContext?.callSiteRange ?? occRange
@@ -2347,13 +2410,15 @@ async function buildWorkspaceFieldGraph (
                     conditional,
                     viaHelper: helperContext?.helperName
                 }
-                iterAccesses.push({
-                    role: 'reader',
+                recordAccessVisit(
+                    makeAccessSiteKey(effUri, effRange, 'reader', effKind, sourceSiteRange, path),
+                    'reader',
                     baseVersions,
                     path,
-                    occurrence: occ,
-                    rootVarName
-                })
+                    occ,
+                    rootVarName,
+                    conditional
+                )
                 iterUnlinked.push({
                     uri: effUri,
                     range: effRange,
@@ -2372,28 +2437,32 @@ async function buildWorkspaceFieldGraph (
                 rootVarName: string,
                 occRange: Range,
                 exprText: string,
-                conditional: boolean
-            ): void => {
+                conditional: boolean,
+                sourceSiteRange: Range = occRange
+            ): RecordedAccessVisit => {
                 const effUri = helperContext?.callSiteUri ?? sc.uri
                 const effRange = helperContext?.callSiteRange ?? occRange
                 const effExpr = helperContext?.callSiteExpr ?? exprText
+                const effKind: FieldOccurrenceSyntaxKind = helperContext != null ? 'helper_existence_check' : 'isfield_literal'
                 const occ: FieldPathOccurrence = {
                     uri: effUri,
                     range: effRange,
                     expression: effExpr,
                     enclosingScope: sc.qualifiedName,
-                    syntaxKind: helperContext != null ? 'helper_existence_check' : 'isfield_literal',
+                    syntaxKind: effKind,
                     matchRole: 'exact',
                     conditional,
                     viaHelper: helperContext?.helperName
                 }
-                iterAccesses.push({
-                    role: 'existence_check',
+                const visit = recordAccessVisit(
+                    makeAccessSiteKey(effUri, effRange, 'existence_check', effKind, sourceSiteRange, path),
+                    'existence_check',
                     baseVersions,
                     path,
-                    occurrence: occ,
-                    rootVarName
-                })
+                    occ,
+                    rootVarName,
+                    conditional
+                )
                 iterUnlinked.push({
                     uri: effUri,
                     range: effRange,
@@ -2404,6 +2473,7 @@ async function buildWorkspaceFieldGraph (
                     baseVersions,
                     reason: `Unlinked existence check "${effExpr}".`
                 })
+                return visit
             }
 
             const evalExpr = (expr: FieldExpr, conditional: boolean, curEnv: VarEnv, suppressBaseRead = false): VersionSet => {
@@ -2540,7 +2610,7 @@ async function buildWorkspaceFieldGraph (
                                     })
                                 }
                             }
-                            emitRead(baseVs, [subst.key], receiver.rootVarName, subst.range, expr.rawText, 'helper_read', conditional)
+                            emitRead(baseVs, [subst.key], receiver.rootVarName, subst.range, expr.rawText, 'helper_read', conditional, expr.range)
                             return iterGraph.projectVersions(baseVs, [subst.key], sc.uri, expr.range)
                         }
                         if (expr.keyVarName != null && specializedKeyParamNames.has(expr.keyVarName) && hasParamDependency(baseVs)) {
@@ -2780,10 +2850,9 @@ async function buildWorkspaceFieldGraph (
                                         versions: baseVs
                                     })
                                 }
-                                const accessIdx = iterAccesses.length
-                                emitExistenceCheck(baseVs, [lk.key], receiver.rootVarName, lk.range, expr.rawText, conditional)
-                                if (isEnforcedNode && activeEnforcedIndices != null && iterAccesses.length > accessIdx) {
-                                    activeEnforcedIndices.push(accessIdx)
+                                const visit = emitExistenceCheck(baseVs, [lk.key], receiver.rootVarName, lk.range, expr.rawText, conditional, expr.range)
+                                if (isEnforcedNode && activeEnforcedVisits != null) {
+                                    activeEnforcedVisits.push(visit)
                                 }
                             }
                         } else {
@@ -2803,10 +2872,9 @@ async function buildWorkspaceFieldGraph (
                                             })
                                         }
                                     }
-                                    const accessIdx = iterAccesses.length
-                                    emitExistenceCheck(baseVs, [subst.key], receiver.rootVarName, subst.range, expr.rawText, conditional)
-                                    if (isEnforcedNode && activeEnforcedIndices != null && iterAccesses.length > accessIdx) {
-                                        activeEnforcedIndices.push(accessIdx)
+                                    const visit = emitExistenceCheck(baseVs, [subst.key], receiver.rootVarName, subst.range, expr.rawText, conditional, expr.range)
+                                    if (isEnforcedNode && activeEnforcedVisits != null) {
+                                        activeEnforcedVisits.push(visit)
                                     }
                                 }
                             } else if (expr.keyVarName != null && specializedKeyParamNames.has(expr.keyVarName) && hasParamDependency(baseVs)) {
@@ -3183,7 +3251,7 @@ async function buildWorkspaceFieldGraph (
                                     }
                                 }
                             }
-                            emitRead(baseVs, path, receiver.rootVarName, lastKey.range, expr.rawText, viaSubst ? 'helper_read' : 'getfield_literal', conditional)
+                            emitRead(baseVs, path, receiver.rootVarName, lastKey.range, expr.rawText, viaSubst ? 'helper_read' : 'getfield_literal', conditional, expr.range)
                             return iterGraph.projectVersions(baseVs, path, sc.uri, expr.range)
                         }
                         if (
@@ -3309,22 +3377,12 @@ async function buildWorkspaceFieldGraph (
                         })
                         return new Set([cellId])
                     }
-                    case 'short_circuit': {
-                        someFieldExprChild(expr, (operand, evaluation) => {
-                            try {
-                                evalExpr(operand, evaluation === 'eager' ? conditional : true, curEnv)
-                            } catch (error) {
-                                if (error !== mandatoryThrow || evaluation === 'eager') {
-                                    throw error
-                                }
-                                return true
-                            }
-                            return false
-                        })
-                        return new Set()
-                    }
+                    case 'short_circuit':
                     case 'unary_not': {
-                        evalExpr(expr.operand, conditional, curEnv)
+                        const outcome = evalLogicalExpr(expr, conditional, curEnv)
+                        if (alwaysThrowsOutcome(outcome)) {
+                            throw mandatoryThrow
+                        }
                         return new Set()
                     }
                     case 'composite': {
@@ -3362,6 +3420,27 @@ async function buildWorkspaceFieldGraph (
                         return new Set([unkId])
                     }
                 }
+            }
+
+            const evalLogicalExpr = (
+                expr: FieldExpr,
+                conditional: boolean,
+                curEnv: VarEnv
+            ): LogicalOutcome => {
+                return evaluateLogicalExpr(expr, conditional, (other, otherConditional) => {
+                    if (other.kind === 'literal') {
+                        return UNKNOWN_LOGICAL_OUTCOME
+                    }
+                    try {
+                        evalExpr(other, otherConditional, curEnv)
+                    } catch (error) {
+                        if (error !== mandatoryThrow) {
+                            throw error
+                        }
+                        return ALWAYS_THROW_OUTCOME
+                    }
+                    return UNKNOWN_LOGICAL_OUTCOME
+                })
             }
 
             const evalCallExprUnchecked = (
@@ -4617,39 +4696,35 @@ async function buildWorkspaceFieldGraph (
                                 stmt.branchKind === 'if' &&
                                 stmt.branches.length === 1 &&
                                 !stmt.hasElseOrOtherwise
+                            let branchTestEnv = cloneEnv(curEnv)
                             const branchAnalysis = analyzeOrderedBranches(
                                 stmt,
-                                () => ({ env: cloneEnv(curEnv), enforcedCandidateIndices: new Array<number>() }),
-                                (condition, context, brIdx) => {
-                                    const condEvalConditional = stmt.branchKind === 'if' && brIdx === 0 ? effConditional : true
-                                    try {
-                                        if (isSingleUncondIf && brIdx === 0) {
-                                            const enforcingNodes = new Set<FieldExpr>()
-                                            collectEnforcingIsfieldNodes(condition, activeKeySubst, enforcingNodes, false)
-                                            const prevEnforcing = activeEnforcingIsfields
-                                            const prevIndices = activeEnforcedIndices
-                                            activeEnforcingIsfields = enforcingNodes.size > 0 ? enforcingNodes : null
-                                            activeEnforcedIndices = context.enforcedCandidateIndices
-                                            try {
-                                                evalExpr(condition, condEvalConditional, context.env)
-                                            } finally {
-                                                activeEnforcingIsfields = prevEnforcing
-                                                activeEnforcedIndices = prevIndices
-                                            }
-                                        } else {
-                                            evalExpr(condition, condEvalConditional, context.env)
-                                        }
-                                    } catch (error) {
-                                        if (error !== mandatoryThrow) {
-                                            throw error
-                                        }
-                                        throwEnvs.push(cloneEnv(context.env))
-                                        return true
+                                () => ({ env: cloneEnv(branchTestEnv), enforcedCandidateVisits: new Array<RecordedAccessVisit>() }),
+                                (condition, context, brIdx, conditionConditional) => {
+                                    const condEvalConditional = effConditional || conditionConditional
+                                    const prevEnforcing = activeEnforcingIsfields
+                                    const prevVisits = activeEnforcedVisits
+                                    let outcome: LogicalOutcome
+                                    if (isSingleUncondIf && brIdx === 0) {
+                                        const enforcingNodes = new Set<FieldExpr>()
+                                        collectEnforcingIsfieldNodes(condition, activeKeySubst, enforcingNodes, false)
+                                        activeEnforcingIsfields = enforcingNodes.size > 0 ? enforcingNodes : null
+                                        activeEnforcedVisits = context.enforcedCandidateVisits
                                     }
-                                    return false
+                                    try {
+                                        outcome = evalLogicalExpr(condition, condEvalConditional, context.env)
+                                    } finally {
+                                        activeEnforcingIsfields = prevEnforcing
+                                        activeEnforcedVisits = prevVisits
+                                    }
+                                    branchTestEnv = cloneEnv(context.env)
+                                    if (outcome.canThrow && (captureThrowPoints || alwaysThrowsOutcome(outcome))) {
+                                        throwEnvs.push(cloneEnv(context.env))
+                                    }
+                                    return outcome
                                 },
-                                (body, context, brIdx) => {
-                                    const brRes = execStmts(body, context.env, true, captureThrowPoints)
+                                (body, context, brIdx, bodyConditional) => {
+                                    const brRes = execStmts(body, context.env, effConditional || bodyConditional, captureThrowPoints)
                                     breakEnvs.push(...brRes.breakEnvs)
                                     continueEnvs.push(...brRes.continueEnvs)
                                     throwEnvs.push(...brRes.throwEnvs)
@@ -4660,11 +4735,8 @@ async function buildWorkspaceFieldGraph (
                                         brRes.breakEnvs.length === 0 &&
                                         brRes.continueEnvs.length === 0
                                     if (isSingleUncondIf && brIdx === 0 && brStrictlyThrows) {
-                                        for (const idx of context.enforcedCandidateIndices) {
-                                            const prevAcc = iterAccesses[idx]
-                                            if (prevAcc != null) {
-                                                iterAccesses[idx] = { ...prevAcc, enforcesPresence: true }
-                                            }
+                                        for (const visit of context.enforcedCandidateVisits) {
+                                            visit.enforcesPresence = true
                                         }
                                     }
                                     if (brRes.canFallThrough) {
@@ -4679,8 +4751,8 @@ async function buildWorkspaceFieldGraph (
                                     hasBreakOrContinue: brRes.breakEnvs.length > 0 || brRes.continueEnvs.length > 0
                                 })
                             )
-                            if (!stmt.hasElseOrOtherwise && !branchAnalysis.conditionThrew) {
-                                liveBranchEnvs.push(cloneEnv(curEnv))
+                            if (branchAnalysis.fellThroughWithoutBody) {
+                                liveBranchEnvs.push(cloneEnv(branchTestEnv))
                             }
                             if (!branchAnalysis.exit.canFallThrough) {
                                 return {
@@ -4704,31 +4776,13 @@ async function buildWorkspaceFieldGraph (
                             break
                         }
                         case 'loop': {
-                            // Evaluate iterable/condition under effConditional (not hardcoded true)
-                            if (stmt.iterOrCondExpr != null) {
-                                evalExpr(stmt.iterOrCondExpr, effConditional, curEnv)
-                            }
-
-                            // Check row-only non-empty static string-array `for`-loop unrolling!
-                            let staticKeys: readonly KeyLiteralItem[] | null = null
-                            if (
-                                stmt.loopKind === 'for' &&
-                                stmt.isParfor !== true &&
-                                stmt.loopVar != null &&
-                                stmt.iterOrCondExpr != null
-                            ) {
-                                const directList = parseStaticRowStringArrayLiterals(stmt.iterOrCondExpr)
-                                if (directList != null) {
-                                    staticKeys = directList
-                                } else if (stmt.iterOrCondExpr.kind === 'var' && keyListSubst != null) {
-                                    staticKeys = keyListSubst.get(stmt.iterOrCondExpr.name) ?? null
-                                }
-                            }
-
-                            let canUnroll = false
-                            let unrollBudgetExceeded = false
+                            const loopFacts = analyzeForLoopIteration(
+                                stmt,
+                                varName => keyListSubst?.get(varName) ?? null
+                            )
+                            let eligibleForUnroll = false
                             let safeAlias: { readonly aliasVar: string, readonly assignStmtIdx: number, readonly builtinName: 'char' | 'string' } | null = null
-                            if (staticKeys != null && staticKeys.length >= 1 && stmt.loopVar != null) {
+                            if (loopFacts.staticKeys != null && loopFacts.staticKeys.length >= 1 && stmt.loopVar != null) {
                                 const bodyWritten = new Set<string>()
                                 collectWrittenVarsInStmts(stmt.body, bodyWritten)
                                 const laterMentions = new Set<string>()
@@ -4741,287 +4795,193 @@ async function buildWorkspaceFieldGraph (
                                     !outputParamSet.has(stmt.loopVar) &&
                                     !laterMentions.has(stmt.loopVar)
                                 ) {
-                                    if (
-                                        scopeUnrollSteps >= MAX_SCOPE_UNROLL_STEPS ||
-                                        iterUnrollSteps >= MAX_WORKSPACE_UNROLL_STEPS
-                                    ) {
-                                        unrollBudgetExceeded = true
-                                    } else {
-                                        canUnroll = true
-                                        safeAlias = findSafeLoopKeyAlias(stmt.body, stmt.loopVar, {
-                                            shadowedBuiltins: sc.shadowedBuiltins,
-                                            hasWildcardImport: sc.hasWildcardImport,
-                                            nestedMutatedVars: sc.nestedMutatedVars,
-                                            persistentVars: sc.persistentVars,
-                                            globalVars: sc.globalVars,
-                                            outputParams: sc.outputParams,
-                                            laterMentionedVars: laterMentions
-                                        })
-                                        if (safeAlias != null && fieldCalls.isBuiltinShadowedInWorkspace(sc, safeAlias.builtinName)) {
-                                            safeAlias = null
-                                        }
+                                    eligibleForUnroll = true
+                                    safeAlias = findSafeLoopKeyAlias(stmt.body, stmt.loopVar, {
+                                        shadowedBuiltins: sc.shadowedBuiltins,
+                                        hasWildcardImport: sc.hasWildcardImport,
+                                        nestedMutatedVars: sc.nestedMutatedVars,
+                                        persistentVars: sc.persistentVars,
+                                        globalVars: sc.globalVars,
+                                        outputParams: sc.outputParams,
+                                        laterMentionedVars: laterMentions
+                                    })
+                                    if (safeAlias != null && fieldCalls.isBuiltinShadowedInWorkspace(sc, safeAlias.builtinName)) {
+                                        safeAlias = null
                                     }
                                 }
                             }
 
-                            if (canUnroll && staticKeys != null && stmt.loopVar != null) {
-                                let iterEnv = cloneEnv(curEnv)
-                                let iterConditional = effConditional
-                                const unrollBreakEnvs: VarEnv[] = []
-                                let unrollHadNormalReturn = false
-                                let stoppedByThrow = false
-                                let stoppedByReturn = false
-                                let loopCanFallThrough = true
-                                let abortedByBudget = false
-
-                                for (let kIdx = 0; kIdx < staticKeys.length; kIdx++) {
-                                    if (
-                                        scopeUnrollSteps >= MAX_SCOPE_UNROLL_STEPS ||
-                                        iterUnrollSteps >= MAX_WORKSPACE_UNROLL_STEPS
-                                    ) {
-                                        abortedByBudget = true
-                                        unrollBudgetExceeded = true
-                                        break
+                            const MAX_LOOP_ITERS = 4
+                            const loopRes = executeFieldLoop({
+                                statement: stmt,
+                                entryEnv: curEnv,
+                                incomingConditional: effConditional,
+                                captureThrowPoints,
+                                unroll: {
+                                    facts: loopFacts,
+                                    eligibleForUnroll,
+                                    safeAliasVars: safeAlias != null ? [safeAlias.aliasVar] : [],
+                                    canConsumeUnrollStep: () =>
+                                        scopeUnrollSteps < MAX_SCOPE_UNROLL_STEPS &&
+                                        iterUnrollSteps < MAX_WORKSPACE_UNROLL_STEPS,
+                                    consumeUnrollStep: () => {
+                                        scopeUnrollSteps += 1
+                                        iterUnrollSteps += 1
+                                    },
+                                    withKeySubst: (keyItem, fn) => {
+                                        const iterMap = new Map<string, KeyLiteralItem>(activeKeySubst ?? [])
+                                        if (stmt.loopVar != null) {
+                                            iterMap.set(stmt.loopVar, keyItem)
+                                        }
+                                        if (safeAlias != null) {
+                                            iterMap.set(safeAlias.aliasVar, keyItem)
+                                        }
+                                        const prevKeySubst = activeKeySubst
+                                        activeKeySubst = iterMap
+                                        try {
+                                            return fn()
+                                        } finally {
+                                            activeKeySubst = prevKeySubst
+                                        }
                                     }
-                                    scopeUnrollSteps += 1
-                                    iterUnrollSteps += 1
-                                    const keyItem = staticKeys[kIdx]
-                                    const iterMap = new Map<string, KeyLiteralItem>(activeKeySubst ?? [])
-                                    iterMap.set(stmt.loopVar, keyItem)
-                                    if (safeAlias != null) {
-                                        iterMap.set(safeAlias.aliasVar, keyItem)
-                                    }
-                                    const bodyStart = cloneEnv(iterEnv)
-                                    bodyStart.delete(stmt.loopVar)
-                                    if (safeAlias != null) {
-                                        bodyStart.delete(safeAlias.aliasVar)
-                                    }
-                                    const prevKeySubst = activeKeySubst
-                                    activeKeySubst = iterMap
-                                    let iterRes: ExecResult
-                                    try {
-                                        iterRes = execStmts(stmt.body, bodyStart, iterConditional, captureThrowPoints)
-                                    } finally {
-                                        activeKeySubst = prevKeySubst
-                                    }
-                                    throwEnvs.push(...iterRes.throwEnvs)
-                                    unrollBreakEnvs.push(...iterRes.breakEnvs)
-                                    if (iterRes.hasNormalReturn) {
-                                        unrollHadNormalReturn = true
-                                        iterConditional = true
-                                    }
-                                    if (iterRes.breakEnvs.length > 0) {
-                                        iterConditional = true
-                                    }
-                                    const nextIterEntries: VarEnv[] = [...iterRes.continueEnvs]
-                                    if (iterRes.canFallThrough) {
-                                        nextIterEntries.push(iterRes.env)
-                                    }
-                                    if (nextIterEntries.length === 0) {
-                                        loopCanFallThrough = false
-                                        if (iterRes.breakEnvs.length === 0) {
-                                            if (iterRes.allPathsThrow && !iterRes.hasNormalReturn) {
-                                                stoppedByThrow = true
-                                            } else if (iterRes.hasNormalReturn) {
-                                                stoppedByReturn = true
+                                },
+                                budgets: {
+                                    canContinueLoopIter: () => scopeLoopIters < MAX_SCOPE_LOOP_ITERS,
+                                    consumeLoopIter: () => {
+                                        scopeLoopIters += 1
+                                    },
+                                    maxIterations: MAX_LOOP_ITERS
+                                },
+                                ops: {
+                                    cloneEnv,
+                                    joinEnvs: envs => joinEnvs(envs, iterGraph),
+                                    deleteVars: (targetEnv, vars) => {
+                                        for (const v of vars) {
+                                            targetEnv.delete(v)
+                                        }
+                                    },
+                                    evaluateControlExpr: (expr, conditional, targetEnv) =>
+                                        evalLogicalExpr(expr, conditional, targetEnv),
+                                    execBody: (body, startEnv, conditional, capture) =>
+                                        execStmts(body, startEnv, conditional, capture),
+                                    hasEnvChanged: (prevEnv, nextEnv) => {
+                                        let envChanged = false
+                                        let hitDepthCap = false
+                                        const allVars = new Set<string>([...prevEnv.keys(), ...nextEnv.keys()])
+                                        for (const v of allVars) {
+                                            const sPrev = computeEnvVarSig(prevEnv.get(v))
+                                            const sNext = computeEnvVarSig(nextEnv.get(v))
+                                            if (sNext.truncated) {
+                                                hitDepthCap = true
+                                            }
+                                            if (sPrev.sig !== sNext.sig) {
+                                                envChanged = true
                                             }
                                         }
-                                        break
+                                        return { changed: envChanged, hitDepthCap }
+                                    },
+                                    onUnrollBudgetExceeded: (preLoopEnv, exitEnv) => {
+                                        const touchedVars = new Set<string>()
+                                        collectVarMentionsInStmts(stmt.body, touchedVars)
+                                        collectWrittenVarsInStmts(stmt.body, touchedVars)
+                                        const budgetReason = `Static loop unrolling exceeded aggregate budget (${MAX_SCOPE_UNROLL_STEPS} per scope / ${MAX_WORKSPACE_UNROLL_STEPS} per workspace pass); fell back to conservative loop analysis.`
+                                        for (const v of touchedVars) {
+                                            const vs = unionSets(preLoopEnv.get(v) ?? new Set<VersionId>(), exitEnv.get(v) ?? new Set<VersionId>())
+                                            if (vs.size > 0) {
+                                                iterGraph.addTaint(vs, {
+                                                    uri: sc.uri,
+                                                    range: stmt.range,
+                                                    expression: v,
+                                                    pathScope: { kind: 'all' },
+                                                    kind: 'loop_carried_taint',
+                                                    role: 'all',
+                                                    reason: budgetReason
+                                                })
+                                            }
+                                        }
+                                    },
+                                    onNonConverged: (preLoopEnv, exitEnv) => {
+                                        const allVars = new Set<string>([...preLoopEnv.keys(), ...exitEnv.keys()])
+                                        for (const v of allVars) {
+                                            const preSig = computeEnvVarSig(preLoopEnv.get(v)).sig
+                                            const postSig = computeEnvVarSig(exitEnv.get(v)).sig
+                                            if (preSig !== postSig) {
+                                                const vs = exitEnv.get(v)
+                                                if (vs != null && vs.size > 0) {
+                                                    iterGraph.addTaint(vs, {
+                                                        uri: sc.uri,
+                                                        range: stmt.range,
+                                                        expression: v,
+                                                        pathScope: { kind: 'all' },
+                                                        kind: 'loop_carried_taint',
+                                                        role: 'all',
+                                                        reason: `Loop-carried struct value "${v}" did not converge within ${MAX_LOOP_ITERS} iterations.`
+                                                    })
+                                                }
+                                            }
+                                        }
+                                    },
+                                    withUnspecializedLoopVars: fn => {
+                                        const tempSpecKeyVars: string[] = []
+                                        if (
+                                            isUnspecializedLocalHelper &&
+                                            stmt.loopKind === 'for' &&
+                                            stmt.isParfor !== true &&
+                                            stmt.loopVar != null &&
+                                            stmt.iterOrCondExpr?.kind === 'var' &&
+                                            keyListParamNames.has(stmt.iterOrCondExpr.name)
+                                        ) {
+                                            if (!specializedKeyParamNames.has(stmt.loopVar)) {
+                                                specializedKeyParamNames.add(stmt.loopVar)
+                                                tempSpecKeyVars.push(stmt.loopVar)
+                                            }
+                                            const laterMentions = new Set<string>()
+                                            collectVarMentionsInStmts(stmts.slice(stmtIdx + 1), laterMentions)
+                                            const unspecAlias = findSafeLoopKeyAlias(stmt.body, stmt.loopVar, {
+                                                shadowedBuiltins: sc.shadowedBuiltins,
+                                                hasWildcardImport: sc.hasWildcardImport,
+                                                nestedMutatedVars: sc.nestedMutatedVars,
+                                                persistentVars: sc.persistentVars,
+                                                globalVars: sc.globalVars,
+                                                outputParams: sc.outputParams,
+                                                laterMentionedVars: laterMentions
+                                            })
+                                            if (
+                                                unspecAlias != null &&
+                                                !fieldCalls.isBuiltinShadowedInWorkspace(sc, unspecAlias.builtinName) &&
+                                                !specializedKeyParamNames.has(unspecAlias.aliasVar)
+                                            ) {
+                                                specializedKeyParamNames.add(unspecAlias.aliasVar)
+                                                tempSpecKeyVars.push(unspecAlias.aliasVar)
+                                            }
+                                        }
+                                        try {
+                                            return fn()
+                                        } finally {
+                                            for (const tv of tempSpecKeyVars) {
+                                                specializedKeyParamNames.delete(tv)
+                                            }
+                                        }
                                     }
-                                    iterEnv = joinEnvs(nextIterEntries, iterGraph)
                                 }
+                            })
 
-                                if (!abortedByBudget) {
-                                    const exitEnvs: VarEnv[] = [...unrollBreakEnvs]
-                                    if (loopCanFallThrough) {
-                                        exitEnvs.push(iterEnv)
-                                    }
-                                    for (const ex of exitEnvs) {
-                                        ex.delete(stmt.loopVar)
-                                        if (safeAlias != null) {
-                                            ex.delete(safeAlias.aliasVar)
-                                        }
-                                    }
-                                    if (exitEnvs.length === 0) {
-                                        return {
-                                            env: curEnv,
-                                            canFallThrough: false,
-                                            hasNormalReturn: sawNormalReturn || unrollHadNormalReturn || stoppedByReturn,
-                                            allPathsThrow: !sawNormalReturn && !unrollHadNormalReturn && stoppedByThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
-                                            breakEnvs,
-                                            continueEnvs,
-                                            throwEnvs
-                                        }
-                                    }
-                                    curEnv = joinEnvs(exitEnvs, iterGraph)
-                                    if (unrollHadNormalReturn) {
-                                        sawNormalReturn = true
-                                        effConditional = true
-                                    }
-                                    break
-                                }
-                                // Budget exhausted mid-unroll: merge partial progress with pre-loop state and fall back to conservative loop!
-                                curEnv = joinEnvs([curEnv, iterEnv, ...unrollBreakEnvs], iterGraph)
-                                if (unrollHadNormalReturn) {
-                                    sawNormalReturn = true
-                                    effConditional = true
+                            throwEnvs.push(...loopRes.throwEnvs)
+                            if (!loopRes.canFallThrough) {
+                                return {
+                                    env: curEnv,
+                                    canFallThrough: false,
+                                    hasNormalReturn: sawNormalReturn || loopRes.hasNormalReturn,
+                                    allPathsThrow: !sawNormalReturn && loopRes.allPathsThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
+                                    breakEnvs,
+                                    continueEnvs,
+                                    throwEnvs
                                 }
                             }
-
-                            // During unspecialized symbolic pass of a keyList helper (e.g. resolveNumericAxis),
-                            // avoid tainting symbolic struct params from the loop variable / safe alias.
-                            const tempSpecKeyVars: string[] = []
-                            if (
-                                isUnspecializedLocalHelper &&
-                                stmt.loopKind === 'for' &&
-                                stmt.isParfor !== true &&
-                                stmt.loopVar != null &&
-                                stmt.iterOrCondExpr?.kind === 'var' &&
-                                keyListParamNames.has(stmt.iterOrCondExpr.name)
-                            ) {
-                                if (!specializedKeyParamNames.has(stmt.loopVar)) {
-                                    specializedKeyParamNames.add(stmt.loopVar)
-                                    tempSpecKeyVars.push(stmt.loopVar)
-                                }
-                                const laterMentions = new Set<string>()
-                                collectVarMentionsInStmts(stmts.slice(stmtIdx + 1), laterMentions)
-                                const unspecAlias = findSafeLoopKeyAlias(stmt.body, stmt.loopVar, {
-                                    shadowedBuiltins: sc.shadowedBuiltins,
-                                    hasWildcardImport: sc.hasWildcardImport,
-                                    nestedMutatedVars: sc.nestedMutatedVars,
-                                    persistentVars: sc.persistentVars,
-                                    globalVars: sc.globalVars,
-                                    outputParams: sc.outputParams,
-                                    laterMentionedVars: laterMentions
-                                })
-                                if (
-                                    unspecAlias != null &&
-                                    !fieldCalls.isBuiltinShadowedInWorkspace(sc, unspecAlias.builtinName) &&
-                                    !specializedKeyParamNames.has(unspecAlias.aliasVar)
-                                ) {
-                                    specializedKeyParamNames.add(unspecAlias.aliasVar)
-                                    tempSpecKeyVars.push(unspecAlias.aliasVar)
-                                }
-                            }
-
-                            // Bounded fixed-point iteration over loop-carried environments with break/continue separation!
-                            const MAX_LOOP_ITERS = (unrollBudgetExceeded || scopeLoopIters >= MAX_SCOPE_LOOP_ITERS) ? 1 : 4
-                            const preLoopEnv = cloneEnv(curEnv)
-                            let loopEntry = cloneEnv(curEnv)
-                            const loopBreakEnvs: VarEnv[] = []
-                            const loopExitCandidates: VarEnv[] = [preLoopEnv]
-                            let loopConverged = false
-                            let loopHadNormalReturn = false
-
-                            try {
-                                for (let lIter = 0; lIter < MAX_LOOP_ITERS; lIter++) {
-                                    scopeLoopIters += 1
-                                    const bodyStart = cloneEnv(loopEntry)
-                                    if (stmt.loopVar != null) {
-                                        bodyStart.delete(stmt.loopVar)
-                                    }
-                                    const bodyRes = execStmts(stmt.body, bodyStart, true, captureThrowPoints)
-                                    throwEnvs.push(...bodyRes.throwEnvs)
-                                    loopBreakEnvs.push(...bodyRes.breakEnvs)
-                                    if (bodyRes.hasNormalReturn) {
-                                        loopHadNormalReturn = true
-                                    }
-
-                                    const backEdges: VarEnv[] = [...bodyRes.continueEnvs]
-                                    for (const ce of bodyRes.continueEnvs) {
-                                        loopExitCandidates.push(ce)
-                                    }
-                                    if (bodyRes.canFallThrough) {
-                                        backEdges.push(bodyRes.env)
-                                        loopExitCandidates.push(bodyRes.env)
-                                    }
-                                    if (backEdges.length === 0) {
-                                        loopConverged = true
-                                        break
-                                    }
-                                    const nextEntry = joinEnvs([preLoopEnv, ...backEdges], iterGraph)
-
-                                    if (unrollBudgetExceeded || scopeLoopIters >= MAX_SCOPE_LOOP_ITERS) {
-                                        loopEntry = nextEntry
-                                        break
-                                    }
-
-                                    // Check structural convergence across all variables in nextEntry
-                                    let envChanged = false
-                                    let hitDepthCap = false
-                                    const allVars = new Set<string>([...loopEntry.keys(), ...nextEntry.keys()])
-                                    for (const v of allVars) {
-                                        const sPrev = computeEnvVarSig(loopEntry.get(v))
-                                        const sNext = computeEnvVarSig(nextEntry.get(v))
-                                        if (sNext.truncated) {
-                                            hitDepthCap = true
-                                        }
-                                        if (sPrev.sig !== sNext.sig) {
-                                            envChanged = true
-                                        }
-                                    }
-                                    loopEntry = nextEntry
-                                    if (!envChanged && !hitDepthCap) {
-                                        loopConverged = true
-                                        break
-                                    }
-                                }
-                            } finally {
-                                for (const tv of tempSpecKeyVars) {
-                                    specializedKeyParamNames.delete(tv)
-                                }
-                            }
-
-                            const allLoopExits = [...loopExitCandidates, ...loopBreakEnvs]
-                            curEnv = joinEnvs(allLoopExits, iterGraph)
-
-                            if (loopHadNormalReturn) {
+                            curEnv = loopRes.env
+                            if (loopRes.hasNormalReturn) {
                                 sawNormalReturn = true
                                 effConditional = true
-                            }
-
-                            if (unrollBudgetExceeded) {
-                                const touchedVars = new Set<string>()
-                                collectVarMentionsInStmts(stmt.body, touchedVars)
-                                collectWrittenVarsInStmts(stmt.body, touchedVars)
-                                const budgetReason = `Static loop unrolling exceeded aggregate budget (${MAX_SCOPE_UNROLL_STEPS} per scope / ${MAX_WORKSPACE_UNROLL_STEPS} per workspace pass); fell back to conservative loop analysis.`
-                                for (const v of touchedVars) {
-                                    const vs = unionSets(preLoopEnv.get(v) ?? new Set<VersionId>(), curEnv.get(v) ?? new Set<VersionId>())
-                                    if (vs.size > 0) {
-                                        iterGraph.addTaint(vs, {
-                                            uri: sc.uri,
-                                            range: stmt.range,
-                                            expression: v,
-                                            pathScope: { kind: 'all' },
-                                            kind: 'loop_carried_taint',
-                                            role: 'all',
-                                            reason: budgetReason
-                                        })
-                                    }
-                                }
-                            }
-
-                            if (!loopConverged) {
-                                // Attach loop_carried_taint to every variable whose state changed across loop iterations!
-                                const allVars = new Set<string>([...preLoopEnv.keys(), ...curEnv.keys()])
-                                for (const v of allVars) {
-                                    const preSig = computeEnvVarSig(preLoopEnv.get(v)).sig
-                                    const postSig = computeEnvVarSig(curEnv.get(v)).sig
-                                    if (preSig !== postSig) {
-                                        const vs = curEnv.get(v)
-                                        if (vs != null && vs.size > 0) {
-                                            iterGraph.addTaint(vs, {
-                                                uri: sc.uri,
-                                                range: stmt.range,
-                                                expression: v,
-                                                pathScope: { kind: 'all' },
-                                                kind: 'loop_carried_taint',
-                                                role: 'all',
-                                                reason: `Loop-carried struct value "${v}" did not converge within ${MAX_LOOP_ITERS} iterations.`
-                                            })
-                                        }
-                                    }
-                                }
                             }
                             break
                         }
@@ -5236,14 +5196,16 @@ async function buildWorkspaceFieldGraph (
                             conditional: true,
                             viaHelper: pm.viaHelper
                         }
-                        iterAccesses.push({
-                            role: 'reader',
-                            baseVersions: pm.srcVs,
-                            path: [key],
-                            occurrence: occ,
-                            rootVarName: pm.srcRootName,
-                            onlyForFormalQueryScope: onlyForScope
-                        })
+                        recordAccessVisit(
+                            `merge|${pm.mergeId}|reader|${key}|${onlyForScope ?? ''}`,
+                            'reader',
+                            pm.srcVs,
+                            [key],
+                            occ,
+                            pm.srcRootName,
+                            true,
+                            onlyForScope
+                        )
                     } else {
                         const checkOcc: FieldPathOccurrence = {
                             uri: pm.uri,
@@ -5255,14 +5217,16 @@ async function buildWorkspaceFieldGraph (
                             conditional: pm.conditional,
                             viaHelper: pm.viaHelper
                         }
-                        iterAccesses.push({
-                            role: 'existence_check',
-                            baseVersions: pm.dstVs,
-                            path: [key],
-                            occurrence: checkOcc,
-                            rootVarName: pm.dstVar,
-                            onlyForFormalQueryScope: onlyForScope
-                        })
+                        recordAccessVisit(
+                            `merge|${pm.mergeId}|check|${key}|${onlyForScope ?? ''}`,
+                            'existence_check',
+                            pm.dstVs,
+                            [key],
+                            checkOcc,
+                            pm.dstVar,
+                            pm.conditional,
+                            onlyForScope
+                        )
                         const dstPres = iterGraph.getTopLevelKeyPresence(pm.dstVs, key)
                         if (dstPres !== 'always') {
                             const readOcc: FieldPathOccurrence = {
@@ -5276,14 +5240,16 @@ async function buildWorkspaceFieldGraph (
                                 conditional: true,
                                 viaHelper: pm.viaHelper
                             }
-                            iterAccesses.push({
-                                role: 'reader',
-                                baseVersions: pm.srcVs,
-                                path: [key],
-                                occurrence: readOcc,
-                                rootVarName: pm.srcRootName,
-                                onlyForFormalQueryScope: onlyForScope
-                            })
+                            recordAccessVisit(
+                                `merge|${pm.mergeId}|reader|${key}|${onlyForScope ?? ''}`,
+                                'reader',
+                                pm.srcVs,
+                                [key],
+                                readOcc,
+                                pm.srcRootName,
+                                true,
+                                onlyForScope
+                            )
                         }
                     }
                 }
@@ -6588,34 +6554,54 @@ export async function findFieldPathUsages (
             continue
         }
         let matchedRole: FieldMatchRole | null = null
-        for (const bv of acc.baseVersions) {
-            const pKeys = slicePairs.get(bv)
-            if (pKeys == null) {
-                continue
-            }
-            for (const pk of pKeys) {
-                const slicePath = pk.length === 0 ? [] : pk.split('.')
-                if (pathsEqual(slicePath, acc.path)) {
-                    matchedRole = 'exact'
-                    break
-                } else if (isPathPrefix(slicePath, acc.path)) {
-                    matchedRole = 'descendant_access'
-                } else if (acc.path.length > 0 && isPathPrefix(acc.path, slicePath)) {
-                    if (matchedRole == null) {
-                        matchedRole = 'ancestor_access'
+        let matchedMandatory = false
+        for (const visit of acc.visits) {
+            let visitRole: FieldMatchRole | null = null
+            for (const bv of visit.baseVersions) {
+                const pKeys = slicePairs.get(bv)
+                if (pKeys == null) {
+                    continue
+                }
+                for (const pk of pKeys) {
+                    const slicePath = pk.length === 0 ? [] : pk.split('.')
+                    if (pathsEqual(slicePath, acc.path)) {
+                        visitRole = 'exact'
+                        break
+                    } else if (isPathPrefix(slicePath, acc.path)) {
+                        visitRole = 'descendant_access'
+                    } else if (acc.path.length > 0 && isPathPrefix(acc.path, slicePath)) {
+                        if (visitRole == null) {
+                            visitRole = 'ancestor_access'
+                        }
                     }
                 }
+                if (visitRole === 'exact') {
+                    break
+                }
             }
-            if (matchedRole === 'exact') {
-                break
+            if (visitRole != null) {
+                if (
+                    visitRole === 'exact' ||
+                    matchedRole == null ||
+                    (visitRole === 'descendant_access' && matchedRole === 'ancestor_access')
+                ) {
+                    matchedRole = visitRole
+                }
+                if (!visit.conditional) {
+                    matchedMandatory = true
+                }
             }
         }
         if (matchedRole != null) {
-            const occ: FieldPathOccurrence = { ...acc.occurrence, matchRole: matchedRole }
+            const occ: FieldPathOccurrence = {
+                ...acc.occurrence,
+                conditional: !matchedMandatory,
+                matchRole: matchedRole
+            }
             if (acc.role === 'reader') {
-                readerItems.add(occ)
+                readerItems.add(occ, acc.siteKey)
             } else {
-                existenceItems.add(occ)
+                existenceItems.add(occ, acc.siteKey)
             }
         }
     }
@@ -7975,56 +7961,80 @@ export async function describeStructShape (
         if (acc.onlyForFormalQueryScope != null && acc.onlyForFormalQueryScope !== selected.scopeKey) {
             continue
         }
-        for (const bv of acc.baseVersions) {
-            const states = statesByNode.get(bv)
-            if (states == null) {
-                continue
+        const perField = new Map<string, {
+            readonly rel: readonly string[]
+            anyMandatoryVisit: boolean
+            anyRequiredHere: boolean
+        }>()
+        for (const visit of acc.visits) {
+            for (const bv of visit.baseVersions) {
+                const states = statesByNode.get(bv)
+                if (states == null) {
+                    continue
+                }
+                for (const st of states) {
+                    if (!isPathPrefix(st.currentPath, acc.path)) {
+                        continue
+                    }
+                    const accSuffix = acc.path.slice(st.currentPath.length)
+                    if (maskCoversPath(st.anyMask, accSuffix)) {
+                        continue
+                    }
+                    const rel = [...st.consumerRelPrefix, ...accSuffix]
+                    if (rel.length === 0 || !rel.every(isValidMatlabFieldName)) {
+                        continue
+                    }
+                    for (let j = 1; j < rel.length; j++) {
+                        consumedParentPaths.add(pathToKey(rel.slice(0, j)))
+                    }
+                    const isRequiredHere =
+                        st.uncondMask != null &&
+                        !maskCoversPath(st.uncondMask, accSuffix) &&
+                        ((!visit.conditional && acc.role === 'reader') || visit.enforcesPresence === true)
+                    const relKey = pathToKey(rel)
+                    let agg = perField.get(relKey)
+                    if (agg == null) {
+                        agg = { rel, anyMandatoryVisit: false, anyRequiredHere: false }
+                        perField.set(relKey, agg)
+                    }
+                    if (!visit.conditional) {
+                        agg.anyMandatoryVisit = true
+                    }
+                    if (isRequiredHere) {
+                        agg.anyRequiredHere = true
+                    }
+                }
             }
-            for (const st of states) {
-                if (!isPathPrefix(st.currentPath, acc.path)) {
-                    continue
+        }
+        for (const { rel, anyMandatoryVisit, anyRequiredHere } of perField.values()) {
+            if (rel.length > maxDepth) {
+                const capNode = ensureConsumedNode(rel.slice(0, maxDepth))
+                capNode.truncatedByDepth = true
+                consumedTruncatedByDepth = true
+                if (anyRequiredHere) {
+                    capNode.consumed = 'required'
+                } else if (acc.role === 'reader' && capNode.consumed === 'never') {
+                    capNode.consumed = 'optional'
                 }
-                const accSuffix = acc.path.slice(st.currentPath.length)
-                if (maskCoversPath(st.anyMask, accSuffix)) {
-                    continue
+                if (acc.role === 'existence_check') {
+                    capNode.hasExistenceCheck = true
                 }
-                const rel = [...st.consumerRelPrefix, ...accSuffix]
-                if (rel.length === 0 || !rel.every(isValidMatlabFieldName)) {
-                    continue
+            } else {
+                const targetNode = ensureConsumedNode(rel)
+                if (anyRequiredHere) {
+                    targetNode.consumed = 'required'
+                } else if (acc.role === 'reader' && targetNode.consumed === 'never') {
+                    targetNode.consumed = 'optional'
                 }
-                for (let j = 1; j < rel.length; j++) {
-                    consumedParentPaths.add(pathToKey(rel.slice(0, j)))
+                const occ: FieldPathOccurrence = {
+                    ...acc.occurrence,
+                    conditional: !anyMandatoryVisit
                 }
-                const isRequiredHere =
-                    st.uncondMask != null &&
-                    !maskCoversPath(st.uncondMask, accSuffix) &&
-                    ((!acc.occurrence.conditional && acc.role === 'reader') || acc.enforcesPresence === true)
-
-                if (rel.length > maxDepth) {
-                    const capNode = ensureConsumedNode(rel.slice(0, maxDepth))
-                    capNode.truncatedByDepth = true
-                    consumedTruncatedByDepth = true
-                    if (isRequiredHere) {
-                        capNode.consumed = 'required'
-                    } else if (acc.role === 'reader' && capNode.consumed === 'never') {
-                        capNode.consumed = 'optional'
-                    }
-                    if (acc.role === 'existence_check') {
-                        capNode.hasExistenceCheck = true
-                    }
+                if (acc.role === 'existence_check') {
+                    targetNode.hasExistenceCheck = true
+                    targetNode.existenceChecks.add(occ, acc.siteKey)
                 } else {
-                    const targetNode = ensureConsumedNode(rel)
-                    if (isRequiredHere) {
-                        targetNode.consumed = 'required'
-                    } else if (acc.role === 'reader' && targetNode.consumed === 'never') {
-                        targetNode.consumed = 'optional'
-                    }
-                    if (acc.role === 'existence_check') {
-                        targetNode.hasExistenceCheck = true
-                        targetNode.existenceChecks.add(acc.occurrence)
-                    } else {
-                        targetNode.readers.add(acc.occurrence)
-                    }
+                    targetNode.readers.add(occ, acc.siteKey)
                 }
             }
         }

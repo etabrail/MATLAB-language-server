@@ -657,5 +657,54 @@ describe('FieldPathExtractor (Wave 9a)', () => {
         })
         assert.ok(irAdjOut.syntaxIssues.some(i => i.reason.includes('Malformed function output parameter list')))
 
+        // 13. Bare `true`/`false` retain identifier + range, and `short_circuit` retains evaluationContext
+        const logicalSrc = [
+            'function v = logicalCtx(flag, s)',
+            'if false & s.x',
+            '    v = true || s.x;',
+            'end',
+            'end'
+        ].join('\n')
+        const irLogical = extract('/repo/logicalCtx.m', logicalSrc, {
+            globalScope: {
+                variableDefinitions: [],
+                variableReferences: [],
+                functionOrUnboundReferences: [],
+                globals: [],
+                functionScopes: [makeRawFunction('logicalCtx', [0, 13, 0, 23], [0, 0, 4, 3], {
+                    inputArgs: ['flag', 's'],
+                    outputArgs: ['v']
+                })]
+            }
+        })
+        const ifStmt = irLogical.scopes[0].statements[0]
+        assert.strictEqual(ifStmt.kind, 'branch')
+        if (ifStmt.kind !== 'branch') {
+            assert.fail('Expected branch statement')
+        }
+        const cond = ifStmt.branches[0].condExpr
+        assert.ok(cond != null && cond.kind === 'short_circuit')
+        if (cond == null || cond.kind !== 'short_circuit') {
+            assert.fail('Expected short_circuit condition')
+        }
+        assert.strictEqual(cond.operator, '&')
+        assert.strictEqual(cond.evaluationContext, 'conditional')
+        assert.deepStrictEqual(cond.operands[0], {
+            kind: 'var',
+            name: 'false',
+            range: { start: { line: 1, character: 3 }, end: { line: 1, character: 8 } }
+        })
+        const assignStmt = ifStmt.branches[0].body[0]
+        assert.strictEqual(assignStmt.kind, 'assign')
+        if (assignStmt.kind !== 'assign' || assignStmt.rhs.kind !== 'short_circuit') {
+            assert.fail('Expected short_circuit RHS assignment')
+        }
+        assert.strictEqual(assignStmt.rhs.operator, '||')
+        assert.strictEqual(assignStmt.rhs.evaluationContext, 'value')
+        assert.deepStrictEqual(assignStmt.rhs.operands[0], {
+            kind: 'var',
+            name: 'true',
+            range: { start: { line: 2, character: 8 }, end: { line: 2, character: 12 } }
+        })
     })
 })

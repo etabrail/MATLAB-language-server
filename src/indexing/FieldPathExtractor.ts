@@ -38,7 +38,7 @@ import {
 } from './DynamicDispatchAnalyzer'
 import { hasNestedMutationOfVar } from './StaticReceiverTypeResolver'
 import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
-import { someAssignmentTargetExpr, someFieldExprChild } from './FieldControlFlow'
+import { analyzeExprLogicalOutcome, analyzeOrderedBranches, someAssignmentTargetExpr } from './FieldControlFlow'
 
 // ============================================================================
 // Public IR Types
@@ -221,6 +221,7 @@ export type FieldExpr =
     | {
         readonly kind: 'short_circuit'
         readonly operator: '&&' | '||' | '&' | '|'
+        readonly evaluationContext: 'conditional' | 'value'
         readonly operands: readonly FieldExpr[]
         readonly range: Range
         readonly rawText: string
@@ -1834,12 +1835,11 @@ function parseExpression (
         }
     }
 
-    // 2. Numeric / logical literal
-    if (NUMBER_LITERAL_RE.test(rawText) || rawText === 'true' || rawText === 'false' || rawText === 'NaN' || rawText === 'Inf') {
+    // 2. Numeric literal (bare `true`/`false` stay identifiers until name resolution binds them)
+    if (NUMBER_LITERAL_RE.test(rawText) || rawText === 'NaN' || rawText === 'Inf') {
         return {
             kind: 'literal',
             scalarType: 'numeric_or_logical',
-            logicalValue: rawText === 'true' ? true : rawText === 'false' ? false : undefined,
             range
         }
     }
@@ -1917,12 +1917,14 @@ function parseExpression (
 
     // 6b. Top-level short-circuit logical operators in strict MATLAB precedence order:
     //     `||` < `&&` < `|` (in `if`/`while` conditions only) < `&` (in `if`/`while` conditions only)
+    const logicalContext: 'conditional' | 'value' = allowSingleLogicalShortCircuit ? 'conditional' : 'value'
     const orSpans = splitTopLevelShortCircuit(ctx.text, trimmed.startOffset, trimmed.endOffset, '||')
     if (orSpans != null && orSpans.length > 1) {
         const operands = orSpans.map(sp => parseExpression(sp.startOffset, sp.endOffset, ctx, depth + 1, allowSingleLogicalShortCircuit))
         return {
             kind: 'short_circuit',
             operator: '||',
+            evaluationContext: logicalContext,
             operands,
             range,
             rawText
@@ -1934,6 +1936,7 @@ function parseExpression (
         return {
             kind: 'short_circuit',
             operator: '&&',
+            evaluationContext: logicalContext,
             operands,
             range,
             rawText
@@ -1946,6 +1949,7 @@ function parseExpression (
             return {
                 kind: 'short_circuit',
                 operator: '|',
+                evaluationContext: 'conditional',
                 operands,
                 range,
                 rawText
@@ -1957,6 +1961,7 @@ function parseExpression (
             return {
                 kind: 'short_circuit',
                 operator: '&',
+                evaluationContext: 'conditional',
                 operands,
                 range,
                 rawText
@@ -1964,7 +1969,7 @@ function parseExpression (
         }
     }
 
-    // 6c. Unary logical negation `~expr` (strictly NOT `~=`), only wrapping a single postfix or parenthesized span
+    // 6c. Unary logical negation `~expr` (strictly NOT `~=`), only wrapping a single postfix, chained `~`, or parenthesized span
     if (
         ctx.text[trimmed.startOffset] === '~' &&
         (trimmed.startOffset + 1 >= trimmed.endOffset || ctx.text[trimmed.startOffset + 1] !== '=')
@@ -1986,6 +1991,21 @@ function parseExpression (
                         }
                     }
                 }
+            } else if (
+                ctx.text[afterStart] === '~' &&
+                (afterStart + 1 >= trimmed.endOffset || ctx.text[afterStart + 1] !== '=')
+            ) {
+                const issueCountBefore = ctx.syntaxIssues.length
+                const operand = parseExpression(afterStart, trimmed.endOffset, ctx, depth + 1, allowSingleLogicalShortCircuit)
+                if (ctx.syntaxIssues.length === issueCountBefore && operand.kind === 'unary_not') {
+                    return {
+                        kind: 'unary_not',
+                        operand,
+                        range,
+                        rawText
+                    }
+                }
+                ctx.syntaxIssues.length = issueCountBefore
             } else {
                 const negLeadId = readIdentifierAt(ctx.text, afterStart)
                 if (negLeadId != null && !MATLAB_KEYWORDS.has(negLeadId.name) && negLeadId.endOffset <= trimmed.endOffset) {
@@ -3053,27 +3073,71 @@ function exprHasPossibleThrowCall (
     expr: FieldExpr,
     binding: PersistentGuardBinding
 ): boolean {
-    if (expr.kind === 'call' || expr.kind === 'var') {
-        if (binding.isAlwaysThrowExpr(expr)) {
-            return true
-        }
-    }
-    return someFieldExprChild(
-        expr,
-        (child, evaluation) => evaluation !== 'deferred' && exprHasPossibleThrowCall(child, binding)
-    )
+    return analyzeExprLogicalOutcome(expr, binding.isAlwaysThrowExpr).canThrow
 }
 
 function hasPossibleEarlyExitInBlock (
     stmts: readonly FieldStmt[],
+    persistentVars: ReadonlySet<string>,
     binding: PersistentGuardBinding
 ): boolean {
     for (const s of stmts) {
         if (s.kind === 'return' || s.kind === 'break' || s.kind === 'continue' || s.kind === 'syntax_error') {
             return true
         }
-        if (s.kind === 'branch' || s.kind === 'loop' || s.kind === 'try_catch') {
+        if (s.kind === 'loop' || s.kind === 'try_catch') {
             return true
+        }
+        if (s.kind === 'branch') {
+            if (s.switchExpr != null && exprHasPossibleThrowCall(s.switchExpr, binding)) {
+                return true
+            }
+            const branchWritten = new Set<string>()
+            collectWrittenVarsInStmts([s], branchWritten)
+            const writtenPersistentVars = Array.from(branchWritten).filter(v => persistentVars.has(v))
+            let unsafeBranch = false
+            const unconditionallyWritten = new Set<string>()
+            const analysis = analyzeOrderedBranches(
+                s,
+                () => undefined,
+                condition => analyzeExprLogicalOutcome(condition, binding.isAlwaysThrowExpr),
+                (body, _ctx, _branchIndex, bodyConditional) => {
+                    const earlyExit = hasPossibleEarlyExitInBlock(body, persistentVars, binding)
+                    if (earlyExit) {
+                        unsafeBranch = true
+                    }
+                    if (!bodyConditional) {
+                        const armWritten = new Set<string>()
+                        collectWrittenVarsInStmts(body, armWritten)
+                        for (const w of armWritten) {
+                            if (persistentVars.has(w)) {
+                                unconditionallyWritten.add(w)
+                            }
+                        }
+                    }
+                    return earlyExit
+                },
+                earlyExit => ({
+                    canFallThrough: !earlyExit,
+                    allPathsThrow: earlyExit,
+                    hasNormalReturn: false,
+                    hasBreakOrContinue: false
+                })
+            )
+            if (
+                unsafeBranch ||
+                analysis.conditionThrew ||
+                analysis.anyConditionCanThrow ||
+                !analysis.exit.canFallThrough
+            ) {
+                return true
+            }
+            for (const pv of writtenPersistentVars) {
+                if (!unconditionallyWritten.has(pv)) {
+                    return true
+                }
+            }
+            continue
         }
         if (s.kind === 'expr' && exprHasPossibleThrowCall(s.expr, binding)) {
             return true
@@ -3172,7 +3236,7 @@ function classifyPersistentVars (
             const guardVar = stmt.branches[0].isEmptyPersistentGuard
             guardBlockCount.set(guardVar, (guardBlockCount.get(guardVar) ?? 0) + 1)
             const body = stmt.branches[0].body
-            const unsafeInitOrder = hasPossibleEarlyExitInBlock(body, binding)
+            const unsafeInitOrder = hasPossibleEarlyExitInBlock(body, persistentVars, binding)
             const bodyRefVars = new Set<string>()
             collectReferencedVarsInStmts(body, bodyRefVars)
             for (const rv of bodyRefVars) {

@@ -35,18 +35,23 @@ export interface FieldPathOccurrence extends FieldOccurrence {
     readonly originLabel?: string
 }
 
-/** Keep the first occurrence of each identity within one field and role. */
+/** Keep one occurrence per identity within one field and role, letting mandatory visits take precedence. */
 export class FieldOccurrences {
     private entries?: Map<string, FieldPathOccurrence>
 
     constructor (private readonly analysis: 'usage' | 'shape') {}
 
-    add (occurrence: FieldPathOccurrence): void {
+    add (occurrence: FieldPathOccurrence, siteId?: string): void {
         const { uri, syntaxKind, range: { start } } = occurrence
-        const discriminator = this.analysis === 'usage' ? occurrence.matchRole : occurrence.conditional
+        const discriminator = this.analysis === 'usage'
+            ? occurrence.matchRole
+            : (siteId ?? (syntaxKind.startsWith('helper_') ? occurrence.conditional : ''))
         const key = JSON.stringify([uri, syntaxKind, start.line, start.character, discriminator])
         this.entries ??= new Map()
-        if (!this.entries.has(key)) this.entries.set(key, occurrence)
+        const existing = this.entries.get(key)
+        if (existing == null || (existing.conditional && !occurrence.conditional)) {
+            this.entries.set(key, occurrence)
+        }
     }
 
     addAll (occurrences: readonly FieldPathOccurrence[]): void {

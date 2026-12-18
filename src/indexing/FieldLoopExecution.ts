@@ -1,0 +1,392 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import {
+    FieldExpr,
+    FieldStmt,
+    KeyLiteralItem,
+    parseStaticRowStringArrayLiterals
+} from './FieldPathExtractor'
+import {
+    alwaysThrowsOutcome,
+    LogicalOutcome,
+    UNKNOWN_LOGICAL_OUTCOME
+} from './FieldControlFlow'
+
+export interface ForLoopIterationFacts {
+    readonly staticKeys: readonly KeyLiteralItem[] | null
+    readonly isGuaranteedNonEmpty: boolean
+}
+
+/** Derives static serial `for`-loop iteration facts once for both throw summaries and execution. */
+export function analyzeForLoopIteration (
+    statement: Extract<FieldStmt, { kind: 'loop' }>,
+    resolveKeyListVar?: (varName: string) => readonly KeyLiteralItem[] | null
+): ForLoopIterationFacts {
+    if (statement.loopKind !== 'for' || statement.isParfor === true || statement.iterOrCondExpr == null) {
+        return { staticKeys: null, isGuaranteedNonEmpty: false }
+    }
+    let staticKeys = parseStaticRowStringArrayLiterals(statement.iterOrCondExpr)
+    if (staticKeys == null && statement.iterOrCondExpr.kind === 'var' && resolveKeyListVar != null) {
+        staticKeys = resolveKeyListVar(statement.iterOrCondExpr.name)
+    }
+    return {
+        staticKeys,
+        isGuaranteedNonEmpty: staticKeys != null && staticKeys.length >= 1
+    }
+}
+
+export interface LoopBodyResult<TEnv> {
+    readonly env: TEnv
+    readonly canFallThrough: boolean
+    readonly hasNormalReturn: boolean
+    readonly allPathsThrow: boolean
+    readonly breakEnvs: TEnv[]
+    readonly continueEnvs: TEnv[]
+    readonly throwEnvs: TEnv[]
+}
+
+export interface LoopExecutionResult<TEnv> {
+    readonly env: TEnv
+    readonly canFallThrough: boolean
+    readonly hasNormalReturn: boolean
+    readonly allPathsThrow: boolean
+    readonly throwEnvs: TEnv[]
+}
+
+export interface LoopUnrollConfig {
+    readonly facts: ForLoopIterationFacts
+    readonly eligibleForUnroll: boolean
+    readonly safeAliasVars: readonly string[]
+    readonly canConsumeUnrollStep: () => boolean
+    readonly consumeUnrollStep: () => void
+    readonly withKeySubst: <R>(keyItem: KeyLiteralItem, fn: () => R) => R
+}
+
+export interface LoopBudgetConfig {
+    readonly canContinueLoopIter: () => boolean
+    readonly consumeLoopIter: () => void
+    readonly maxIterations: number
+}
+
+export interface LoopExecutionOps<TEnv> {
+    readonly cloneEnv: (env: TEnv) => TEnv
+    readonly joinEnvs: (envs: readonly TEnv[]) => TEnv
+    readonly deleteVars: (env: TEnv, vars: readonly string[]) => void
+    readonly evaluateControlExpr: (expr: FieldExpr, conditional: boolean, env: TEnv) => LogicalOutcome
+    readonly execBody: (
+        body: readonly FieldStmt[],
+        env: TEnv,
+        conditional: boolean,
+        captureThrowPoints: boolean
+    ) => LoopBodyResult<TEnv>
+    readonly hasEnvChanged: (prev: TEnv, next: TEnv) => { readonly changed: boolean, readonly hitDepthCap: boolean }
+    readonly onUnrollBudgetExceeded: (preLoopEnv: TEnv, exitEnv: TEnv) => void
+    readonly onNonConverged: (preLoopEnv: TEnv, exitEnv: TEnv) => void
+    readonly withUnspecializedLoopVars: <R>(fn: () => R) => R
+}
+
+export interface ExecuteFieldLoopParams<TEnv> {
+    readonly statement: Extract<FieldStmt, { kind: 'loop' }>
+    readonly entryEnv: TEnv
+    readonly incomingConditional: boolean
+    readonly captureThrowPoints: boolean
+    readonly unroll: LoopUnrollConfig
+    readonly budgets: LoopBudgetConfig
+    readonly ops: LoopExecutionOps<TEnv>
+}
+
+function finalizeLoopOutcome<TEnv> (
+    fallbackEnv: TEnv,
+    exitEnvs: readonly TEnv[],
+    hasNormalReturn: boolean,
+    stoppedByThrow: boolean,
+    stoppedByReturn: boolean,
+    throwEnvs: TEnv[],
+    joinEnvs: (envs: readonly TEnv[]) => TEnv
+): LoopExecutionResult<TEnv> {
+    if (exitEnvs.length === 0) {
+        return {
+            env: fallbackEnv,
+            canFallThrough: false,
+            hasNormalReturn: hasNormalReturn || stoppedByReturn,
+            allPathsThrow: !hasNormalReturn && !stoppedByReturn && stoppedByThrow,
+            throwEnvs
+        }
+    }
+    return {
+        env: joinEnvs(exitEnvs),
+        canFallThrough: true,
+        hasNormalReturn,
+        allPathsThrow: false,
+        throwEnvs
+    }
+}
+
+/**
+ * Executes one `for`, `parfor`, or `while` loop with shared entry, continuation,
+ * back-edge re-testing, exit, convergence, and budget rules.
+ */
+export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): LoopExecutionResult<TEnv> {
+    const { statement, entryEnv, incomingConditional, captureThrowPoints, unroll, budgets, ops } = params
+    const throwEnvs: TEnv[] = []
+
+    const afterHeaderEnv = ops.cloneEnv(entryEnv)
+    const headerOutcome = statement.iterOrCondExpr != null
+        ? ops.evaluateControlExpr(statement.iterOrCondExpr, incomingConditional, afterHeaderEnv)
+        : UNKNOWN_LOGICAL_OUTCOME
+
+    if (alwaysThrowsOutcome(headerOutcome)) {
+        throwEnvs.push(ops.cloneEnv(afterHeaderEnv))
+        return {
+            env: afterHeaderEnv,
+            canFallThrough: false,
+            hasNormalReturn: false,
+            allPathsThrow: true,
+            throwEnvs
+        }
+    }
+    if (captureThrowPoints && headerOutcome.canThrow) {
+        throwEnvs.push(ops.cloneEnv(afterHeaderEnv))
+    }
+
+    const isWhile = statement.loopKind === 'while'
+    if (isWhile && !headerOutcome.canBeTrue) {
+        return {
+            env: afterHeaderEnv,
+            canFallThrough: true,
+            hasNormalReturn: false,
+            allPathsThrow: false,
+            throwEnvs
+        }
+    }
+
+    let curEnv = afterHeaderEnv
+    let effConditional = incomingConditional
+    let sawNormalReturn = false
+    let unrollBudgetExceeded = false
+    let completedAnyUnrolledIter = false
+    const preSeededBreakEnvs: TEnv[] = []
+
+    const staticKeys = unroll.facts.staticKeys
+    if (!isWhile && unroll.eligibleForUnroll && staticKeys != null && staticKeys.length >= 1 && statement.loopVar != null) {
+        if (!unroll.canConsumeUnrollStep()) {
+            unrollBudgetExceeded = true
+        } else {
+            const loopVar = statement.loopVar
+            const varsToDelete = [loopVar, ...unroll.safeAliasVars]
+            let iterEnv = ops.cloneEnv(curEnv)
+            let iterConditional = effConditional
+            const unrollBreakEnvs: TEnv[] = []
+            let unrollHadNormalReturn = false
+            let stoppedByThrow = false
+            let stoppedByReturn = false
+            let loopCanFallThrough = true
+            let abortedByBudget = false
+
+            for (let kIdx = 0; kIdx < staticKeys.length; kIdx++) {
+                if (!unroll.canConsumeUnrollStep()) {
+                    abortedByBudget = true
+                    unrollBudgetExceeded = true
+                    break
+                }
+                unroll.consumeUnrollStep()
+                const keyItem = staticKeys[kIdx]
+                const bodyStart = ops.cloneEnv(iterEnv)
+                ops.deleteVars(bodyStart, varsToDelete)
+                const iterRes = unroll.withKeySubst(keyItem, () =>
+                    ops.execBody(statement.body, bodyStart, iterConditional, captureThrowPoints)
+                )
+                completedAnyUnrolledIter = true
+                throwEnvs.push(...iterRes.throwEnvs)
+                unrollBreakEnvs.push(...iterRes.breakEnvs)
+                if (iterRes.hasNormalReturn) {
+                    unrollHadNormalReturn = true
+                    iterConditional = true
+                }
+                if (iterRes.breakEnvs.length > 0) {
+                    iterConditional = true
+                }
+                const nextIterEntries: TEnv[] = [...iterRes.continueEnvs]
+                if (iterRes.canFallThrough) {
+                    nextIterEntries.push(iterRes.env)
+                }
+                if (nextIterEntries.length === 0) {
+                    loopCanFallThrough = false
+                    if (iterRes.breakEnvs.length === 0) {
+                        if (iterRes.allPathsThrow && !iterRes.hasNormalReturn) {
+                            stoppedByThrow = true
+                        } else if (iterRes.hasNormalReturn) {
+                            stoppedByReturn = true
+                        }
+                    }
+                    break
+                }
+                iterEnv = ops.joinEnvs(nextIterEntries)
+            }
+
+            if (!abortedByBudget) {
+                const exitEnvs: TEnv[] = [...unrollBreakEnvs]
+                if (loopCanFallThrough) {
+                    exitEnvs.push(iterEnv)
+                }
+                for (const ex of exitEnvs) {
+                    ops.deleteVars(ex, varsToDelete)
+                }
+                return finalizeLoopOutcome(
+                    curEnv,
+                    exitEnvs,
+                    unrollHadNormalReturn,
+                    stoppedByThrow,
+                    stoppedByReturn,
+                    throwEnvs,
+                    ops.joinEnvs
+                )
+            }
+
+            // Budget exhausted mid-unroll: preserve partial progress and fall back to bounded fixed point.
+            preSeededBreakEnvs.push(...unrollBreakEnvs)
+            curEnv = ops.joinEnvs([curEnv, iterEnv, ...unrollBreakEnvs])
+            if (unrollHadNormalReturn) {
+                sawNormalReturn = true
+                effConditional = true
+            }
+        }
+    }
+
+    const certainEntry = isWhile
+        ? !headerOutcome.canBeFalse
+        : (!completedAnyUnrolledIter && unroll.facts.isGuaranteedNonEmpty)
+
+    const maxIters = (unrollBudgetExceeded || !budgets.canContinueLoopIter()) ? 1 : budgets.maxIterations
+    const preLoopEnv = ops.cloneEnv(curEnv)
+    const loopBreakEnvs: TEnv[] = [...preSeededBreakEnvs]
+    const loopExitCandidates: TEnv[] = certainEntry ? [] : [ops.cloneEnv(preLoopEnv)]
+    let loopConverged = false
+    let loopHadNormalReturn = sawNormalReturn
+    let stoppedByThrow = false
+    let stoppedByReturn = false
+    let bodyEntry = ops.cloneEnv(preLoopEnv)
+    let subsequentEntry: TEnv | null = null
+
+    ops.withUnspecializedLoopVars(() => {
+        for (let lIter = 0; lIter < maxIters; lIter++) {
+            budgets.consumeLoopIter()
+            const bodyConditional = (certainEntry && lIter === 0) ? effConditional : true
+            const bodyStart = ops.cloneEnv(bodyEntry)
+            if (statement.loopVar != null) {
+                ops.deleteVars(bodyStart, [statement.loopVar])
+            }
+            const bodyRes = ops.execBody(statement.body, bodyStart, bodyConditional, captureThrowPoints)
+            throwEnvs.push(...bodyRes.throwEnvs)
+            loopBreakEnvs.push(...bodyRes.breakEnvs)
+            if (bodyRes.hasNormalReturn) {
+                loopHadNormalReturn = true
+            }
+
+            const backEdges: TEnv[] = [...bodyRes.continueEnvs]
+            if (bodyRes.canFallThrough) {
+                backEdges.push(bodyRes.env)
+            }
+            if (backEdges.length === 0) {
+                loopConverged = true
+                if (certainEntry && lIter === 0 && loopBreakEnvs.length === 0) {
+                    if (bodyRes.allPathsThrow && !bodyRes.hasNormalReturn) {
+                        stoppedByThrow = true
+                    } else if (bodyRes.hasNormalReturn) {
+                        stoppedByReturn = true
+                    }
+                }
+                break
+            }
+
+            let nextBackEdgeState: TEnv
+            if (isWhile) {
+                const retestEnv = ops.joinEnvs(backEdges)
+                const retestConditional = bodyConditional || bodyRes.hasNormalReturn || bodyRes.breakEnvs.length > 0
+                const retestOutcome = statement.iterOrCondExpr != null
+                    ? ops.evaluateControlExpr(statement.iterOrCondExpr, retestConditional, retestEnv)
+                    : UNKNOWN_LOGICAL_OUTCOME
+                if (retestOutcome.canThrow && (captureThrowPoints || alwaysThrowsOutcome(retestOutcome))) {
+                    throwEnvs.push(ops.cloneEnv(retestEnv))
+                }
+                if (retestOutcome.canBeFalse) {
+                    loopExitCandidates.push(ops.cloneEnv(retestEnv))
+                }
+                if (!retestOutcome.canBeTrue) {
+                    loopConverged = true
+                    if (
+                        certainEntry &&
+                        lIter === 0 &&
+                        loopExitCandidates.length === 0 &&
+                        loopBreakEnvs.length === 0 &&
+                        alwaysThrowsOutcome(retestOutcome) &&
+                        !loopHadNormalReturn
+                    ) {
+                        stoppedByThrow = true
+                    }
+                    break
+                }
+                nextBackEdgeState = retestEnv
+            } else {
+                for (const edge of backEdges) {
+                    loopExitCandidates.push(edge)
+                }
+                nextBackEdgeState = ops.joinEnvs(backEdges)
+            }
+
+            let nextEntry: TEnv
+            let prevComparableEntry: TEnv | null
+            if (certainEntry) {
+                if (subsequentEntry == null) {
+                    nextEntry = nextBackEdgeState
+                    prevComparableEntry = null
+                } else {
+                    nextEntry = ops.joinEnvs([subsequentEntry, nextBackEdgeState])
+                    prevComparableEntry = subsequentEntry
+                }
+                subsequentEntry = nextEntry
+            } else {
+                nextEntry = ops.joinEnvs([preLoopEnv, nextBackEdgeState])
+                prevComparableEntry = bodyEntry
+            }
+
+            if (unrollBudgetExceeded || !budgets.canContinueLoopIter()) {
+                bodyEntry = nextEntry
+                break
+            }
+
+            if (prevComparableEntry != null) {
+                const cmp = ops.hasEnvChanged(prevComparableEntry, nextEntry)
+                bodyEntry = nextEntry
+                if (!cmp.changed && !cmp.hitDepthCap) {
+                    loopConverged = true
+                    break
+                }
+            } else {
+                bodyEntry = nextEntry
+            }
+        }
+    })
+
+    const allLoopExits = [...loopExitCandidates, ...loopBreakEnvs]
+    const outcome = finalizeLoopOutcome(
+        preLoopEnv,
+        allLoopExits,
+        loopHadNormalReturn,
+        stoppedByThrow,
+        stoppedByReturn,
+        throwEnvs,
+        ops.joinEnvs
+    )
+
+    if (outcome.canFallThrough) {
+        if (unrollBudgetExceeded) {
+            ops.onUnrollBudgetExceeded(preLoopEnv, outcome.env)
+        }
+        if (!loopConverged) {
+            ops.onNonConverged(preLoopEnv, outcome.env)
+        }
+    }
+
+    return outcome
+}

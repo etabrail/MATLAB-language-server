@@ -1,5 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
+import type { Range } from 'vscode-languageserver'
 import {
     AssignLhsTarget,
     deriveStructLiteralShape,
@@ -17,6 +18,8 @@ export interface FieldCallSelectionBinding {
     readonly isBuiltinShadowedInWorkspace: (scope: ScopeFieldIR, builtinName: string) => boolean
 }
 
+const EMPTY_BOUND_PARAMS: ReadonlySet<string> = new Set()
+
 /** Selects specialized or ordinary statements for one resolved field-analysis attempt. */
 export class FieldCallSelection {
     constructor (private readonly binding: FieldCallSelectionBinding) {}
@@ -24,46 +27,110 @@ export class FieldCallSelection {
     selectScopes (scopes: ReadonlyMap<string, ScopeFieldIR>): ReadonlyMap<string, ScopeFieldIR> {
         const selected = new Map<string, ScopeFieldIR>()
         for (const scope of scopes.values()) {
-            const statements = this.selectStatements(scope, scope.statements)
+            const statements = this.selectStatements(scope, scope.statements, EMPTY_BOUND_PARAMS)
             selected.set(scope.scopeKey, statements === scope.statements ? scope : reanalyzeFieldScope(scope, statements))
         }
         return selected
     }
 
-    private selectCall (scope: ScopeFieldIR, call: FieldCallExpr): FieldCallExpr {
-        const args = this.selectExprs(scope, call.args)
+    private selectLogicalBuiltin (
+        scope: ScopeFieldIR,
+        name: 'true' | 'false',
+        range: Range,
+        boundLambdaParams: ReadonlySet<string>,
+        promoteHelperToCall: boolean
+    ): FieldExpr | null {
+        if (scope.localVarNames.has(name) || boundLambdaParams.has(name)) {
+            return null
+        }
+        const resolved = this.binding.get(scope, name)
+        if (
+            resolved === 'external' &&
+            !scope.hasWildcardImport &&
+            !this.binding.isBuiltinShadowedInWorkspace(scope, name)
+        ) {
+            return {
+                kind: 'literal',
+                scalarType: 'numeric_or_logical',
+                logicalValue: name === 'true',
+                range
+            }
+        }
+        if (
+            promoteHelperToCall &&
+            resolved != null &&
+            resolved !== 'external' &&
+            resolved !== 'ambiguous' &&
+            resolved !== 'unavailable'
+        ) {
+            return {
+                kind: 'call',
+                calleeName: name,
+                calleeComponents: [{ name, range }],
+                args: [],
+                isCommandSyntax: false,
+                range,
+                rawText: name
+            }
+        }
+        return null
+    }
+
+    private selectCall (scope: ScopeFieldIR, call: FieldCallExpr, boundLambdaParams: ReadonlySet<string>): FieldCallExpr {
+        const args = this.selectExprs(scope, call.args, boundLambdaParams)
         return args === call.args ? call : { ...call, args }
     }
 
-    private selectExprs (scope: ScopeFieldIR, exprs: readonly FieldExpr[]): readonly FieldExpr[] {
+    private selectExprs (
+        scope: ScopeFieldIR,
+        exprs: readonly FieldExpr[],
+        boundLambdaParams: ReadonlySet<string>
+    ): readonly FieldExpr[] {
         let changed = false
         const selected = exprs.map(expr => {
-            const next = this.selectExpr(scope, expr)
+            const next = this.selectExpr(scope, expr, boundLambdaParams)
             changed ||= next !== expr
             return next
         })
         return changed ? selected : exprs
     }
 
-    private selectExpr (scope: ScopeFieldIR, expr: FieldExpr): FieldExpr {
+    private selectExpr (
+        scope: ScopeFieldIR,
+        expr: FieldExpr,
+        boundLambdaParams: ReadonlySet<string>
+    ): FieldExpr {
         if ('originalCall' in expr && expr.originalCall != null) {
             const calleeName = expr.originalCall.calleeName
             if (
                 this.binding.get(scope, calleeName) !== 'external' ||
                 this.binding.isBuiltinShadowedInWorkspace(scope, calleeName)
             ) {
-                return this.selectCall(scope, expr.originalCall)
+                return this.selectCall(scope, expr.originalCall, boundLambdaParams)
             }
         }
 
         switch (expr.kind) {
-            case 'call':
-                return this.selectCall(scope, expr)
+            case 'var': {
+                if (expr.name === 'true' || expr.name === 'false') {
+                    return this.selectLogicalBuiltin(scope, expr.name, expr.range, boundLambdaParams, true) ?? expr
+                }
+                return expr
+            }
+            case 'call': {
+                if ((expr.calleeName === 'true' || expr.calleeName === 'false') && expr.args.length === 0) {
+                    const constant = this.selectLogicalBuiltin(scope, expr.calleeName, expr.range, boundLambdaParams, false)
+                    if (constant != null) {
+                        return constant
+                    }
+                }
+                return this.selectCall(scope, expr, boundLambdaParams)
+            }
             case 'struct_literal': {
                 let operandsChanged = false
                 const operands = expr.operands.map(operand => {
-                    const keyExpr = this.selectExpr(scope, operand.keyExpr)
-                    const valueExpr = operand.valueExpr != null ? this.selectExpr(scope, operand.valueExpr) : undefined
+                    const keyExpr = this.selectExpr(scope, operand.keyExpr, boundLambdaParams)
+                    const valueExpr = operand.valueExpr != null ? this.selectExpr(scope, operand.valueExpr, boundLambdaParams) : undefined
                     if (keyExpr === operand.keyExpr && valueExpr === operand.valueExpr) {
                         return operand
                     }
@@ -83,23 +150,23 @@ export class FieldCallSelection {
                     : { ...expr, operands, shape, shapeReason }
             }
             case 'struct_conversion': {
-                const valueExpr = this.selectExpr(scope, expr.valueExpr)
+                const valueExpr = this.selectExpr(scope, expr.valueExpr, boundLambdaParams)
                 return valueExpr === expr.valueExpr ? expr : { ...expr, valueExpr }
             }
             case 'isfield':
             case 'rmfield': {
-                const base = this.selectExpr(scope, expr.base)
-                const dynamicKey = expr.dynamicKey != null ? this.selectExpr(scope, expr.dynamicKey) : undefined
+                const base = this.selectExpr(scope, expr.base, boundLambdaParams)
+                const dynamicKey = expr.dynamicKey != null ? this.selectExpr(scope, expr.dynamicKey, boundLambdaParams) : undefined
                 return base === expr.base && dynamicKey === expr.dynamicKey ? expr : { ...expr, base, dynamicKey }
             }
             case 'fieldnames': {
-                const base = this.selectExpr(scope, expr.base)
+                const base = this.selectExpr(scope, expr.base, boundLambdaParams)
                 return base === expr.base ? expr : { ...expr, base }
             }
             case 'setfield':
             case 'getfield':
             case 'orderfields': {
-                const allArgs = this.selectExprs(scope, expr.allArgs)
+                const allArgs = this.selectExprs(scope, expr.allArgs, boundLambdaParams)
                 if (allArgs === expr.allArgs) {
                     return expr
                 }
@@ -113,22 +180,22 @@ export class FieldCallSelection {
                 return { ...expr, allArgs, base }
             }
             case 'dynamic_field': {
-                const base = this.selectExpr(scope, expr.base)
-                const keyExpr = this.selectExpr(scope, expr.keyExpr)
+                const base = this.selectExpr(scope, expr.base, boundLambdaParams)
+                const keyExpr = this.selectExpr(scope, expr.keyExpr, boundLambdaParams)
                 return base === expr.base && keyExpr === expr.keyExpr ? expr : { ...expr, base, keyExpr }
             }
             case 'indexed_access': {
-                const base = this.selectExpr(scope, expr.base)
-                const indexExprs = this.selectExprs(scope, expr.indexExprs)
+                const base = this.selectExpr(scope, expr.base, boundLambdaParams)
+                const indexExprs = this.selectExprs(scope, expr.indexExprs, boundLambdaParams)
                 let trailingChanged = false
                 const trailingSegments = expr.trailingSegments.map(segment => {
                     if (segment.kind === 'dynamic') {
-                        const keyExpr = this.selectExpr(scope, segment.keyExpr)
+                        const keyExpr = this.selectExpr(scope, segment.keyExpr, boundLambdaParams)
                         trailingChanged ||= keyExpr !== segment.keyExpr
                         return keyExpr === segment.keyExpr ? segment : { ...segment, keyExpr }
                     }
                     if (segment.kind === 'index') {
-                        const indices = this.selectExprs(scope, segment.indexExprs)
+                        const indices = this.selectExprs(scope, segment.indexExprs, boundLambdaParams)
                         trailingChanged ||= indices !== segment.indexExprs
                         return indices === segment.indexExprs ? segment : { ...segment, indexExprs: indices }
                     }
@@ -139,23 +206,26 @@ export class FieldCallSelection {
                     : { ...expr, base, indexExprs, trailingSegments }
             }
             case 'cell_literal': {
-                const elements = this.selectExprs(scope, expr.elements)
+                const elements = this.selectExprs(scope, expr.elements, boundLambdaParams)
                 return elements === expr.elements ? expr : { ...expr, elements }
             }
             case 'anonymous_func': {
-                const bodyExpr = this.selectExpr(scope, expr.bodyExpr)
+                const innerParams = expr.params.length > 0
+                    ? new Set([...boundLambdaParams, ...expr.params])
+                    : boundLambdaParams
+                const bodyExpr = this.selectExpr(scope, expr.bodyExpr, innerParams)
                 return bodyExpr === expr.bodyExpr ? expr : { ...expr, bodyExpr }
             }
             case 'short_circuit': {
-                const operands = this.selectExprs(scope, expr.operands)
+                const operands = this.selectExprs(scope, expr.operands, boundLambdaParams)
                 return operands === expr.operands ? expr : { ...expr, operands }
             }
             case 'unary_not': {
-                const operand = this.selectExpr(scope, expr.operand)
+                const operand = this.selectExpr(scope, expr.operand, boundLambdaParams)
                 return operand === expr.operand ? expr : { ...expr, operand }
             }
             case 'composite': {
-                const subExprs = this.selectExprs(scope, expr.subExprs)
+                const subExprs = this.selectExprs(scope, expr.subExprs, boundLambdaParams)
                 return subExprs === expr.subExprs ? expr : { ...expr, subExprs }
             }
             default:
@@ -163,84 +233,106 @@ export class FieldCallSelection {
         }
     }
 
-    private selectTarget (scope: ScopeFieldIR, target: AssignLhsTarget): AssignLhsTarget {
+    private selectTarget (
+        scope: ScopeFieldIR,
+        target: AssignLhsTarget,
+        boundLambdaParams: ReadonlySet<string>
+    ): AssignLhsTarget {
         if (target.kind === 'dynamic_field') {
-            const keyExpr = this.selectExpr(scope, target.keyExpr)
-            const trailingExprs = target.trailingExprs != null ? this.selectExprs(scope, target.trailingExprs) : undefined
+            const keyExpr = this.selectExpr(scope, target.keyExpr, boundLambdaParams)
+            const trailingExprs = target.trailingExprs != null
+                ? this.selectExprs(scope, target.trailingExprs, boundLambdaParams)
+                : undefined
             return keyExpr === target.keyExpr && trailingExprs === target.trailingExprs
                 ? target
                 : { ...target, keyExpr, trailingExprs }
         }
         if (target.kind === 'indexed') {
-            const indexExprs = this.selectExprs(scope, target.indexExprs)
+            const indexExprs = this.selectExprs(scope, target.indexExprs, boundLambdaParams)
             return indexExprs === target.indexExprs ? target : { ...target, indexExprs }
         }
         return target
     }
 
-    private selectStatements (scope: ScopeFieldIR, statements: readonly FieldStmt[]): readonly FieldStmt[] {
+    private selectStatements (
+        scope: ScopeFieldIR,
+        statements: readonly FieldStmt[],
+        boundLambdaParams: ReadonlySet<string>
+    ): readonly FieldStmt[] {
         let changed = false
         const selected: FieldStmt[] = []
         for (const statement of statements) {
-            const next = this.selectStatement(scope, statement)
+            const next = this.selectStatement(scope, statement, boundLambdaParams)
             changed ||= next.length !== 1 || next[0] !== statement
             selected.push(...next)
         }
         return changed ? selected : statements
     }
 
-    private selectStatement (scope: ScopeFieldIR, statement: FieldStmt): readonly FieldStmt[] {
+    private selectStatement (
+        scope: ScopeFieldIR,
+        statement: FieldStmt,
+        boundLambdaParams: ReadonlySet<string>
+    ): readonly FieldStmt[] {
         switch (statement.kind) {
             case 'assign': {
-                const lhs = this.selectTarget(scope, statement.lhs)
-                const rhs = this.selectExpr(scope, statement.rhs)
+                const lhs = this.selectTarget(scope, statement.lhs, boundLambdaParams)
+                const rhs = this.selectExpr(scope, statement.rhs, boundLambdaParams)
                 return [lhs === statement.lhs && rhs === statement.rhs ? statement : { ...statement, lhs, rhs }]
             }
             case 'multi_assign': {
                 let targetsChanged = false
                 const targets = statement.targets.map(target => {
-                    const next = this.selectTarget(scope, target)
+                    const next = this.selectTarget(scope, target, boundLambdaParams)
                     targetsChanged ||= next !== target
                     return next
                 })
-                const rhs = this.selectExpr(scope, statement.rhs)
+                const rhs = this.selectExpr(scope, statement.rhs, boundLambdaParams)
                 return [!targetsChanged && rhs === statement.rhs ? statement : { ...statement, targets, rhs }]
             }
             case 'expr': {
-                const expr = this.selectExpr(scope, statement.expr)
+                const expr = this.selectExpr(scope, statement.expr, boundLambdaParams)
                 return [expr === statement.expr ? statement : { ...statement, expr }]
             }
             case 'branch': {
-                const switchExpr = statement.switchExpr != null ? this.selectExpr(scope, statement.switchExpr) : undefined
+                const switchExpr = statement.switchExpr != null
+                    ? this.selectExpr(scope, statement.switchExpr, boundLambdaParams)
+                    : undefined
                 let branchesChanged = false
                 const branches = statement.branches.map(branch => {
-                    const condExpr = branch.condExpr != null ? this.selectExpr(scope, branch.condExpr) : undefined
-                    const body = this.selectStatements(scope, branch.body)
+                    const condExpr = branch.condExpr != null
+                        ? this.selectExpr(scope, branch.condExpr, boundLambdaParams)
+                        : undefined
+                    const body = this.selectStatements(scope, branch.body, boundLambdaParams)
                     branchesChanged ||= condExpr !== branch.condExpr || body !== branch.body
                     return condExpr === branch.condExpr && body === branch.body ? branch : { ...branch, condExpr, body }
                 })
                 return [switchExpr === statement.switchExpr && !branchesChanged ? statement : { ...statement, switchExpr, branches }]
             }
             case 'loop': {
-                const iterOrCondExpr = statement.iterOrCondExpr != null ? this.selectExpr(scope, statement.iterOrCondExpr) : undefined
-                const body = this.selectStatements(scope, statement.body)
+                const iterOrCondExpr = statement.iterOrCondExpr != null
+                    ? this.selectExpr(scope, statement.iterOrCondExpr, boundLambdaParams)
+                    : undefined
+                const body = this.selectStatements(scope, statement.body, boundLambdaParams)
                 return [iterOrCondExpr === statement.iterOrCondExpr && body === statement.body
                     ? statement
                     : { ...statement, iterOrCondExpr, body }]
             }
             case 'try_catch': {
-                const tryBody = this.selectStatements(scope, statement.tryBody)
-                const catchBody = statement.catchBody != null ? this.selectStatements(scope, statement.catchBody) : undefined
+                const tryBody = this.selectStatements(scope, statement.tryBody, boundLambdaParams)
+                const catchBody = statement.catchBody != null
+                    ? this.selectStatements(scope, statement.catchBody, boundLambdaParams)
+                    : undefined
                 return [tryBody === statement.tryBody && catchBody === statement.catchBody
                     ? statement
                     : { ...statement, tryBody, catchBody }]
             }
             case 'struct_merge': {
-                const fallbackStmts = this.selectStatements(scope, statement.fallbackStmts)
+                const fallbackStmts = this.selectStatements(scope, statement.fallbackStmts, boundLambdaParams)
                 if (statement.requiredBuiltins.some(name => this.binding.isBuiltinShadowedInWorkspace(scope, name))) {
                     return fallbackStmts
                 }
-                const srcExpr = this.selectExpr(scope, statement.srcExpr)
+                const srcExpr = this.selectExpr(scope, statement.srcExpr, boundLambdaParams)
                 return [srcExpr === statement.srcExpr && fallbackStmts === statement.fallbackStmts
                     ? statement
                     : { ...statement, srcExpr, fallbackStmts }]
