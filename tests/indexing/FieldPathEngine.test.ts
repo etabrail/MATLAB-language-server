@@ -2731,6 +2731,37 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         assert.deepStrictEqual(conditional.coverageCauses, [])
     })
 
+    it('does not prove throws from recursion alone and revisits callers when a cycle gains proof', async () => {
+        for (const includeProof of [false, true]) {
+            const source = [
+                'function v = consumer(cond)',
+                's = struct(\'x\', 1);',
+                'if cond',
+                '    a();',
+                '    s.x = 99;',
+                'end',
+                'v = s.x;',
+                'end',
+                'function a()',
+                'b();',
+                ...(includeProof ? ['error(\'boom\');'] : []),
+                'end',
+                'function b()',
+                'a();',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/cycle.m', source)
+            const result = await ws.query(uri, Position.create(6, 6))
+            assert.deepStrictEqual(
+                result.producers.map(p => p.range.start.line),
+                includeProof ? [1] : [1, 4],
+                includeProof ? 'A proven throwing callee must suppress the unreachable write' : 'An unproven recursive cycle must retain the reachable write'
+            )
+            assert.deepStrictEqual(result.readers.map(r => r.range.start.line), [6])
+        }
+    })
+
     it('selects output, dotted, usage, empty, and repeated loop cursors by request position', async () => {
         const source = [
             'function cfg = build()',

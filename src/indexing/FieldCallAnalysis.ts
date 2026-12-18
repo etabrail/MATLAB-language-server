@@ -28,6 +28,8 @@ export class FieldCallAnalysis {
     private readonly resolvedCalls = new Map<string, FieldCallTarget>()
     private readonly shadowedWorkspaceBuiltins = new Set<string>()
     private readonly alwaysThrowsScopes = new Set<string>()
+    private readonly throwDependents = new Map<string, Set<string>>()
+    private evaluatingThrowScope: string | null = null
 
     private constructor (
         private readonly fileIRs: ReadonlyMap<string, FileFieldPathIR>,
@@ -69,7 +71,7 @@ export class FieldCallAnalysis {
                 return true
             }
             const resolved = this.get(sc, cname)
-            return resolved != null && resolved !== 'external' && resolved !== 'ambiguous' && this.alwaysThrowsScopes.has(resolved.scopeKey)
+            return this.isResolvedAlwaysThrow(resolved)
         }
         if (
             expr.kind === 'var' &&
@@ -78,7 +80,25 @@ export class FieldCallAnalysis {
             !sc.persistentVars.has(expr.name)
         ) {
             const resolved = this.get(sc, expr.name)
-            return resolved != null && resolved !== 'external' && resolved !== 'ambiguous' && this.alwaysThrowsScopes.has(resolved.scopeKey)
+            return this.isResolvedAlwaysThrow(resolved)
+        }
+        return false
+    }
+
+    private isResolvedAlwaysThrow (resolved: FieldCallTarget | undefined): boolean {
+        if (resolved == null || resolved === 'external' || resolved === 'ambiguous') {
+            return false
+        }
+        if (this.alwaysThrowsScopes.has(resolved.scopeKey)) {
+            return true
+        }
+        if (this.evaluatingThrowScope != null) {
+            let callers = this.throwDependents.get(resolved.scopeKey)
+            if (callers == null) {
+                callers = new Set<string>()
+                this.throwDependents.set(resolved.scopeKey, callers)
+            }
+            callers.add(this.evaluatingThrowScope)
         }
         return false
     }
@@ -323,19 +343,43 @@ export class FieldCallAnalysis {
     }
 
     private computeAlwaysThrows (scopes: ReadonlyMap<string, ScopeFieldIR>): void {
-        let changed = true
-        while (changed) {
-            changed = false
-            for (const sc of scopes.values()) {
-                if (this.alwaysThrowsScopes.has(sc.scopeKey) || sc.isScriptGlobal) {
-                    continue
-                }
-                if (this.analyzeBlockThrowOutcome(sc, sc.statements).alwaysThrows) {
-                    this.alwaysThrowsScopes.add(sc.scopeKey)
-                    changed = true
+        const queue: ScopeFieldIR[] = []
+        const queued = new Set<string>()
+        for (const sc of scopes.values()) {
+            if (!sc.isScriptGlobal && !this.alwaysThrowsScopes.has(sc.scopeKey)) {
+                queue.push(sc)
+                queued.add(sc.scopeKey)
+            }
+        }
+
+        for (let index = 0; index < queue.length; index++) {
+            const sc = queue[index]
+            queued.delete(sc.scopeKey)
+            if (this.alwaysThrowsScopes.has(sc.scopeKey)) {
+                continue
+            }
+
+            this.evaluatingThrowScope = sc.scopeKey
+            let alwaysThrows = false
+            try {
+                alwaysThrows = this.analyzeBlockThrowOutcome(sc, sc.statements).alwaysThrows
+            } finally {
+                this.evaluatingThrowScope = null
+            }
+            if (!alwaysThrows) {
+                continue
+            }
+
+            this.alwaysThrowsScopes.add(sc.scopeKey)
+            for (const callerKey of this.throwDependents.get(sc.scopeKey) ?? []) {
+                const caller = scopes.get(callerKey)
+                if (caller != null && !this.alwaysThrowsScopes.has(callerKey) && !queued.has(callerKey)) {
+                    queue.push(caller)
+                    queued.add(callerKey)
                 }
             }
         }
+        this.throwDependents.clear()
     }
 
     private analyzeBlockThrowOutcome (sc: ScopeFieldIR, stmts: readonly FieldStmt[]): BlockThrowOutcome {
