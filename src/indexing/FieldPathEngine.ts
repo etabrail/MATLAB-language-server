@@ -21,7 +21,8 @@ import {
     isValidMatlabFieldName,
     KeyLiteralItem,
     parseStaticRowStringArrayLiterals,
-    ScopeFieldIR
+    ScopeFieldIR,
+    someFieldExprChild
 } from './FieldPathExtractor'
 import {
     ClassNameResolutionDeps,
@@ -3310,15 +3311,16 @@ async function buildWorkspaceFieldGraph (
                         return new Set([cellId])
                     }
                     case 'short_circuit': {
-                        for (let i = 0; i < expr.operands.length; i++) {
+                        someFieldExprChild(expr, (operand, evaluation) => {
                             try {
-                                evalExpr(expr.operands[i], i === 0 ? conditional : true, curEnv)
+                                evalExpr(operand, evaluation === 'eager' ? conditional : true, curEnv)
                             } catch (error) {
-                                if (error !== mandatoryThrow || i === 0) {
+                                if (error !== mandatoryThrow || evaluation === 'eager') {
                                     throw error
                                 }
                             }
-                        }
+                            return false
+                        })
                         return new Set()
                     }
                     case 'unary_not': {

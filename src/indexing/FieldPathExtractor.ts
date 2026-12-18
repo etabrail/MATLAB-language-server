@@ -285,8 +285,12 @@ export function someFieldExprChild (
             return expr.elements.some(element => predicate(element, 'eager'))
         case 'anonymous_func':
             return predicate(expr.bodyExpr, 'deferred')
-        case 'short_circuit':
-            return expr.operands.some((operand, index) => predicate(operand, index === 0 ? 'eager' : 'conditional'))
+        case 'short_circuit': {
+            const isShortCircuit = expr.operator === '&&' || expr.operator === '||'
+            return expr.operands.some((operand, index) =>
+                predicate(operand, !isShortCircuit || index === 0 ? 'eager' : 'conditional')
+            )
+        }
         case 'unary_not':
             return predicate(expr.operand, 'eager')
         case 'composite':
@@ -1991,7 +1995,7 @@ function parseExpression (
             const operands = singleOrSpans.map(sp => parseExpression(sp.startOffset, sp.endOffset, ctx, depth + 1, true))
             return {
                 kind: 'short_circuit',
-                operator: '||',
+                operator: '|',
                 operands,
                 range,
                 rawText
@@ -2002,7 +2006,7 @@ function parseExpression (
             const operands = singleAndSpans.map(sp => parseExpression(sp.startOffset, sp.endOffset, ctx, depth + 1, true))
             return {
                 kind: 'short_circuit',
-                operator: '&&',
+                operator: '&',
                 operands,
                 range,
                 rawText

@@ -368,6 +368,29 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         }
     })
 
+    it('evaluates element-wise logical operands eagerly before a catch', async () => {
+        for (const condition of ['true & mustFail()', 'false | mustFail()']) {
+            const ws = makeWorkspace({ pathMap: { mustFail: '/repo/mustFail.m' } })
+            const source = [
+                'function v = consumer()',
+                "s = struct('y',1);",
+                'try',
+                `if ${condition}`,
+                's.y = 3;',
+                'end',
+                'catch',
+                'v = s.y;',
+                'end',
+                'end'
+            ].join('\n')
+            const uri = ws.addFile('/repo/consumer.m', source)
+            ws.addFile('/repo/mustFail.m', "function v = mustFail()\nerror('halt');\nend")
+            const result = await ws.query(uri, Position.create(7, 6))
+            assert.ok(!result.producers.some(producer => producer.range.start.line === 4), condition)
+            assert.ok(result.producers.some(producer => producer.range.start.line === 1), condition)
+        }
+    })
+
     it('invalidates persistent initialization after a nested throwing operand', async () => {
         const ws = makeWorkspace({ pathMap: { mustFail: '/repo/mustFail.m' } })
         const source = [
@@ -2715,7 +2738,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         assert.deepStrictEqual(rM6b.coverageCauses, [])
         assert.strictEqual(rM6b.truncatedByDepth, false)
 
-        // M7: single & / | short-circuiting in `if` + nonempty throwing literal-loop helper summary
+        // M7: eager single & / | operands in `if` + nonempty throwing literal-loop helper summary
         const m7Src = [
             'function checkGuard(s)',
             'if isfield(s, \'optAnd\') & s.optAnd > 0',
@@ -2734,7 +2757,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wsM7 = makeWorkspace()
         const uM7 = wsM7.addFile('/repo/m7.m', m7Src)
         const rM7 = await wsM7.queryShape(uM7, findPos(m7Src, 's', 0))
-        assert.strictEqual(rM7.fields.optAnd.consumed, 'optional')
+        assert.strictEqual(rM7.fields.optAnd.consumed, 'required')
         assert.strictEqual(rM7.fields.reqOr1.consumed, 'required')
         assert.strictEqual(rM7.fields.reqOr2.consumed, 'required')
 
