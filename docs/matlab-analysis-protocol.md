@@ -197,6 +197,12 @@ The server retains the original source and document lifecycle across both attemp
 
 Both methods require workspace indexing. They use the same source checks and a workspace snapshot for each attempt. A valid partial result reports incomplete coverage. A changed source produces an error, never an empty partial result.
 
+#### Bound field calls and persistent guards
+
+Before applying field semantics, the server resolves each unqualified `struct`, `setfield`, `getfield`, `rmfield`, `orderfields`, `isfield` and `fieldnames` call in its caller scope and current path epoch. An unshadowed MATLAB built-in retains the specialized analysis. A selected workspace helper uses ordinary call evaluation, including its own reads and writes. Ambiguous or otherwise unresolved overrides remain conservative. These workspace decisions are attempt-local: the cached file IR retains syntax and local facts only, and a path change selects semantics again without reusing an obsolete target.
+
+Persistent initialization follows the same bound statements. The server recognizes `isempty` guards and possible early exits from the selected `isempty`, `error`, `rethrow`, `assert` and workspace-helper implementations. A returning override no longer acquires built-in throw semantics merely because of its name. Definite throws, interrupted writes, conditional exits, shared guards and argument-dependent initialization remain conservative. The wire records and completeness categories are unchanged.
+
 #### Field analysis coverage
 
 Each response has one of two closed forms, selected by `outcome`.
