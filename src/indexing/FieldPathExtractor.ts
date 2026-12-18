@@ -86,6 +86,7 @@ export type FieldExpr =
         readonly kind: 'literal'
         readonly scalarType: 'string' | 'numeric_or_logical'
         readonly stringValue?: string
+        readonly logicalValue?: boolean
         readonly quoteStyle?: 'single' | 'double'
         readonly innerRange?: Range
         readonly range: Range
@@ -286,10 +287,23 @@ export function someFieldExprChild (
         case 'anonymous_func':
             return predicate(expr.bodyExpr, 'deferred')
         case 'short_circuit': {
-            const isShortCircuit = expr.operator === '&&' || expr.operator === '||'
-            return expr.operands.some((operand, index) =>
-                predicate(operand, !isShortCircuit || index === 0 ? 'eager' : 'conditional')
-            )
+            let evaluation: FieldExprEvaluation = 'eager'
+            for (const operand of expr.operands) {
+                if (predicate(operand, evaluation)) {
+                    return true
+                }
+                if (expr.operator === '&' || expr.operator === '|') {
+                    evaluation = 'eager'
+                } else if (evaluation === 'eager' && operand.kind === 'literal' && operand.logicalValue != null) {
+                    const evaluateNext = expr.operator === '&&' ? operand.logicalValue : !operand.logicalValue
+                    if (!evaluateNext) {
+                        return false
+                    }
+                } else {
+                    evaluation = 'conditional'
+                }
+            }
+            return false
         }
         case 'unary_not':
             return predicate(expr.operand, 'eager')
@@ -1891,7 +1905,12 @@ function parseExpression (
 
     // 2. Numeric / logical literal
     if (NUMBER_LITERAL_RE.test(rawText) || rawText === 'true' || rawText === 'false' || rawText === 'NaN' || rawText === 'Inf') {
-        return { kind: 'literal', scalarType: 'numeric_or_logical', range }
+        return {
+            kind: 'literal',
+            scalarType: 'numeric_or_logical',
+            logicalValue: rawText === 'true' ? true : rawText === 'false' ? false : undefined,
+            range
+        }
     }
 
     // 3. Anonymous function `@(p1, p2) body` or named function handle `@fn`

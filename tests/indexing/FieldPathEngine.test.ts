@@ -351,7 +351,7 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
             assert.ok(result.producers.some(producer => producer.range.start.line === 1))
         }
 
-        for (const assignment of ['t = @()mustFail();', 't = false && mustFail();']) {
+        for (const assignment of ['t = @()mustFail();', 't = false && mustFail();', 't = true || mustFail();']) {
             const ws = makeWorkspace({ pathMap: { mustFail: '/repo/mustFail.m' } })
             const consumer = [
                 'function v = consumer()',
@@ -368,8 +368,8 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         }
     })
 
-    it('evaluates element-wise logical operands eagerly before a catch', async () => {
-        for (const condition of ['true & mustFail()', 'false | mustFail()']) {
+    it('evaluates mandatory logical operands eagerly before a catch', async () => {
+        for (const condition of ['true & mustFail()', 'false | mustFail()', 'true && mustFail()', 'false || mustFail()']) {
             const ws = makeWorkspace({ pathMap: { mustFail: '/repo/mustFail.m' } })
             const source = [
                 'function v = consumer()',
