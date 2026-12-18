@@ -313,13 +313,6 @@ function getEnclosingFunctionScopeAt (
     const fileKey = canonicalFileKey(codeInfo.uri)
 
     const visit = (fnScope: MatlabFunctionScopeInfo): void => {
-        let root = fnScope.parentScope
-        while ('parentScope' in root) {
-            root = root.parentScope
-        }
-        if (canonicalFileKey(root.codeInfo.uri) !== fileKey) {
-            return
-        }
         if (isPositionWithinRange(position, fnScope.range)) {
             const span = (fnScope.range.end.line - fnScope.range.start.line) * 100000 +
                 (fnScope.range.end.character - fnScope.range.start.character)
@@ -335,17 +328,27 @@ function getEnclosingFunctionScopeAt (
         }
     }
 
+    const visitOwnedRoot = (fnScope: MatlabFunctionScopeInfo): void => {
+        let root = fnScope.parentScope
+        while ('parentScope' in root) {
+            root = root.parentScope
+        }
+        if (canonicalFileKey(root.codeInfo.uri) === fileKey) {
+            visit(fnScope)
+        }
+    }
+
     const classdef = codeInfo.globalScopeInfo.classScope?.classdefInfo
     if (classdef != null && codeInfo.globalScopeInfo.classScope != null) {
         for (const method of codeInfo.globalScopeInfo.classScope.functionScopes.values()) {
             if (method.functionScopeInfo != null && method.functionScopeInfo.parentScope === classdef) {
-                visit(method.functionScopeInfo)
+                visitOwnedRoot(method.functionScopeInfo)
             }
         }
     }
     for (const fn of codeInfo.globalScopeInfo.functionScopes.values()) {
         if (fn.functionScopeInfo != null) {
-            visit(fn.functionScopeInfo)
+            visitOwnedRoot(fn.functionScopeInfo)
         }
     }
     return best
