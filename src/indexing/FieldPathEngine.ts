@@ -4073,8 +4073,13 @@ async function buildWorkspaceFieldGraph (
                         const subst = lhs.keyVarName != null && lhs.hasTrailingDynamicOrIndex !== true ? activeKeySubst?.get(lhs.keyVarName) : undefined
                         const skipSpecializedKey = lhs.keyVarName != null && specializedKeyParamNames.has(lhs.keyVarName) && hasParamDependency(prevVs)
                         someAssignmentTargetExpr(lhs, targetExpr => {
-                            if (targetExpr === lhs.keyExpr && (subst != null || skipSpecializedKey)) {
-                                return false
+                            if (targetExpr === lhs.keyExpr) {
+                                if (subst != null && !isValidMatlabFieldName(subst.key)) {
+                                    return true
+                                }
+                                if (subst != null || skipSpecializedKey) {
+                                    return false
+                                }
                             }
                             evalExpr(targetExpr, conditional, curEnv)
                             return false

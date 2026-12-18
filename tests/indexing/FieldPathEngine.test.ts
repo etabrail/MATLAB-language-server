@@ -3355,6 +3355,23 @@ describe('FieldPathEngine ordered control flow', () => {
         assert.deepStrictEqual(usage.readers.map(reader => reader.range.start), [Position.create(9, 8), Position.create(11, 8)])
     })
 
+    it('evaluates a dynamic target key before trailing index expressions', async () => {
+        const source = [
+            'function out = main()',
+            's = struct(\'alpha\', struct(\'a\', [1, 2]), \'x\', 1);',
+            's.(fail()).a(s.x) = 0;',
+            'out = 1;',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace({ pathMap: { fail: '/repo/fail.m' } })
+        const uri = ws.addFile('/repo/main.m', source)
+        ws.addFile('/repo/fail.m', throwingHelper)
+
+        const key = findPos(source, "'x'")
+        const usage = await ws.query(uri, Position.create(key.line, key.character + 1))
+        assert.strictEqual(usage.readers.length, 0)
+    })
+
     it('includes multiple assignment targets but excludes deferred anonymous bodies', async () => {
         const ws = makeWorkspace({ pathMap: { fail: '/repo/fail.m' } })
         const uri = ws.addFile('/repo/main.m', helperCaller)

@@ -87,7 +87,7 @@ export function someAssignmentTargetExpr (
     predicate: (expr: FieldExpr) => boolean
 ): boolean {
     if (target.kind === 'dynamic_field') {
-        return (target.trailingExprs ?? []).some(predicate) || predicate(target.keyExpr)
+        return predicate(target.keyExpr) || (target.trailingExprs ?? []).some(predicate)
     }
     return target.kind === 'indexed' && target.indexExprs.some(predicate)
 }
