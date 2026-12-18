@@ -42,7 +42,7 @@ import {
     tryGetNormalizedFsPath
 } from '../../utils/CanonicalUriUtils'
 
-export type FieldPathWorkspaceIndexer = Pick<WorkspaceIndexer, 'ensureWorkspaceIndexed' | 'getState' | 'getMutationEpoch' | 'getWorkspaceFolderUris' | 'isUriEligibleForWorkspace'>
+export type FieldPathWorkspaceIndexer = Pick<WorkspaceIndexer, 'ensureWorkspaceIndexed' | 'getState' | 'getStatus' | 'getMutationEpoch' | 'getWorkspaceFolderUris' | 'isUriEligibleForWorkspace'>
 
 export type FieldPathPathSynchronizer = Pick<PathSynchronizer, 'ensurePathReady' | 'getPathEpoch'>
 

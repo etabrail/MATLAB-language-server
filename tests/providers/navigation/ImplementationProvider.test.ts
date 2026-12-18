@@ -239,6 +239,7 @@ function createHarness (opts: HarnessOptions): {
     const workspaceIndexer = {
         ensureWorkspaceIndexed: async () => ({ ...wsState, epoch: wsEpoch, mutationEpoch }),
         getState: () => ({ ...wsState, epoch: wsEpoch, mutationEpoch }),
+        getStatus: () => ({ ...wsState, epoch: wsEpoch, mutationEpoch }),
         getEpoch: () => wsEpoch,
         getMutationEpoch: () => mutationEpoch,
         getWorkspaceFolderUris: () => [],

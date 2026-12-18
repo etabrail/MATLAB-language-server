@@ -99,7 +99,6 @@ describe('WorkspaceAnalysisSnapshot (Wave 3.1 Hardening)', () => {
         const snapshot = captureWorkspaceAnalysisSnapshot(deps)
 
         assert.strictEqual(isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps), true)
-        assert.strictEqual(snapshot.closedFileGenerations.get(canonicalFileKey(closedUri)), tok.generation)
         // Read-only snapshot omits content hashing
         assert.strictEqual(snapshot.closedFileHashes, undefined)
         assert.strictEqual(snapshot.scannedFileSetDigest, undefined)
@@ -138,6 +137,50 @@ describe('WorkspaceAnalysisSnapshot (Wave 3.1 Hardening)', () => {
         assert.strictEqual(isWorkspaceAnalysisSnapshotUnchanged(snap2, deps), false)
     })
 
+    it('invalidates read snapshots on deletion, folder clear, same-version reopen, and open edits', () => {
+        const fileInfoIndex = new FileInfoIndex()
+        const workspaceIndexer = new WorkspaceIndexer({} as Indexer, fileInfoIndex)
+        const uri = toCanonicalFileUri('file:///repo/item.m')
+        const source = 'function item()\nend\n'
+        const hash = computeRawByteSha256(Buffer.from(source, 'utf8'))
+        let docs: TextDocument[] = []
+        const deps = {
+            workspaceIndexer,
+            pathSynchronizer: { getPathEpoch: () => 1 } as unknown as PathSynchronizer,
+            pathResolver: { getCacheEpoch: () => 1 } as unknown as PathResolver,
+            fileInfoIndex,
+            documentManager: { all: () => docs, get: () => undefined } as unknown as TextDocuments<TextDocument>
+        }
+        const commitClosed = (): void => {
+            const token = fileInfoIndex.beginDiskIndex(uri)
+            assert.ok(token != null)
+            fileInfoIndex.commitCodeInfo(uri, makeEmptyCodeInfo(), token, source, hash)
+        }
+
+        commitClosed()
+        const beforeDelete = captureWorkspaceAnalysisSnapshot(deps)
+        assert.strictEqual(fileInfoIndex.deleteFile(uri), true)
+        assert.strictEqual(isWorkspaceAnalysisSnapshotUnchanged(beforeDelete, deps), false)
+
+        commitClosed()
+        const beforeClear = captureWorkspaceAnalysisSnapshot(deps)
+        assert.deepStrictEqual(fileInfoIndex.clearFolder('file:///repo'), [canonicalFileKey(uri)])
+        assert.strictEqual(isWorkspaceAnalysisSnapshotUnchanged(beforeClear, deps), false)
+
+        commitClosed()
+        const beforeReopen = captureWorkspaceAnalysisSnapshot(deps)
+        const openToken = fileInfoIndex.markDocumentOpen(uri, 1)
+        docs = [TextDocument.create(uri, 'matlab', 1, source)]
+        fileInfoIndex.commitCodeInfo(uri, makeEmptyCodeInfo(), openToken, source, hash)
+        assert.strictEqual(isWorkspaceAnalysisSnapshotUnchanged(beforeReopen, deps), false)
+
+        const beforeOpenEdit = captureWorkspaceAnalysisSnapshot(deps)
+        assert.strictEqual(isWorkspaceAnalysisSnapshotUnchanged(beforeOpenEdit, deps), true)
+        fileInfoIndex.markDocumentChanged(uri, 2)
+        docs = [TextDocument.create(uri, 'matlab', 2, `${source}\n`)]
+        assert.strictEqual(isWorkspaceAnalysisSnapshotUnchanged(beforeOpenEdit, deps), false)
+    })
+
     it('captures raw-byte SHA-256 hashes and deterministic scannedFileSetDigest only when includeContentHashes=true', () => {
         const fileInfoIndex = new FileInfoIndex()
         const uriA = toCanonicalFileUri('file:///repo/a.m')
@@ -157,13 +200,10 @@ describe('WorkspaceAnalysisSnapshot (Wave 3.1 Hardening)', () => {
 
         const deps = {
             workspaceIndexer: {
-                getState: () => ({
+                getStatus: () => ({
                     state: 'complete' as const,
                     epoch: 3,
-                    mutationEpoch: 5,
-                    eligibleFileKeys: new Set([canonicalFileKey(uriA), canonicalFileKey(uriB)]),
-                    failedFiles: [],
-                    skippedFiles: []
+                    mutationEpoch: 5
                 }),
                 getMutationEpoch: () => 5
             },

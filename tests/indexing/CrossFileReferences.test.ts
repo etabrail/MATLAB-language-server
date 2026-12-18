@@ -220,7 +220,8 @@ function createHarness (): Harness {
             eligibleFileKeys: new Set(harness.wsState.eligibleFileKeys),
             failedFiles: [...harness.wsState.failedFiles],
             skippedFiles: [...harness.wsState.skippedFiles]
-        }))
+        })),
+        getStatus: sinon.stub().callsFake(() => harness.wsState)
     } as unknown as WorkspaceIndexer
 
     harness.pathSynchronizer = {

@@ -314,6 +314,7 @@ export function createFieldAnalysisProviderHarness (
 
     const workspaceIndexer: FieldPathWorkspaceIndexer = {
         getState,
+        getStatus: getState,
         getMutationEpoch: () => mutationEpoch,
         getWorkspaceFolderUris: () => {
             workspaceFolderCallCount += 1

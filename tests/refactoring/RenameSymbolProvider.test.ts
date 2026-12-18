@@ -240,6 +240,11 @@ async function createRenameHarness (): Promise<RenameTestHarness> {
             failedFiles: [],
             skippedFiles: []
         }),
+        getStatus: () => ({
+            state: 'complete' as const,
+            epoch: wsEpoch,
+            mutationEpoch: mutEpoch
+        }),
         getMutationEpoch: () => mutEpoch,
         getWorkspaceFolderUris: () => [rootUri],
         ensureWorkspaceIndexed: async () => ({
@@ -608,6 +613,63 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 editDigest: result.planToken.editDigest
             })
             assert.strictEqual(seal.outcome, 'fresh')
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('plans one dense edit batch per file with UTF-16 positions before a declaration move', async () => {
+        const h = await createRenameHarness()
+        try {
+            const declarationSource = 'function oldFn()\r\nend\r\n'
+            const declarationUri = await h.addDiskFile('oldFn.m', declarationSource, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('oldFn', [0, 9, 0, 14], [0, 0, 1, 3])]
+                }
+            }))
+            const callerLine = "x = '😀'; oldFn(); oldFn(); % oldFn"
+            const callerReferences = Array.from({ length: 25 }, (_, line) => [
+                makeRef(line, 10, 'oldFn'),
+                makeRef(line, 19, 'oldFn')
+            ]).flat()
+            const callerUri = await h.addDiskFile('caller.m', `${callerLine}\r\n`.repeat(25), makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: callerReferences,
+                    globals: [],
+                    functionScopes: []
+                }
+            }))
+            h.resolveMap.set('oldFn', {
+                status: 'resolved',
+                uri: declarationUri,
+                canonicalKey: canonicalFileKey(declarationUri),
+                fsPath: tryGetNormalizedFsPath(declarationUri)!
+            })
+
+            const result = await h.planRename(declarationUri, 'oldFn', 'betterName')
+
+            assertPlanned(result)
+            const changes = result.workspaceEdit.documentChanges ?? []
+            const textEdits = changes.filter((change): change is TextDocumentEdit => !('kind' in change))
+            const editsByUri = new Map(textEdits.map(edit => [edit.textDocument.uri, edit.edits]))
+            assert.deepStrictEqual([...editsByUri.keys()].sort(), [declarationUri, callerUri].sort())
+            assert.strictEqual(editsByUri.get(declarationUri)?.length, 1)
+            const callerEdits = editsByUri.get(callerUri)
+            assert.strictEqual(callerEdits?.length, 50)
+            assert.ok(textEdits.every(edit => edit.edits.every(item => item.newText === 'betterName')))
+            assert.deepStrictEqual(callerEdits?.slice(0, 2).map(edit => [
+                edit.range.start.line,
+                edit.range.start.character,
+                edit.range.end.character
+            ]), [[24, 19, 24], [24, 10, 15]])
+            const firstRename = changes.findIndex(change => 'kind' in change && change.kind === 'rename')
+            assert.ok(firstRename >= textEdits.length)
         } finally {
             await h.cleanup()
         }

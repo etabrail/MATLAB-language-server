@@ -125,6 +125,7 @@ async function main (): Promise<void> {
         ensureWorkspaceIndexed: async () => makeWsState(),
         awaitPendingMutations: async () => {},
         getState: () => makeWsState(),
+        getStatus: () => makeWsState(),
         getMutationEpoch: () => 0,
         getWorkspaceFolderUris: () => workspaceFolderUris,
         getClassFolderErrorState: () => ({ status: 'ok' as const }),

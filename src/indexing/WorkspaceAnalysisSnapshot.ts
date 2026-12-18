@@ -65,8 +65,8 @@ export interface OpenFileSnapshotRecord {
  *   before async indexing awaits complete)
  * - MATLAB path epoch AND PathResolver cacheEpoch
  * - All open document versions & lifecycle generations (plus raw-byte SHA-256 when requested)
- * - All indexed closed-file generations (plus raw-byte SHA-256 & scannedFileSetDigest when requested)
- * - Optional `@Class` folder generations for class-scoped queries
+ * - The synchronous index content revision for closed-file and class-aggregate changes
+ * - Raw-byte SHA-256 hashes and scannedFileSetDigest for mutation inventories only
  */
 export interface WorkspaceAnalysisSnapshot {
     readonly workspaceEpoch: number
@@ -75,15 +75,12 @@ export interface WorkspaceAnalysisSnapshot {
     readonly pathEpoch: number
     readonly resolverCacheEpoch: number
     readonly openFiles: ReadonlyMap<string, OpenFileSnapshotRecord>
-    readonly closedFileGenerations: ReadonlyMap<string, number>
     readonly closedFileHashes?: ReadonlyMap<string, string | undefined>
     readonly scannedFileSetDigest?: string
-    readonly classDefFolder?: string
-    readonly classFileGenerations?: ReadonlyMap<string, number>
 }
 
 export interface WorkspaceAnalysisSnapshotDependencies {
-    readonly workspaceIndexer: Pick<WorkspaceIndexer, 'getState'> & Partial<Pick<WorkspaceIndexer, 'getMutationEpoch'>>
+    readonly workspaceIndexer: Pick<WorkspaceIndexer, 'getStatus'> & Partial<Pick<WorkspaceIndexer, 'getMutationEpoch'>>
     readonly pathSynchronizer: Pick<PathSynchronizer, 'getPathEpoch'>
     readonly pathResolver?: Partial<Pick<PathResolver, 'getCacheEpoch'>>
     readonly fileInfoIndex: FileInfoIndex
@@ -94,7 +91,6 @@ export interface CaptureWorkspaceSnapshotOptions {
     /** Keep discovery and its watcher revision together across asynchronous preparation. */
     readonly workspaceState?: Pick<WorkspaceIndexState, 'epoch' | 'mutationEpoch'>
     readonly pathEpoch?: number
-    readonly classDefFolder?: string
     /**
      * When true, captures raw-byte SHA-256 hashes for open & closed entries and
      * computes a deterministic `scannedFileSetDigest` (for mutation plans only;
@@ -112,7 +108,7 @@ function readMutationEpoch (deps: WorkspaceAnalysisSnapshotDependencies): number
     if (typeof deps.workspaceIndexer.getMutationEpoch === 'function') {
         return deps.workspaceIndexer.getMutationEpoch()
     }
-    return deps.workspaceIndexer.getState().mutationEpoch ?? 0
+    return deps.workspaceIndexer.getStatus().mutationEpoch ?? 0
 }
 
 function readResolverCacheEpoch (deps: WorkspaceAnalysisSnapshotDependencies): number {
@@ -170,13 +166,14 @@ export function computeScannedFileSetDigest (
 
 /**
  * Captures an immutable `WorkspaceAnalysisSnapshot` of the current workspace, path,
- * resolver cache, index content revision, open documents, and closed file generations.
+ * resolver cache, index content revision, and open documents. Mutation captures also
+ * inventory closed-file hashes without retaining per-file generations.
  */
 export function captureWorkspaceAnalysisSnapshot (
     deps: WorkspaceAnalysisSnapshotDependencies,
     options: CaptureWorkspaceSnapshotOptions = {}
 ): WorkspaceAnalysisSnapshot {
-    const workspaceEpoch = options.workspaceState?.epoch ?? deps.workspaceIndexer.getState().epoch
+    const workspaceEpoch = options.workspaceState?.epoch ?? deps.workspaceIndexer.getStatus().epoch
     const mutationEpoch = options.workspaceState?.mutationEpoch ?? readMutationEpoch(deps)
     const indexContentRevision = deps.fileInfoIndex.getContentRevision()
     const pathEpoch = options.pathEpoch ?? deps.pathSynchronizer.getPathEpoch()
@@ -199,29 +196,20 @@ export function captureWorkspaceAnalysisSnapshot (
         })
     }
 
-    const closedFileGenerations = new Map<string, number>()
     const closedFileHashes = includeContentHashes ? new Map<string, string | undefined>() : undefined
-    const classFileGenerations = options.classDefFolder != null ? new Map<string, number>() : undefined
-
-    for (const entry of deps.fileInfoIndex.getAllEntries()) {
-        if (entry.lifecycleState === 'closed' && !openFiles.has(entry.canonicalKey)) {
-            closedFileGenerations.set(entry.canonicalKey, entry.generation)
-            if (closedFileHashes != null) {
+    if (closedFileHashes != null) {
+        for (const entry of deps.fileInfoIndex.getAllEntries()) {
+            if (entry.lifecycleState === 'closed' && !openFiles.has(entry.canonicalKey)) {
                 closedFileHashes.set(entry.canonicalKey, entry.rawByteSha256)
-            }
-        }
-        if (options.classDefFolder != null && classFileGenerations != null) {
-            if (classifyClassFolderRelation(entry.uri, options.classDefFolder) !== 'none') {
-                classFileGenerations.set(entry.canonicalKey, entry.generation)
             }
         }
     }
 
     let scannedFileSetDigest: string | undefined
-    if (includeContentHashes && closedFileHashes != null) {
+    if (closedFileHashes != null) {
         const keys: Iterable<string> = options.scannedFileKeys ?? [
             ...openFiles.keys(),
-            ...closedFileGenerations.keys()
+            ...closedFileHashes.keys()
         ]
         scannedFileSetDigest = computeScannedFileSetDigest(keys, openFiles, closedFileHashes)
     }
@@ -233,24 +221,21 @@ export function captureWorkspaceAnalysisSnapshot (
         pathEpoch,
         resolverCacheEpoch,
         openFiles,
-        closedFileGenerations,
         closedFileHashes,
-        scannedFileSetDigest,
-        classDefFolder: options.classDefFolder,
-        classFileGenerations
+        scannedFileSetDigest
     }
 }
 
 /**
- * Verifies that none of the epochs, index content revision, open document
- * versions/generations, closed file generations, or `@Class` aggregate file
- * generations have changed since `snapshot` was captured.
+ * Verifies that none of the epochs, index content revision, or open document
+ * versions/generations have changed since `snapshot` was captured. The index
+ * revision covers closed-file and class-aggregate mutations synchronously.
  */
 export function isWorkspaceAnalysisSnapshotUnchanged (
     snapshot: WorkspaceAnalysisSnapshot,
     deps: WorkspaceAnalysisSnapshotDependencies
 ): boolean {
-    if (deps.workspaceIndexer.getState().epoch !== snapshot.workspaceEpoch) {
+    if (deps.workspaceIndexer.getStatus().epoch !== snapshot.workspaceEpoch) {
         return false
     }
     if (readMutationEpoch(deps) !== snapshot.mutationEpoch) {
@@ -270,10 +255,8 @@ export function isWorkspaceAnalysisSnapshotUnchanged (
     if (currentDocs.length !== snapshot.openFiles.size) {
         return false
     }
-    const openKeys = new Set<string>()
     for (const doc of currentDocs) {
         const key = canonicalFileKey(doc.uri)
-        openKeys.add(key)
         const expected = snapshot.openFiles.get(key)
         if (expected == null || expected.version !== doc.version) {
             return false
@@ -282,34 +265,6 @@ export function isWorkspaceAnalysisSnapshotUnchanged (
         if (expected.generation !== actualGen) {
             return false
         }
-    }
-
-    let closedCount = 0
-    let classCount = 0
-    for (const entry of deps.fileInfoIndex.getAllEntries()) {
-        if (entry.lifecycleState === 'closed' && !openKeys.has(entry.canonicalKey)) {
-            closedCount += 1
-            const expectedGen = snapshot.closedFileGenerations.get(entry.canonicalKey)
-            if (expectedGen !== entry.generation) {
-                return false
-            }
-        }
-        if (snapshot.classDefFolder != null && snapshot.classFileGenerations != null) {
-            if (classifyClassFolderRelation(entry.uri, snapshot.classDefFolder) !== 'none') {
-                classCount += 1
-                const expectedClassGen = snapshot.classFileGenerations.get(entry.canonicalKey)
-                if (expectedClassGen !== entry.generation) {
-                    return false
-                }
-            }
-        }
-    }
-
-    if (closedCount !== snapshot.closedFileGenerations.size) {
-        return false
-    }
-    if (snapshot.classFileGenerations != null && classCount !== snapshot.classFileGenerations.size) {
-        return false
     }
 
     return true

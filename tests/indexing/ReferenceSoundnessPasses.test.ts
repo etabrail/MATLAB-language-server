@@ -133,6 +133,11 @@ function createHarness (activePathDirs?: string[], matlabCwd?: string | null) {
             mutationEpoch,
             eligibleFileKeys: new Set(eligibleFileKeys)
         }),
+        getStatus: () => ({
+            ...wsState,
+            epoch: wsEpoch,
+            mutationEpoch
+        }),
         getMutationEpoch: () => mutationEpoch,
         ensureWorkspaceIndexed: async () => ({
             ...wsState,

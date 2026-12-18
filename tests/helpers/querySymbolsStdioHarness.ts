@@ -182,6 +182,7 @@ export function startQuerySymbolsStdioHarness (options: StdioHarnessOptions): vo
         },
         awaitPendingMutations: async () => {},
         getState: () => idleWorkspaceState,
+        getStatus: () => idleWorkspaceState,
         getMutationEpoch: () => 0,
         getWorkspaceFolderUris: () => [fixture.workspaceRootUri],
         getClassFolderErrorState: () => ({ status: 'ok' as const }),

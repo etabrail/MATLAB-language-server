@@ -45,6 +45,7 @@ import {
 import {
     canonicalFileKey,
     normalizeFileSystemPath,
+    prepareCanonicalFolderKey,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../utils/CanonicalUriUtils'
@@ -1843,7 +1844,8 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             }
         }
         if (classDefFolder != null) {
-            for (const entry of fileInfoIndex.getAllEntries()) {
+            const folder = prepareCanonicalFolderKey(classDefFolder)
+            for (const entry of fileInfoIndex.getEntriesWithinFolder(folder, false)) {
                 if (classifyClassFolderRelation(entry.uri, classDefFolder) !== 'none') {
                     classFileKeys.add(entry.canonicalKey)
                 }

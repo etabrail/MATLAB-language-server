@@ -871,7 +871,7 @@ export default class MutationPlanManager {
         const currentOpenByKey = preScanOpenCheck.currentOpenByKey
 
         // Require the exact planning epochs before enumeration.
-        const preScanWorkspaceEpoch = this.deps.workspaceIndexer.getState().epoch
+        const preScanWorkspaceEpoch = this.deps.workspaceIndexer.getStatus().epoch
         const preScanMutationEpoch = this.deps.workspaceIndexer.getMutationEpoch()
         const preScanContentRevision = this.deps.fileInfoIndex.getContentRevision()
         const preScanPathEpoch = this.deps.pathSynchronizer.getPathEpoch()
@@ -1025,7 +1025,7 @@ export default class MutationPlanManager {
         }
 
         if (
-            this.deps.workspaceIndexer.getState().epoch !== preScanWorkspaceEpoch ||
+            this.deps.workspaceIndexer.getStatus().epoch !== preScanWorkspaceEpoch ||
             this.deps.workspaceIndexer.getMutationEpoch() !== preScanMutationEpoch ||
             this.deps.fileInfoIndex.getContentRevision() !== preScanContentRevision ||
             this.deps.pathSynchronizer.getPathEpoch() !== preScanPathEpoch ||
@@ -1290,7 +1290,7 @@ export default class MutationPlanManager {
             // 6. Final stability barrier: drain pending mutations and verify zero workspace,
             //    mutation, index-content, path, or resolver epochs changed during Step 5!
             await this.deps.workspaceIndexer.awaitPendingMutations()
-            const postVerifyWsState = this.deps.workspaceIndexer.getState()
+            const postVerifyWsState = this.deps.workspaceIndexer.getStatus()
             const postVerifyPathEpoch = this.deps.pathSynchronizer.getPathEpoch()
             if (
                 postVerifyWsState.state !== 'complete' ||

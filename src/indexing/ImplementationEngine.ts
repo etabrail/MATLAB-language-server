@@ -63,6 +63,7 @@ import {
     canonicalFileKey,
     hasPrivateFolderSegment,
     isPathWithinFolder,
+    prepareCanonicalFolderKey,
     toCanonicalFileUri
 } from '../utils/CanonicalUriUtils'
 import { isPositionWithinRange } from '../utils/PositionUtils'
@@ -759,7 +760,7 @@ function collectClassFolderSiblingDiagnostics (
     }
     const entries = deps.trackedView != null
         ? deps.trackedView.getClassFolderEntries(classDefFolder)
-        : deps.fileInfoIndex.getAllEntries()
+        : deps.fileInfoIndex.getEntriesWithinFolder(prepareCanonicalFolderKey(classDefFolder), false)
     for (const entry of entries) {
         if (classifyClassFolderRelation(entry.uri, classDefFolder) === 'direct_method') {
             if (entry.status === 'error') {

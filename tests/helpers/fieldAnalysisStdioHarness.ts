@@ -196,6 +196,7 @@ export function startFieldAnalysisStdioHarness (options: FieldAnalysisStdioHarne
     const workspaceIndexer: FieldPathWorkspaceIndexer = {
         ensureWorkspaceIndexed: async () => wsState,
         getState: () => wsState,
+        getStatus: () => wsState,
         getMutationEpoch: () => wsState.mutationEpoch ?? 1,
         getWorkspaceFolderUris: () => [workspaceRootUri],
         isUriEligibleForWorkspace: () => true

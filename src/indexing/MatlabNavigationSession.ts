@@ -94,7 +94,7 @@ import {
     canonicalFileKey,
     dirnameNormalizedPath,
     getAssociatedClassdefUriFromClassFolder,
-    isPathWithinFolder,
+    prepareCanonicalFolderKey,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../utils/CanonicalUriUtils'
@@ -326,11 +326,10 @@ export class NavigationReadTracker implements TrackedFileInfoView {
     }
 
     private collectFolderMemberKeys (canonicalFolderUri: string): string[] {
+        const folder = prepareCanonicalFolderKey(canonicalFolderUri)
         const keys: string[] = []
-        for (const entry of this.fileInfoIndex.getAllEntries()) {
-            if (isPathWithinFolder(entry.uri, canonicalFolderUri)) {
-                keys.push(entry.canonicalKey)
-            }
+        for (const entry of this.fileInfoIndex.getEntriesWithinFolder(folder)) {
+            keys.push(entry.canonicalKey)
         }
         return keys.sort()
     }

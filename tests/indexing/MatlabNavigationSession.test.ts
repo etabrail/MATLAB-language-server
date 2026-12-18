@@ -278,6 +278,7 @@ function createHarness (
     const workspaceIndexer = {
         ensureWorkspaceIndexed: async () => workspaceState(),
         getState: workspaceState,
+        getStatus: workspaceState,
         awaitPendingMutations: async () => {},
         indexClassFolderSiblings: async () => {},
         getMutationEpoch: () => workspaceMutationEpoch,

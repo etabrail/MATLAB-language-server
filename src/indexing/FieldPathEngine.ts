@@ -349,11 +349,23 @@ interface UnlinkedAccessRecord {
 }
 
 interface ScopeSummary {
-    readonly scopeKey: string
-    readonly outputs: readonly VersionSet[]
     readonly hasCallerEvalMutation: boolean
     readonly hasBaseEvalMutation: boolean
     readonly signature: string
+}
+
+interface FieldSolverPassResult {
+    readonly graph: VersionGraph
+    readonly summaries: Map<string, ScopeSummary>
+    readonly callEdgeSigs: Set<string>
+    readonly recordedAccesses: RecordedAccess[]
+    readonly matchingCursors: RecordedFieldCursor[]
+    readonly unlinkedAccesses: UnlinkedAccessRecord[]
+    readonly unspecializedLocalHelperScopes: Set<string>
+    readonly changed: boolean
+    readonly dirtyScopes: Set<string>
+    readonly persistentGuardChanged: boolean
+    readonly canFinishAfterFirstPass: boolean
 }
 
 // Overloadable MATLAB operator methods where parameter 0 may be a non-class operand (e.g., `structVal + obj`).
@@ -2321,18 +2333,12 @@ async function buildWorkspaceFieldGraph (
     // 3. Joint Bounded Fixed-Point Construction of Directed Value-Version Graph & Summaries
     //    Use a deterministic single-pass graph per iteration while tracking convergence by
     //    structural summary & call-edge signatures (not ephemeral node IDs).
-    let graph = new VersionGraph()
     let summaries = new Map<string, ScopeSummary>()
     let prevCallEdgeSigs = new Set<string>()
-    let recordedAccesses: RecordedAccess[] = []
-    let matchingCursors: RecordedFieldCursor[] = []
-    let unlinkedAccesses: UnlinkedAccessRecord[] = []
     const scopeCallerEvalTainted = new Set<string>()
     const scopeBaseEvalTainted = new Set<string>()
     const persistentArgDependentGuards = new Set<string>()
-    const recursiveCycleScopes = new Set<string>()
     const helperCalledUnspecialized = new Set<string>()
-    let unspecializedLocalHelperScopes = new Set<string>()
 
     const collectFlattenedBranchJoinIds = (
         g: VersionGraph,
@@ -2441,7 +2447,11 @@ async function buildWorkspaceFieldGraph (
 
     const runFixedPointIteration = (
         recordSites: boolean
-    ): { readonly changed: boolean, readonly dirtyScopes: Set<string> } => {
+    ): FieldSolverPassResult => {
+        const initialCallerTaintCount = scopeCallerEvalTainted.size
+        const initialBaseTaintCount = scopeBaseEvalTainted.size
+        const initialPersistentGuardCount = persistentArgDependentGuards.size
+        const initialUnspecializedHelperCount = helperCalledUnspecialized.size
         const iterGraph = new VersionGraph()
         const nextSummaries = new Map<string, ScopeSummary>()
         const iterCallEdgeSigs = new Set<string>()
@@ -3895,7 +3905,6 @@ async function buildWorkspaceFieldGraph (
 
                 // Cycle check
                 if (callStack.has(callee.scopeKey)) {
-                    recursiveCycleScopes.add(callee.scopeKey)
                     const allInputs = unionSets(...argVersions)
                     const reason = `Recursive call cycle involving "${callee.qualifiedName}".`
                     iterGraph.addTaint(allInputs, {
@@ -5591,8 +5600,6 @@ async function buildWorkspaceFieldGraph (
                 dirtyScopes.add(sc.scopeKey)
             }
             nextSummaries.set(sc.scopeKey, {
-                scopeKey: sc.scopeKey,
-                outputs: res.outputs,
                 hasCallerEvalMutation: res.callerEvalMutated,
                 hasBaseEvalMutation: res.baseEvalMutated,
                 signature: sig
@@ -5738,60 +5745,80 @@ async function buildWorkspaceFieldGraph (
             }
         }
 
-        graph = iterGraph
-        summaries = nextSummaries
-        prevCallEdgeSigs = iterCallEdgeSigs
-        if (isRecordable) {
-            recordedAccesses = iterAccesses
-            matchingCursors = iterCursors
-            unlinkedAccesses = iterUnlinked
-            unspecializedLocalHelperScopes = iterUnspecializedHelpers
+        let hasWorkspaceMutation = false
+        for (const summary of nextSummaries.values()) {
+            if (summary.hasCallerEvalMutation || summary.hasBaseEvalMutation) {
+                hasWorkspaceMutation = true
+                break
+            }
         }
-        return { changed, dirtyScopes }
+        const persistentGuardChanged = persistentArgDependentGuards.size > initialPersistentGuardCount
+        const canFinishAfterFirstPass = !hasWorkspaceMutation &&
+            scopeCallerEvalTainted.size === initialCallerTaintCount &&
+            scopeBaseEvalTainted.size === initialBaseTaintCount &&
+            !persistentGuardChanged &&
+            helperCalledUnspecialized.size === initialUnspecializedHelperCount
+
+        return {
+            graph: iterGraph,
+            summaries: nextSummaries,
+            callEdgeSigs: iterCallEdgeSigs,
+            recordedAccesses: iterAccesses,
+            matchingCursors: iterCursors,
+            unlinkedAccesses: iterUnlinked,
+            unspecializedLocalHelperScopes: iterUnspecializedHelpers,
+            changed,
+            dirtyScopes,
+            persistentGuardChanged,
+            canFinishAfterFirstPass
+        }
     }
 
-    // Run bounded joint fixed-point loop (converge summaries & call edges, then do final recording pass)
-    let converged = false
-    let lastDirty = new Set<string>()
-    for (let iter = 0; iter < MAX_FIXED_POINT_ITERS; iter++) {
-        const res = runFixedPointIteration(false)
-        lastDirty = res.dirtyScopes
-        if (!res.changed && iter > 0) {
-            converged = true
-            break
-        }
-    }
-    if (!converged) {
-        for (const dk of lastDirty) {
-            const sc = allScopesByKey.get(dk)
-            if (sc == null) continue
-            workspaceCandidates.add({
-                uri: sc.uri,
-                range: sc.range,
-                expression: sc.qualifiedName,
-                category: 'all',
-                kind: 'fixed_point_not_converged',
-                reason: `Fixed-point propagation did not converge within ${MAX_FIXED_POINT_ITERS} iterations for "${sc.qualifiedName}".`
-            }, 'unlinked')
-        }
-    }
-    // Final recording pass over converged summaries
-    runFixedPointIteration(true)
-
-    return {
+    const successfulOutcome = (pass: FieldSolverPassResult): FieldGraphOutcome<RecordedFieldCursor> => ({
         ok: true,
         ...coverage,
         data: {
             sourcesByUri,
             targetIR,
-            graph,
-            recordedAccesses,
-            matchingCursors,
-            unlinkedAccesses,
+            graph: pass.graph,
+            recordedAccesses: pass.recordedAccesses,
+            matchingCursors: pass.matchingCursors,
+            unlinkedAccesses: pass.unlinkedAccesses,
             workspaceCandidates,
-            unspecializedLocalHelperScopes
+            unspecializedLocalHelperScopes: pass.unspecializedLocalHelperScopes
+        }
+    })
+
+    // Record each candidate result with its graph so a stable pass needs no extra replay.
+    let lastDirty = new Set<string>()
+    for (let iter = 0; iter < MAX_FIXED_POINT_ITERS; iter++) {
+        const res = runFixedPointIteration(true)
+        lastDirty = res.dirtyScopes
+        summaries = res.summaries
+        prevCallEdgeSigs = res.callEdgeSigs
+        if (
+            (iter === 0 && res.canFinishAfterFirstPass) ||
+            (iter > 0 && !res.changed && !res.persistentGuardChanged)
+        ) {
+            return successfulOutcome(res)
         }
     }
+
+    for (const dk of lastDirty) {
+        const sc = allScopesByKey.get(dk)
+        if (sc == null) continue
+        workspaceCandidates.add({
+            uri: sc.uri,
+            range: sc.range,
+            expression: sc.qualifiedName,
+            category: 'all',
+            kind: 'fixed_point_not_converged',
+            reason: `Fixed-point propagation did not converge within ${MAX_FIXED_POINT_ITERS} iterations for "${sc.qualifiedName}".`
+        }, 'unlinked')
+    }
+
+    // Preserve the established recording pass when the bounded solver does not converge.
+    return successfulOutcome(runFixedPointIteration(true))
 }
 
 /** Exclude an access only when each origin is independent or already covered by the query. */

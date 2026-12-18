@@ -31,14 +31,17 @@ export type WorkspaceIndexStatus = 'idle' | 'indexing' | 'complete' | 'partial' 
 
 export class WorkspaceIndexTimeoutError extends Error {}
 
-export interface WorkspaceIndexState {
+export interface WorkspaceIndexStatusView {
     state: WorkspaceIndexStatus
     epoch: number
     mutationEpoch?: number
+    error?: string
+}
+
+export interface WorkspaceIndexState extends WorkspaceIndexStatusView {
     eligibleFileKeys: Set<string>
     failedFiles: string[]
     skippedFiles: string[]
-    error?: string
 }
 
 export interface ClassFolderErrorState {
@@ -356,6 +359,16 @@ export default class WorkspaceIndexer {
             if (events.length > 0) {
                 await this.handleDidChangeWatchedFiles({ changes: events })
             }
+        }
+    }
+
+    /** Returns freshness and terminal-state fields without copying discovery inventories. */
+    getStatus (): WorkspaceIndexStatusView {
+        return {
+            state: this.currentState,
+            epoch: this.epoch,
+            mutationEpoch: this.mutationEpoch,
+            error: this.currentError
         }
     }
 

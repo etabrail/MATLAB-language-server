@@ -36,7 +36,7 @@ import {
     ReferenceOccurrences,
     referenceLocationKey
 } from './ReferenceOccurrences'
-import WorkspaceIndexer, { WorkspaceIndexState } from './WorkspaceIndexer'
+import WorkspaceIndexer, { WorkspaceIndexState, WorkspaceIndexStatusView } from './WorkspaceIndexer'
 import Indexer from './Indexer'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
 import ConfigurationManager from '../lifecycle/ConfigurationManager'
@@ -49,6 +49,7 @@ import {
     canonicalFileKey,
     dirnameNormalizedPath,
     isInPrivateFolder,
+    prepareCanonicalFolderKey,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../utils/CanonicalUriUtils'
@@ -3246,7 +3247,8 @@ function classHasCustomIndexingOverload (
     }
     const classDefFolder = deriveClassDefFolder(entry.codeInfo)
     if (classDefFolder != null) {
-        for (const otherEntry of fileInfoIndex.getAllEntries()) {
+        const folder = prepareCanonicalFolderKey(classDefFolder)
+        for (const otherEntry of fileInfoIndex.getEntriesWithinFolder(folder, false)) {
             if (classifyClassFolderRelation(otherEntry.uri, classDefFolder) !== 'direct_method') {
                 continue
             }
@@ -5972,7 +5974,7 @@ interface ClassFolderDiagnostics {
 function resolveClassFolderErrorState (
     classDefFolder: string | undefined,
     workspaceIndexer: WorkspaceIndexer,
-    wsState: WorkspaceIndexState
+    wsState: WorkspaceIndexStatusView
 ): { status: 'ok' | 'indexing' | 'partial' | 'failed', error?: string } {
     if (classDefFolder == null) {
         return { status: 'ok' }
@@ -6032,9 +6034,10 @@ function collectClassFolderDiagnostics (
         validPrivateHelperKeys.delete(key)
     }
 
-    // 1. Inspect every indexed/failed/skipped entry in FileInfoIndex for direct `@Class/*.m`
+    // 1. Inspect indexed/failed/skipped descendants for direct `@Class/*.m`
     //    and direct `@Class/private/*.m` (excluding unrelated nested subtrees like `@Class/nested/`).
-    for (const entry of fileInfoIndex.getAllEntries()) {
+    const folder = prepareCanonicalFolderKey(classDefFolder)
+    for (const entry of fileInfoIndex.getEntriesWithinFolder(folder, false)) {
         const relation = classifyClassFolderRelation(entry.uri, classDefFolder)
         if (relation === 'none') {
             continue
@@ -6511,7 +6514,6 @@ export async function runSingleCrossFileReferencesAttempt (
         const snapshot = captureWorkspaceAnalysisSnapshot(deps, {
             workspaceState: wsState,
             pathEpoch,
-            classDefFolder: initialInspection.classDefFolder,
             includeContentHashes
         })
         const refreshed = inspectTargetLocally(
@@ -6525,7 +6527,7 @@ export async function runSingleCrossFileReferencesAttempt (
         )
         if (
             !isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps) ||
-            resolveClassFolderErrorState(initialInspection.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing'
+            resolveClassFolderErrorState(initialInspection.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getStatus()).status === 'indexing'
         ) {
             return { kind: 'invalidated', reason: 'Class folder or open documents changed during local-class reference analysis.' }
         }
@@ -6555,7 +6557,6 @@ export async function runSingleCrossFileReferencesAttempt (
         const snapshot = captureWorkspaceAnalysisSnapshot(deps, {
             workspaceState: wsState,
             pathEpoch,
-            classDefFolder: initialInspection.classDefFolder,
             includeContentHashes
         })
         const refreshed = inspectTargetLocally(
@@ -6574,7 +6575,7 @@ export async function runSingleCrossFileReferencesAttempt (
         const privateOutcome = await analyzePrivateStaticMethodReferences(refreshed, deps, wsState)
         if (
             !isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps) ||
-            resolveClassFolderErrorState(refreshed.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing'
+            resolveClassFolderErrorState(refreshed.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getStatus()).status === 'indexing'
         ) {
             return { kind: 'invalidated', reason: 'Class folder or open documents changed during private-static reference analysis.' }
         }
@@ -6642,7 +6643,7 @@ export async function runSingleCrossFileReferencesAttempt (
     if (target.kind === 'local_class') {
         if (
             !isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps) ||
-            resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing'
+            resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getStatus()).status === 'indexing'
         ) {
             return { kind: 'invalidated', reason: 'Class folder changed during workspace-resolved local-class reference analysis.' }
         }
@@ -6651,20 +6652,19 @@ export async function runSingleCrossFileReferencesAttempt (
     }
 
     if (target.kind === 'private_static_method') {
-        if (resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing') {
+        if (resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getStatus()).status === 'indexing') {
             return { kind: 'invalidated', reason: 'Class folder indexing started during private-static reference analysis.' }
         }
         const classSnapshot = captureWorkspaceAnalysisSnapshot(deps, {
             workspaceState: wsState,
             pathEpoch,
-            classDefFolder: target.classDefFolder,
             includeContentHashes,
             scannedFileKeys: effectiveEligibleKeys
         })
         const privateOutcome = await analyzePrivateStaticMethodReferences(target, deps, wsState)
         if (
             !isWorkspaceAnalysisSnapshotUnchanged(classSnapshot, deps) ||
-            resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getState()).status === 'indexing'
+            resolveClassFolderErrorState(target.classDefFolder, deps.workspaceIndexer, deps.workspaceIndexer.getStatus()).status === 'indexing'
         ) {
             return { kind: 'invalidated', reason: 'Class folder changed during private-static reference analysis.' }
         }

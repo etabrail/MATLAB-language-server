@@ -741,5 +741,6 @@ The gate requires every case in Serena's `test/solidlsp/matlab/paired_cases.txt`
 | 284 | Two calls share one wildcard-import ambiguity row beside one resolved call and one missing call; Serena reports three unresolved sites and two hidden drops without exposing `pkgB` |
 | 285 | Named and position diagnostics share one report per source revision across five owners, repeat three pulls per operation, and observe a changed report |
 | 286 | Committed `@Solo` → `@Fresh` folder move records one delete/create watcher batch and matching synchronization set, omits the transient inner path, preserves `@Solo2`, and rebinds the moved class and method |
+| 287 | Dense rename emits one ordered edit batch per file, preserves CRLF, UTF-16 positions and an untouched literal through commit, then resolves the new declaration after synchronization |
 
 Release or roll back the two builds together.

@@ -692,6 +692,10 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
             ...wsState,
             mutationEpoch: workspaceMutationEpoch
         }),
+        getStatus: () => ({
+            ...wsState,
+            mutationEpoch: workspaceMutationEpoch
+        }),
         getMutationEpoch: () => workspaceMutationEpoch,
         getWorkspaceFolderUris: () => workspaceFolderUris,
         isUriEligibleForWorkspace: (uri: string) => {

@@ -210,6 +210,11 @@ async function createDiskHarness (): Promise<DiskTestHarness> {
             failedFiles: [...failedFiles],
             skippedFiles: [...skippedFiles]
         }),
+        getStatus: () => ({
+            state: wsStatus,
+            epoch: wsEpoch,
+            mutationEpoch: mutEpoch
+        }),
         getMutationEpoch: () => mutEpoch,
         getWorkspaceFolderUris: () => [rootUri],
         ensureWorkspaceIndexed: async () => ({
@@ -2620,14 +2625,14 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             await hDir2File.closeDoc(dirtyOpenTgtUri)
 
             // Concurrent epoch drift during terminal verification invalidates the sync result.
-            const origGetState = (hDir2File.mutationPlanManager as any).deps.workspaceIndexer.getState
-            ;(hDir2File.mutationPlanManager as any).deps.workspaceIndexer.getState = () => {
-                const st = origGetState()
+            const origGetStatus = hDir2File.workspaceIndexer.getStatus
+            hDir2File.workspaceIndexer.getStatus = () => {
+                const st = origGetStatus.call(hDir2File.workspaceIndexer)
                 return { ...st, epoch: st.epoch + 1 }
             }
             const driftSync = await hDir2File.mutationPlanManager.syncAfterWorkspaceMutation({ changedUris: [dTgtUri] })
             assert.deepStrictEqual(driftSync, { outcome: 'failed', reasonCode: 'workspace_changed', affectedUris: [dTgtUri] })
-            ;(hDir2File.mutationPlanManager as any).deps.workspaceIndexer.getState = origGetState
+            hDir2File.workspaceIndexer.getStatus = origGetStatus
 
             // --- Round-5 #2: Terminal sync MUST reject stale open-document AST (`indexedOpenVersion !== openVersion`) ---
             const staleOpenUri = await hDir2File.addDiskFile('staleOpenAst.m', 'function staleOpenAst()\nend\n', makeCodeInfo({

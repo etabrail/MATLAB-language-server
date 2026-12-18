@@ -91,6 +91,7 @@ describe('Source-bound mutation planning', () => {
                 renameEnvProvider: { getEnvironmentInfo: async () => ({ isR2019bOrLater: true }) },
                 workspaceIndexer: {
                     getState: () => current,
+                    getStatus: () => current,
                     getMutationEpoch: () => current.mutationEpoch,
                     ensureWorkspaceIndexed: async () => current
                 },
@@ -148,6 +149,11 @@ describe('Source-bound mutation planning', () => {
                     eligibleFileKeys: new Set([canonicalFileKey(uri)]),
                     failedFiles: [],
                     skippedFiles: []
+                }),
+                getStatus: () => ({
+                    state: 'complete' as const,
+                    epoch: 1,
+                    mutationEpoch: 1
                 }),
                 getMutationEpoch: () => 1,
                 ensureWorkspaceIndexed: async () => ({

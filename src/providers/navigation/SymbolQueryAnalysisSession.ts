@@ -50,6 +50,7 @@ WorkspaceIndexer,
 | 'ensureWorkspaceIndexed'
 | 'awaitPendingMutations'
 | 'getState'
+| 'getStatus'
 | 'getMutationEpoch'
 | 'getWorkspaceFolderUris'
 | 'getClassFolderErrorState'
@@ -300,7 +301,7 @@ export default class SymbolQueryAnalysisSession {
         }
 
         const snapshotDeps = this.createSnapshotDeps()
-        const snapshot = captureWorkspaceAnalysisSnapshot(snapshotDeps, { workspaceState: wsState, classDefFolder })
+        const snapshot = captureWorkspaceAnalysisSnapshot(snapshotDeps, { workspaceState: wsState })
         const eligible = collectEligibleWorkspaceKeys(wsState, config, {
             documentManager: this.documents, fileInfoIndex, workspaceIndexer
         })

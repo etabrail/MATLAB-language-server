@@ -351,6 +351,7 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             ensureWorkspaceIndexed: sinon.stub().resolves(wsState),
             awaitPendingMutations: sinon.stub().resolves(),
             getState: sinon.stub().returns(wsState),
+            getStatus: sinon.stub().returns(wsState),
             getMutationEpoch: sinon.stub().returns(0),
             getWorkspaceFolderUris: sinon.stub().returns(['file:///repo']),
             getClassFolderErrorState: sinon.stub().returns({ status: 'ok' }),

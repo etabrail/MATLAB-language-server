@@ -162,6 +162,11 @@ describe('NavigationSupportProvider', () => {
                 eligibleFileKeys: new Set([canonicalFileKey(URI)]),
                 failedFiles: [],
                 skippedFiles: []
+            }),
+            getStatus: sinon.stub().returns({
+                state: 'complete',
+                epoch: 1,
+                mutationEpoch: 0
             })
         } as unknown as WorkspaceIndexer
         pathSynchronizer = {
