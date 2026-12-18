@@ -53,11 +53,14 @@ function occurrenceKey (range: Range, expression: string): string {
     return `${range.start.line}:${range.start.character}:${range.end.line}:${range.end.character}:${expression}`
 }
 
+function calleeIdentity (callee: OutgoingCallee): readonly unknown[] {
+    return callee.kind === 'entity'
+        ? ['entity', callee.entityId]
+        : ['external', externalTargetKey(callee.externalTarget)]
+}
+
 function edgeIdentityKey (edge: ProvenCallEdge): string {
-    const callee = edge.kind === 'entity'
-        ? ['entity', edge.entityId]
-        : ['external', externalTargetKey(edge.externalTarget)]
-    return JSON.stringify([callee, edge.edgeKind, edge.isVirtualDispatch])
+    return JSON.stringify([calleeIdentity(edge), edge.edgeKind, edge.isVirtualDispatch])
 }
 
 function candidateIdentityKey (candidate: DefinitionCandidateV6): string {
@@ -65,7 +68,7 @@ function candidateIdentityKey (candidate: DefinitionCandidateV6): string {
         return JSON.stringify(['local', candidate.entityId])
     }
     if (candidate.kind === 'external') {
-        return JSON.stringify(['external', externalTargetKey(candidate.externalTarget)])
+        return JSON.stringify(calleeIdentity(candidate))
     }
     return JSON.stringify(['label', candidate.label])
 }
@@ -305,10 +308,7 @@ export default class OutgoingCallSites {
 
         const internCallee = (callee: OutgoingCallee): number => {
             const ids = calleeIdByKey ??= new Map<string, number>()
-            const identity = callee.kind === 'entity'
-                ? ['entity', callee.entityId]
-                : ['external', externalTargetKey(callee.externalTarget)]
-            const key = JSON.stringify(identity)
+            const key = JSON.stringify(calleeIdentity(callee))
             const existingId = ids.get(key)
             if (existingId !== undefined) {
                 return existingId
