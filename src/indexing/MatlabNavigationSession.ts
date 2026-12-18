@@ -1004,7 +1004,8 @@ export default class MatlabNavigationSession {
             if (existing != null) return existing
 
             const entity = node == null ? file : buildEntityFromFlattenedNode(canonicalUri, node)
-            const entityId = builder.addEntity(entity, entry)
+            const source = builder.pinSource(canonicalUri, entry)
+            const entityId = source != null ? builder.addEntity(entity, source) : null
             if (entityId == null) return null
             const owner: ReferenceOwner = { kind: 'entity', entityId }
             owners.set(node, owner)
@@ -1179,7 +1180,8 @@ export default class MatlabNavigationSession {
 
         if (preselectedTargetEntity != null) {
             const targetEntry = tracker.getEntry(preselectedTargetEntity.uri)
-            const id = builder.addEntity(preselectedTargetEntity, targetEntry)
+            const targetSource = builder.pinSource(preselectedTargetEntity.uri, targetEntry)
+            const id = targetSource != null ? builder.addEntity(preselectedTargetEntity, targetSource) : null
             if (id == null) {
                 throw new UnverifiedResultError(`Selected target "${preselectedTargetEntity.namePath}" lacks committed source evidence.`)
             }
@@ -1435,7 +1437,8 @@ export default class MatlabNavigationSession {
             }
         } else if (preselectedTargetEntity != null) {
             const targetEntry = tracker.getEntry(preselectedTargetEntity.uri)
-            const id = builder.addEntity(preselectedTargetEntity, targetEntry)
+            const targetSource = builder.pinSource(preselectedTargetEntity.uri, targetEntry)
+            const id = targetSource != null ? builder.addEntity(preselectedTargetEntity, targetSource) : null
             if (id == null) {
                 throw new UnverifiedResultError(`Selected target "${preselectedTargetEntity.namePath}" lacks committed source evidence.`)
             }
@@ -1449,7 +1452,8 @@ export default class MatlabNavigationSession {
                 expectedKinds: evalOutcome.target.expectedKinds
             })
             if (materializedTarget != null) {
-                const id = builder.addEntity(materializedTarget, declEntry)
+                const declSource = builder.pinSource(declUri, declEntry)
+                const id = declSource != null ? builder.addEntity(materializedTarget, declSource) : null
                 if (id == null) {
                     throw new UnverifiedResultError(`Selected target at "${declUri}" lacks committed source evidence.`)
                 }
@@ -1523,7 +1527,8 @@ export default class MatlabNavigationSession {
         const implementationIds: string[] = []
         const seenImplIds = new Set<string>()
         for (const item of matchedEntities) {
-            const id = builder.addEntity(item.entity, item.entry)
+            const source = builder.pinSource(item.uri, item.entry)
+            const id = source != null ? builder.addEntity(item.entity, source) : null
             if (id == null) {
                 failedFilesSet.add(item.uri)
                 limitations.add('unverified_implementation')

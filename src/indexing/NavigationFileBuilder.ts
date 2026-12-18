@@ -62,10 +62,10 @@ export class NavigationFileBuilder {
         return this.sortedFiles()
     }
 
-    addEntity (spec: NavigationEntitySpec, entry: Readonly<FileIndexEntry> | undefined): string | null {
+    addEntity (spec: NavigationEntitySpec, source: NavigationSourceRecord): string | null {
         const fileKey = canonicalFileKey(spec.uri)
-        const file = this.pinFileWithKey(spec.uri, fileKey, entry)
-        if (file == null) {
+        const file = this.filesByKey.get(fileKey)
+        if (file?.revision !== source) {
             return null
         }
         const key = `${spec.entityKind}|${fileKey}|${spec.range.start.line}:${spec.range.start.character}-${spec.range.end.line}:${spec.range.end.character}|${spec.selectionRange.start.line}:${spec.selectionRange.start.character}-${spec.selectionRange.end.line}:${spec.selectionRange.end.character}|${spec.namePath}|${spec.symbolKind}`

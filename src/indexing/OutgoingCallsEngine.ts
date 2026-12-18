@@ -1182,7 +1182,8 @@ export async function analyzeOutgoingCalls (
         entry: Readonly<FileIndexEntry> | undefined,
         label?: string
     ): string | null => {
-        const id = builder.addEntity(spec, entry)
+        const source = builder.pinSource(spec.uri, entry)
+        const id = source != null ? builder.addEntity(spec, source) : null
         if (id != null && !entityLabelById.has(id)) {
             entityLabelById.set(id, label ?? ('qualifiedName' in spec && spec.qualifiedName != null ? spec.qualifiedName : spec.namePath))
         }

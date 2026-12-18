@@ -581,7 +581,9 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         const builder = new NavigationFileBuilder()
 
         assert.strictEqual(builder.pinSource(wrongUri, entry), null)
-        assert.strictEqual(builder.addEntity({ ...physicalFileFor(h, sourceUri).fileEntity, uri: wrongUri }, entry), null)
+        const source = builder.pinSource(sourceUri, entry)
+        assert.ok(source != null)
+        assert.strictEqual(builder.addEntity({ ...physicalFileFor(h, sourceUri).fileEntity, uri: wrongUri }, source), null)
         assert.strictEqual(addDeclarationEntities(builder, [Location.create(wrongUri, Range.create(0, 9, 0, 13))], newTracker(h)), null)
         assert.deepStrictEqual(builder.getMissingSourceUris(), [wrongUri])
         assert.deepStrictEqual(builder.buildFiles(), [])
@@ -614,7 +616,9 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
 
         if (process.platform !== 'win32') {
             const builder = new NavigationFileBuilder()
-            assert.strictEqual(builder.addEntity({ ...physicalFileFor(h, uri).fileEntity, uri: alias }, h.fileInfoIndex.getEntry(uri)), null)
+            const source = builder.pinSource(uri, h.fileInfoIndex.getEntry(uri))
+            assert.ok(source != null)
+            assert.strictEqual(builder.addEntity({ ...physicalFileFor(h, uri).fileEntity, uri: alias }, source), null)
             return
         }
 
@@ -644,7 +648,9 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         const first = sourceFor(h, uri)
         const builder = new NavigationFileBuilder()
 
-        const id = builder.addEntity(physicalFileFor(h, uri).fileEntity, h.fileInfoIndex.getEntry(uri))
+        const source = builder.pinSource(uri, h.fileInfoIndex.getEntry(uri))
+        assert.ok(source != null)
+        const id = builder.addEntity(physicalFileFor(h, uri).fileEntity, source)
         assert.ok(id != null)
         assert.deepStrictEqual(builder.pinSource(alias, h.fileInfoIndex.getEntry(alias)), first)
         assert.deepStrictEqual(builder.getPinnedFiles().map(file => file.revision), [first])
@@ -661,7 +667,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         assert.strictEqual(builder.buildFiles().length, 1)
 
         h.seedOpen(uri, text, 1)
-        assert.strictEqual(builder.addEntity(physicalFileFor(h, uri).fileEntity, h.fileInfoIndex.getEntry(uri)), null)
+        assert.strictEqual(builder.pinSource(uri, h.fileInfoIndex.getEntry(uri)), null)
         assert.strictEqual(builder.pinSource(alias, h.fileInfoIndex.getEntry(alias)), null)
         assert.deepStrictEqual(builder.getMissingSourceUris(), [uri])
         assert.deepStrictEqual(builder.getPinnedFiles().map(file => file.revision), [first])

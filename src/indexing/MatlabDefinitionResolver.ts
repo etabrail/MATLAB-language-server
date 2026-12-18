@@ -1,7 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import { ErrorCodes, Location, Position, Range, ResponseError, SymbolKind } from 'vscode-languageserver'
-import { buildCommittedSource } from './CommittedSource'
 import {
     FileIndexEntry,
     MatlabCodeInfo,
@@ -279,9 +278,10 @@ function materializeEntityForResolvedLocation (
     location: Location,
     entry: Readonly<FileIndexEntry>,
     trackedView: TrackedFileInfoView,
-    branchRank: number
+    branchRank: number,
+    builder: NavigationFileBuilder
 ): MaterializedNavigationEntitySpec | null {
-    const source = buildCommittedSource(entry, canonicalFileKey(location.uri))
+    const source = builder.pinSource(location.uri, entry)
     if (source == null) return null
     const canonicalUri = source.uri
     const file = trackedView.getPhysicalFile(canonicalUri)
@@ -463,11 +463,12 @@ export function addDeclarationEntities (
         const uri = toCanonicalFileUri(location.uri)
         const entry = trackedView.getEntry(uri)
         const spec = entry != null
-            ? materializeEntityForResolvedLocation(location, entry, trackedView, options.branchRanks?.[index] ?? 0)
+            ? materializeEntityForResolvedLocation(location, entry, trackedView, options.branchRanks?.[index] ?? 0, builder)
             : null
-        const source = builder.pinSource(uri, spec != null ? entry : undefined)
-        if (spec != null && source != null) {
-            specs.push({ ...spec, source })
+        if (spec != null) {
+            specs.push(spec)
+        } else {
+            builder.pinSource(uri, undefined)
         }
     }
     if (builder.hasMissingSources()) {
@@ -478,7 +479,7 @@ export function addDeclarationEntities (
     const selected = options.primaryOnly === true ? ordered.slice(0, 1) : ordered
     const ids: string[] = []
     for (const spec of selected) {
-        const id = builder.addEntity(spec.entity, trackedView.getEntry(spec.source.uri))
+        const id = builder.addEntity(spec.entity, spec.source)
         if (id == null) return null
         ids.push(id)
     }
