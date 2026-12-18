@@ -766,5 +766,8 @@ The gate requires every case in Serena's `test/solidlsp/matlab/paired_cases.txt`
 | 345-347 | A throwing first `case` expression makes the following caller reader unreachable. |
 | 348-350 | A throwing dynamic assignment key makes the following caller reader unreachable. |
 | 351-353 | A throwing key during persistent initialization reports `mutated_persistent_storage`, excludes the later write and preserves count-only coverage. |
+| 354-380 | Logical name binding (`paramF`), short-circuit conditional `&`/`|` (`ifAnd`, `throwOr`, `guardAnd`, `skip-body`, `skipBodyTrue`), grouped logical expressions (`nest`, `failAnd`) and helper throw summaries (`callNested`) propagate through field, sampled and counts responses. |
+| 381-404 | `while` condition re-evaluation (`back-new`, `cont-head`, `mixed-head`, `unchanged`, `break-new`) with separate usage and shape expectations and guaranteed-nonempty `for`-loop entry (`forUsed`, `forWriteUsed`, `retFirst`) preserve exact counts, samples and consumption across all three modes. |
+| 405-407 | Same-line field reads (`double`) preserve distinct UTF-16 start columns `(2, 6)` and `(2, 12)` in detailed usages, compact usages and sampled shapes while keeping counts mode free of samples. |
 
 Release or roll back the two builds together.
