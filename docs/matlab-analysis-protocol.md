@@ -422,6 +422,8 @@ For owner attribution, prepare one physical symbol tree per file with retained s
 
 Serena checks all revisions and owner links before workspace filtering. A rejected target stops the request. Dropped sites retain individual diagnostic entries. Kind filters affect confirmed references only. When preparing snippets, Serena verifies each retained snapshot once per request. It extracts all windows for that snapshot from the same verified text and returns them in reference order. A change before verification raises `StaleSymbolSourceError`. A later change cannot replace text in the result. Each new request verifies its snapshots again.
 
+For diagnostics with reference checking, Serena selects the target and distinct admitted owners before any pull. It retrieves one full standard `textDocument/diagnostic` report per language-server instance and admitted source revision, verifies that revision before and after the pull, and applies the ordinary owner-line and severity filters independently. The target remains first and owners retain first-use order. A diagnostic can appear under overlapping file and section owners. Reports are local to one operation: retries and later operations retrieve current reports again. Incomplete reference coverage stops the operation before any diagnostic pull. Case 285 pairs named and position selection with two function owners, a script file and its section, and a changed report in a later operation.
+
 ### `matlab/resolveImplementations`
 
 Implementation lookup requires workspace indexing. Standard `textDocument/implementation` is independent of this method.
@@ -737,5 +739,6 @@ The gate requires every case in Serena's `test/solidlsp/matlab/paired_cases.txt`
 | 282 | Conflict-free rename with mixed exact/wildcard-free caller plans edits and the `+package/freshFn.m` move |
 | 283 | Mixed imports in one function and a wildcard import in another report `step2_import_hijack` at `4:4` then `step5_wildcard_reverse_capture` at `8:4` |
 | 284 | Two calls share one wildcard-import ambiguity row beside one resolved call and one missing call; Serena reports three unresolved sites and two hidden drops without exposing `pkgB` |
+| 285 | Named and position diagnostics share one report per source revision across five owners, repeat three pulls per operation, and observe a changed report |
 
 Release or roll back the two builds together.

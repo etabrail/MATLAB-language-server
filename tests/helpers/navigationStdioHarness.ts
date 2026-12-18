@@ -16,6 +16,7 @@
 import * as fs from 'fs'
 import {
     createConnection,
+    Diagnostic,
     InitializeParams,
     InitializeResult,
     ProposedFeatures,
@@ -76,6 +77,9 @@ export interface NavigationStdioFileSpec {
     readonly markFailed?: string
     readonly markSkipped?: string
     readonly includeInEligible?: boolean
+    readonly diagnostics?: readonly Diagnostic[]
+    /** Reports returned on successive pulls of this URI; the last report repeats. */
+    readonly diagnosticReports?: readonly (readonly Diagnostic[])[]
 }
 
 export type NavigationMutationTrigger = 'ensurePathReady' | 'resolvePath' | 'indexFile' | 'getMetadata' | 'planMutation' | 'validatePlanFreshness'
@@ -214,6 +218,7 @@ export interface NavigationStdioStats {
     mutationsApplied: string[]
     outcomes: NavigationStdioOutcomeRecord[]
     outgoingResults: unknown[]
+    diagnosticPullUris: string[]
 }
 
 export interface NavigationStdioHarnessOptions {
@@ -255,7 +260,8 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         lazyIndexedUris: [],
         mutationsApplied: [],
         outcomes: [],
-        outgoingResults: []
+        outgoingResults: [],
+        diagnosticPullUris: []
     }
 
     const writeStats = (): void => {
@@ -830,6 +836,23 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
 
     connection.onInitialized(() => {
         connection.console.log('MVM attach success (synthetic navigation stdio harness peer)')
+    })
+
+    const diagnosticPullCounts = new Map<string, number>()
+    connection.onRequest('textDocument/diagnostic', (params: { textDocument: { uri: string } }) => {
+        const method = 'textDocument/diagnostic'
+        const canonicalUri = toCanonicalFileUri(params.textDocument.uri)
+        const key = canonicalFileKey(canonicalUri)
+        const pullIndex = diagnosticPullCounts.get(key) ?? 0
+        diagnosticPullCounts.set(key, pullIndex + 1)
+        stats.rpcCounts[method] = (stats.rpcCounts[method] ?? 0) + 1
+        stats.diagnosticPullUris.push(canonicalUri)
+
+        const spec = fileSpecsByKey.get(key)
+        const reports = spec?.diagnosticReports
+        const items = reports?.[Math.min(pullIndex, reports.length - 1)] ?? spec?.diagnostics ?? []
+        writeStats()
+        return { kind: 'full', items }
     })
 
     connection.onHover(params => {

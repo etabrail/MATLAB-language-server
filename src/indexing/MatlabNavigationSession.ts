@@ -1249,7 +1249,7 @@ export default class MatlabNavigationSession {
         }>()
         for (const occurrence of retainedOccurrences) {
             const { uri, range } = occurrence.location
-            const key = canonicalFileKey(uri)
+            const key = occurrence.fileKey
             let group = groups.get(key)
             if (group == null) {
                 const entry = tracker.getEntry(uri)

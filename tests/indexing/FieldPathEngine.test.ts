@@ -2602,4 +2602,37 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         assert.ok(rM12Shape.outcome === 'unsupported')
         assert.ok(rM12Shape.reason.includes('excluded'))
     })
+
+    it('selects output, dotted, usage, empty, and repeated loop cursors by request position', async () => {
+        const source = [
+            'function cfg = build()',
+            'cfg = struct();',
+            'for key = ["alpha", "beta"]',
+            '    cfg.(key) = 1;',
+            '    value = cfg.alpha;',
+            'end',
+            'cfg.radio.gain = 2;',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/build.m', source)
+
+        const outputShape = await ws.queryShape(uri, findPos(source, 'cfg', 0))
+        assert.deepStrictEqual(Object.keys(outputShape.fields).sort(), ['alpha', 'beta', 'radio'])
+
+        const dottedShape = await ws.queryShape(uri, findPos(source, 'radio', 0))
+        assert.deepStrictEqual(dottedShape.query.segments, ['radio'])
+        assert.ok(dottedShape.fields.gain)
+
+        const usage = await ws.query(uri, findPos(source, 'alpha', 1))
+        assert.deepStrictEqual(usage.query.segments, ['alpha'])
+        assert.ok(usage.readers.some(site => site.range.start.line === 4))
+
+        const outside = await ws.tryQuery(uri, Position.create(0, 0))
+        assert.ok(outside.outcome === 'unsupported')
+
+        const loopShape = await ws.queryShape(uri, findPos(source, 'cfg', 3))
+        assert.deepStrictEqual(loopShape.coverageCauses, [])
+        assert.deepStrictEqual(Object.keys(loopShape.fields).sort(), ['alpha', 'beta'])
+    })
 })

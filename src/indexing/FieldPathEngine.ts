@@ -1707,26 +1707,32 @@ export interface DescribeStructShapeOptions extends FindFieldPathUsagesOptions {
     readonly siteMode: StructShapeSiteMode
 }
 
-interface WorkspaceFieldGraphBuildResult {
+type RecordedFieldCursor = RecordedCursorSite | RecordedStructCursorSite
+
+interface WorkspaceFieldGraphBuildResult<C extends RecordedFieldCursor> {
     readonly sourcesByUri: ReadonlyMap<string, SymbolSourceRecord>
     readonly targetIR: FileFieldPathIR
     readonly graph: VersionGraph
     readonly recordedAccesses: readonly RecordedAccess[]
-    readonly recordedCursors: readonly RecordedCursorSite[]
-    readonly recordedStructCursors: readonly RecordedStructCursorSite[]
+    readonly matchingCursors: C[]
     readonly unlinkedAccesses: readonly UnlinkedAccessRecord[]
     readonly workspaceCandidates: FieldCandidates
     readonly unspecializedLocalHelperScopes: ReadonlySet<string>
 }
 
-type FieldGraphOutcome = Pick<FindFieldPathUsagesOptions, 'failedFiles' | 'skippedFiles'> & (
-    | { readonly ok: true, readonly data: WorkspaceFieldGraphBuildResult }
+type FieldGraphOutcome<C extends RecordedFieldCursor> = Pick<FindFieldPathUsagesOptions, 'failedFiles' | 'skippedFiles'> & (
+    | { readonly ok: true, readonly data: WorkspaceFieldGraphBuildResult<C> }
     | { readonly ok: false, readonly reason: string }
 )
 
+interface FieldCursorRequest {
+    readonly kind: 'usage' | 'shape'
+    readonly position: Position
+}
+
 /** Preserve the committed revisions of this attempt until its selected sites can be encoded. */
 function fieldAnalysis<D> (
-    workspace: Extract<FieldGraphOutcome, { ok: true }>,
+    workspace: Extract<FieldGraphOutcome<RecordedFieldCursor>, { ok: true }>,
     selected: RecordedCursorSite | RecordedStructCursorSite,
     origins: ReadonlySet<string>,
     candidates: FieldCandidates,
@@ -1829,7 +1835,18 @@ async function checkNonStructClassReceiver (
     return null
 }
 
-async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): Promise<FieldGraphOutcome> {
+async function buildWorkspaceFieldGraph (
+    options: FindFieldPathUsagesOptions,
+    cursorRequest: FieldCursorRequest & { readonly kind: 'usage' }
+): Promise<FieldGraphOutcome<RecordedCursorSite>>
+async function buildWorkspaceFieldGraph (
+    options: FindFieldPathUsagesOptions,
+    cursorRequest: FieldCursorRequest & { readonly kind: 'shape' }
+): Promise<FieldGraphOutcome<RecordedStructCursorSite>>
+async function buildWorkspaceFieldGraph (
+    options: FindFieldPathUsagesOptions,
+    cursorRequest: FieldCursorRequest
+): Promise<FieldGraphOutcome<RecordedFieldCursor>> {
     const { targetUri, eligibleKeys, deps } = options
     const canonicalTargetUri = toCanonicalFileUri(targetUri)
     const targetKey = canonicalFileKey(canonicalTargetUri)
@@ -2308,8 +2325,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
     let summaries = new Map<string, ScopeSummary>()
     let prevCallEdgeSigs = new Set<string>()
     let recordedAccesses: RecordedAccess[] = []
-    let recordedCursors: RecordedCursorSite[] = []
-    let recordedStructCursors: RecordedStructCursorSite[] = []
+    let matchingCursors: RecordedFieldCursor[] = []
     let unlinkedAccesses: UnlinkedAccessRecord[] = []
     const scopeCallerEvalTainted = new Set<string>()
     const scopeBaseEvalTainted = new Set<string>()
@@ -2430,8 +2446,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
         const nextSummaries = new Map<string, ScopeSummary>()
         const iterCallEdgeSigs = new Set<string>()
         const iterAccesses: RecordedAccess[] = []
-        const iterCursors: RecordedCursorSite[] = []
-        const iterStructCursors: RecordedStructCursorSite[] = []
+        const iterCursors: RecordedFieldCursor[] = []
         const iterUnlinked: UnlinkedAccessRecord[] = []
         const iterPendingMerges: PendingStructMerge[] = []
         const iterPendingMergesById = new Map<VersionId, PendingStructMerge>()
@@ -2484,9 +2499,13 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
             let callerEvalMutated = sc.hasCallerWorkspaceMutation
             let baseEvalMutated = sc.hasBaseWorkspaceMutation
 
+            const shouldRecordUsageCursor = (range: Range): boolean =>
+                recordTarget && cursorRequest.kind === 'usage' && isPositionWithinRange(cursorRequest.position, range)
+            const shouldRecordStructCursor = (range: Range): boolean =>
+                recordTarget && cursorRequest.kind === 'shape' && helperContext == null && isPositionWithinRange(cursorRequest.position, range)
             const recordStructCursorIfTargetFile = (site: RecordedStructCursorSite): void => {
-                if (recordTarget && helperContext == null) {
-                    iterStructCursors.push(site)
+                if (shouldRecordStructCursor(site.range)) {
+                    iterCursors.push(site)
                 }
             }
 
@@ -2521,15 +2540,17 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                 }
                 const paramRange = sc.inputParamRanges[k]
                 if (paramRange != null) {
-                    recordStructCursorIfTargetFile({
-                        range: paramRange,
-                        rootVarName: pName,
-                        prefixPath: [],
-                        enclosingScope: sc.qualifiedName,
-                        scopeKey: sc.scopeKey,
-                        cursorKind: 'param',
-                        versions: env.get(pName) ?? new Set()
-                    })
+                    if (shouldRecordStructCursor(paramRange)) {
+                        recordStructCursorIfTargetFile({
+                            range: paramRange,
+                            rootVarName: pName,
+                            prefixPath: [],
+                            enclosingScope: sc.qualifiedName,
+                            scopeKey: sc.scopeKey,
+                            cursorKind: 'param',
+                            versions: env.get(pName) ?? new Set()
+                        })
+                    }
                 }
             }
             if (sc.isConstructor && sc.outputParams.length > 0 && sc.outputParams[0] != null) {
@@ -2681,7 +2702,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
             }
 
             const recordSiteIfTargetFile = (site: RecordedCursorSite): void => {
-                if (recordTarget) {
+                if (shouldRecordUsageCursor(site.range)) {
                     iterCursors.push(site)
                 }
             }
@@ -2818,50 +2839,60 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             sc.globalVars.has(expr.name) ||
                             sc.persistentVars.has(expr.name)
                         ) {
-                            recordStructCursorIfTargetFile({
-                                range: expr.range,
-                                rootVarName: expr.name,
-                                prefixPath: [],
-                                enclosingScope: sc.qualifiedName,
-                                scopeKey: sc.scopeKey,
-                                cursorKind: 'var_read',
-                                versions: varVs
-                            })
+                            if (shouldRecordStructCursor(expr.range)) {
+                                recordStructCursorIfTargetFile({
+                                    range: expr.range,
+                                    rootVarName: expr.name,
+                                    prefixPath: [],
+                                    enclosingScope: sc.qualifiedName,
+                                    scopeKey: sc.scopeKey,
+                                    cursorKind: 'var_read',
+                                    versions: varVs
+                                })
+                            }
                         }
                         return varVs
                     }
                     case 'dotted_access': {
                         const rootVs = getVar(expr.rootName, expr.componentRanges[0])
-                        recordStructCursorIfTargetFile({
-                            range: expr.componentRanges[0],
-                            rootVarName: expr.rootName,
-                            prefixPath: [],
-                            enclosingScope: sc.qualifiedName,
-                            scopeKey: sc.scopeKey,
-                            cursorKind: 'dotted_root',
-                            versions: rootVs
-                        })
+                        if (shouldRecordStructCursor(expr.componentRanges[0])) {
+                            recordStructCursorIfTargetFile({
+                                range: expr.componentRanges[0],
+                                rootVarName: expr.rootName,
+                                prefixPath: [],
+                                enclosingScope: sc.qualifiedName,
+                                scopeKey: sc.scopeKey,
+                                cursorKind: 'dotted_root',
+                                versions: rootVs
+                            })
+                        }
                         // Record cursor site for each field segment in the dotted chain!
                         for (let i = 0; i < expr.path.length; i++) {
+                            const componentRange = expr.componentRanges[i + 1]
+                            if (!shouldRecordUsageCursor(componentRange) && !shouldRecordStructCursor(componentRange)) continue
                             const prefixPath = expr.path.slice(0, i + 1)
-                            recordSiteIfTargetFile({
-                                range: expr.componentRanges[i + 1],
-                                rootVarName: expr.rootName,
-                                path: prefixPath,
-                                enclosingScope: sc.qualifiedName,
-                                scopeKey: sc.scopeKey,
-                                cursorKind: 'read',
-                                versions: rootVs
-                            })
-                            recordStructCursorIfTargetFile({
-                                range: expr.componentRanges[i + 1],
-                                rootVarName: expr.rootName,
-                                prefixPath,
-                                enclosingScope: sc.qualifiedName,
-                                scopeKey: sc.scopeKey,
-                                cursorKind: 'dotted_segment',
-                                versions: rootVs
-                            })
+                            if (shouldRecordUsageCursor(componentRange)) {
+                                recordSiteIfTargetFile({
+                                    range: componentRange,
+                                    rootVarName: expr.rootName,
+                                    path: prefixPath,
+                                    enclosingScope: sc.qualifiedName,
+                                    scopeKey: sc.scopeKey,
+                                    cursorKind: 'read',
+                                    versions: rootVs
+                                })
+                            }
+                            if (shouldRecordStructCursor(componentRange)) {
+                                recordStructCursorIfTargetFile({
+                                    range: componentRange,
+                                    rootVarName: expr.rootName,
+                                    prefixPath,
+                                    enclosingScope: sc.qualifiedName,
+                                    scopeKey: sc.scopeKey,
+                                    cursorKind: 'dotted_segment',
+                                    versions: rootVs
+                                })
+                            }
                         }
                         if (!suppressBaseRead) {
                             emitRead(
@@ -2886,15 +2917,17 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             }
                             const receiver = fieldReceiver(expr.base)
                             if (helperContext == null) {
-                                recordSiteIfTargetFile({
-                                    range: subst.range,
-                                    ...receiver,
-                                    path: [subst.key],
-                                    enclosingScope: sc.qualifiedName,
-                                    scopeKey: sc.scopeKey,
-                                    cursorKind: 'helper_key',
-                                    versions: baseVs
-                                })
+                                if (shouldRecordUsageCursor(subst.range)) {
+                                    recordSiteIfTargetFile({
+                                        range: subst.range,
+                                        ...receiver,
+                                        path: [subst.key],
+                                        enclosingScope: sc.qualifiedName,
+                                        scopeKey: sc.scopeKey,
+                                        cursorKind: 'helper_key',
+                                        versions: baseVs
+                                    })
+                                }
                             }
                             emitRead(baseVs, [subst.key], receiver.rootVarName, subst.range, expr.rawText, 'helper_read', conditional)
                             return iterGraph.projectVersions(baseVs, [subst.key], sc.uri, expr.range)
@@ -2904,16 +2937,18 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             return new Set()
                         }
                         evalExpr(expr.keyExpr, conditional, curEnv)
-                        recordSiteIfTargetFile({
-                            range: expr.keyRange,
-                            rootVarName: expr.base.kind === 'var' ? expr.base.name : '<expr>',
-                            path: [],
-                            enclosingScope: sc.qualifiedName,
-                            scopeKey: sc.scopeKey,
-                            cursorKind: 'unsupported',
-                            versions: baseVs,
-                            unsupportedReason: `Dynamic field selector "${expr.rawText}" cannot be statically targeted.`
-                        })
+                        if (shouldRecordUsageCursor(expr.keyRange)) {
+                            recordSiteIfTargetFile({
+                                range: expr.keyRange,
+                                rootVarName: expr.base.kind === 'var' ? expr.base.name : '<expr>',
+                                path: [],
+                                enclosingScope: sc.qualifiedName,
+                                scopeKey: sc.scopeKey,
+                                cursorKind: 'unsupported',
+                                versions: baseVs,
+                                unsupportedReason: `Dynamic field selector "${expr.rawText}" cannot be statically targeted.`
+                            })
+                        }
                         const reason = `Dynamic field read "${expr.rawText}".`
                         iterGraph.addTaint(baseVs, {
                             uri: sc.uri,
@@ -2958,16 +2993,18 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                         for (const seg of expr.trailingSegments) {
                             if (seg.kind === 'static') {
                                 staticTrail.push(seg.name)
-                                recordSiteIfTargetFile({
-                                    range: seg.range,
-                                    rootVarName: expr.base.kind === 'var' ? expr.base.name : '<expr>',
-                                    path: staticTrail,
-                                    enclosingScope: sc.qualifiedName,
-                                    scopeKey: sc.scopeKey,
-                                    cursorKind: 'unsupported',
-                                    versions: baseVs,
-                                    unsupportedReason: `Non-scalar indexed field access "${expr.rawText}" is not supported as a static target.`
-                                })
+                                if (shouldRecordUsageCursor(seg.range)) {
+                                    recordSiteIfTargetFile({
+                                        range: seg.range,
+                                        rootVarName: expr.base.kind === 'var' ? expr.base.name : '<expr>',
+                                        path: staticTrail,
+                                        enclosingScope: sc.qualifiedName,
+                                        scopeKey: sc.scopeKey,
+                                        cursorKind: 'unsupported',
+                                        versions: baseVs,
+                                        unsupportedReason: `Non-scalar indexed field access "${expr.rawText}" is not supported as a static target.`
+                                    })
+                                }
                             } else if (seg.kind === 'dynamic') {
                                 hasDynamic = true
                                 evalExpr(seg.keyExpr, conditional, curEnv)
@@ -3068,15 +3105,17 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             if (!isValidMatlabFieldName(entry.key)) {
                                 continue
                             }
-                            recordSiteIfTargetFile({
-                                range: entry.keyRange,
-                                rootVarName: '<struct>',
-                                path: [entry.key],
-                                enclosingScope: sc.qualifiedName,
-                                scopeKey: sc.scopeKey,
-                                cursorKind: 'struct_key',
-                                versions: new Set([slId])
-                            })
+                            if (shouldRecordUsageCursor(entry.keyRange)) {
+                                recordSiteIfTargetFile({
+                                    range: entry.keyRange,
+                                    rootVarName: '<struct>',
+                                    path: [entry.key],
+                                    enclosingScope: sc.qualifiedName,
+                                    scopeKey: sc.scopeKey,
+                                    cursorKind: 'struct_key',
+                                    versions: new Set([slId])
+                                })
+                            }
                         }
 
                         if (expr.shape !== 'scalar') {
@@ -3113,15 +3152,17 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                 if (!isValidMatlabFieldName(lk.key)) {
                                     continue
                                 }
-                                recordSiteIfTargetFile({
-                                    range: lk.range,
-                                    ...receiver,
-                                    path: [lk.key],
-                                    enclosingScope: sc.qualifiedName,
-                                    scopeKey: sc.scopeKey,
-                                    cursorKind: 'isfield_key',
-                                    versions: baseVs
-                                })
+                                if (shouldRecordUsageCursor(lk.range)) {
+                                    recordSiteIfTargetFile({
+                                        range: lk.range,
+                                        ...receiver,
+                                        path: [lk.key],
+                                        enclosingScope: sc.qualifiedName,
+                                        scopeKey: sc.scopeKey,
+                                        cursorKind: 'isfield_key',
+                                        versions: baseVs
+                                    })
+                                }
                                 const accessIdx = iterAccesses.length
                                 emitExistenceCheck(baseVs, [lk.key], receiver.rootVarName, lk.range, expr.rawText, conditional)
                                 if (isEnforcedNode && isRecordable && activeEnforcedIndices != null && iterAccesses.length > accessIdx) {
@@ -3133,15 +3174,17 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             if (subst != null) {
                                 if (isValidMatlabFieldName(subst.key)) {
                                     if (helperContext == null) {
-                                        recordSiteIfTargetFile({
-                                            range: subst.range,
-                                            ...receiver,
-                                            path: [subst.key],
-                                            enclosingScope: sc.qualifiedName,
-                                            scopeKey: sc.scopeKey,
-                                            cursorKind: 'helper_key',
-                                            versions: baseVs
-                                        })
+                                        if (shouldRecordUsageCursor(subst.range)) {
+                                            recordSiteIfTargetFile({
+                                                range: subst.range,
+                                                ...receiver,
+                                                path: [subst.key],
+                                                enclosingScope: sc.qualifiedName,
+                                                scopeKey: sc.scopeKey,
+                                                cursorKind: 'helper_key',
+                                                versions: baseVs
+                                            })
+                                        }
                                     }
                                     const accessIdx = iterAccesses.length
                                     emitExistenceCheck(baseVs, [subst.key], receiver.rootVarName, subst.range, expr.rawText, conditional)
@@ -3226,15 +3269,17 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                     continue
                                 }
                                 // Cursor on rmfield key selects pre-kill `(prev, [key])`!
-                                recordSiteIfTargetFile({
-                                    range: lk.range,
-                                    ...receiver,
-                                    path: [lk.key],
-                                    enclosingScope: sc.qualifiedName,
-                                    scopeKey: sc.scopeKey,
-                                    cursorKind: 'rmfield_key',
-                                    versions: curVs
-                                })
+                                if (shouldRecordUsageCursor(lk.range)) {
+                                    recordSiteIfTargetFile({
+                                        range: lk.range,
+                                        ...receiver,
+                                        path: [lk.key],
+                                        enclosingScope: sc.qualifiedName,
+                                        scopeKey: sc.scopeKey,
+                                        cursorKind: 'rmfield_key',
+                                        versions: curVs
+                                    })
+                                }
                                 const killReason = `Field "${lk.key}" removed by ${expr.rawText}.`
                                 const killId = iterGraph.addNode({
                                     kind: 'kill',
@@ -3268,15 +3313,17 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                 return baseVs
                             }
                             if (helperContext == null) {
-                                recordSiteIfTargetFile({
-                                    range: subst.range,
-                                    ...receiver,
-                                    path: [subst.key],
-                                    enclosingScope: sc.qualifiedName,
-                                    scopeKey: sc.scopeKey,
-                                    cursorKind: 'helper_key',
-                                    versions: baseVs
-                                })
+                                if (shouldRecordUsageCursor(subst.range)) {
+                                    recordSiteIfTargetFile({
+                                        range: subst.range,
+                                        ...receiver,
+                                        path: [subst.key],
+                                        enclosingScope: sc.qualifiedName,
+                                        scopeKey: sc.scopeKey,
+                                        cursorKind: 'helper_key',
+                                        versions: baseVs
+                                    })
+                                }
                             }
                             const killReason = `Field "${subst.key}" removed via helper ${expr.rawText}.`
                             const killId = iterGraph.addNode({
@@ -3399,15 +3446,17 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             })
                             if (!viaSubst || helperContext == null) {
                                 for (let i = 0; i < resolvedLiteralPath.length; i++) {
-                                    recordSiteIfTargetFile({
-                                        range: resolvedLiteralPath[i].range,
-                                        ...fieldReceiver(expr.base),
-                                        path: path.slice(0, i + 1),
-                                        enclosingScope: sc.qualifiedName,
-                                        scopeKey: sc.scopeKey,
-                                        cursorKind: viaSubst ? 'helper_key' : 'write',
-                                        versions: new Set([wrId])
-                                    })
+                                    if (shouldRecordUsageCursor(resolvedLiteralPath[i].range)) {
+                                        recordSiteIfTargetFile({
+                                            range: resolvedLiteralPath[i].range,
+                                            ...fieldReceiver(expr.base),
+                                            path: path.slice(0, i + 1),
+                                            enclosingScope: sc.qualifiedName,
+                                            scopeKey: sc.scopeKey,
+                                            cursorKind: viaSubst ? 'helper_key' : 'write',
+                                            versions: new Set([wrId])
+                                        })
+                                    }
                                 }
                             }
                             if (isRecordable) {
@@ -3508,15 +3557,17 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             const lastKey = resolvedLiteralPath[resolvedLiteralPath.length - 1]
                             if (!viaSubst || helperContext == null) {
                                 for (let i = 0; i < resolvedLiteralPath.length; i++) {
-                                    recordSiteIfTargetFile({
-                                        range: resolvedLiteralPath[i].range,
-                                        ...receiver,
-                                        path: path.slice(0, i + 1),
-                                        enclosingScope: sc.qualifiedName,
-                                        scopeKey: sc.scopeKey,
-                                        cursorKind: viaSubst ? 'helper_key' : 'read',
-                                        versions: baseVs
-                                    })
+                                    if (shouldRecordUsageCursor(resolvedLiteralPath[i].range)) {
+                                        recordSiteIfTargetFile({
+                                            range: resolvedLiteralPath[i].range,
+                                            ...receiver,
+                                            path: path.slice(0, i + 1),
+                                            enclosingScope: sc.qualifiedName,
+                                            scopeKey: sc.scopeKey,
+                                            cursorKind: viaSubst ? 'helper_key' : 'read',
+                                            versions: baseVs
+                                        })
+                                    }
                                 }
                             }
                             emitRead(baseVs, path, receiver.rootVarName, lastKey.range, expr.rawText, viaSubst ? 'helper_read' : 'getfield_literal', conditional)
@@ -3964,29 +4015,33 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                 // Bind cursor strictly to the uniquely proven struct parameter + prefix; never guess arg 0!
                                 const targetSpec = callee.keyTargetSpecByKeyParam.get(kIdx)
                                 if (targetSpec == null || targetSpec === 'ambiguous') {
-                                    recordSiteIfTargetFile({
-                                        range: kArgExpr.innerRange ?? kArgExpr.range,
-                                        rootVarName: '<expr>',
-                                        path: [kArgExpr.stringValue],
-                                        enclosingScope: sc.qualifiedName,
-                                        scopeKey: sc.scopeKey,
-                                        cursorKind: 'unsupported',
-                                        versions: new Set(),
-                                        unsupportedReason: `Helper key parameter in "${callee.qualifiedName}" targets multiple or non-parameter structs and cannot be uniquely bound at the call site.`
-                                    })
+                                    if (shouldRecordUsageCursor(kArgExpr.innerRange ?? kArgExpr.range)) {
+                                        recordSiteIfTargetFile({
+                                            range: kArgExpr.innerRange ?? kArgExpr.range,
+                                            rootVarName: '<expr>',
+                                            path: [kArgExpr.stringValue],
+                                            enclosingScope: sc.qualifiedName,
+                                            scopeKey: sc.scopeKey,
+                                            cursorKind: 'unsupported',
+                                            versions: new Set(),
+                                            unsupportedReason: `Helper key parameter in "${callee.qualifiedName}" targets multiple or non-parameter structs and cannot be uniquely bound at the call site.`
+                                        })
+                                    }
                                     continue
                                 }
                                 const structArgIdx = targetSpec.paramIndex
                                 const targetStructVs = argVersions[structArgIdx] ?? new Set<VersionId>()
-                                recordSiteIfTargetFile({
-                                    range: kArgExpr.innerRange ?? kArgExpr.range,
-                                    ...fieldReceiver(callExpr.args[structArgIdx]),
-                                    path: [...targetSpec.prefix, kArgExpr.stringValue],
-                                    enclosingScope: sc.qualifiedName,
-                                    scopeKey: sc.scopeKey,
-                                    cursorKind: 'helper_key',
-                                    versions: targetStructVs
-                                })
+                                if (shouldRecordUsageCursor(kArgExpr.innerRange ?? kArgExpr.range)) {
+                                    recordSiteIfTargetFile({
+                                        range: kArgExpr.innerRange ?? kArgExpr.range,
+                                        ...fieldReceiver(callExpr.args[structArgIdx]),
+                                        path: [...targetSpec.prefix, kArgExpr.stringValue],
+                                        enclosingScope: sc.qualifiedName,
+                                        scopeKey: sc.scopeKey,
+                                        cursorKind: 'helper_key',
+                                        versions: targetStructVs
+                                    })
+                                }
                             }
                         }
                         for (const klIdx of callee.keyListParamIndices) {
@@ -3998,29 +4053,33 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             const targetSpec = callee.keyListTargetSpecByParam.get(klIdx)
                             for (const item of items) {
                                 if (targetSpec == null || targetSpec === 'ambiguous') {
-                                    recordSiteIfTargetFile({
-                                        range: item.range,
-                                        rootVarName: '<expr>',
-                                        path: [item.key],
-                                        enclosingScope: sc.qualifiedName,
-                                        scopeKey: sc.scopeKey,
-                                        cursorKind: 'unsupported',
-                                        versions: new Set(),
-                                        unsupportedReason: `Helper key-list parameter in "${callee.qualifiedName}" targets multiple or non-parameter structs and cannot be uniquely bound at the call site.`
-                                    })
+                                    if (shouldRecordUsageCursor(item.range)) {
+                                        recordSiteIfTargetFile({
+                                            range: item.range,
+                                            rootVarName: '<expr>',
+                                            path: [item.key],
+                                            enclosingScope: sc.qualifiedName,
+                                            scopeKey: sc.scopeKey,
+                                            cursorKind: 'unsupported',
+                                            versions: new Set(),
+                                            unsupportedReason: `Helper key-list parameter in "${callee.qualifiedName}" targets multiple or non-parameter structs and cannot be uniquely bound at the call site.`
+                                        })
+                                    }
                                     continue
                                 }
                                 const structArgIdx = targetSpec.paramIndex
                                 const targetStructVs = argVersions[structArgIdx] ?? new Set<VersionId>()
-                                recordSiteIfTargetFile({
-                                    range: item.range,
-                                    ...fieldReceiver(callExpr.args[structArgIdx]),
-                                    path: [...targetSpec.prefix, item.key],
-                                    enclosingScope: sc.qualifiedName,
-                                    scopeKey: sc.scopeKey,
-                                    cursorKind: 'helper_key',
-                                    versions: targetStructVs
-                                })
+                                if (shouldRecordUsageCursor(item.range)) {
+                                    recordSiteIfTargetFile({
+                                        range: item.range,
+                                        ...fieldReceiver(callExpr.args[structArgIdx]),
+                                        path: [...targetSpec.prefix, item.key],
+                                        enclosingScope: sc.qualifiedName,
+                                        scopeKey: sc.scopeKey,
+                                        cursorKind: 'helper_key',
+                                        versions: targetStructVs
+                                    })
+                                }
                             }
                         }
 
@@ -4228,15 +4287,17 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                     case 'var': {
                         if (rhsVs.size === 0) {
                             curEnv.delete(lhs.name)
-                            recordStructCursorIfTargetFile({
-                                range: lhs.range,
-                                rootVarName: lhs.name,
-                                prefixPath: [],
-                                enclosingScope: sc.qualifiedName,
-                                scopeKey: sc.scopeKey,
-                                cursorKind: 'var_write',
-                                versions: new Set()
-                            })
+                            if (shouldRecordStructCursor(lhs.range)) {
+                                recordStructCursorIfTargetFile({
+                                    range: lhs.range,
+                                    rootVarName: lhs.name,
+                                    prefixPath: [],
+                                    enclosingScope: sc.qualifiedName,
+                                    scopeKey: sc.scopeKey,
+                                    cursorKind: 'var_write',
+                                    versions: new Set()
+                                })
+                            }
                             return
                         }
                         // Copy-on-assign value semantics!
@@ -4249,15 +4310,17 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                         })
                         const nextSet = new Set([cpId])
                         curEnv.set(lhs.name, nextSet)
-                        recordStructCursorIfTargetFile({
-                            range: lhs.range,
-                            rootVarName: lhs.name,
-                            prefixPath: [],
-                            enclosingScope: sc.qualifiedName,
-                            scopeKey: sc.scopeKey,
-                            cursorKind: 'var_write',
-                            versions: nextSet
-                        })
+                        if (shouldRecordStructCursor(lhs.range)) {
+                            recordStructCursorIfTargetFile({
+                                range: lhs.range,
+                                rootVarName: lhs.name,
+                                prefixPath: [],
+                                enclosingScope: sc.qualifiedName,
+                                scopeKey: sc.scopeKey,
+                                cursorKind: 'var_write',
+                                versions: nextSet
+                            })
+                        }
                         return
                     }
                     case 'dotted': {
@@ -4310,35 +4373,43 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             })
                         }
                         curEnv.set(lhs.rootName, nextSet)
-                        recordStructCursorIfTargetFile({
-                            range: lhs.componentRanges[0],
-                            rootVarName: lhs.rootName,
-                            prefixPath: [],
-                            enclosingScope: sc.qualifiedName,
-                            scopeKey: sc.scopeKey,
-                            cursorKind: 'dotted_root',
-                            versions: nextSet
-                        })
-                        for (let i = 0; i < lhs.path.length; i++) {
-                            const prefixPath = lhs.path.slice(0, i + 1)
-                            recordSiteIfTargetFile({
-                                range: lhs.componentRanges[i + 1],
-                                rootVarName: lhs.rootName,
-                                path: prefixPath,
-                                enclosingScope: sc.qualifiedName,
-                                scopeKey: sc.scopeKey,
-                                cursorKind: 'write',
-                                versions: nextSet
-                            })
+                        if (shouldRecordStructCursor(lhs.componentRanges[0])) {
                             recordStructCursorIfTargetFile({
-                                range: lhs.componentRanges[i + 1],
+                                range: lhs.componentRanges[0],
                                 rootVarName: lhs.rootName,
-                                prefixPath,
+                                prefixPath: [],
                                 enclosingScope: sc.qualifiedName,
                                 scopeKey: sc.scopeKey,
-                                cursorKind: 'dotted_segment',
+                                cursorKind: 'dotted_root',
                                 versions: nextSet
                             })
+                        }
+                        for (let i = 0; i < lhs.path.length; i++) {
+                            const componentRange = lhs.componentRanges[i + 1]
+                            if (!shouldRecordUsageCursor(componentRange) && !shouldRecordStructCursor(componentRange)) continue
+                            const prefixPath = lhs.path.slice(0, i + 1)
+                            if (shouldRecordUsageCursor(componentRange)) {
+                                recordSiteIfTargetFile({
+                                    range: componentRange,
+                                    rootVarName: lhs.rootName,
+                                    path: prefixPath,
+                                    enclosingScope: sc.qualifiedName,
+                                    scopeKey: sc.scopeKey,
+                                    cursorKind: 'write',
+                                    versions: nextSet
+                                })
+                            }
+                            if (shouldRecordStructCursor(componentRange)) {
+                                recordStructCursorIfTargetFile({
+                                    range: componentRange,
+                                    rootVarName: lhs.rootName,
+                                    prefixPath,
+                                    enclosingScope: sc.qualifiedName,
+                                    scopeKey: sc.scopeKey,
+                                    cursorKind: 'dotted_segment',
+                                    versions: nextSet
+                                })
+                            }
                         }
                         if (isRecordable) {
                             const isFreshLocalStruct =
@@ -4392,15 +4463,17 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                                 rhs: rhsVs
                             })
                             if (helperContext == null) {
-                                recordSiteIfTargetFile({
-                                    range: subst.range,
-                                    rootVarName: lhs.rootName,
-                                    path: fullPath,
-                                    enclosingScope: sc.qualifiedName,
-                                    scopeKey: sc.scopeKey,
-                                    cursorKind: 'helper_key',
-                                    versions: new Set([wrId])
-                                })
+                                if (shouldRecordUsageCursor(subst.range)) {
+                                    recordSiteIfTargetFile({
+                                        range: subst.range,
+                                        rootVarName: lhs.rootName,
+                                        path: fullPath,
+                                        enclosingScope: sc.qualifiedName,
+                                        scopeKey: sc.scopeKey,
+                                        cursorKind: 'helper_key',
+                                        versions: new Set([wrId])
+                                    })
+                                }
                             }
                             curEnv.set(lhs.rootName, new Set([wrId]))
                             return
@@ -4409,16 +4482,18 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                             return
                         }
                         evalExpr(lhs.keyExpr, conditional, curEnv)
-                        recordSiteIfTargetFile({
-                            range: lhs.keyRange,
-                            rootVarName: lhs.rootName,
-                            path: lhs.staticPrefix,
-                            enclosingScope: sc.qualifiedName,
-                            scopeKey: sc.scopeKey,
-                            cursorKind: 'unsupported',
-                            versions: prevVs,
-                            unsupportedReason: `Dynamic field write "${lhs.rawText}" cannot be statically targeted.`
-                        })
+                        if (shouldRecordUsageCursor(lhs.keyRange)) {
+                            recordSiteIfTargetFile({
+                                range: lhs.keyRange,
+                                rootVarName: lhs.rootName,
+                                path: lhs.staticPrefix,
+                                enclosingScope: sc.qualifiedName,
+                                scopeKey: sc.scopeKey,
+                                cursorKind: 'unsupported',
+                                versions: prevVs,
+                                unsupportedReason: `Dynamic field write "${lhs.rawText}" cannot be statically targeted.`
+                            })
+                        }
                         const pathScope: PathScope = lhs.staticPrefix.length > 0
                             ? { kind: 'subtree', path: lhs.staticPrefix }
                             : { kind: 'all' }
@@ -5473,26 +5548,30 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
                 const outVs = mergedExit.get(outName) ?? new Set<VersionId>()
                 if (outRange != null) {
                     if (returnExitEnvs.length === 0) {
-                        recordStructCursorIfTargetFile({
-                            range: outRange,
-                            rootVarName: outName,
-                            prefixPath: [],
-                            enclosingScope: sc.qualifiedName,
-                            scopeKey: sc.scopeKey,
-                            cursorKind: 'unsupported',
-                            versions: new Set(),
-                            unsupportedReason: `Function "${sc.qualifiedName}" never returns normally (always throws); output struct shape is unreachable.`
-                        })
+                        if (shouldRecordStructCursor(outRange)) {
+                            recordStructCursorIfTargetFile({
+                                range: outRange,
+                                rootVarName: outName,
+                                prefixPath: [],
+                                enclosingScope: sc.qualifiedName,
+                                scopeKey: sc.scopeKey,
+                                cursorKind: 'unsupported',
+                                versions: new Set(),
+                                unsupportedReason: `Function "${sc.qualifiedName}" never returns normally (always throws); output struct shape is unreachable.`
+                            })
+                        }
                     } else {
-                        recordStructCursorIfTargetFile({
-                            range: outRange,
-                            rootVarName: outName,
-                            prefixPath: [],
-                            enclosingScope: sc.qualifiedName,
-                            scopeKey: sc.scopeKey,
-                            cursorKind: 'output',
-                            versions: outVs
-                        })
+                        if (shouldRecordStructCursor(outRange)) {
+                            recordStructCursorIfTargetFile({
+                                range: outRange,
+                                rootVarName: outName,
+                                prefixPath: [],
+                                enclosingScope: sc.qualifiedName,
+                                scopeKey: sc.scopeKey,
+                                cursorKind: 'output',
+                                versions: outVs
+                            })
+                        }
                     }
                 }
                 return outVs
@@ -5666,8 +5745,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
         prevCallEdgeSigs = iterCallEdgeSigs
         if (isRecordable) {
             recordedAccesses = iterAccesses
-            recordedCursors = iterCursors
-            recordedStructCursors = iterStructCursors
+            matchingCursors = iterCursors
             unlinkedAccesses = iterUnlinked
             unspecializedLocalHelperScopes = iterUnspecializedHelpers
         }
@@ -5710,8 +5788,7 @@ async function buildWorkspaceFieldGraph (options: FindFieldPathUsagesOptions): P
             targetIR,
             graph,
             recordedAccesses,
-            recordedCursors,
-            recordedStructCursors,
+            matchingCursors,
             unlinkedAccesses,
             workspaceCandidates,
             unspecializedLocalHelperScopes
@@ -5826,7 +5903,7 @@ export async function findFieldPathUsages (
         deps
     } = options
 
-    const built = await buildWorkspaceFieldGraph(options)
+    const built = await buildWorkspaceFieldGraph(options, { kind: 'usage', position })
     const { failedFiles, skippedFiles } = built
     if (!built.ok) {
         return makeUnsupportedResult(built.reason, failedFiles, skippedFiles)
@@ -5836,7 +5913,7 @@ export async function findFieldPathUsages (
         targetIR,
         graph,
         recordedAccesses,
-        recordedCursors,
+        matchingCursors,
         unlinkedAccesses,
         workspaceCandidates
     } = built.data
@@ -5853,7 +5930,6 @@ export async function findFieldPathUsages (
     }
 
     // 4. Locate innermost cursor target at `(targetIR.uri, position)`
-    const matchingCursors = recordedCursors.filter(c => isPositionWithinRange(position, c.range))
     if (matchingCursors.length === 0) {
         return makeUnsupportedResult(
             'No struct field access, struct(...) literal key, isfield/rmfield/setfield/getfield literal key, or literal-key helper argument found at cursor position.',
@@ -7504,7 +7580,7 @@ export async function describeStructShape (
         siteMode
     } = options
 
-    const built = await buildWorkspaceFieldGraph(options)
+    const built = await buildWorkspaceFieldGraph(options, { kind: 'shape', position })
     const { failedFiles, skippedFiles } = built
     if (!built.ok) {
         return makeUnsupportedResult(built.reason, failedFiles, skippedFiles)
@@ -7514,7 +7590,7 @@ export async function describeStructShape (
         targetIR,
         graph,
         recordedAccesses,
-        recordedStructCursors,
+        matchingCursors,
         unlinkedAccesses,
         workspaceCandidates,
         unspecializedLocalHelperScopes
@@ -7556,7 +7632,6 @@ export async function describeStructShape (
             case 'unsupported': return 6
         }
     }
-    const matchingCursors = recordedStructCursors.filter(c => isPositionWithinRange(position, c.range))
     if (matchingCursors.length === 0) {
         return makeUnsupportedResult(
             'No struct variable, function parameter, output parameter, or dotted struct prefix found at cursor position.',
