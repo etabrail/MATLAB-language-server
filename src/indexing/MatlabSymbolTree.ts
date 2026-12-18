@@ -276,114 +276,85 @@ export function createHierarchicalDocumentSymbols (
     return buildPhysicalFileSymbolTree(codeInfo, sourceIndex).map(node => node.symbol)
 }
 
-export function formatPathSegment (seg: SymbolPathSegment): string {
+function formatPathSegment (seg: SymbolPathSegment): string {
     return seg.overloadIndex != null ? `${seg.name}[${seg.overloadIndex}]` : seg.name
 }
 
-export function nodeToSegment (node: PhysicalSymbolNode): SymbolPathSegment {
+function nodeToSegment (node: PhysicalSymbolNode): SymbolPathSegment {
     return node.overloadIndex != null
         ? { name: node.symbol.name, overloadIndex: node.overloadIndex }
         : { name: node.symbol.name }
 }
 
-/**
- * Computes structured MATLAB qualified segments (`dotComponents` + `slashComponents`)
- * from a file's path context and a lexical symbol chain, preserving opaque dotted names
- * such as `get.Prop`, `set.Prop`, and converter methods (`pkg.Type`).
- */
-function computeQualifiedSegmentsFromChain (
+function isQualifiedPathSymbol (node: PhysicalSymbolNode): boolean {
+    const kind = node.symbol.kind
+    return kind !== SymbolKind.Module &&
+        kind !== SymbolKind.File &&
+        kind !== SymbolKind.Package &&
+        kind !== SymbolKind.Namespace
+}
+
+function computeRootQualifiedSegments (
     ctx: MatlabPathContext,
-    chain: readonly PhysicalSymbolNode[]
+    node: PhysicalSymbolNode,
+    packageSegments: readonly SymbolPathSegment[]
 ): StructuredQualifiedSegments | undefined {
-    if (ctx.isPrivate || chain.length === 0) {
-        return undefined
-    }
-    const leaf = chain[chain.length - 1].symbol
-    if (
-        leaf.kind === SymbolKind.Module ||
-        leaf.kind === SymbolKind.File ||
-        leaf.kind === SymbolKind.Package ||
-        leaf.kind === SymbolKind.Namespace
-    ) {
+    if (ctx.isPrivate || !isQualifiedPathSymbol(node)) {
         return undefined
     }
 
-    const topNode = chain[0]
-    const top = topNode.symbol
-    const pkgComps: SymbolPathSegment[] = ctx.packageParts.map(name => ({ name }))
-
-    // Case 1: Top-level classdef
+    const top = node.symbol
     if (top.kind === SymbolKind.Class) {
-        const classDot: SymbolPathSegment[] = [...pkgComps, nodeToSegment(topNode)]
-        if (chain.length === 1) {
-            return { dotComponents: classDot, slashComponents: [] }
-        }
-        const memberNode = chain[1]
-        if (CLASS_MEMBER_KINDS.has(memberNode.symbol.kind)) {
-            const memberDot: SymbolPathSegment[] = [...classDot, nodeToSegment(memberNode)]
-            if (chain.length === 2) {
-                return { dotComponents: memberDot, slashComponents: [] }
-            }
-            return {
-                dotComponents: memberDot,
-                slashComponents: chain.slice(2).map(nodeToSegment)
-            }
-        }
-        return {
-            dotComponents: classDot,
-            slashComponents: chain.slice(1).map(nodeToSegment)
-        }
+        return { dotComponents: [...packageSegments, nodeToSegment(node)], slashComponents: [] }
     }
 
-    // Case 2: External `@Class/method.m` file
     if (ctx.classFolder != null && !ctx.isClassdefFile) {
-        const classDot: SymbolPathSegment[] = [...pkgComps, { name: ctx.classFolder }]
-        if (CALLABLE_KINDS.has(top.kind) && top.name === ctx.fileStem) {
-            const methodDot: SymbolPathSegment[] = [...classDot, nodeToSegment(topNode)]
-            if (chain.length === 1) {
-                return { dotComponents: methodDot, slashComponents: [] }
-            }
-            return {
-                dotComponents: methodDot,
-                slashComponents: chain.slice(1).map(nodeToSegment)
-            }
-        }
-        if (CALLABLE_KINDS.has(top.kind)) {
-            return {
-                dotComponents: [...classDot, { name: ctx.fileStem }],
-                slashComponents: chain.map(nodeToSegment)
-            }
-        }
-        return undefined
-    }
-
-    // Case 3: Top-level callable (primary function or file-local helper)
-    if (CALLABLE_KINDS.has(top.kind)) {
-        const hasNamespace = ctx.packageParts.length > 0 || ctx.classFolder != null
-        if (!hasNamespace) {
+        const classDot: SymbolPathSegment[] = [...packageSegments, { name: ctx.classFolder }]
+        if (!CALLABLE_KINDS.has(top.kind)) {
             return undefined
         }
         if (top.name === ctx.fileStem) {
-            const primaryDot: SymbolPathSegment[] = [...pkgComps, nodeToSegment(topNode)]
-            if (chain.length === 1) {
-                return { dotComponents: primaryDot, slashComponents: [] }
-            }
-            return {
-                dotComponents: primaryDot,
-                slashComponents: chain.slice(1).map(nodeToSegment)
-            }
+            return { dotComponents: [...classDot, nodeToSegment(node)], slashComponents: [] }
         }
-        const ownerStem = ctx.isClassdefFile && ctx.classFolder != null ? ctx.classFolder : ctx.fileStem
         return {
-            dotComponents: [...pkgComps, { name: ownerStem }],
-            slashComponents: chain.map(nodeToSegment)
+            dotComponents: [...classDot, { name: ctx.fileStem }],
+            slashComponents: [nodeToSegment(node)]
         }
     }
 
-    return undefined
+    if (!CALLABLE_KINDS.has(top.kind) || (ctx.packageParts.length === 0 && ctx.classFolder == null)) {
+        return undefined
+    }
+    if (top.name === ctx.fileStem) {
+        return { dotComponents: [...packageSegments, nodeToSegment(node)], slashComponents: [] }
+    }
+    const ownerStem = ctx.isClassdefFile && ctx.classFolder != null ? ctx.classFolder : ctx.fileStem
+    return {
+        dotComponents: [...packageSegments, { name: ownerStem }],
+        slashComponents: [nodeToSegment(node)]
+    }
 }
 
-export function formatQualifiedSegments (segments: StructuredQualifiedSegments): string {
+function extendQualifiedSegments (
+    parentSegments: StructuredQualifiedSegments | undefined,
+    node: PhysicalSymbolNode,
+    isRootClassMember: boolean
+): StructuredQualifiedSegments | undefined {
+    if (parentSegments == null || !isQualifiedPathSymbol(node)) {
+        return undefined
+    }
+
+    const segment = nodeToSegment(node)
+    if (isRootClassMember) {
+        return { dotComponents: [...parentSegments.dotComponents, segment], slashComponents: [] }
+    }
+    return {
+        dotComponents: parentSegments.dotComponents,
+        slashComponents: [...parentSegments.slashComponents, segment]
+    }
+}
+
+function formatQualifiedSegments (segments: StructuredQualifiedSegments): string {
     const dotPart = segments.dotComponents.map(c => c.name).join('.')
     if (segments.slashComponents.length === 0) {
         return dotPart
@@ -409,8 +380,7 @@ export function visitPhysicalSymbolTree<T> (
         parentContext: T | undefined
     ) => T
 ): void {
-    const chain: PhysicalSymbolNode[] = []
-    const segments: SymbolPathSegment[] = []
+    const packageSegments: SymbolPathSegment[] = ctx.packageParts.map(name => ({ name }))
     const rootContainerName = ctx.isPrivate
         ? 'private'
         : (ctx.classFolder != null && !ctx.isClassdefFile
@@ -420,20 +390,30 @@ export function visitPhysicalSymbolTree<T> (
     const visitNodes = (
         nodes: readonly PhysicalSymbolNode[],
         parentContext: T | undefined,
+        parentNode: PhysicalSymbolNode | undefined,
         parentPath: PhysicalSymbolPathInfo | undefined,
-        parentRawNamePath: string
+        parentRawNamePath: string,
+        depth: number
     ): void => {
         for (const node of nodes) {
             const segment = nodeToSegment(node)
-            chain.push(node)
-            segments.push(segment)
+            const isRootClassMember = depth === 1 && parentNode?.symbol.kind === SymbolKind.Class && CLASS_MEMBER_KINDS.has(node.symbol.kind)
+            const structuredQualifiedSegments = parentPath == null
+                ? computeRootQualifiedSegments(ctx, node, packageSegments)
+                : extendQualifiedSegments(parentPath.structuredQualifiedSegments, node, isRootClassMember)
+            let qualifiedName: string | undefined
+            if (structuredQualifiedSegments != null) {
+                if (parentPath == null) {
+                    qualifiedName = formatQualifiedSegments(structuredQualifiedSegments)
+                } else if (parentPath.qualifiedName != null) {
+                    qualifiedName = `${parentPath.qualifiedName}${isRootClassMember ? '.' : '/'}${node.symbol.name}`
+                }
+            }
 
-            const structuredQualifiedSegments = computeQualifiedSegmentsFromChain(ctx, chain)
-            const qualifiedName = structuredQualifiedSegments != null ? formatQualifiedSegments(structuredQualifiedSegments) : undefined
             const formattedSegment = formatPathSegment(segment)
             const rawNamePath = parentPath == null ? node.symbol.name : `${parentRawNamePath}/${node.symbol.name}`
             const path: PhysicalSymbolPathInfo = {
-                namePathSegments: segments.slice(),
+                namePathSegments: parentPath == null ? [segment] : [...parentPath.namePathSegments, segment],
                 namePath: parentPath == null ? formattedSegment : `${parentPath.namePath}/${formattedSegment}`,
                 structuredQualifiedSegments,
                 qualifiedName,
@@ -441,13 +421,10 @@ export function visitPhysicalSymbolTree<T> (
             }
             const context = visit(node, path, parentContext)
             if (node.children.length > 0) {
-                visitNodes(node.children, context, path, rawNamePath)
+                visitNodes(node.children, context, node, path, rawNamePath, depth + 1)
             }
-
-            chain.pop()
-            segments.pop()
         }
     }
 
-    visitNodes(roots, undefined, undefined, '')
+    visitNodes(roots, undefined, undefined, undefined, '', 0)
 }
