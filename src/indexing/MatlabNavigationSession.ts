@@ -982,6 +982,7 @@ export default class MatlabNavigationSession {
     private preparePhysicalOwners (
         canonicalUri: string,
         entry: Readonly<FileIndexEntry>,
+        source: NavigationSourceRecord,
         analysis: PhysicalFileAnalysis | undefined,
         builder: NavigationFileBuilder
     ): (range: Range) => ReferenceOwner | null {
@@ -1004,8 +1005,7 @@ export default class MatlabNavigationSession {
             if (existing != null) return existing
 
             const entity = node == null ? file : buildEntityFromFlattenedNode(canonicalUri, node)
-            const source = builder.pinSource(canonicalUri, entry)
-            const entityId = source != null ? builder.addEntity(entity, source) : null
+            const entityId = builder.addEntity(entity, source)
             if (entityId == null) return null
             const owner: ReferenceOwner = { kind: 'entity', entityId }
             owners.set(node, owner)
@@ -1273,7 +1273,13 @@ export default class MatlabNavigationSession {
 
             const sites: ReferenceSite[] = []
             sitesByKey.set(fileKey, sites)
-            const resolveOwner = this.preparePhysicalOwners(revision.uri, group.entry, tracker.getPhysicalFile(revision.uri), builder)
+            const resolveOwner = this.preparePhysicalOwners(
+                revision.uri,
+                group.entry,
+                revision,
+                tracker.getPhysicalFile(revision.uri),
+                builder
+            )
             group.matches.sort((a, b) => {
                 const order = compareRanges(a.range, b.range)
                 if (order !== 0) return order
