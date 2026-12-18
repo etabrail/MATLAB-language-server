@@ -61,17 +61,28 @@ export class FieldCallAnalysis {
     }
 
     private retainIndirectWorkspaceMutations (scopes: ReadonlyMap<string, ScopeFieldIR>): ReadonlyMap<string, ScopeFieldIR> {
+        const callerMutationScopes = new Set<string>()
+        const baseMutationScopes = new Set<string>()
+        for (const fileIR of this.fileIRs.values()) {
+            for (const event of fileIR.dynamicDispatch.evalCalls) {
+                if (event.isDirect || (event.kind !== 'evalin' && event.kind !== 'assignin')) {
+                    continue
+                }
+                const targetScopes = event.targetsCallerOrDynamicWorkspace ? callerMutationScopes : baseMutationScopes
+                targetScopes.add(event.scopeKey)
+            }
+        }
+
         const rebound = new Map<string, ScopeFieldIR>()
         for (const scope of scopes.values()) {
-            const events = this.fileIRs.get(scope.fileKey)?.dynamicDispatch.evalCalls ?? []
-            const indirect = events.filter(event => event.scopeKey === scope.scopeKey && !event.isDirect)
-            const hasCallerWorkspaceMutation = indirect.some(event =>
-                (event.kind === 'evalin' || event.kind === 'assignin') && event.targetsCallerOrDynamicWorkspace
+            const hasCallerWorkspaceMutation = callerMutationScopes.has(scope.scopeKey)
+            const hasBaseWorkspaceMutation = baseMutationScopes.has(scope.scopeKey)
+            rebound.set(
+                scope.scopeKey,
+                hasCallerWorkspaceMutation === scope.hasCallerWorkspaceMutation && hasBaseWorkspaceMutation === scope.hasBaseWorkspaceMutation
+                    ? scope
+                    : { ...scope, hasCallerWorkspaceMutation, hasBaseWorkspaceMutation }
             )
-            const hasBaseWorkspaceMutation = indirect.some(event =>
-                (event.kind === 'evalin' || event.kind === 'assignin') && !event.targetsCallerOrDynamicWorkspace
-            )
-            rebound.set(scope.scopeKey, { ...scope, hasCallerWorkspaceMutation, hasBaseWorkspaceMutation })
         }
         return rebound
     }
