@@ -3,6 +3,7 @@
 import PathResolver from '../providers/navigation/PathResolver'
 import {
     AssignLhsTarget,
+    classifyBoundPersistentVars,
     FieldCallExpr,
     FieldExpr,
     FieldStmt,
@@ -49,17 +50,61 @@ export class FieldCallAnalysis {
         const analysis = new FieldCallAnalysis(fileIRs, workspaceResolvableNamesLower, deps)
         await analysis.resolveCalls(scopes)
         analysis.selectedScopes = analysis.selectBoundScopes(scopes)
-        for (const [key, target] of analysis.resolvedCalls) {
-            if (target !== 'external' && target !== 'ambiguous') {
-                analysis.resolvedCalls.set(key, analysis.selectedScopes.get(target.scopeKey) ?? target)
-            }
-        }
+        analysis.rebindResolvedTargets()
         analysis.computeAlwaysThrows(analysis.selectedScopes)
+        analysis.selectedScopes = analysis.classifyPersistentScopes(analysis.selectedScopes)
+        analysis.rebindResolvedTargets()
         return analysis
     }
 
     get boundScopes (): ReadonlyMap<string, ScopeFieldIR> {
         return this.selectedScopes
+    }
+
+    private rebindResolvedTargets (): void {
+        for (const [key, target] of this.resolvedCalls) {
+            if (target !== 'external' && target !== 'ambiguous') {
+                this.resolvedCalls.set(key, this.selectedScopes.get(target.scopeKey) ?? target)
+            }
+        }
+    }
+
+    private classifyPersistentScopes (scopes: ReadonlyMap<string, ScopeFieldIR>): ReadonlyMap<string, ScopeFieldIR> {
+        const classified = new Map<string, ScopeFieldIR>()
+        for (const scope of scopes.values()) {
+            if (scope.persistentVars.size === 0) {
+                classified.set(scope.scopeKey, scope)
+                continue
+            }
+            const persistentClassifications = classifyBoundPersistentVars(scope, {
+                isAlwaysThrowExpr: expr => this.isPersistentGuardExitExpr(scope, expr),
+                isEmptyGuard: expr => expr.kind === 'call' && expr.calleeName === 'isempty' && !this.isBuiltinShadowedInWorkspace(scope, 'isempty')
+            })
+            classified.set(scope.scopeKey, { ...scope, persistentClassifications })
+        }
+        return classified
+    }
+
+    private isPersistentGuardExitExpr (scope: ScopeFieldIR, expr: FieldExpr): boolean {
+        if (expr.kind === 'call') {
+            const calleeName = expr.calleeName
+            if (
+                (calleeName === 'error' || calleeName === 'rethrow' || calleeName === 'assert') &&
+                !this.isBuiltinShadowedInWorkspace(scope, calleeName)
+            ) {
+                return true
+            }
+            return this.isResolvedAlwaysThrow(this.get(scope, calleeName))
+        }
+        if (
+            expr.kind === 'var' &&
+            !scope.localVarNames.has(expr.name) &&
+            !scope.globalVars.has(expr.name) &&
+            !scope.persistentVars.has(expr.name)
+        ) {
+            return this.isResolvedAlwaysThrow(this.get(scope, expr.name))
+        }
+        return false
     }
 
     bindFile (fileIR: FileFieldPathIR): FileFieldPathIR {

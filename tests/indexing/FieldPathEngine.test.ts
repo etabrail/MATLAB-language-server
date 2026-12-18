@@ -2762,6 +2762,61 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         }
     })
 
+    it('classifies persistent initialization from resolved guard calls', async () => {
+        const source = [
+            'function v = consumer()',
+            'persistent s',
+            'if isempty(s)',
+            '    error(\'hi\');',
+            '    s = struct(\'x\',1);',
+            'end',
+            'v = s.x;',
+            'end'
+        ].join('\n')
+
+        for (const helperThrows of [false, true]) {
+            const ws = makeWorkspace({ pathMap: { error: '/repo/error.m' } })
+            const uri = ws.addFile('/repo/consumer.m', source)
+            ws.addFile('/repo/error.m', helperThrows
+                ? 'function error(msg)\nrethrow(msg);\nend'
+                : 'function error(msg)\ndisp(msg);\nend')
+            const result = await ws.query(uri, Position.create(6, 6))
+            if (!helperThrows) {
+                assert.deepStrictEqual(result.producers.map(p => [p.range.start.line, p.range.start.character]), [[4, 16]])
+                assert.deepStrictEqual(result.readers.map(p => [p.range.start.line, p.range.start.character]), [[6, 6]])
+                assert.deepStrictEqual(result.coverageCauses, [])
+                const shape = await ws.queryShape(uri, Position.create(6, 4))
+                assert.strictEqual(shape.fields.x.produced, 'always')
+                assert.deepStrictEqual(shape.coverageCauses, [])
+            } else {
+                assert.ok(result.unresolvedCandidates.some(c => c.kind === 'mutated_persistent_storage'))
+            }
+        }
+
+        const wsShadowed = makeWorkspace({ pathMap: { error: '/repo/error.m', isempty: '/repo/isempty.m' } })
+        const shadowedUri = wsShadowed.addFile('/repo/consumer.m', source)
+        wsShadowed.addFile('/repo/error.m', 'function error(msg)\ndisp(msg);\nend')
+        wsShadowed.addFile('/repo/isempty.m', 'function tf = isempty(value)\ntf = true;\nend')
+        const shadowed = await wsShadowed.query(shadowedUri, Position.create(6, 6))
+        assert.ok(shadowed.unresolvedCandidates.some(c => c.kind === 'mutated_persistent_storage'))
+
+        const interruptedSource = [
+            'function v = interrupted()',
+            'persistent a b',
+            'if isempty(a)',
+            '    a = struct(\'x\', 1);',
+            '    error(\'boom\');',
+            '    b = struct(\'x\', 2);',
+            'end',
+            'v = a.x;',
+            'end'
+        ].join('\n')
+        const wsInterrupted = makeWorkspace()
+        const interruptedUri = wsInterrupted.addFile('/repo/interrupted.m', interruptedSource)
+        const interrupted = await wsInterrupted.query(interruptedUri, Position.create(7, 6))
+        assert.ok(interrupted.unresolvedCandidates.some(c => c.kind === 'mutated_persistent_storage'))
+    })
+
     it('binds setfield before specialization and rebinds the same parse when the path changes', async () => {
         const pathMap: Record<string, string> = { setfield: '/repo/private/setfield.m' }
         const ws = makeWorkspace({ pathMap })

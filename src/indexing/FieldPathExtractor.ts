@@ -2978,82 +2978,6 @@ function parseStatementBlock (
 // Scope-Level Analyses: Always-Throws, Persistent Init Groups, Key Params
 // ============================================================================
 
-function isDirectAlwaysThrowExpr (
-    expr: FieldExpr,
-    shadowedBuiltins: ReadonlySet<string>,
-    alwaysThrowsHelpers: ReadonlySet<string>,
-    localVarNames: ReadonlySet<string>
-): boolean {
-    if (expr.kind === 'call') {
-        const name = expr.calleeName
-        if ((name === 'error' || name === 'rethrow') && !shadowedBuiltins.has(name)) {
-            return true
-        }
-        return alwaysThrowsHelpers.has(name)
-    }
-    if (expr.kind === 'var') {
-        return !localVarNames.has(expr.name) && alwaysThrowsHelpers.has(expr.name)
-    }
-    return false
-}
-
-function analyzeBlockThrowOutcome (
-    stmts: readonly FieldStmt[],
-    shadowedBuiltins: ReadonlySet<string>,
-    alwaysThrowsHelpers: ReadonlySet<string>,
-    localVarNames: ReadonlySet<string>
-): { readonly alwaysThrows: boolean, readonly mayReturn: boolean } {
-    let sawMayReturn = false
-    for (const stmt of stmts) {
-        if (stmt.kind === 'return') {
-            return { alwaysThrows: false, mayReturn: true }
-        }
-        if (stmt.kind === 'expr' && isDirectAlwaysThrowExpr(stmt.expr, shadowedBuiltins, alwaysThrowsHelpers, localVarNames)) {
-            return { alwaysThrows: !sawMayReturn, mayReturn: sawMayReturn }
-        }
-        if ((stmt.kind === 'assign' || stmt.kind === 'multi_assign') && isDirectAlwaysThrowExpr(stmt.rhs, shadowedBuiltins, alwaysThrowsHelpers, localVarNames)) {
-            return { alwaysThrows: !sawMayReturn, mayReturn: sawMayReturn }
-        }
-        if (stmt.kind === 'branch') {
-            const bOutcomes = stmt.branches.map(b => analyzeBlockThrowOutcome(b.body, shadowedBuiltins, alwaysThrowsHelpers, localVarNames))
-            const branchAlwaysThrows = stmt.hasElseOrOtherwise && bOutcomes.length > 0 && bOutcomes.every(o => o.alwaysThrows)
-            const branchMayReturn = bOutcomes.some(o => o.mayReturn)
-            if (branchAlwaysThrows) {
-                return { alwaysThrows: !sawMayReturn, mayReturn: sawMayReturn }
-            }
-            if (branchMayReturn) {
-                sawMayReturn = true
-            }
-        } else if (stmt.kind === 'loop') {
-            const bodyOutcome = analyzeBlockThrowOutcome(stmt.body, shadowedBuiltins, alwaysThrowsHelpers, localVarNames)
-            if (bodyOutcome.mayReturn) {
-                sawMayReturn = true
-            }
-        } else if (stmt.kind === 'try_catch') {
-            const tryOutcome = analyzeBlockThrowOutcome(stmt.tryBody, shadowedBuiltins, alwaysThrowsHelpers, localVarNames)
-            const catchOutcome = stmt.catchBody != null
-                ? analyzeBlockThrowOutcome(stmt.catchBody, shadowedBuiltins, alwaysThrowsHelpers, localVarNames)
-                : null
-            if (tryOutcome.alwaysThrows && catchOutcome?.alwaysThrows === true) {
-                return { alwaysThrows: !sawMayReturn, mayReturn: sawMayReturn }
-            }
-            if (tryOutcome.mayReturn || catchOutcome?.mayReturn === true) {
-                sawMayReturn = true
-            }
-        }
-    }
-    return { alwaysThrows: false, mayReturn: sawMayReturn }
-}
-
-function stmtBlockAlwaysThrows (
-    stmts: readonly FieldStmt[],
-    shadowedBuiltins: ReadonlySet<string>,
-    alwaysThrowsHelpers: ReadonlySet<string>,
-    localVarNames: ReadonlySet<string> = new Set()
-): boolean {
-    return analyzeBlockThrowOutcome(stmts, shadowedBuiltins, alwaysThrowsHelpers, localVarNames).alwaysThrows
-}
-
 function collectLhsRootVar (lhs: AssignLhsTarget): string | null {
     switch (lhs.kind) {
         case 'var':
@@ -3105,35 +3029,37 @@ export function collectWrittenVarsInStmts (stmts: readonly FieldStmt[], out: Set
     }
 }
 
+export interface PersistentGuardBinding {
+    readonly isAlwaysThrowExpr: (expr: FieldExpr) => boolean
+    readonly isEmptyGuard: (expr: FieldExpr) => boolean
+}
+
 function exprHasPossibleThrowCall (
     expr: FieldExpr,
     shadowedBuiltins: ReadonlySet<string>,
-    alwaysThrowsHelpers: ReadonlySet<string>,
-    localVarNames: ReadonlySet<string>
+    binding?: PersistentGuardBinding
 ): boolean {
     switch (expr.kind) {
-        case 'call':
-            if (
-                ((expr.calleeName === 'error' || expr.calleeName === 'rethrow' || expr.calleeName === 'assert') &&
-                    !shadowedBuiltins.has(expr.calleeName)) ||
-                alwaysThrowsHelpers.has(expr.calleeName)
-            ) {
-                return true
-            }
-            return expr.args.some(a => exprHasPossibleThrowCall(a, shadowedBuiltins, alwaysThrowsHelpers, localVarNames))
+        case 'call': {
+            const isThrow = binding != null
+                ? binding.isAlwaysThrowExpr(expr)
+                : (expr.calleeName === 'error' || expr.calleeName === 'rethrow' || expr.calleeName === 'assert') &&
+                    !shadowedBuiltins.has(expr.calleeName)
+            return isThrow || expr.args.some(arg => exprHasPossibleThrowCall(arg, shadowedBuiltins, binding))
+        }
         case 'var':
-            return !localVarNames.has(expr.name) && alwaysThrowsHelpers.has(expr.name)
+            return binding?.isAlwaysThrowExpr(expr) === true
         case 'short_circuit':
-            return expr.operands.some(op => exprHasPossibleThrowCall(op, shadowedBuiltins, alwaysThrowsHelpers, localVarNames))
+            return expr.operands.some(op => exprHasPossibleThrowCall(op, shadowedBuiltins, binding))
         case 'unary_not':
-            return exprHasPossibleThrowCall(expr.operand, shadowedBuiltins, alwaysThrowsHelpers, localVarNames)
+            return exprHasPossibleThrowCall(expr.operand, shadowedBuiltins, binding)
         case 'composite':
-            return expr.subExprs.some(s => exprHasPossibleThrowCall(s, shadowedBuiltins, alwaysThrowsHelpers, localVarNames))
+            return expr.subExprs.some(s => exprHasPossibleThrowCall(s, shadowedBuiltins, binding))
         case 'cell_literal':
-            return expr.elements.some(e => exprHasPossibleThrowCall(e, shadowedBuiltins, alwaysThrowsHelpers, localVarNames))
+            return expr.elements.some(e => exprHasPossibleThrowCall(e, shadowedBuiltins, binding))
         case 'struct_literal':
-            return expr.entries.some(e => exprHasPossibleThrowCall(e.value, shadowedBuiltins, alwaysThrowsHelpers, localVarNames)) ||
-                expr.dynamicKeyExprs.some(e => exprHasPossibleThrowCall(e, shadowedBuiltins, alwaysThrowsHelpers, localVarNames))
+            return expr.entries.some(e => exprHasPossibleThrowCall(e.value, shadowedBuiltins, binding)) ||
+                expr.dynamicKeyExprs.some(e => exprHasPossibleThrowCall(e, shadowedBuiltins, binding))
         default:
             return false
     }
@@ -3142,8 +3068,7 @@ function exprHasPossibleThrowCall (
 function hasPossibleEarlyExitInBlock (
     stmts: readonly FieldStmt[],
     shadowedBuiltins: ReadonlySet<string>,
-    alwaysThrowsHelpers: ReadonlySet<string>,
-    localVarNames: ReadonlySet<string>
+    binding?: PersistentGuardBinding
 ): boolean {
     for (const s of stmts) {
         if (s.kind === 'return' || s.kind === 'break' || s.kind === 'continue' || s.kind === 'syntax_error') {
@@ -3152,10 +3077,10 @@ function hasPossibleEarlyExitInBlock (
         if (s.kind === 'branch' || s.kind === 'loop' || s.kind === 'try_catch') {
             return true
         }
-        if (s.kind === 'expr' && exprHasPossibleThrowCall(s.expr, shadowedBuiltins, alwaysThrowsHelpers, localVarNames)) {
+        if (s.kind === 'expr' && exprHasPossibleThrowCall(s.expr, shadowedBuiltins, binding)) {
             return true
         }
-        if ((s.kind === 'assign' || s.kind === 'multi_assign') && exprHasPossibleThrowCall(s.rhs, shadowedBuiltins, alwaysThrowsHelpers, localVarNames)) {
+        if ((s.kind === 'assign' || s.kind === 'multi_assign') && exprHasPossibleThrowCall(s.rhs, shadowedBuiltins, binding)) {
             return true
         }
     }
@@ -3219,9 +3144,8 @@ function classifyPersistentVars (
     persistentVars: ReadonlySet<string>,
     stmts: readonly FieldStmt[],
     shadowedBuiltins: ReadonlySet<string>,
-    alwaysThrowsHelpers: ReadonlySet<string>,
-    localVarNames: ReadonlySet<string>,
-    inputParamNames: ReadonlySet<string>
+    inputParamNames: ReadonlySet<string>,
+    binding?: PersistentGuardBinding
 ): Map<string, PersistentVarClassification> {
     const result = new Map<string, PersistentVarClassification>()
     if (persistentVars.size === 0) {
@@ -3241,12 +3165,13 @@ function classifyPersistentVars (
             stmt.branchKind === 'if' &&
             stmt.branches.length === 1 &&
             !stmt.hasElseOrOtherwise &&
-            stmt.branches[0].isEmptyPersistentGuard != null
+            stmt.branches[0].isEmptyPersistentGuard != null &&
+            (binding == null || (stmt.branches[0].condExpr != null && binding.isEmptyGuard(stmt.branches[0].condExpr)))
         ) {
             const guardVar = stmt.branches[0].isEmptyPersistentGuard
             guardBlockCount.set(guardVar, (guardBlockCount.get(guardVar) ?? 0) + 1)
             const body = stmt.branches[0].body
-            const unsafeInitOrder = hasPossibleEarlyExitInBlock(body, shadowedBuiltins, alwaysThrowsHelpers, localVarNames)
+            const unsafeInitOrder = hasPossibleEarlyExitInBlock(body, shadowedBuiltins, binding)
             const bodyRefVars = new Set<string>()
             collectReferencedVarsInStmts(body, bodyRefVars)
             for (const rv of bodyRefVars) {
@@ -3303,6 +3228,18 @@ function classifyPersistentVars (
     }
 
     return result
+}
+
+/** Classifies persistent initialization from the call bindings selected for one analysis attempt. */
+export function classifyBoundPersistentVars (
+    scope: ScopeFieldIR,
+    binding: PersistentGuardBinding
+): Map<string, PersistentVarClassification> {
+    const inputParamNames = new Set<string>(scope.inputParams.filter((name): name is string => name != null))
+    if (scope.hasVarargin) {
+        inputParamNames.add('varargin')
+    }
+    return classifyPersistentVars(scope.persistentVars, scope.statements, scope.shadowedBuiltins, inputParamNames, binding)
 }
 
 type RawKeyTarget = { readonly root: string, readonly prefix: readonly string[] } | 'ambiguous'
@@ -4635,31 +4572,6 @@ export function extractFileFieldPathIR (
         })
     }
 
-    // Persistent guards need local helper throw facts; files without persistent variables do not.
-    let needsLocalThrowAnalysis = false
-    for (const p of parsedByScopeKey.values()) {
-        if (p.persistentVars.size > 0) {
-            needsLocalThrowAnalysis = true
-            break
-        }
-    }
-    const alwaysThrowsLocalNames = new Set<string>()
-    if (needsLocalThrowAnalysis) {
-        let alwaysThrowsChanged = true
-        while (alwaysThrowsChanged) {
-            alwaysThrowsChanged = false
-            for (const p of parsedByScopeKey.values()) {
-                if (p.entry.isScriptGlobal || alwaysThrowsLocalNames.has(p.entry.shortName)) {
-                    continue
-                }
-                if (stmtBlockAlwaysThrows(p.statements, p.shadowedBuiltins, alwaysThrowsLocalNames, p.localVarNames)) {
-                    alwaysThrowsLocalNames.add(p.entry.shortName)
-                    alwaysThrowsChanged = true
-                }
-            }
-        }
-    }
-
     // Assemble final ScopeFieldIR objects
     const scopes: ScopeFieldIR[] = []
     const scopesByKey = new Map<string, ScopeFieldIR>()
@@ -4674,8 +4586,6 @@ export function extractFileFieldPathIR (
             p.persistentVars,
             p.statements,
             p.shadowedBuiltins,
-            alwaysThrowsLocalNames,
-            p.localVarNames,
             inputParamNames
         )
         // Detect formal parameter indices used as dynamic field keys and never reassigned (including nested mutations)
