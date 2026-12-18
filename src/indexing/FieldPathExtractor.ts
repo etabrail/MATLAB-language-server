@@ -382,7 +382,6 @@ export interface ScopeFieldIR {
     readonly keyListParamIndices: readonly number[]
     readonly keyListTargetSpecByParam: ReadonlyMap<number, KeyTargetSpec>
     readonly nonStructDeclRanges: readonly Range[]
-    readonly alwaysThrows: boolean
     readonly statements: readonly FieldStmt[]
     readonly syntaxIssues: readonly FieldSyntaxIssue[]
     readonly hasLocalEvalTaint: boolean
@@ -4535,8 +4534,6 @@ export function extractFileFieldPathIR (
             p.localVarNames,
             inputParamNames
         )
-        const alwaysThrows = stmtBlockAlwaysThrows(p.statements, p.shadowedBuiltins, alwaysThrowsLocalNames, p.localVarNames)
-
         // Detect formal parameter indices used as dynamic field keys and never reassigned (including nested mutations)
         const writtenVars = new Set<string>()
         collectWrittenVarsInStmts(p.statements, writtenVars)
@@ -4660,7 +4657,6 @@ export function extractFileFieldPathIR (
             keyListParamIndices,
             keyListTargetSpecByParam,
             nonStructDeclRanges: p.nonStructDeclRanges,
-            alwaysThrows,
             statements: p.statements,
             syntaxIssues: p.syntaxIssues,
             hasLocalEvalTaint: localEvalRanges.length > 0,

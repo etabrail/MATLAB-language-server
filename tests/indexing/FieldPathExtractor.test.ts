@@ -211,7 +211,7 @@ describe('FieldPathExtractor (Wave 9a)', () => {
         assert.strictEqual(helperScope.statements.length, 1)
     })
 
-    it('recognizes shared persistent init groups, mutated persistent stores, alwaysThrows fail helpers, and keyParamIndices', () => {
+    it('recognizes shared persistent init groups, mutated persistent stores, and keyParamIndices', () => {
         const src = [
             'function out = validateLike(cfg)',
             'persistent expected expectedNames',
@@ -275,10 +275,6 @@ describe('FieldPathExtractor (Wave 9a)', () => {
         const valScope = ir.scopes.find(s => s.shortName === 'validateLike')!
         assert.strictEqual(valScope.persistentClassifications.get('expected')?.mode, 'init_once')
         assert.strictEqual(valScope.persistentClassifications.get('expectedNames')?.mode, 'init_once')
-        assert.strictEqual(valScope.alwaysThrows, false)
-
-        const failScope = ir.scopes.find(s => s.shortName === 'fail')!
-        assert.strictEqual(failScope.alwaysThrows, true)
 
         const getFieldScope = ir.scopes.find(s => s.shortName === 'getField')!
         assert.deepStrictEqual(getFieldScope.keyParamIndices, [1])
@@ -688,27 +684,7 @@ describe('FieldPathExtractor (Wave 9a)', () => {
         })
         assert.ok(irAdjOut.syntaxIssues.some(i => i.reason.includes('Malformed function output parameter list')))
 
-        // 13. Conditional `return` before `error` prevents false `alwaysThrows` (Round 3 #2)
-        const condRetSrc = [
-            'function a(n)',
-            'if n == 0',
-            '    return;',
-            'end',
-            'error(\'boom\');',
-            'end'
-        ].join('\n')
-        const irCondRet = extract('/repo/condRet.m', condRetSrc, {
-            globalScope: {
-                variableDefinitions: [],
-                variableReferences: [],
-                functionOrUnboundReferences: [],
-                globals: [],
-                functionScopes: [makeRawFunction('a', [0, 9, 0, 10], [0, 0, 5, 3], { inputArgs: ['n'] })]
-            }
-        })
-        assert.strictEqual(irCondRet.scopes[0].alwaysThrows, false)
-
-        // 14. Multi-assignment target `[p.(k), u] = deal(1, 2)` marks persistent `p` argDependent/mutated (Round 3 #5)
+        // 13. Multi-assignment target `[p.(k), u] = deal(1, 2)` marks persistent `p` argDependent/mutated (Round 3 #5)
         const multiPersSrc = [
             'function out = cache(k)',
             'persistent p',

@@ -2684,6 +2684,53 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         }
     })
 
+    it('resolves local throw helpers through persistent initialization and conditional returns', async () => {
+        const persistentSrc = [
+            'function out = validateLike(cfg)',
+            'persistent expected',
+            'if isempty(expected)',
+            '    expected = struct(\'x\', 1);',
+            'end',
+            'if ~isstruct(cfg)',
+            '    fail(\'bad\');',
+            'end',
+            'out = expected.x;',
+            'end',
+            'function fail(msg)',
+            'error(\'id\', msg);',
+            'end'
+        ].join('\n')
+        const wsPersistent = makeWorkspace()
+        const persistentUri = wsPersistent.addFile('/repo/validateLike.m', persistentSrc)
+        const persistentShape = await wsPersistent.queryShape(persistentUri, Position.create(8, 10))
+        assert.deepStrictEqual(persistentShape.fields.x.producers.map(p => p.range.start.line), [3])
+        assert.deepStrictEqual(persistentShape.fields.x.readers.map(r => r.range.start.line), [8])
+        assert.deepStrictEqual(persistentShape.coverageCauses, [])
+
+        const conditionalSrc = [
+            'function v = consumer(n)',
+            's = struct(\'x\', 1);',
+            'if n >= 0',
+            '    maybeReturn(n);',
+            '    s.x = 99;',
+            'end',
+            'v = s.x;',
+            'end',
+            'function maybeReturn(n)',
+            'if n == 0',
+            '    return;',
+            'end',
+            'error(\'boom\');',
+            'end'
+        ].join('\n')
+        const wsConditional = makeWorkspace()
+        const conditionalUri = wsConditional.addFile('/repo/conditionalReturn.m', conditionalSrc)
+        const conditional = await wsConditional.query(conditionalUri, Position.create(6, 6))
+        assert.deepStrictEqual(conditional.producers.map(p => p.range.start.line), [1, 4])
+        assert.deepStrictEqual(conditional.readers.map(r => r.range.start.line), [6])
+        assert.deepStrictEqual(conditional.coverageCauses, [])
+    })
+
     it('selects output, dotted, usage, empty, and repeated loop cursors by request position', async () => {
         const source = [
             'function cfg = build()',

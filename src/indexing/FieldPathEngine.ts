@@ -4,6 +4,7 @@ import { Position, Range } from 'vscode-languageserver'
 import { buildCommittedSource, matchesIndexedFile, SymbolSourceRecord } from './CommittedSource'
 import { FieldCandidates, FieldPathUnresolvedCandidate, FieldPathUnresolvedKind, UsageDimension } from './FieldCandidates'
 import { FieldCoverage, FieldCoverageResult, ShapeDimension, WorkspaceCoverage } from './FieldCoverage'
+import { FieldCallAnalysis } from './FieldCallAnalysis'
 import { FieldMatchRole, FieldOccurrence, FieldOccurrences, FieldOccurrenceSyntaxKind, FieldPathOccurrence } from './FieldOccurrences'
 import FileInfoIndex from './FileInfoIndex'
 import { ExternalClassMetadataProvider } from './ClassHierarchyIndex'
@@ -1941,389 +1942,8 @@ async function buildWorkspaceFieldGraph (
         }
     }
 
-    // 2. Pre-resolve all direct workspace calls (cached per (callerUri, calleeExpr))
-    const callResolveCache = new Map<string, ScopeFieldIR | 'external' | 'ambiguous'>()
-    const shadowedWorkspaceBuiltins = new Set<string>()
-    const resolveCallTarget = async (
-        callerScope: ScopeFieldIR,
-        calleeName: string
-    ): Promise<ScopeFieldIR | 'external' | 'ambiguous'> => {
-        const fileScopes = fileIRs.get(callerScope.fileKey)?.scopes ?? []
-
-        // (a) Direct bare call to nested function in parent/own scope, then file-local helper
-        if (!calleeName.includes('.')) {
-            const nestedMatch = fileScopes.find(s => s.parentScopeKey === callerScope.scopeKey && s.shortName === calleeName)
-            if (nestedMatch != null) {
-                return nestedMatch
-            }
-            if (callerScope.parentScopeKey != null) {
-                const siblingNested = fileScopes.find(s => s.parentScopeKey === callerScope.parentScopeKey && s.shortName === calleeName)
-                if (siblingNested != null) {
-                    return siblingNested
-                }
-            }
-            const localMatch = fileScopes.find(s => s.parentScopeKey == null && !s.isScriptGlobal && !s.isClassMethod && s.shortName === calleeName)
-            if (localMatch != null) {
-                return localMatch
-            }
-        }
-
-        // Check static method on same classdef if qualified
-        const cacheKey = `${callerScope.scopeKey}|${calleeName}`
-        const cached = callResolveCache.get(cacheKey)
-        if (cached != null) {
-            return cached
-        }
-
-        const imports = callerScope.importTable.getScopeImports()
-        const parts = calleeName.split('.')
-        const candidateExprs: string[] = []
-        const exact = imports.exactByAlias.get(parts[0])
-        if (exact != null) {
-            candidateExprs.push(parts.length > 1 ? `${exact}.${parts.slice(1).join('.')}` : exact)
-        } else {
-            if (imports.wildcardPrefixes.length > 0) {
-                for (const prefix of imports.wildcardPrefixes) {
-                    candidateExprs.push(`${prefix}.${calleeName}`)
-                }
-            }
-            candidateExprs.push(calleeName)
-        }
-
-        const resolvedTargets: ScopeFieldIR[] = []
-        const seenScopeKeys = new Set<string>()
-
-        for (const expr of candidateExprs) {
-            const exprParts = expr.split('.')
-            const lastLower = exprParts[exprParts.length - 1].toLowerCase()
-            const prevLower = exprParts.length >= 2 ? exprParts[exprParts.length - 2].toLowerCase() : null
-            if (
-                !workspaceResolvableNamesLower.has(lastLower) &&
-                (prevLower == null || !workspaceResolvableNamesLower.has(prevLower))
-            ) {
-                continue
-            }
-            const res = await deps.pathResolver.resolvePathDetailed(expr, callerScope.uri, '')
-            if (res.status === 'error') {
-                shadowedWorkspaceBuiltins.add(cacheKey)
-                continue
-            }
-            if (res.status === 'resolved' && deps.isUriInWorkspace(res.uri)) {
-                shadowedWorkspaceBuiltins.add(cacheKey)
-                const targetFileScopes = fileIRs.get(res.canonicalKey)?.scopes ?? []
-                // Primary function match
-                const primary = targetFileScopes.find(s => s.isPrimaryFunction)
-                if (primary != null && !seenScopeKeys.has(primary.scopeKey)) {
-                    seenScopeKeys.add(primary.scopeKey)
-                    resolvedTargets.push(primary)
-                    continue
-                }
-                // Static method match (e.g., `aa.internal.validate.realScalarInRange` -> class `validate`, method `realScalarInRange`)
-                const lastSeg = expr.split('.').pop()
-                if (lastSeg != null) {
-                    const staticMethod = targetFileScopes.find(s => s.isClassMethod && s.isStaticMethod && s.shortName === lastSeg)
-                    if (staticMethod != null && !seenScopeKeys.has(staticMethod.scopeKey)) {
-                        seenScopeKeys.add(staticMethod.scopeKey)
-                        resolvedTargets.push(staticMethod)
-                    }
-                }
-            }
-        }
-
-        let outcome: ScopeFieldIR | 'external' | 'ambiguous' = 'external'
-        if (resolvedTargets.length === 1) {
-            outcome = resolvedTargets[0]
-        } else if (resolvedTargets.length > 1) {
-            outcome = 'ambiguous'
-        }
-        callResolveCache.set(cacheKey, outcome)
-        return outcome
-    }
-
-    // Pre-collect all CallExpr callee names per scope so the fixed-point loop is purely synchronous & fast!
-    const preResolvedCalls = new Map<string, ScopeFieldIR | 'external' | 'ambiguous'>()
-    const collectCallsInExpr = (expr: FieldExpr, localVars: ReadonlySet<string>, out: Set<string>): void => {
-        switch (expr.kind) {
-            case 'var':
-                if (!localVars.has(expr.name)) {
-                    out.add(expr.name)
-                }
-                break
-            case 'call':
-                out.add(expr.calleeName)
-                for (const a of expr.args) {
-                    collectCallsInExpr(a, localVars, out)
-                }
-                break
-            case 'dynamic_field':
-                collectCallsInExpr(expr.base, localVars, out)
-                collectCallsInExpr(expr.keyExpr, localVars, out)
-                break
-            case 'indexed_access':
-                collectCallsInExpr(expr.base, localVars, out)
-                for (const idx of expr.indexExprs) {
-                    collectCallsInExpr(idx, localVars, out)
-                }
-                for (const seg of expr.trailingSegments) {
-                    if (seg.kind === 'dynamic') {
-                        collectCallsInExpr(seg.keyExpr, localVars, out)
-                    } else if (seg.kind === 'index') {
-                        for (const idx of seg.indexExprs) {
-                            collectCallsInExpr(idx, localVars, out)
-                        }
-                    }
-                }
-                break
-            case 'struct_literal':
-                for (const e of expr.entries) {
-                    collectCallsInExpr(e.value, localVars, out)
-                }
-                for (const dk of expr.dynamicKeyExprs) {
-                    collectCallsInExpr(dk, localVars, out)
-                }
-                if (expr.conversionArg != null) {
-                    collectCallsInExpr(expr.conversionArg, localVars, out)
-                }
-                break
-            case 'isfield':
-            case 'rmfield':
-                collectCallsInExpr(expr.base, localVars, out)
-                if (expr.dynamicKey != null) {
-                    collectCallsInExpr(expr.dynamicKey, localVars, out)
-                }
-                break
-            case 'fieldnames':
-                collectCallsInExpr(expr.base, localVars, out)
-                break
-            case 'setfield':
-            case 'getfield':
-            case 'orderfields':
-                for (const a of expr.allArgs) {
-                    collectCallsInExpr(a, localVars, out)
-                }
-                break
-            case 'cell_literal':
-                for (const el of expr.elements) {
-                    collectCallsInExpr(el, localVars, out)
-                }
-                break
-            case 'short_circuit':
-                for (const op of expr.operands) {
-                    collectCallsInExpr(op, localVars, out)
-                }
-                break
-            case 'unary_not':
-                collectCallsInExpr(expr.operand, localVars, out)
-                break
-            case 'composite':
-                for (const s of expr.subExprs) {
-                    collectCallsInExpr(s, localVars, out)
-                }
-                break
-            case 'anonymous_func':
-                collectCallsInExpr(expr.bodyExpr, localVars, out)
-                break
-            default:
-                break
-        }
-    }
-    const collectCallsInTarget = (lhs: AssignLhsTarget, localVars: ReadonlySet<string>, out: Set<string>): void => {
-        if (lhs.kind === 'dynamic_field') {
-            collectCallsInExpr(lhs.keyExpr, localVars, out)
-            for (const te of lhs.trailingExprs ?? []) {
-                collectCallsInExpr(te, localVars, out)
-            }
-        } else if (lhs.kind === 'indexed') {
-            for (const idx of lhs.indexExprs) {
-                collectCallsInExpr(idx, localVars, out)
-            }
-        }
-    }
-    const collectCallsInStmts = (stmts: readonly FieldStmt[], localVars: ReadonlySet<string>, out: Set<string>): void => {
-        for (const s of stmts) {
-            if (s.kind === 'assign') {
-                collectCallsInTarget(s.lhs, localVars, out)
-                collectCallsInExpr(s.rhs, localVars, out)
-            } else if (s.kind === 'multi_assign') {
-                for (const t of s.targets) {
-                    collectCallsInTarget(t, localVars, out)
-                }
-                collectCallsInExpr(s.rhs, localVars, out)
-            } else if (s.kind === 'expr') {
-                collectCallsInExpr(s.expr, localVars, out)
-            } else if (s.kind === 'branch') {
-                if (s.switchExpr != null) {
-                    collectCallsInExpr(s.switchExpr, localVars, out)
-                }
-                for (const b of s.branches) {
-                    if (b.condExpr != null) {
-                        collectCallsInExpr(b.condExpr, localVars, out)
-                    }
-                    collectCallsInStmts(b.body, localVars, out)
-                }
-            } else if (s.kind === 'loop') {
-                if (s.iterOrCondExpr != null) {
-                    collectCallsInExpr(s.iterOrCondExpr, localVars, out)
-                }
-                if (s.loopKind === 'for' && s.isParfor !== true && s.loopVar != null) {
-                    out.add('char')
-                    out.add('string')
-                }
-                collectCallsInStmts(s.body, localVars, out)
-            } else if (s.kind === 'try_catch') {
-                collectCallsInStmts(s.tryBody, localVars, out)
-                if (s.catchBody != null) {
-                    collectCallsInStmts(s.catchBody, localVars, out)
-                }
-            } else if (s.kind === 'struct_merge') {
-                collectCallsInExpr(s.srcExpr, localVars, out)
-                for (const b of s.requiredBuiltins) {
-                    out.add(b)
-                }
-                collectCallsInStmts(s.fallbackStmts, localVars, out)
-            }
-        }
-    }
-
-    for (const sc of allScopesByKey.values()) {
-        const names = new Set<string>()
-        collectCallsInStmts(sc.statements, sc.localVarNames, names)
-        for (const name of names) {
-            const resolved = await resolveCallTarget(sc, name)
-            preResolvedCalls.set(`${sc.scopeKey}|${name}`, resolved)
-        }
-    }
-
-    const isBuiltinShadowedInWorkspace = (sc: ScopeFieldIR, builtinName: string): boolean => {
-        if (sc.shadowedBuiltins.has(builtinName)) {
-            return true
-        }
-        const key = `${sc.scopeKey}|${builtinName}`
-        if (shadowedWorkspaceBuiltins.has(key)) {
-            return true
-        }
-        const resolved = preResolvedCalls.get(key)
-        return resolved != null && resolved !== 'external'
-    }
-
-    // Cross-file transitive alwaysThrows fixed point across all resolved call edges
-    const alwaysThrowsScopes = new Set<string>()
-    const isDirectAlwaysThrowExprCrossFile = (sc: ScopeFieldIR, expr: FieldExpr): boolean => {
-        if (expr.kind === 'call') {
-            const cname = expr.calleeName
-            if ((cname === 'error' || cname === 'rethrow') && !isBuiltinShadowedInWorkspace(sc, cname)) {
-                return true
-            }
-            const resolved = preResolvedCalls.get(`${sc.scopeKey}|${cname}`)
-            return resolved != null && resolved !== 'external' && resolved !== 'ambiguous' && alwaysThrowsScopes.has(resolved.scopeKey)
-        }
-        if (
-            expr.kind === 'var' &&
-            !sc.localVarNames.has(expr.name) &&
-            !sc.globalVars.has(expr.name) &&
-            !sc.persistentVars.has(expr.name)
-        ) {
-            const resolved = preResolvedCalls.get(`${sc.scopeKey}|${expr.name}`)
-            return resolved != null && resolved !== 'external' && resolved !== 'ambiguous' && alwaysThrowsScopes.has(resolved.scopeKey)
-        }
-        return false
-    }
-    const analyzeBlockThrowOutcomeCrossFile = (
-        sc: ScopeFieldIR,
-        stmts: readonly FieldStmt[]
-    ): { readonly alwaysThrows: boolean, readonly mayReturn: boolean, readonly mayBreakOrContinue: boolean } => {
-        let sawMayReturn = false
-        let sawMayBreakOrContinue = false
-        for (const stmt of stmts) {
-            if (stmt.kind === 'return') {
-                return { alwaysThrows: false, mayReturn: true, mayBreakOrContinue: sawMayBreakOrContinue }
-            }
-            if (stmt.kind === 'break' || stmt.kind === 'continue') {
-                return { alwaysThrows: false, mayReturn: sawMayReturn, mayBreakOrContinue: true }
-            }
-            if (stmt.kind === 'expr' && isDirectAlwaysThrowExprCrossFile(sc, stmt.expr)) {
-                return { alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue, mayReturn: sawMayReturn, mayBreakOrContinue: sawMayBreakOrContinue }
-            }
-            if ((stmt.kind === 'assign' || stmt.kind === 'multi_assign') && isDirectAlwaysThrowExprCrossFile(sc, stmt.rhs)) {
-                return { alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue, mayReturn: sawMayReturn, mayBreakOrContinue: sawMayBreakOrContinue }
-            }
-            if (stmt.kind === 'struct_merge' && stmt.requiredBuiltins.some(b => isBuiltinShadowedInWorkspace(sc, b))) {
-                const fbOutcome = analyzeBlockThrowOutcomeCrossFile(sc, stmt.fallbackStmts)
-                if (fbOutcome.alwaysThrows) {
-                    return { alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue, mayReturn: sawMayReturn || fbOutcome.mayReturn, mayBreakOrContinue: sawMayBreakOrContinue || fbOutcome.mayBreakOrContinue }
-                }
-                if (fbOutcome.mayReturn) {
-                    sawMayReturn = true
-                }
-                if (fbOutcome.mayBreakOrContinue) {
-                    sawMayBreakOrContinue = true
-                }
-            } else if (stmt.kind === 'branch') {
-                const bOutcomes = stmt.branches.map(b => analyzeBlockThrowOutcomeCrossFile(sc, b.body))
-                const branchAlwaysThrows = stmt.hasElseOrOtherwise && bOutcomes.length > 0 && bOutcomes.every(o => o.alwaysThrows)
-                const branchMayReturn = bOutcomes.some(o => o.mayReturn)
-                const branchMayBreakOrContinue = bOutcomes.some(o => o.mayBreakOrContinue)
-                if (branchAlwaysThrows) {
-                    return { alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue, mayReturn: sawMayReturn, mayBreakOrContinue: sawMayBreakOrContinue }
-                }
-                if (branchMayReturn) {
-                    sawMayReturn = true
-                }
-                if (branchMayBreakOrContinue) {
-                    sawMayBreakOrContinue = true
-                }
-            } else if (stmt.kind === 'loop') {
-                const bodyOutcome = analyzeBlockThrowOutcomeCrossFile(sc, stmt.body)
-                if (
-                    stmt.loopKind === 'for' &&
-                    stmt.isParfor !== true &&
-                    stmt.iterOrCondExpr != null
-                ) {
-                    const staticKeys = parseStaticRowStringArrayLiterals(stmt.iterOrCondExpr)
-                    if (
-                        staticKeys != null &&
-                        staticKeys.length >= 1 &&
-                        bodyOutcome.alwaysThrows &&
-                        !bodyOutcome.mayReturn &&
-                        !bodyOutcome.mayBreakOrContinue
-                    ) {
-                        return { alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue, mayReturn: sawMayReturn, mayBreakOrContinue: sawMayBreakOrContinue }
-                    }
-                }
-                if (bodyOutcome.mayReturn) {
-                    sawMayReturn = true
-                }
-            } else if (stmt.kind === 'try_catch') {
-                const tryOutcome = analyzeBlockThrowOutcomeCrossFile(sc, stmt.tryBody)
-                const catchOutcome = stmt.catchBody != null
-                    ? analyzeBlockThrowOutcomeCrossFile(sc, stmt.catchBody)
-                    : null
-                if (tryOutcome.alwaysThrows && catchOutcome?.alwaysThrows === true) {
-                    return { alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue, mayReturn: sawMayReturn, mayBreakOrContinue: sawMayBreakOrContinue }
-                }
-                if (tryOutcome.mayReturn || catchOutcome?.mayReturn === true) {
-                    sawMayReturn = true
-                }
-                if (tryOutcome.mayBreakOrContinue || catchOutcome?.mayBreakOrContinue === true) {
-                    sawMayBreakOrContinue = true
-                }
-            }
-        }
-        return { alwaysThrows: false, mayReturn: sawMayReturn, mayBreakOrContinue: sawMayBreakOrContinue }
-    }
-    let atChanged = true
-    while (atChanged) {
-        atChanged = false
-        for (const sc of allScopesByKey.values()) {
-            if (alwaysThrowsScopes.has(sc.scopeKey) || sc.isScriptGlobal) {
-                continue
-            }
-            if (analyzeBlockThrowOutcomeCrossFile(sc, sc.statements).alwaysThrows) {
-                alwaysThrowsScopes.add(sc.scopeKey)
-                atChanged = true
-            }
-        }
-    }
+    // 2. Resolve calls and definite throws with attempt-local workspace evidence
+    const fieldCalls = await FieldCallAnalysis.create(fileIRs, allScopesByKey, workspaceResolvableNamesLower, deps)
 
     // 3. Joint Bounded Fixed-Point Construction of Directed Value-Version Graph & Summaries
     //    Use a deterministic single-pass graph per iteration while tracking convergence by
@@ -2806,7 +2426,7 @@ async function buildWorkspaceFieldGraph (
                             !sc.globalVars.has(expr.name) &&
                             !sc.persistentVars.has(expr.name)
                         ) {
-                            const resolvedBare = preResolvedCalls.get(`${sc.scopeKey}|${expr.name}`)
+                            const resolvedBare = fieldCalls.get(sc, expr.name)
                             if (resolvedBare != null && resolvedBare !== 'external' && resolvedBare !== 'ambiguous') {
                                 const outs = evalCallExpr({
                                     kind: 'call',
@@ -3728,7 +3348,7 @@ async function buildWorkspaceFieldGraph (
                 minOutputs: number
             ): VersionSet[] => {
                 const argVersions: VersionSet[] = callExpr.args.map(a => evalExpr(a, conditional, curEnv))
-                const resolved = preResolvedCalls.get(`${sc.scopeKey}|${callExpr.calleeName}`) ?? 'external'
+                const resolved = fieldCalls.get(sc, callExpr.calleeName) ?? 'external'
                 const outCount = Math.max(1, minOutputs)
 
                 if (resolved === 'ambiguous') {
@@ -4832,7 +4452,7 @@ async function buildWorkspaceFieldGraph (
                             break
                         case 'expr': {
                             evalExpr(stmt.expr, effConditional, curEnv)
-                            if (isDirectAlwaysThrowExprCrossFile(sc, stmt.expr)) {
+                            if (fieldCalls.isDirectAlwaysThrowExpr(sc, stmt.expr)) {
                                 throwEnvs.push(cloneEnv(curEnv))
                                 return {
                                     env: curEnv,
@@ -4848,7 +4468,7 @@ async function buildWorkspaceFieldGraph (
                         }
                         case 'assign': {
                             const rhsVs = evalExpr(stmt.rhs, effConditional, curEnv)
-                            if (isDirectAlwaysThrowExprCrossFile(sc, stmt.rhs)) {
+                            if (fieldCalls.isDirectAlwaysThrowExpr(sc, stmt.rhs)) {
                                 throwEnvs.push(cloneEnv(curEnv))
                                 return {
                                     env: curEnv,
@@ -4871,7 +4491,7 @@ async function buildWorkspaceFieldGraph (
                                 const single = evalExpr(stmt.rhs, effConditional, curEnv)
                                 outs = [single]
                             }
-                            if (isDirectAlwaysThrowExprCrossFile(sc, stmt.rhs)) {
+                            if (fieldCalls.isDirectAlwaysThrowExpr(sc, stmt.rhs)) {
                                 throwEnvs.push(cloneEnv(curEnv))
                                 return {
                                     env: curEnv,
@@ -4889,7 +4509,7 @@ async function buildWorkspaceFieldGraph (
                             break
                         }
                         case 'struct_merge': {
-                            if (stmt.requiredBuiltins.some(b => isBuiltinShadowedInWorkspace(sc, b))) {
+                            if (stmt.requiredBuiltins.some(b => fieldCalls.isBuiltinShadowedInWorkspace(sc, b))) {
                                 const fbRes = execStmts(stmt.fallbackStmts, curEnv, effConditional, captureThrowPoints)
                                 curEnv = fbRes.env
                                 breakEnvs.push(...fbRes.breakEnvs)
@@ -5157,7 +4777,7 @@ async function buildWorkspaceFieldGraph (
                                             outputParams: sc.outputParams,
                                             laterMentionedVars: laterMentions
                                         })
-                                        if (safeAlias != null && isBuiltinShadowedInWorkspace(sc, safeAlias.builtinName)) {
+                                        if (safeAlias != null && fieldCalls.isBuiltinShadowedInWorkspace(sc, safeAlias.builtinName)) {
                                             safeAlias = null
                                         }
                                     }
@@ -5296,7 +4916,7 @@ async function buildWorkspaceFieldGraph (
                                 })
                                 if (
                                     unspecAlias != null &&
-                                    !isBuiltinShadowedInWorkspace(sc, unspecAlias.builtinName) &&
+                                    !fieldCalls.isBuiltinShadowedInWorkspace(sc, unspecAlias.builtinName) &&
                                     !specializedKeyParamNames.has(unspecAlias.aliasVar)
                                 ) {
                                     specializedKeyParamNames.add(unspecAlias.aliasVar)
