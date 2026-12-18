@@ -3,6 +3,7 @@
 import assert from 'assert'
 import {
     canonicalFileKey,
+    classifyCanonicalFileKey,
     dirnameNormalizedPath,
     getAssociatedClassdefUriFromClassFolder,
     isInPrivateFolder,
@@ -10,6 +11,7 @@ import {
     joinNormalizedPath,
     normalizeFileSystemPath,
     normalizeMatlabSourceText,
+    prepareCanonicalFolderKey,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../../src/utils/CanonicalUriUtils'
@@ -108,6 +110,35 @@ describe('CanonicalUriUtils', () => {
             assert.strictEqual(isPathWithinFolder('/repo/foo/a.m', '/repo/foo', 'linux'), true)
             assert.strictEqual(isPathWithinFolder('/repo/foobar/a.m', '/repo/foo', 'linux'), false)
             assert.strictEqual(isPathWithinFolder('/repo/Foo/a.m', '/repo/foo', 'linux'), false)
+        })
+    })
+
+    describe('#classifyCanonicalFileKey', () => {
+        it('distinguishes exact keys, strict descendants, siblings, authorities, and non-file keys', () => {
+            const windowsFolder = prepareCanonicalFolderKey('file:///C:/repo/%40Solo', 'win32')
+            assert.strictEqual(
+                classifyCanonicalFileKey(canonicalFileKey('file:///c:/REPO/%40Solo', 'win32'), windowsFolder),
+                'exact'
+            )
+            assert.strictEqual(
+                classifyCanonicalFileKey(canonicalFileKey('file:///C:/repo/@Solo/nested/My%20File.m', 'win32'), windowsFolder),
+                'descendant'
+            )
+            assert.strictEqual(
+                classifyCanonicalFileKey(canonicalFileKey('file:///C:/repo/@Solo2/Solo.m', 'win32'), windowsFolder),
+                'outside'
+            )
+
+            const uncFolder = prepareCanonicalFolderKey('\\\\SERVER\\Share\\Root', 'win32')
+            assert.strictEqual(
+                classifyCanonicalFileKey(canonicalFileKey('file://server/share/root/Child.m', 'win32'), uncFolder),
+                'descendant'
+            )
+
+            const posixRoot = prepareCanonicalFolderKey('file:///', 'linux')
+            assert.strictEqual(classifyCanonicalFileKey(canonicalFileKey('/local/a.m', 'linux'), posixRoot), 'descendant')
+            assert.strictEqual(classifyCanonicalFileKey(canonicalFileKey('file://server/share/a.m', 'linux'), posixRoot), 'outside')
+            assert.strictEqual(classifyCanonicalFileKey(canonicalFileKey('untitled:Untitled-1', 'linux'), posixRoot), 'outside')
         })
     })
 

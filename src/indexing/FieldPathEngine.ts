@@ -7292,6 +7292,15 @@ interface ProducedTreeAcc {
     readonly origins: Set<string>
 }
 
+/**
+ * An owned working tree: callers may mutate its root map, origins and unresolved findings.
+ * Existing fields remain shared until copied along the path being changed.
+ */
+interface ProducedTreeResult {
+    readonly tree: ProducedTreeAcc
+    readonly hitCycle: boolean
+}
+
 interface MaterializationBudget {
     remaining: number
     exhausted: boolean
@@ -7496,7 +7505,7 @@ function joinProducedTrees (
         return makeEmptyProducedTree()
     }
     if (trees.length === 1 && !hasAbsentBranch) {
-        return shallowCloneProducedTreeAcc(trees[0])
+        return trees[0]
     }
     let analysisLimited = false
     const unresolved = new FieldCandidates()
@@ -8444,8 +8453,8 @@ export async function describeStructShape (
         rhsVs: VersionSet,
         baseDepth: number,
         parentRelPrefix: readonly string[]
-    ): { readonly tree: ProducedTreeAcc, readonly hitCycle: boolean } => {
-        const out = shallowCloneProducedTreeAcc(base)
+    ): ProducedTreeResult => {
+        const out = base
         if (rel.length === 0) {
             return { tree: out, hitCycle: false }
         }
@@ -8527,7 +8536,7 @@ export async function describeStructShape (
     }
 
     const deletePathFromProducedTree = (base: ProducedTreeAcc, rel: readonly string[]): ProducedTreeAcc => {
-        const out = shallowCloneProducedTreeAcc(base)
+        const out = base
         if (rel.length === 0) {
             out.fields.clear()
             out.truncatedByDepth = false
@@ -8553,7 +8562,7 @@ export async function describeStructShape (
         prefixPath: readonly string[],
         depth: number,
         relPrefix: readonly string[]
-    ): { readonly tree: ProducedTreeAcc, readonly hitCycle: boolean } => {
+    ): ProducedTreeResult => {
         if (materializationBudget.exhausted) {
             const cap = makeEmptyProducedTree()
             cap.analysisLimited = true
@@ -9092,7 +9101,7 @@ export async function describeStructShape (
         prefixPath: readonly string[],
         depth: number,
         relPrefix: readonly string[]
-    ): { readonly tree: ProducedTreeAcc, readonly hitCycle: boolean } => {
+    ): ProducedTreeResult => {
         if (vs.size === 0) {
             return { tree: makeEmptyProducedTree(), hitCycle: false }
         }

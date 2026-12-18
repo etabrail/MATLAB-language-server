@@ -151,6 +151,48 @@ export function canonicalFileKey (
     return `raw:${uriOrFsPath}`
 }
 
+export interface PreparedCanonicalFolderKey {
+    readonly folderKey: string
+    readonly descendantPrefix: string | null
+    readonly rejectsPosixAuthority: boolean
+}
+
+export type CanonicalFolderContainment = 'outside' | 'exact' | 'descendant'
+
+/** Prepares one canonical folder key for repeated exact and strict-descendant comparisons. */
+export function prepareCanonicalFolderKey (
+    folderUriOrPath: string,
+    platform: NodeJS.Platform = process.platform
+): PreparedCanonicalFolderKey {
+    const folderKey = canonicalFileKey(folderUriOrPath, platform)
+    if (!folderKey.startsWith('file:')) {
+        return { folderKey, descendantPrefix: null, rejectsPosixAuthority: false }
+    }
+    const sep = platform === 'win32' ? '\\' : '/'
+    return {
+        folderKey,
+        descendantPrefix: folderKey.endsWith(sep) ? folderKey : `${folderKey}${sep}`,
+        rejectsPosixAuthority: platform !== 'win32' && !folderKey.startsWith('file://')
+    }
+}
+
+/** Classifies a canonical file key without reparsing either URI or normalizing indexed entries again. */
+export function classifyCanonicalFileKey (
+    fileKey: string,
+    folder: PreparedCanonicalFolderKey
+): CanonicalFolderContainment {
+    if (folder.descendantPrefix == null || !fileKey.startsWith('file:')) {
+        return 'outside'
+    }
+    if (fileKey === folder.folderKey) {
+        return 'exact'
+    }
+    if (folder.rejectsPosixAuthority && fileKey.startsWith('file://')) {
+        return 'outside'
+    }
+    return fileKey.startsWith(folder.descendantPrefix) ? 'descendant' : 'outside'
+}
+
 /**
  * Converts a filesystem path or file: URI into the single canonical URI representation
  * stored on MatlabCodeInfo.uri and returned in LSP Location objects.

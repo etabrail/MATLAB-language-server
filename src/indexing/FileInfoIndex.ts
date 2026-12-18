@@ -5,8 +5,11 @@ import type PhysicalFileAnalysis from './PhysicalFileAnalysis'
 import Logger from '../logging/Logger'
 import {
     canonicalFileKey,
+    CanonicalFolderContainment,
+    classifyCanonicalFileKey,
     getAssociatedClassdefUriFromClassFolder,
-    isPathWithinFolder,
+    PreparedCanonicalFolderKey,
+    prepareCanonicalFolderKey,
     toCanonicalFileUri
 } from '../utils/CanonicalUriUtils'
 
@@ -200,6 +203,15 @@ export interface TrackedFileInfoView {
 
 export interface ClearFolderOptions {
     preserveOpen?: boolean
+}
+
+function matchesCanonicalFolder (
+    entry: Readonly<FileIndexEntry>,
+    folder: PreparedCanonicalFolderKey,
+    includeExact: boolean
+): boolean {
+    const containment: CanonicalFolderContainment = classifyCanonicalFileKey(entry.canonicalKey, folder)
+    return containment === 'descendant' || (includeExact && containment === 'exact')
 }
 
 interface ClassFileContribution {
@@ -726,16 +738,17 @@ class FileInfoIndex {
      */
     clearFolder (folderUriOrPath: string, options: ClearFolderOptions = {}): string[] {
         const preserveOpen = options.preserveOpen === true
+        const folderKey = prepareCanonicalFolderKey(folderUriOrPath)
         const removedKeys: string[] = []
         const removedSet = new Set<string>()
         const affectedClassKeys = new Set<string>()
         const removedClassdefKeys = new Set<string>()
 
         for (const [key, entry] of this.entriesByKey.entries()) {
-            if (preserveOpen && entry.lifecycleState === 'open') {
+            if (!matchesCanonicalFolder(entry, folderKey, true)) {
                 continue
             }
-            if (!isPathWithinFolder(entry.uri, folderUriOrPath)) {
+            if (preserveOpen && entry.lifecycleState === 'open') {
                 continue
             }
             if (entry.associatedClassKey != null) {
@@ -801,6 +814,28 @@ class FileInfoIndex {
 
     getEntryByCanonicalKey (canonicalKey: string): Readonly<FileIndexEntry> | undefined {
         return this.entriesByKey.get(canonicalKey)
+    }
+
+    /** Iterates matching entries in index order without copying the index. */
+    * getEntriesWithinFolder (
+        folder: PreparedCanonicalFolderKey,
+        includeExact = true
+    ): IterableIterator<Readonly<FileIndexEntry>> {
+        for (const entry of this.entriesByKey.values()) {
+            if (matchesCanonicalFolder(entry, folder, includeExact)) {
+                yield entry
+            }
+        }
+    }
+
+    /** Stops at the first matching entry. */
+    hasEntriesWithinFolder (folder: PreparedCanonicalFolderKey, includeExact = true): boolean {
+        for (const entry of this.entriesByKey.values()) {
+            if (matchesCanonicalFolder(entry, folder, includeExact)) {
+                return true
+            }
+        }
+        return false
     }
 
     getCurrentGeneration (uri: string): number | undefined {

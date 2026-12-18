@@ -31,6 +31,7 @@ import {
     isPathWithinFolder,
     normalizeFileSystemPath,
     normalizeMatlabSourceText,
+    prepareCanonicalFolderKey,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../utils/CanonicalUriUtils'
@@ -1119,6 +1120,7 @@ export default class MutationPlanManager {
 
             for (const uri of changedUris) {
                 const key = canonicalFileKey(uri)
+                const canonicalFolderKey = prepareCanonicalFolderKey(uri)
                 const fsPath = tryGetNormalizedFsPath(uri)
                 if (fsPath == null) {
                     failedUris.push(uri)
@@ -1149,9 +1151,7 @@ export default class MutationPlanManager {
                 if (stat == null) {
                     // Deleted file or directory: must be absent from index and eligible set (including descendants)
                     const residualEntry = this.deps.fileInfoIndex.getEntryByCanonicalKey(key)
-                    const hasResidualDescendant = Array.from(this.deps.fileInfoIndex.getAllEntries()).some(e =>
-                        isPathWithinFolder(e.uri, uri)
-                    )
+                    const hasResidualDescendant = this.deps.fileInfoIndex.hasEntriesWithinFolder(canonicalFolderKey, false)
                     if (residualEntry != null || wsState.eligibleFileKeys.has(key) || hasResidualDescendant) {
                         failedUris.push(uri)
                     }
@@ -1212,10 +1212,9 @@ export default class MutationPlanManager {
                     }
                     if (dirConverged) {
                         // Verify ZERO stale tracked closed descendants remain under this directory
-                        for (const tracked of this.deps.fileInfoIndex.getAllEntries()) {
+                        for (const tracked of this.deps.fileInfoIndex.getEntriesWithinFolder(canonicalFolderKey, false)) {
                             if (
                                 tracked.lifecycleState === 'closed' &&
-                                isPathWithinFolder(tracked.uri, uri) &&
                                 !discoveredKeys.has(tracked.canonicalKey)
                             ) {
                                 dirConverged = false
@@ -1236,9 +1235,7 @@ export default class MutationPlanManager {
                     failedUris.push(uri)
                     continue
                 }
-                const hasResidualDescendant = Array.from(this.deps.fileInfoIndex.getAllEntries()).some(e =>
-                    e.canonicalKey !== key && isPathWithinFolder(e.uri, uri)
-                )
+                const hasResidualDescendant = this.deps.fileInfoIndex.hasEntriesWithinFolder(canonicalFolderKey, false)
                 if (hasResidualDescendant) {
                     failedUris.push(uri)
                     continue

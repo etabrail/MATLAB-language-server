@@ -33,8 +33,7 @@ import ClientCapabilitiesManager from '../../lifecycle/ClientCapabilitiesManager
 import {
     buildClassHierarchyIndex,
     ClassHierarchyIndex,
-    ExternalClassMetadataProvider,
-    getWorkspaceMethodAttributes
+    ExternalClassMetadataProvider
 } from '../../indexing/ClassHierarchyIndex'
 import { ConsistencyInvalidatedError } from '../../indexing/MatlabNavigationSession'
 import { RecordedReferenceOccurrence } from '../../indexing/ReferenceOccurrences'
@@ -50,16 +49,13 @@ import {
 import {
     CrossFileReferencesDependencies,
     partialReferenceReason,
-    isStaticMethodTarget,
     resolveTargetDescriptor,
     TargetDescriptor
 } from '../../indexing/CrossFileReferenceEngine'
 import { captureWorkspaceAnalysisSnapshot } from '../../indexing/WorkspaceAnalysisSnapshot'
 import {
-    classifyPropertyAttributes,
     extractAccessorPropertySuffixRange,
     findOpenDocumentByUri,
-    findPropertyAccessors,
     getScopeUri,
     SourceIndex
 } from '../../indexing/MatlabSourceRecovery'
@@ -71,6 +67,7 @@ import {
     validateMatlabRename
 } from '../../refactoring/MatlabRenameValidator'
 import MutationPathPolicy from '../../refactoring/MutationPathPolicy'
+import MutationLayoutResolver from '../../refactoring/MutationLayoutResolver'
 import { RenameEditSet } from '../../refactoring/RenameEditSet'
 import {
     canonicalFileKey,
@@ -489,6 +486,7 @@ class RenameSymbolProvider {
         > {
         const deps = this.crossFileDeps
         const pathPolicy = new MutationPathPolicy(deps.workspaceIndexer.getWorkspaceFolderUris(), 'rename')
+        const layoutResolver = new MutationLayoutResolver(this.fileInfoIndex, documentManager, hierarchy)
 
         // ---- Case 1: File-local targets (`local_file`) ----
         if (target.kind === 'local_file') {
@@ -501,27 +499,11 @@ class RenameSymbolProvider {
             if (hasPrivateFolderSegment(defUri)) {
                 return { ok: false, status: 'unsupported', reason: 'Renaming private/ folder functions is not supported.' }
             }
-            const entry = this.fileInfoIndex.getEntry(defUri)
-            const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
-            if (entry == null || codeInfo == null) {
-                return { ok: false, status: 'partial', reason: `Primary function file is not indexed: ${defUri}` }
+            const layout = layoutResolver.resolveStandaloneFunction(target)
+            if (!layout.ok) {
+                return layout
             }
-            if (codeInfo.globalScopeInfo.classScope != null || codeInfo.associatedClassInfo != null) {
-                return { ok: false, status: 'unsupported', reason: 'Target file is a class or @Class member, not a standalone primary function.' }
-            }
-            const parentFolder = FileNameUtils.getParentFolderName(defUri)
-            if (parentFolder?.startsWith('@') === true) {
-                return { ok: false, status: 'unsupported', reason: 'Target file resides inside an @Class folder.' }
-            }
-            const fileBase = FileNameUtils.getFileBasenameWithoutExt(defUri)
-            if (fileBase == null || fileBase !== oldName) {
-                return {
-                    ok: false,
-                    status: 'unsupported',
-                    reason: `Function name "${oldName}" does not match physical file basename "${fileBase ?? '<unknown>'}".`
-                }
-            }
-            const defFsPath = tryGetNormalizedFsPath(defUri)
+            const { defFsPath } = layout
             if (defFsPath == null) {
                 return { ok: false, status: 'partial', reason: `Cannot resolve filesystem path for ${defUri}` }
             }
@@ -549,25 +531,11 @@ class RenameSymbolProvider {
             if (hasPrivateFolderSegment(defUri)) {
                 return { ok: false, status: 'unsupported', reason: 'Renaming classes inside private/ folders is not supported.' }
             }
-            const entry = this.fileInfoIndex.getEntry(defUri)
-            const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
-            const classInfo = codeInfo?.globalScopeInfo.classScope
-            const classdefInfo = classInfo?.classdefInfo
-            if (entry == null || codeInfo == null || classInfo == null) {
-                return { ok: false, status: 'partial', reason: `Class definition file is not indexed: ${defUri}` }
+            const layout = layoutResolver.resolveClass(target, 'rename')
+            if (!layout.ok) {
+                return layout
             }
-            if (classdefInfo == null) {
-                return { ok: false, status: 'unsupported', reason: 'Legacy non-classdef @Class folders are not supported for rename.' }
-            }
-            const fileBase = FileNameUtils.getFileBasenameWithoutExt(defUri)
-            if (fileBase == null || fileBase !== oldName) {
-                return {
-                    ok: false,
-                    status: 'unsupported',
-                    reason: `Class name "${oldName}" does not match physical file basename "${fileBase ?? '<unknown>'}".`
-                }
-            }
-            const defFsPath = tryGetNormalizedFsPath(defUri)
+            const { classInfo, defFsPath, isClassFolder, parentFolder } = layout
             if (defFsPath == null) {
                 return { ok: false, status: 'partial', reason: `Cannot resolve filesystem path for ${defUri}` }
             }
@@ -596,8 +564,6 @@ class RenameSymbolProvider {
                 })
             }
 
-            const parentFolder = FileNameUtils.getParentFolderName(defUri)
-            const isClassFolder = codeInfo.classDefFolder != null || parentFolder?.startsWith('@') === true
             if (!isClassFolder) {
                 const newFsPath = joinNormalizedPath(path.dirname(defFsPath), `${newName}.m`)
                 return {
@@ -654,31 +620,15 @@ class RenameSymbolProvider {
 
         // ---- Case 4: Strictly-private inline property (`local_class` property) ----
         if (target.kind === 'local_class' && target.memberKind === 'property') {
-            const classEntry = this.fileInfoIndex.getEntryByCanonicalKey(target.canonicalClassDefKey)
-            const classCodeInfo = classEntry?.status === 'ok' ? classEntry.codeInfo : undefined
-            const classInfo = classCodeInfo?.globalScopeInfo.classScope
-            const classdefInfo = classInfo?.classdefInfo
-            const sourceIndex = SourceIndex.forOpenDocumentEntry(classEntry, documentManager)
-            if (classEntry == null || classCodeInfo == null || classInfo == null || classdefInfo == null || sourceIndex == null) {
-                return { ok: false, status: 'partial', reason: 'Owning classdef source is unavailable.' }
+            const layout = layoutResolver.resolveProperty(target, 'rename')
+            if (!layout.ok) {
+                return layout
             }
-            const prop = classInfo.properties.get(oldName)
-            if (prop == null) {
-                return { ok: false, status: 'unsupported', reason: `Property "${oldName}" was not found on classdef.` }
-            }
-            const propAttrs = classifyPropertyAttributes(sourceIndex, classdefInfo, prop)
-            if (propAttrs.isStrictlyPrivateAccess !== true || propAttrs.isConstant !== false || propAttrs.isAbstract !== false) {
-                return {
-                    ok: false,
-                    status: 'unsupported',
-                    reason: 'Only strictly private, non-Constant, non-Abstract inline properties can be safely renamed.'
-                }
-            }
+            const { classDefUri, sourceIndex } = layout
 
             // Atomically rename any inline `get.<oldName>` / `set.<oldName>` accessor suffix!
-            const classDefUri = toCanonicalFileUri(classEntry.uri)
             const extraEditLocations: Location[] = []
-            for (const { prefix, fnInfo } of findPropertyAccessors(classInfo, oldName)) {
+            for (const { prefix, fnInfo } of layout.accessors) {
                 if (
                     fnInfo.functionScopeInfo == null ||
                     fnInfo.prototypeDeclaration != null ||
@@ -715,77 +665,14 @@ class RenameSymbolProvider {
             target.kind === 'private_static_method' ||
             (target.kind === 'local_class' && target.memberKind === 'method')
         ) {
-            const classEntry = this.fileInfoIndex.getEntryByCanonicalKey(target.canonicalClassDefKey)
-            const classCodeInfo = classEntry?.status === 'ok' ? classEntry.codeInfo : undefined
-            const classInfo = classCodeInfo?.globalScopeInfo.classScope
-            const classdefInfo = classInfo?.classdefInfo
-            if (classEntry == null || classCodeInfo == null || classInfo == null || classdefInfo == null) {
-                return { ok: false, status: 'partial', reason: 'Owning classdef file is not indexed.' }
+            const layout = layoutResolver.resolveMethod(target)
+            if (!layout.ok) {
+                return layout
             }
-
-            const classDefUri = toCanonicalFileUri(classEntry.uri)
-            const className = classdefInfo.declarationNameId.name
-            const methodInfo = classInfo.functionScopes.get(oldName)
-            if (methodInfo == null || methodInfo.functionScopeInfo == null) {
-                return {
-                    ok: false,
-                    status: 'unsupported',
-                    reason: `Method "${oldName}" implementation was not found on class "${className}".`
-                }
-            }
-
-            const methodUri = toCanonicalFileUri(getScopeUri(methodInfo.functionScopeInfo))
-            if (methodUri.length === 0) {
-                return { ok: false, status: 'partial', reason: `Could not resolve defining file URI for method "${oldName}".` }
-            }
-            const isExternalMethodFile = canonicalFileKey(methodUri) !== canonicalFileKey(classDefUri)
-
-            if (!isExternalMethodFile) {
+            if (layout.kind === 'inline') {
                 return { ok: true, plannedRenames: [], extraEditLocations: [] }
             }
-
-            // External `@Class/oldMethod.m`: MUST be prototyped in `Class.m` and have authoritative attributes!
-            if (methodInfo.prototypeDeclaration == null) {
-                return {
-                    ok: false,
-                    status: 'unsupported',
-                    reason: `External @Class method "${oldName}" has no prototype declaration in ${className}.m (default-public instance method).`
-                }
-            }
-
-            const classNode = hierarchy?.getWorkspaceClass(target.canonicalClassDefKey)
-            if (classNode == null) {
-                return {
-                    ok: false,
-                    status: 'partial',
-                    reason: `Could not verify authoritative method attributes for external method "${className}.${oldName}".`
-                }
-            }
-            const methodAttrs = getWorkspaceMethodAttributes(classNode, methodInfo)
-            if (methodAttrs.isStatic === 'unknown' || methodAttrs.isStrictlyPrivateAccess === 'unknown') {
-                return {
-                    ok: false,
-                    status: 'partial',
-                    reason: `External @Class method "${className}.${oldName}" has undetermined Static/Access attributes.`
-                }
-            }
-            if (
-                isStaticMethodTarget(target) &&
-                !methodAttrs.isStatic
-            ) {
-                return {
-                    ok: false,
-                    status: 'unsupported',
-                    reason: `External @Class method "${className}.${oldName}" is not authoritatively Static.`
-                }
-            }
-            if (target.kind === 'local_class' && !methodAttrs.isStrictlyPrivateAccess) {
-                return {
-                    ok: false,
-                    status: 'unsupported',
-                    reason: `External @Class method "${className}.${oldName}" is not strictly private.`
-                }
-            }
+            const { classDefUri, methodUri, methodScope, prototypeDeclaration } = layout
 
             const methodFileBase = FileNameUtils.getFileBasenameWithoutExt(methodUri)
             if (methodFileBase == null || methodFileBase !== oldName) {
@@ -807,8 +694,8 @@ class RenameSymbolProvider {
 
             const newMethodFsPath = joinNormalizedPath(path.dirname(methodFsPath), `${newName}.m`)
             const extraEditLocations: Location[] = [
-                { uri: classDefUri, range: methodInfo.prototypeDeclaration.declarationNameId.range },
-                { uri: methodUri, range: methodInfo.functionScopeInfo.declarationNameId.range }
+                { uri: classDefUri, range: prototypeDeclaration.declarationNameId.range },
+                { uri: methodUri, range: methodScope.declarationNameId.range }
             ]
 
             return {

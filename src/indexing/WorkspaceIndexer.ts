@@ -20,6 +20,7 @@ import {
 import {
     canonicalFileKey,
     isPathWithinFolder,
+    prepareCanonicalFolderKey,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../utils/CanonicalUriUtils'
@@ -186,6 +187,7 @@ export default class WorkspaceIndexer {
                     continue
                 }
                 seenKeys.add(canonicalKey)
+                const canonicalFolderKey = prepareCanonicalFolderKey(canonicalUri)
 
                 const fsPath = tryGetNormalizedFsPath(canonicalUri)
                 if (fsPath == null) {
@@ -193,16 +195,8 @@ export default class WorkspaceIndexer {
                 }
 
                 const enqueueFormerDeletions = (includeExact: boolean): void => {
-                    const seenDel = new Set<string>()
-                    for (const tracked of this.fileInfoIndex.getAllEntries()) {
-                        if (
-                            tracked.canonicalKey !== canonicalKey &&
-                            isPathWithinFolder(tracked.uri, canonicalUri) &&
-                            !seenDel.has(tracked.canonicalKey)
-                        ) {
-                            seenDel.add(tracked.canonicalKey)
-                            events.push({ uri: tracked.uri, type: FileChangeType.Deleted })
-                        }
+                    for (const tracked of this.fileInfoIndex.getEntriesWithinFolder(canonicalFolderKey, false)) {
+                        events.push({ uri: tracked.uri, type: FileChangeType.Deleted })
                     }
                     if (
                         includeExact &&
@@ -239,11 +233,7 @@ export default class WorkspaceIndexer {
                 if (stat == null) {
                     const hasTrackedEntry = this.fileInfoIndex.getEntryByCanonicalKey(canonicalKey) != null ||
                     this.eligibleFileKeys.has(canonicalKey) ||
-                    Array.from(this.fileInfoIndex.getAllEntries()).some(e => isPathWithinFolder(e.uri, canonicalUri)) ||
-                    Array.from(this.eligibleFileKeys).some(k => {
-                        const e = this.fileInfoIndex.getEntryByCanonicalKey(k)
-                        return e != null && isPathWithinFolder(e.uri, canonicalUri)
-                    })
+                    this.fileInfoIndex.hasEntriesWithinFolder(canonicalFolderKey, false)
                     if (hasTrackedEntry) {
                         events.push({ uri: canonicalUri, type: FileChangeType.Deleted })
                     }
@@ -269,7 +259,7 @@ export default class WorkspaceIndexer {
                     for (const file of discovered.files) {
                         discoveredKeys.add(file.canonicalKey)
                         const entry = this.fileInfoIndex.getEntryByCanonicalKey(file.canonicalKey)
-                        const isEligible = this.isUriEligibleForWorkspace(file.uri, config)
+                        const isEligible = this.isUriEligibleForWorkspace(file.uri, config, ignoreMatcher)
                         if (entry?.lifecycleState === 'open') {
                             if (isEligible && !this.eligibleFileKeys.has(file.canonicalKey)) {
                                 this.eligibleFileKeys.add(file.canonicalKey)
@@ -299,15 +289,8 @@ export default class WorkspaceIndexer {
                         }
                     }
                     // Reconcile tracked descendants that no longer exist on disk under this directory
-                    const deletedDescendantKeys = new Set<string>()
-                    for (const tracked of this.fileInfoIndex.getAllEntries()) {
-                        if (
-                            tracked.lifecycleState !== 'open' &&
-                        isPathWithinFolder(tracked.uri, canonicalUri) &&
-                        !discoveredKeys.has(tracked.canonicalKey) &&
-                        !deletedDescendantKeys.has(tracked.canonicalKey)
-                        ) {
-                            deletedDescendantKeys.add(tracked.canonicalKey)
+                    for (const tracked of this.fileInfoIndex.getEntriesWithinFolder(canonicalFolderKey, false)) {
+                        if (tracked.lifecycleState !== 'open' && !discoveredKeys.has(tracked.canonicalKey)) {
                             events.push({ uri: tracked.uri, type: FileChangeType.Deleted })
                         }
                     }
@@ -334,7 +317,7 @@ export default class WorkspaceIndexer {
                 }
 
                 const entry = this.fileInfoIndex.getEntryByCanonicalKey(canonicalKey)
-                const isEligible = this.isUriEligibleForWorkspace(canonicalUri, config)
+                const isEligible = this.isUriEligibleForWorkspace(canonicalUri, config, ignoreMatcher)
                 if (entry?.lifecycleState === 'open') {
                     if (isEligible && !this.eligibleFileKeys.has(canonicalKey)) {
                         this.eligibleFileKeys.add(canonicalKey)
@@ -392,7 +375,7 @@ export default class WorkspaceIndexer {
      * Checks whether a file URI is an eligible `.m` file inside the current workspace
      * folders and not excluded by workspace ignore rules.
      */
-    isUriEligibleForWorkspace (uri: string, config: Settings): boolean {
+    isUriEligibleForWorkspace (uri: string, config: Settings, ignoreMatcher?: WorkspaceIgnoreMatcher): boolean {
         if (!FileNameUtils.isMFile(uri) || this.cachedWorkspaceFolderUris.length === 0) {
             return false
         }
@@ -403,12 +386,12 @@ export default class WorkspaceIndexer {
         if (!isInWorkspace) {
             return false
         }
-        const ignoreMatcher = new WorkspaceIgnoreMatcher({
+        const matcher = ignoreMatcher ?? new WorkspaceIgnoreMatcher({
             ignoredPaths: config.ignoredPaths,
             ignoredPathsBaseUri: config.ignoredPathsBaseUri,
             workspaceFolderUris: this.cachedWorkspaceFolderUris
         })
-        return !ignoreMatcher.isFileIgnored(canonicalUri)
+        return !matcher.isFileIgnored(canonicalUri)
     }
 
     /**

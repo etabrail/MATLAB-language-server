@@ -740,5 +740,6 @@ The gate requires every case in Serena's `test/solidlsp/matlab/paired_cases.txt`
 | 283 | Mixed imports in one function and a wildcard import in another report `step2_import_hijack` at `4:4` then `step5_wildcard_reverse_capture` at `8:4` |
 | 284 | Two calls share one wildcard-import ambiguity row beside one resolved call and one missing call; Serena reports three unresolved sites and two hidden drops without exposing `pkgB` |
 | 285 | Named and position diagnostics share one report per source revision across five owners, repeat three pulls per operation, and observe a changed report |
+| 286 | Committed `@Solo` → `@Fresh` folder move records one delete/create watcher batch and matching synchronization set, omits the transient inner path, preserves `@Solo2`, and rebinds the moved class and method |
 
 Release or roll back the two builds together.

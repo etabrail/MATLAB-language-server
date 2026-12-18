@@ -22,12 +22,12 @@ import FileInfoIndex, {
     ScopedNamedRange
 } from '../../indexing/FileInfoIndex'
 import WorkspaceIndexer from '../../indexing/WorkspaceIndexer'
-import { ClassHierarchyIndex, getWorkspaceMethodAttributes } from '../../indexing/ClassHierarchyIndex'
-import { isStaticMethodTarget, partialReferenceReason, TargetDescriptor } from '../../indexing/CrossFileReferenceEngine'
+import { ClassHierarchyIndex } from '../../indexing/ClassHierarchyIndex'
+import { partialReferenceReason, TargetDescriptor } from '../../indexing/CrossFileReferenceEngine'
 import { KeyedRecordedReferenceOccurrence } from '../../indexing/ReferenceOccurrences'
 import {
-    classifyPropertyAttributes,
     findOpenDocumentByUri,
+    findPropertyAccessors,
     getScopeUri,
     SourceIndex
 } from '../../indexing/MatlabSourceRecovery'
@@ -35,6 +35,7 @@ import { evaluateMatlabContractGuards } from '../../refactoring/MatlabContractGu
 import type { ExpectedDirectoryTree } from '../../refactoring/MutationResourceInventory'
 import { MutationAnalysis, refuse, SafeDeleteDraft, SafeDeleteRefusal } from '../../refactoring/MutationAnalysis'
 import MutationPathPolicy from '../../refactoring/MutationPathPolicy'
+import MutationLayoutResolver from '../../refactoring/MutationLayoutResolver'
 import {
     canonicalFileKey,
     hasPrivateFolderSegment,
@@ -440,20 +441,6 @@ function findEnclosingFunctionScopeByDeclLocation (
     return null
 }
 
-function findPropertyAccessors (
-    classInfo: MatlabClassInfo,
-    propName: string
-): MatlabFunctionInfo[] {
-    const accessors: MatlabFunctionInfo[] = []
-    for (const prefix of ['get.', 'set.']) {
-        const acc = classInfo.functionScopes.get(`${prefix}${propName}`)
-        if (acc != null) {
-            accessors.push(acc)
-        }
-    }
-    return accessors
-}
-
 interface SafeDeleteProviderDependencies {
     readonly fileInfoIndex: FileInfoIndex
     readonly workspaceIndexer: WorkspaceIndexer
@@ -473,7 +460,7 @@ export default class SafeDeleteProvider {
             const classEntry = this.deps.fileInfoIndex.getEntryByCanonicalKey(target.canonicalClassDefKey)
             const classInfo = classEntry?.status === 'ok' ? classEntry.codeInfo?.globalScopeInfo.classScope : undefined
             if (classEntry != null && classInfo != null) {
-                coDeletedPropertyAccessors = findPropertyAccessors(classInfo, target.memberName)
+                coDeletedPropertyAccessors = findPropertyAccessors(classInfo, target.memberName).map(accessor => accessor.fnInfo)
                 if (coDeletedPropertyAccessors.length > 0 && blockingSites.length > 0) {
                     const classDefKey = canonicalFileKey(classEntry.uri)
                     blockingSites = blockingSites.filter(site => {
@@ -526,7 +513,6 @@ export default class SafeDeleteProvider {
             target,
             canonicalUri,
             documentManager,
-            coDeletedPropertyAccessors,
             hierarchy
         )
         if (!editOutcome.ok) {
@@ -545,7 +531,6 @@ export default class SafeDeleteProvider {
         target: TargetDescriptor,
         canonicalTargetUri: string,
         documentManager: TextDocuments<TextDocument>,
-        coDeletedPropertyAccessors: readonly MatlabFunctionInfo[],
         hierarchy?: ClassHierarchyIndex
     ): Promise<
         | {
@@ -562,6 +547,7 @@ export default class SafeDeleteProvider {
         }
         > {
         const pathPolicy = new MutationPathPolicy(this.deps.workspaceIndexer.getWorkspaceFolderUris(), 'delete')
+        const layoutResolver = new MutationLayoutResolver(this.deps.fileInfoIndex, documentManager, hierarchy)
 
         // ---- Case 1: Sole primary function (`public_function`) ----
         if (target.kind === 'public_function') {
@@ -569,26 +555,11 @@ export default class SafeDeleteProvider {
             if (hasPrivateFolderSegment(defUri)) {
                 return { ok: false, status: 'unsupported', reason: 'Deleting private/ folder functions is not supported.' }
             }
-            const entry = this.deps.fileInfoIndex.getEntry(defUri)
-            const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
-            if (entry == null || codeInfo == null) {
-                return { ok: false, status: 'partial', reason: `Primary function file is not indexed: ${defUri}` }
+            const layout = layoutResolver.resolveStandaloneFunction(target)
+            if (!layout.ok) {
+                return layout
             }
-            if (codeInfo.globalScopeInfo.classScope != null || codeInfo.associatedClassInfo != null) {
-                return { ok: false, status: 'unsupported', reason: 'Target file is a class or @Class member, not a standalone primary function.' }
-            }
-            const parentFolder = FileNameUtils.getParentFolderName(defUri)
-            if (parentFolder?.startsWith('@') === true) {
-                return { ok: false, status: 'unsupported', reason: 'Target file resides inside an @Class folder.' }
-            }
-            const fileBase = FileNameUtils.getFileBasenameWithoutExt(defUri)
-            if (fileBase == null || fileBase !== target.name) {
-                return {
-                    ok: false,
-                    status: 'unsupported',
-                    reason: `Function name "${target.name}" does not match physical file basename "${fileBase ?? '<unknown>'}".`
-                }
-            }
+            const { codeInfo, defFsPath } = layout
             if (codeInfo.globalScopeInfo.functionScopes.size > 1) {
                 return {
                     ok: false,
@@ -597,7 +568,6 @@ export default class SafeDeleteProvider {
                     reason: `Cannot delete primary function "${target.qualifiedName}" because the file also defines ${codeInfo.globalScopeInfo.functionScopes.size - 1} local helper function(s).`
                 }
             }
-            const defFsPath = tryGetNormalizedFsPath(defUri)
             if (defFsPath == null) {
                 return { ok: false, status: 'partial', reason: `Cannot resolve filesystem path for ${defUri}` }
             }
@@ -623,24 +593,11 @@ export default class SafeDeleteProvider {
             if (hasPrivateFolderSegment(defUri)) {
                 return { ok: false, status: 'unsupported', reason: 'Deleting classes inside private/ folders is not supported.' }
             }
-            const entry = this.deps.fileInfoIndex.getEntry(defUri)
-            const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
-            const classInfo = codeInfo?.globalScopeInfo.classScope
-            const classdefInfo = classInfo?.classdefInfo
-            if (entry == null || codeInfo == null || classInfo == null) {
-                return { ok: false, status: 'partial', reason: `Class definition file is not indexed: ${defUri}` }
+            const layout = layoutResolver.resolveClass(target, 'safe_delete')
+            if (!layout.ok) {
+                return layout
             }
-            if (classdefInfo == null) {
-                return { ok: false, status: 'unsupported', reason: 'Legacy non-classdef @Class folders are not supported for safe delete.' }
-            }
-            const fileBase = FileNameUtils.getFileBasenameWithoutExt(defUri)
-            if (fileBase == null || fileBase !== target.name) {
-                return {
-                    ok: false,
-                    status: 'unsupported',
-                    reason: `Class name "${target.name}" does not match physical file basename "${fileBase ?? '<unknown>'}".`
-                }
-            }
+            const { codeInfo, defFsPath, parentFolder, isClassFolder } = layout
             if (codeInfo.globalScopeInfo.functionScopes.size > 0) {
                 return {
                     ok: false,
@@ -650,10 +607,7 @@ export default class SafeDeleteProvider {
                 }
             }
 
-            const parentFolder = FileNameUtils.getParentFolderName(defUri)
-            const isClassFolder = codeInfo.classDefFolder != null || parentFolder?.startsWith('@') === true
             if (!isClassFolder) {
-                const defFsPath = tryGetNormalizedFsPath(defUri)
                 if (defFsPath == null) {
                     return { ok: false, status: 'partial', reason: `Cannot resolve filesystem path for ${defUri}` }
                 }
@@ -681,7 +635,6 @@ export default class SafeDeleteProvider {
                     reason: `Class name "${target.name}" does not match enclosing @Class folder "${parentFolder ?? '<unknown>'}".`
                 }
             }
-            const defFsPath = tryGetNormalizedFsPath(defUri)
             if (defFsPath == null) {
                 return { ok: false, status: 'partial', reason: `Cannot resolve filesystem path for ${defUri}` }
             }
@@ -780,27 +733,11 @@ export default class SafeDeleteProvider {
 
         // ---- Case 4: Strictly-private inline property (`local_class` property) ----
         if (target.kind === 'local_class' && target.memberKind === 'property') {
-            const classEntry = this.deps.fileInfoIndex.getEntryByCanonicalKey(target.canonicalClassDefKey)
-            const classCodeInfo = classEntry?.status === 'ok' ? classEntry.codeInfo : undefined
-            const classInfo = classCodeInfo?.globalScopeInfo.classScope
-            const classdefInfo = classInfo?.classdefInfo
-            const sourceIndex = SourceIndex.forOpenDocumentEntry(classEntry, documentManager)
-            if (classEntry == null || classCodeInfo == null || classInfo == null || classdefInfo == null || sourceIndex == null) {
-                return { ok: false, status: 'partial', reason: 'Owning classdef source is unavailable.' }
+            const layout = layoutResolver.resolveProperty(target, 'safe_delete')
+            if (!layout.ok) {
+                return layout
             }
-
-            const prop = classInfo.properties.get(target.memberName)
-            if (prop == null) {
-                return { ok: false, status: 'unsupported', reason: `Property "${target.memberName}" was not found on classdef.` }
-            }
-            const propAttrs = classifyPropertyAttributes(sourceIndex, classdefInfo, prop)
-            if (propAttrs.isStrictlyPrivateAccess !== true || propAttrs.isConstant !== false || propAttrs.isAbstract !== false) {
-                return {
-                    ok: false,
-                    status: 'unsupported',
-                    reason: 'Only strictly private, non-Constant, non-Abstract inline properties can be safely deleted.'
-                }
-            }
+            const { classDefUri, classInfo, classdefInfo, sourceIndex, prop } = layout
 
             const propRange = computeSafePropertyDeclarationRange(sourceIndex, classInfo, classdefInfo, prop)
             if (propRange == null) {
@@ -819,9 +756,8 @@ export default class SafeDeleteProvider {
                 }
             }
 
-            const classDefUri = toCanonicalFileUri(classEntry.uri)
             const edits: TextEdit[] = [propEdit]
-            for (const accessor of coDeletedPropertyAccessors) {
+            for (const { fnInfo: accessor } of layout.accessors) {
                 const accName = accessor.functionScopeInfo?.declarationNameId.name ??
                     accessor.prototypeDeclaration?.declarationNameId.name ??
                     '<accessor>'
@@ -863,8 +799,8 @@ export default class SafeDeleteProvider {
                 },
                 edits: orderedEdits
             }
-            const accSuffix = coDeletedPropertyAccessors.length > 0
-                ? ` and ${coDeletedPropertyAccessors.length} accessor(s)`
+            const accSuffix = layout.accessors.length > 0
+                ? ` and ${layout.accessors.length} accessor(s)`
                 : ''
             return {
                 ok: true,
@@ -879,34 +815,18 @@ export default class SafeDeleteProvider {
             target.kind === 'private_static_method' ||
             (target.kind === 'local_class' && target.memberKind === 'method')
         ) {
-            const classEntry = this.deps.fileInfoIndex.getEntryByCanonicalKey(target.canonicalClassDefKey)
-            const classCodeInfo = classEntry?.status === 'ok' ? classEntry.codeInfo : undefined
-            const classInfo = classCodeInfo?.globalScopeInfo.classScope
-            const classdefInfo = classInfo?.classdefInfo
-            if (classEntry == null || classCodeInfo == null || classInfo == null || classdefInfo == null) {
-                return { ok: false, status: 'partial', reason: 'Owning classdef file is not indexed.' }
+            const layout = layoutResolver.resolveMethod(target)
+            if (!layout.ok) {
+                return layout
             }
-
-            const classDefUri = toCanonicalFileUri(classEntry.uri)
-            const className = classdefInfo.declarationNameId.name
-            const methodInfo = classInfo.functionScopes.get(target.memberName)
-            if (methodInfo == null || methodInfo.functionScopeInfo == null) {
-                return { ok: false, status: 'unsupported', reason: `Method "${target.memberName}" implementation was not found on class "${className}".` }
-            }
-
-            const methodUri = toCanonicalFileUri(getScopeUri(methodInfo.functionScopeInfo))
-            if (methodUri.length === 0) {
-                return { ok: false, status: 'partial', reason: `Could not resolve defining file URI for method "${target.memberName}".` }
-            }
-            const isExternalMethodFile = canonicalFileKey(methodUri) !== canonicalFileKey(classDefUri)
-
-            if (!isExternalMethodFile) {
+            const { classEntry, classDefUri, className, methodScope } = layout
+            if (layout.kind === 'inline') {
                 // Inline class method
                 const sourceIndex = SourceIndex.forOpenDocumentEntry(classEntry, documentManager)
                 if (sourceIndex == null) {
                     return { ok: false, status: 'partial', reason: `Inline method "${target.memberName}" source is unavailable.` }
                 }
-                const edit = computeSafeFullLinesDeletionEdit(sourceIndex, methodInfo.functionScopeInfo.range)
+                const edit = computeSafeFullLinesDeletionEdit(sourceIndex, methodScope.range)
                 if (edit == null) {
                     return {
                         ok: false,
@@ -929,52 +849,7 @@ export default class SafeDeleteProvider {
                 }
             }
 
-            // External `@Class/method.m`:
-            // External `@Class/method.m` without a prototype in `Class.m` is ALWAYS
-            // default-public non-static in MATLAB — it can NEVER be Static or strictly-private!
-            if (methodInfo.prototypeDeclaration == null) {
-                return {
-                    ok: false,
-                    status: 'unsupported',
-                    reason: `External @Class method "${target.memberName}" has no prototype declaration in ${className}.m (default-public instance method).`
-                }
-            }
-
-            // Require authoritative Static === true for static external methods (or strictly-private Access === true for local_class)
-            const classNode = hierarchy?.getWorkspaceClass(target.canonicalClassDefKey)
-            if (classNode == null) {
-                return {
-                    ok: false,
-                    status: 'partial',
-                    reason: `Could not verify authoritative method attributes for external method "${className}.${target.memberName}".`
-                }
-            }
-            const methodAttrs = getWorkspaceMethodAttributes(classNode, methodInfo)
-            if (methodAttrs.isStatic === 'unknown' || methodAttrs.isStrictlyPrivateAccess === 'unknown') {
-                return {
-                    ok: false,
-                    status: 'partial',
-                    reason: `External @Class method "${className}.${target.memberName}" has undetermined Static/Access attributes.`
-                }
-            }
-            if (
-                isStaticMethodTarget(target) &&
-                !methodAttrs.isStatic
-            ) {
-                return {
-                    ok: false,
-                    status: 'unsupported',
-                    reason: `External @Class method "${className}.${target.memberName}" is not authoritatively Static.`
-                }
-            }
-            if (target.kind === 'local_class' && !methodAttrs.isStrictlyPrivateAccess) {
-                return {
-                    ok: false,
-                    status: 'unsupported',
-                    reason: `External @Class method "${className}.${target.memberName}" is not strictly private.`
-                }
-            }
-
+            const { methodUri, prototypeDeclaration } = layout
             const methodFsPath = tryGetNormalizedFsPath(methodUri)
             if (methodFsPath == null) {
                 return { ok: false, status: 'partial', reason: `Cannot resolve filesystem path for ${methodUri}` }
@@ -1016,7 +891,7 @@ export default class SafeDeleteProvider {
             }
             const protoEdit = computeSafeFullLinesDeletionEdit(
                 classSourceIndex,
-                methodInfo.prototypeDeclaration.range,
+                prototypeDeclaration.range,
                 true
             )
             if (protoEdit == null) {

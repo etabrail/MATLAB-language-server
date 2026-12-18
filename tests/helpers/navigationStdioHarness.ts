@@ -14,9 +14,11 @@
  */
 
 import * as fs from 'fs'
+import * as nodePath from 'path'
 import {
     createConnection,
     Diagnostic,
+    DidChangeWatchedFilesParams,
     InitializeParams,
     InitializeResult,
     ProposedFeatures,
@@ -40,6 +42,7 @@ import DocumentIndexer from '../../src/indexing/DocumentIndexer'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import Indexer, { IndexSingleResult } from '../../src/indexing/Indexer'
 import WorkspaceIndexer, { WorkspaceIndexState } from '../../src/indexing/WorkspaceIndexer'
+import WorkspaceIgnoreMatcher from '../../src/utils/WorkspaceIgnoreMatcher'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../../src/lifecycle/ConfigurationManager'
 import { MATLAB_ANALYSIS_PROTOCOL_KEY, MatlabAnalysisProtocolSession } from '../../src/lifecycle/MatlabAnalysisProtocol'
 import { MatlabConnection } from '../../src/lifecycle/MatlabCommunicationManager'
@@ -53,6 +56,7 @@ import {
     canonicalFileKey,
     isPathWithinFolder,
     normalizeFileSystemPath,
+    prepareCanonicalFolderKey,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../../src/utils/CanonicalUriUtils'
@@ -219,6 +223,10 @@ export interface NavigationStdioStats {
     outcomes: NavigationStdioOutcomeRecord[]
     outgoingResults: unknown[]
     diagnosticPullUris: string[]
+    watchedFileBatches: Array<Array<{ uri: string, type: number }>>
+    syncMutationUris: string[][]
+    syncEligibleFileKeys: string[][]
+    syncClassContributions: Array<Record<string, string[]>>
 }
 
 export interface NavigationStdioHarnessOptions {
@@ -261,7 +269,11 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         mutationsApplied: [],
         outcomes: [],
         outgoingResults: [],
-        diagnosticPullUris: []
+        diagnosticPullUris: [],
+        watchedFileBatches: [],
+        syncMutationUris: [],
+        syncEligibleFileKeys: [],
+        syncClassContributions: []
     }
 
     const writeStats = (): void => {
@@ -490,6 +502,11 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         }
         const rawBytes = fs.readFileSync(fsPath)
         const rawText = rawBytes.toString('utf8')
+        const parentFsPath = nodePath.dirname(fsPath)
+        const inferredClassDefFolder = nodePath.basename(parentFsPath).startsWith('@')
+            ? toCanonicalFileUri(parentFsPath)
+            : undefined
+        const classDefFolder = prevSpec?.classDefFolder ?? inferredClassDefFolder
         const reuseExplicitCodeInfo = prevSpec?.codeInfo != null && (
             prevSpec.rawBytesBase64 != null
                 ? Buffer.from(prevSpec.rawBytesBase64, 'base64').equals(rawBytes)
@@ -501,8 +518,9 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
             codeInfo: buildCodeInfoForSpec({
                 source: rawText,
                 pkg: prevSpec?.pkg,
-                classDefFolder: prevSpec?.classDefFolder,
-                isExternalClassMethod: prevSpec?.isExternalClassMethod,
+                classDefFolder,
+                isExternalClassMethod: prevSpec?.isExternalClassMethod ??
+                    (classDefFolder != null && !/^\s*classdef\b/m.test(rawText)),
                 codeInfo: reuseExplicitCodeInfo ? prevSpec?.codeInfo : undefined
             }),
             lifecycleState: 'closed'
@@ -615,16 +633,46 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         }),
         awaitPendingMutations: async () => {},
         syncChangedUrisFromDisk: async (uris: readonly string[]) => {
-            for (const uri of uris) {
-                const key = canonicalFileKey(uri)
-                const path = tryGetNormalizedFsPath(uri)
-                if (path != null && fs.existsSync(path)) {
-                    await indexClosedFromDisk(uri)
-                    eligibleFileKeys.add(key)
-                } else {
-                    fileInfoIndex.deleteFile(uri)
-                    eligibleFileKeys.delete(key)
+            const removeIndexedFolder = (uri: string): void => {
+                for (const removedKey of fileInfoIndex.clearFolder(uri)) {
+                    eligibleFileKeys.delete(removedKey)
                 }
+                eligibleFileKeys.delete(canonicalFileKey(uri))
+            }
+            for (const uri of uris) {
+                const canonicalUri = toCanonicalFileUri(uri)
+                const key = canonicalFileKey(canonicalUri)
+                const fsPath = tryGetNormalizedFsPath(canonicalUri)
+                if (fsPath == null || !fs.existsSync(fsPath)) {
+                    removeIndexedFolder(canonicalUri)
+                    continue
+                }
+                if (fs.statSync(fsPath).isDirectory()) {
+                    removeIndexedFolder(canonicalUri)
+                    const discovered = await indexer.discoverMFiles(
+                        [canonicalUri],
+                        new WorkspaceIgnoreMatcher({
+                            ignoredPaths: fixture.ignoredPaths ?? [],
+                            ignoredPathsBaseUri: fixture.ignoredPathsBaseUri,
+                            workspaceFolderUris
+                        })
+                    )
+                    if (discovered.errors.length > 0 || discovered.skippedSymlinks.length > 0) {
+                        throw new Error(discovered.errors[0] ?? discovered.skippedSymlinks[0])
+                    }
+                    for (const file of discovered.files) {
+                        await indexClosedFromDisk(file.uri)
+                        eligibleFileKeys.add(file.canonicalKey)
+                    }
+                    continue
+                }
+                const folderKey = prepareCanonicalFolderKey(canonicalUri)
+                for (const tracked of fileInfoIndex.getEntriesWithinFolder(folderKey, false)) {
+                    eligibleFileKeys.delete(tracked.canonicalKey)
+                    fileInfoIndex.deleteFile(tracked.uri)
+                }
+                await indexClosedFromDisk(canonicalUri)
+                eligibleFileKeys.add(key)
             }
             workspaceMutationEpoch += 1
             if (fixture.syncFailedUris != null && fixture.syncFailedUris.length > 0) {
@@ -913,9 +961,27 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         return await mutationPlanManager.validatePlanFreshness(params)
     })
 
+    connection.onNotification('workspace/didChangeWatchedFiles', (params: DidChangeWatchedFilesParams) => {
+        stats.watchedFileBatches.push(params.changes.map(change => ({ uri: change.uri, type: change.type })))
+        writeStats()
+    })
+
     connection.onRequest('matlab/syncAfterWorkspaceMutation', async (params: SyncAfterWorkspaceMutationParams) => {
         recordRequest('matlab/syncAfterWorkspaceMutation')
-        return await mutationPlanManager.syncAfterWorkspaceMutation(params)
+        stats.syncMutationUris.push([...params.changedUris])
+        writeStats()
+        const result = await mutationPlanManager.syncAfterWorkspaceMutation(params)
+        stats.syncEligibleFileKeys.push([...eligibleFileKeys].sort())
+        const classContributions: Record<string, string[]> = {}
+        for (const entry of fileInfoIndex.getAllEntries()) {
+            const contributions = fileInfoIndex.getClassContributionKeys(entry.canonicalKey)
+            if (contributions.length > 0) {
+                classContributions[entry.canonicalKey] = contributions
+            }
+        }
+        stats.syncClassContributions.push(classContributions)
+        writeStats()
+        return result
     })
 
     connection.onRequest('matlab/definitionWithStatus', async (rawParams: unknown) => {

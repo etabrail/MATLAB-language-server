@@ -3195,11 +3195,16 @@ export function extractAccessorPropertySuffixRange (
     return null
 }
 
+export interface PropertyAccessor {
+    readonly prefix: 'get.' | 'set.'
+    readonly fnInfo: MatlabFunctionInfo
+}
+
 export function findPropertyAccessors (
     classInfo: MatlabClassInfo,
     propName: string
-): Array<{ prefix: 'get.' | 'set.', fnInfo: MatlabFunctionInfo }> {
-    const results: Array<{ prefix: 'get.' | 'set.', fnInfo: MatlabFunctionInfo }> = []
+): PropertyAccessor[] {
+    const results: PropertyAccessor[] = []
     for (const prefix of ['get.', 'set.'] as const) {
         const acc = classInfo.functionScopes.get(`${prefix}${propName}`)
         if (acc != null) {
