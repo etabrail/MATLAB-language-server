@@ -983,6 +983,12 @@ describe('FileInfoIndex', () => {
             const soloFile = prepareCanonicalFolderKey(solo)
             const withExact = fileInfoIndex.getEntriesWithinFolders([soloFile], true)
             assert.deepStrictEqual((withExact.get(soloFile) ?? []).map(entry => entry.canonicalKey), [canonicalFileKey(solo)])
+
+            const lookup = fileInfoIndex.createFolderEntryLookup([nestedFolder], false)
+            assert.deepStrictEqual(lookup(nestedFolder).map(entry => entry.canonicalKey), [canonicalFileKey(nested)])
+            const late = 'file:///C:/repo/%40Solo/nested/late.m'
+            fileInfoIndex.parseAndStoreCodeInfo(late, createSimpleFunctionRaw('late'))
+            assert.deepStrictEqual(lookup(nestedFolder).map(entry => entry.canonicalKey), [canonicalFileKey(nested), canonicalFileKey(late)])
         })
 
         it('evicts stale CodeInfo on markFileFailed and markFileSkipped and enforces path boundaries on clearFolder', () => {

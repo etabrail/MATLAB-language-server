@@ -206,6 +206,7 @@ export interface ClearFolderOptions {
 }
 
 export type FileIndexEntriesByFolder = ReadonlyMap<PreparedCanonicalFolderKey, ReadonlyArray<Readonly<FileIndexEntry>>>
+export type FileIndexFolderLookup = (folder: PreparedCanonicalFolderKey) => ReadonlyArray<Readonly<FileIndexEntry>>
 
 function matchesCanonicalFolder (
     entry: Readonly<FileIndexEntry>,
@@ -886,6 +887,23 @@ class FileInfoIndex {
             }
         }
         return results
+    }
+
+    /** Reuses multi-folder results only while the live index revision is unchanged. */
+    createFolderEntryLookup (
+        folders: readonly PreparedCanonicalFolderKey[],
+        includeExact = true
+    ): FileIndexFolderLookup {
+        let revision = -1
+        let entries: FileIndexEntriesByFolder = new Map()
+        return folder => {
+            const currentRevision = this.getContentRevision()
+            if (currentRevision !== revision) {
+                entries = this.getEntriesWithinFolders(folders, includeExact)
+                revision = currentRevision
+            }
+            return entries.get(folder) ?? []
+        }
     }
 
     getCurrentGeneration (uri: string): number | undefined {

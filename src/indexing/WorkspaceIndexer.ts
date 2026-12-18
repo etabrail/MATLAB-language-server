@@ -178,16 +178,19 @@ export default class WorkspaceIndexer {
         const workspaceRootKeys = new Set<string>(
             this.cachedWorkspaceFolderUris.map(folderUri => canonicalFileKey(toCanonicalFileUri(folderUri)))
         )
+        const changedFolderKeys = changedUris.map(rawUri => prepareCanonicalFolderKey(toCanonicalFileUri(rawUri)))
+        const getChangedDescendants = this.fileInfoIndex.createFolderEntryLookup(changedFolderKeys, false)
 
         try {
-            for (const rawUri of changedUris) {
+            for (let changedIndex = 0; changedIndex < changedUris.length; changedIndex++) {
+                const rawUri = changedUris[changedIndex]
                 const canonicalUri = toCanonicalFileUri(rawUri)
                 const canonicalKey = canonicalFileKey(canonicalUri)
                 if (seenKeys.has(canonicalKey)) {
                     continue
                 }
                 seenKeys.add(canonicalKey)
-                const canonicalFolderKey = prepareCanonicalFolderKey(canonicalUri)
+                const canonicalFolderKey = changedFolderKeys[changedIndex]
 
                 const fsPath = tryGetNormalizedFsPath(canonicalUri)
                 if (fsPath == null) {
@@ -195,7 +198,7 @@ export default class WorkspaceIndexer {
                 }
 
                 const enqueueFormerDeletions = (includeExact: boolean): void => {
-                    for (const tracked of this.fileInfoIndex.getEntriesWithinFolder(canonicalFolderKey, false)) {
+                    for (const tracked of getChangedDescendants(canonicalFolderKey)) {
                         events.push({ uri: tracked.uri, type: FileChangeType.Deleted })
                     }
                     if (
@@ -233,7 +236,7 @@ export default class WorkspaceIndexer {
                 if (stat == null) {
                     const hasTrackedEntry = this.fileInfoIndex.getEntryByCanonicalKey(canonicalKey) != null ||
                     this.eligibleFileKeys.has(canonicalKey) ||
-                    this.fileInfoIndex.hasEntriesWithinFolder(canonicalFolderKey, false)
+                    getChangedDescendants(canonicalFolderKey).length > 0
                     if (hasTrackedEntry) {
                         events.push({ uri: canonicalUri, type: FileChangeType.Deleted })
                     }
@@ -289,7 +292,7 @@ export default class WorkspaceIndexer {
                         }
                     }
                     // Reconcile tracked descendants that no longer exist on disk under this directory
-                    for (const tracked of this.fileInfoIndex.getEntriesWithinFolder(canonicalFolderKey, false)) {
+                    for (const tracked of getChangedDescendants(canonicalFolderKey)) {
                         if (tracked.lifecycleState !== 'open' && !discoveredKeys.has(tracked.canonicalKey)) {
                             events.push({ uri: tracked.uri, type: FileChangeType.Deleted })
                         }

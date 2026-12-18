@@ -14,7 +14,7 @@ import {
     WorkspaceEdit
 } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import FileInfoIndex, { FileIndexEntriesByFolder, FileIndexEntry } from '../indexing/FileInfoIndex'
+import FileInfoIndex from '../indexing/FileInfoIndex'
 import DocumentIndexer from '../indexing/DocumentIndexer'
 import WorkspaceIndexer from '../indexing/WorkspaceIndexer'
 import Indexer, { computeRawByteSha256 } from '../indexing/Indexer'
@@ -31,7 +31,6 @@ import {
     isPathWithinFolder,
     normalizeFileSystemPath,
     normalizeMatlabSourceText,
-    PreparedCanonicalFolderKey,
     prepareCanonicalFolderKey,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
@@ -1119,16 +1118,7 @@ export default class MutationPlanManager {
                 workspaceFolderUris: workspaceRoots
             })
             const terminalFolderKeys = changedUris.map(uri => prepareCanonicalFolderKey(uri))
-            let terminalEntriesRevision = -1
-            let terminalDescendants: FileIndexEntriesByFolder = new Map()
-            const getTerminalDescendants = (folder: PreparedCanonicalFolderKey): ReadonlyArray<Readonly<FileIndexEntry>> => {
-                const revision = this.deps.fileInfoIndex.getContentRevision()
-                if (revision !== terminalEntriesRevision) {
-                    terminalDescendants = this.deps.fileInfoIndex.getEntriesWithinFolders(terminalFolderKeys, false)
-                    terminalEntriesRevision = revision
-                }
-                return terminalDescendants.get(folder) ?? []
-            }
+            const getTerminalDescendants = this.deps.fileInfoIndex.createFolderEntryLookup(terminalFolderKeys, false)
 
             for (let changedIndex = 0; changedIndex < changedUris.length; changedIndex++) {
                 const uri = changedUris[changedIndex]
