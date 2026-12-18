@@ -647,7 +647,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         const id = builder.addEntity(physicalFileFor(h, uri).fileEntity, h.fileInfoIndex.getEntry(uri))
         assert.ok(id != null)
         assert.deepStrictEqual(builder.pinSource(alias, h.fileInfoIndex.getEntry(alias)), first)
-        assert.deepStrictEqual(builder.getPinnedSources(), [first])
+        assert.deepStrictEqual(builder.getPinnedFiles().map(file => file.revision), [first])
         assert.deepStrictEqual(builder.buildFiles().map(file => file.revision), [first])
         assert.deepStrictEqual(builder.buildFiles()[0].entities.map(entity => entity.id), [id])
 
@@ -657,14 +657,14 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         const secondIds = addDeclarationEntities(builder, [Location.create(uri, Range.create(0, 9, 0, 13))], tracker)
         assert.ok(firstIds != null && secondIds != null)
         assert.deepStrictEqual(secondIds, firstIds)
-        assert.deepStrictEqual(builder.getPinnedSources(), [first])
+        assert.deepStrictEqual(builder.getPinnedFiles().map(file => file.revision), [first])
         assert.strictEqual(builder.buildFiles().length, 1)
 
         h.seedOpen(uri, text, 1)
         assert.strictEqual(builder.addEntity(physicalFileFor(h, uri).fileEntity, h.fileInfoIndex.getEntry(uri)), null)
         assert.strictEqual(builder.pinSource(alias, h.fileInfoIndex.getEntry(alias)), null)
         assert.deepStrictEqual(builder.getMissingSourceUris(), [uri])
-        assert.deepStrictEqual(builder.getPinnedSources(), [first])
+        assert.deepStrictEqual(builder.getPinnedFiles().map(file => file.revision), [first])
     })
 
     it('N05: rejects bound open version mismatch, same-version text digest mismatch, lifecycle mismatch, and in-flight transition as terminal ContentModified with 0 retries', async () => {

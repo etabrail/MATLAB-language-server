@@ -1265,12 +1265,12 @@ export default class MatlabNavigationSession {
 
         // The builder orders groups by indexed URI and includes the target even without sites.
         const sitesByKey = new Map<string, ReferenceSite[]>()
-        for (const revision of builder.getPinnedSources()) {
-            const group = groups.get(canonicalFileKey(revision.uri))
+        for (const { fileKey, revision } of builder.getPinnedFiles()) {
+            const group = groups.get(fileKey)
             if (group == null) continue
 
             const sites: ReferenceSite[] = []
-            sitesByKey.set(canonicalFileKey(revision.uri), sites)
+            sitesByKey.set(fileKey, sites)
             const resolveOwner = this.preparePhysicalOwners(revision.uri, group.entry, tracker.getPhysicalFile(revision.uri), builder)
             group.matches.sort((a, b) => {
                 const order = compareRanges(a.range, b.range)
