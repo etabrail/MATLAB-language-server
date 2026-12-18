@@ -1,5 +1,6 @@
 // Copyright 2024-2025 The MathWorks, Inc.
 
+import assert from 'assert'
 import { Location, Position, TextDocuments, Range } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex, {
@@ -774,10 +775,13 @@ function findFunctionDeclarationRefsOrDefs (
 
     if (fileScopedRefs != null) {
         if (isMethod) {
-            sweepAndAccumulateFunctionlikeReferencesEntry(
-                fileScopedRefs, codeInfo.associatedClassInfo!, scopedId.id.name, FunctionlikeType.Method,
-                scopedId.declaredFunctionScope.functionInfo.isStaticMethod, sourceIndex
-            )
+            const associatedClassInfo = codeInfo.associatedClassInfo
+            if (associatedClassInfo != null) {
+                sweepAndAccumulateFunctionlikeReferencesEntry(
+                    fileScopedRefs, associatedClassInfo, scopedId.id.name, FunctionlikeType.Method,
+                    scopedId.declaredFunctionScope.functionInfo.isStaticMethod, sourceIndex
+                )
+            }
         } else {
             sweepAndAccumulateFunctionlikeReferencesEntry(
                 fileScopedRefs, functionParentScopeToFunctionContainer(scopedId.declaredFunctionScope.parentScope),
@@ -964,6 +968,7 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope (
         : currentScope.functionScopes.get(id.components[0].name)?.functionScopeInfo?.declarationNameId
 
     let sweepFunctionlikeType: FunctionlikeType
+    let referencedMethodClass: MatlabClassInfo | undefined
 
     // Note that local function calls take precedence
     // over function-syntax method calls
@@ -975,7 +980,11 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope (
         let referencedMethod: MatlabFunctionInfo | undefined
 
         if (presumedClassInstanceFound) {
-            referencedMethod = currentScope.codeInfo.associatedClassInfo?.functionScopes.get(id.components[0].name)
+            const associatedClassInfo = currentScope.codeInfo.associatedClassInfo
+            referencedMethod = associatedClassInfo?.functionScopes.get(id.components[0].name)
+            if (referencedMethod != null && !referencedMethod.isStaticMethod && !referencedMethod.isConstructor) {
+                referencedMethodClass = associatedClassInfo
+            }
         }
 
         // Static methods cannot be called using function syntax.
@@ -992,11 +1001,17 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope (
     }
 
     if (fileScopedRefs != null) {
-        sweepAndAccumulateFunctionlikeReferencesEntry(
-            fileScopedRefs,
-            sweepFunctionlikeType === FunctionlikeType.Method ? codeInfo.associatedClassInfo! : currentScope,
-            id.components[0].name, sweepFunctionlikeType, false, sourceIndex
-        )
+        if (sweepFunctionlikeType === FunctionlikeType.Method) {
+            if (referencedMethodClass != null) {
+                sweepAndAccumulateFunctionlikeReferencesEntry(
+                    fileScopedRefs, referencedMethodClass, id.components[0].name, sweepFunctionlikeType, false, sourceIndex
+                )
+            }
+        } else {
+            sweepAndAccumulateFunctionlikeReferencesEntry(
+                fileScopedRefs, currentScope, id.components[0].name, sweepFunctionlikeType, false, sourceIndex
+            )
+        }
     }
 
     return sweepFunctionlikeType
@@ -1042,15 +1057,15 @@ function findVarSourcedRefsOrDefs (
             let refs: Location[] | undefined
             let defs: Location[] | undefined
 
-            if (needRefs) {
+            if (needRefs && rawResult.refs != null) {
                 refs = dottedIdentifierNarrow(
-                    rawResult.refs!, scopedId.id.components, scopedId.selectedComponentIndex, false
+                    rawResult.refs, scopedId.id.components, scopedId.selectedComponentIndex, false
                 )
             }
 
-            if (needDefs) {
+            if (needDefs && rawResult.defs != null) {
                 defs = dottedIdentifierNarrow(
-                    rawResult.defs!, scopedId.id.components, scopedId.selectedComponentIndex, false
+                    rawResult.defs, scopedId.id.components, scopedId.selectedComponentIndex, false
                 )
             }
 
@@ -1142,25 +1157,25 @@ function findVarSourcedRefsOrDefsHelper (
             if (functionScopeHasShadowingDeclaration(currentScope, firstComponentName, true)) {
                 if (isDirectPresumedClassInstance(firstComponentName, currentScope) && scopedId.selectedComponentIndex > 0) {
                     const potentialClassMemberName = scopedId.id.components[1].name
-
+                    const associatedClassInfo = codeInfo.associatedClassInfo
                     const referencedProperty: NamedRange | undefined =
-                        codeInfo.associatedClassInfo?.properties.get(potentialClassMemberName)
+                        associatedClassInfo?.properties.get(potentialClassMemberName)
 
-                    if (referencedProperty != null) {
+                    if (referencedProperty != null && associatedClassInfo?.classdefInfo != null) {
                         return getVarSourcedPropertyRefsOrDefs(
                             Location.create(
-                                getScopeUri(codeInfo.associatedClassInfo!.classdefInfo!),
+                                getScopeUri(associatedClassInfo.classdefInfo),
                                 referencedProperty.range
-                            ), potentialClassMemberName, codeInfo, needRefs, needDefsVariableOrProperty
+                            ), potentialClassMemberName, associatedClassInfo, needRefs, needDefsVariableOrProperty
                         )
                     }
 
                     const referencedMethod: MatlabFunctionInfo | undefined =
-                        codeInfo.associatedClassInfo?.functionScopes.get(potentialClassMemberName)
+                        associatedClassInfo?.functionScopes.get(potentialClassMemberName)
 
-                    if ((referencedMethod != null) && !referencedMethod.isConstructor) {
+                    if (referencedMethod != null && associatedClassInfo != null && !referencedMethod.isConstructor) {
                         return getVarSourcedMethodRefsOrDefs(
-                            referencedMethod, potentialClassMemberName, codeInfo, needRefs
+                            referencedMethod, potentialClassMemberName, associatedClassInfo, needRefs
                         )
                     }
                 }
@@ -1207,18 +1222,18 @@ function findVarSourcedRefsOrDefsHelper (
  *
  * @param propertyDeclaration The location of the property's declaration
  * @param propertyName The name of the property to find references and/or definitions for
- * @param codeInfo The code info for the file containing the original variable reference
+ * @param classInfo The class information containing the property
  * @param needRefs Whether to collect references to the property
  * @param needDefs Whether to collect definitions of the property
  * @returns Information about the property's declaration and references and/or definitions
  */
 function getVarSourcedPropertyRefsOrDefs (
-    propertyDeclaration: Location, propertyName: string, codeInfo: MatlabCodeInfo, needRefs: boolean, needDefs: boolean
+    propertyDeclaration: Location, propertyName: string, classInfo: MatlabClassInfo, needRefs: boolean, needDefs: boolean
 ): VarSourcedPropertyRefsOrDefs {
     const fileScopedRefs: FileScopedIdentifier[] | undefined = needRefs ? [] : undefined
     const fileScopedDefs: FileScopedIdentifier[] | undefined = needDefs ? [] : undefined
 
-    sweepAndAccumulatePropertyRefsOrDefs(fileScopedRefs, fileScopedDefs, codeInfo.associatedClassInfo!, propertyName)
+    sweepAndAccumulatePropertyRefsOrDefs(fileScopedRefs, fileScopedDefs, classInfo, propertyName)
 
     return {
         type: VarSourcedReferenceType.Property,
@@ -1236,12 +1251,12 @@ function getVarSourcedPropertyRefsOrDefs (
  *
  * @param methodInfo The method's function info
  * @param methodName The name of the method to find references and/or definitions for
- * @param codeInfo The code info for the file containing the original variable reference
+ * @param classInfo The class information containing the method
  * @param needRefs Whether to collect references to the method
  * @returns Information about the method's definitions and, optionally, references
  */
 function getVarSourcedMethodRefsOrDefs (
-    methodInfo: MatlabFunctionInfo, methodName: string, codeInfo: MatlabCodeInfo,
+    methodInfo: MatlabFunctionInfo, methodName: string, classInfo: MatlabClassInfo,
     needRefs: boolean
 ): VarSourcedMethodRefsOrDefs {
     const fileScopedRefs: FileScopedIdentifier[] | undefined = needRefs ? [] : undefined
@@ -1249,7 +1264,7 @@ function getVarSourcedMethodRefsOrDefs (
 
     if (fileScopedRefs != null) {
         sweepAndAccumulateFunctionlikeReferencesEntry(
-            fileScopedRefs, codeInfo.associatedClassInfo!, methodName, FunctionlikeType.Method,
+            fileScopedRefs, classInfo, methodName, FunctionlikeType.Method,
             methodInfo.isStaticMethod
         )
     }
@@ -2246,10 +2261,13 @@ function formatRefsOrDefsResult (
 ): Location[] | RefsAndDefsResult {
     switch (resultType) {
         case ResultType.References:
-            return refs!
+            assert(refs != null)
+            return refs
         case ResultType.Definitions:
-            return defs!
+            assert(defs != null)
+            return defs
         case ResultType.All:
-            return { references: refs!, definitions: defs! }
+            assert(refs != null && defs != null)
+            return { references: refs, definitions: defs }
     }
 }
