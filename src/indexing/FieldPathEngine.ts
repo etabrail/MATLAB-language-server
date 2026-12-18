@@ -2440,9 +2440,7 @@ async function buildWorkspaceFieldGraph (
         return Array.from(new Set(parts)).sort().join(';')
     }
 
-    const runFixedPointIteration = (
-        recordSites: boolean
-    ): FieldSolverPassResult => {
+    const runFixedPointIteration = (): FieldSolverPassResult => {
         const initialCallerTaintCount = scopeCallerEvalTainted.size
         const initialBaseTaintCount = scopeBaseEvalTainted.size
         const initialPersistentGuardCount = persistentArgDependentGuards.size
@@ -2460,7 +2458,6 @@ async function buildWorkspaceFieldGraph (
         let changed = false
         let iterUnrollSteps = 0
 
-        const isRecordable = recordSites
         const versionSetSigMemo = new Map<string, string>()
         const envVarSigNodeMemo = new Map<string, string>()
         const truncatedEnvVarSigKeys = new Set<string>()
@@ -2477,7 +2474,7 @@ async function buildWorkspaceFieldGraph (
             specializationDepth: number,
             callSiteConditional = false
         ): { readonly outputs: VersionSet[], readonly callerEvalMutated: boolean, readonly baseEvalMutated: boolean } => {
-            const recordTarget = isRecordable && sc.fileKey === targetKey
+            const recordTarget = sc.fileKey === targetKey
             const hasKeySpecParams = sc.keyParamIndices.length > 0 || sc.keyListParamIndices.length > 0
             const isUnspecializedLocalHelper =
                 helperContext == null &&
@@ -2501,7 +2498,7 @@ async function buildWorkspaceFieldGraph (
             let activeEnforcedIndices: number[] | null = null
             let scopeUnrollSteps = 0
             let scopeLoopIters = 0
-            const emitUnlinkedHere = isRecordable && !isUnspecializedLocalHelper
+            const emitUnlinkedHere = !isUnspecializedLocalHelper
             const env: VarEnv = new Map()
             const returnExitEnvs: VarEnv[] = []
             let callerEvalMutated = sc.hasCallerWorkspaceMutation
@@ -2713,9 +2710,6 @@ async function buildWorkspaceFieldGraph (
                 syntaxKind: FieldOccurrenceSyntaxKind,
                 conditional: boolean
             ): void => {
-                if (!isRecordable) {
-                    return
-                }
                 const effUri = helperContext?.callSiteUri ?? sc.uri
                 const effRange = helperContext?.callSiteRange ?? occRange
                 const effExpr = helperContext?.callSiteExpr ?? exprText
@@ -2757,9 +2751,6 @@ async function buildWorkspaceFieldGraph (
                 exprText: string,
                 conditional: boolean
             ): void => {
-                if (!isRecordable) {
-                    return
-                }
                 const effUri = helperContext?.callSiteUri ?? sc.uri
                 const effRange = helperContext?.callSiteRange ?? occRange
                 const effExpr = helperContext?.callSiteExpr ?? exprText
@@ -3162,7 +3153,7 @@ async function buildWorkspaceFieldGraph (
                                 }
                                 const accessIdx = iterAccesses.length
                                 emitExistenceCheck(baseVs, [lk.key], receiver.rootVarName, lk.range, expr.rawText, conditional)
-                                if (isEnforcedNode && isRecordable && activeEnforcedIndices != null && iterAccesses.length > accessIdx) {
+                                if (isEnforcedNode && activeEnforcedIndices != null && iterAccesses.length > accessIdx) {
                                     activeEnforcedIndices.push(accessIdx)
                                 }
                             }
@@ -3185,7 +3176,7 @@ async function buildWorkspaceFieldGraph (
                                     }
                                     const accessIdx = iterAccesses.length
                                     emitExistenceCheck(baseVs, [subst.key], receiver.rootVarName, subst.range, expr.rawText, conditional)
-                                    if (isEnforcedNode && isRecordable && activeEnforcedIndices != null && iterAccesses.length > accessIdx) {
+                                    if (isEnforcedNode && activeEnforcedIndices != null && iterAccesses.length > accessIdx) {
                                         activeEnforcedIndices.push(accessIdx)
                                     }
                                 }
@@ -3287,19 +3278,17 @@ async function buildWorkspaceFieldGraph (
                                     range: expr.range,
                                     reason: killReason
                                 })
-                                if (isRecordable) {
-                                    iterUnlinked.push({
-                                        uri: sc.uri,
-                                        range: expr.range,
-                                        expression: expr.rawText,
-                                        role: 'producer',
-                                        isDynamic: false,
-                                        path: [lk.key],
-                                        baseVersions: curVs,
-                                        kind: 'unknown_origin_access',
-                                        reason: killReason
-                                    })
-                                }
+                                iterUnlinked.push({
+                                    uri: sc.uri,
+                                    range: expr.range,
+                                    expression: expr.rawText,
+                                    role: 'producer',
+                                    isDynamic: false,
+                                    path: [lk.key],
+                                    baseVersions: curVs,
+                                    kind: 'unknown_origin_access',
+                                    reason: killReason
+                                })
                                 curVs = new Set([killId])
                             }
                             return curVs
@@ -3456,19 +3445,17 @@ async function buildWorkspaceFieldGraph (
                                     }
                                 }
                             }
-                            if (isRecordable) {
-                                iterUnlinked.push({
-                                    uri: occ.uri,
-                                    range: occ.range,
-                                    expression: occ.expression,
-                                    role: 'producer',
-                                    isDynamic: false,
-                                    path,
-                                    baseVersions: baseVs,
-                                    kind: 'unknown_origin_access',
-                                    reason: `Unlinked setfield write "${occ.expression}".`
-                                })
-                            }
+                            iterUnlinked.push({
+                                uri: occ.uri,
+                                range: occ.range,
+                                expression: occ.expression,
+                                role: 'producer',
+                                isDynamic: false,
+                                path,
+                                baseVersions: baseVs,
+                                kind: 'unknown_origin_access',
+                                reason: `Unlinked setfield write "${occ.expression}".`
+                            })
                             return new Set([wrId])
                         }
                         if (
@@ -4221,7 +4208,7 @@ async function buildWorkspaceFieldGraph (
                         callExpr.range,
                         new Map(),
                         (origMergeId, clonedMergeId, clonedDst, clonedSrc) => {
-                            if (!isRecordable || isUnspecializedLocalHelper) {
+                            if (isUnspecializedLocalHelper) {
                                 return
                             }
                             const origPending = iterPendingMergesById.get(origMergeId)
@@ -4407,25 +4394,23 @@ async function buildWorkspaceFieldGraph (
                                 })
                             }
                         }
-                        if (isRecordable) {
-                            const isFreshLocalStruct =
-                                prevVs.size === 0 &&
-                                !sc.isScriptGlobal &&
-                                sc.parentScopeKey == null &&
-                                !sc.globalVars.has(lhs.rootName) &&
-                                !sc.persistentVars.has(lhs.rootName) &&
-                                !sc.inputParams.includes(lhs.rootName)
-                            iterUnlinked.push({
-                                uri: occ.uri,
-                                range: occ.range,
-                                expression: occ.expression,
-                                role: 'producer',
-                                isDynamic: false,
-                                path: lhs.path,
-                                baseVersions: isFreshLocalStruct ? nextSet : prevVs,
-                                reason: `Unlinked write "${occ.expression}".`
-                            })
-                        }
+                        const isFreshLocalStruct =
+                            prevVs.size === 0 &&
+                            !sc.isScriptGlobal &&
+                            sc.parentScopeKey == null &&
+                            !sc.globalVars.has(lhs.rootName) &&
+                            !sc.persistentVars.has(lhs.rootName) &&
+                            !sc.inputParams.includes(lhs.rootName)
+                        iterUnlinked.push({
+                            uri: occ.uri,
+                            range: occ.range,
+                            expression: occ.expression,
+                            role: 'producer',
+                            isDynamic: false,
+                            path: lhs.path,
+                            baseVersions: isFreshLocalStruct ? nextSet : prevVs,
+                            reason: `Unlinked write "${occ.expression}".`
+                        })
                         return
                     }
                     case 'dynamic_field': {
@@ -4944,7 +4929,7 @@ async function buildWorkspaceFieldGraph (
                                 enclosingScope: sc.qualifiedName
                             })
                             curEnv.set(stmt.dstVar, new Set([mergeId]))
-                            if (isRecordable && !isUnspecializedLocalHelper) {
+                            if (!isUnspecializedLocalHelper) {
                                 const srcRootName = stmt.srcExpr.kind === 'var'
                                     ? stmt.srcExpr.name
                                     : (stmt.srcExpr.kind === 'dotted_access' ? stmt.srcExpr.rootName : '<expr>')
@@ -5603,7 +5588,7 @@ async function buildWorkspaceFieldGraph (
 
         // Synthesize merge-local consumption AFTER all scope call edges are populated so
         // evaluation order never affects top-level key discovery or per-call-site instantiation.
-        if (isRecordable && iterPendingMerges.length > 0) {
+        if (iterPendingMerges.length > 0) {
             for (const pm of iterPendingMerges) {
                 const onlyForScope = pm.wasInstantiated ? pm.enclosingScopeKey : undefined
                 const srcKeyInfo = iterGraph.collectKnownTopLevelKeys(pm.srcVs)
@@ -5787,7 +5772,7 @@ async function buildWorkspaceFieldGraph (
     // Record each candidate result with its graph so a stable pass needs no extra replay.
     let lastDirty = new Set<string>()
     for (let iter = 0; iter < MAX_FIXED_POINT_ITERS; iter++) {
-        const res = runFixedPointIteration(true)
+        const res = runFixedPointIteration()
         lastDirty = res.dirtyScopes
         summaries = res.summaries
         prevCallEdgeSigs = res.callEdgeSigs
@@ -5812,8 +5797,8 @@ async function buildWorkspaceFieldGraph (
         }, 'unlinked')
     }
 
-    // Preserve the established recording pass when the bounded solver does not converge.
-    return successfulOutcome(runFixedPointIteration(true))
+    // Preserve one final pass when the bounded solver does not converge.
+    return successfulOutcome(runFixedPointIteration())
 }
 
 /** Exclude an access only when each origin is independent or already covered by the query. */
