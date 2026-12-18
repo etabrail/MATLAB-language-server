@@ -307,89 +307,19 @@ export class FieldCallAnalysis {
             }
             return
         }
-        switch (expr.kind) {
-            case 'var':
-                if (!localVars.has(expr.name)) {
-                    out.add(expr.name)
-                }
-                break
-            case 'call':
-                out.add(expr.calleeName)
-                for (const a of expr.args) {
-                    this.collectCallsInExpr(a, localVars, out)
-                }
-                break
-            case 'dynamic_field':
-                this.collectCallsInExpr(expr.base, localVars, out)
-                this.collectCallsInExpr(expr.keyExpr, localVars, out)
-                break
-            case 'indexed_access':
-                this.collectCallsInExpr(expr.base, localVars, out)
-                for (const idx of expr.indexExprs) {
-                    this.collectCallsInExpr(idx, localVars, out)
-                }
-                for (const seg of expr.trailingSegments) {
-                    if (seg.kind === 'dynamic') {
-                        this.collectCallsInExpr(seg.keyExpr, localVars, out)
-                    } else if (seg.kind === 'index') {
-                        for (const idx of seg.indexExprs) {
-                            this.collectCallsInExpr(idx, localVars, out)
-                        }
-                    }
-                }
-                break
-            case 'struct_literal':
-                for (const operand of expr.operands) {
-                    this.collectCallsInExpr(operand.keyExpr, localVars, out)
-                    if (operand.valueExpr != null) {
-                        this.collectCallsInExpr(operand.valueExpr, localVars, out)
-                    }
-                }
-                break
-            case 'struct_conversion':
-                this.collectCallsInExpr(expr.valueExpr, localVars, out)
-                break
-            case 'isfield':
-            case 'rmfield':
-                this.collectCallsInExpr(expr.base, localVars, out)
-                if (expr.dynamicKey != null) {
-                    this.collectCallsInExpr(expr.dynamicKey, localVars, out)
-                }
-                break
-            case 'fieldnames':
-                this.collectCallsInExpr(expr.base, localVars, out)
-                break
-            case 'setfield':
-            case 'getfield':
-            case 'orderfields':
-                for (const a of expr.allArgs) {
-                    this.collectCallsInExpr(a, localVars, out)
-                }
-                break
-            case 'cell_literal':
-                for (const el of expr.elements) {
-                    this.collectCallsInExpr(el, localVars, out)
-                }
-                break
-            case 'short_circuit':
-                for (const op of expr.operands) {
-                    this.collectCallsInExpr(op, localVars, out)
-                }
-                break
-            case 'unary_not':
-                this.collectCallsInExpr(expr.operand, localVars, out)
-                break
-            case 'composite':
-                for (const s of expr.subExprs) {
-                    this.collectCallsInExpr(s, localVars, out)
-                }
-                break
-            case 'anonymous_func':
-                this.collectCallsInExpr(expr.bodyExpr, localVars, out)
-                break
-            default:
-                break
+        if (expr.kind === 'var') {
+            if (!localVars.has(expr.name)) {
+                out.add(expr.name)
+            }
+            return
         }
+        if (expr.kind === 'call') {
+            out.add(expr.calleeName)
+        }
+        someFieldExprChild(expr, child => {
+            this.collectCallsInExpr(child, localVars, out)
+            return false
+        }, 'exhaustive')
     }
 
     private collectCallsInTarget (lhs: AssignLhsTarget, localVars: ReadonlySet<string>, out: Set<string>): void {

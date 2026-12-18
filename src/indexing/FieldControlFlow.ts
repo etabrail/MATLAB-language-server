@@ -3,11 +3,13 @@
 import type { AssignLhsTarget, FieldExpr, FieldStmt } from './FieldPathExtractor'
 
 export type FieldExprEvaluation = 'eager' | 'conditional' | 'deferred'
+export type FieldExprTraversal = 'evaluation' | 'exhaustive'
 
-/** Visits direct children in source evaluation order until one matches. */
+/** Visits direct children in source order until one matches, optionally ignoring short-circuit reachability. */
 export function someFieldExprChild (
     expr: FieldExpr,
-    predicate: (child: FieldExpr, evaluation: FieldExprEvaluation) => boolean
+    predicate: (child: FieldExpr, evaluation: FieldExprEvaluation) => boolean,
+    traversal: FieldExprTraversal = 'evaluation'
 ): boolean {
     switch (expr.kind) {
         case 'call':
@@ -58,6 +60,9 @@ export function someFieldExprChild (
             for (const operand of expr.operands) {
                 if (predicate(operand, evaluation)) {
                     return true
+                }
+                if (traversal === 'exhaustive') {
+                    continue
                 }
                 if (expr.operator === '&' || expr.operator === '|') {
                     evaluation = 'eager'
