@@ -2007,6 +2007,62 @@ async function checkNonStructClassReceiver (
     return null
 }
 
+function sameCursorRange (a: RecordedFieldCursor, b: RecordedFieldCursor): boolean {
+    return a.scopeKey === b.scopeKey &&
+        a.range.start.line === b.range.start.line &&
+        a.range.start.character === b.range.start.character &&
+        a.range.end.line === b.range.end.line &&
+        a.range.end.character === b.range.end.character
+}
+
+function findSyntaxIssueResult (
+    built: Extract<FieldGraphOutcome<RecordedFieldCursor>, { ok: true }>,
+    position: Position
+): UnsupportedFieldAnalysis | null {
+    for (const issue of built.data.targetIR.syntaxIssues) {
+        if (isPositionWithinRange(position, issue.range)) {
+            return makeUnsupportedResult(
+                `Target expression failed syntax recovery (${issue.reason}).`,
+                built.failedFiles,
+                built.skippedFiles
+            )
+        }
+    }
+    return null
+}
+
+async function validateSelectedFieldCursor (
+    selected: RecordedFieldCursor,
+    built: Extract<FieldGraphOutcome<RecordedFieldCursor>, { ok: true }>,
+    deps: FieldPathEngineDependencies,
+    messages: {
+        readonly defaultUnsupportedReason: string
+        readonly nonStructMessage: (className: string) => string
+    }
+): Promise<UnsupportedFieldAnalysis | null> {
+    if (selected.cursorKind === 'unsupported') {
+        return makeUnsupportedResult(
+            selected.unsupportedReason ?? messages.defaultUnsupportedReason,
+            built.failedFiles,
+            built.skippedFiles
+        )
+    }
+    const nonStructClass = await checkNonStructClassReceiver(
+        selected.rootVarName,
+        selected.scopeKey,
+        built.data.targetIR,
+        deps
+    )
+    if (nonStructClass != null) {
+        return makeUnsupportedResult(
+            messages.nonStructMessage(nonStructClass),
+            built.failedFiles,
+            built.skippedFiles
+        )
+    }
+    return null
+}
+
 async function buildWorkspaceFieldGraph (
     options: FindFieldPathUsagesOptions,
     cursorRequest: FieldCursorRequest & { readonly kind: 'usage' }
@@ -5691,14 +5747,9 @@ export async function findFieldPathUsages (
     } = built.data
 
     // Fail closed immediately if cursor is directly on a syntax issue in the target file
-    for (const issue of targetIR.syntaxIssues) {
-        if (isPositionWithinRange(position, issue.range)) {
-            return makeUnsupportedResult(
-                `Target expression failed syntax recovery (${issue.reason}).`,
-                failedFiles,
-                skippedFiles
-            )
-        }
+    const syntaxIssue = findSyntaxIssueResult(built, position)
+    if (syntaxIssue != null) {
+        return syntaxIssue
     }
 
     // 4. Locate innermost cursor target at `(targetIR.uri, position)`
@@ -5711,13 +5762,7 @@ export async function findFieldPathUsages (
     }
     matchingCursors.sort((a, b) => rangeSpanSize(a.range) - rangeSpanSize(b.range))
     const bestCursor = matchingCursors[0]
-    const sameRangeCursors = matchingCursors.filter(c =>
-        c.scopeKey === bestCursor.scopeKey &&
-        c.range.start.line === bestCursor.range.start.line &&
-        c.range.start.character === bestCursor.range.start.character &&
-        c.range.end.line === bestCursor.range.end.line &&
-        c.range.end.character === bestCursor.range.end.character
-    )
+    const sameRangeCursors = matchingCursors.filter(c => sameCursorRange(c, bestCursor))
     const sameTarget = (c: RecordedCursorSite): boolean =>
         c.rootVarName === bestCursor.rootVarName &&
         pathsEqual(c.basePath ?? [], bestCursor.basePath ?? []) &&
@@ -5742,27 +5787,13 @@ export async function findFieldPathUsages (
     }
     const selected: RecordedCursorSite = { ...bestCursor, versions: mergedCursorVersions }
 
-    if (selected.cursorKind === 'unsupported') {
-        return makeUnsupportedResult(
-            selected.unsupportedReason ?? 'Selected target is not supported for static struct field-path analysis.',
-            failedFiles,
-            skippedFiles
-        )
-    }
-
-    // 5. Reject non-struct class receivers via shared StaticReceiverTypeResolver!
-    const nonStructClass = await checkNonStructClassReceiver(
-        selected.rootVarName,
-        selected.scopeKey,
-        targetIR,
-        deps
-    )
-    if (nonStructClass != null) {
-        return makeUnsupportedResult(
-            `Target is an object property or method of class "${nonStructClass}", not a struct field; use find_declaration or find_referencing_symbols instead.`,
-            failedFiles,
-            skippedFiles
-        )
+    const unsupportedTarget = await validateSelectedFieldCursor(selected, built, deps, {
+        defaultUnsupportedReason: 'Selected target is not supported for static struct field-path analysis.',
+        nonStructMessage: className =>
+            `Target is an object property or method of class "${className}", not a struct field; use find_declaration or find_referencing_symbols instead.`
+    })
+    if (unsupportedTarget != null) {
+        return unsupportedTarget
     }
 
     // 6. Execute Directed Value-Version Cone Queries!
@@ -7418,14 +7449,9 @@ export async function describeStructShape (
     } = built.data
 
     // Fail closed if cursor is directly on a syntax issue in the target file
-    for (const issue of targetIR.syntaxIssues) {
-        if (isPositionWithinRange(position, issue.range)) {
-            return makeUnsupportedResult(
-                `Target expression failed syntax recovery (${issue.reason}).`,
-                failedFiles,
-                skippedFiles
-            )
-        }
+    const syntaxIssue = findSyntaxIssueResult(built, position)
+    if (syntaxIssue != null) {
+        return syntaxIssue
     }
 
     // Reject cursors inside arguments blocks or persistent/global declaration statements
@@ -7472,13 +7498,9 @@ export async function describeStructShape (
     for (const c of matchingCursors) {
         if (
             c.cursorKind === bestCursor.cursorKind &&
-            c.scopeKey === bestCursor.scopeKey &&
             c.rootVarName === bestCursor.rootVarName &&
             pathsEqual(c.prefixPath, bestCursor.prefixPath) &&
-            c.range.start.line === bestCursor.range.start.line &&
-            c.range.start.character === bestCursor.range.start.character &&
-            c.range.end.line === bestCursor.range.end.line &&
-            c.range.end.character === bestCursor.range.end.character
+            sameCursorRange(c, bestCursor)
         ) {
             for (const v of c.versions) {
                 mergedStructVersions.add(v)
@@ -7487,27 +7509,13 @@ export async function describeStructShape (
     }
     const selected: RecordedStructCursorSite = { ...bestCursor, versions: mergedStructVersions }
 
-    if (selected.cursorKind === 'unsupported') {
-        return makeUnsupportedResult(
-            selected.unsupportedReason ?? 'Selected target is not supported for struct shape analysis.',
-            failedFiles,
-            skippedFiles
-        )
-    }
-
-    // Reject statically typed non-struct class receivers
-    const nonStructClass = await checkNonStructClassReceiver(
-        selected.rootVarName,
-        selected.scopeKey,
-        targetIR,
-        deps
-    )
-    if (nonStructClass != null) {
-        return makeUnsupportedResult(
-            `Target is an object of class "${nonStructClass}", not a struct; use get_symbols_overview or find_declaration instead.`,
-            failedFiles,
-            skippedFiles
-        )
+    const unsupportedTarget = await validateSelectedFieldCursor(selected, built, deps, {
+        defaultUnsupportedReason: 'Selected target is not supported for struct shape analysis.',
+        nonStructMessage: className =>
+            `Target is an object of class "${className}", not a struct; use get_symbols_overview or find_declaration instead.`
+    })
+    if (unsupportedTarget != null) {
+        return unsupportedTarget
     }
 
     const projVs = selected.prefixPath.length > 0
