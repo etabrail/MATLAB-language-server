@@ -2,17 +2,14 @@
 'use strict'
 const assert = require('node:assert/strict')
 const { spawn } = require('node:child_process')
-const { mkdtempSync, rmSync, writeFileSync } = require('node:fs')
-const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { pathToFileURL, fileURLToPath } = require('node:url')
 const { createMessageConnection, StreamMessageReader, StreamMessageWriter } = require('vscode-languageserver/node')
 const { protocolVersion: version } = require('../tests/fixtures/matlab-navigation.json')
 
 async function check (live) {
-    const root = mkdtempSync(join(tmpdir(), 'matlab-bundle-'))
+    const root = join(__dirname, 'probe')
     const file = join(root, 'bundleProbe.m')
-    writeFileSync(file, 'function y = bundleProbe(x)\ny = x;\nend\n')
     const rootUri = pathToFileURL(root).href
     const folders = [{ uri: rootUri, name: 'bundle' }]
     const child = spawn(process.execPath, [join(__dirname, '..', 'out', 'index.js'), '--stdio'],
@@ -67,7 +64,6 @@ async function check (live) {
         clearTimeout(deadline)
         if (child.exitCode === null) child.kill()
         rpc.dispose()
-        rmSync(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 150 })
     }
 }
 
