@@ -458,13 +458,7 @@ function pathsOverlap (a: readonly string[], b: readonly string[]): boolean {
 }
 
 function pathScopeOverlaps (scope: PathScope, path: readonly string[]): boolean {
-    if (scope.kind === 'all') {
-        return true
-    }
-    if (scope.kind === 'exact') {
-        return pathsOverlap(scope.path, path)
-    }
-    return pathsOverlap(scope.path, path)
+    return scope.kind === 'all' || pathsOverlap(scope.path, path)
 }
 
 function unionSets<T> (...sets: Array<ReadonlySet<T>>): Set<T> {
@@ -1771,12 +1765,6 @@ class FieldVarEnv {
     }
 }
 
-type VarEnv = FieldVarEnv
-
-function cloneEnv (env: VarEnv): VarEnv {
-    return env.clone()
-}
-
 function resolveExactScalarStructValue (graph: VersionGraph, versions: VersionSet): VersionSet | null {
     if (versions.size !== 1) {
         return null
@@ -1802,7 +1790,7 @@ function resolveExactScalarStructValue (graph: VersionGraph, versions: VersionSe
     return null
 }
 
-function joinEnvs (envs: readonly VarEnv[], graph: VersionGraph): VarEnv {
+function joinEnvs (envs: readonly FieldVarEnv[], graph: VersionGraph): FieldVarEnv {
     if (envs.length === 0) {
         return FieldVarEnv.empty()
     }
@@ -2320,12 +2308,12 @@ async function buildWorkspaceFieldGraph (
             let activeLambdaParams: ReadonlySet<string> = new Set()
             let activeEnforcingIsfields: ReadonlySet<FieldExpr> | null = null
             let activeEnforcedVisits: RecordedAccessVisit[] | null = null
-            let activeThrowEnvs: VarEnv[] | null = null
+            let activeThrowEnvs: FieldVarEnv[] | null = null
             let scopeUnrollSteps = 0
             let scopeLoopIters = 0
             const emitUnlinkedHere = !isUnspecializedLocalHelper
-            const env: VarEnv = FieldVarEnv.empty()
-            const returnExitEnvs: VarEnv[] = []
+            const env = FieldVarEnv.empty()
+            const returnExitEnvs: FieldVarEnv[] = []
             let callerEvalMutated = sc.hasCallerWorkspaceMutation
             let baseEvalMutated = sc.hasBaseWorkspaceMutation
             const suffixMentionIndexes = new Map<readonly FieldStmt[], SuffixVarMentionIndex>()
@@ -2335,6 +2323,30 @@ async function buildWorkspaceFieldGraph (
                     .map(index => sc.inputParams[index])
                     .filter((name): name is string => name != null)
             )
+
+            const resolveSafeLoopKeyAlias = (
+                stmts: readonly FieldStmt[],
+                stmtIdx: number,
+                body: readonly FieldStmt[],
+                loopVar: string
+            ): { readonly aliasVar: string, readonly assignStmtIdx: number, readonly builtinName: 'char' | 'string' } | null => {
+                const alias = findSafeLoopKeyAlias(body, loopVar, {
+                    shadowedBuiltins: sc.shadowedBuiltins,
+                    hasWildcardImport: sc.hasWildcardImport,
+                    nestedMutatedVars: sc.nestedMutatedVars,
+                    persistentVars: sc.persistentVars,
+                    globalVars: sc.globalVars,
+                    outputParams: sc.outputParams
+                })
+                if (
+                    alias == null ||
+                    hasLaterMention(stmts, stmtIdx, alias.aliasVar) ||
+                    fieldCalls.isBuiltinShadowedInWorkspace(sc, alias.builtinName)
+                ) {
+                    return null
+                }
+                return alias
+            }
 
             const hasLaterMention = (stmts: readonly FieldStmt[], statementIndex: number, name: string): boolean => {
                 let index = suffixMentionIndexes.get(stmts)
@@ -2454,7 +2466,7 @@ async function buildWorkspaceFieldGraph (
             // Helper: apply post-statement dynamic mutation versions to all tracked variables in `targetEnv`
             // without retroactively tainting historical versions created before the eval/load/clear/base-mutation!
             const applyWorkspaceDynamicMutation = (
-                targetEnv: VarEnv,
+                targetEnv: FieldVarEnv,
                 mutationRange: Range,
                 mutationExpr: string,
                 mutationReason: string,
@@ -2510,7 +2522,7 @@ async function buildWorkspaceFieldGraph (
 
             // Attach nested-shared mutation taints at scope exit (nested closures can mutate shared vars on any call).
             // Eval/assignin/run/load/clear mutations are applied inline at statement/call points (non-retroactive).
-            const attachScopeTaints = (targetEnv: VarEnv): void => {
+            const attachScopeTaints = (targetEnv: FieldVarEnv): void => {
                 for (const mutVar of sc.nestedMutatedVars) {
                     const vs = targetEnv.getVersions(mutVar)
                     if (vs != null && vs.size > 0) {
@@ -2527,7 +2539,7 @@ async function buildWorkspaceFieldGraph (
                 }
             }
 
-            const getVarVersions = (curEnv: VarEnv, name: string, range: Range): VersionSet => {
+            const getVarVersions = (curEnv: FieldVarEnv, name: string, range: Range): VersionSet => {
                 const existing = curEnv.getVersions(name)
                 if (existing != null && existing.size > 0) {
                     return existing
@@ -2652,13 +2664,13 @@ async function buildWorkspaceFieldGraph (
                 return visit
             }
 
-            const recordPossibleThrow = (targetEnv: VarEnv): void => {
+            const recordPossibleThrow = (targetEnv: FieldVarEnv): void => {
                 if (activeThrowEnvs != null) {
-                    activeThrowEnvs.push(cloneEnv(targetEnv))
+                    activeThrowEnvs.push(targetEnv.clone())
                 }
             }
 
-            const evalExpr = (expr: FieldExpr, conditional: boolean, curEnv: VarEnv, suppressBaseRead = false): VersionSet => {
+            const evalExpr = (expr: FieldExpr, conditional: boolean, curEnv: FieldVarEnv, suppressBaseRead = false): VersionSet => {
                 const result = evalExprBody(expr, conditional, curEnv, suppressBaseRead)
                 if (expr.kind !== 'var' && expr.kind !== 'call' && expr.kind !== 'unary_not' && fieldCalls.mayThrowExprSelf(sc, expr)) {
                     recordPossibleThrow(curEnv)
@@ -2666,7 +2678,7 @@ async function buildWorkspaceFieldGraph (
                 return result
             }
 
-            const evalExprBody = (expr: FieldExpr, conditional: boolean, curEnv: VarEnv, suppressBaseRead = false): VersionSet => {
+            const evalExprBody = (expr: FieldExpr, conditional: boolean, curEnv: FieldVarEnv, suppressBaseRead = false): VersionSet => {
                 switch (expr.kind) {
                     case 'literal':
                         return new Set()
@@ -3519,7 +3531,7 @@ async function buildWorkspaceFieldGraph (
                                 }
                             }
                         }
-                        const lambdaEnv = expr.params.length > 0 ? cloneEnv(curEnv) : curEnv
+                        const lambdaEnv = expr.params.length > 0 ? curEnv.clone() : curEnv
                         const prevLambdaParams = activeLambdaParams
                         if (expr.params.length > 0) {
                             const nextLambdaParams = new Set(activeLambdaParams)
@@ -3631,7 +3643,7 @@ async function buildWorkspaceFieldGraph (
             const evalLogicalExpr = (
                 expr: FieldExpr,
                 conditional: boolean,
-                curEnv: VarEnv
+                curEnv: FieldVarEnv
             ): LogicalOutcome => {
                 return evaluateLogicalExpr(
                     expr,
@@ -3659,10 +3671,51 @@ async function buildWorkspaceFieldGraph (
                 )
             }
 
+            const propagateCalleeWorkspaceMutations = (
+                callee: BoundScopeFieldIR,
+                callExpr: Extract<FieldExpr, { kind: 'call' }>,
+                curEnv: FieldVarEnv,
+                mutatedCaller: boolean,
+                mutatedBase: boolean
+            ): void => {
+                if (mutatedCaller) {
+                    if (!scopeCallerEvalTainted.has(sc.scopeKey)) {
+                        scopeCallerEvalTainted.add(sc.scopeKey)
+                        changed = true
+                        dirtyScopes.add(sc.scopeKey)
+                    }
+                    callerEvalMutated = true
+                    applyWorkspaceDynamicMutation(
+                        curEnv,
+                        callExpr.range,
+                        callExpr.rawText,
+                        `Callee "${callee.qualifiedName}" executes evalin/assignin('caller', ...).`,
+                        { mayReadPreState: true }
+                    )
+                }
+                if (mutatedBase) {
+                    if (!scopeBaseEvalTainted.has(sc.scopeKey)) {
+                        scopeBaseEvalTainted.add(sc.scopeKey)
+                        changed = true
+                        dirtyScopes.add(sc.scopeKey)
+                    }
+                    baseEvalMutated = true
+                    if (sc.isScriptGlobal || sc.globalVars.size > 0) {
+                        applyWorkspaceDynamicMutation(
+                            curEnv,
+                            callExpr.range,
+                            callExpr.rawText,
+                            `Callee "${callee.qualifiedName}" executes evalin/assignin('base', ...).`,
+                            { onlyScriptOrGlobal: true, mayReadPreState: true }
+                        )
+                    }
+                }
+            }
+
             const evalCallExprUnchecked = (
                 callExpr: Extract<FieldExpr, { kind: 'call' }>,
                 conditional: boolean,
-                curEnv: VarEnv,
+                curEnv: FieldVarEnv,
                 minOutputs: number
             ): VersionSet[] => {
                 const argVersions: VersionSet[] = callExpr.args.map(a => evalExpr(a, conditional, curEnv))
@@ -4021,30 +4074,13 @@ async function buildWorkspaceFieldGraph (
                             specializationDepth + 1,
                             conditional
                         )
-                        if (specRes.callerEvalMutated) {
-                            callerEvalMutated = true
-                            scopeCallerEvalTainted.add(sc.scopeKey)
-                            applyWorkspaceDynamicMutation(
-                                curEnv,
-                                callExpr.range,
-                                callExpr.rawText,
-                                `Callee "${callee.qualifiedName}" executes evalin/assignin('caller', ...).`,
-                                { mayReadPreState: true }
-                            )
-                        }
-                        if (specRes.baseEvalMutated) {
-                            baseEvalMutated = true
-                            scopeBaseEvalTainted.add(sc.scopeKey)
-                            if (sc.isScriptGlobal || sc.globalVars.size > 0) {
-                                applyWorkspaceDynamicMutation(
-                                    curEnv,
-                                    callExpr.range,
-                                    callExpr.rawText,
-                                    `Callee "${callee.qualifiedName}" mutates the base workspace via evalin/assignin('base', ...).`,
-                                    { onlyScriptOrGlobal: true, mayReadPreState: true }
-                                )
-                            }
-                        }
+                        propagateCalleeWorkspaceMutations(
+                            callee,
+                            callExpr,
+                            curEnv,
+                            specRes.callerEvalMutated,
+                            specRes.baseEvalMutated
+                        )
                         return Array.from({ length: Math.max(outCount, specRes.outputs.length) }, (_, r) => {
                             const body = specRes.outputs[r] ?? new Set()
                             if (body.size === 0) {
@@ -4100,38 +4136,13 @@ async function buildWorkspaceFieldGraph (
 
                 // Propagate caller-workspace and base-workspace eval/assignin mutations inline at this call point!
                 const prevSummary = summaries.get(callee.scopeKey)
-                if (callee.hasCallerWorkspaceMutation || prevSummary?.hasCallerEvalMutation === true || curCalleeSummary.callerEvalMutated) {
-                    if (!scopeCallerEvalTainted.has(sc.scopeKey)) {
-                        scopeCallerEvalTainted.add(sc.scopeKey)
-                        changed = true
-                        dirtyScopes.add(sc.scopeKey)
-                    }
-                    callerEvalMutated = true
-                    applyWorkspaceDynamicMutation(
-                        curEnv,
-                        callExpr.range,
-                        callExpr.rawText,
-                        `Callee "${callee.qualifiedName}" executes evalin/assignin('caller', ...).`,
-                        { mayReadPreState: true }
-                    )
-                }
-                if (callee.hasBaseWorkspaceMutation || prevSummary?.hasBaseEvalMutation === true || curCalleeSummary.baseEvalMutated) {
-                    if (!scopeBaseEvalTainted.has(sc.scopeKey)) {
-                        scopeBaseEvalTainted.add(sc.scopeKey)
-                        changed = true
-                        dirtyScopes.add(sc.scopeKey)
-                    }
-                    baseEvalMutated = true
-                    if (sc.isScriptGlobal || sc.globalVars.size > 0) {
-                        applyWorkspaceDynamicMutation(
-                            curEnv,
-                            callExpr.range,
-                            callExpr.rawText,
-                            `Callee "${callee.qualifiedName}" executes evalin/assignin('base', ...).`,
-                            { onlyScriptOrGlobal: true, mayReadPreState: true }
-                        )
-                    }
-                }
+                propagateCalleeWorkspaceMutations(
+                    callee,
+                    callExpr,
+                    curEnv,
+                    callee.hasCallerWorkspaceMutation || prevSummary?.hasCallerEvalMutation === true || curCalleeSummary.callerEvalMutated,
+                    callee.hasBaseWorkspaceMutation || prevSummary?.hasBaseEvalMutation === true || curCalleeSummary.baseEvalMutated
+                )
                 return Array.from({ length: Math.max(outCount, curCalleeSummary.outputs.length) }, (_, r) => {
                     const symOut = curCalleeSummary?.outputs[r]
                     if (symOut == null || symOut.size === 0) {
@@ -4198,7 +4209,7 @@ async function buildWorkspaceFieldGraph (
             const evalCallExpr = (
                 callExpr: Extract<FieldExpr, { kind: 'call' }>,
                 conditional: boolean,
-                curEnv: VarEnv,
+                curEnv: FieldVarEnv,
                 minOutputs: number
             ): VersionSet[] => {
                 const outputs = evalCallExprUnchecked(callExpr, conditional, curEnv, minOutputs)
@@ -4213,7 +4224,7 @@ async function buildWorkspaceFieldGraph (
                 rhsVs: VersionSet,
                 rawText: string,
                 conditional: boolean,
-                curEnv: VarEnv
+                curEnv: FieldVarEnv
             ): void => {
                 switch (lhs.kind) {
                     case 'discard':
@@ -4713,14 +4724,14 @@ async function buildWorkspaceFieldGraph (
 
             const execStmts = (
                 stmts: readonly FieldStmt[],
-                startEnv: VarEnv,
+                startEnv: FieldVarEnv,
                 conditional: boolean,
                 captureThrowPoints = false
-            ): FieldBlockExecutionResult<VarEnv> => {
-                const block = new FieldBlockExecution(startEnv, conditional, cloneEnv)
+            ): FieldBlockExecutionResult<FieldVarEnv> => {
+                const block = new FieldBlockExecution(startEnv, conditional, env => env.clone())
                 const { returnEnvs, breakEnvs, continueEnvs, throwEnvs } = block
 
-                const execStatement = (stmt: FieldStmt, stmtIdx: number): FieldBlockExecutionResult<VarEnv> | null => {
+                const execStatement = (stmt: FieldStmt, stmtIdx: number): FieldBlockExecutionResult<FieldVarEnv> | null => {
                     switch (stmt.kind) {
                         case 'return': {
                             attachScopeTaints(block.env)
@@ -4837,7 +4848,7 @@ async function buildWorkspaceFieldGraph (
                                 stmt.branches[0].isEmptyPersistentGuard != null &&
                                 sc.persistentClassifications.get(stmt.branches[0].isEmptyPersistentGuard)?.mode === 'init_once'
                             ) {
-                                const initEnv = cloneEnv(block.env)
+                                const initEnv = block.env.clone()
                                 const initRes = execStmts(stmt.branches[0].body, initEnv, false, captureThrowPoints)
                                 returnEnvs.push(...initRes.returnEnvs)
                                 throwEnvs.push(...initRes.throwEnvs)
@@ -4881,17 +4892,17 @@ async function buildWorkspaceFieldGraph (
                                 break
                             }
 
-                            const liveBranchEnvs: VarEnv[] = []
+                            const liveBranchEnvs: FieldVarEnv[] = []
                             const isSingleUncondIf =
                                 !block.conditional &&
                                 stmt.branchKind === 'if' &&
                                 stmt.branches.length === 1 &&
                                 !stmt.hasElseOrOtherwise
-                            let branchTestEnv = cloneEnv(block.env)
+                            let branchTestEnv = block.env.clone()
                             const switchSelector = staticFieldValue(stmt.switchExpr)
                             const branchAnalysis = analyzeOrderedBranches(
                                 stmt,
-                                () => ({ env: cloneEnv(branchTestEnv), enforcedCandidateVisits: new Array<RecordedAccessVisit>() }),
+                                () => ({ env: branchTestEnv.clone(), enforcedCandidateVisits: new Array<RecordedAccessVisit>() }),
                                 (condition, context, brIdx, conditionConditional) => {
                                     const condEvalConditional = block.conditional || conditionConditional
                                     const prevEnforcing = activeEnforcingIsfields
@@ -4909,9 +4920,9 @@ async function buildWorkspaceFieldGraph (
                                         activeEnforcingIsfields = prevEnforcing
                                         activeEnforcedVisits = prevVisits
                                     }
-                                    branchTestEnv = cloneEnv(context.env)
+                                    branchTestEnv = context.env.clone()
                                     if (outcome.canThrow && (captureThrowPoints || alwaysThrowsOutcome(outcome))) {
-                                        throwEnvs.push(cloneEnv(context.env))
+                                        throwEnvs.push(context.env.clone())
                                     }
                                     return outcome
                                 },
@@ -4948,7 +4959,7 @@ async function buildWorkspaceFieldGraph (
                                 switchSelector
                             )
                             if (branchAnalysis.fellThroughWithoutBody) {
-                                liveBranchEnvs.push(cloneEnv(branchTestEnv))
+                                liveBranchEnvs.push(branchTestEnv.clone())
                             }
                             if (!branchAnalysis.exit.canFallThrough) {
                                 return block.outcome(
@@ -4982,20 +4993,7 @@ async function buildWorkspaceFieldGraph (
                                     !sc.globalVars.has(stmt.loopVar) &&
                                     !outputParamSet.has(stmt.loopVar)
                                 ) {
-                                    safeAlias = findSafeLoopKeyAlias(stmt.body, stmt.loopVar, {
-                                        shadowedBuiltins: sc.shadowedBuiltins,
-                                        hasWildcardImport: sc.hasWildcardImport,
-                                        nestedMutatedVars: sc.nestedMutatedVars,
-                                        persistentVars: sc.persistentVars,
-                                        globalVars: sc.globalVars,
-                                        outputParams: sc.outputParams
-                                    })
-                                    if (safeAlias != null && hasLaterMention(stmts, stmtIdx, safeAlias.aliasVar)) {
-                                        safeAlias = null
-                                    }
-                                    if (safeAlias != null && fieldCalls.isBuiltinShadowedInWorkspace(sc, safeAlias.builtinName)) {
-                                        safeAlias = null
-                                    }
+                                    safeAlias = resolveSafeLoopKeyAlias(stmts, stmtIdx, stmt.body, stmt.loopVar)
                                     keySubstitution = {
                                         keys: staticKeys,
                                         safeAliasVars: safeAlias != null ? [safeAlias.aliasVar] : [],
@@ -5020,7 +5018,7 @@ async function buildWorkspaceFieldGraph (
                             }
 
                             const MAX_LOOP_ITERS = 4
-                            const loopRes = executeFieldLoop<VarEnv, VersionSet>({
+                            const loopRes = executeFieldLoop<FieldVarEnv, VersionSet>({
                                 statement: stmt,
                                 entryEnv: block.env,
                                 incomingConditional: block.conditional,
@@ -5044,7 +5042,7 @@ async function buildWorkspaceFieldGraph (
                                     maxIterations: MAX_LOOP_ITERS
                                 },
                                 ops: {
-                                    cloneEnv,
+                                    cloneEnv: env => env.clone(),
                                     joinEnvs: envs => joinEnvs(envs, iterGraph),
                                     deleteVars: (targetEnv, vars) => {
                                         for (const v of vars) {
@@ -5168,22 +5166,8 @@ async function buildWorkspaceFieldGraph (
                                                 specializedKeyParamNames.add(stmt.loopVar)
                                                 tempSpecKeyVars.push(stmt.loopVar)
                                             }
-                                            let unspecAlias = findSafeLoopKeyAlias(stmt.body, stmt.loopVar, {
-                                                shadowedBuiltins: sc.shadowedBuiltins,
-                                                hasWildcardImport: sc.hasWildcardImport,
-                                                nestedMutatedVars: sc.nestedMutatedVars,
-                                                persistentVars: sc.persistentVars,
-                                                globalVars: sc.globalVars,
-                                                outputParams: sc.outputParams
-                                            })
-                                            if (unspecAlias != null && hasLaterMention(stmts, stmtIdx, unspecAlias.aliasVar)) {
-                                                unspecAlias = null
-                                            }
-                                            if (
-                                                unspecAlias != null &&
-                                                !fieldCalls.isBuiltinShadowedInWorkspace(sc, unspecAlias.builtinName) &&
-                                                !specializedKeyParamNames.has(unspecAlias.aliasVar)
-                                            ) {
+                                            const unspecAlias = resolveSafeLoopKeyAlias(stmts, stmtIdx, stmt.body, stmt.loopVar)
+                                            if (unspecAlias != null && !specializedKeyParamNames.has(unspecAlias.aliasVar)) {
                                                 specializedKeyParamNames.add(unspecAlias.aliasVar)
                                                 tempSpecKeyVars.push(unspecAlias.aliasVar)
                                             }
@@ -5213,8 +5197,8 @@ async function buildWorkspaceFieldGraph (
                             break
                         }
                         case 'try_catch': {
-                            const tryRes = execStmts(stmt.tryBody, cloneEnv(block.env), true, true)
-                            const exitEnvs: VarEnv[] = []
+                            const tryRes = execStmts(stmt.tryBody, block.env.clone(), true, true)
+                            const exitEnvs: FieldVarEnv[] = []
                             let tryCatchHadNormalReturn = tryRes.hasNormalReturn
                             let tryCatchHadBreakOrContinue = tryRes.breakEnvs.length > 0 || tryRes.continueEnvs.length > 0
                             let tryCatchAllThrow = false
@@ -5225,7 +5209,7 @@ async function buildWorkspaceFieldGraph (
                                 exitEnvs.push(tryRes.env)
                             }
                             if (tryRes.throwEnvs.length > 0) {
-                                const catchEntrySources: VarEnv[] = tryRes.throwEnvs
+                                const catchEntrySources: FieldVarEnv[] = tryRes.throwEnvs
                                 const catchEntry = joinEnvs(catchEntrySources, iterGraph)
                                 if (stmt.catchVar != null) {
                                     catchEntry.bindCatchVar(stmt.catchVar)
