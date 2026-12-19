@@ -3200,40 +3200,44 @@ function collectReferencedVarsInTarget (lhs: AssignLhsTarget, empty: ReadonlySet
 function collectReferencedVarsInStmts (stmts: readonly FieldStmt[], out: Set<string>): void {
     const empty = new Set<string>()
     for (const s of stmts) {
-        if (s.kind === 'assign') {
-            collectReferencedVarsInTarget(s.lhs, empty, out)
-            collectReferencedVarsInExpr(s.rhs, empty, out)
-        } else if (s.kind === 'multi_assign') {
-            for (const t of s.targets) {
-                collectReferencedVarsInTarget(t, empty, out)
-            }
-            collectReferencedVarsInExpr(s.rhs, empty, out)
-        } else if (s.kind === 'expr') {
-            collectReferencedVarsInExpr(s.expr, empty, out)
-        } else if (s.kind === 'branch') {
-            if (s.switchExpr != null) {
-                collectReferencedVarsInExpr(s.switchExpr, empty, out)
-            }
-            for (const b of s.branches) {
-                if (b.condExpr != null) {
-                    collectReferencedVarsInExpr(b.condExpr, empty, out)
-                }
-                collectReferencedVarsInStmts(b.body, out)
-            }
-        } else if (s.kind === 'loop') {
-            if (s.iterOrCondExpr != null) {
-                collectReferencedVarsInExpr(s.iterOrCondExpr, empty, out)
-            }
-            collectReferencedVarsInStmts(s.body, out)
-        } else if (s.kind === 'try_catch') {
-            collectReferencedVarsInStmts(s.tryBody, out)
-            if (s.catchBody != null) {
-                collectReferencedVarsInStmts(s.catchBody, out)
-            }
-        } else if (s.kind === 'struct_merge') {
-            out.add(s.dstVar)
-            collectReferencedVarsInExpr(s.srcExpr, empty, out)
+        collectReferencedVarsInStmt(s, empty, out)
+    }
+}
+
+function collectReferencedVarsInStmt (s: FieldStmt, empty: ReadonlySet<string>, out: Set<string>): void {
+    if (s.kind === 'assign') {
+        collectReferencedVarsInTarget(s.lhs, empty, out)
+        collectReferencedVarsInExpr(s.rhs, empty, out)
+    } else if (s.kind === 'multi_assign') {
+        for (const t of s.targets) {
+            collectReferencedVarsInTarget(t, empty, out)
         }
+        collectReferencedVarsInExpr(s.rhs, empty, out)
+    } else if (s.kind === 'expr') {
+        collectReferencedVarsInExpr(s.expr, empty, out)
+    } else if (s.kind === 'branch') {
+        if (s.switchExpr != null) {
+            collectReferencedVarsInExpr(s.switchExpr, empty, out)
+        }
+        for (const b of s.branches) {
+            if (b.condExpr != null) {
+                collectReferencedVarsInExpr(b.condExpr, empty, out)
+            }
+            collectReferencedVarsInStmts(b.body, out)
+        }
+    } else if (s.kind === 'loop') {
+        if (s.iterOrCondExpr != null) {
+            collectReferencedVarsInExpr(s.iterOrCondExpr, empty, out)
+        }
+        collectReferencedVarsInStmts(s.body, out)
+    } else if (s.kind === 'try_catch') {
+        collectReferencedVarsInStmts(s.tryBody, out)
+        if (s.catchBody != null) {
+            collectReferencedVarsInStmts(s.catchBody, out)
+        }
+    } else if (s.kind === 'struct_merge') {
+        out.add(s.dstVar)
+        collectReferencedVarsInExpr(s.srcExpr, empty, out)
     }
 }
 
@@ -3549,33 +3553,43 @@ function collectDynamicKeyVarsInStmts (stmts: readonly FieldStmt[], out: Set<str
 // Safe Loop Key Alias & Canonical Struct Merge (`copyKnobs`) Detection
 // ============================================================================
 
+function addVarMentionMutationRoot (lhs: AssignLhsTarget, out: Set<string>): void {
+    if (lhs.kind === 'dotted' || lhs.kind === 'dynamic_field' || lhs.kind === 'indexed') {
+        out.add(lhs.rootName)
+    }
+}
+
+function collectVarMutationRootsInStmt (s: FieldStmt, out: Set<string>): void {
+    if (s.kind === 'assign') {
+        addVarMentionMutationRoot(s.lhs, out)
+    } else if (s.kind === 'multi_assign') {
+        for (const t of s.targets) {
+            addVarMentionMutationRoot(t, out)
+        }
+    } else if (s.kind === 'branch') {
+        for (const b of s.branches) {
+            collectVarMentionsInStmts(b.body, out)
+        }
+    } else if (s.kind === 'loop') {
+        collectVarMentionsInStmts(s.body, out)
+    } else if (s.kind === 'try_catch') {
+        collectVarMentionsInStmts(s.tryBody, out)
+        if (s.catchBody != null) {
+            collectVarMentionsInStmts(s.catchBody, out)
+        }
+    }
+}
+
 export function collectVarMentionsInStmts (stmts: readonly FieldStmt[], out: Set<string>): void {
     collectReferencedVarsInStmts(stmts, out)
-    const addLhsMutationRoot = (lhs: AssignLhsTarget): void => {
-        if (lhs.kind === 'dotted' || lhs.kind === 'dynamic_field' || lhs.kind === 'indexed') {
-            out.add(lhs.rootName)
-        }
-    }
     for (const s of stmts) {
-        if (s.kind === 'assign') {
-            addLhsMutationRoot(s.lhs)
-        } else if (s.kind === 'multi_assign') {
-            for (const t of s.targets) {
-                addLhsMutationRoot(t)
-            }
-        } else if (s.kind === 'branch') {
-            for (const b of s.branches) {
-                collectVarMentionsInStmts(b.body, out)
-            }
-        } else if (s.kind === 'loop') {
-            collectVarMentionsInStmts(s.body, out)
-        } else if (s.kind === 'try_catch') {
-            collectVarMentionsInStmts(s.tryBody, out)
-            if (s.catchBody != null) {
-                collectVarMentionsInStmts(s.catchBody, out)
-            }
-        }
+        collectVarMutationRootsInStmt(s, out)
     }
+}
+
+function collectVarMentionsInStmt (s: FieldStmt, out: Set<string>): void {
+    collectReferencedVarsInStmt(s, new Set<string>(), out)
+    collectVarMutationRootsInStmt(s, out)
 }
 
 export interface LoopKeyAliasContext {
@@ -3755,7 +3769,7 @@ export class SuffixVarMentionIndex {
             this.lastUseByName = new Map<string, number>()
             for (let i = 0; i < this.stmts.length; i++) {
                 const mentions = new Set<string>()
-                collectVarMentionsInStmts([this.stmts[i]], mentions)
+                collectVarMentionsInStmt(this.stmts[i], mentions)
                 for (const name of mentions) {
                     this.lastUseByName.set(name, i)
                 }
@@ -3965,7 +3979,7 @@ function collapseCanonicalStructMerges (
                         }
                         out.push(mergeStmt)
                         if (isLoopBody) {
-                            collectVarMentionsInStmts([mergeStmt], prefixMentions)
+                            collectVarMentionsInStmt(mergeStmt, prefixMentions)
                         }
                         i += 2
                         continue
@@ -4014,7 +4028,7 @@ function collapseCanonicalStructMerges (
             out.push(s0)
         }
         if (isLoopBody) {
-            collectVarMentionsInStmts([s0], prefixMentions)
+            collectVarMentionsInStmt(s0, prefixMentions)
         }
         i += 1
     }
@@ -4154,13 +4168,13 @@ function detectKeyListParams (
 
                 if (s.kind === 'assign') {
                     const m = new Set<string>()
-                    collectVarMentionsInStmts([s], m)
+                    collectVarMentionsInStmt(s, m)
                     if (m.has(pName)) {
                         invalidUse = true
                     }
                 } else if (s.kind === 'multi_assign' || s.kind === 'expr' || s.kind === 'struct_merge') {
                     const m = new Set<string>()
-                    collectVarMentionsInStmts([s], m)
+                    collectVarMentionsInStmt(s, m)
                     if (m.has(pName)) {
                         invalidUse = true
                     }
