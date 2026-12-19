@@ -141,6 +141,114 @@
       "visibility": "admitted",
       "usagePosition": [1, 12],
       "shapePosition": [1, 0]
+    },
+    {
+      "id": "try-direct",
+      "source": "function v = consumer(flag)\ns = struct('x',1);\nv = 0;\ntry\nerror('stop');\nend\nv = s.x;\nend",
+      "visibility": "direct",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "try-reverse",
+      "source": "function v = consumer(flag)\ns = struct('x',1);\nv = 0;\ntry\nerror('stop');\nend\nv = s.x;\nend",
+      "visibility": "direct",
+      "usagePosition": [6, 6],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "try-helper",
+      "source": "function v = consumer(flag)\ns = struct('x',1);\nv = 0;\ntry\ncheck();\nend\nv = s.x;\nend",
+      "helper": { "name": "check", "source": "function check()\nerror('stop');\nend" },
+      "visibility": "admitted",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "try-empty-return",
+      "source": "function v = consumer(flag)\ns = struct('x',1);\nv = 0;\ntry\nreturn;\ncatch\nend\nv = s.x;\nend",
+      "visibility": "direct",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "try-catch-inner",
+      "source": "function v = consumer(flag)\ns = struct('x',1);\nv = 0;\ntry\ntry\nerror('stop');\ncatch\nend\ncatch\nv = s.x;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "try-write",
+      "source": "function v = consumer(flag)\ns = struct('x',1);\nv = 0;\ntry\ns.x = 2;\nerror('stop');\nend\nv = s.x;\nend",
+      "visibility": "direct",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "switch-after",
+      "source": "function v = consumer(flag)\ns = struct('x',1);\nv = 0;\nswitch 1\ncase 1\nv=1;\ncase s.x\nv=2;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "switch-helper",
+      "source": "function v = consumer(flag)\ns = struct('x',1);\nv = 0;\ncheck();\nv = s.x;\nend",
+      "helper": { "name": "check", "source": "function check()\nswitch 1\ncase 1\nerror('stop');\notherwise\nreturn;\nend\nend" },
+      "visibility": "admitted",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "switch-final",
+      "source": "function v = consumer(flag)\ns = struct('x',1);\nv = 0;\nswitch 2\ncase 1\ns.x = 2;\ncase 2\ns.x = 3;\notherwise\ns.x = 4;\nend\nv = s.x;\nend",
+      "visibility": "direct",
+      "usagePosition": [11, 6],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "switch-rhs",
+      "source": "function v = consumer(flag)\ns = struct('x',1);\nv = 0;\nswitch 1\ncase flag\nv = s.x;\ncase 1\nv = s.x + 2;\notherwise\nv = s.x + 3;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "for-column",
+      "source": "function v = consumer(flag)\ns = struct('x',1);\nv = 0;\nfor k = [1;2]\nv = s.x;\ns = struct('x',2);\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [4, 6],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "for-row",
+      "source": "function v = consumer(flag)\ns = struct('x',1);\nv = 0;\nfor k = [1 2]\nv = s.x;\ns = struct('x',2);\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [4, 6],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "for-dynamic",
+      "source": "function v = consumer(flag)\ns = struct('x',1);\nv = 0;\nfor k = \"x\"\nv = s.(k);\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "for-empty-root",
+      "source": "function v = consumer(flag)\ns = struct('x',1);\nv = 0;\nfor k = 1:-1:2\nv = s.x;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "for-helper",
+      "source": "function v = consumer(flag)\ns = struct('x',1);\nv = 0;\ncheck();\nv = s.x;\nend",
+      "helper": { "name": "check", "source": "function check()\nfor k = [1;2]\nerror('stop');\nend\nend" },
+      "visibility": "admitted",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
     }
   ]
 }

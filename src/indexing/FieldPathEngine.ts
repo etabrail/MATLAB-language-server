@@ -29,12 +29,16 @@ import {
     ALWAYS_THROW_OUTCOME,
     alwaysThrowsOutcome,
     analyzeOrderedBranches,
+    compareStaticFieldValues,
     evaluateLogicalExpr,
+    FieldBlockOutcome,
     LogicalOutcome,
+    staticFieldValue,
     someAssignmentTargetExpr,
     UNKNOWN_LOGICAL_OUTCOME
 } from './FieldControlFlow'
 import { analyzeForLoopIteration, executeFieldLoop, LoopKeySubstitution } from './FieldLoopExecution'
+import { FieldScopeEvaluator } from './FieldScopeEvaluator'
 import {
     ClassNameResolutionDeps,
     resolveStaticReceiverClass
@@ -1716,11 +1720,8 @@ function joinEnvs (envs: readonly VarEnv[], graph: VersionGraph): VarEnv {
     return joined
 }
 
-interface ExecResult {
-    readonly env: VarEnv
-    readonly canFallThrough: boolean
-    readonly hasNormalReturn: boolean
-    readonly allPathsThrow: boolean
+interface ExecResult extends FieldBlockOutcome<VarEnv> {
+    readonly returnEnvs: VarEnv[]
     readonly breakEnvs: VarEnv[]
     readonly continueEnvs: VarEnv[]
     readonly throwEnvs: VarEnv[]
@@ -4534,6 +4535,7 @@ async function buildWorkspaceFieldGraph (
                 let curEnv = startEnv
                 let effConditional = conditional
                 let sawNormalReturn = false
+                const returnEnvs: VarEnv[] = []
                 const breakEnvs: VarEnv[] = []
                 const continueEnvs: VarEnv[] = []
                 const throwEnvs: VarEnv[] = []
@@ -4542,12 +4544,13 @@ async function buildWorkspaceFieldGraph (
                     switch (stmt.kind) {
                         case 'return': {
                             attachScopeTaints(curEnv)
-                            returnExitEnvs.push(cloneEnv(curEnv))
+                            returnEnvs.push(cloneEnv(curEnv))
                             return {
                                 env: curEnv,
                                 canFallThrough: false,
                                 hasNormalReturn: true,
                                 allPathsThrow: false,
+                                returnEnvs,
                                 breakEnvs,
                                 continueEnvs,
                                 throwEnvs
@@ -4560,6 +4563,7 @@ async function buildWorkspaceFieldGraph (
                                 canFallThrough: false,
                                 hasNormalReturn: sawNormalReturn,
                                 allPathsThrow: false,
+                                returnEnvs,
                                 breakEnvs,
                                 continueEnvs,
                                 throwEnvs
@@ -4572,6 +4576,7 @@ async function buildWorkspaceFieldGraph (
                                 canFallThrough: false,
                                 hasNormalReturn: sawNormalReturn,
                                 allPathsThrow: false,
+                                returnEnvs,
                                 breakEnvs,
                                 continueEnvs,
                                 throwEnvs
@@ -4681,6 +4686,7 @@ async function buildWorkspaceFieldGraph (
                             ) {
                                 const initEnv = cloneEnv(curEnv)
                                 const initRes = execStmts(stmt.branches[0].body, initEnv, false, captureThrowPoints)
+                                returnEnvs.push(...initRes.returnEnvs)
                                 throwEnvs.push(...initRes.throwEnvs)
                                 for (const [pName, cls] of sc.persistentClassifications.entries()) {
                                     if (cls.mode === 'init_once' && cls.guardVar === stmt.branches[0].isEmptyPersistentGuard) {
@@ -4729,6 +4735,7 @@ async function buildWorkspaceFieldGraph (
                                 stmt.branches.length === 1 &&
                                 !stmt.hasElseOrOtherwise
                             let branchTestEnv = cloneEnv(curEnv)
+                            const switchSelector = staticFieldValue(stmt.switchExpr)
                             const branchAnalysis = analyzeOrderedBranches(
                                 stmt,
                                 () => ({ env: cloneEnv(branchTestEnv), enforcedCandidateVisits: new Array<RecordedAccessVisit>() }),
@@ -4757,6 +4764,7 @@ async function buildWorkspaceFieldGraph (
                                 },
                                 (body, context, brIdx, bodyConditional) => {
                                     const brRes = execStmts(body, context.env, effConditional || bodyConditional, captureThrowPoints)
+                                    returnEnvs.push(...brRes.returnEnvs)
                                     breakEnvs.push(...brRes.breakEnvs)
                                     continueEnvs.push(...brRes.continueEnvs)
                                     throwEnvs.push(...brRes.throwEnvs)
@@ -4780,8 +4788,11 @@ async function buildWorkspaceFieldGraph (
                                     canFallThrough: brRes.canFallThrough,
                                     allPathsThrow: brRes.allPathsThrow,
                                     hasNormalReturn: brRes.hasNormalReturn,
-                                    hasBreakOrContinue: brRes.breakEnvs.length > 0 || brRes.continueEnvs.length > 0
-                                })
+                                    hasBreak: brRes.breakEnvs.length > 0,
+                                    hasContinue: brRes.continueEnvs.length > 0,
+                                    mayThrow: brRes.throwEnvs.length > 0
+                                }),
+                                condition => compareStaticFieldValues(switchSelector, staticFieldValue(condition))
                             )
                             if (branchAnalysis.fellThroughWithoutBody) {
                                 liveBranchEnvs.push(cloneEnv(branchTestEnv))
@@ -4792,6 +4803,7 @@ async function buildWorkspaceFieldGraph (
                                     canFallThrough: false,
                                     hasNormalReturn: sawNormalReturn || branchAnalysis.exit.hasNormalReturn,
                                     allPathsThrow: !sawNormalReturn && branchAnalysis.exit.allPathsThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
+                                    returnEnvs,
                                     breakEnvs,
                                     continueEnvs,
                                     throwEnvs
@@ -4801,7 +4813,7 @@ async function buildWorkspaceFieldGraph (
                                 sawNormalReturn = true
                                 effConditional = true
                             }
-                            if (branchAnalysis.exit.hasBreakOrContinue) {
+                            if (branchAnalysis.exit.hasBreak || branchAnalysis.exit.hasContinue) {
                                 effConditional = true
                             }
                             curEnv = joinEnvs(liveBranchEnvs, iterGraph)
@@ -5000,6 +5012,7 @@ async function buildWorkspaceFieldGraph (
                                 }
                             })
 
+                            returnEnvs.push(...loopRes.returnEnvs)
                             throwEnvs.push(...loopRes.throwEnvs)
                             if (!loopRes.canFallThrough) {
                                 return {
@@ -5007,6 +5020,7 @@ async function buildWorkspaceFieldGraph (
                                     canFallThrough: false,
                                     hasNormalReturn: sawNormalReturn || loopRes.hasNormalReturn,
                                     allPathsThrow: !sawNormalReturn && loopRes.allPathsThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
+                                    returnEnvs,
                                     breakEnvs,
                                     continueEnvs,
                                     throwEnvs
@@ -5026,12 +5040,13 @@ async function buildWorkspaceFieldGraph (
                             let tryCatchHadNormalReturn = tryRes.hasNormalReturn
                             let tryCatchHadBreakOrContinue = tryRes.breakEnvs.length > 0 || tryRes.continueEnvs.length > 0
                             let tryCatchAllThrow = false
+                            returnEnvs.push(...tryRes.returnEnvs)
                             breakEnvs.push(...tryRes.breakEnvs)
                             continueEnvs.push(...tryRes.continueEnvs)
                             if (tryRes.canFallThrough) {
                                 exitEnvs.push(tryRes.env)
                             }
-                            if (stmt.catchBody != null) {
+                            if (tryRes.throwEnvs.length > 0) {
                                 const catchEntrySources: VarEnv[] = [preTry, ...tryRes.throwEnvs]
                                 if (tryRes.canFallThrough) {
                                     catchEntrySources.push(tryRes.env)
@@ -5058,6 +5073,7 @@ async function buildWorkspaceFieldGraph (
                                     catchEntry.delete(stmt.catchVar)
                                 }
                                 const catchRes = execStmts(stmt.catchBody, catchEntry, true, captureThrowPoints)
+                                returnEnvs.push(...catchRes.returnEnvs)
                                 breakEnvs.push(...catchRes.breakEnvs)
                                 continueEnvs.push(...catchRes.continueEnvs)
                                 throwEnvs.push(...catchRes.throwEnvs)
@@ -5077,8 +5093,6 @@ async function buildWorkspaceFieldGraph (
                                     catchRes.allPathsThrow &&
                                     !catchRes.canFallThrough &&
                                     !catchRes.hasNormalReturn
-                            } else {
-                                throwEnvs.push(...tryRes.throwEnvs)
                             }
                             if (exitEnvs.length === 0) {
                                 return {
@@ -5086,6 +5100,7 @@ async function buildWorkspaceFieldGraph (
                                     canFallThrough: false,
                                     hasNormalReturn: sawNormalReturn || tryCatchHadNormalReturn,
                                     allPathsThrow: !sawNormalReturn && tryCatchAllThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
+                                    returnEnvs,
                                     breakEnvs,
                                     continueEnvs,
                                     throwEnvs
@@ -5105,44 +5120,39 @@ async function buildWorkspaceFieldGraph (
                     return null
                 }
 
-                for (let stmtIdx = 0; stmtIdx < stmts.length; stmtIdx++) {
-                    const stmt = stmts[stmtIdx]
-                    if (captureThrowPoints) {
-                        throwEnvs.push(cloneEnv(curEnv))
-                    }
-                    try {
-                        const result = execStatement(stmt, stmtIdx)
-                        if (result != null) {
-                            return result
-                        }
-                    } catch (error) {
-                        if (error !== mandatoryThrow) {
-                            throw error
-                        }
+                return new FieldScopeEvaluator<VarEnv, ExecResult>({
+                    mayThrowStatement: statement => fieldCalls.mayThrowStatement(sc, statement),
+                    recordThrowPoint: () => throwEnvs.push(cloneEnv(curEnv)),
+                    executeStatement: execStatement,
+                    isMandatoryThrow: error => error === mandatoryThrow,
+                    mandatoryThrowOutcome: () => {
                         throwEnvs.push(cloneEnv(curEnv))
                         return {
                             env: curEnv,
                             canFallThrough: false,
                             hasNormalReturn: sawNormalReturn,
                             allPathsThrow: !sawNormalReturn && breakEnvs.length === 0 && continueEnvs.length === 0,
+                            returnEnvs,
                             breakEnvs,
                             continueEnvs,
                             throwEnvs
                         }
-                    }
-                }
-                return {
-                    env: curEnv,
-                    canFallThrough: true,
-                    hasNormalReturn: sawNormalReturn,
-                    allPathsThrow: false,
-                    breakEnvs,
-                    continueEnvs,
-                    throwEnvs
-                }
+                    },
+                    fallthroughOutcome: () => ({
+                        env: curEnv,
+                        canFallThrough: true,
+                        hasNormalReturn: sawNormalReturn,
+                        allPathsThrow: false,
+                        returnEnvs,
+                        breakEnvs,
+                        continueEnvs,
+                        throwEnvs
+                    })
+                }).execute(stmts, captureThrowPoints)
             }
 
             const finalRes = execStmts(sc.statements, env, helperContext != null ? callSiteConditional : false)
+            returnExitEnvs.push(...finalRes.returnEnvs)
             if (finalRes.canFallThrough) {
                 attachScopeTaints(finalRes.env)
                 returnExitEnvs.push(finalRes.env)

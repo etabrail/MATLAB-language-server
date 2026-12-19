@@ -4260,6 +4260,10 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
         readonly consumed: 'required' | 'optional' | 'never'
         readonly status?: 'complete' | 'partial'
         readonly unresolved?: number
+        readonly shapeStatus?: 'complete' | 'partial'
+        readonly shapeUnresolved?: number
+        readonly shapeProducers?: ReadonlyArray<readonly [number, number, number]>
+        readonly shapeReaders?: ReadonlyArray<readonly [number, number, number]>
         readonly readerFile?: 'helper'
         readonly y?: {
             readonly consumed: 'required' | 'optional' | 'never'
@@ -4293,7 +4297,48 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
             consumed: 'required',
             y: { consumed: 'optional', readers: [[3, 14, 1]] }
         },
-        { id: 'cols-emoji', producers: [[1, 12, 0]], readers: [], consumed: 'never', status: 'partial', unresolved: 2 }
+        { id: 'cols-emoji', producers: [[1, 12, 0]], readers: [], consumed: 'never', status: 'partial', unresolved: 2 },
+        { id: 'try-direct', producers: [[1, 12, 0]], readers: [[6, 6, 0]], consumed: 'required' },
+        { id: 'try-reverse', producers: [[1, 12, 0]], readers: [[6, 6, 0]], consumed: 'required' },
+        { id: 'try-helper', producers: [[1, 12, 0]], readers: [[6, 6, 0]], consumed: 'required' },
+        { id: 'try-empty-return', producers: [[1, 12, 0]], readers: [], consumed: 'never' },
+        { id: 'try-catch-inner', producers: [[1, 12, 0]], readers: [], consumed: 'never' },
+        {
+            id: 'try-write',
+            producers: [[1, 12, 0]],
+            readers: [[7, 6, 0]],
+            consumed: 'required',
+            status: 'partial',
+            unresolved: 2,
+            shapeUnresolved: 1
+        },
+        { id: 'switch-after', producers: [[1, 12, 0]], readers: [], consumed: 'never' },
+        { id: 'switch-helper', producers: [[1, 12, 0]], readers: [], consumed: 'never' },
+        {
+            id: 'switch-final',
+            producers: [[7, 2, 0]],
+            readers: [[11, 6, 0]],
+            consumed: 'never',
+            shapeProducers: [[1, 12, 0]],
+            shapeReaders: []
+        },
+        {
+            id: 'switch-rhs',
+            producers: [[1, 12, 0]],
+            readers: [[5, 6, 1], [7, 6, 1]],
+            consumed: 'optional'
+        },
+        { id: 'for-column', producers: [[1, 12, 0]], readers: [[4, 6, 0]], consumed: 'required' },
+        {
+            id: 'for-row',
+            producers: [[1, 12, 0], [5, 12, 0]],
+            readers: [[4, 6, 0]],
+            consumed: 'required',
+            shapeProducers: [[1, 12, 0]]
+        },
+        { id: 'for-dynamic', producers: [[1, 12, 0]], readers: [[3, 9, 0]], consumed: 'required' },
+        { id: 'for-empty-root', producers: [[1, 12, 0]], readers: [], consumed: 'never' },
+        { id: 'for-helper', producers: [[1, 12, 0]], readers: [], consumed: 'never' }
     ]
 
     for (const c of reviewedFieldCases) {
@@ -4306,13 +4351,20 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
                 usageAt: fixture.usagePosition,
                 shapeAt: fixture.shapePosition
             })
-            const check = ({ usage, sampled, counts }: ReachabilityCaseResult): void => {
+            const check = (
+                { usage, sampled, counts }: ReachabilityCaseResult,
+                expectedReaders: ReadonlyArray<readonly [number, number, number]> = c.readers
+            ): void => {
                 const status = c.status ?? 'complete'
+                const shapeStatus = c.shapeStatus ?? c.status ?? 'complete'
+                const shapeUnresolved = c.shapeUnresolved ?? c.unresolved ?? 0
+                const shapeProducers = c.shapeProducers ?? c.producers
+                const shapeReaders = c.shapeReaders ?? expectedReaders
                 assert.strictEqual(usage.unresolvedCandidateCount, c.unresolved ?? 0)
-                assert.strictEqual(sampled.unresolvedCandidateCount, c.unresolved ?? 0)
-                assert.strictEqual(counts.unresolvedCandidateCount, c.unresolved ?? 0)
+                assert.strictEqual(sampled.unresolvedCandidateCount, shapeUnresolved)
+                assert.strictEqual(counts.unresolvedCandidateCount, shapeUnresolved)
                 assert.deepStrictEqual(siteTuples(usage.producers), c.producers)
-                assert.deepStrictEqual(siteTuples(usage.readers), c.readers)
+                assert.deepStrictEqual(siteTuples(usage.readers), expectedReaders)
                 if (c.readerFile === 'helper') {
                     assert.deepStrictEqual(usage.readers.map(reader => reader.uri), [toCanonicalFileUri('/repo/private/helper.m')])
                 }
@@ -4320,8 +4372,12 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
                     const x = shape.fields.x
                     assert.strictEqual(x.produced, 'always')
                     assert.strictEqual(x.consumed, c.consumed)
-                    assert.strictEqual(shapeSiteCount(x, 'producers'), c.producers.length)
-                    assert.strictEqual(shapeSiteCount(x, 'readers'), c.readers.length)
+                    assert.strictEqual(shapeSiteCount(x, 'producers'), shapeProducers.length)
+                    assert.strictEqual(shapeSiteCount(x, 'readers'), shapeReaders.length)
+                    if (shape.siteMode === 'sampled') {
+                        assert.deepStrictEqual(siteTuples(x.producers), shapeProducers)
+                        assert.deepStrictEqual(siteTuples(x.readers), shapeReaders)
+                    }
                     if (c.y != null) {
                         const y = shape.fields.y
                         assert.strictEqual(y.consumed, c.y.consumed)
@@ -4333,12 +4389,15 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
                 }
                 if (status === 'complete') {
                     assert.deepStrictEqual(usage.coverageCauses, [])
-                    assert.deepStrictEqual(sampled.coverageCauses, [])
-                    assert.deepStrictEqual(counts.coverageCauses, [])
                 } else {
                     assert.ok(usage.coverageCauses.length > 0)
-                    assert.ok(sampled.coverageCauses.length > 0)
-                    assert.ok(counts.coverageCauses.length > 0)
+                }
+                for (const shape of [sampled, counts]) {
+                    if (shapeStatus === 'complete') {
+                        assert.deepStrictEqual(shape.coverageCauses, [])
+                    } else {
+                        assert.ok(shape.coverageCauses.length > 0)
+                    }
                 }
             }
 
@@ -4353,9 +4412,50 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
                 check(await execute(fixture.source, fixture.helper?.source.replace(/Inf/g, 'NaN')))
             } else if (c.id === 'alias-NaN') {
                 check(await execute(fixture.source.replace('NaN = s', 'Inf = s').replace('t = NaN', 't = Inf')))
+            } else if (c.id === 'try-direct') {
+                check(await execute(fixture.source.replace('\nend\nv = s.x', '\ncatch\nend\nv = s.x')), [[7, 6, 0]])
+            } else if (c.id === 'try-helper') {
+                const protectedHelper = "function check()\ntry\nerror('stop');\ncatch\nend\nend"
+                const rethrowingHelper = "function check()\ntry\nerror('stop');\ncatch\nrethrow(lasterror);\nend\nend"
+                check(await execute(fixture.source, protectedHelper))
+                check(await execute(fixture.source, rethrowingHelper))
+            } else if (c.id === 'switch-final') {
+                check(await execute(fixture.source.replace('switch 2', 'switch 0').replace('case 2', 'case 0')))
+                check(await execute(fixture.source.replace('switch 2', 'switch "b"').replace('case 1', 'case "a"').replace('case 2', 'case "b"')))
+                check(await execute(fixture.source.replace('switch 2', "switch 'b'").replace('case 1', "case 'a'").replace('case 2', "case 'b'")))
+            } else if (c.id === 'for-column') {
+                for (const header of ['1:2:1', 'false', '1.5']) {
+                    check(await execute(fixture.source.replace('[1;2]', header)))
+                }
+            } else if (c.id === 'for-row') {
+                check(await execute(fixture.source.replace('[1 2]', '2:-1:1')))
+            } else if (c.id === 'for-dynamic') {
+                check(await execute(fixture.source.replace('for k = "x"', "for k = 'x'")))
             }
         })
     }
+
+    it('does not enter a handler for bare loop transfers', async () => {
+        for (const transfer of ['break', 'continue']) {
+            const consumer = [
+                'function v = consumer(flag)',
+                's = struct(\'x\',1);',
+                'v = 0;',
+                'for k = 1:2',
+                'try',
+                transfer,
+                'catch',
+                'v = s.x;',
+                'end',
+                'end',
+                'end'
+            ].join('\n')
+            const res = await runReachabilityCase({ consumer, usageAt: [1, 12], shapeAt: [1, 0] })
+            assert.deepStrictEqual(siteTuples(res.usage.readers), [])
+            assert.strictEqual(res.sampled.fields.x.consumed, 'never')
+            assert.strictEqual(res.counts.fields.x.consumed, 'never')
+        }
+    })
 
     it('uses exact zero, scalar and range counts for helper exits and writes while retaining unknown ranges', async () => {
         const writeFixture = sharedFieldCase('write-one')

@@ -8,6 +8,7 @@ import {
 } from './FieldPathExtractor'
 import {
     alwaysThrowsOutcome,
+    FieldBlockOutcome,
     LogicalOutcome,
     UNKNOWN_LOGICAL_OUTCOME
 } from './FieldControlFlow'
@@ -38,21 +39,26 @@ export function analyzeForLoopIteration (
     let count: ForLoopIterationCount = { kind: 'unknown' }
     if (staticKeys != null) {
         count = { kind: 'exact', value: staticKeys.length }
-    } else if (expr.kind === 'literal' && expr.numericValue != null) {
+    } else if (expr.kind === 'literal' && expr.scalarType === 'numeric_or_logical') {
         count = { kind: 'exact', value: 1 }
+    } else if (expr.kind === 'literal' && expr.scalarType === 'string' && expr.stringValue != null) {
+        count = { kind: 'exact', value: expr.quoteStyle === 'single' ? expr.stringValue.length : 1 }
     } else if (expr.kind === 'composite' && expr.integerRange != null) {
-        count = { kind: 'exact', value: Math.max(0, expr.integerRange[1] - expr.integerRange[0] + 1) }
+        const { start, step, end } = expr.integerRange
+        const value = step > 0
+            ? end < start ? 0 : Math.floor((end - start) / step) + 1
+            : end > start ? 0 : Math.floor((start - end) / -step) + 1
+        count = { kind: 'exact', value }
+    } else if (expr.kind === 'composite' && expr.matrixColumnCount != null) {
+        count = { kind: 'exact', value: expr.matrixColumnCount }
     } else if (expr.kind === 'composite' && expr.subExprs.length === 0 && expr.rawText.startsWith('[') && expr.rawText.endsWith(']')) {
         count = { kind: 'exact', value: 0 }
     }
     return { staticKeys, count }
 }
 
-export interface LoopBodyResult<TEnv> {
-    readonly env: TEnv
-    readonly canFallThrough: boolean
-    readonly hasNormalReturn: boolean
-    readonly allPathsThrow: boolean
+export interface LoopBodyResult<TEnv> extends FieldBlockOutcome<TEnv> {
+    readonly returnEnvs: TEnv[]
     readonly breakEnvs: TEnv[]
     readonly continueEnvs: TEnv[]
     readonly throwEnvs: TEnv[]
@@ -63,6 +69,7 @@ export interface LoopExecutionResult<TEnv> {
     readonly canFallThrough: boolean
     readonly hasNormalReturn: boolean
     readonly allPathsThrow: boolean
+    readonly returnEnvs: TEnv[]
     readonly throwEnvs: TEnv[]
 }
 
@@ -119,6 +126,7 @@ function finalizeLoopOutcome<TEnv> (
     hasNormalReturn: boolean,
     stoppedByThrow: boolean,
     stoppedByReturn: boolean,
+    returnEnvs: TEnv[],
     throwEnvs: TEnv[],
     joinEnvs: (envs: readonly TEnv[]) => TEnv
 ): LoopExecutionResult<TEnv> {
@@ -128,6 +136,7 @@ function finalizeLoopOutcome<TEnv> (
             canFallThrough: false,
             hasNormalReturn: hasNormalReturn || stoppedByReturn,
             allPathsThrow: !hasNormalReturn && !stoppedByReturn && stoppedByThrow,
+            returnEnvs,
             throwEnvs
         }
     }
@@ -136,6 +145,7 @@ function finalizeLoopOutcome<TEnv> (
         canFallThrough: true,
         hasNormalReturn,
         allPathsThrow: false,
+        returnEnvs,
         throwEnvs
     }
 }
@@ -157,6 +167,7 @@ interface ExactForLoopFallback<TEnv> {
     readonly remainingCount: number
     readonly breakEnvs: readonly TEnv[]
     readonly hadNormalReturn: boolean
+    readonly returnEnvs: TEnv[]
     readonly conditional: boolean
 }
 
@@ -175,6 +186,7 @@ function executeExactForLoop<TEnv> (params: ExactForLoopParams<TEnv>): ExactForL
                 remainingCount: exactCount,
                 breakEnvs: [],
                 hadNormalReturn: false,
+                returnEnvs: [],
                 conditional: incomingConditional
             }
         }
@@ -185,6 +197,7 @@ function executeExactForLoop<TEnv> (params: ExactForLoopParams<TEnv>): ExactForL
     let iterEnv = ops.cloneEnv(entryEnv)
     let iterConditional = incomingConditional
     const breakEnvs: TEnv[] = []
+    const returnEnvs: TEnv[] = []
     let hadNormalReturn = false
     let stoppedByThrow = false
     let stoppedByReturn = false
@@ -200,6 +213,7 @@ function executeExactForLoop<TEnv> (params: ExactForLoopParams<TEnv>): ExactForL
                     remainingCount: exactCount - completedIterations,
                     breakEnvs,
                     hadNormalReturn,
+                    returnEnvs,
                     conditional: iterConditional
                 }
             }
@@ -215,6 +229,7 @@ function executeExactForLoop<TEnv> (params: ExactForLoopParams<TEnv>): ExactForL
             : ops.execBody(statement.body, bodyStart, iterConditional, captureThrowPoints)
         completedIterations += 1
         throwEnvs.push(...iterRes.throwEnvs)
+        returnEnvs.push(...iterRes.returnEnvs)
         breakEnvs.push(...iterRes.breakEnvs)
         if (iterRes.hasNormalReturn) {
             hadNormalReturn = true
@@ -256,6 +271,7 @@ function executeExactForLoop<TEnv> (params: ExactForLoopParams<TEnv>): ExactForL
             hadNormalReturn,
             stoppedByThrow,
             stoppedByReturn,
+            returnEnvs,
             throwEnvs,
             ops.joinEnvs
         )
@@ -269,6 +285,7 @@ function executeExactForLoop<TEnv> (params: ExactForLoopParams<TEnv>): ExactForL
 export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): LoopExecutionResult<TEnv> {
     const { statement, entryEnv, incomingConditional, captureThrowPoints, unroll, budgets, ops } = params
     const throwEnvs: TEnv[] = []
+    const returnEnvs: TEnv[] = []
 
     const afterHeaderEnv = ops.cloneEnv(entryEnv)
     const headerOutcome = statement.iterOrCondExpr != null
@@ -282,6 +299,7 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
             canFallThrough: false,
             hasNormalReturn: false,
             allPathsThrow: true,
+            returnEnvs,
             throwEnvs
         }
     }
@@ -296,6 +314,7 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
             canFallThrough: true,
             hasNormalReturn: false,
             allPathsThrow: false,
+            returnEnvs,
             throwEnvs
         }
     }
@@ -313,6 +332,7 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
             canFallThrough: true,
             hasNormalReturn: false,
             allPathsThrow: false,
+            returnEnvs,
             throwEnvs
         }
     }
@@ -337,6 +357,7 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
         curEnv = fallback.entryEnv
         effConditional = fallback.conditional
         sawNormalReturn = fallback.hadNormalReturn
+        returnEnvs.push(...fallback.returnEnvs)
         remainingExactCount = fallback.remainingCount
         preSeededBreakEnvs.push(...fallback.breakEnvs)
     }
@@ -368,6 +389,7 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
             }
             const bodyRes = ops.execBody(statement.body, bodyStart, bodyConditional, captureThrowPoints)
             throwEnvs.push(...bodyRes.throwEnvs)
+            returnEnvs.push(...bodyRes.returnEnvs)
             loopBreakEnvs.push(...bodyRes.breakEnvs)
             if (bodyRes.hasNormalReturn) {
                 loopHadNormalReturn = true
@@ -467,6 +489,7 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
         loopHadNormalReturn,
         stoppedByThrow,
         stoppedByReturn,
+        returnEnvs,
         throwEnvs,
         ops.joinEnvs
     )

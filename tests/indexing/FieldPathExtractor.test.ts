@@ -706,5 +706,58 @@ describe('FieldPathExtractor (Wave 9a)', () => {
             name: 'true',
             range: { start: { line: 2, character: 8 }, end: { line: 2, character: 12 } }
         })
+
+        // 14. Matrix rows, signed ranges and omitted handlers retain executable control facts.
+        const controlSrc = [
+            'function v = control()',
+            'for k = [1;2]',
+            'v = 1;',
+            'end',
+            'for k = [1 2]',
+            'v = 2;',
+            'end',
+            'for k = 1:-1:2',
+            'v = 3;',
+            'end',
+            'try',
+            'error(\'x\');',
+            'end',
+            'try',
+            'error(\'x\');',
+            'catch',
+            'end',
+            'end'
+        ].join('\n')
+        const irControl = extract('/repo/control.m', controlSrc, {
+            globalScope: {
+                variableDefinitions: [],
+                variableReferences: [],
+                functionOrUnboundReferences: [],
+                globals: [],
+                functionScopes: [makeRawFunction('control', [0, 13, 0, 20], [0, 0, 17, 3], { outputArgs: ['v'] })]
+            }
+        })
+        const controlStatements = irControl.scopes[0].statements
+        for (const [index, expectedColumns] of [[0, 1], [1, 2]] as const) {
+            const loop = controlStatements[index]
+            assert.strictEqual(loop.kind, 'loop')
+            if (loop.kind !== 'loop' || loop.iterOrCondExpr?.kind !== 'composite') {
+                assert.fail('Expected composite loop header')
+            }
+            assert.strictEqual(loop.iterOrCondExpr.matrixColumnCount, expectedColumns)
+        }
+        const rangeLoop = controlStatements[2]
+        assert.strictEqual(rangeLoop.kind, 'loop')
+        if (rangeLoop.kind !== 'loop' || rangeLoop.iterOrCondExpr?.kind !== 'composite') {
+            assert.fail('Expected stepped range header')
+        }
+        assert.deepStrictEqual(rangeLoop.iterOrCondExpr.integerRange, { start: 1, step: -1, end: 2 })
+        for (const index of [3, 4]) {
+            const statement = controlStatements[index]
+            assert.strictEqual(statement.kind, 'try_catch')
+            if (statement.kind === 'try_catch') {
+                assert.deepStrictEqual(statement.catchBody, [])
+            }
+        }
     })
 })

@@ -38,7 +38,13 @@ import {
 } from './DynamicDispatchAnalyzer'
 import { hasNestedMutationOfVar } from './StaticReceiverTypeResolver'
 import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
-import { analyzeExprLogicalOutcome, analyzeOrderedBranches, someAssignmentTargetExpr } from './FieldControlFlow'
+import {
+    analyzeExprLogicalOutcome,
+    analyzeOrderedBranches,
+    compareStaticFieldValues,
+    someAssignmentTargetExpr,
+    staticFieldValue
+} from './FieldControlFlow'
 
 // ============================================================================
 // Public IR Types
@@ -237,7 +243,8 @@ export type FieldExpr =
         readonly kind: 'composite'
         readonly subExprs: readonly FieldExpr[]
         readonly isProvenNonCellScalar: boolean
-        readonly integerRange?: readonly [number, number]
+        readonly integerRange?: { readonly start: number, readonly step: number, readonly end: number }
+        readonly matrixColumnCount?: number
         readonly range: Range
         readonly rawText: string
     }
@@ -345,7 +352,7 @@ export type FieldStmt =
         readonly kind: 'try_catch'
         readonly tryBody: readonly FieldStmt[]
         readonly catchVar?: string
-        readonly catchBody?: readonly FieldStmt[]
+        readonly catchBody: readonly FieldStmt[]
         readonly range: Range
     }
     | { readonly kind: 'return', readonly range: Range }
@@ -991,6 +998,17 @@ export function isValidMatlabFieldName (name: string): boolean {
 }
 
 export function parseStaticRowStringArrayLiterals (expr: FieldExpr): readonly KeyLiteralItem[] | null {
+    if (expr.kind === 'literal' && expr.scalarType === 'string' && expr.stringValue != null) {
+        const range = expr.innerRange ?? expr.range
+        if (expr.quoteStyle === 'double') {
+            return isValidMatlabFieldName(expr.stringValue) ? [{ key: expr.stringValue, range }] : null
+        }
+        if (expr.quoteStyle === 'single') {
+            const value = expr.stringValue
+            const keys = Array.from({ length: value.length }, (_, index) => ({ key: value[index], range }))
+            return keys.every(item => isValidMatlabFieldName(item.key)) ? keys : null
+        }
+    }
     if (
         expr.kind !== 'composite' ||
         expr.subExprs.length === 0 ||
@@ -1220,6 +1238,60 @@ function parseCellLiteralExpr (span: TextSpan, ctx: ParseContext, depth: number)
         isEmpty: elements.length === 0,
         range
     }
+}
+
+function splitTopLevelMatrixRows (text: string, start: number, end: number): TextSpan[] | null {
+    const rawRows: TextSpan[] = []
+    let depth = 0
+    let rowStart = start
+    let i = start
+    while (i < end) {
+        const ch = text[i]
+        if (ch === '"') {
+            i = Math.min(end, skipDoubleQuotedString(text, i))
+            continue
+        }
+        if (ch === '\'' && !isTransposeQuote(text, i)) {
+            i = Math.min(end, skipSingleQuotedCharVector(text, i))
+            continue
+        }
+        if (ch === '%') {
+            const lineStart = text.lastIndexOf('\n', i - 1) + 1
+            const marker = getBlockCommentMarkerOnLine(text, lineStart)
+            i = Math.min(end, marker?.kind === 'open' ? skipBlockCommentFromLineStart(text, lineStart) : skipLineComment(text, i))
+            continue
+        }
+        if (textStartsWithContinuation(text, i)) {
+            const nl = skipLineComment(text, i + 3)
+            i = Math.min(end, nl + 1)
+            continue
+        }
+        if (ch === '(' || ch === '[' || ch === '{') {
+            depth += 1
+        } else if (ch === ')' || ch === ']' || ch === '}') {
+            depth = Math.max(0, depth - 1)
+        } else if (depth === 0 && (ch === ';' || ch === '\n' || ch === '\r')) {
+            rawRows.push({ startOffset: rowStart, endOffset: i })
+            if (ch === '\r' && text[i + 1] === '\n') {
+                i += 1
+            }
+            rowStart = i + 1
+        }
+        i += 1
+    }
+    rawRows.push({ startOffset: rowStart, endOffset: end })
+    const rows: TextSpan[] = []
+    for (const raw of rawRows) {
+        const trimmed = trimCodeSpan(text, raw.startOffset, raw.endOffset)
+        if (trimmed == null) {
+            if (rawRows.length > 1) {
+                return null
+            }
+        } else {
+            rows.push(trimmed)
+        }
+    }
+    return rows
 }
 
 function splitWhitespaceMatrixItems (text: string, start: number, end: number): TextSpan[] {
@@ -1899,22 +1971,49 @@ function parseExpression (
     if (ctx.text[trimmed.startOffset] === '[') {
         const closeOff = skipBalancedDelimited(ctx.text, trimmed.startOffset)
         if (closeOff === trimmed.endOffset) {
-            const { spans } = splitTopLevelSpans(ctx.text, trimmed.startOffset + 1, trimmed.endOffset - 1, ';,')
+            const rows = splitTopLevelMatrixRows(ctx.text, trimmed.startOffset + 1, trimmed.endOffset - 1)
             const subExprs: FieldExpr[] = []
-            for (const s of spans) {
-                const wsItems = splitWhitespaceMatrixItems(ctx.text, s.startOffset, s.endOffset)
-                if (wsItems.length > 1) {
-                    for (const item of wsItems) {
+            let matrixColumnCount: number | undefined
+            if (rows != null) {
+                let rectangular = true
+                let knownScalars = true
+                let width = 0
+                for (const row of rows) {
+                    const { spans, hasEmpty } = splitTopLevelSpans(ctx.text, row.startOffset, row.endOffset, ',')
+                    const items = spans.flatMap(span => {
+                        const wsItems = splitWhitespaceMatrixItems(ctx.text, span.startOffset, span.endOffset)
+                        return wsItems.length > 1 ? wsItems : [span]
+                    })
+                    if (hasEmpty || items.length === 0 || (width > 0 && items.length !== width)) {
+                        rectangular = false
+                    }
+                    if (width === 0) {
+                        width = items.length
+                    }
+                    for (const item of items) {
+                        const parsed = parseExpression(item.startOffset, item.endOffset, ctx, depth + 1)
+                        knownScalars &&= parsed.kind === 'literal' && NUMBER_LITERAL_RE.test(ctx.text.slice(item.startOffset, item.endOffset))
+                        subExprs.push(parsed)
+                    }
+                }
+                if (rectangular && knownScalars) {
+                    matrixColumnCount = width
+                }
+            }
+            if (rows == null) {
+                const { spans } = splitTopLevelSpans(ctx.text, trimmed.startOffset + 1, trimmed.endOffset - 1, ';,')
+                for (const span of spans) {
+                    const items = splitWhitespaceMatrixItems(ctx.text, span.startOffset, span.endOffset)
+                    for (const item of items.length > 1 ? items : [span]) {
                         subExprs.push(parseExpression(item.startOffset, item.endOffset, ctx, depth + 1))
                     }
-                } else {
-                    subExprs.push(parseExpression(s.startOffset, s.endOffset, ctx, depth + 1))
                 }
             }
             return {
                 kind: 'composite',
                 subExprs,
                 isProvenNonCellScalar: true,
+                matrixColumnCount,
                 range,
                 rawText
             }
@@ -2058,21 +2157,29 @@ function parseExpression (
         }
     }
 
-    // 6d. Two integer endpoints separated by one colon form a unit-step range
-    const integerRangeMatch = /^(\d{1,6})\s*:\s*(\d{1,6})$/.exec(rawText)
+    // 6d. Signed integer ranges retain their arithmetic step without enumerating values.
+    const integerRangeMatch = /^([+-]?\d{1,6})\s*:\s*(?:([+-]?\d{1,6})\s*:\s*)?([+-]?\d{1,6})$/.exec(rawText)
     if (integerRangeMatch != null) {
-        const colonOffset = trimmed.startOffset + rawText.indexOf(':')
-        const start = parseExpression(trimmed.startOffset, colonOffset, ctx, depth + 1)
-        const end = parseExpression(colonOffset + 1, trimmed.endOffset, ctx, depth + 1)
-        if (start.kind === 'literal' && start.numericValue != null && end.kind === 'literal' && end.numericValue != null) {
-            return {
-                kind: 'composite',
-                subExprs: [start, end],
-                isProvenNonCellScalar: true,
-                integerRange: [start.numericValue, end.numericValue],
-                range,
-                rawText
-            }
+        const tokens = integerRangeMatch[2] == null
+            ? [integerRangeMatch[1], integerRangeMatch[3]]
+            : [integerRangeMatch[1], integerRangeMatch[2], integerRangeMatch[3]]
+        const subExprs: FieldExpr[] = []
+        let searchFrom = 0
+        for (const token of tokens) {
+            const tokenOffset = rawText.indexOf(token, searchFrom)
+            subExprs.push(parseExpression(trimmed.startOffset + tokenOffset, trimmed.startOffset + tokenOffset + token.length, ctx, depth + 1))
+            searchFrom = tokenOffset + token.length
+        }
+        const start = Number(integerRangeMatch[1])
+        const step = integerRangeMatch[2] == null ? 1 : Number(integerRangeMatch[2])
+        const end = Number(integerRangeMatch[3])
+        return {
+            kind: 'composite',
+            subExprs,
+            isProvenNonCellScalar: true,
+            integerRange: step === 0 ? undefined : { start, step, end },
+            range,
+            rawText
         }
     }
 
@@ -2963,7 +3070,7 @@ function parseStatementBlock (
             const tryRes = parseStatementBlock(rawStmts, idx + 1, new Set(['catch', 'end']), ctx, persistentVars)
             idx = tryRes.nextIdx
             let catchVar: string | undefined
-            let catchBody: FieldStmt[] | undefined
+            let catchBody: FieldStmt[] = []
 
             if (idx < rawStmts.length && readIdentifierAt(text, rawStmts[idx].startOffset)?.name === 'catch') {
                 const cRaw = rawStmts[idx]
@@ -3131,6 +3238,7 @@ function hasPossibleEarlyExitInBlock (
             const writtenPersistentVars = Array.from(branchWritten).filter(v => persistentVars.has(v))
             let unsafeBranch = false
             const unconditionallyWritten = new Set<string>()
+            const selector = staticFieldValue(s.switchExpr)
             const analysis = analyzeOrderedBranches(
                 s,
                 () => undefined,
@@ -3155,8 +3263,11 @@ function hasPossibleEarlyExitInBlock (
                     canFallThrough: !earlyExit,
                     allPathsThrow: earlyExit,
                     hasNormalReturn: false,
-                    hasBreakOrContinue: false
-                })
+                    hasBreak: false,
+                    hasContinue: false,
+                    mayThrow: earlyExit
+                }),
+                condition => compareStaticFieldValues(selector, staticFieldValue(condition))
             )
             if (
                 unsafeBranch ||
@@ -4015,15 +4126,11 @@ function collapseCanonicalStructMerges (
         } else if (s0.kind === 'try_catch') {
             const afterMentions = suffixMentionIndex.following(i, followingMentions)
             const tryFollow = new Set<string>(afterMentions)
-            if (s0.catchBody != null) {
-                collectVarMentionsInStmts(s0.catchBody, tryFollow)
-            }
+            collectVarMentionsInStmts(s0.catchBody, tryFollow)
             out.push({
                 ...s0,
                 tryBody: collapseCanonicalStructMerges(s0.tryBody, ctx, tryFollow, isLoopBody),
-                catchBody: s0.catchBody != null
-                    ? collapseCanonicalStructMerges(s0.catchBody, ctx, afterMentions, isLoopBody)
-                    : undefined
+                catchBody: collapseCanonicalStructMerges(s0.catchBody, ctx, afterMentions, isLoopBody)
             })
         } else {
             out.push(s0)

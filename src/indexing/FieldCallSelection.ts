@@ -322,9 +322,7 @@ export class FieldCallSelection {
             }
             case 'try_catch': {
                 const tryBody = this.selectStatements(scope, statement.tryBody, boundLambdaParams)
-                const catchBody = statement.catchBody != null
-                    ? this.selectStatements(scope, statement.catchBody, boundLambdaParams)
-                    : undefined
+                const catchBody = this.selectStatements(scope, statement.catchBody, boundLambdaParams)
                 return [tryBody === statement.tryBody && catchBody === statement.catchBody
                     ? statement
                     : { ...statement, tryBody, catchBody }]

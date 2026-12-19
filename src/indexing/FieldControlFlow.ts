@@ -37,6 +37,58 @@ export const ALWAYS_THROW_OUTCOME: LogicalOutcome = {
 export function alwaysThrowsOutcome (outcome: LogicalOutcome): boolean {
     return outcome.canThrow && !outcome.canBeTrue && !outcome.canBeFalse
 }
+export type FieldStaticValue =
+    | { readonly kind: 'number', readonly value: number }
+    | { readonly kind: 'logical', readonly value: boolean }
+    | { readonly kind: 'char' | 'string', readonly value: string }
+
+export type SwitchCaseMatch = 'match' | 'miss' | 'unknown'
+
+/** Returns only literal values whose MATLAB type and content are known without executing the expression. */
+export function staticFieldValue (expr: FieldExpr | undefined): FieldStaticValue | null {
+    if (expr?.kind !== 'literal') {
+        return null
+    }
+    if (expr.logicalValue != null) {
+        return { kind: 'logical', value: expr.logicalValue }
+    }
+    if (expr.numericValue != null) {
+        return { kind: 'number', value: expr.numericValue }
+    }
+    if (expr.scalarType === 'string' && expr.stringValue != null && expr.quoteStyle != null) {
+        return { kind: expr.quoteStyle === 'single' ? 'char' : 'string', value: expr.stringValue }
+    }
+    return null
+}
+
+/** Compares the small set of non-overloaded switch values supported by the static evaluator. */
+export function compareStaticFieldValues (selector: FieldStaticValue | null, candidate: FieldStaticValue | null): SwitchCaseMatch {
+    if (selector == null || candidate == null || selector.kind !== candidate.kind) {
+        return 'unknown'
+    }
+    return selector.value === candidate.value ? 'match' : 'miss'
+}
+
+export interface FieldBlockExitFacts {
+    readonly canFallThrough: boolean
+    readonly allPathsThrow: boolean
+    readonly hasNormalReturn: boolean
+    readonly hasBreak: boolean
+    readonly hasContinue: boolean
+    readonly mayThrow: boolean
+}
+
+/** One block's value environments, kept separate by control-flow destination. */
+export interface FieldBlockOutcome<TEnv> {
+    readonly env: TEnv
+    readonly canFallThrough: boolean
+    readonly allPathsThrow: boolean
+    readonly hasNormalReturn: boolean
+    readonly returnEnvs: readonly TEnv[]
+    readonly breakEnvs: readonly TEnv[]
+    readonly continueEnvs: readonly TEnv[]
+    readonly throwEnvs: readonly TEnv[]
+}
 
 /** Visits direct children in source order until one matches. */
 export function someFieldExprChild (
@@ -227,12 +279,7 @@ export function someAssignmentTargetExpr (
     return target.kind === 'indexed' && target.indexExprs.some(predicate)
 }
 
-export interface OrderedBranchFacts {
-    readonly canFallThrough: boolean
-    readonly allPathsThrow: boolean
-    readonly hasNormalReturn: boolean
-    readonly hasBreakOrContinue: boolean
-}
+export interface OrderedBranchFacts extends FieldBlockExitFacts {}
 
 export interface OrderedBranchAnalysis {
     readonly conditionThrew: boolean
@@ -257,7 +304,13 @@ export function analyzeOrderedBranches<TContext, TOutcome> (
         branchIndex: number,
         bodyConditional: boolean
     ) => TOutcome,
-    facts: (outcome: TOutcome) => OrderedBranchFacts
+    facts: (outcome: TOutcome) => OrderedBranchFacts,
+    compareSwitchCase?: (
+        condition: FieldExpr,
+        context: TContext,
+        branchIndex: number,
+        conditionConditional: boolean
+    ) => SwitchCaseMatch
 ): OrderedBranchAnalysis {
     let conditionThrew = false
     let anyConditionCanThrow = false
@@ -267,7 +320,9 @@ export function analyzeOrderedBranches<TContext, TOutcome> (
     let canFallThrough = false
     let allBodiesThrow = true
     let hasNormalReturn = false
-    let hasBreakOrContinue = false
+    let hasBreak = false
+    let hasContinue = false
+    let bodyMayThrow = false
 
     for (let branchIndex = 0; branchIndex < statement.branches.length; branchIndex++) {
         if (!canReachNextArm) {
@@ -292,6 +347,10 @@ export function analyzeOrderedBranches<TContext, TOutcome> (
             if (statement.branchKind === 'if') {
                 canEnterBody = outcome.canBeTrue
                 canContinueAfterCondition = outcome.canBeFalse
+            } else if (compareSwitchCase != null) {
+                const match = compareSwitchCase(branch.condExpr, context, branchIndex, conditionConditional)
+                canEnterBody = match !== 'miss'
+                canContinueAfterCondition = match !== 'match'
             } else {
                 canEnterBody = true
                 canContinueAfterCondition = true
@@ -303,11 +362,13 @@ export function analyzeOrderedBranches<TContext, TOutcome> (
             const fact = facts(evaluateBody(branch.body, context, branchIndex, bodyConditional))
             bodyCount++
             const armStrictlyThrows =
-                fact.allPathsThrow && !fact.canFallThrough && !fact.hasNormalReturn && !fact.hasBreakOrContinue
+                fact.allPathsThrow && !fact.canFallThrough && !fact.hasNormalReturn && !fact.hasBreak && !fact.hasContinue
             canFallThrough ||= fact.canFallThrough
             allBodiesThrow &&= armStrictlyThrows
             hasNormalReturn ||= fact.hasNormalReturn
-            hasBreakOrContinue ||= fact.hasBreakOrContinue
+            hasBreak ||= fact.hasBreak
+            hasContinue ||= fact.hasContinue
+            bodyMayThrow ||= fact.mayThrow
             if (!armStrictlyThrows) {
                 anyPriorBranchEntered = true
             }
@@ -327,6 +388,13 @@ export function analyzeOrderedBranches<TContext, TOutcome> (
         conditionThrew,
         anyConditionCanThrow,
         fellThroughWithoutBody,
-        exit: { canFallThrough, allPathsThrow, hasNormalReturn, hasBreakOrContinue }
+        exit: {
+            canFallThrough,
+            allPathsThrow,
+            hasNormalReturn,
+            hasBreak,
+            hasContinue,
+            mayThrow: anyConditionCanThrow || bodyMayThrow
+        }
     }
 }

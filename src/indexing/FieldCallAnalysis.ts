@@ -15,7 +15,9 @@ import {
     alwaysThrowsOutcome,
     analyzeExprLogicalOutcome,
     analyzeOrderedBranches,
+    compareStaticFieldValues,
     LogicalOutcome,
+    staticFieldValue,
     someAssignmentTargetExpr,
     someFieldExprChild,
     UNKNOWN_LOGICAL_OUTCOME
@@ -34,7 +36,9 @@ interface BlockThrowOutcome {
     readonly alwaysThrows: boolean
     readonly canFallThrough: boolean
     readonly mayReturn: boolean
-    readonly mayBreakOrContinue: boolean
+    readonly mayBreak: boolean
+    readonly mayContinue: boolean
+    readonly mayThrow: boolean
 }
 
 /** Resolved calls and definite-throw facts owned by one field-analysis attempt. */
@@ -376,9 +380,7 @@ export class FieldCallAnalysis {
                 this.collectCallsInStmts(s.body, localVars, out)
             } else if (s.kind === 'try_catch') {
                 this.collectCallsInStmts(s.tryBody, localVars, out)
-                if (s.catchBody != null) {
-                    this.collectCallsInStmts(s.catchBody, localVars, out)
-                }
+                this.collectCallsInStmts(s.catchBody, localVars, out)
             } else if (s.kind === 'struct_merge') {
                 this.collectCallsInExpr(s.srcExpr, localVars, out)
                 for (const b of s.requiredBuiltins) {
@@ -429,21 +431,88 @@ export class FieldCallAnalysis {
         this.throwDependents.clear()
     }
 
+    /** Conservatively establishes whether a statement provides an error edge into its nearest handler. */
+    mayThrowStatement (sc: ScopeFieldIR, stmt: FieldStmt): boolean {
+        return this.analyzeBlockThrowOutcome(sc, [stmt]).mayThrow
+    }
+
+    private expressionMayThrow (sc: ScopeFieldIR, expr: FieldExpr): boolean {
+        if (expr.kind === 'literal' || expr.kind === 'anonymous_func') {
+            return false
+        }
+        if (expr.kind === 'var') {
+            return !sc.localVarNames.has(expr.name) && !sc.globalVars.has(expr.name) && !sc.persistentVars.has(expr.name)
+        }
+        if (expr.kind === 'composite') {
+            return expr.subExprs.some(sub => this.expressionMayThrow(sc, sub))
+        }
+        if (expr.kind === 'unary_not') {
+            return this.expressionMayThrow(sc, expr.operand)
+        }
+        if (expr.kind === 'short_circuit') {
+            if (expr.evaluationContext === 'value' && expr.operator !== '&&' && expr.operator !== '||') {
+                return expr.operands.some(operand => this.expressionMayThrow(sc, operand))
+            }
+            const isAnd = expr.operator === '&&' || expr.operator === '&'
+            let mayThrow = false
+            for (const operand of expr.operands) {
+                const outcome = this.analyzeExprOutcome(sc, operand)
+                mayThrow ||= this.expressionMayThrow(sc, operand)
+                if (alwaysThrowsOutcome(outcome) || (isAnd ? !outcome.canBeTrue : !outcome.canBeFalse)) {
+                    break
+                }
+            }
+            return mayThrow
+        }
+        return true
+    }
+
+    private simpleStatementMayThrow (sc: ScopeFieldIR, stmt: FieldStmt): boolean {
+        switch (stmt.kind) {
+            case 'expr':
+                return this.expressionMayThrow(sc, stmt.expr)
+            case 'assign':
+                return (stmt.lhs.kind !== 'var' && stmt.lhs.kind !== 'discard') || this.expressionMayThrow(sc, stmt.rhs)
+            case 'multi_assign':
+                return stmt.targets.some(target => target.kind !== 'var' && target.kind !== 'discard') || this.expressionMayThrow(sc, stmt.rhs)
+            case 'struct_merge':
+            case 'clear':
+            case 'bare_load':
+                return true
+            default:
+                return false
+        }
+    }
+
     private analyzeBlockThrowOutcome (sc: ScopeFieldIR, stmts: readonly FieldStmt[]): BlockThrowOutcome {
         let sawMayReturn = false
-        let sawMayBreakOrContinue = false
-        const alwaysThrowOutcome = (): BlockThrowOutcome => ({
-            alwaysThrows: !sawMayReturn && !sawMayBreakOrContinue,
+        let sawMayBreak = false
+        let sawMayContinue = false
+        let sawMayThrow = false
+        const terminalOutcome = (alwaysThrows: boolean): BlockThrowOutcome => ({
+            alwaysThrows,
             canFallThrough: false,
             mayReturn: sawMayReturn,
-            mayBreakOrContinue: sawMayBreakOrContinue
+            mayBreak: sawMayBreak,
+            mayContinue: sawMayContinue,
+            mayThrow: sawMayThrow
         })
+        const alwaysThrowOutcome = (): BlockThrowOutcome => {
+            sawMayThrow = true
+            return terminalOutcome(!sawMayReturn && !sawMayBreak && !sawMayContinue)
+        }
         for (const stmt of stmts) {
             if (stmt.kind === 'return') {
-                return { alwaysThrows: false, canFallThrough: false, mayReturn: true, mayBreakOrContinue: sawMayBreakOrContinue }
+                sawMayReturn = true
+                return terminalOutcome(false)
             }
-            if (stmt.kind === 'break' || stmt.kind === 'continue') {
-                return { alwaysThrows: false, canFallThrough: false, mayReturn: sawMayReturn, mayBreakOrContinue: true }
+            if (stmt.kind === 'break') {
+                sawMayBreak = true
+                return terminalOutcome(false)
+            }
+            if (stmt.kind === 'continue') {
+                sawMayContinue = true
+                return terminalOutcome(false)
             }
             if (stmt.kind === 'expr' && this.isMandatoryAlwaysThrowExpr(sc, stmt.expr)) {
                 return alwaysThrowOutcome()
@@ -462,40 +531,40 @@ export class FieldCallAnalysis {
             if (stmt.kind === 'struct_merge' && this.isMandatoryAlwaysThrowExpr(sc, stmt.srcExpr)) {
                 return alwaysThrowOutcome()
             } else if (stmt.kind === 'branch') {
-                if (stmt.switchExpr != null && this.isMandatoryAlwaysThrowExpr(sc, stmt.switchExpr)) {
-                    return alwaysThrowOutcome()
+                if (stmt.switchExpr != null) {
+                    if (this.isMandatoryAlwaysThrowExpr(sc, stmt.switchExpr)) {
+                        return alwaysThrowOutcome()
+                    }
+                    sawMayThrow ||= this.expressionMayThrow(sc, stmt.switchExpr)
                 }
+                const selector = staticFieldValue(stmt.switchExpr)
                 const branch = analyzeOrderedBranches(
                     stmt,
                     () => undefined,
-                    condition => this.analyzeExprOutcome(sc, condition),
+                    condition => {
+                        const outcome = this.analyzeExprOutcome(sc, condition)
+                        return { ...outcome, canThrow: outcome.canThrow || this.expressionMayThrow(sc, condition) }
+                    },
                     body => this.analyzeBlockThrowOutcome(sc, body),
                     outcome => ({
                         canFallThrough: outcome.canFallThrough,
                         allPathsThrow: outcome.alwaysThrows,
                         hasNormalReturn: outcome.mayReturn,
-                        hasBreakOrContinue: outcome.mayBreakOrContinue
-                    })
+                        hasBreak: outcome.mayBreak,
+                        hasContinue: outcome.mayContinue,
+                        mayThrow: outcome.mayThrow
+                    }),
+                    condition => compareStaticFieldValues(selector, staticFieldValue(condition))
                 )
-                const branchAlwaysThrows = branch.exit.allPathsThrow
-                const branchMayReturn = branch.exit.hasNormalReturn
-                const branchMayBreakOrContinue = branch.exit.hasBreakOrContinue
-                if (branchAlwaysThrows) {
+                sawMayThrow ||= branch.exit.mayThrow
+                if (branch.exit.allPathsThrow) {
                     return alwaysThrowOutcome()
                 }
-                if (branchMayReturn) {
-                    sawMayReturn = true
-                }
-                if (branchMayBreakOrContinue) {
-                    sawMayBreakOrContinue = true
-                }
+                sawMayReturn ||= branch.exit.hasNormalReturn
+                sawMayBreak ||= branch.exit.hasBreak
+                sawMayContinue ||= branch.exit.hasContinue
                 if (!branch.exit.canFallThrough) {
-                    return {
-                        alwaysThrows: false,
-                        canFallThrough: false,
-                        mayReturn: sawMayReturn,
-                        mayBreakOrContinue: sawMayBreakOrContinue
-                    }
+                    return terminalOutcome(false)
                 }
             } else if (stmt.kind === 'loop') {
                 const headerOutcome = stmt.iterOrCondExpr != null
@@ -503,6 +572,9 @@ export class FieldCallAnalysis {
                     : UNKNOWN_LOGICAL_OUTCOME
                 if (alwaysThrowsOutcome(headerOutcome)) {
                     return alwaysThrowOutcome()
+                }
+                if (stmt.iterOrCondExpr != null) {
+                    sawMayThrow ||= this.expressionMayThrow(sc, stmt.iterOrCondExpr)
                 }
                 if (stmt.loopKind === 'while' && !headerOutcome.canBeTrue) {
                     continue
@@ -515,43 +587,45 @@ export class FieldCallAnalysis {
                 const certainEntry = stmt.loopKind === 'while'
                     ? !headerOutcome.canBeFalse
                     : iterationCount?.kind === 'positive' || (iterationCount?.kind === 'exact' && iterationCount.value > 0)
-                if (
-                    certainEntry &&
-                    bodyOutcome.alwaysThrows &&
-                    !bodyOutcome.mayReturn &&
-                    !bodyOutcome.mayBreakOrContinue
-                ) {
+                sawMayThrow ||= bodyOutcome.mayThrow
+                sawMayReturn ||= bodyOutcome.mayReturn
+                if (certainEntry && bodyOutcome.alwaysThrows && !bodyOutcome.mayReturn && !bodyOutcome.mayBreak && !bodyOutcome.mayContinue) {
                     return alwaysThrowOutcome()
                 }
-                if (bodyOutcome.mayReturn) {
-                    sawMayReturn = true
-                }
-                if (
-                    certainEntry &&
-                    !bodyOutcome.canFallThrough &&
-                    !bodyOutcome.mayBreakOrContinue
-                ) {
-                    return {
-                        alwaysThrows: false,
-                        canFallThrough: false,
-                        mayReturn: sawMayReturn,
-                        mayBreakOrContinue: sawMayBreakOrContinue
-                    }
+                if (certainEntry && !bodyOutcome.canFallThrough && !bodyOutcome.mayBreak && !bodyOutcome.mayContinue) {
+                    return terminalOutcome(false)
                 }
             } else if (stmt.kind === 'try_catch') {
                 const tryOutcome = this.analyzeBlockThrowOutcome(sc, stmt.tryBody)
-                const catchOutcome = stmt.catchBody != null ? this.analyzeBlockThrowOutcome(sc, stmt.catchBody) : null
-                if (tryOutcome.alwaysThrows && catchOutcome?.alwaysThrows === true) {
-                    return alwaysThrowOutcome()
+                sawMayReturn ||= tryOutcome.mayReturn
+                sawMayBreak ||= tryOutcome.mayBreak
+                sawMayContinue ||= tryOutcome.mayContinue
+                let canFallThrough = tryOutcome.canFallThrough
+                if (tryOutcome.mayThrow) {
+                    const catchOutcome = this.analyzeBlockThrowOutcome(sc, stmt.catchBody)
+                    sawMayReturn ||= catchOutcome.mayReturn
+                    sawMayBreak ||= catchOutcome.mayBreak
+                    sawMayContinue ||= catchOutcome.mayContinue
+                    sawMayThrow ||= catchOutcome.mayThrow
+                    canFallThrough ||= catchOutcome.canFallThrough
+                    if (!canFallThrough && tryOutcome.alwaysThrows && catchOutcome.alwaysThrows) {
+                        return alwaysThrowOutcome()
+                    }
                 }
-                if (tryOutcome.mayReturn || catchOutcome?.mayReturn === true) {
-                    sawMayReturn = true
+                if (!canFallThrough) {
+                    return terminalOutcome(false)
                 }
-                if (tryOutcome.mayBreakOrContinue || catchOutcome?.mayBreakOrContinue === true) {
-                    sawMayBreakOrContinue = true
-                }
+            } else {
+                sawMayThrow ||= this.simpleStatementMayThrow(sc, stmt)
             }
         }
-        return { alwaysThrows: false, canFallThrough: true, mayReturn: sawMayReturn, mayBreakOrContinue: sawMayBreakOrContinue }
+        return {
+            alwaysThrows: false,
+            canFallThrough: true,
+            mayReturn: sawMayReturn,
+            mayBreak: sawMayBreak,
+            mayContinue: sawMayContinue,
+            mayThrow: sawMayThrow
+        }
     }
 }

@@ -534,6 +534,17 @@ describe('FieldPathProvider (Wave 9a)', () => {
         assert.doesNotMatch(JSON.stringify(rDisc), /Directory scan permission denied/)
         sinon.restore()
 
+        const hFallback = createFieldAnalysisProviderHarness({ wsState: { state: 'partial', failedFiles: [], skippedFiles: [] } })
+        const uFallback = hFallback.addFile('/repo/a.m', 'function a()\ns = struct();\ns.x = 1;\nv = s.x;\nend')
+        const rFallback = await hFallback.provider.handleFieldPathUsagesWithStatusRequest(
+            { target: hFallback.target(uFallback, 3, 6) }, hFallback.documentManager
+        )
+        assert.ok(rFallback.outcome === 'analyzed')
+        assert.deepStrictEqual(rFallback.coverageCauses, [
+            { kind: 'workspace_discovery', affects: ['producer', 'reader', 'existence_check'] }
+        ])
+        sinon.restore()
+
         // #19: Rebuilds workspace roots inside each retry attempt when workspace folders change between attempts
         const hRetry = createFieldAnalysisProviderHarness()
         const uRetry = hRetry.addFile('/repo/a.m', 'function a()\ns = struct();\ns.x = 1;\nv = s.x;\nend')

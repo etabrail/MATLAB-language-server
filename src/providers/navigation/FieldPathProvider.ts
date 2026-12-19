@@ -196,10 +196,7 @@ class FieldPathProvider {
                 }
             }
 
-            const workspaceDiscoveryIncomplete = wsState.state === 'partial' &&
-                (wsState.error == null
-                    ? eligible.failedFiles.length === 0 && eligible.skippedFiles.length === 0
-                    : wsState.error.length > 0)
+            const workspaceDiscoveryIncomplete = Boolean(eligible.discoveryError)
 
             return await execute({
                 targetUri: canonicalUri,

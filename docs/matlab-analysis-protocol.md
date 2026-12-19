@@ -605,7 +605,7 @@ A stale result stops the transaction before any write. A synchronization failure
 
 ## Paired Release Verification
 
-Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in both `tests/fixtures/matlab-source-revision.json` and `tests/fixtures/matlab-navigation.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
+Run `scripts/verify_matlab_contract.py --server-repo <path-to-MATLAB-language-server>` from Serena. Use `--receipt <path>` for a JSON receipt. Both checkouts must be clean and committed. The gate checks that the `protocolVersion` header matches Serena in `tests/fixtures/matlab-source-revision.json`, `tests/fixtures/matlab-navigation.json` and `tests/fixtures/matlab-field-analysis.json`. It builds `out/index.js` with `npm run package`. It verifies both commit IDs, both lockfiles and the bundle digest before and after the tests.
 
 The gate requires every case in Serena's `test/solidlsp/matlab/paired_cases.txt` to pass exactly once with zero skips. Each struct shape scenario runs in both `sampled` and `counts` modes. Case numbers below are manifest line numbers. Append new cases to preserve those references.
 
@@ -775,5 +775,8 @@ The gate requires every case in Serena's `test/solidlsp/matlab/paired_cases.txt`
 | 441-446 | Local `Inf` and `NaN` names (`formal-Inf`, `alias-NaN`) retain helper and alias reads instead of folding to built-in constants. |
 | 447-452 | Dynamic loop keys (`keys-display`, `keys-conditional`) retain literal key sites after later key mentions and preserve conditional second-key consumption. |
 | 453-455 | Non-BMP field examples (`cols-emoji`) preserve query and unresolved UTF-16 start columns in usages, sampled shapes and counts shapes. |
+| 456-473 | Omitted and explicit handlers run only on error exits; return, break, continue, nested handlers and rethrow remain distinct, while caught writes retain partial ambiguity evidence. |
+| 474-485 | Ordered literal switch comparisons skip missed and unreachable arms, stop later case effects after a match and retain unknown earlier alternatives. |
+| 486-500 | Matrix columns, scalar strings and stepped integer ranges drive one exact iteration count for direct execution and helper termination. |
 
 Release or roll back the two builds together.
