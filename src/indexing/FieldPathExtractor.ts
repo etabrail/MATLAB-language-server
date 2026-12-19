@@ -244,8 +244,7 @@ export type FieldExpr =
         readonly subExprs: readonly FieldExpr[]
         readonly isProvenNonCellScalar: boolean
         readonly integerRange?: { readonly start: number, readonly step: number, readonly end: number }
-        readonly matrixColumnCount?: number
-        readonly matrixRowCount?: number
+        readonly matrixShape?: { readonly rows: number, readonly columns: number }
         readonly range: Range
         readonly rawText: string
     }
@@ -1019,7 +1018,7 @@ export function parseStaticRowStringArrayLiterals (expr: FieldExpr): readonly Ke
     ) {
         return null
     }
-    if (expr.matrixRowCount === 1 && expr.subExprs.every(el =>
+    if (expr.matrixShape?.rows === 1 && expr.subExprs.every(el =>
         el.kind === 'literal' && el.scalarType === 'string' && el.quoteStyle === 'single' && el.stringValue != null
     )) {
         const keys: KeyLiteralItem[] = []
@@ -1993,8 +1992,7 @@ function parseExpression (
         if (closeOff === trimmed.endOffset) {
             const rows = splitTopLevelMatrixRows(ctx.text, trimmed.startOffset + 1, trimmed.endOffset - 1)
             const subExprs: FieldExpr[] = []
-            let matrixColumnCount: number | undefined
-            let matrixRowCount: number | undefined
+            let matrixShape: { readonly rows: number, readonly columns: number } | undefined
             if (rows != null) {
                 let rectangular = true
                 let knownScalars = true
@@ -2027,8 +2025,7 @@ function parseExpression (
                     }
                 }
                 if (rectangular && knownScalars) {
-                    matrixColumnCount = width ?? 0
-                    matrixRowCount = rows.length
+                    matrixShape = { rows: rows.length, columns: width ?? 0 }
                 }
             }
             if (rows == null) {
@@ -2044,8 +2041,7 @@ function parseExpression (
                 kind: 'composite',
                 subExprs,
                 isProvenNonCellScalar: true,
-                matrixColumnCount,
-                matrixRowCount,
+                matrixShape,
                 range,
                 rawText
             }

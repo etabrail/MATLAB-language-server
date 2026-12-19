@@ -461,7 +461,7 @@ export class FieldCallAnalysis {
             if (expr.integerRange != null) {
                 return false
             }
-            if (expr.matrixColumnCount != null) {
+            if (expr.matrixShape != null) {
                 const allNumeric = expr.subExprs.every(sub => sub.kind === 'literal' && sub.scalarType === 'numeric_or_logical')
                 const allChar = expr.subExprs.every(sub => sub.kind === 'literal' && sub.scalarType === 'string' && sub.quoteStyle === 'single')
                 const allStrings = expr.subExprs.every(sub => sub.kind === 'literal' && sub.scalarType === 'string' && sub.quoteStyle === 'double')

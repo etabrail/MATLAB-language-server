@@ -738,13 +738,16 @@ describe('FieldPathExtractor (Wave 9a)', () => {
             }
         })
         const controlStatements = irControl.scopes[0].statements
-        for (const [index, expectedColumns] of [[0, 1], [1, 2]] as const) {
+        for (const [index, expectedShape] of [
+            [0, { rows: 2, columns: 1 }],
+            [1, { rows: 1, columns: 2 }]
+        ] as const) {
             const loop = controlStatements[index]
             assert.strictEqual(loop.kind, 'loop')
             if (loop.kind !== 'loop' || loop.iterOrCondExpr?.kind !== 'composite') {
                 assert.fail('Expected composite loop header')
             }
-            assert.strictEqual(loop.iterOrCondExpr.matrixColumnCount, expectedColumns)
+            assert.deepStrictEqual(loop.iterOrCondExpr.matrixShape, expectedShape)
         }
         const rangeLoop = controlStatements[2]
         assert.strictEqual(rangeLoop.kind, 'loop')

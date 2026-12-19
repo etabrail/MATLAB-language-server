@@ -49,8 +49,8 @@ export function analyzeForLoopIteration (
             ? end < start ? 0 : Math.floor((end - start) / step) + 1
             : end > start ? 0 : Math.floor((start - end) / -step) + 1
         count = { kind: 'exact', value }
-    } else if (expr.kind === 'composite' && expr.matrixColumnCount != null) {
-        count = { kind: 'exact', value: expr.matrixColumnCount }
+    } else if (expr.kind === 'composite' && expr.matrixShape != null) {
+        count = { kind: 'exact', value: expr.matrixShape.columns }
     } else if (expr.kind === 'composite' && expr.subExprs.length === 0 && expr.rawText.startsWith('[') && expr.rawText.endsWith(']')) {
         count = { kind: 'exact', value: 0 }
     }
