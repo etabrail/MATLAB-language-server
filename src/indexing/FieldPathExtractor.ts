@@ -1095,6 +1095,8 @@ function isProvenLiteralOne (expr: FieldExpr): boolean {
     return false
 }
 
+const NO_BOUND_PARAMS: ReadonlySet<string> = new Set<string>()
+
 function collectReferencedVarsInExpr (expr: FieldExpr, boundParams: ReadonlySet<string>, out: Set<string>): void {
     switch (expr.kind) {
         case 'var':
@@ -3190,44 +3192,43 @@ function hasPossibleEarlyExitInBlock (
     return false
 }
 
-function collectReferencedVarsInTarget (lhs: AssignLhsTarget, empty: ReadonlySet<string>, out: Set<string>): void {
+function collectReferencedVarsInTarget (lhs: AssignLhsTarget, out: Set<string>): void {
     someAssignmentTargetExpr(lhs, expr => {
-        collectReferencedVarsInExpr(expr, empty, out)
+        collectReferencedVarsInExpr(expr, NO_BOUND_PARAMS, out)
         return false
     })
 }
 
 function collectReferencedVarsInStmts (stmts: readonly FieldStmt[], out: Set<string>): void {
-    const empty = new Set<string>()
     for (const s of stmts) {
-        collectReferencedVarsInStmt(s, empty, out)
+        collectReferencedVarsInStmt(s, out)
     }
 }
 
-function collectReferencedVarsInStmt (s: FieldStmt, empty: ReadonlySet<string>, out: Set<string>): void {
+function collectReferencedVarsInStmt (s: FieldStmt, out: Set<string>): void {
     if (s.kind === 'assign') {
-        collectReferencedVarsInTarget(s.lhs, empty, out)
-        collectReferencedVarsInExpr(s.rhs, empty, out)
+        collectReferencedVarsInTarget(s.lhs, out)
+        collectReferencedVarsInExpr(s.rhs, NO_BOUND_PARAMS, out)
     } else if (s.kind === 'multi_assign') {
         for (const t of s.targets) {
-            collectReferencedVarsInTarget(t, empty, out)
+            collectReferencedVarsInTarget(t, out)
         }
-        collectReferencedVarsInExpr(s.rhs, empty, out)
+        collectReferencedVarsInExpr(s.rhs, NO_BOUND_PARAMS, out)
     } else if (s.kind === 'expr') {
-        collectReferencedVarsInExpr(s.expr, empty, out)
+        collectReferencedVarsInExpr(s.expr, NO_BOUND_PARAMS, out)
     } else if (s.kind === 'branch') {
         if (s.switchExpr != null) {
-            collectReferencedVarsInExpr(s.switchExpr, empty, out)
+            collectReferencedVarsInExpr(s.switchExpr, NO_BOUND_PARAMS, out)
         }
         for (const b of s.branches) {
             if (b.condExpr != null) {
-                collectReferencedVarsInExpr(b.condExpr, empty, out)
+                collectReferencedVarsInExpr(b.condExpr, NO_BOUND_PARAMS, out)
             }
             collectReferencedVarsInStmts(b.body, out)
         }
     } else if (s.kind === 'loop') {
         if (s.iterOrCondExpr != null) {
-            collectReferencedVarsInExpr(s.iterOrCondExpr, empty, out)
+            collectReferencedVarsInExpr(s.iterOrCondExpr, NO_BOUND_PARAMS, out)
         }
         collectReferencedVarsInStmts(s.body, out)
     } else if (s.kind === 'try_catch') {
@@ -3237,7 +3238,7 @@ function collectReferencedVarsInStmt (s: FieldStmt, empty: ReadonlySet<string>, 
         }
     } else if (s.kind === 'struct_merge') {
         out.add(s.dstVar)
-        collectReferencedVarsInExpr(s.srcExpr, empty, out)
+        collectReferencedVarsInExpr(s.srcExpr, NO_BOUND_PARAMS, out)
     }
 }
 
@@ -3588,7 +3589,7 @@ export function collectVarMentionsInStmts (stmts: readonly FieldStmt[], out: Set
 }
 
 function collectVarMentionsInStmt (s: FieldStmt, out: Set<string>): void {
-    collectReferencedVarsInStmt(s, new Set<string>(), out)
+    collectReferencedVarsInStmt(s, out)
     collectVarMutationRootsInStmt(s, out)
 }
 
