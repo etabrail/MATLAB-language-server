@@ -367,6 +367,11 @@ interface PendingStructMerge {
     wasInstantiated: boolean
 }
 
+interface UnmodeledLoopTarget {
+    readonly headers: VersionSet
+    readonly prefix: readonly string[]
+}
+
 interface UnlinkedAccessRecord {
     readonly uri: string
     readonly range: Range
@@ -377,6 +382,7 @@ interface UnlinkedAccessRecord {
     readonly baseVersions: VersionSet
     readonly kind?: FieldPathUnresolvedKind
     readonly unmodeledLoopHeaders?: VersionSet
+    readonly unmodeledLoopPrefix?: readonly string[]
     readonly reason: string
 }
 
@@ -3397,17 +3403,57 @@ async function buildWorkspaceFieldGraph (
                 return curEnv.getUnmodeledLoopInputs(rootVarName)
             }
 
-            const unmodeledLoopHeadersForBase = (baseExpr: FieldExpr, curEnv: FieldVarEnv): VersionSet | undefined => {
+            const unmodeledLoopTargetForBase = (baseExpr: FieldExpr, curEnv: FieldVarEnv): UnmodeledLoopTarget | undefined => {
                 let cur: FieldExpr = baseExpr
+                const suffixSegs: string[] = []
                 while (cur.kind === 'indexed_access' || cur.kind === 'orderfields') {
+                    if (cur.kind === 'indexed_access') {
+                        const segs: string[] = []
+                        for (const seg of cur.trailingSegments) {
+                            if (seg.kind !== 'static') {
+                                suffixSegs.length = 0
+                                segs.length = 0
+                                break
+                            }
+                            segs.push(seg.name)
+                        }
+                        suffixSegs.unshift(...segs)
+                    }
                     cur = cur.base
                 }
-                const rootName = cur.kind === 'var'
-                    ? cur.name
-                    : (cur.kind === 'call' && cur.calleeComponents.length === 1 ? cur.calleeComponents[0].name : undefined)
+                let rootName: string | undefined
+                let prefix: readonly string[] = []
+                if (cur.kind === 'var') {
+                    rootName = cur.name
+                } else if (cur.kind === 'dotted_access') {
+                    rootName = cur.rootName
+                    prefix = cur.path
+                } else if (cur.kind === 'call' && cur.calleeComponents.length >= 1) {
+                    rootName = cur.calleeComponents[0].name
+                    prefix = cur.calleeComponents.slice(1).map(c => c.name)
+                }
                 const headers = unmodeledLoopBase(curEnv, rootName)
-                return headers != null && headers.size > 0 ? headers : undefined
+                if (headers == null || headers.size === 0) {
+                    return undefined
+                }
+                return {
+                    headers,
+                    prefix: suffixSegs.length > 0 ? [...prefix, ...suffixSegs] : prefix
+                }
             }
+
+            const unmodeledLoopTargetFromVar = (curEnv: FieldVarEnv, rootVarName: string | undefined): UnmodeledLoopTarget | undefined => {
+                const headers = unmodeledLoopBase(curEnv, rootVarName)
+                return headers != null && headers.size > 0 ? { headers, prefix: [] } : undefined
+            }
+
+            const unmodeledLoopRecordFields = (target: UnmodeledLoopTarget | undefined): Pick<UnlinkedAccessRecord, 'unmodeledLoopHeaders' | 'unmodeledLoopPrefix'> =>
+                target != null
+                    ? {
+                            unmodeledLoopHeaders: target.headers,
+                            unmodeledLoopPrefix: target.prefix.length > 0 ? target.prefix : undefined
+                        }
+                    : {}
 
             const unmodeledLoopInputsForValue = (expr: FieldExpr, curEnv: FieldVarEnv): VersionSet | undefined => {
                 let cur: FieldExpr = expr
@@ -3505,7 +3551,7 @@ async function buildWorkspaceFieldGraph (
                 syntaxKind: FieldOccurrenceSyntaxKind,
                 conditional: boolean,
                 sourceSiteRange: Range = occRange,
-                unmodeledBaseVersions?: VersionSet
+                unmodeledTarget?: UnmodeledLoopTarget
             ): RecordedAccessVisit => {
                 const effUri = helperContext?.callSiteUri ?? sc.uri
                 const effRange = helperContext?.callSiteRange ?? occRange
@@ -3532,7 +3578,7 @@ async function buildWorkspaceFieldGraph (
                     rootVarName,
                     conditional
                 )
-                const fromUnmodeled = unmodeledBaseVersions != null && unmodeledBaseVersions.size > 0
+                const fromUnmodeled = unmodeledTarget != null
                 const label = role === 'reader' ? 'Read' : 'Existence check'
                 iterUnlinked.push({
                     uri: effUri,
@@ -3542,7 +3588,7 @@ async function buildWorkspaceFieldGraph (
                     isDynamic: false,
                     path,
                     baseVersions,
-                    unmodeledLoopHeaders: fromUnmodeled ? unmodeledBaseVersions : undefined,
+                    ...unmodeledLoopRecordFields(unmodeledTarget),
                     reason: fromUnmodeled
                         ? `${label} "${effExpr}" through unmodeled serial for-loop element.`
                         : `Unlinked ${label.toLowerCase()} "${effExpr}".`
@@ -3672,7 +3718,7 @@ async function buildWorkspaceFieldGraph (
                                 'dotted_read',
                                 conditional,
                                 undefined,
-                                unmodeledLoopBase(curEnv, expr.rootName)
+                                unmodeledLoopTargetFromVar(curEnv, expr.rootName)
                             )
                         }
                         return iterGraph.projectVersions(rootVs, expr.path, sc.uri, expr.range)
@@ -3709,7 +3755,7 @@ async function buildWorkspaceFieldGraph (
                                 'helper_read',
                                 conditional,
                                 expr.range,
-                                unmodeledLoopHeadersForBase(expr.base, curEnv)
+                                unmodeledLoopTargetForBase(expr.base, curEnv)
                             )
                             return iterGraph.projectVersions(baseVs, [subst.key], sc.uri, expr.range)
                         }
@@ -3741,7 +3787,7 @@ async function buildWorkspaceFieldGraph (
                             reason
                         })
                         if (emitUnlinkedHere) {
-                            const unmodeledHeaders = unmodeledLoopHeadersForBase(expr.base, curEnv)
+                            const unmodeledTarget = unmodeledLoopTargetForBase(expr.base, curEnv)
                             iterUnlinked.push({
                                 uri: sc.uri,
                                 range: expr.range,
@@ -3750,7 +3796,7 @@ async function buildWorkspaceFieldGraph (
                                 isDynamic: true,
                                 path: [],
                                 baseVersions: baseVs,
-                                unmodeledLoopHeaders: unmodeledHeaders,
+                                ...unmodeledLoopRecordFields(unmodeledTarget),
                                 reason
                             })
                         }
@@ -3810,7 +3856,7 @@ async function buildWorkspaceFieldGraph (
                             reason
                         })
                         if (emitUnlinkedHere && (hasDynamic || staticTrail.length > 0)) {
-                            const unmodeledHeaders = unmodeledLoopHeadersForBase(expr.base, curEnv)
+                            const unmodeledTarget = unmodeledLoopTargetForBase(expr.base, curEnv)
                             iterUnlinked.push({
                                 uri: sc.uri,
                                 range: expr.range,
@@ -3819,7 +3865,7 @@ async function buildWorkspaceFieldGraph (
                                 isDynamic: hasDynamic,
                                 path: staticTrail,
                                 baseVersions: baseVs,
-                                unmodeledLoopHeaders: unmodeledHeaders,
+                                ...unmodeledLoopRecordFields(unmodeledTarget),
                                 reason
                             })
                         }
@@ -3964,7 +4010,7 @@ async function buildWorkspaceFieldGraph (
                                     'isfield_literal',
                                     conditional,
                                     expr.range,
-                                    unmodeledLoopHeadersForBase(expr.base, curEnv)
+                                    unmodeledLoopTargetForBase(expr.base, curEnv)
                                 )
                                 if (isEnforcedNode && scopeState.activeEnforcedVisits != null) {
                                     scopeState.activeEnforcedVisits.push(visit)
@@ -3997,7 +4043,7 @@ async function buildWorkspaceFieldGraph (
                                         'isfield_literal',
                                         conditional,
                                         expr.range,
-                                        unmodeledLoopHeadersForBase(expr.base, curEnv)
+                                        unmodeledLoopTargetForBase(expr.base, curEnv)
                                     )
                                     if (isEnforcedNode && scopeState.activeEnforcedVisits != null) {
                                         scopeState.activeEnforcedVisits.push(visit)
@@ -4020,7 +4066,7 @@ async function buildWorkspaceFieldGraph (
                                     reason
                                 })
                                 if (emitUnlinkedHere) {
-                                    const unmodeledHeaders = unmodeledLoopHeadersForBase(expr.base, curEnv)
+                                    const unmodeledTarget = unmodeledLoopTargetForBase(expr.base, curEnv)
                                     iterUnlinked.push({
                                         uri: sc.uri,
                                         range: expr.range,
@@ -4029,7 +4075,7 @@ async function buildWorkspaceFieldGraph (
                                         isDynamic: true,
                                         path: [],
                                         baseVersions: baseVs,
-                                        unmodeledLoopHeaders: unmodeledHeaders,
+                                        ...unmodeledLoopRecordFields(unmodeledTarget),
                                         reason
                                     })
                                 }
@@ -4050,7 +4096,7 @@ async function buildWorkspaceFieldGraph (
                             reason
                         })
                         if (emitUnlinkedHere) {
-                            const unmodeledHeaders = unmodeledLoopHeadersForBase(expr.base, curEnv)
+                            const unmodeledTarget = unmodeledLoopTargetForBase(expr.base, curEnv)
                             iterUnlinked.push({
                                 uri: sc.uri,
                                 range: expr.range,
@@ -4059,8 +4105,8 @@ async function buildWorkspaceFieldGraph (
                                 isDynamic: true,
                                 path: [],
                                 baseVersions: baseVs,
-                                kind: unmodeledHeaders != null ? 'fieldnames_introspection' : undefined,
-                                unmodeledLoopHeaders: unmodeledHeaders,
+                                kind: unmodeledTarget != null ? 'fieldnames_introspection' : undefined,
+                                ...unmodeledLoopRecordFields(unmodeledTarget),
                                 reason
                             })
                         }
@@ -4313,7 +4359,7 @@ async function buildWorkspaceFieldGraph (
                                 viaSubst ? 'helper_read' : 'getfield_literal',
                                 conditional,
                                 expr.range,
-                                unmodeledLoopHeadersForBase(expr.base, curEnv)
+                                unmodeledLoopTargetForBase(expr.base, curEnv)
                             )
                             return iterGraph.projectVersions(baseVs, path, sc.uri, expr.range)
                         }
@@ -4331,7 +4377,7 @@ async function buildWorkspaceFieldGraph (
                             reason
                         })
                         if (emitUnlinkedHere) {
-                            const unmodeledHeaders = unmodeledLoopHeadersForBase(expr.base, curEnv)
+                            const unmodeledTarget = unmodeledLoopTargetForBase(expr.base, curEnv)
                             iterUnlinked.push({
                                 uri: sc.uri,
                                 range: expr.range,
@@ -4341,7 +4387,7 @@ async function buildWorkspaceFieldGraph (
                                 path: [],
                                 baseVersions: baseVs,
                                 kind: 'dynamic_setfield_getfield',
-                                unmodeledLoopHeaders: unmodeledHeaders,
+                                ...unmodeledLoopRecordFields(unmodeledTarget),
                                 reason
                             })
                         }
@@ -5627,13 +5673,13 @@ async function buildWorkspaceFieldGraph (
                             break
                         }
                         case 'assign': {
+                            const rhsVs = evalExpr(stmt.rhs, block.conditional, block.env)
                             const emptyState = stmt.lhs.kind === 'var'
                                 ? evalEmptyNumericKind(stmt.rhs, block.env)
                                 : undefined
                             const unmodeledInputs = stmt.lhs.kind === 'var'
                                 ? unmodeledLoopInputsForValue(stmt.rhs, block.env)
                                 : undefined
-                            const rhsVs = evalExpr(stmt.rhs, block.conditional, block.env)
                             applyAssignTarget(stmt.lhs, rhsVs, stmt.rawText, block.conditional, block.env, emptyState, unmodeledInputs)
                             break
                         }
@@ -8130,7 +8176,10 @@ export async function describeStructShape (
         if (unmodeledAccessesHere != null) {
             for (const ul of unmodeledAccessesHere) {
                 const candKind = ul.kind ?? (ul.isDynamic ? 'dynamic_field_access' : 'non_scalar_indexing')
-                if (ul.path.length === 0) {
+                const headerPath = ul.unmodeledLoopPrefix != null && ul.unmodeledLoopPrefix.length > 0
+                    ? [...ul.unmodeledLoopPrefix, ...ul.path]
+                    : ul.path
+                if (headerPath.length === 0) {
                     consumedHasEscapeTaint = true
                     addConsumedUnresolved({
                         uri: ul.uri,
@@ -8140,9 +8189,12 @@ export async function describeStructShape (
                         kind: candKind,
                         reason: ul.reason
                     }, st.consumerRelPrefix)
-                } else if (isPathPrefix(st.currentPath, ul.path)) {
-                    const rel = ul.path.slice(st.currentPath.length)
-                    if (!maskCoversPath(st.anyMask, rel)) {
+                } else if (isPathPrefix(st.currentPath, headerPath)) {
+                    const rel = headerPath.slice(st.currentPath.length)
+                    if (rel.length === 0) {
+                        consumedHasEscapeTaint = true
+                    }
+                    if (rel.length === 0 || !maskCoversPath(st.anyMask, rel)) {
                         addConsumedUnresolved({
                             uri: ul.uri,
                             range: ul.range,
@@ -8152,7 +8204,7 @@ export async function describeStructShape (
                             reason: ul.reason
                         }, [...st.consumerRelPrefix, ...rel])
                     }
-                } else if (isPathPrefix(ul.path, st.currentPath)) {
+                } else if (isPathPrefix(headerPath, st.currentPath)) {
                     addConsumedUnresolved({
                         uri: ul.uri,
                         range: ul.range,

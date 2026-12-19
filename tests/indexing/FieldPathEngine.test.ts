@@ -5526,6 +5526,27 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
             assert.ok(res.counts.coverageCauses.some(cause => cause.kind === 'unresolved_candidates' && cause.affects.length === 1 && cause.affects[0] === 'consumed'), label)
         }
 
+        // Dotted unmodeled loop element bases preserve prefix scoping and downgrade `sub`/`sub.x`
+        for (const [label, body, expectedSubXStatus] of [
+            ['dotted-isfield', 'v = isfield(item.sub,\'x\');\n', 'partial'],
+            ['dotted-getfield', 'v = getfield(item.sub,\'x\');\n', 'partial'],
+            ['dotted-fieldnames', 'fn = fieldnames(item.sub);\n', 'complete'],
+            ['dotted-dynamic', 'v = item.sub.(k);\n', 'complete'],
+            ['dotted-indexed', 'v = item.sub(1).x;\n', 'partial'],
+            ['dotted-orderfields', 'v = orderfields(item.sub).x;\n', 'partial']
+        ] as const) {
+            const res = await runReachabilityCase({
+                consumer: `function v = consumer(k)\ns = struct('sub',struct('x',7),'other',1);\nt = struct('sub',struct('x',8),'other',2);\nv = 0;\nfor item = [s t]\n${body}end\nend`,
+                usageAt: [1, 12],
+                shapeAt: [1, 0]
+            })
+            assert.ok(res.counts.unresolvedCandidateCount >= 1, label)
+            assert.strictEqual(res.counts.fields.sub.status, 'partial', label)
+            assert.strictEqual(res.counts.fields.sub.children.x.status, expectedSubXStatus, label)
+            assert.strictEqual(res.counts.fields.other.status, 'complete', label)
+            assert.ok(res.counts.coverageCauses.some(cause => cause.kind === 'unresolved_candidates' && cause.affects.length === 1 && cause.affects[0] === 'consumed'), label)
+        }
+
         const wrappedComposite = await runReachabilityCase({
             consumer: [
                 'function v = consumer()',
