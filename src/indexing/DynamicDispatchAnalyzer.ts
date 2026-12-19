@@ -62,7 +62,8 @@ const MAX_PURE_EVAL_DEPTH = 12
 const MAX_DIR_SCAN_ENTRIES = 5000
 const MAX_UNIQUE_JUMPED_FOLDERS_TO_SCAN = 512
 const CODE_FILE_EXTS = new Set(['.m', '.mlx', '.mlapp', '.p', '.slx', '.mdl'])
-const DYNAMIC_EXECUTION_BUILTINS = new Set(['eval', 'evalin', 'evalc', 'assignin'])
+export type DynamicExecutionBuiltin = 'eval' | 'evalin' | 'evalc' | 'assignin'
+export const DYNAMIC_EXECUTION_BUILTINS: ReadonlySet<string> = new Set<DynamicExecutionBuiltin>(['eval', 'evalin', 'evalc', 'assignin'])
 const DYNAMIC_CONTROL_OR_PATH_BUILTINS = new Set([
     'run',
     'addpath',
@@ -1086,7 +1087,7 @@ export function evaluatePurePathExpression (
 // ============================================================================
 
 export interface EvalDispatchCall {
-    readonly kind: 'eval' | 'evalin' | 'evalc' | 'assignin'
+    readonly kind: DynamicExecutionBuiltin
     readonly isDirect: boolean
     readonly range: Range
     readonly expression: string
@@ -1325,7 +1326,7 @@ export function analyzeFileDynamicDispatch (
             return true
         }
         if (DYNAMIC_EXECUTION_BUILTINS.has(targetName)) {
-            const execKind = targetName as 'eval' | 'evalin' | 'evalc' | 'assignin'
+            const execKind = targetName as DynamicExecutionBuiltin
             evalCalls.push({
                 kind: execKind,
                 range: callRange,
@@ -1462,7 +1463,7 @@ export function analyzeFileDynamicDispatch (
                 }
 
                 // 1. eval / evalin / evalc / assignin
-                if (fnName === 'eval' || fnName === 'evalin' || fnName === 'evalc' || fnName === 'assignin') {
+                if (DYNAMIC_EXECUTION_BUILTINS.has(fnName)) {
                     const args = readCallArguments(text, refStartOffset, refEndOffset)
                     let targetsCallerOrDynamicWorkspace = false
                     if (fnName === 'evalin' || fnName === 'assignin') {
@@ -1479,11 +1480,11 @@ export function analyzeFileDynamicDispatch (
                         }
                     }
                     const endOffset = args.kind === 'functional' ? args.closeOffset : refEndOffset
-                    if (fnName === 'eval' || fnName === 'evalin' || fnName === 'evalc') {
+                    if (fnName !== 'assignin') {
                         hasUnresolvedFunctionTestDispatch = true
                     }
                     evalCalls.push({
-                        kind: fnName,
+                        kind: fnName as DynamicExecutionBuiltin,
                         range: sourceIndex.rangeFromOffsets(refStartOffset, endOffset),
                         expression: text.slice(refStartOffset, endOffset),
                         scopeKey: ctx.scopeKey,

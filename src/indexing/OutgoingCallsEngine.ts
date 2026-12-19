@@ -50,7 +50,8 @@ import {
 } from './MatlabSourceRecovery'
 import {
     findFunctionHeaderEndOffset,
-    ResolvedClassHandle
+    ResolvedClassHandle,
+    SCOPE_TAINT_BUILTINS
 } from './StaticReceiverTypeResolver'
 import {
     canonicalFileKey,
@@ -124,7 +125,7 @@ const MATLAB_CONTROL_KEYWORDS = new Set([
 ])
 
 const DYNAMIC_DISPATCH_FUNCTIONS = new Set([
-    'eval', 'evalc', 'evalin', 'assignin', 'feval', 'str2func', 'run', 'builtin'
+    ...SCOPE_TAINT_BUILTINS, 'feval', 'str2func', 'builtin'
 ])
 
 const STRUCT_PROVENANCE_FUNCTIONS = new Set([

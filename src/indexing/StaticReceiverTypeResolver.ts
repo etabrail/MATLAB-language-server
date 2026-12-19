@@ -34,7 +34,7 @@ import {
     skipHorizontalWhitespaceAndContinuations,
     SourceIndex
 } from './MatlabSourceRecovery'
-import { parseArgumentsBlockTypes } from './DynamicDispatchAnalyzer'
+import { DYNAMIC_EXECUTION_BUILTINS, parseArgumentsBlockTypes } from './DynamicDispatchAnalyzer'
 import PathResolver, { PathResolutionResult } from '../providers/navigation/PathResolver'
 import {
     createFileExternalTarget,
@@ -101,7 +101,7 @@ export type ResolvedClassHandle =
         readonly kind: 'not_found'
     }
 
-export const SCOPE_TAINT_BUILTINS = new Set(['eval', 'evalc', 'evalin', 'assignin', 'run'])
+export const SCOPE_TAINT_BUILTINS = new Set([...DYNAMIC_EXECUTION_BUILTINS, 'run'])
 
 export const BUILTIN_PRIMITIVE_TYPES = new Set([
     'double', 'single', 'logical', 'char', 'string', 'cell', 'struct',
