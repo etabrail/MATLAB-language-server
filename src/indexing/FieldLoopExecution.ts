@@ -277,6 +277,9 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
                 sawNormalReturn = true
                 effConditional = true
             }
+            if (unrollBreakEnvs.length > 0) {
+                effConditional = true
+            }
         }
     }
 

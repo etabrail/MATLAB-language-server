@@ -2314,6 +2314,36 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         assert.ok(res.unresolvedCandidates.some(u => u.kind === 'loop_carried_taint'))
     })
 
+    it('keeps remaining exact iterations conditional after a partially unrolled conditional break', async () => {
+        const prefix = Array.from({ length: 255 }, (_, index) => `for p${index} = ["p"]\nend`).join('\n')
+        const source = [
+            'function v = consumer(flag)',
+            's = struct(\'x\',1);',
+            prefix,
+            'for k = ["a","b"]',
+            'v = s.x;',
+            's = struct(\'x\',2);',
+            'if flag',
+            'break',
+            'end',
+            'end',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/conditionalBudget.m', source)
+        const readerPosition = findPos(source, 'x;')
+        const producerPosition = findPos(source, "x',2")
+        const usage = await ws.query(uri, producerPosition)
+        assert.deepStrictEqual(usage.readers.map(reader => [reader.range.start, reader.conditional]), [[readerPosition, true]])
+        assert.ok(usage.unresolvedCandidates.some(candidate => candidate.kind === 'loop_carried_taint'))
+
+        const rootPosition = findPos(source, "s = struct('x',2")
+        for (const mode of ['sampled', 'counts'] as const) {
+            const shape = await ws.queryShape(uri, rootPosition, 4, mode)
+            assert.strictEqual(shape.fields.x.consumed, 'optional')
+        }
+    })
+
     it('H5 & H6: preserves nested branch_join identity/taints and correlates killedMask with unconditionalReach in both adjacency orders', async () => {
         // H5a: nested-join identity (`tmp = s` at first join still reaches `y = s.a` after second `if`)
         const joinIdSrc = [
@@ -4387,6 +4417,15 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
         })
         assert.deepStrictEqual(siteTuples(whileOne.usage.readers), [[4, 6, 0]])
         assert.strictEqual(whileOne.sampled.fields.x.consumed, 'required')
+    })
+
+    it('retains integer ranges as non-cell constructor values', async () => {
+        const source = 'function v = consumer()\ns = struct(\'x\',1:3);\nv = s.x;\nend'
+        const res = await runReachabilityCase({ consumer: source, usageAt: [1, 12], shapeAt: [1, 0] })
+        assert.deepStrictEqual(res.usage.coverageCauses, [])
+        assert.deepStrictEqual(siteTuples(res.usage.producers), [[1, 12, 0]])
+        assert.deepStrictEqual(siteTuples(res.usage.readers), [[2, 6, 0]])
+        assert.strictEqual(res.sampled.fields.x.consumed, 'required')
     })
 
     it('retains unshadowed Inf and NaN as non-cell constructor values', async () => {

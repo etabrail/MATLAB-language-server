@@ -2066,7 +2066,7 @@ function parseExpression (
             return {
                 kind: 'composite',
                 subExprs: [start, end],
-                isProvenNonCellScalar: false,
+                isProvenNonCellScalar: true,
                 integerRange: [start.numericValue, end.numericValue],
                 range,
                 rawText
