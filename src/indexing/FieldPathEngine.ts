@@ -22,7 +22,8 @@ import {
     isValidMatlabFieldName,
     KeyLiteralItem,
     parseStaticRowStringArrayLiterals,
-    ScopeFieldIR
+    ScopeFieldIR,
+    SuffixVarMentionIndex
 } from './FieldPathExtractor'
 import {
     ALWAYS_THROW_OUTCOME,
@@ -2173,6 +2174,16 @@ async function buildWorkspaceFieldGraph (
             const returnExitEnvs: VarEnv[] = []
             let callerEvalMutated = sc.hasCallerWorkspaceMutation
             let baseEvalMutated = sc.hasBaseWorkspaceMutation
+            const suffixMentionIndexes = new Map<readonly FieldStmt[], SuffixVarMentionIndex>()
+
+            const hasLaterMention = (stmts: readonly FieldStmt[], statementIndex: number, name: string): boolean => {
+                let index = suffixMentionIndexes.get(stmts)
+                if (index == null) {
+                    index = new SuffixVarMentionIndex(stmts)
+                    suffixMentionIndexes.set(stmts, index)
+                }
+                return index.hasAfter(statementIndex, name)
+            }
 
             const shouldRecordUsageCursor = (range: Range): boolean =>
                 recordTarget && cursorRequest.kind === 'usage' && isPositionWithinRange(cursorRequest.position, range)
@@ -4822,12 +4833,8 @@ async function buildWorkspaceFieldGraph (
                                         globalVars: sc.globalVars,
                                         outputParams: sc.outputParams
                                     })
-                                    if (safeAlias != null) {
-                                        const laterMentions = new Set<string>()
-                                        collectVarMentionsInStmts(stmts.slice(stmtIdx + 1), laterMentions)
-                                        if (laterMentions.has(safeAlias.aliasVar)) {
-                                            safeAlias = null
-                                        }
+                                    if (safeAlias != null && hasLaterMention(stmts, stmtIdx, safeAlias.aliasVar)) {
+                                        safeAlias = null
                                     }
                                     if (safeAlias != null && fieldCalls.isBuiltinShadowedInWorkspace(sc, safeAlias.builtinName)) {
                                         safeAlias = null
@@ -4967,12 +4974,8 @@ async function buildWorkspaceFieldGraph (
                                                 globalVars: sc.globalVars,
                                                 outputParams: sc.outputParams
                                             })
-                                            if (unspecAlias != null) {
-                                                const laterMentions = new Set<string>()
-                                                collectVarMentionsInStmts(stmts.slice(stmtIdx + 1), laterMentions)
-                                                if (laterMentions.has(unspecAlias.aliasVar)) {
-                                                    unspecAlias = null
-                                                }
+                                            if (unspecAlias != null && hasLaterMention(stmts, stmtIdx, unspecAlias.aliasVar)) {
+                                                unspecAlias = null
                                             }
                                             if (
                                                 unspecAlias != null &&

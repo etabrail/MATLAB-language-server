@@ -3736,6 +3736,29 @@ interface StructMergeMatchContext {
     readonly nestedMutatedVars: ReadonlySet<string>
 }
 
+/** Indexes each statement list by its last variable mention without copying suffixes. */
+export class SuffixVarMentionIndex {
+    private readonly lastUseByName = new Map<string, number>()
+
+    constructor (stmts: readonly FieldStmt[]) {
+        for (let i = 0; i < stmts.length; i++) {
+            const mentions = new Set<string>()
+            collectVarMentionsInStmts([stmts[i]], mentions)
+            for (const name of mentions) {
+                this.lastUseByName.set(name, i)
+            }
+        }
+    }
+
+    hasAfter (statementIndex: number, name: string): boolean {
+        return (this.lastUseByName.get(name) ?? -1) > statementIndex
+    }
+
+    following (statementIndex: number, baseFollowing: ReadonlySet<string>): ReadonlySet<string> {
+        return new SuffixVarMentions(this.lastUseByName, statementIndex, baseFollowing)
+    }
+}
+
 class SuffixVarMentions implements ReadonlySet<string> {
     constructor (
         private readonly lastUseByName: ReadonlyMap<string, number>,
@@ -3794,15 +3817,8 @@ function buildSuffixVarMentions (
     stmts: readonly FieldStmt[],
     baseFollowing: ReadonlySet<string>
 ): ReadonlyArray<ReadonlySet<string>> {
-    const lastUseByName = new Map<string, number>()
-    for (let i = 0; i < stmts.length; i++) {
-        const mentions = new Set<string>()
-        collectVarMentionsInStmts([stmts[i]], mentions)
-        for (const name of mentions) {
-            lastUseByName.set(name, i)
-        }
-    }
-    return stmts.map((_, index) => new SuffixVarMentions(lastUseByName, index, baseFollowing))
+    const index = new SuffixVarMentionIndex(stmts)
+    return stmts.map((_, statementIndex) => index.following(statementIndex, baseFollowing))
 }
 
 function collectWholeReassignedVarsInStmts (stmts: readonly FieldStmt[], out: Set<string>): void {
