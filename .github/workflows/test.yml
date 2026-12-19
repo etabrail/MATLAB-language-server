@@ -38,8 +38,30 @@ jobs:
       run: npm run project-install-clean
     - name: Build
       run: npm run compile
+    - name: Package and check the entry point
+      run: |
+        npm run package
+        node build/checkBundle.cjs
     - name: Run TypeScript Unit Tests
       run: npm test
+    - name: Launch the same bundle after tests
+      run: node build/checkBundle.cjs
+
+  licensed-bundle:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, Windows, matlab]
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 26.x
+    - run: npm run project-install-clean
+    - run: npm run package
+    - run: node build/checkBundle.cjs --live
+    - run: npm test
+    - run: node build/checkBundle.cjs --live
+    - run: npm run package
+    - run: node build/checkBundle.cjs --live
 
   matlab-test:
     env:
