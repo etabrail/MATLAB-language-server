@@ -42,7 +42,6 @@ export class FieldCallAnalysis {
     private readonly shadowedWorkspaceBuiltins = new Set<string>()
     private readonly alwaysThrowsScopes = new Set<string>()
     private readonly throwDependents = new Map<string, Set<string>>()
-    private readonly statementThrowCache = new WeakMap<ScopeFieldIR, WeakMap<FieldStmt, boolean>>()
     private evaluatingThrowScope: string | null = null
 
     private constructor (
@@ -100,7 +99,7 @@ export class FieldCallAnalysis {
         return bound
     }
 
-    private classifyBoundCallEffect (
+    classifyBoundCallEffect (
         scope: ScopeFieldIR,
         expr: Extract<FieldExpr, { kind: 'call' }>
     ): BoundCallEffect {
@@ -459,20 +458,30 @@ export class FieldCallAnalysis {
         this.throwDependents.clear()
     }
 
-    /** Conservatively establishes whether a statement provides an error edge into its nearest handler. */
-    mayThrowStatement (sc: ScopeFieldIR, stmt: FieldStmt): boolean {
-        let scopeCache = this.statementThrowCache.get(sc)
-        if (scopeCache == null) {
-            scopeCache = new WeakMap<FieldStmt, boolean>()
-            this.statementThrowCache.set(sc, scopeCache)
+    /** Reports whether evaluating this expression itself (excluding children and `var` lookup) may throw. */
+    mayThrowExprSelf (sc: ScopeFieldIR, expr: FieldExpr): boolean {
+        if (expr.kind === 'literal' || expr.kind === 'anonymous_func' || expr.kind === 'short_circuit' || expr.kind === 'var') {
+            return false
         }
-        const cached = scopeCache.get(stmt)
-        if (cached != null) {
-            return cached
+        if (expr.kind === 'call') {
+            return this.classifyBoundCallEffect(sc, expr) === 'possible_throw'
         }
-        const mayThrow = this.analyzeBlockThrowOutcome(sc, [stmt]).mayThrow
-        scopeCache.set(stmt, mayThrow)
-        return mayThrow
+        if (expr.kind === 'composite') {
+            if (expr.integerRange != null) {
+                return false
+            }
+            if (expr.matrixShape != null) {
+                const allNumeric = expr.subExprs.every(sub => sub.kind === 'literal' && sub.scalarType === 'numeric_or_logical')
+                const allChar = expr.subExprs.every(sub => sub.kind === 'literal' && sub.scalarType === 'string' && sub.quoteStyle === 'single')
+                const allStrings = expr.subExprs.every(sub => sub.kind === 'literal' && sub.scalarType === 'string' && sub.quoteStyle === 'double')
+                return !allNumeric && !allChar && !allStrings
+            }
+            return true
+        }
+        if (expr.kind === 'unary_not') {
+            return !this.isLiteralOnlyExpr(expr)
+        }
+        return true
     }
 
     private isLiteralOnlyExpr (expr: FieldExpr): boolean {
@@ -501,21 +510,6 @@ export class FieldCallAnalysis {
                 !sc.persistentVars.has(expr.name) &&
                 !assigned.has(expr.name)
         }
-        if (expr.kind === 'composite') {
-            if (expr.integerRange != null) {
-                return false
-            }
-            if (expr.matrixShape != null) {
-                const allNumeric = expr.subExprs.every(sub => sub.kind === 'literal' && sub.scalarType === 'numeric_or_logical')
-                const allChar = expr.subExprs.every(sub => sub.kind === 'literal' && sub.scalarType === 'string' && sub.quoteStyle === 'single')
-                const allStrings = expr.subExprs.every(sub => sub.kind === 'literal' && sub.scalarType === 'string' && sub.quoteStyle === 'double')
-                return !allNumeric && !allChar && !allStrings
-            }
-            return true
-        }
-        if (expr.kind === 'unary_not') {
-            return !this.isLiteralOnlyExpr(expr)
-        }
         if (expr.kind === 'short_circuit') {
             if (expr.evaluationContext === 'value' && expr.operator !== '&&' && expr.operator !== '||') {
                 return expr.operands.some(operand => this.expressionMayThrow(sc, operand, assigned))
@@ -531,7 +525,7 @@ export class FieldCallAnalysis {
             }
             return mayThrow
         }
-        return true
+        return this.mayThrowExprSelf(sc, expr)
     }
 
     private simpleStatementMayThrow (sc: ScopeFieldIR, stmt: FieldStmt, assigned: ReadonlySet<string> | null = null): boolean {

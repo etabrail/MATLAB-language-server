@@ -2652,7 +2652,21 @@ async function buildWorkspaceFieldGraph (
                 return visit
             }
 
+            const recordPossibleThrow = (targetEnv: VarEnv): void => {
+                if (activeThrowEnvs != null) {
+                    activeThrowEnvs.push(cloneEnv(targetEnv))
+                }
+            }
+
             const evalExpr = (expr: FieldExpr, conditional: boolean, curEnv: VarEnv, suppressBaseRead = false): VersionSet => {
+                const result = evalExprBody(expr, conditional, curEnv, suppressBaseRead)
+                if (expr.kind !== 'var' && expr.kind !== 'call' && fieldCalls.mayThrowExprSelf(sc, expr)) {
+                    recordPossibleThrow(curEnv)
+                }
+                return result
+            }
+
+            const evalExprBody = (expr: FieldExpr, conditional: boolean, curEnv: VarEnv, suppressBaseRead = false): VersionSet => {
                 switch (expr.kind) {
                     case 'literal':
                         return new Set()
@@ -2682,12 +2696,11 @@ async function buildWorkspaceFieldGraph (
                         }
                         const varVs = getVarVersions(curEnv, expr.name, expr.range)
                         if (
-                            activeThrowEnvs != null &&
                             !curEnv.isDefinitelyAssigned(expr.name) &&
                             !sc.globalVars.has(expr.name) &&
                             !sc.persistentVars.has(expr.name)
                         ) {
-                            activeThrowEnvs.push(cloneEnv(curEnv))
+                            recordPossibleThrow(curEnv)
                         }
                         if (
                             curEnv.hasBinding(expr.name) ||
@@ -3645,6 +3658,9 @@ async function buildWorkspaceFieldGraph (
                 const argVersions: VersionSet[] = callExpr.args.map(a => evalExpr(a, conditional, curEnv))
                 const resolved = fieldCalls.getBound(sc, callExpr.calleeName) ?? 'external'
                 const outCount = Math.max(1, minOutputs)
+                if (fieldCalls.classifyBoundCallEffect(sc, callExpr) === 'possible_throw') {
+                    recordPossibleThrow(curEnv)
+                }
 
                 if (resolved === 'ambiguous' || resolved === 'unavailable') {
                     const allInputs = unionSets(...argVersions)
@@ -4237,6 +4253,7 @@ async function buildWorkspaceFieldGraph (
                         return
                     }
                     case 'dotted': {
+                        recordPossibleThrow(curEnv)
                         let prevVs = curEnv.getVersions(lhs.rootName) ?? new Set<VersionId>()
                         if (
                             prevVs.size === 0 &&
@@ -4366,6 +4383,7 @@ async function buildWorkspaceFieldGraph (
                             if (!isValidMatlabFieldName(subst.key)) {
                                 return
                             }
+                            recordPossibleThrow(curEnv)
                             const fullPath = [...lhs.staticPrefix, subst.key, ...lhs.trailingStatic]
                             const occ: FieldPathOccurrence = {
                                 uri: helperContext?.callSiteUri ?? sc.uri,
@@ -4406,6 +4424,7 @@ async function buildWorkspaceFieldGraph (
                         if (skipSpecializedKey) {
                             return
                         }
+                        recordPossibleThrow(curEnv)
                         if (shouldRecordUsageCursor(lhs.keyRange)) {
                             iterCursors.push({
                                 range: lhs.keyRange,
@@ -4454,6 +4473,7 @@ async function buildWorkspaceFieldGraph (
                             evalExpr(targetExpr, conditional, curEnv)
                             return false
                         })
+                        recordPossibleThrow(curEnv)
                         const prevVs = curEnv.getVersions(lhs.rootName) ?? new Set<VersionId>()
                         const shortRaw = rawText.replace(/\s+/g, ' ').trim()
                         const boundedRaw = shortRaw.length > 100 ? `${shortRaw.slice(0, 97)}...` : shortRaw
@@ -4509,6 +4529,7 @@ async function buildWorkspaceFieldGraph (
                         break
                     }
                     case 'unsupported':
+                        recordPossibleThrow(curEnv)
                         break
                 }
             }
@@ -4706,6 +4727,7 @@ async function buildWorkspaceFieldGraph (
                             return block.recordContinue()
                         }
                         case 'clear': {
+                            recordPossibleThrow(block.env)
                             if (stmt.targets === 'all') {
                                 applyWorkspaceDynamicMutation(
                                     block.env,
@@ -4722,6 +4744,7 @@ async function buildWorkspaceFieldGraph (
                             break
                         }
                         case 'bare_load': {
+                            recordPossibleThrow(block.env)
                             applyWorkspaceDynamicMutation(
                                 block.env,
                                 stmt.range,
@@ -4758,6 +4781,7 @@ async function buildWorkspaceFieldGraph (
                         case 'struct_merge': {
                             const dstVs = block.env.getVersions(stmt.dstVar) ?? new Set<VersionId>()
                             const srcVs = evalExpr(stmt.srcExpr, block.conditional, block.env, true)
+                            recordPossibleThrow(block.env)
                             const mergeId = iterGraph.addNode({
                                 kind: 'merge',
                                 id: iterGraph.allocId('merge'),
@@ -5183,7 +5207,6 @@ async function buildWorkspaceFieldGraph (
                             break
                         }
                         case 'try_catch': {
-                            const preTry = cloneEnv(block.env)
                             const tryRes = execStmts(stmt.tryBody, cloneEnv(block.env), true, true)
                             const exitEnvs: VarEnv[] = []
                             let tryCatchHadNormalReturn = tryRes.hasNormalReturn
@@ -5196,11 +5219,11 @@ async function buildWorkspaceFieldGraph (
                                 exitEnvs.push(tryRes.env)
                             }
                             if (tryRes.throwEnvs.length > 0) {
-                                const catchEntrySources: VarEnv[] = [preTry, ...tryRes.throwEnvs]
-                                if (tryRes.canFallThrough) {
-                                    catchEntrySources.push(tryRes.env)
-                                }
+                                const catchEntrySources: VarEnv[] = tryRes.throwEnvs
                                 const catchEntry = joinEnvs(catchEntrySources, iterGraph)
+                                if (stmt.catchVar != null) {
+                                    catchEntry.bindCatchVar(stmt.catchVar)
+                                }
                                 // Flag variables with multiple distinct throw-point versions in try/catch when ordering may be ambiguous
                                 for (const [vName, vs] of catchEntry.versionEntries()) {
                                     const distinctSigs = new Set(
@@ -5217,9 +5240,6 @@ async function buildWorkspaceFieldGraph (
                                             reason: `Variable "${vName}" has multiple throw-point states entering catch block.`
                                         })
                                     }
-                                }
-                                if (stmt.catchVar != null) {
-                                    catchEntry.bindCatchVar(stmt.catchVar)
                                 }
                                 const catchRes = execStmts(stmt.catchBody, catchEntry, true, captureThrowPoints)
                                 returnEnvs.push(...catchRes.returnEnvs)
@@ -5262,10 +5282,9 @@ async function buildWorkspaceFieldGraph (
                 activeThrowEnvs = captureThrowPoints ? throwEnvs : null
                 try {
                     return new FieldScopeEvaluator(block, {
-                        mayThrowStatement: statement => fieldCalls.mayThrowStatement(sc, statement),
                         executeStatement: execStatement,
                         isMandatoryThrow: error => error === mandatoryThrow
-                    }).execute(stmts, captureThrowPoints)
+                    }).execute(stmts)
                 } finally {
                     activeThrowEnvs = prevThrowEnvs
                 }

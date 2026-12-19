@@ -5358,4 +5358,166 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
         assert.deepStrictEqual(siteTuples(tryHelperLocal.usage.readers), [[5, 6, 0]])
         assert.strictEqual(tryHelperLocal.sampled.fields.x.consumed, 'required')
     })
+
+    it('joins only recorded exceptional states when entering catch handlers', async () => {
+        const singleProducerCases = [
+            {
+                name: 'direct',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ntry\ns = t;\nerror(\'stop\');\ncatch\nv = s.x;\nend\nend',
+                readAt: [8, 6] as const,
+                producer: [2, 12, 0] as const,
+                origConsumed: 'never' as const
+            },
+            {
+                name: 'after-call',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ntry\nassert(flag);\ns = t;\ncatch\nv = s.x;\nend\nend',
+                readAt: [8, 6] as const,
+                producer: [1, 12, 0] as const,
+                origConsumed: 'optional' as const
+            },
+            {
+                name: 'if-throw',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ntry\nif true\ns = t;\nerror(\'stop\');\nend\ncatch\nv = s.x;\nend\nend',
+                readAt: [10, 6] as const,
+                producer: [2, 12, 0] as const,
+                origConsumed: 'never' as const
+            },
+            {
+                name: 'loop-throw',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ntry\nfor k = 1:2\ns = t;\nerror(\'stop\');\nend\ncatch\nv = s.x;\nend\nend',
+                readAt: [10, 6] as const,
+                producer: [2, 12, 0] as const,
+                origConsumed: 'never' as const
+            },
+            {
+                name: 'nested',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ntry\ntry\ns = t;\nerror(\'stop\');\ncatch\nerror(\'outer\');\nend\ncatch\nv = s.x;\nend\nend',
+                readAt: [12, 6] as const,
+                producer: [2, 12, 0] as const,
+                origConsumed: 'never' as const
+            },
+            {
+                name: 'catch-reuse',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ntry\ns = t;\nerror(\'stop\');\ncatch s\nv = t.x;\nend\nend',
+                readAt: [8, 6] as const,
+                producer: [2, 12, 0] as const,
+                origConsumed: 'never' as const
+            },
+            {
+                name: 'early-break',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ntry\nfor k = 1:2\nif flag\ns = t;\nbreak\nend\nerror(\'stop\');\nend\ncatch\nv = s.x;\nend\nend',
+                readAt: [13, 6] as const,
+                producer: [1, 12, 0] as const,
+                origConsumed: 'optional' as const
+            },
+            {
+                name: 'assert-false',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ntry\ns = t;\nassert(false);\ncatch\nv = s.x;\nend\nend',
+                readAt: [8, 6] as const,
+                producer: [2, 12, 0] as const,
+                origConsumed: 'never' as const
+            },
+            {
+                name: 'catch-real',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ntry\ns = t;\nif flag\nerror(\'boom\');\nend\ns = struct(\'x\',9);\ncatch\nv = s.x;\nend\nend',
+                readAt: [11, 6] as const,
+                producer: [2, 12, 0] as const,
+                origConsumed: 'never' as const
+            },
+            {
+                name: 'alias-throw',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ntry\ns = t;\nif flag\nerror(\'stop\');\nend\ns = t;\ncatch\nv = s.x;\nend\nend',
+                readAt: [11, 6] as const,
+                producer: [2, 12, 0] as const,
+                origConsumed: 'never' as const
+            },
+            {
+                name: 'not-flag',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ntry\na = 1;\nif flag\ns = t;\nerror(\'stop\');\nend\ncatch\nv = s.x;\nend\nend',
+                readAt: [11, 6] as const,
+                producer: [2, 12, 0] as const,
+                origConsumed: 'never' as const
+            },
+            {
+                name: 'elseif-cond-throw',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ntry\nif flag\ns = t;\nelseif assert(flag)\nv = 1;\nend\ncatch\nv = s.x;\nend\nend',
+                readAt: [11, 6] as const,
+                producer: [1, 12, 0] as const,
+                origConsumed: 'optional' as const
+            },
+            {
+                name: 'inner-catch-rethrow-after-assign',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ntry\ntry\nerror(\'inner\');\ncatch\ns = t;\nerror(\'outer\');\nend\ncatch\nv = s.x;\nend\nend',
+                readAt: [12, 6] as const,
+                producer: [2, 12, 0] as const,
+                origConsumed: 'never' as const
+            },
+            {
+                name: 'while-retest-throw',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ntry\nk = true;\nwhile k\ns = t;\nk = false;\nassert(false);\nend\ncatch\nv = s.x;\nend\nend',
+                readAt: [12, 6] as const,
+                producer: [2, 12, 0] as const,
+                origConsumed: 'never' as const
+            }
+        ]
+        for (const c of singleProducerCases) {
+            const res = await runReachabilityCase({
+                consumer: c.source,
+                usageAt: c.readAt,
+                shapeAt: [1, 0]
+            })
+            assert.deepStrictEqual(res.usage.coverageCauses, [], c.name)
+            assert.strictEqual(res.usage.unresolvedCandidateCount, 0, c.name)
+            assert.deepStrictEqual(siteTuples(res.usage.producers), [c.producer], c.name)
+            assert.deepStrictEqual(siteTuples(res.usage.readers), [[c.readAt[0], c.readAt[1], 1]], c.name)
+            assert.deepStrictEqual(res.sampled.coverageCauses, [], c.name)
+            assert.strictEqual(res.sampled.fields.x.consumed, c.origConsumed, c.name)
+            assert.strictEqual(res.counts.fields.x.consumed, c.origConsumed, c.name)
+        }
+
+        // Helper throw after assignment sees only the post-assignment state.
+        const helperCase = await runReachabilityCase({
+            consumer: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ntry\ns = t;\ncheck();\ncatch\nv = s.x;\nend\nend',
+            helper: 'function check()\nerror(\'stop\');\nend',
+            helperName: 'check',
+            usageAt: [8, 6],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(helperCase.usage.coverageCauses, [])
+        assert.deepStrictEqual(siteTuples(helperCase.usage.producers), [[2, 12, 0]])
+        assert.strictEqual(helperCase.sampled.fields.x.consumed, 'never')
+
+        // Two distinct feasible throw points preserve ambiguity and both producers.
+        const both = await runReachabilityCase({
+            consumer: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ntry\nassert(flag);\ns = t;\nerror(\'stop\');\ncatch\nv = s.x;\nend\nend',
+            usageAt: [9, 6],
+            shapeAt: [1, 0]
+        })
+        assert.strictEqual(both.usage.unresolvedCandidateCount, 3)
+        assert.strictEqual(both.sampled.unresolvedCandidateCount, 1)
+        assert.deepStrictEqual(siteTuples(both.usage.producers), [[1, 12, 0], [2, 12, 0]])
+        assert.ok(both.usage.unresolvedCandidates.some(candidate => candidate.kind === 'try_catch_ambiguous'))
+        assert.strictEqual(both.sampled.fields.x.consumed, 'optional')
+
+        // A failing while-header retest after a body reassignment captures the reassigned state.
+        const retestWs = makeWorkspace()
+        const retestSrc = [
+            'function v = consumer(flag)',
+            's = struct(\'x\',7);',
+            't = struct(\'x\',8);',
+            'v = 0;',
+            'try',
+            'while assert(flag)',
+            's = t;',
+            'end',
+            'catch',
+            'v = s.x;',
+            'end',
+            'end'
+        ].join('\n')
+        const retestUri = retestWs.addFile('/repo/consumer.m', retestSrc)
+        const retestUsage = await retestWs.query(retestUri, Position.create(9, 6))
+        assert.deepStrictEqual(siteTuples(retestUsage.producers), [[1, 12, 0], [2, 12, 0]])
+        assert.ok(retestUsage.unresolvedCandidates.some(candidate => candidate.kind === 'try_catch_ambiguous'))
+    })
 })

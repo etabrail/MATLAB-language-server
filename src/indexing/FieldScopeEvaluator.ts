@@ -66,7 +66,6 @@ export class FieldBlockExecution<TEnv> {
 }
 
 export interface FieldScopeEvaluatorOps<TEnv> {
-    readonly mayThrowStatement: (statement: FieldStmt) => boolean
     readonly executeStatement: (statement: FieldStmt, statementIndex: number) => FieldBlockExecutionResult<TEnv> | null
     readonly isMandatoryThrow: (error: unknown) => boolean
 }
@@ -78,12 +77,9 @@ export class FieldScopeEvaluator<TEnv> {
         private readonly ops: FieldScopeEvaluatorOps<TEnv>
     ) {}
 
-    execute (statements: readonly FieldStmt[], captureThrowPoints: boolean): FieldBlockExecutionResult<TEnv> {
+    execute (statements: readonly FieldStmt[]): FieldBlockExecutionResult<TEnv> {
         for (let statementIndex = 0; statementIndex < statements.length; statementIndex++) {
             const statement = statements[statementIndex]
-            if (captureThrowPoints && this.ops.mayThrowStatement(statement)) {
-                this.block.recordThrow()
-            }
             try {
                 const result = this.ops.executeStatement(statement, statementIndex)
                 if (result != null) {
