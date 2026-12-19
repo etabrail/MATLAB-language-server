@@ -4,7 +4,7 @@ import { Position, Range } from 'vscode-languageserver'
 import { buildCommittedSource, matchesIndexedFile, SymbolSourceRecord } from './CommittedSource'
 import { FieldCandidates, FieldPathUnresolvedCandidate, FieldPathUnresolvedKind, UsageDimension } from './FieldCandidates'
 import { FieldCoverage, FieldCoverageResult, ShapeDimension, WorkspaceCoverage } from './FieldCoverage'
-import { FieldCallAnalysis } from './FieldCallAnalysis'
+import { classifyEvalWorkspaceCall, FieldCallAnalysis } from './FieldCallAnalysis'
 import { FieldMatchRole, FieldOccurrence, FieldOccurrences, FieldOccurrenceSyntaxKind, FieldPathOccurrence, KeyedFieldOccurrence } from './FieldOccurrences'
 import FileInfoIndex from './FileInfoIndex'
 import { ExternalClassMetadataProvider } from './ClassHierarchyIndex'
@@ -3704,17 +3704,12 @@ async function buildWorkspaceFieldGraph (
                     const allInputs = unionSets(...argVersions)
 
                     // Inline non-retroactive dynamic workspace mutations (`eval`/`evalc`/`evalin`/`assignin`/`run`)
-                    if (
-                        !sc.shadowedBuiltins.has(lowerName) &&
-                        (lowerName === 'eval' || lowerName === 'evalc' || lowerName === 'evalin' || lowerName === 'assignin' || lowerName === 'run')
-                    ) {
-                        const firstArgLit = callExpr.args[0]?.kind === 'literal' && callExpr.args[0].scalarType === 'string'
-                            ? callExpr.args[0].stringValue?.toLowerCase()
-                            : undefined
-                        const isBaseOnly = (lowerName === 'evalin' || lowerName === 'assignin') && firstArgLit === 'base'
-                        const isCallerOrDynamic = (lowerName === 'evalin' || lowerName === 'assignin') && firstArgLit !== 'base'
+                    const evalTarget = !sc.shadowedBuiltins.has(lowerName)
+                        ? classifyEvalWorkspaceCall(callExpr.calleeName, callExpr.args)
+                        : null
+                    if (evalTarget != null) {
                         const mutReason = `${lowerName}(...) executes or mutates dynamic workspace state.`
-                        if (isBaseOnly) {
+                        if (evalTarget === 'base') {
                             baseEvalMutated = true
                             scopeBaseEvalTainted.add(sc.scopeKey)
                             if (sc.isScriptGlobal || sc.globalVars.size > 0) {
@@ -3724,7 +3719,7 @@ async function buildWorkspaceFieldGraph (
                                 })
                             }
                         } else {
-                            if (isCallerOrDynamic) {
+                            if (evalTarget === 'caller_or_dynamic') {
                                 callerEvalMutated = true
                                 scopeCallerEvalTainted.add(sc.scopeKey)
                             }

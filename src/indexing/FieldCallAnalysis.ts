@@ -25,10 +25,31 @@ import {
     UNKNOWN_LOGICAL_OUTCOME
 } from './FieldControlFlow'
 import { analyzeForLoopIteration } from './FieldLoopExecution'
+import { SCOPE_TAINT_BUILTINS } from './StaticReceiverTypeResolver'
 
 export type FieldCallTarget = ScopeFieldIR | 'external' | 'ambiguous' | 'unavailable'
 export type BoundFieldCallTarget = BoundScopeFieldIR | 'external' | 'ambiguous' | 'unavailable'
+export type EvalWorkspaceTarget = 'self' | 'caller_or_dynamic' | 'base'
 type BoundCallEffect = 'guaranteed_throw' | 'possible_throw' | 'normal_return'
+
+const WORKSPACE_MUTATING_BUILTINS = new Set([...SCOPE_TAINT_BUILTINS, 'load', 'clear'])
+
+/** Classifies dynamic evaluation builtins by the workspace they can mutate. */
+export function classifyEvalWorkspaceCall (calleeName: string, args: readonly FieldExpr[]): EvalWorkspaceTarget | null {
+    const lowerName = calleeName.toLowerCase()
+    if (!SCOPE_TAINT_BUILTINS.has(lowerName)) {
+        return null
+    }
+    if (lowerName !== 'evalin' && lowerName !== 'assignin') {
+        return 'self'
+    }
+    const firstArg = args[0]
+    return firstArg?.kind === 'literal' &&
+        firstArg.scalarType === 'string' &&
+        firstArg.stringValue?.toLowerCase() === 'base'
+        ? 'base'
+        : 'caller_or_dynamic'
+}
 
 export interface FieldCallAnalysisDependencies {
     readonly pathResolver: Pick<PathResolver, 'resolvePathDetailed'>
@@ -42,6 +63,8 @@ export class FieldCallAnalysis {
     private readonly resolvedCalls = new Map<string, FieldCallTarget>()
     private readonly shadowedWorkspaceBuiltins = new Set<string>()
     private readonly callerMutationScopes = new Set<string>()
+    private readonly indirectCallerMutationScopes = new Set<string>()
+    private readonly indirectBaseMutationScopes = new Set<string>()
     private readonly alwaysThrowsScopes = new Set<string>()
     private readonly throwDependents = new Map<string, Set<string>>()
     private evaluatingThrowScope: string | null = null
@@ -61,7 +84,7 @@ export class FieldCallAnalysis {
         const analysis = new FieldCallAnalysis(fileIRs, workspaceResolvableNamesLower, deps)
         await analysis.resolveCalls(scopes)
         analysis.selectedScopes = new FieldCallSelection(analysis).selectScopes(scopes)
-        analysis.computeCallerMutationScopes(analysis.selectedScopes)
+        analysis.computeWorkspaceMutationScopes(analysis.selectedScopes)
         analysis.computeAlwaysThrows(analysis.selectedScopes)
         analysis.boundScopesByKey = analysis.bindScopes(analysis.selectedScopes)
         return analysis
@@ -71,10 +94,30 @@ export class FieldCallAnalysis {
         return this.boundScopesByKey
     }
 
-    private computeCallerMutationScopes (scopes: ReadonlyMap<string, ScopeFieldIR>): void {
+    private isUnshadowedBuiltin (sc: ScopeFieldIR, calleeName: string): boolean {
+        const lowerName = calleeName.toLowerCase()
+        return !this.isBuiltinShadowedInWorkspace(sc, calleeName) &&
+            !this.isBuiltinShadowedInWorkspace(sc, lowerName)
+    }
+
+    private isUnshadowedThrowBuiltin (sc: ScopeFieldIR, calleeName: string): boolean {
+        return (calleeName === 'error' || calleeName === 'rethrow' || calleeName === 'assert') &&
+            !this.isBuiltinShadowedInWorkspace(sc, calleeName)
+    }
+
+    private computeWorkspaceMutationScopes (scopes: ReadonlyMap<string, ScopeFieldIR>): void {
         for (const fileIR of this.fileIRs.values()) {
             for (const event of fileIR.dynamicDispatch.evalCalls) {
-                if ((event.kind !== 'evalin' && event.kind !== 'assignin') || !event.targetsCallerOrDynamicWorkspace) {
+                if (event.kind !== 'evalin' && event.kind !== 'assignin') {
+                    continue
+                }
+                if (!event.isDirect) {
+                    const targetScopes = event.targetsCallerOrDynamicWorkspace
+                        ? this.indirectCallerMutationScopes
+                        : this.indirectBaseMutationScopes
+                    targetScopes.add(event.scopeKey)
+                }
+                if (!event.targetsCallerOrDynamicWorkspace) {
                     continue
                 }
                 const eventScope = scopes.get(event.scopeKey)
@@ -92,21 +135,12 @@ export class FieldCallAnalysis {
     }
 
     private exprIsCallerEval (sc: ScopeFieldIR, expr: FieldExpr): boolean {
-        if (expr.kind === 'call') {
-            const name = expr.calleeName.toLowerCase()
-            if (
-                (name === 'evalin' || name === 'assignin') &&
-                !this.isBuiltinShadowedInWorkspace(sc, expr.calleeName) &&
-                !this.isBuiltinShadowedInWorkspace(sc, name)
-            ) {
-                const firstArg = expr.args[0]
-                const isBaseOnly = firstArg?.kind === 'literal' &&
-                    firstArg.scalarType === 'string' &&
-                    firstArg.stringValue?.toLowerCase() === 'base'
-                if (!isBaseOnly) {
-                    return true
-                }
-            }
+        if (
+            expr.kind === 'call' &&
+            classifyEvalWorkspaceCall(expr.calleeName, expr.args) === 'caller_or_dynamic' &&
+            this.isUnshadowedBuiltin(sc, expr.calleeName)
+        ) {
+            return true
         }
         return someFieldExprChild(expr, (child, evaluation) =>
             evaluation !== 'deferred' && this.exprIsCallerEval(sc, child)
@@ -178,31 +212,19 @@ export class FieldCallAnalysis {
     }
 
     private bindScopes (scopes: ReadonlyMap<string, ScopeFieldIR>): ReadonlyMap<string, BoundScopeFieldIR> {
-        const callerMutationScopes = new Set<string>()
-        const baseMutationScopes = new Set<string>()
-        for (const fileIR of this.fileIRs.values()) {
-            for (const event of fileIR.dynamicDispatch.evalCalls) {
-                if (event.isDirect || (event.kind !== 'evalin' && event.kind !== 'assignin')) {
-                    continue
-                }
-                const targetScopes = event.targetsCallerOrDynamicWorkspace ? callerMutationScopes : baseMutationScopes
-                targetScopes.add(event.scopeKey)
-            }
-        }
-
         const bound = new Map<string, BoundScopeFieldIR>()
         for (const scope of scopes.values()) {
             const persistentClassifications = scope.persistentVars.size === 0
                 ? new Map()
                 : classifyBoundPersistentVars(scope, {
-                    isAlwaysThrowExpr: expr => this.isPersistentGuardExitExpr(scope, expr),
+                    isAlwaysThrowExpr: expr => this.isThrowExpr(scope, expr, true),
                     isEmptyGuard: expr => expr.kind === 'call' && expr.calleeName === 'isempty' && !this.isBuiltinShadowedInWorkspace(scope, 'isempty')
                 })
             bound.set(scope.scopeKey, {
                 ...scope,
                 persistentClassifications,
-                hasCallerWorkspaceMutation: callerMutationScopes.has(scope.scopeKey),
-                hasBaseWorkspaceMutation: baseMutationScopes.has(scope.scopeKey)
+                hasCallerWorkspaceMutation: this.indirectCallerMutationScopes.has(scope.scopeKey),
+                hasBaseWorkspaceMutation: this.indirectBaseMutationScopes.has(scope.scopeKey)
             })
         }
         return bound
@@ -213,10 +235,7 @@ export class FieldCallAnalysis {
         expr: Extract<FieldExpr, { kind: 'call' }>
     ): BoundCallEffect {
         const calleeName = expr.calleeName
-        if (
-            (calleeName === 'error' || calleeName === 'rethrow' || calleeName === 'assert') &&
-            !this.isBuiltinShadowedInWorkspace(scope, calleeName)
-        ) {
+        if (this.isUnshadowedThrowBuiltin(scope, calleeName)) {
             if (calleeName !== 'assert') {
                 return 'guaranteed_throw'
             }
@@ -238,21 +257,18 @@ export class FieldCallAnalysis {
             !scope.persistentVars.has(expr.name)
     }
 
-    private isPersistentGuardExitExpr (scope: ScopeFieldIR, expr: FieldExpr): boolean {
+    private isThrowExpr (sc: ScopeFieldIR, expr: FieldExpr, includePossibleAssert: boolean): boolean {
         if (expr.kind === 'call') {
-            const calleeName = expr.calleeName
-            if (
-                (calleeName === 'error' || calleeName === 'rethrow' || calleeName === 'assert') &&
-                !this.isBuiltinShadowedInWorkspace(scope, calleeName)
-            ) {
-                return this.classifyBoundCallEffect(scope, expr) !== 'normal_return'
+            const effect = this.classifyBoundCallEffect(sc, expr)
+            if (effect === 'guaranteed_throw') {
+                return true
             }
-            return this.isResolvedAlwaysThrow(this.get(scope, calleeName))
+            return includePossibleAssert &&
+                effect === 'possible_throw' &&
+                this.isUnshadowedThrowBuiltin(sc, expr.calleeName)
         }
-        if (this.isUnboundVariableExpr(scope, expr)) {
-            return this.isResolvedAlwaysThrow(this.get(scope, expr.name))
-        }
-        return false
+        return this.isUnboundVariableExpr(sc, expr) &&
+            this.isResolvedAlwaysThrow(this.get(sc, expr.name))
     }
 
     private lookupResolvedTarget<T extends ScopeFieldIR> (
@@ -287,14 +303,7 @@ export class FieldCallAnalysis {
     }
 
     isDirectAlwaysThrowExpr (sc: ScopeFieldIR, expr: FieldExpr): boolean {
-        if (expr.kind === 'call') {
-            return this.classifyBoundCallEffect(sc, expr) === 'guaranteed_throw'
-        }
-        if (this.isUnboundVariableExpr(sc, expr)) {
-            const resolved = this.get(sc, expr.name)
-            return this.isResolvedAlwaysThrow(resolved)
-        }
-        return false
+        return this.isThrowExpr(sc, expr, false)
     }
 
     private analyzeExprOutcome (sc: ScopeFieldIR, expr: FieldExpr): LogicalOutcome {
@@ -547,7 +556,7 @@ export class FieldCallAnalysis {
                 for (const pName of sc.persistentVars) {
                     initialAssigned.add(pName)
                 }
-                allPathsThrow = this.analyzeBlockThrowOutcome(sc, sc.statements, new Set(), initialAssigned).allPathsThrow
+                allPathsThrow = this.analyzeBlockThrowState(sc, sc.statements, new Set(), initialAssigned).exit.allPathsThrow
             } finally {
                 this.evaluatingThrowScope = null
             }
@@ -603,7 +612,7 @@ export class FieldCallAnalysis {
         return expr.kind === 'unary_not' && this.isLiteralOnlyExpr(expr.operand)
     }
 
-    private expressionMayThrow (sc: ScopeFieldIR, expr: FieldExpr, assigned: ReadonlySet<string> | null = null): boolean {
+    private expressionMayThrow (sc: ScopeFieldIR, expr: FieldExpr, assigned: ReadonlySet<string>): boolean {
         if (expr.kind === 'literal' || expr.kind === 'anonymous_func') {
             return false
         }
@@ -617,8 +626,7 @@ export class FieldCallAnalysis {
             if (this.isUnboundVariableExpr(sc, expr)) {
                 return true
             }
-            return assigned != null &&
-                !sc.globalVars.has(varName) &&
+            return !sc.globalVars.has(varName) &&
                 !sc.persistentVars.has(varName) &&
                 !assigned.has(varName)
         }
@@ -640,7 +648,7 @@ export class FieldCallAnalysis {
         return this.mayThrowExprSelf(sc, expr)
     }
 
-    private simpleStatementMayThrow (sc: ScopeFieldIR, stmt: FieldStmt, assigned: ReadonlySet<string> | null = null): boolean {
+    private simpleStatementMayThrow (sc: ScopeFieldIR, stmt: FieldStmt, assigned: ReadonlySet<string>): boolean {
         switch (stmt.kind) {
             case 'expr':
                 return this.expressionMayThrow(sc, stmt.expr, assigned)
@@ -672,12 +680,7 @@ export class FieldCallAnalysis {
 
     private exprMayMutateWorkspace (sc: ScopeFieldIR, expr: FieldExpr): boolean {
         if (expr.kind === 'call') {
-            const name = expr.calleeName.toLowerCase()
-            if (
-                (name === 'eval' || name === 'evalc' || name === 'evalin' || name === 'assignin' || name === 'run' || name === 'load' || name === 'clear') &&
-                !this.isBuiltinShadowedInWorkspace(sc, expr.calleeName) &&
-                !this.isBuiltinShadowedInWorkspace(sc, name)
-            ) {
+            if (WORKSPACE_MUTATING_BUILTINS.has(expr.calleeName.toLowerCase()) && this.isUnshadowedBuiltin(sc, expr.calleeName)) {
                 return true
             }
             if (this.calleeMutatesCallerWorkspace(sc, expr.calleeName)) {
@@ -699,7 +702,7 @@ export class FieldCallAnalysis {
         )
     }
 
-    private intersectScalarLocals (sets: ReadonlyArray<ReadonlySet<string>>): Set<string> {
+    private intersectSets (sets: ReadonlyArray<ReadonlySet<string>>): Set<string> {
         if (sets.length === 0) {
             return new Set()
         }
@@ -714,65 +717,40 @@ export class FieldCallAnalysis {
         return out
     }
 
-    private applyScalarTargetKill (target: AssignLhsTarget, scalarLocals: Set<string>): void {
+    private targetRootVar (target: AssignLhsTarget): string | null {
         if (target.kind === 'var') {
-            scalarLocals.delete(target.name)
-        } else if (target.kind === 'dotted' || target.kind === 'dynamic_field' || target.kind === 'indexed') {
-            scalarLocals.delete(target.rootName)
+            return target.name
         }
+        if (target.kind === 'dotted' || target.kind === 'dynamic_field' || target.kind === 'indexed') {
+            return target.rootName
+        }
+        return null
     }
 
     private collectClearedVarsInStmts (stmts: readonly FieldStmt[], out: Set<string>): void {
-        for (const stmt of stmts) {
+        this.stmtsMatchExpr(stmts, () => false, stmt => {
             if (stmt.kind === 'clear' && stmt.targets !== 'all') {
                 for (const name of stmt.targets) {
                     out.add(name)
                 }
-            } else if (stmt.kind === 'branch') {
-                for (const branch of stmt.branches) {
-                    this.collectClearedVarsInStmts(branch.body, out)
-                }
-            } else if (stmt.kind === 'loop') {
-                this.collectClearedVarsInStmts(stmt.body, out)
-            } else if (stmt.kind === 'try_catch') {
-                this.collectClearedVarsInStmts(stmt.tryBody, out)
-                this.collectClearedVarsInStmts(stmt.catchBody, out)
-            } else if (stmt.kind === 'struct_merge') {
-                this.collectClearedVarsInStmts(stmt.fallbackStmts, out)
             }
-        }
-    }
-
-    private applyAssignedTarget (target: AssignLhsTarget, assigned: Set<string>): void {
-        if (target.kind === 'var') {
-            assigned.add(target.name)
-        } else if (target.kind === 'dotted' || target.kind === 'dynamic_field' || target.kind === 'indexed') {
-            assigned.add(target.rootName)
-        }
-    }
-
-    private analyzeBlockThrowOutcome (
-        sc: ScopeFieldIR,
-        stmts: readonly FieldStmt[],
-        incomingScalarLocals: ReadonlySet<string> = new Set(),
-        incomingAssigned: ReadonlySet<string> | null = null
-    ): FieldBlockExitFacts {
-        return this.analyzeBlockThrowState(sc, stmts, incomingScalarLocals, incomingAssigned).exit
+            return false
+        })
     }
 
     private analyzeBlockThrowState (
         sc: ScopeFieldIR,
         stmts: readonly FieldStmt[],
         incomingScalarLocals: ReadonlySet<string>,
-        incomingAssigned: ReadonlySet<string> | null
-    ): { readonly exit: FieldBlockExitFacts, readonly scalarLocals: Set<string>, readonly assigned: Set<string> | null } {
+        incomingAssigned: ReadonlySet<string>
+    ): { readonly exit: FieldBlockExitFacts, readonly scalarLocals: Set<string>, readonly assigned: Set<string> } {
         let sawNormalReturn = false
         let sawBreak = false
         let sawContinue = false
         let sawMayThrow = false
         let scalarLocals = new Set<string>(incomingScalarLocals)
-        let assigned = incomingAssigned != null ? new Set<string>(incomingAssigned) : null
-        const terminalOutcome = (allPathsThrow: boolean): { readonly exit: FieldBlockExitFacts, readonly scalarLocals: Set<string>, readonly assigned: Set<string> | null } => ({
+        let assigned = new Set<string>(incomingAssigned)
+        const terminalOutcome = (allPathsThrow: boolean): { readonly exit: FieldBlockExitFacts, readonly scalarLocals: Set<string>, readonly assigned: Set<string> } => ({
             exit: {
                 allPathsThrow,
                 canFallThrough: false,
@@ -784,7 +762,7 @@ export class FieldCallAnalysis {
             scalarLocals,
             assigned
         })
-        const alwaysThrowOutcome = (): { readonly exit: FieldBlockExitFacts, readonly scalarLocals: Set<string>, readonly assigned: Set<string> | null } => {
+        const alwaysThrowOutcome = (): { readonly exit: FieldBlockExitFacts, readonly scalarLocals: Set<string>, readonly assigned: Set<string> } => {
             sawMayThrow = true
             return terminalOutcome(!sawNormalReturn && !sawBreak && !sawContinue)
         }
@@ -825,38 +803,36 @@ export class FieldCallAnalysis {
                     sawMayThrow ||= this.expressionMayThrow(sc, stmt.switchExpr, assigned)
                     if (this.exprMayMutateWorkspace(sc, stmt.switchExpr)) {
                         scalarLocals.clear()
-                        assigned?.clear()
+                        assigned.clear()
                     }
                 }
                 const selector = staticFieldValue(stmt.switchExpr)
                 const continuingScalarLocals: Array<Set<string>> = []
                 const continuingAssigned: Array<Set<string>> = []
                 let testScalarLocals = new Set<string>(scalarLocals)
-                let testAssigned = assigned != null ? new Set<string>(assigned) : null
+                let testAssigned = new Set<string>(assigned)
                 const branch = analyzeOrderedBranches(
                     stmt,
                     () => ({
                         scalarLocals: new Set<string>(testScalarLocals),
-                        assigned: testAssigned != null ? new Set<string>(testAssigned) : null
+                        assigned: new Set<string>(testAssigned)
                     }),
                     (condition, branchFacts) => {
                         const outcome = this.analyzeExprOutcome(sc, condition)
                         const condMayThrow = this.expressionMayThrow(sc, condition, branchFacts.assigned)
                         if (this.exprMayMutateWorkspace(sc, condition)) {
                             branchFacts.scalarLocals.clear()
-                            branchFacts.assigned?.clear()
+                            branchFacts.assigned.clear()
                         }
                         testScalarLocals = new Set<string>(branchFacts.scalarLocals)
-                        testAssigned = branchFacts.assigned != null ? new Set<string>(branchFacts.assigned) : null
+                        testAssigned = new Set<string>(branchFacts.assigned)
                         return { ...outcome, canThrow: outcome.canThrow || condMayThrow }
                     },
                     (body, branchFacts) => {
                         const state = this.analyzeBlockThrowState(sc, body, branchFacts.scalarLocals, branchFacts.assigned)
                         if (state.exit.canFallThrough) {
                             continuingScalarLocals.push(state.scalarLocals)
-                            if (state.assigned != null) {
-                                continuingAssigned.push(state.assigned)
-                            }
+                            continuingAssigned.push(state.assigned)
                         }
                         return state
                     },
@@ -875,14 +851,10 @@ export class FieldCallAnalysis {
                 }
                 if (branch.fellThroughWithoutBody) {
                     continuingScalarLocals.push(testScalarLocals)
-                    if (testAssigned != null) {
-                        continuingAssigned.push(testAssigned)
-                    }
+                    continuingAssigned.push(testAssigned)
                 }
-                scalarLocals = this.intersectScalarLocals(continuingScalarLocals)
-                if (assigned != null) {
-                    assigned = this.intersectScalarLocals(continuingAssigned)
-                }
+                scalarLocals = this.intersectSets(continuingScalarLocals)
+                assigned = this.intersectSets(continuingAssigned)
             } else if (stmt.kind === 'loop') {
                 const headerOutcome = stmt.iterOrCondExpr != null
                     ? this.analyzeExprOutcome(sc, stmt.iterOrCondExpr)
@@ -894,7 +866,7 @@ export class FieldCallAnalysis {
                     sawMayThrow ||= this.expressionMayThrow(sc, stmt.iterOrCondExpr, assigned)
                     if (this.exprMayMutateWorkspace(sc, stmt.iterOrCondExpr)) {
                         scalarLocals.clear()
-                        assigned?.clear()
+                        assigned.clear()
                     }
                 }
                 if (stmt.loopKind === 'while' && !headerOutcome.canBeTrue) {
@@ -907,7 +879,7 @@ export class FieldCallAnalysis {
                 if (iterationCount?.kind === 'exact' && iterationCount.value === 0) {
                     if (stmt.loopKind === 'for' && stmt.isParfor !== true && stmt.loopVar != null) {
                         scalarLocals.delete(stmt.loopVar)
-                        assigned?.add(stmt.loopVar)
+                        assigned.add(stmt.loopVar)
                     }
                     continue
                 }
@@ -920,10 +892,10 @@ export class FieldCallAnalysis {
                 const bodyClearedVars = new Set<string>()
                 this.collectClearedVarsInStmts(stmt.body, bodyClearedVars)
                 const bodyScalarLocals = new Set<string>(scalarLocals)
-                const bodyAssigned = assigned != null ? new Set<string>(assigned) : null
+                const bodyAssigned = new Set<string>(assigned)
                 if (bodyMutatesWorkspace) {
                     bodyScalarLocals.clear()
-                    bodyAssigned?.clear()
+                    bodyAssigned.clear()
                 } else {
                     if (!(stmt.loopKind === 'for' && stmt.isParfor !== true && iterationCount?.kind === 'exact' && iterationCount.value === 1)) {
                         for (const written of bodyWrittenVars) {
@@ -931,7 +903,7 @@ export class FieldCallAnalysis {
                         }
                     }
                     for (const cleared of bodyClearedVars) {
-                        bodyAssigned?.delete(cleared)
+                        bodyAssigned.delete(cleared)
                     }
                 }
                 if (stmt.loopVar != null) {
@@ -941,7 +913,7 @@ export class FieldCallAnalysis {
                         bodyScalarLocals.delete(stmt.loopVar)
                     }
                     if (stmt.loopKind === 'for') {
-                        bodyAssigned?.add(stmt.loopVar)
+                        bodyAssigned.add(stmt.loopVar)
                     }
                 }
                 const bodyState = this.analyzeBlockThrowState(sc, stmt.body, bodyScalarLocals, bodyAssigned)
@@ -956,18 +928,18 @@ export class FieldCallAnalysis {
                 }
                 if (bodyMutatesWorkspace) {
                     scalarLocals.clear()
-                    assigned?.clear()
+                    assigned.clear()
                 } else {
                     for (const written of bodyWrittenVars) {
                         scalarLocals.delete(written)
                     }
                     for (const cleared of bodyClearedVars) {
-                        assigned?.delete(cleared)
+                        assigned.delete(cleared)
                     }
                     if (stmt.loopVar != null) {
                         scalarLocals.delete(stmt.loopVar)
                         if (stmt.loopKind === 'for' && stmt.isParfor !== true && !bodyClearedVars.has(stmt.loopVar)) {
-                            assigned?.add(stmt.loopVar)
+                            assigned.add(stmt.loopVar)
                         }
                     }
                 }
@@ -982,16 +954,14 @@ export class FieldCallAnalysis {
                 const continuingAssigned: Array<Set<string>> = []
                 if (tryOutcome.canFallThrough) {
                     continuingScalarLocals.push(tryState.scalarLocals)
-                    if (tryState.assigned != null) {
-                        continuingAssigned.push(tryState.assigned)
-                    }
+                    continuingAssigned.push(tryState.assigned)
                 }
                 if (tryOutcome.mayThrow) {
                     const catchEntryLocals = new Set<string>(scalarLocals)
-                    const catchEntryAssigned = assigned != null ? new Set<string>(assigned) : null
+                    const catchEntryAssigned = new Set<string>(assigned)
                     if (this.stmtsMayMutateWorkspace(sc, stmt.tryBody)) {
                         catchEntryLocals.clear()
-                        catchEntryAssigned?.clear()
+                        catchEntryAssigned.clear()
                     } else {
                         const tryWrittenVars = new Set<string>()
                         collectWrittenVarsInStmts(stmt.tryBody, tryWrittenVars)
@@ -1001,12 +971,12 @@ export class FieldCallAnalysis {
                         const tryClearedVars = new Set<string>()
                         this.collectClearedVarsInStmts(stmt.tryBody, tryClearedVars)
                         for (const cleared of tryClearedVars) {
-                            catchEntryAssigned?.delete(cleared)
+                            catchEntryAssigned.delete(cleared)
                         }
                     }
                     if (stmt.catchVar != null) {
                         catchEntryLocals.delete(stmt.catchVar)
-                        catchEntryAssigned?.add(stmt.catchVar)
+                        catchEntryAssigned.add(stmt.catchVar)
                     }
                     const catchState = this.analyzeBlockThrowState(sc, stmt.catchBody, catchEntryLocals, catchEntryAssigned)
                     const catchOutcome = catchState.exit
@@ -1017,9 +987,7 @@ export class FieldCallAnalysis {
                     canFallThrough ||= catchOutcome.canFallThrough
                     if (catchOutcome.canFallThrough) {
                         continuingScalarLocals.push(catchState.scalarLocals)
-                        if (catchState.assigned != null) {
-                            continuingAssigned.push(catchState.assigned)
-                        }
+                        continuingAssigned.push(catchState.assigned)
                     }
                     if (!canFallThrough && tryOutcome.allPathsThrow && catchOutcome.allPathsThrow) {
                         return alwaysThrowOutcome()
@@ -1028,29 +996,27 @@ export class FieldCallAnalysis {
                 if (!canFallThrough) {
                     return terminalOutcome(false)
                 }
-                scalarLocals = this.intersectScalarLocals(continuingScalarLocals)
-                if (assigned != null) {
-                    assigned = this.intersectScalarLocals(continuingAssigned)
-                }
+                scalarLocals = this.intersectSets(continuingScalarLocals)
+                assigned = this.intersectSets(continuingAssigned)
             } else {
                 sawMayThrow ||= this.simpleStatementMayThrow(sc, stmt, assigned)
                 if (stmt.kind === 'clear') {
                     if (stmt.targets === 'all') {
                         scalarLocals.clear()
-                        assigned?.clear()
+                        assigned.clear()
                     } else {
                         for (const name of stmt.targets) {
                             scalarLocals.delete(name)
-                            assigned?.delete(name)
+                            assigned.delete(name)
                         }
                     }
                 } else if (stmt.kind === 'bare_load') {
                     scalarLocals.clear()
-                    assigned?.clear()
+                    assigned.clear()
                 } else if (stmt.kind === 'expr') {
                     if (this.exprMayMutateWorkspace(sc, stmt.expr)) {
                         scalarLocals.clear()
-                        assigned?.clear()
+                        assigned.clear()
                     }
                 } else if (stmt.kind === 'assign') {
                     if (
@@ -1058,18 +1024,19 @@ export class FieldCallAnalysis {
                         this.exprMayMutateWorkspace(sc, stmt.rhs)
                     ) {
                         scalarLocals.clear()
-                        assigned?.clear()
+                        assigned.clear()
                     } else if (stmt.lhs.kind === 'var') {
                         if (this.canTrackScalarStructLocal(sc, stmt.lhs.name) && this.isScalarStructExpr(stmt.rhs, scalarLocals)) {
                             scalarLocals.add(stmt.lhs.name)
                         } else {
                             scalarLocals.delete(stmt.lhs.name)
                         }
-                        assigned?.add(stmt.lhs.name)
+                        assigned.add(stmt.lhs.name)
                     } else {
-                        this.applyScalarTargetKill(stmt.lhs, scalarLocals)
-                        if (assigned != null) {
-                            this.applyAssignedTarget(stmt.lhs, assigned)
+                        const root = this.targetRootVar(stmt.lhs)
+                        if (root != null) {
+                            scalarLocals.delete(root)
+                            assigned.add(root)
                         }
                     }
                 } else if (stmt.kind === 'multi_assign') {
@@ -1078,22 +1045,23 @@ export class FieldCallAnalysis {
                         this.exprMayMutateWorkspace(sc, stmt.rhs)
                     ) {
                         scalarLocals.clear()
-                        assigned?.clear()
+                        assigned.clear()
                     } else {
                         for (const target of stmt.targets) {
-                            this.applyScalarTargetKill(target, scalarLocals)
-                            if (assigned != null) {
-                                this.applyAssignedTarget(target, assigned)
+                            const root = this.targetRootVar(target)
+                            if (root != null) {
+                                scalarLocals.delete(root)
+                                assigned.add(root)
                             }
                         }
                     }
                 } else if (stmt.kind === 'struct_merge') {
                     if (this.exprMayMutateWorkspace(sc, stmt.srcExpr)) {
                         scalarLocals.clear()
-                        assigned?.clear()
+                        assigned.clear()
                     } else {
                         scalarLocals.delete(stmt.dstVar)
-                        assigned?.add(stmt.dstVar)
+                        assigned.add(stmt.dstVar)
                     }
                 }
             }
