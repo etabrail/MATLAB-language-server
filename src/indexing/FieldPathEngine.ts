@@ -30,14 +30,13 @@ import {
     alwaysThrowsOutcome,
     analyzeOrderedBranches,
     evaluateLogicalExpr,
-    FieldBlockOutcome,
     LogicalOutcome,
     staticFieldValue,
     someAssignmentTargetExpr,
     UNKNOWN_LOGICAL_OUTCOME
 } from './FieldControlFlow'
 import { analyzeForLoopIteration, executeFieldLoop, LoopKeySubstitution } from './FieldLoopExecution'
-import { FieldBlockExecution, FieldScopeEvaluator } from './FieldScopeEvaluator'
+import { FieldBlockExecution, FieldBlockExecutionResult, FieldScopeEvaluator } from './FieldScopeEvaluator'
 import {
     ClassNameResolutionDeps,
     resolveStaticReceiverClass
@@ -1717,13 +1716,6 @@ function joinEnvs (envs: readonly VarEnv[], graph: VersionGraph): VarEnv {
         }
     }
     return joined
-}
-
-interface ExecResult extends FieldBlockOutcome<VarEnv> {
-    readonly returnEnvs: VarEnv[]
-    readonly breakEnvs: VarEnv[]
-    readonly continueEnvs: VarEnv[]
-    readonly throwEnvs: VarEnv[]
 }
 
 export interface FindFieldPathUsagesOptions extends WorkspaceCoverage {
@@ -4521,11 +4513,11 @@ async function buildWorkspaceFieldGraph (
                 startEnv: VarEnv,
                 conditional: boolean,
                 captureThrowPoints = false
-            ): ExecResult => {
+            ): FieldBlockExecutionResult<VarEnv> => {
                 const block = new FieldBlockExecution(startEnv, conditional, cloneEnv)
                 const { returnEnvs, breakEnvs, continueEnvs, throwEnvs } = block
 
-                const execStatement = (stmt: FieldStmt, stmtIdx: number): ExecResult | null => {
+                const execStatement = (stmt: FieldStmt, stmtIdx: number): FieldBlockExecutionResult<VarEnv> | null => {
                     switch (stmt.kind) {
                         case 'return': {
                             attachScopeTaints(block.env)
