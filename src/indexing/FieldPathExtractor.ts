@@ -42,6 +42,7 @@ import {
     analyzeExprLogicalOutcome,
     analyzeOrderedBranches,
     someAssignmentTargetExpr,
+    someFieldExprChild,
     staticFieldValue
 } from './FieldControlFlow'
 
@@ -1135,99 +1136,27 @@ function isProvenLiteralOne (expr: FieldExpr): boolean {
 const NO_BOUND_PARAMS: ReadonlySet<string> = new Set<string>()
 
 function collectReferencedVarsInExpr (expr: FieldExpr, boundParams: ReadonlySet<string>, out: Set<string>): void {
-    switch (expr.kind) {
-        case 'var':
-            if (!boundParams.has(expr.name)) {
-                out.add(expr.name)
-            }
-            break
-        case 'dotted_access':
-            if (!boundParams.has(expr.rootName)) {
-                out.add(expr.rootName)
-            }
-            break
-        case 'dynamic_field':
-            collectReferencedVarsInExpr(expr.base, boundParams, out)
-            collectReferencedVarsInExpr(expr.keyExpr, boundParams, out)
-            break
-        case 'indexed_access':
-            collectReferencedVarsInExpr(expr.base, boundParams, out)
-            for (const idx of expr.indexExprs) {
-                collectReferencedVarsInExpr(idx, boundParams, out)
-            }
-            for (const seg of expr.trailingSegments) {
-                if (seg.kind === 'dynamic') {
-                    collectReferencedVarsInExpr(seg.keyExpr, boundParams, out)
-                } else if (seg.kind === 'index') {
-                    for (const idx of seg.indexExprs) {
-                        collectReferencedVarsInExpr(idx, boundParams, out)
-                    }
-                }
-            }
-            break
-        case 'struct_literal':
-            for (const operand of expr.operands) {
-                collectReferencedVarsInExpr(operand.keyExpr, boundParams, out)
-                if (operand.valueExpr != null) {
-                    collectReferencedVarsInExpr(operand.valueExpr, boundParams, out)
-                }
-            }
-            break
-        case 'struct_conversion':
-            collectReferencedVarsInExpr(expr.valueExpr, boundParams, out)
-            break
-        case 'isfield':
-        case 'rmfield':
-            collectReferencedVarsInExpr(expr.base, boundParams, out)
-            if (expr.dynamicKey != null) {
-                collectReferencedVarsInExpr(expr.dynamicKey, boundParams, out)
-            }
-            break
-        case 'fieldnames':
-            collectReferencedVarsInExpr(expr.base, boundParams, out)
-            break
-        case 'setfield':
-        case 'getfield':
-        case 'orderfields':
-            for (const a of expr.allArgs) {
-                collectReferencedVarsInExpr(a, boundParams, out)
-            }
-            break
-        case 'call':
-            for (const a of expr.args) {
-                collectReferencedVarsInExpr(a, boundParams, out)
-            }
-            break
-        case 'anonymous_func': {
-            const innerBound = new Set(boundParams)
-            for (const p of expr.params) {
-                innerBound.add(p)
-            }
-            collectReferencedVarsInExpr(expr.bodyExpr, innerBound, out)
-            break
+    if (expr.kind === 'var') {
+        if (!boundParams.has(expr.name)) {
+            out.add(expr.name)
         }
-        case 'cell_literal':
-            for (const el of expr.elements) {
-                collectReferencedVarsInExpr(el, boundParams, out)
-            }
-            break
-        case 'short_circuit':
-            for (const op of expr.operands) {
-                collectReferencedVarsInExpr(op, boundParams, out)
-            }
-            break
-        case 'unary_not':
-            collectReferencedVarsInExpr(expr.operand, boundParams, out)
-            break
-        case 'composite':
-            for (const sub of expr.subExprs) {
-                collectReferencedVarsInExpr(sub, boundParams, out)
-            }
-            break
-        case 'literal':
-        case 'unsupported':
-            break
+        return
     }
+    if (expr.kind === 'dotted_access') {
+        if (!boundParams.has(expr.rootName)) {
+            out.add(expr.rootName)
+        }
+        return
+    }
+    if (expr.kind === 'anonymous_func') {
+        const innerBound = expr.params.length > 0 ? new Set([...boundParams, ...expr.params]) : boundParams
+        collectReferencedVarsInExpr(expr.bodyExpr, innerBound, out)
+        return
+    }
+    someFieldExprChild(expr, child => {
+        collectReferencedVarsInExpr(child, boundParams, out)
+        return false
+    })
 }
 
 function expandDelimitedWhitespaceItems (text: string, spans: readonly TextSpan[]): TextSpan[] {
@@ -3535,22 +3464,11 @@ function recordKeyTarget (
 function collectDynamicKeyVarsInExpr (expr: FieldExpr, out: Set<string>, targets: Map<string, RawKeyTarget>): void {
     switch (expr.kind) {
         case 'dynamic_field':
-            if (expr.keyVarName != null) {
-                out.add(expr.keyVarName)
-                recordKeyTarget(targets, expr.keyVarName, expr.base)
-            }
-            collectDynamicKeyVarsInExpr(expr.base, out, targets)
-            collectDynamicKeyVarsInExpr(expr.keyExpr, out, targets)
-            break
         case 'isfield':
         case 'rmfield':
             if (expr.keyVarName != null) {
                 out.add(expr.keyVarName)
                 recordKeyTarget(targets, expr.keyVarName, expr.base)
-            }
-            collectDynamicKeyVarsInExpr(expr.base, out, targets)
-            if (expr.dynamicKey != null) {
-                collectDynamicKeyVarsInExpr(expr.dynamicKey, out, targets)
             }
             break
         case 'setfield':
@@ -3560,27 +3478,13 @@ function collectDynamicKeyVarsInExpr (expr: FieldExpr, out: Set<string>, targets
                 out.add(kv)
                 recordKeyTarget(targets, kv, isSingleDirectKey ? expr.base : null)
             }
-            for (const a of expr.allArgs) {
-                collectDynamicKeyVarsInExpr(a, out, targets)
-            }
             break
         }
         case 'indexed_access':
-            collectDynamicKeyVarsInExpr(expr.base, out, targets)
-            for (const ie of expr.indexExprs) {
-                collectDynamicKeyVarsInExpr(ie, out, targets)
-            }
             for (const seg of expr.trailingSegments) {
-                if (seg.kind === 'dynamic') {
-                    if (seg.keyVarName != null) {
-                        out.add(seg.keyVarName)
-                        recordKeyTarget(targets, seg.keyVarName, null)
-                    }
-                    collectDynamicKeyVarsInExpr(seg.keyExpr, out, targets)
-                } else if (seg.kind === 'index') {
-                    for (const ie of seg.indexExprs) {
-                        collectDynamicKeyVarsInExpr(ie, out, targets)
-                    }
+                if (seg.kind === 'dynamic' && seg.keyVarName != null) {
+                    out.add(seg.keyVarName)
+                    recordKeyTarget(targets, seg.keyVarName, null)
                 }
             }
             break
@@ -3590,78 +3494,30 @@ function collectDynamicKeyVarsInExpr (expr: FieldExpr, out: Set<string>, targets
                     out.add(operand.keyExpr.name)
                     recordKeyTarget(targets, operand.keyExpr.name, null)
                 }
-                collectDynamicKeyVarsInExpr(operand.keyExpr, out, targets)
-                if (operand.valueExpr != null) {
-                    collectDynamicKeyVarsInExpr(operand.valueExpr, out, targets)
-                }
             }
-            break
-        case 'struct_conversion':
-            collectDynamicKeyVarsInExpr(expr.valueExpr, out, targets)
-            break
-        case 'fieldnames':
-            collectDynamicKeyVarsInExpr(expr.base, out, targets)
-            break
-        case 'orderfields':
-            for (const a of expr.allArgs) {
-                collectDynamicKeyVarsInExpr(a, out, targets)
-            }
-            break
-        case 'call':
-            for (const a of expr.args) {
-                collectDynamicKeyVarsInExpr(a, out, targets)
-            }
-            break
-        case 'cell_literal':
-            for (const el of expr.elements) {
-                collectDynamicKeyVarsInExpr(el, out, targets)
-            }
-            break
-        case 'short_circuit':
-            for (const op of expr.operands) {
-                collectDynamicKeyVarsInExpr(op, out, targets)
-            }
-            break
-        case 'unary_not':
-            collectDynamicKeyVarsInExpr(expr.operand, out, targets)
-            break
-        case 'composite':
-            for (const s of expr.subExprs) {
-                collectDynamicKeyVarsInExpr(s, out, targets)
-            }
-            break
-        case 'anonymous_func':
-            collectDynamicKeyVarsInExpr(expr.bodyExpr, out, targets)
-            break
-        case 'literal':
-        case 'var':
-        case 'dotted_access':
-        case 'unsupported':
             break
     }
+    someFieldExprChild(expr, child => {
+        collectDynamicKeyVarsInExpr(child, out, targets)
+        return false
+    })
 }
 
 function collectDynamicKeyVarsInTarget (lhs: AssignLhsTarget, out: Set<string>, targets: Map<string, RawKeyTarget>): void {
-    if (lhs.kind === 'dynamic_field') {
-        if (lhs.keyVarName != null) {
-            out.add(lhs.keyVarName)
-            recordKeyTarget(
-                targets,
-                lhs.keyVarName,
-                lhs.hasTrailingDynamicOrIndex === true
-                    ? null
-                    : { kind: 'lhs', root: lhs.rootName, prefix: lhs.staticPrefix }
-            )
-        }
-        collectDynamicKeyVarsInExpr(lhs.keyExpr, out, targets)
-        for (const te of lhs.trailingExprs ?? []) {
-            collectDynamicKeyVarsInExpr(te, out, targets)
-        }
-    } else if (lhs.kind === 'indexed') {
-        for (const ie of lhs.indexExprs) {
-            collectDynamicKeyVarsInExpr(ie, out, targets)
-        }
+    if (lhs.kind === 'dynamic_field' && lhs.keyVarName != null) {
+        out.add(lhs.keyVarName)
+        recordKeyTarget(
+            targets,
+            lhs.keyVarName,
+            lhs.hasTrailingDynamicOrIndex === true
+                ? null
+                : { kind: 'lhs', root: lhs.rootName, prefix: lhs.staticPrefix }
+        )
     }
+    someAssignmentTargetExpr(lhs, expr => {
+        collectDynamicKeyVarsInExpr(expr, out, targets)
+        return false
+    })
 }
 
 function collectDynamicKeyVarsInStmts (stmts: readonly FieldStmt[], out: Set<string>, targets: Map<string, RawKeyTarget>): void {
