@@ -2175,6 +2175,12 @@ async function buildWorkspaceFieldGraph (
             let callerEvalMutated = sc.hasCallerWorkspaceMutation
             let baseEvalMutated = sc.hasBaseWorkspaceMutation
             const suffixMentionIndexes = new Map<readonly FieldStmt[], SuffixVarMentionIndex>()
+            const outputParamSet = new Set(sc.outputParams.filter((name): name is string => name != null))
+            const keyListParamNames = new Set(
+                sc.keyListParamIndices
+                    .map(index => sc.inputParams[index])
+                    .filter((name): name is string => name != null)
+            )
 
             const hasLaterMention = (stmts: readonly FieldStmt[], statementIndex: number, name: string): boolean => {
                 let index = suffixMentionIndexes.get(stmts)
@@ -4531,12 +4537,6 @@ async function buildWorkspaceFieldGraph (
                 const breakEnvs: VarEnv[] = []
                 const continueEnvs: VarEnv[] = []
                 const throwEnvs: VarEnv[] = []
-                const outputParamSet = new Set(sc.outputParams.filter((o): o is string => o != null))
-                const keyListParamNames = new Set(
-                    sc.keyListParamIndices
-                        .map(idx => sc.inputParams[idx])
-                        .filter((n): n is string => n != null)
-                )
 
                 const execStatement = (stmt: FieldStmt, stmtIdx: number): ExecResult | null => {
                     switch (stmt.kind) {
