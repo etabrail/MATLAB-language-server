@@ -1,14 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import type { FieldBlockOutcome } from './FieldControlFlow'
+import type { FieldBlockExecutionResult } from './FieldControlFlow'
 import type { FieldStmt } from './FieldPathExtractor'
-
-export interface FieldBlockExecutionResult<TEnv> extends FieldBlockOutcome<TEnv> {
-    readonly returnEnvs: TEnv[]
-    readonly breakEnvs: TEnv[]
-    readonly continueEnvs: TEnv[]
-    readonly throwEnvs: TEnv[]
-}
 
 /** Mutable execution state and destination-specific environments for one block. */
 export class FieldBlockExecution<TEnv> {

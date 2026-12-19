@@ -8,7 +8,7 @@ import {
 } from './FieldPathExtractor'
 import {
     alwaysThrowsOutcome,
-    FieldBlockOutcome,
+    FieldBlockExecutionResult,
     LogicalOutcome,
     UNKNOWN_LOGICAL_OUTCOME
 } from './FieldControlFlow'
@@ -59,13 +59,6 @@ export function analyzeForLoopIteration (
     return { staticKeys, count }
 }
 
-export interface LoopBodyResult<TEnv> extends FieldBlockOutcome<TEnv> {
-    readonly returnEnvs: TEnv[]
-    readonly breakEnvs: TEnv[]
-    readonly continueEnvs: TEnv[]
-    readonly throwEnvs: TEnv[]
-}
-
 export interface LoopExecutionResult<TEnv> {
     readonly env: TEnv
     readonly canFallThrough: boolean
@@ -105,7 +98,7 @@ export interface LoopExecutionOps<TEnv> {
         env: TEnv,
         conditional: boolean,
         captureThrowPoints: boolean
-    ) => LoopBodyResult<TEnv>
+    ) => FieldBlockExecutionResult<TEnv>
     readonly hasEnvChanged: (prev: TEnv, next: TEnv) => { readonly changed: boolean, readonly hitDepthCap: boolean }
     readonly onUnrollBudgetExceeded: (preLoopEnv: TEnv, exitEnv: TEnv) => void
     readonly onNonConverged: (preLoopEnv: TEnv, exitEnv: TEnv) => void

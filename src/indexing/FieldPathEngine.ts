@@ -30,13 +30,14 @@ import {
     alwaysThrowsOutcome,
     analyzeOrderedBranches,
     evaluateLogicalExpr,
+    FieldBlockExecutionResult,
     LogicalOutcome,
     staticFieldValue,
     someAssignmentTargetExpr,
     UNKNOWN_LOGICAL_OUTCOME
 } from './FieldControlFlow'
 import { analyzeForLoopIteration, executeFieldLoop, LoopKeySubstitution } from './FieldLoopExecution'
-import { FieldBlockExecution, FieldBlockExecutionResult, FieldScopeEvaluator } from './FieldScopeEvaluator'
+import { FieldBlockExecution, FieldScopeEvaluator } from './FieldScopeEvaluator'
 import {
     ClassNameResolutionDeps,
     resolveStaticReceiverClass

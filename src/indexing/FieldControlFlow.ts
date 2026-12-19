@@ -110,6 +110,14 @@ export interface FieldBlockOutcome<TEnv> {
     readonly throwEnvs: readonly TEnv[]
 }
 
+/** Mutable destination collections produced while executing a block or loop body. */
+export interface FieldBlockExecutionResult<TEnv> extends FieldBlockOutcome<TEnv> {
+    readonly returnEnvs: TEnv[]
+    readonly breakEnvs: TEnv[]
+    readonly continueEnvs: TEnv[]
+    readonly throwEnvs: TEnv[]
+}
+
 /** Visits direct children in source order until one matches. */
 export function someFieldExprChild (
     expr: FieldExpr,
