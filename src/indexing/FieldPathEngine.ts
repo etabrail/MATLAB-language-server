@@ -19,6 +19,7 @@ import {
     FileFieldPathIR,
     findSafeLoopKeyAlias,
     getCachedOrExtractFileFieldPathIR,
+    isTrackableLocalVar,
     isValidMatlabFieldName,
     KeyLiteralItem,
     parseStaticRowStringArrayLiterals,
@@ -1990,10 +1991,6 @@ function resolveExactScalarStructValue (graph: VersionGraph, versions: VersionSe
     return versions
 }
 
-function canTrackEmptyNumericLocal (sc: ScopeFieldIR, varName: string): boolean {
-    return !sc.nestedMutatedVars.has(varName) && !sc.globalVars.has(varName) && !sc.persistentVars.has(varName)
-}
-
 function containsAbsentBranch (graph: VersionGraph, versions: VersionSet): boolean {
     const seen = new Set<VersionId>()
     const stack = Array.from(versions)
@@ -2395,9 +2392,7 @@ class ScopeExecutionState {
         collectWrittenVarsInStmts(stmt.body, bodyWritten)
         if (
             bodyWritten.has(stmt.loopVar) ||
-            this.sc.nestedMutatedVars.has(stmt.loopVar) ||
-            this.sc.persistentVars.has(stmt.loopVar) ||
-            this.sc.globalVars.has(stmt.loopVar) ||
+            !isTrackableLocalVar(this.sc, stmt.loopVar) ||
             this.outputParamSet.has(stmt.loopVar)
         ) {
             return null
@@ -2562,7 +2557,7 @@ class ScopeExecutionState {
                     targetEnv.clearLoopVar(loopVar)
                 },
                 bindEmptyLoopVar: (targetEnv, loopVar) => {
-                    if (canTrackEmptyNumericLocal(this.sc, loopVar)) {
+                    if (isTrackableLocalVar(this.sc, loopVar)) {
                         targetEnv.bindEmptyLoopVar(loopVar)
                     } else {
                         targetEnv.clearLoopVar(loopVar)
@@ -3421,6 +3416,84 @@ async function buildWorkspaceFieldGraph (
                 return cur.kind === 'var' ? unmodeledLoopBase(curEnv, cur.name) : undefined
             }
 
+            const resolveFieldCallKeyPath = (
+                expr: Extract<FieldExpr, { kind: 'setfield' | 'getfield' }>,
+                keyArgExprs: readonly FieldExpr[]
+            ): {
+                readonly items: readonly KeyLiteralItem[]
+                readonly path: readonly string[]
+                readonly lastKey: KeyLiteralItem
+                readonly viaSubst: boolean
+            } | null => {
+                let items: readonly KeyLiteralItem[] | undefined =
+                    !expr.isDynamicOrIndexed && expr.literalPath != null && expr.literalPath.length > 0
+                        ? expr.literalPath
+                        : undefined
+                let viaSubst = false
+                if (items == null && scopeState.activeKeySubst != null && keyArgExprs.length > 0) {
+                    const substPath: KeyLiteralItem[] = []
+                    for (const kArg of keyArgExprs) {
+                        if (kArg.kind === 'literal' && kArg.scalarType === 'string' && kArg.stringValue != null) {
+                            substPath.push({ key: kArg.stringValue, range: kArg.innerRange ?? kArg.range })
+                        } else if (kArg.kind === 'var') {
+                            const substItem = scopeState.activeKeySubst.get(kArg.name)
+                            if (substItem == null) {
+                                return null
+                            }
+                            substPath.push(substItem)
+                            viaSubst = true
+                        } else {
+                            return null
+                        }
+                    }
+                    items = substPath
+                }
+                if (items == null || items.length === 0 || !items.every(k => isValidMatlabFieldName(k.key))) {
+                    return null
+                }
+                return {
+                    items,
+                    path: items.map(k => k.key),
+                    lastKey: items[items.length - 1],
+                    viaSubst
+                }
+            }
+
+            const canDeferSpecializedKeyArgs = (keyArgExprs: readonly FieldExpr[], baseVs: VersionSet): boolean =>
+                isUnspecializedLocalHelper &&
+                keyArgExprs.length > 0 &&
+                keyArgExprs.every(kArg =>
+                    (kArg.kind === 'literal' && kArg.scalarType === 'string' && kArg.stringValue != null) ||
+                    (kArg.kind === 'var' && scopeState.specializedKeyParamNames.has(kArg.name))
+                ) &&
+                hasParamDependency(baseVs)
+
+            const recordFieldPathCursors = (
+                items: readonly KeyLiteralItem[],
+                path: readonly string[],
+                receiver: FieldReceiver,
+                cursorKind: RecordedCursorSite['cursorKind'],
+                versions: VersionSet,
+                viaSubst: boolean
+            ): void => {
+                if (viaSubst && helperContext != null) {
+                    return
+                }
+                for (let i = 0; i < items.length; i++) {
+                    if (shouldRecordUsageCursor(items[i].range)) {
+                        iterCursors.push({
+                            range: items[i].range,
+                            ...receiver,
+                            path: path.slice(0, i + 1),
+                            enclosingScope: sc.qualifiedName,
+                            scopeKey: sc.scopeKey,
+                            cursorKind,
+                            versions
+                        })
+                    }
+                }
+            }
+
             const emitRead = (
                 baseVersions: VersionSet,
                 path: readonly string[],
@@ -4171,39 +4244,9 @@ async function buildWorkspaceFieldGraph (
                         const valVs = expr.valueExpr != null ? evalExpr(expr.valueExpr, conditional, curEnv) : new Set<VersionId>()
 
                         // Resolve static path either directly from literalPath or via keySubst
-                        let resolvedLiteralPath: KeyLiteralItem[] | undefined =
-                            !expr.isDynamicOrIndexed && expr.literalPath != null && expr.literalPath.length > 0
-                                ? [...expr.literalPath]
-                                : undefined
-                        let viaSubst = false
-                        if (resolvedLiteralPath == null && scopeState.activeKeySubst != null && keyArgExprs.length > 0) {
-                            const substPath: KeyLiteralItem[] = []
-                            let allResolved = true
-                            for (const kArg of keyArgExprs) {
-                                if (kArg.kind === 'literal' && kArg.scalarType === 'string' && kArg.stringValue != null) {
-                                    substPath.push({ key: kArg.stringValue, range: kArg.innerRange ?? kArg.range })
-                                } else if (kArg.kind === 'var') {
-                                    const substItem = scopeState.activeKeySubst.get(kArg.name)
-                                    if (substItem != null) {
-                                        substPath.push(substItem)
-                                        viaSubst = true
-                                    } else {
-                                        allResolved = false
-                                        break
-                                    }
-                                } else {
-                                    allResolved = false
-                                    break
-                                }
-                            }
-                            if (allResolved && substPath.length > 0) {
-                                resolvedLiteralPath = substPath
-                            }
-                        }
-
-                        if (resolvedLiteralPath != null && resolvedLiteralPath.length > 0 && resolvedLiteralPath.every(k => isValidMatlabFieldName(k.key))) {
-                            const path = resolvedLiteralPath.map(k => k.key)
-                            const lastKey = resolvedLiteralPath[resolvedLiteralPath.length - 1]
+                        const resolvedKeyPath = resolveFieldCallKeyPath(expr, keyArgExprs)
+                        if (resolvedKeyPath != null) {
+                            const { items, path, lastKey, viaSubst } = resolvedKeyPath
                             const occ: FieldPathOccurrence = {
                                 uri: viaSubst ? (helperContext?.callSiteUri ?? sc.uri) : sc.uri,
                                 range: viaSubst ? (helperContext?.callSiteRange ?? lastKey.range) : lastKey.range,
@@ -4226,21 +4269,14 @@ async function buildWorkspaceFieldGraph (
                                     : undefined,
                                 rhs: valVs
                             })
-                            if (!viaSubst || helperContext == null) {
-                                for (let i = 0; i < resolvedLiteralPath.length; i++) {
-                                    if (shouldRecordUsageCursor(resolvedLiteralPath[i].range)) {
-                                        iterCursors.push({
-                                            range: resolvedLiteralPath[i].range,
-                                            ...fieldReceiver(expr.base),
-                                            path: path.slice(0, i + 1),
-                                            enclosingScope: sc.qualifiedName,
-                                            scopeKey: sc.scopeKey,
-                                            cursorKind: viaSubst ? 'helper_key' : 'write',
-                                            versions: new Set([wrId])
-                                        })
-                                    }
-                                }
-                            }
+                            recordFieldPathCursors(
+                                items,
+                                path,
+                                fieldReceiver(expr.base),
+                                viaSubst ? 'helper_key' : 'write',
+                                new Set([wrId]),
+                                viaSubst
+                            )
                             iterUnlinked.push({
                                 uri: occ.uri,
                                 range: occ.range,
@@ -4254,15 +4290,7 @@ async function buildWorkspaceFieldGraph (
                             })
                             return new Set([wrId])
                         }
-                        if (
-                            isUnspecializedLocalHelper &&
-                            keyArgExprs.length > 0 &&
-                            keyArgExprs.every(kArg =>
-                                (kArg.kind === 'literal' && kArg.scalarType === 'string' && kArg.stringValue != null) ||
-                                (kArg.kind === 'var' && scopeState.specializedKeyParamNames.has(kArg.name))
-                            ) &&
-                            hasParamDependency(baseVs)
-                        ) {
+                        if (canDeferSpecializedKeyArgs(keyArgExprs, baseVs)) {
                             return baseVs
                         }
                         const reason = expr.dynamicReason ?? `Dynamic or indexed setfield "${expr.rawText}".`
@@ -4302,54 +4330,17 @@ async function buildWorkspaceFieldGraph (
                         }
                         const receiver = fieldReceiver(expr.base)
 
-                        let resolvedLiteralPath: KeyLiteralItem[] | undefined =
-                            !expr.isDynamicOrIndexed && expr.literalPath != null && expr.literalPath.length > 0
-                                ? [...expr.literalPath]
-                                : undefined
-                        let viaSubst = false
-                        if (resolvedLiteralPath == null && scopeState.activeKeySubst != null && keyArgExprs.length > 0) {
-                            const substPath: KeyLiteralItem[] = []
-                            let allResolved = true
-                            for (const kArg of keyArgExprs) {
-                                if (kArg.kind === 'literal' && kArg.scalarType === 'string' && kArg.stringValue != null) {
-                                    substPath.push({ key: kArg.stringValue, range: kArg.innerRange ?? kArg.range })
-                                } else if (kArg.kind === 'var') {
-                                    const substItem = scopeState.activeKeySubst.get(kArg.name)
-                                    if (substItem != null) {
-                                        substPath.push(substItem)
-                                        viaSubst = true
-                                    } else {
-                                        allResolved = false
-                                        break
-                                    }
-                                } else {
-                                    allResolved = false
-                                    break
-                                }
-                            }
-                            if (allResolved && substPath.length > 0) {
-                                resolvedLiteralPath = substPath
-                            }
-                        }
-
-                        if (resolvedLiteralPath != null && resolvedLiteralPath.length > 0 && resolvedLiteralPath.every(k => isValidMatlabFieldName(k.key))) {
-                            const path = resolvedLiteralPath.map(k => k.key)
-                            const lastKey = resolvedLiteralPath[resolvedLiteralPath.length - 1]
-                            if (!viaSubst || helperContext == null) {
-                                for (let i = 0; i < resolvedLiteralPath.length; i++) {
-                                    if (shouldRecordUsageCursor(resolvedLiteralPath[i].range)) {
-                                        iterCursors.push({
-                                            range: resolvedLiteralPath[i].range,
-                                            ...receiver,
-                                            path: path.slice(0, i + 1),
-                                            enclosingScope: sc.qualifiedName,
-                                            scopeKey: sc.scopeKey,
-                                            cursorKind: viaSubst ? 'helper_key' : 'read',
-                                            versions: baseVs
-                                        })
-                                    }
-                                }
-                            }
+                        const resolvedKeyPath = resolveFieldCallKeyPath(expr, keyArgExprs)
+                        if (resolvedKeyPath != null) {
+                            const { items, path, lastKey, viaSubst } = resolvedKeyPath
+                            recordFieldPathCursors(
+                                items,
+                                path,
+                                receiver,
+                                viaSubst ? 'helper_key' : 'read',
+                                baseVs,
+                                viaSubst
+                            )
                             emitRead(
                                 baseVs,
                                 path,
@@ -4363,15 +4354,7 @@ async function buildWorkspaceFieldGraph (
                             )
                             return iterGraph.projectVersions(baseVs, path, sc.uri, expr.range)
                         }
-                        if (
-                            isUnspecializedLocalHelper &&
-                            keyArgExprs.length > 0 &&
-                            keyArgExprs.every(kArg =>
-                                (kArg.kind === 'literal' && kArg.scalarType === 'string' && kArg.stringValue != null) ||
-                                (kArg.kind === 'var' && scopeState.specializedKeyParamNames.has(kArg.name))
-                            ) &&
-                            hasParamDependency(baseVs)
-                        ) {
+                        if (canDeferSpecializedKeyArgs(keyArgExprs, baseVs)) {
                             return new Set()
                         }
                         const reason = expr.dynamicReason ?? `Dynamic or indexed getfield "${expr.rawText}".`
@@ -5124,7 +5107,7 @@ async function buildWorkspaceFieldGraph (
                 }
                 if (expr.kind === 'var' && scopeState.activeKeySubst?.has(expr.name) !== true && !scopeState.activeLambdaParams.has(expr.name)) {
                     if (
-                        !canTrackEmptyNumericLocal(sc, expr.name) ||
+                        !isTrackableLocalVar(sc, expr.name) ||
                         (!curEnv.hasBinding(expr.name) && !sc.localVarNames.has(expr.name))
                     ) {
                         return undefined
@@ -5147,7 +5130,7 @@ async function buildWorkspaceFieldGraph (
                     case 'discard':
                         return
                     case 'var': {
-                        const trackedEmptyState = canTrackEmptyNumericLocal(sc, lhs.name) ? emptyState : undefined
+                        const trackedEmptyState = isTrackableLocalVar(sc, lhs.name) ? emptyState : undefined
                         if (
                             rhsVs.size === 0 ||
                             trackedEmptyState === 'exact' ||

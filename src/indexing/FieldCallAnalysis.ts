@@ -11,6 +11,7 @@ import {
     FieldExpr,
     FieldStmt,
     FileFieldPathIR,
+    isTrackableLocalVar,
     isValidMatlabFieldName,
     ScopeFieldIR
 } from './FieldPathExtractor'
@@ -606,10 +607,6 @@ export class FieldCallAnalysis {
         }
     }
 
-    private canTrackScalarStructLocal (sc: ScopeFieldIR, varName: string): boolean {
-        return !sc.nestedMutatedVars.has(varName) && !sc.globalVars.has(varName) && !sc.persistentVars.has(varName)
-    }
-
     private isScalarStructExpr (expr: FieldExpr, scalarLocals: ReadonlySet<string>): boolean {
         if (expr.kind === 'struct_literal') {
             return expr.shape === 'scalar' && expr.operands.every(operand =>
@@ -843,7 +840,7 @@ export class FieldCallAnalysis {
                     }
                 }
                 if (stmt.loopVar != null) {
-                    if (stmt.loopKind === 'for' && stmt.isParfor !== true && headerIsScalarStruct && this.canTrackScalarStructLocal(sc, stmt.loopVar) && !bodyMutatesWorkspace) {
+                    if (stmt.loopKind === 'for' && stmt.isParfor !== true && headerIsScalarStruct && isTrackableLocalVar(sc, stmt.loopVar) && !bodyMutatesWorkspace) {
                         bodyScalarLocals.add(stmt.loopVar)
                     } else {
                         bodyScalarLocals.delete(stmt.loopVar)
@@ -968,7 +965,7 @@ export class FieldCallAnalysis {
                     ) {
                         clearFacts()
                     } else if (stmt.lhs.kind === 'var') {
-                        if (this.canTrackScalarStructLocal(sc, stmt.lhs.name) && this.isScalarStructExpr(stmt.rhs, scalarLocals)) {
+                        if (isTrackableLocalVar(sc, stmt.lhs.name) && this.isScalarStructExpr(stmt.rhs, scalarLocals)) {
                             scalarLocals.add(stmt.lhs.name)
                         } else {
                             scalarLocals.delete(stmt.lhs.name)
@@ -979,7 +976,7 @@ export class FieldCallAnalysis {
                         if (root != null) {
                             if (
                                 stmt.lhs.kind === 'dotted' &&
-                                this.canTrackScalarStructLocal(sc, root) &&
+                                isTrackableLocalVar(sc, root) &&
                                 scalarLocals.has(root)
                             ) {
                                 assigned.add(root)

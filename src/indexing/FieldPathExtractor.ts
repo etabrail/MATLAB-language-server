@@ -444,6 +444,16 @@ export interface FileFieldPathIR {
     readonly syntaxIssues: readonly FieldSyntaxIssue[]
 }
 
+/** True when a variable is local to its scope and not shared via nested, persistent, or global storage. */
+export function isTrackableLocalVar (
+    scope: Pick<ScopeFieldIR, 'nestedMutatedVars' | 'persistentVars' | 'globalVars'>,
+    varName: string
+): boolean {
+    return !scope.nestedMutatedVars.has(varName) &&
+        !scope.persistentVars.has(varName) &&
+        !scope.globalVars.has(varName)
+}
+
 // ============================================================================
 // Constants & Helpers
 // ============================================================================
@@ -3590,9 +3600,7 @@ export function findSafeLoopKeyAlias (
             const aliasVar = s.lhs.name
             if (
                 aliasVar === loopVar ||
-                ctx.nestedMutatedVars.has(aliasVar) ||
-                ctx.persistentVars.has(aliasVar) ||
-                ctx.globalVars.has(aliasVar) ||
+                !isTrackableLocalVar(ctx, aliasVar) ||
                 outputSet.has(aliasVar)
             ) {
                 continue
@@ -4020,9 +4028,7 @@ function detectKeyListParams (
             pName == null ||
             keyParamSet.has(k) ||
             writtenVars.has(pName) ||
-            ctx.nestedMutatedVars.has(pName) ||
-            ctx.persistentVars.has(pName) ||
-            ctx.globalVars.has(pName) ||
+            !isTrackableLocalVar(ctx, pName) ||
             outputSet.has(pName)
         ) {
             continue
@@ -4086,9 +4092,7 @@ function detectKeyListParams (
                     collectWrittenVarsInStmts(s.body, bodyWritten)
                     if (
                         bodyWritten.has(loopVar) ||
-                        ctx.nestedMutatedVars.has(loopVar) ||
-                        ctx.persistentVars.has(loopVar) ||
-                        ctx.globalVars.has(loopVar) ||
+                        !isTrackableLocalVar(ctx, loopVar) ||
                         outputSet.has(loopVar)
                     ) {
                         invalidUse = true
