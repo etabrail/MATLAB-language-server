@@ -122,6 +122,13 @@ export class FieldCallAnalysis {
         return this.isResolvedAlwaysThrow(this.get(scope, calleeName)) ? 'guaranteed_throw' : 'possible_throw'
     }
 
+    private isUnboundVariableExpr (scope: ScopeFieldIR, expr: FieldExpr): expr is Extract<FieldExpr, { kind: 'var' }> {
+        return expr.kind === 'var' &&
+            !scope.localVarNames.has(expr.name) &&
+            !scope.globalVars.has(expr.name) &&
+            !scope.persistentVars.has(expr.name)
+    }
+
     private isPersistentGuardExitExpr (scope: ScopeFieldIR, expr: FieldExpr): boolean {
         if (expr.kind === 'call') {
             const calleeName = expr.calleeName
@@ -133,12 +140,7 @@ export class FieldCallAnalysis {
             }
             return this.isResolvedAlwaysThrow(this.get(scope, calleeName))
         }
-        if (
-            expr.kind === 'var' &&
-            !scope.localVarNames.has(expr.name) &&
-            !scope.globalVars.has(expr.name) &&
-            !scope.persistentVars.has(expr.name)
-        ) {
+        if (this.isUnboundVariableExpr(scope, expr)) {
             return this.isResolvedAlwaysThrow(this.get(scope, expr.name))
         }
         return false
@@ -175,12 +177,7 @@ export class FieldCallAnalysis {
         if (expr.kind === 'call') {
             return this.classifyBoundCallEffect(sc, expr) === 'guaranteed_throw'
         }
-        if (
-            expr.kind === 'var' &&
-            !sc.localVarNames.has(expr.name) &&
-            !sc.globalVars.has(expr.name) &&
-            !sc.persistentVars.has(expr.name)
-        ) {
+        if (this.isUnboundVariableExpr(sc, expr)) {
             const resolved = this.get(sc, expr.name)
             return this.isResolvedAlwaysThrow(resolved)
         }
@@ -476,7 +473,7 @@ export class FieldCallAnalysis {
             return expr.args.some(arg => this.expressionMayThrow(sc, arg))
         }
         if (expr.kind === 'var') {
-            return !sc.localVarNames.has(expr.name) && !sc.globalVars.has(expr.name) && !sc.persistentVars.has(expr.name)
+            return this.isUnboundVariableExpr(sc, expr)
         }
         if (expr.kind === 'composite') {
             if (expr.integerRange != null) {
