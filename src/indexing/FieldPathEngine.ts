@@ -3646,6 +3646,7 @@ async function buildWorkspaceFieldGraph (
                             if (error !== mandatoryThrow) {
                                 throw error
                             }
+                            recordPossibleThrow(curEnv)
                             return ALWAYS_THROW_OUTCOME
                         }
                         return UNKNOWN_LOGICAL_OUTCOME

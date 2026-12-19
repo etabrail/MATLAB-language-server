@@ -5739,4 +5739,159 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
         const badKeyUsage = await badKeyWs.query(badKeyUri, Position.create(1, 12))
         assert.deepStrictEqual(siteTuples(badKeyUsage.readers), [[5, 6, 1]])
     })
+
+    it('preserves short-circuit guaranteed throws and caller-mutating helpers in throw summaries and catch states', async () => {
+        // FieldCallAnalysis.expressionMayThrow must treat guaranteed throws inside reachable short-circuit arms as throwing.
+        for (const [label, shortCircuitExpr, shouldThrow] of [
+            ['and-error', "flag && error('stop')", false],
+            ['or-error', "flag || error('stop')", false],
+            ['and-helper', 'flag && failAlways()', false],
+            ['false-and-error-control', "false && error('stop')", true]
+        ] as const) {
+            const ws = makeWorkspace()
+            const src = [
+                'function v = consumer(flag)',
+                "s = struct('x',7);",
+                'check(flag);',
+                'v = s.x;',
+                'end',
+                'function check(flag)',
+                'try',
+                `v = ${shortCircuitExpr};`,
+                'catch',
+                'return',
+                'end',
+                "error('stop');",
+                'end',
+                'function failAlways()',
+                "error('stop');",
+                'end'
+            ].join('\n')
+            const uri = ws.addFile('/repo/consumer.m', src)
+            const usage = await ws.query(uri, Position.create(1, 12))
+            assert.deepStrictEqual(
+                siteTuples(usage.readers),
+                shouldThrow ? [] : [[3, 6, 0]],
+                label
+            )
+        }
+
+        // evalLogicalExpr must record the active environment when catching mandatoryThrow in a short-circuit expression.
+        {
+            const ws = makeWorkspace()
+            const src = [
+                'function v = consumer(flag)',
+                "s = struct('x',7);",
+                "t = struct('x',8);",
+                'v = 0;',
+                'try',
+                's = t;',
+                "v = flag && error('stop');",
+                'catch',
+                'v = s.x;',
+                'end',
+                'end'
+            ].join('\n')
+            const uri = ws.addFile('/repo/consumer.m', src)
+            const tUsage = await ws.query(uri, Position.create(2, 12))
+            const sUsage = await ws.query(uri, Position.create(1, 12))
+            assert.deepStrictEqual(tUsage.coverageCauses, [])
+            assert.deepStrictEqual(siteTuples(tUsage.readers), [[8, 6, 1]])
+            assert.deepStrictEqual(siteTuples(sUsage.readers), [])
+        }
+        {
+            const ws = makeWorkspace()
+            const src = [
+                'function v = consumer(flag)',
+                "s = struct('x',7);",
+                "t = struct('x',8);",
+                'v = 0;',
+                'try',
+                "v = flag && error('stop');",
+                's = t;',
+                "error('stop');",
+                'catch',
+                'v = s.x;',
+                'end',
+                'end'
+            ].join('\n')
+            const uri = ws.addFile('/repo/consumer.m', src)
+            const sUsage = await ws.query(uri, Position.create(1, 12))
+            assert.ok(sUsage.coverageCauses.some(cause => cause.kind === 'unresolved_candidates' && cause.affects.includes('reader')))
+            assert.deepStrictEqual(siteTuples(sUsage.readers), [[9, 6, 1]])
+            assert.ok(sUsage.unresolvedCandidates.some(candidate => candidate.kind === 'try_catch_ambiguous'))
+        }
+        {
+            const ws = makeWorkspace()
+            const src = [
+                'function v = consumer()',
+                "s = struct('x',7);",
+                "t = struct('x',8);",
+                'v = 0;',
+                'try',
+                "v = false && error('stop');",
+                's = t;',
+                "error('stop');",
+                'catch',
+                'v = s.x;',
+                'end',
+                'end'
+            ].join('\n')
+            const uri = ws.addFile('/repo/consumer.m', src)
+            const sUsage = await ws.query(uri, Position.create(1, 12))
+            const tUsage = await ws.query(uri, Position.create(2, 12))
+            assert.deepStrictEqual(siteTuples(sUsage.readers), [])
+            assert.deepStrictEqual(tUsage.coverageCauses, [])
+            assert.deepStrictEqual(siteTuples(tUsage.readers), [[9, 6, 1]])
+        }
+
+        // Helpers calling evalin('caller', ...) or assignin('caller', ...) clear tracked scalar locals in summaries.
+        for (const [label, callLine, mutatorBody, separateFile, shouldThrow] of [
+            ['evalin-call', 'mutateCaller();', "evalin('caller','a = [];');", false, false],
+            ['assignin-call', 'mutateCaller();', "assignin('caller','a',[]);", false, false],
+            ['evalin-bare', 'mutateCaller;', "evalin('caller','a = [];');", false, false],
+            ['evalin-cross-file', 'mutateCaller();', "evalin('caller','a = [];');", true, false],
+            ['evalin-base-control', 'mutateCaller();', "evalin('base','a = [];');", false, true]
+        ] as const) {
+            const ws = makeWorkspace(separateFile
+                ? { pathMap: { mutateCaller: '/repo/mutateCaller.m', check: '/repo/check.m' } }
+                : undefined)
+            const consumerSrc = [
+                'function v = consumer()',
+                "s = struct('x',7);",
+                'check();',
+                'v = s.x;',
+                'end'
+            ].join('\n')
+            const checkSrc = [
+                'function check()',
+                "a = struct('x',9);",
+                callLine,
+                'for item = a',
+                "error('stop');",
+                'end',
+                'end'
+            ].join('\n')
+            const mutatorSrc = [
+                'function mutateCaller()',
+                mutatorBody,
+                'end'
+            ].join('\n')
+            const uri = separateFile
+                ? (() => {
+                    ws.addFile('/repo/mutateCaller.m', mutatorSrc)
+                    ws.addFile('/repo/check.m', checkSrc)
+                    return ws.addFile('/repo/consumer.m', consumerSrc)
+                })()
+                : ws.addFile('/repo/consumer.m', [consumerSrc, checkSrc, mutatorSrc].join('\n'))
+            const read = await ws.tryQuery(uri, Position.create(3, 6))
+            if (shouldThrow) {
+                assert.strictEqual(read.outcome, 'unsupported', label)
+            } else {
+                assert.strictEqual(read.outcome, 'analyzed', label)
+                assert.deepStrictEqual(siteTuples(read.readers), [[3, 6, 0]], label)
+                assert.ok(read.unresolvedCandidates.some(candidate => candidate.kind === 'eval_or_assignin_taint'), label)
+            }
+        }
+    })
 })

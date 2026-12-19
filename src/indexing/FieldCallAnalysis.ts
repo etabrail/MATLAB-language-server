@@ -41,6 +41,7 @@ export class FieldCallAnalysis {
     private boundScopesByKey: ReadonlyMap<string, BoundScopeFieldIR> = new Map()
     private readonly resolvedCalls = new Map<string, FieldCallTarget>()
     private readonly shadowedWorkspaceBuiltins = new Set<string>()
+    private readonly callerMutationScopes = new Set<string>()
     private readonly alwaysThrowsScopes = new Set<string>()
     private readonly throwDependents = new Map<string, Set<string>>()
     private evaluatingThrowScope: string | null = null
@@ -60,6 +61,7 @@ export class FieldCallAnalysis {
         const analysis = new FieldCallAnalysis(fileIRs, workspaceResolvableNamesLower, deps)
         await analysis.resolveCalls(scopes)
         analysis.selectedScopes = new FieldCallSelection(analysis).selectScopes(scopes)
+        analysis.computeCallerMutationScopes(analysis.selectedScopes)
         analysis.computeAlwaysThrows(analysis.selectedScopes)
         analysis.boundScopesByKey = analysis.bindScopes(analysis.selectedScopes)
         return analysis
@@ -67,6 +69,112 @@ export class FieldCallAnalysis {
 
     get boundScopes (): ReadonlyMap<string, BoundScopeFieldIR> {
         return this.boundScopesByKey
+    }
+
+    private computeCallerMutationScopes (scopes: ReadonlyMap<string, ScopeFieldIR>): void {
+        for (const fileIR of this.fileIRs.values()) {
+            for (const event of fileIR.dynamicDispatch.evalCalls) {
+                if ((event.kind !== 'evalin' && event.kind !== 'assignin') || !event.targetsCallerOrDynamicWorkspace) {
+                    continue
+                }
+                const eventScope = scopes.get(event.scopeKey)
+                if (event.isDirect && eventScope != null && this.isBuiltinShadowedInWorkspace(eventScope, event.kind)) {
+                    continue
+                }
+                this.callerMutationScopes.add(event.scopeKey)
+            }
+        }
+        for (const sc of scopes.values()) {
+            if (!this.callerMutationScopes.has(sc.scopeKey) && this.stmtsMatchExpr(sc.statements, expr => this.exprIsCallerEval(sc, expr))) {
+                this.callerMutationScopes.add(sc.scopeKey)
+            }
+        }
+    }
+
+    private exprIsCallerEval (sc: ScopeFieldIR, expr: FieldExpr): boolean {
+        if (expr.kind === 'call') {
+            const name = expr.calleeName.toLowerCase()
+            if (
+                (name === 'evalin' || name === 'assignin') &&
+                !this.isBuiltinShadowedInWorkspace(sc, expr.calleeName) &&
+                !this.isBuiltinShadowedInWorkspace(sc, name)
+            ) {
+                const firstArg = expr.args[0]
+                const isBaseOnly = firstArg?.kind === 'literal' &&
+                    firstArg.scalarType === 'string' &&
+                    firstArg.stringValue?.toLowerCase() === 'base'
+                if (!isBaseOnly) {
+                    return true
+                }
+            }
+        }
+        return someFieldExprChild(expr, (child, evaluation) =>
+            evaluation !== 'deferred' && this.exprIsCallerEval(sc, child)
+        )
+    }
+
+    private stmtsMatchExpr (
+        stmts: readonly FieldStmt[],
+        predicate: (expr: FieldExpr) => boolean,
+        stmtPredicate?: (stmt: FieldStmt) => boolean
+    ): boolean {
+        for (const stmt of stmts) {
+            if (stmtPredicate?.(stmt) === true) {
+                return true
+            }
+            if (stmt.kind === 'expr' && predicate(stmt.expr)) {
+                return true
+            }
+            if (stmt.kind === 'assign' && (
+                someAssignmentTargetExpr(stmt.lhs, predicate) ||
+                predicate(stmt.rhs)
+            )) {
+                return true
+            }
+            if (stmt.kind === 'multi_assign' && (
+                stmt.targets.some(t => someAssignmentTargetExpr(t, predicate)) ||
+                predicate(stmt.rhs)
+            )) {
+                return true
+            }
+            if (stmt.kind === 'branch' && (
+                (stmt.switchExpr != null && predicate(stmt.switchExpr)) ||
+                stmt.branches.some(b =>
+                    (b.condExpr != null && predicate(b.condExpr)) ||
+                    this.stmtsMatchExpr(b.body, predicate, stmtPredicate)
+                )
+            )) {
+                return true
+            }
+            if (stmt.kind === 'loop' && (
+                (stmt.iterOrCondExpr != null && predicate(stmt.iterOrCondExpr)) ||
+                this.stmtsMatchExpr(stmt.body, predicate, stmtPredicate)
+            )) {
+                return true
+            }
+            if (stmt.kind === 'try_catch' && (
+                this.stmtsMatchExpr(stmt.tryBody, predicate, stmtPredicate) ||
+                this.stmtsMatchExpr(stmt.catchBody, predicate, stmtPredicate)
+            )) {
+                return true
+            }
+            if (stmt.kind === 'struct_merge' && (
+                predicate(stmt.srcExpr) ||
+                this.stmtsMatchExpr(stmt.fallbackStmts, predicate, stmtPredicate)
+            )) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private calleeMutatesCallerWorkspace (sc: ScopeFieldIR, calleeName: string): boolean {
+        const resolved = this.get(sc, calleeName)
+        return resolved != null &&
+            resolved !== 'external' &&
+            resolved !== 'ambiguous' &&
+            resolved !== 'unavailable' &&
+            this.callerMutationScopes.has(resolved.scopeKey)
     }
 
     private bindScopes (scopes: ReadonlyMap<string, ScopeFieldIR>): ReadonlyMap<string, BoundScopeFieldIR> {
@@ -499,8 +607,10 @@ export class FieldCallAnalysis {
         if (expr.kind === 'literal' || expr.kind === 'anonymous_func') {
             return false
         }
-        if (expr.kind === 'call' && this.classifyBoundCallEffect(sc, expr) === 'normal_return') {
-            return expr.args.some(arg => this.expressionMayThrow(sc, arg, assigned))
+        if (expr.kind === 'call') {
+            return this.classifyBoundCallEffect(sc, expr) === 'normal_return'
+                ? expr.args.some(arg => this.expressionMayThrow(sc, arg, assigned))
+                : true
         }
         if (expr.kind === 'var') {
             const varName = expr.name
@@ -570,6 +680,11 @@ export class FieldCallAnalysis {
             ) {
                 return true
             }
+            if (this.calleeMutatesCallerWorkspace(sc, expr.calleeName)) {
+                return true
+            }
+        } else if (this.isUnboundVariableExpr(sc, expr) && this.calleeMutatesCallerWorkspace(sc, expr.name)) {
+            return true
         }
         return someFieldExprChild(expr, (child, evaluation) =>
             evaluation !== 'deferred' && this.exprMayMutateWorkspace(sc, child)
@@ -577,54 +692,11 @@ export class FieldCallAnalysis {
     }
 
     private stmtsMayMutateWorkspace (sc: ScopeFieldIR, stmts: readonly FieldStmt[]): boolean {
-        for (const stmt of stmts) {
-            if (stmt.kind === 'bare_load' || (stmt.kind === 'clear' && stmt.targets === 'all')) {
-                return true
-            }
-            if (stmt.kind === 'expr' && this.exprMayMutateWorkspace(sc, stmt.expr)) {
-                return true
-            }
-            if (stmt.kind === 'assign' && (
-                someAssignmentTargetExpr(stmt.lhs, e => this.exprMayMutateWorkspace(sc, e)) ||
-                this.exprMayMutateWorkspace(sc, stmt.rhs)
-            )) {
-                return true
-            }
-            if (stmt.kind === 'multi_assign' && (
-                stmt.targets.some(t => someAssignmentTargetExpr(t, e => this.exprMayMutateWorkspace(sc, e))) ||
-                this.exprMayMutateWorkspace(sc, stmt.rhs)
-            )) {
-                return true
-            }
-            if (stmt.kind === 'branch' && (
-                (stmt.switchExpr != null && this.exprMayMutateWorkspace(sc, stmt.switchExpr)) ||
-                stmt.branches.some(b =>
-                    (b.condExpr != null && this.exprMayMutateWorkspace(sc, b.condExpr)) ||
-                    this.stmtsMayMutateWorkspace(sc, b.body)
-                )
-            )) {
-                return true
-            }
-            if (stmt.kind === 'loop' && (
-                (stmt.iterOrCondExpr != null && this.exprMayMutateWorkspace(sc, stmt.iterOrCondExpr)) ||
-                this.stmtsMayMutateWorkspace(sc, stmt.body)
-            )) {
-                return true
-            }
-            if (stmt.kind === 'try_catch' && (
-                this.stmtsMayMutateWorkspace(sc, stmt.tryBody) ||
-                this.stmtsMayMutateWorkspace(sc, stmt.catchBody)
-            )) {
-                return true
-            }
-            if (stmt.kind === 'struct_merge' && (
-                this.exprMayMutateWorkspace(sc, stmt.srcExpr) ||
-                this.stmtsMayMutateWorkspace(sc, stmt.fallbackStmts)
-            )) {
-                return true
-            }
-        }
-        return false
+        return this.stmtsMatchExpr(
+            stmts,
+            expr => this.exprMayMutateWorkspace(sc, expr),
+            stmt => stmt.kind === 'bare_load' || (stmt.kind === 'clear' && stmt.targets === 'all')
+        )
     }
 
     private intersectScalarLocals (sets: ReadonlyArray<ReadonlySet<string>>): Set<string> {
