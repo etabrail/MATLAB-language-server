@@ -514,6 +514,30 @@ function unknownMergePresenceReason (
     return `${label} presence of top-level key "${topKey}" in ${expression} is statically unknown.`
 }
 
+type DynamicMutationNode = Extract<ValueVersionNode, { readonly kind: 'dynamic_write' | 'dynamic_kill' }>
+
+function dynamicMutationUnresolvedKind (node: DynamicMutationNode): FieldPathUnresolvedKind {
+    return node.kind === 'dynamic_write' ? node.kindTag : 'dynamic_rmfield'
+}
+
+function unknownOriginUnresolvedKind (originClass: UnknownOriginClass): FieldPathUnresolvedKind {
+    if (originClass === 'aggregate_element') {
+        return 'non_scalar_indexing'
+    }
+    if (originClass === 'dependent_external_api') {
+        return 'unresolved_call_edge'
+    }
+    return 'unknown_origin_access'
+}
+
+function popActiveNode (counts: Map<VersionId, number>, nodeId: VersionId, prevCount: number): void {
+    if (prevCount === 0) {
+        counts.delete(nodeId)
+    } else {
+        counts.set(nodeId, prevCount)
+    }
+}
+
 function unionSets<T> (...sets: Array<ReadonlySet<T>>): Set<T> {
     const out = new Set<T>()
     for (const s of sets) {
@@ -1042,11 +1066,7 @@ class VersionGraph {
                 }
             } finally {
                 inProgress.delete(memoKey)
-                if (curStackCount === 0) {
-                    activeNodeCounts.delete(id)
-                } else {
-                    activeNodeCounts.set(id, curStackCount)
-                }
+                popActiveNode(activeNodeCounts, id, curStackCount)
             }
             if (!nodeCycle) {
                 this.pathPresenceMemo.set(memoKey, nodeVal)
@@ -1254,11 +1274,7 @@ class VersionGraph {
                 }
             } finally {
                 inProgress.delete(visitKey)
-                if (curStackCount === 0) {
-                    activeNodeCounts.delete(id)
-                } else {
-                    activeNodeCounts.set(id, curStackCount)
-                }
+                popActiveNode(activeNodeCounts, id, curStackCount)
             }
 
             if (!nodeCycle) {
@@ -6086,9 +6102,7 @@ export async function findFieldPathUsages (
                             range: node.range,
                             expression: node.originClass,
                             category: 'producer',
-                            kind: node.originClass === 'aggregate_element'
-                                ? 'non_scalar_indexing'
-                                : (node.originClass === 'dependent_external_api' ? 'unresolved_call_edge' : 'unknown_origin_access'),
+                            kind: unknownOriginUnresolvedKind(node.originClass),
                             reason: node.reason
                         })
                         // Also trace into aggregate/dependent inputs to report possible producers while staying partial
@@ -6100,11 +6114,7 @@ export async function findFieldPathUsages (
                 }
             }
         } finally {
-            if (prevActive === 0) {
-                backProdActive.delete(nodeId)
-            } else {
-                backProdActive.set(nodeId, prevActive)
-            }
+            popActiveNode(backProdActive, nodeId, prevActive)
         }
     }
 
@@ -6231,7 +6241,7 @@ export async function findFieldPathUsages (
                             uri: node.uri,
                             range: node.range,
                             expression: node.keyExpr,
-                            kind: node.kind === 'dynamic_write' ? node.kindTag : 'dynamic_rmfield',
+                            kind: dynamicMutationUnresolvedKind(node),
                             reason: node.reason
                         })
                         return
@@ -6334,11 +6344,7 @@ export async function findFieldPathUsages (
                     break
             }
         } finally {
-            if (prevActive === 0) {
-                backVpActive.delete(nodeId)
-            } else {
-                backVpActive.set(nodeId, prevActive)
-            }
+            popActiveNode(backVpActive, nodeId, prevActive)
         }
     }
 
@@ -6518,7 +6524,7 @@ export async function findFieldPathUsages (
                     }
                     case 'dynamic_write':
                     case 'dynamic_kill': {
-                        const kindTag: FieldPathUnresolvedKind = child.kind === 'dynamic_write' ? child.kindTag : 'dynamic_rmfield'
+                        const kindTag = dynamicMutationUnresolvedKind(child)
                         if (child.kind === 'dynamic_write' && child.sourceVersions.has(nodeId)) {
                             addConsumerCandidate({
                                 uri: child.uri,
@@ -6559,14 +6565,11 @@ export async function findFieldPathUsages (
                     }
                     case 'unknown': {
                         if (child.originClass === 'aggregate_element' || child.originClass === 'dependent_external_api') {
-                            const kindTag: FieldPathUnresolvedKind = child.originClass === 'aggregate_element'
-                                ? 'non_scalar_indexing'
-                                : 'unresolved_call_edge'
                             addConsumerCandidate({
                                 uri: child.uri,
                                 range: child.range,
                                 expression: child.originClass,
-                                kind: kindTag,
+                                kind: unknownOriginUnresolvedKind(child.originClass),
                                 reason: child.reason
                             })
                         }
@@ -6575,11 +6578,7 @@ export async function findFieldPathUsages (
                 }
             }
         } finally {
-            if (prevActive === 0) {
-                fwdVpActive.delete(nodeId)
-            } else {
-                fwdVpActive.set(nodeId, prevActive)
-            }
+            popActiveNode(fwdVpActive, nodeId, prevActive)
         }
     }
 
@@ -6919,11 +6918,7 @@ function hasTransitiveStructProvenanceAt (
                     break
             }
         } finally {
-            if (curStack === 0) {
-                activeNodeCounts.delete(id)
-            } else {
-                activeNodeCounts.set(id, curStack)
-            }
+            popActiveNode(activeNodeCounts, id, curStack)
         }
         if (found) {
             return true
@@ -7844,7 +7839,7 @@ export async function describeStructShape (
                 }
                 case 'dynamic_write':
                 case 'dynamic_kill': {
-                    const kindTag: FieldPathUnresolvedKind = child.kind === 'dynamic_write' ? child.kindTag : 'dynamic_rmfield'
+                    const kindTag = dynamicMutationUnresolvedKind(child)
                     if (child.kind === 'dynamic_write' && child.sourceVersions.has(st.nodeId)) {
                         consumedHasEscapeTaint = true
                         sawStructTaintInForward = true
@@ -7918,15 +7913,12 @@ export async function describeStructShape (
                 case 'unknown': {
                     if (child.originClass === 'aggregate_element' || child.originClass === 'dependent_external_api') {
                         consumedHasEscapeTaint = true
-                        const kindTag: FieldPathUnresolvedKind = child.originClass === 'aggregate_element'
-                            ? 'non_scalar_indexing'
-                            : 'unresolved_call_edge'
                         addConsumedUnresolved({
                             uri: child.uri,
                             range: child.range,
                             expression: child.originClass,
                             category: 'reader',
-                            kind: kindTag,
+                            kind: unknownOriginUnresolvedKind(child.originClass),
                             reason: child.reason
                         }, st.consumerRelPrefix)
                     }
@@ -8693,9 +8685,7 @@ export async function describeStructShape (
                             range: node.range,
                             expression: node.originClass,
                             category: 'producer',
-                            kind: node.originClass === 'aggregate_element'
-                                ? 'non_scalar_indexing'
-                                : (node.originClass === 'dependent_external_api' ? 'unresolved_call_edge' : 'unknown_origin_access'),
+                            kind: unknownOriginUnresolvedKind(node.originClass),
                             reason: node.reason
                         })
                         break
@@ -8725,11 +8715,7 @@ export async function describeStructShape (
             }
         } finally {
             producedInProgress.delete(memoKey)
-            if (curStackCount === 0) {
-                producedActiveNodeCounts.delete(nodeId)
-            } else {
-                producedActiveNodeCounts.set(nodeId, curStackCount)
-            }
+            popActiveNode(producedActiveNodeCounts, nodeId, curStackCount)
         }
 
         // Memoization costs a root clone and only pays off when another consumer can reuse it.
