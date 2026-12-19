@@ -1230,6 +1230,13 @@ function collectReferencedVarsInExpr (expr: FieldExpr, boundParams: ReadonlySet<
     }
 }
 
+function expandDelimitedWhitespaceItems (text: string, spans: readonly TextSpan[]): TextSpan[] {
+    return spans.flatMap(span => {
+        const items = splitWhitespaceMatrixItems(text, span.startOffset, span.endOffset)
+        return items.length > 1 ? items : [span]
+    })
+}
+
 function parseCellLiteralExpr (span: TextSpan, ctx: ParseContext, depth: number): FieldExpr {
     const innerStart = span.startOffset + 1
     const innerEnd = span.endOffset - 1
@@ -1253,10 +1260,7 @@ function parseCellLiteralExpr (span: TextSpan, ctx: ParseContext, depth: number)
         let width: number | null = null
         for (const row of rows) {
             const rowItems = splitTopLevelSpans(ctx.text, row.startOffset, row.endOffset, ',')
-            const itemSpans = rowItems.spans.flatMap(item => {
-                const whitespaceItems = splitWhitespaceMatrixItems(ctx.text, item.startOffset, item.endOffset)
-                return whitespaceItems.length > 1 ? whitespaceItems : [item]
-            })
+            const itemSpans = expandDelimitedWhitespaceItems(ctx.text, rowItems.spans)
             rectangular &&= !rowItems.hasEmpty && itemSpans.length > 0
             if (width == null) {
                 width = itemSpans.length
@@ -1271,11 +1275,8 @@ function parseCellLiteralExpr (span: TextSpan, ctx: ParseContext, depth: number)
             dimensions = { rows: rows.length, columns: width ?? 0 }
         }
     } else {
-        for (const span of spans) {
-            const whitespaceItems = splitWhitespaceMatrixItems(ctx.text, span.startOffset, span.endOffset)
-            for (const item of whitespaceItems.length > 1 ? whitespaceItems : [span]) {
-                elements.push(parseExpression(item.startOffset, item.endOffset, ctx, depth + 1))
-            }
+        for (const item of expandDelimitedWhitespaceItems(ctx.text, spans)) {
+            elements.push(parseExpression(item.startOffset, item.endOffset, ctx, depth + 1))
         }
     }
     return {
@@ -2028,10 +2029,7 @@ function parseExpression (
                 let width: number | null = null
                 for (const row of rows) {
                     const { spans, hasEmpty } = splitTopLevelSpans(ctx.text, row.startOffset, row.endOffset, ',')
-                    const items = spans.flatMap(span => {
-                        const wsItems = splitWhitespaceMatrixItems(ctx.text, span.startOffset, span.endOffset)
-                        return wsItems.length > 1 ? wsItems : [span]
-                    })
+                    const items = expandDelimitedWhitespaceItems(ctx.text, spans)
                     if (hasEmpty || items.length === 0) {
                         rectangular = false
                     }
@@ -2059,11 +2057,8 @@ function parseExpression (
             }
             if (rows == null) {
                 const { spans } = splitTopLevelSpans(ctx.text, trimmed.startOffset + 1, trimmed.endOffset - 1, ';,')
-                for (const span of spans) {
-                    const items = splitWhitespaceMatrixItems(ctx.text, span.startOffset, span.endOffset)
-                    for (const item of items.length > 1 ? items : [span]) {
-                        subExprs.push(parseExpression(item.startOffset, item.endOffset, ctx, depth + 1))
-                    }
+                for (const item of expandDelimitedWhitespaceItems(ctx.text, spans)) {
+                    subExprs.push(parseExpression(item.startOffset, item.endOffset, ctx, depth + 1))
                 }
             }
             return {
@@ -2833,15 +2828,8 @@ function parseSingleStatement (
         if (text[lhsTrim.startOffset] === '[' && text[lhsTrim.endOffset - 1] === ']') {
             const { spans } = splitTopLevelSpans(text, lhsTrim.startOffset + 1, lhsTrim.endOffset - 1, ',')
             const targets: AssignLhsTarget[] = []
-            for (const s of spans) {
-                const wsItems = splitWhitespaceMatrixItems(text, s.startOffset, s.endOffset)
-                if (wsItems.length > 1) {
-                    for (const item of wsItems) {
-                        targets.push(parseSingleLhsTarget(item.startOffset, item.endOffset, ctx))
-                    }
-                } else {
-                    targets.push(parseSingleLhsTarget(s.startOffset, s.endOffset, ctx))
-                }
+            for (const item of expandDelimitedWhitespaceItems(text, spans)) {
+                targets.push(parseSingleLhsTarget(item.startOffset, item.endOffset, ctx))
             }
             return { kind: 'multi_assign', targets, rhs: rhsExpr, range, rawText }
         }
