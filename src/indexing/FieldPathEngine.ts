@@ -34,7 +34,7 @@ import {
     someAssignmentTargetExpr,
     UNKNOWN_LOGICAL_OUTCOME
 } from './FieldControlFlow'
-import { analyzeForLoopIteration, executeFieldLoop } from './FieldLoopExecution'
+import { analyzeForLoopIteration, executeFieldLoop, LoopKeySubstitution } from './FieldLoopExecution'
 import {
     ClassNameResolutionDeps,
     resolveStaticReceiverClass
@@ -4812,9 +4812,10 @@ async function buildWorkspaceFieldGraph (
                                 stmt,
                                 varName => keyListSubst?.get(varName) ?? null
                             )
-                            let substituteKeys = false
+                            let keySubstitution: LoopKeySubstitution | null = null
                             let safeAlias: { readonly aliasVar: string, readonly assignStmtIdx: number, readonly builtinName: 'char' | 'string' } | null = null
-                            if (loopFacts.staticKeys != null && loopFacts.staticKeys.length >= 1 && stmt.loopVar != null) {
+                            const staticKeys = loopFacts.staticKeys
+                            if (staticKeys != null && staticKeys.length >= 1 && stmt.loopVar != null) {
                                 const bodyWritten = new Set<string>()
                                 collectWrittenVarsInStmts(stmt.body, bodyWritten)
                                 if (
@@ -4824,7 +4825,6 @@ async function buildWorkspaceFieldGraph (
                                     !sc.globalVars.has(stmt.loopVar) &&
                                     !outputParamSet.has(stmt.loopVar)
                                 ) {
-                                    substituteKeys = true
                                     safeAlias = findSafeLoopKeyAlias(stmt.body, stmt.loopVar, {
                                         shadowedBuiltins: sc.shadowedBuiltins,
                                         hasWildcardImport: sc.hasWildcardImport,
@@ -4839,6 +4839,26 @@ async function buildWorkspaceFieldGraph (
                                     if (safeAlias != null && fieldCalls.isBuiltinShadowedInWorkspace(sc, safeAlias.builtinName)) {
                                         safeAlias = null
                                     }
+                                    keySubstitution = {
+                                        keys: staticKeys,
+                                        safeAliasVars: safeAlias != null ? [safeAlias.aliasVar] : [],
+                                        withKeySubst: (keyItem, fn) => {
+                                            const iterMap = new Map<string, KeyLiteralItem>(activeKeySubst ?? [])
+                                            if (stmt.loopVar != null) {
+                                                iterMap.set(stmt.loopVar, keyItem)
+                                            }
+                                            if (safeAlias != null) {
+                                                iterMap.set(safeAlias.aliasVar, keyItem)
+                                            }
+                                            const prevKeySubst = activeKeySubst
+                                            activeKeySubst = iterMap
+                                            try {
+                                                return fn()
+                                            } finally {
+                                                activeKeySubst = prevKeySubst
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
@@ -4850,30 +4870,13 @@ async function buildWorkspaceFieldGraph (
                                 captureThrowPoints,
                                 unroll: {
                                     facts: loopFacts,
-                                    substituteKeys,
-                                    safeAliasVars: safeAlias != null ? [safeAlias.aliasVar] : [],
+                                    keySubstitution,
                                     canConsumeUnrollStep: () =>
                                         scopeUnrollSteps < MAX_SCOPE_UNROLL_STEPS &&
                                         iterUnrollSteps < MAX_WORKSPACE_UNROLL_STEPS,
                                     consumeUnrollStep: () => {
                                         scopeUnrollSteps += 1
                                         iterUnrollSteps += 1
-                                    },
-                                    withKeySubst: (keyItem, fn) => {
-                                        const iterMap = new Map<string, KeyLiteralItem>(activeKeySubst ?? [])
-                                        if (stmt.loopVar != null) {
-                                            iterMap.set(stmt.loopVar, keyItem)
-                                        }
-                                        if (safeAlias != null) {
-                                            iterMap.set(safeAlias.aliasVar, keyItem)
-                                        }
-                                        const prevKeySubst = activeKeySubst
-                                        activeKeySubst = iterMap
-                                        try {
-                                            return fn()
-                                        } finally {
-                                            activeKeySubst = prevKeySubst
-                                        }
                                     }
                                 },
                                 budgets: {

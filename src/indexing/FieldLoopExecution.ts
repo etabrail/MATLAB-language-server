@@ -66,13 +66,18 @@ export interface LoopExecutionResult<TEnv> {
     readonly throwEnvs: TEnv[]
 }
 
+export interface LoopKeySubstitution {
+    readonly keys: readonly KeyLiteralItem[]
+    readonly safeAliasVars: readonly string[]
+    /** Scoped substitution of loop key (and safe alias) for one unrolled iteration. */
+    readonly withKeySubst: <R>(keyItem: KeyLiteralItem, fn: () => R) => R
+}
+
 export interface LoopUnrollConfig {
     readonly facts: ForLoopIterationFacts
-    readonly substituteKeys: boolean
-    readonly safeAliasVars: readonly string[]
+    readonly keySubstitution: LoopKeySubstitution | null
     readonly canConsumeUnrollStep: () => boolean
     readonly consumeUnrollStep: () => void
-    readonly withKeySubst: <R>(keyItem: KeyLiteralItem, fn: () => R) => R
 }
 
 export interface LoopBudgetConfig {
@@ -175,7 +180,8 @@ function executeExactForLoop<TEnv> (params: ExactForLoopParams<TEnv>): ExactForL
         }
     }
 
-    const varsToDelete = [loopVar, ...unroll.safeAliasVars]
+    const keySubstitution = unroll.keySubstitution
+    const varsToDelete = [loopVar, ...(keySubstitution?.safeAliasVars ?? [])]
     let iterEnv = ops.cloneEnv(entryEnv)
     let iterConditional = incomingConditional
     const breakEnvs: TEnv[] = []
@@ -199,11 +205,11 @@ function executeExactForLoop<TEnv> (params: ExactForLoopParams<TEnv>): ExactForL
             }
         }
         unroll.consumeUnrollStep()
-        const keyItem = unroll.facts.staticKeys?.[kIdx]
+        const keyItem = keySubstitution?.keys[kIdx]
         const bodyStart = ops.cloneEnv(iterEnv)
         ops.deleteVars(bodyStart, varsToDelete)
-        const iterRes = unroll.substituteKeys && keyItem != null
-            ? unroll.withKeySubst(keyItem, () =>
+        const iterRes = keySubstitution != null && keyItem != null
+            ? keySubstitution.withKeySubst(keyItem, () =>
                 ops.execBody(statement.body, bodyStart, iterConditional, captureThrowPoints)
             )
             : ops.execBody(statement.body, bodyStart, iterConditional, captureThrowPoints)
