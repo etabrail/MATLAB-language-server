@@ -29,12 +29,12 @@ export type ForLoopHeaderOutcome<TValue> =
     | { readonly kind: 'maybe_scalar', readonly canThrow: boolean, readonly scalarValue: TValue }
     | { readonly kind: 'unknown', readonly canThrow: boolean, readonly unmodeledInput?: TValue }
 
-/** True when an expression is an empty numeric matrix literal such as `[]`. */
+/** True when an expression is an empty numeric matrix literal such as `[]`, `[ ]`, or `[;]`. */
 export function isEmptyNumericLiteralExpr (expr: FieldExpr): boolean {
     return expr.kind === 'composite' &&
+        expr.isProvenNonCellScalar &&
         expr.subExprs.length === 0 &&
-        expr.rawText.startsWith('[') &&
-        expr.rawText.endsWith(']')
+        /^\[[\s;]*\]$/.test(expr.rawText)
 }
 
 /** Derives static serial `for`-loop iteration facts once for both throw summaries and execution. */

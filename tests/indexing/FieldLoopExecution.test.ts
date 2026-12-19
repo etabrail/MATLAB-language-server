@@ -1,7 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import assert from 'assert'
-import { executeFieldLoop } from '../../src/indexing/FieldLoopExecution'
+import { executeFieldLoop, isEmptyNumericLiteralExpr } from '../../src/indexing/FieldLoopExecution'
 import { FieldStmt } from '../../src/indexing/FieldPathExtractor'
 
 const range = {
@@ -270,5 +270,23 @@ describe('FieldLoopExecution', () => {
         assert.strictEqual(diverging.result.canFallThrough, true)
         assert.deepStrictEqual([...diverging.result.env].sort(), ['body', 'entry'])
         assert.strictEqual(diverging.nonConverged, 1)
+    })
+
+    it('recognizes only proven empty numeric matrix literals in isEmptyNumericLiteralExpr', () => {
+        const makeComposite = (rawText: string, isProvenNonCellScalar = true, subExprs: Array<Extract<FieldStmt, { kind: 'expr' }>['expr']> = []) => ({
+            kind: 'composite' as const,
+            subExprs,
+            isProvenNonCellScalar,
+            range,
+            rawText
+        })
+        assert.strictEqual(isEmptyNumericLiteralExpr(makeComposite('[]')), true)
+        assert.strictEqual(isEmptyNumericLiteralExpr(makeComposite('[ ]')), true)
+        assert.strictEqual(isEmptyNumericLiteralExpr(makeComposite('[;]')), true)
+        assert.strictEqual(isEmptyNumericLiteralExpr(makeComposite('[ ; ]')), true)
+        assert.strictEqual(isEmptyNumericLiteralExpr(makeComposite('[,,]')), false)
+        assert.strictEqual(isEmptyNumericLiteralExpr(makeComposite('[]', false)), false)
+        assert.strictEqual(isEmptyNumericLiteralExpr(makeComposite('[1]', true, [{ kind: 'literal', scalarType: 'numeric_or_logical', range }])), false)
+        assert.strictEqual(isEmptyNumericLiteralExpr({ kind: 'literal', scalarType: 'string', stringValue: '', range }), false)
     })
 })

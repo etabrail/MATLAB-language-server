@@ -5441,6 +5441,111 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
         assert.strictEqual(unrelatedParamLoop.counts.unresolvedCandidateCount, 0)
         assert.strictEqual(unrelatedParamLoop.counts.fields.x.status, 'complete')
 
+        // Audit regressions: nested-mutated empty local, write wrapping absent branch, fieldnames/indexed/orderfields/wrapped unmodeled loop elements
+        const nestedSrc = [
+            'function v = consumer()',
+            's = struct(\'x\',7);',
+            'a = [];',
+            'mutate();',
+            'for item = a',
+            'v = item.x;',
+            'end',
+            'function mutate()',
+            'a = s;',
+            'end',
+            'end'
+        ].join('\n')
+        const nestedCodeInfo = makeCodeInfo({
+            globalScope: {
+                variableDefinitions: [],
+                variableReferences: [],
+                functionOrUnboundReferences: [],
+                globals: [],
+                functionScopes: [
+                    makeRawFunction('consumer', [0, 13, 0, 21], [0, 0, 10, 3], {
+                        outputArgs: ['v'],
+                        variableDefinitions: [
+                            { name: 's', range: [1, 0, 1, 1], components: [{ name: 's', range: [1, 0, 1, 1] }] },
+                            { name: 'a', range: [2, 0, 2, 1], components: [{ name: 'a', range: [2, 0, 2, 1] }] },
+                            { name: 'item', range: [4, 4, 4, 8], components: [{ name: 'item', range: [4, 4, 4, 8] }] },
+                            { name: 'v', range: [5, 0, 5, 1], components: [{ name: 'v', range: [5, 0, 5, 1] }] }
+                        ],
+                        nestedScopes: [
+                            makeRawFunction('mutate', [7, 9, 7, 15], [7, 0, 9, 3], {
+                                variableDefinitions: [
+                                    { name: 'a', range: [8, 0, 8, 1], components: [{ name: 'a', range: [8, 0, 8, 1] }] }
+                                ]
+                            })
+                        ]
+                    })
+                ]
+            }
+        })
+        const wsNested = makeWorkspace()
+        const uNested = wsNested.addFile('/repo/nestedConsumer.m', nestedSrc, '', nestedCodeInfo)
+        const nestedUsage = await wsNested.query(uNested, Position.create(5, 9))
+        assert.strictEqual(nestedUsage.unresolvedCandidateCount, 1)
+
+        const writeOverAbsentJoin = await runReachabilityCase({
+            consumer: [
+                'function v = consumer(f1, f2)',
+                's = struct(\'x\',7);',
+                'if f1',
+                'a = s;',
+                'else',
+                'a = 2;',
+                'end',
+                'if f2',
+                'a.y = 2;',
+                'else',
+                'a = [];',
+                'end',
+                'for item = a',
+                'v = item.x;',
+                'end',
+                'end'
+            ].join('\n'),
+            usageAt: [13, 9],
+            shapeAt: [1, 0]
+        })
+        assert.strictEqual(writeOverAbsentJoin.usage.unresolvedCandidateCount, 1)
+        assert.deepStrictEqual(siteTuples(writeOverAbsentJoin.usage.producers), [])
+
+        for (const [label, body, expectedFieldStatus] of [
+            ['fieldnames', 'fn = fieldnames(item);\n', 'complete'],
+            ['indexed', 'v = item(1).x;\n', 'partial'],
+            ['orderfields', 'o = orderfields(item);\nv = o.x;\n', 'partial']
+        ] as const) {
+            const res = await runReachabilityCase({
+                consumer: `function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nfor item = [s t]\n${body}end\nend`,
+                usageAt: [1, 12],
+                shapeAt: [1, 0]
+            })
+            assert.strictEqual(res.counts.unresolvedCandidateCount, 1, label)
+            assert.strictEqual(res.counts.fields.x.status, expectedFieldStatus, label)
+            assert.ok(res.counts.coverageCauses.some(cause => cause.kind === 'unresolved_candidates' && cause.affects.length === 1 && cause.affects[0] === 'consumed'), label)
+        }
+
+        const wrappedComposite = await runReachabilityCase({
+            consumer: [
+                'function v = consumer()',
+                's = struct(\'x\',7);',
+                't = struct(\'x\',8);',
+                'arr = wrap([s t]);',
+                'for item = arr',
+                'v = item.x;',
+                'end',
+                'end',
+                'function out = wrap(x)',
+                'out = x;',
+                'end'
+            ].join('\n'),
+            usageAt: [5, 9],
+            shapeAt: [1, 0]
+        })
+        assert.strictEqual(wrappedComposite.counts.unresolvedCandidateCount, 1)
+        assert.strictEqual(wrappedComposite.counts.fields.x.status, 'partial')
+
         // scalar-double, self, scalar-break, scalar-continue, scalar-copy, rebind, scalar-receiver, scalar-multi, literal-after
         const scalarDouble = await runReachabilityCase({
             consumer: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\nfor item = s\nv = item.x;\nend\nv = v + item.x;\nend',

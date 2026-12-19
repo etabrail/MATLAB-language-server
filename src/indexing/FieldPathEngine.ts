@@ -1990,6 +1990,10 @@ function resolveExactScalarStructValue (graph: VersionGraph, versions: VersionSe
     return versions
 }
 
+function canTrackEmptyNumericLocal (sc: ScopeFieldIR, varName: string): boolean {
+    return !sc.nestedMutatedVars.has(varName) && !sc.globalVars.has(varName) && !sc.persistentVars.has(varName)
+}
+
 function containsAbsentBranch (graph: VersionGraph, versions: VersionSet): boolean {
     const seen = new Set<VersionId>()
     const stack = Array.from(versions)
@@ -2004,6 +2008,10 @@ function containsAbsentBranch (graph: VersionGraph, versions: VersionSet): boole
         }
         if (node.kind === 'copy') {
             for (const parentId of node.from) {
+                stack.push(parentId)
+            }
+        } else if (node.kind === 'write') {
+            for (const parentId of node.prev) {
                 stack.push(parentId)
             }
         } else if (node.kind === 'branch_join') {
@@ -2025,6 +2033,7 @@ function collectNonAbsentScalarBranches (
     versions: VersionSet,
     visiting: Set<VersionId>,
     okIds: Set<VersionId>,
+    proven: Set<VersionId>,
     out: VersionSet[]
 ): boolean {
     if (versions.size === 0) {
@@ -2035,7 +2044,6 @@ function collectNonAbsentScalarBranches (
             out.push(vs)
         }
     }
-    const proven = new Set<VersionId>()
     for (const id of versions) {
         if (okIds.has(id)) {
             continue
@@ -2059,7 +2067,7 @@ function collectNonAbsentScalarBranches (
         switch (node.kind) {
             case 'copy':
                 visiting.add(id)
-                if (!collectNonAbsentScalarBranches(graph, node.from, visiting, okIds, out)) {
+                if (!collectNonAbsentScalarBranches(graph, node.from, visiting, okIds, proven, out)) {
                     visiting.delete(id)
                     return false
                 }
@@ -2072,7 +2080,7 @@ function collectNonAbsentScalarBranches (
                 }
                 visiting.add(id)
                 for (const branch of node.branches) {
-                    if (!collectNonAbsentScalarBranches(graph, branch, visiting, okIds, out)) {
+                    if (!collectNonAbsentScalarBranches(graph, branch, visiting, okIds, proven, out)) {
                         visiting.delete(id)
                         return false
                     }
@@ -2089,7 +2097,7 @@ function collectNonAbsentScalarBranches (
 
 function resolveScalarStructWithoutAbsent (graph: VersionGraph, versions: VersionSet): VersionSet | null {
     const branches: VersionSet[] = []
-    if (!collectNonAbsentScalarBranches(graph, versions, new Set(), new Set(), branches)) {
+    if (!collectNonAbsentScalarBranches(graph, versions, new Set(), new Set(), new Set(), branches)) {
         return null
     }
     if (branches.length === 1) {
@@ -2554,7 +2562,11 @@ class ScopeExecutionState {
                     targetEnv.clearLoopVar(loopVar)
                 },
                 bindEmptyLoopVar: (targetEnv, loopVar) => {
-                    targetEnv.bindEmptyLoopVar(loopVar)
+                    if (canTrackEmptyNumericLocal(this.sc, loopVar)) {
+                        targetEnv.bindEmptyLoopVar(loopVar)
+                    } else {
+                        targetEnv.clearLoopVar(loopVar)
+                    }
                 },
                 bindUnmodeledLoopVar: (targetEnv, loopVar, input) => {
                     targetEnv.bindUnmodeledLoopVar(loopVar, input)
@@ -3389,6 +3401,26 @@ async function buildWorkspaceFieldGraph (
                 return curEnv.getUnmodeledLoopInputs(rootVarName)
             }
 
+            const unmodeledLoopHeadersForBase = (baseExpr: FieldExpr, curEnv: FieldVarEnv): VersionSet | undefined => {
+                let cur: FieldExpr = baseExpr
+                while (cur.kind === 'indexed_access' || cur.kind === 'orderfields') {
+                    cur = cur.base
+                }
+                const rootName = cur.kind === 'var'
+                    ? cur.name
+                    : (cur.kind === 'call' && cur.calleeComponents.length === 1 ? cur.calleeComponents[0].name : undefined)
+                const headers = unmodeledLoopBase(curEnv, rootName)
+                return headers != null && headers.size > 0 ? headers : undefined
+            }
+
+            const unmodeledLoopInputsForValue = (expr: FieldExpr, curEnv: FieldVarEnv): VersionSet | undefined => {
+                let cur: FieldExpr = expr
+                while (cur.kind === 'orderfields') {
+                    cur = cur.base
+                }
+                return cur.kind === 'var' ? unmodeledLoopBase(curEnv, cur.name) : undefined
+            }
+
             const emitRead = (
                 baseVersions: VersionSet,
                 path: readonly string[],
@@ -3646,7 +3678,7 @@ async function buildWorkspaceFieldGraph (
                                 'helper_read',
                                 conditional,
                                 expr.range,
-                                expr.base.kind === 'var' ? unmodeledLoopBase(curEnv, expr.base.name) : undefined
+                                unmodeledLoopHeadersForBase(expr.base, curEnv)
                             )
                             return iterGraph.projectVersions(baseVs, [subst.key], sc.uri, expr.range)
                         }
@@ -3678,10 +3710,7 @@ async function buildWorkspaceFieldGraph (
                             reason
                         })
                         if (emitUnlinkedHere) {
-                            const unmodeledBase = expr.base.kind === 'var'
-                                ? unmodeledLoopBase(curEnv, expr.base.name)
-                                : undefined
-                            const fromUnmodeled = unmodeledBase != null && unmodeledBase.size > 0
+                            const unmodeledHeaders = unmodeledLoopHeadersForBase(expr.base, curEnv)
                             iterUnlinked.push({
                                 uri: sc.uri,
                                 range: expr.range,
@@ -3690,7 +3719,7 @@ async function buildWorkspaceFieldGraph (
                                 isDynamic: true,
                                 path: [],
                                 baseVersions: baseVs,
-                                unmodeledLoopHeaders: fromUnmodeled ? unmodeledBase : undefined,
+                                unmodeledLoopHeaders: unmodeledHeaders,
                                 reason
                             })
                         }
@@ -3750,6 +3779,7 @@ async function buildWorkspaceFieldGraph (
                             reason
                         })
                         if (emitUnlinkedHere && (hasDynamic || staticTrail.length > 0)) {
+                            const unmodeledHeaders = unmodeledLoopHeadersForBase(expr.base, curEnv)
                             iterUnlinked.push({
                                 uri: sc.uri,
                                 range: expr.range,
@@ -3758,6 +3788,7 @@ async function buildWorkspaceFieldGraph (
                                 isDynamic: hasDynamic,
                                 path: staticTrail,
                                 baseVersions: baseVs,
+                                unmodeledLoopHeaders: unmodeledHeaders,
                                 reason
                             })
                         }
@@ -3900,7 +3931,7 @@ async function buildWorkspaceFieldGraph (
                                     expr.rawText,
                                     conditional,
                                     expr.range,
-                                    expr.base.kind === 'var' ? unmodeledLoopBase(curEnv, expr.base.name) : undefined
+                                    unmodeledLoopHeadersForBase(expr.base, curEnv)
                                 )
                                 if (isEnforcedNode && scopeState.activeEnforcedVisits != null) {
                                     scopeState.activeEnforcedVisits.push(visit)
@@ -3931,7 +3962,7 @@ async function buildWorkspaceFieldGraph (
                                         expr.rawText,
                                         conditional,
                                         expr.range,
-                                        expr.base.kind === 'var' ? unmodeledLoopBase(curEnv, expr.base.name) : undefined
+                                        unmodeledLoopHeadersForBase(expr.base, curEnv)
                                     )
                                     if (isEnforcedNode && scopeState.activeEnforcedVisits != null) {
                                         scopeState.activeEnforcedVisits.push(visit)
@@ -3954,10 +3985,7 @@ async function buildWorkspaceFieldGraph (
                                     reason
                                 })
                                 if (emitUnlinkedHere) {
-                                    const unmodeledBase = expr.base.kind === 'var'
-                                        ? unmodeledLoopBase(curEnv, expr.base.name)
-                                        : undefined
-                                    const fromUnmodeled = unmodeledBase != null && unmodeledBase.size > 0
+                                    const unmodeledHeaders = unmodeledLoopHeadersForBase(expr.base, curEnv)
                                     iterUnlinked.push({
                                         uri: sc.uri,
                                         range: expr.range,
@@ -3966,7 +3994,7 @@ async function buildWorkspaceFieldGraph (
                                         isDynamic: true,
                                         path: [],
                                         baseVersions: baseVs,
-                                        unmodeledLoopHeaders: fromUnmodeled ? unmodeledBase : undefined,
+                                        unmodeledLoopHeaders: unmodeledHeaders,
                                         reason
                                     })
                                 }
@@ -3987,6 +4015,7 @@ async function buildWorkspaceFieldGraph (
                             reason
                         })
                         if (emitUnlinkedHere) {
+                            const unmodeledHeaders = unmodeledLoopHeadersForBase(expr.base, curEnv)
                             iterUnlinked.push({
                                 uri: sc.uri,
                                 range: expr.range,
@@ -3995,6 +4024,8 @@ async function buildWorkspaceFieldGraph (
                                 isDynamic: true,
                                 path: [],
                                 baseVersions: baseVs,
+                                kind: unmodeledHeaders != null ? 'fieldnames_introspection' : undefined,
+                                unmodeledLoopHeaders: unmodeledHeaders,
                                 reason
                             })
                         }
@@ -4328,7 +4359,7 @@ async function buildWorkspaceFieldGraph (
                                 viaSubst ? 'helper_read' : 'getfield_literal',
                                 conditional,
                                 expr.range,
-                                expr.base.kind === 'var' ? unmodeledLoopBase(curEnv, expr.base.name) : undefined
+                                unmodeledLoopHeadersForBase(expr.base, curEnv)
                             )
                             return iterGraph.projectVersions(baseVs, path, sc.uri, expr.range)
                         }
@@ -4354,10 +4385,7 @@ async function buildWorkspaceFieldGraph (
                             reason
                         })
                         if (emitUnlinkedHere) {
-                            const unmodeledBase = expr.base.kind === 'var'
-                                ? unmodeledLoopBase(curEnv, expr.base.name)
-                                : undefined
-                            const fromUnmodeled = unmodeledBase != null && unmodeledBase.size > 0
+                            const unmodeledHeaders = unmodeledLoopHeadersForBase(expr.base, curEnv)
                             iterUnlinked.push({
                                 uri: sc.uri,
                                 range: expr.range,
@@ -4367,7 +4395,7 @@ async function buildWorkspaceFieldGraph (
                                 path: [],
                                 baseVersions: baseVs,
                                 kind: 'dynamic_setfield_getfield',
-                                unmodeledLoopHeaders: fromUnmodeled ? unmodeledBase : undefined,
+                                unmodeledLoopHeaders: unmodeledHeaders,
                                 reason
                             })
                         }
@@ -5096,10 +5124,8 @@ async function buildWorkspaceFieldGraph (
                 }
                 if (expr.kind === 'var' && scopeState.activeKeySubst?.has(expr.name) !== true && !scopeState.activeLambdaParams.has(expr.name)) {
                     if (
-                        !curEnv.hasBinding(expr.name) &&
-                        !sc.localVarNames.has(expr.name) &&
-                        !sc.globalVars.has(expr.name) &&
-                        !sc.persistentVars.has(expr.name)
+                        !canTrackEmptyNumericLocal(sc, expr.name) ||
+                        (!curEnv.hasBinding(expr.name) && !sc.localVarNames.has(expr.name))
                     ) {
                         return undefined
                     }
@@ -5121,12 +5147,13 @@ async function buildWorkspaceFieldGraph (
                     case 'discard':
                         return
                     case 'var': {
+                        const trackedEmptyState = canTrackEmptyNumericLocal(sc, lhs.name) ? emptyState : undefined
                         if (
                             rhsVs.size === 0 ||
-                            emptyState === 'exact' ||
+                            trackedEmptyState === 'exact' ||
                             (unmodeledInputs != null && unmodeledInputs.size > 0)
                         ) {
-                            curEnv.assign(lhs.name, null, emptyState, unmodeledInputs)
+                            curEnv.assign(lhs.name, null, trackedEmptyState, unmodeledInputs)
                             if (shouldRecordStructCursor(lhs.range)) {
                                 iterCursors.push({
                                     range: lhs.range,
@@ -5149,7 +5176,7 @@ async function buildWorkspaceFieldGraph (
                             range: lhs.range
                         })
                         const nextSet = new Set([cpId])
-                        curEnv.assign(lhs.name, nextSet, emptyState)
+                        curEnv.assign(lhs.name, nextSet, trackedEmptyState)
                         if (shouldRecordStructCursor(lhs.range)) {
                             iterCursors.push({
                                 range: lhs.range,
@@ -5676,8 +5703,8 @@ async function buildWorkspaceFieldGraph (
                             const emptyState = stmt.lhs.kind === 'var'
                                 ? evalEmptyNumericKind(stmt.rhs, block.env)
                                 : undefined
-                            const unmodeledInputs = stmt.lhs.kind === 'var' && stmt.rhs.kind === 'var'
-                                ? unmodeledLoopBase(block.env, stmt.rhs.name)
+                            const unmodeledInputs = stmt.lhs.kind === 'var'
+                                ? unmodeledLoopInputsForValue(stmt.rhs, block.env)
                                 : undefined
                             const rhsVs = evalExpr(stmt.rhs, block.conditional, block.env)
                             applyAssignTarget(stmt.lhs, rhsVs, stmt.rawText, block.conditional, block.env, emptyState, unmodeledInputs)
@@ -8128,6 +8155,25 @@ export async function describeStructShape (
             } else if (node.kind === 'project') {
                 for (const parentId of node.base) {
                     backStack.push(parentId)
+                }
+            } else if (node.kind === 'write') {
+                for (const parentId of node.prev) {
+                    backStack.push(parentId)
+                }
+            } else if (node.kind === 'call_return') {
+                for (const bodyId of node.body) {
+                    backStack.push(bodyId)
+                }
+            } else if (node.kind === 'persistent') {
+                for (const initId of node.init) {
+                    backStack.push(initId)
+                }
+            } else if (node.kind === 'param') {
+                const incoming = graph.paramIncomingArgs.get(id)
+                if (incoming != null) {
+                    for (const argId of incoming) {
+                        backStack.push(argId)
+                    }
                 }
             }
         }
