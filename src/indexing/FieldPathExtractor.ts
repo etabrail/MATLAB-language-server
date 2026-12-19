@@ -3228,9 +3228,7 @@ export function collectWrittenVarsInStmts (stmts: readonly FieldStmt[], out: Set
             if (s.catchVar != null) {
                 out.add(s.catchVar)
             }
-            if (s.catchBody != null) {
-                collectWrittenVarsInStmts(s.catchBody, out)
-            }
+            collectWrittenVarsInStmts(s.catchBody, out)
         } else if (s.kind === 'struct_merge') {
             out.add(s.dstVar)
         }
@@ -3376,9 +3374,7 @@ function collectReferencedVarsInStmt (s: FieldStmt, out: Set<string>): void {
         collectReferencedVarsInStmts(s.body, out)
     } else if (s.kind === 'try_catch') {
         collectReferencedVarsInStmts(s.tryBody, out)
-        if (s.catchBody != null) {
-            collectReferencedVarsInStmts(s.catchBody, out)
-        }
+        collectReferencedVarsInStmts(s.catchBody, out)
     } else if (s.kind === 'struct_merge') {
         out.add(s.dstVar)
         collectReferencedVarsInExpr(s.srcExpr, NO_BOUND_PARAMS, out)
@@ -3684,9 +3680,7 @@ function collectDynamicKeyVarsInStmts (stmts: readonly FieldStmt[], out: Set<str
             collectDynamicKeyVarsInStmts(s.body, out, targets)
         } else if (s.kind === 'try_catch') {
             collectDynamicKeyVarsInStmts(s.tryBody, out, targets)
-            if (s.catchBody != null) {
-                collectDynamicKeyVarsInStmts(s.catchBody, out, targets)
-            }
+            collectDynamicKeyVarsInStmts(s.catchBody, out, targets)
         } else if (s.kind === 'struct_merge') {
             collectDynamicKeyVarsInExpr(s.srcExpr, out, targets)
         }
@@ -3718,9 +3712,7 @@ function collectVarMutationRootsInStmt (s: FieldStmt, out: Set<string>): void {
         collectVarMentionsInStmts(s.body, out)
     } else if (s.kind === 'try_catch') {
         collectVarMentionsInStmts(s.tryBody, out)
-        if (s.catchBody != null) {
-            collectVarMentionsInStmts(s.catchBody, out)
-        }
+        collectVarMentionsInStmts(s.catchBody, out)
     }
 }
 
@@ -4009,9 +4001,7 @@ function collectWholeReassignedVarsInStmts (stmts: readonly FieldStmt[], out: Se
             if (s.catchVar != null) {
                 out.add(s.catchVar)
             }
-            if (s.catchBody != null) {
-                collectWholeReassignedVarsInStmts(s.catchBody, out)
-            }
+            collectWholeReassignedVarsInStmts(s.catchBody, out)
         }
     }
 }
@@ -4337,13 +4327,9 @@ function detectKeyListParams (
                 } else if (s.kind === 'try_catch') {
                     const laterMentions = suffixMentionIndex.following(idx, followingMentions)
                     const tryFollow = new Set<string>(laterMentions)
-                    if (s.catchBody != null) {
-                        collectVarMentionsInStmts(s.catchBody, tryFollow)
-                    }
+                    collectVarMentionsInStmts(s.catchBody, tryFollow)
                     scanStmts(s.tryBody, tryFollow)
-                    if (s.catchBody != null) {
-                        scanStmts(s.catchBody, laterMentions)
-                    }
+                    scanStmts(s.catchBody, laterMentions)
                 }
             }
         }
