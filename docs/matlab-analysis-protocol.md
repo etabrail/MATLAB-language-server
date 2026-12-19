@@ -789,5 +789,21 @@ The gate requires every case in Serena's `test/solidlsp/matlab/paired_cases.txt`
 | 528-530 | Ordered helper switch analysis recognizes a throwing matching cell arm, so the caller read is unreachable (`state-switch-helper`). |
 | 531-533 | A rectangular cell column executes one serial iteration, retaining the initial producer at the body read in both usage directions and shape modes (`state-for-col`). |
 | 534-536 | A known empty cell skips its body and preserves complete original-shape evidence with no readers (`state-for-empty`). |
+| 537-539 | A scalar struct `for` loop replaces a prebound loop variable so the later read credits only the iterated struct (`flow-prebound`). |
+| 540-542 | A scalar struct `for` loop retains the iterated struct value for reads both inside the loop and after exit (`flow-scalar-double`). |
+| 543-545 | Self-iteration `for s = s` captures the header struct before rebinding the loop variable (`flow-self`). |
+| 546-548 | A scalar struct `for` loop interrupted by `break` retains the bound loop-variable value after exit (`flow-scalar-break`). |
+| 549-551 | Rebinding the loop variable inside a scalar struct `for` loop supplies the post-loop read without consuming the original shape (`flow-rebind`). |
+| 552-554 | An unknown-count serial `for` header clears any prior loop variable on the possible zero-visit exit, keeping usage partial and the prior shape unconsumed (`flow-unknown-input`). |
+| 555-557 | A helper looping over an inline scalar struct constructor proves one iteration and makes the caller read unreachable (`flow-inline-in-helper`). |
+| 558-560 | A helper looping over a local assigned a scalar struct constructor proves one iteration and makes the caller read unreachable (`flow-loop-in-helper`). |
+| 561-563 | A conditionally assigned local read inside `try` can throw, recovering the conditional handler reader and optional shape consumption (`flow-maybe-local`). |
+| 564-566 | Reading an explicitly cleared local inside `try` can throw, recovering the conditional handler reader and optional shape consumption (`flow-clear-local`). |
+| 567-569 | Assigning a number on one arm and a struct on the other still definitely assigns the local, keeping the handler unreachable (`flow-maybe-src`). |
+| 570-572 | Assigning a definitely assigned local before `error('stop')` passes only the post-assignment state to `catch` (`flow-direct`). |
+| 573-575 | A possibly throwing call before a local reassignment passes only the pre-call state to `catch`, excluding the normal exit (`flow-after-call`). |
+| 576-578 | A possibly throwing call before reassignment followed by `error('stop')` reaches `catch` with both producers and preserves `try_catch_ambiguous` (`flow-both`). |
+| 579-581 | Throwing inside a loop after a local reassignment passes only the reassigned state to the enclosing `catch` (`flow-loop-throw`). |
+| 582-584 | Rethrowing from an inner handler after a local reassignment passes only the reassigned state to the outer `catch` (`flow-nested`). |
 
 Release or roll back the two builds together.

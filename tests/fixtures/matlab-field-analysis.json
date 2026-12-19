@@ -345,6 +345,126 @@
       "visibility": "direct",
       "usagePosition": [1, 12],
       "shapePosition": [1, 0]
+    },
+    {
+      "id": "flow-prebound",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nitem = t;\nfor item = s\nv = 2;\nend\nv = item.x;\nend",
+      "visibility": "direct",
+      "usagePosition": [8, 9],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "flow-scalar-double",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nfor item = s\nv = item.x;\nend\nv = v + item.x;\nend",
+      "visibility": "direct",
+      "usagePosition": [7, 13],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "flow-self",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nfor s = s\nv = s.x;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [5, 6],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "flow-scalar-break",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nfor item = s\nbreak\nend\nv = item.x;\nend",
+      "visibility": "direct",
+      "usagePosition": [7, 9],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "flow-rebind",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nfor item = s\nitem = t;\nend\nv = item.x;\nend",
+      "visibility": "direct",
+      "usagePosition": [7, 9],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "flow-unknown-input",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nitem = t;\nfor item = flag\nv = 2;\nend\nv = item.x;\nend",
+      "visibility": "direct",
+      "usagePosition": [8, 9],
+      "shapePosition": [2, 0]
+    },
+    {
+      "id": "flow-inline-in-helper",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\ncheck();\nv = s.x;\nend",
+      "helper": {
+        "name": "check",
+        "source": "function check()\nfor item = struct('x',9)\nerror('stop');\nend\nend"
+      },
+      "visibility": "admitted",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "flow-loop-in-helper",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\ncheck();\nv = s.x;\nend",
+      "helper": {
+        "name": "check",
+        "source": "function check()\na = struct('x',9);\nfor item = a\nerror('stop');\nend\nend"
+      },
+      "visibility": "admitted",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "flow-maybe-local",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nif flag\na = 1;\nend\ntry\nv = a;\ncatch\nv = s.x;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "flow-clear-local",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\na = 5;\nclear a\ntry\nv = a;\ncatch\nv = s.x;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "flow-maybe-src",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nif flag\na = 1;\nelse\na = t;\nend\ntry\nv = a;\ncatch\nv = s.x;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "flow-direct",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\ntry\ns = t;\nerror('stop');\ncatch\nv = s.x;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [8, 6],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "flow-after-call",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\ntry\nassert(flag);\ns = t;\ncatch\nv = s.x;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [8, 6],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "flow-both",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\ntry\nassert(flag);\ns = t;\nerror('stop');\ncatch\nv = s.x;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [9, 6],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "flow-loop-throw",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\ntry\nfor k = 1:2\ns = t;\nerror('stop');\nend\ncatch\nv = s.x;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [10, 6],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "flow-nested",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\ntry\ntry\ns = t;\nerror('stop');\ncatch\nerror('outer');\nend\ncatch\nv = s.x;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [12, 6],
+      "shapePosition": [1, 0]
     }
   ]
 }

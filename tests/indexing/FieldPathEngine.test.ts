@@ -4270,6 +4270,7 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
         readonly shapeProducers?: ReadonlyArray<readonly [number, number, number]>
         readonly shapeReaders?: ReadonlyArray<readonly [number, number, number]>
         readonly unresolvedCategory?: 'existence_check'
+        readonly unresolvedKind?: 'try_catch_ambiguous'
         readonly additionalUsage?: {
             readonly at: readonly [number, number]
             readonly producers: ReadonlyArray<readonly [number, number, number]>
@@ -4449,7 +4450,118 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
                 at: [1, 12], producers: [[1, 12, 0]], readers: [[4, 6, 0]], checks: [], status: 'complete', unresolved: 0
             }
         },
-        { id: 'state-for-empty', producers: [[1, 12, 0]], readers: [], consumed: 'never' }
+        { id: 'state-for-empty', producers: [[1, 12, 0]], readers: [], consumed: 'never' },
+        {
+            id: 'flow-prebound',
+            producers: [[1, 12, 0]],
+            readers: [[8, 9, 0]],
+            consumed: 'required',
+            additionalUsage: {
+                at: [1, 12], producers: [[1, 12, 0]], readers: [[8, 9, 0]], checks: [], status: 'complete', unresolved: 0
+            }
+        },
+        {
+            id: 'flow-scalar-double',
+            producers: [[1, 12, 0]],
+            readers: [[5, 9, 0], [7, 13, 0]],
+            consumed: 'required',
+            additionalUsage: {
+                at: [1, 12], producers: [[1, 12, 0]], readers: [[5, 9, 0], [7, 13, 0]], checks: [], status: 'complete', unresolved: 0
+            }
+        },
+        {
+            id: 'flow-self',
+            producers: [[1, 12, 0]],
+            readers: [[5, 6, 0]],
+            consumed: 'required',
+            additionalUsage: {
+                at: [1, 12], producers: [[1, 12, 0]], readers: [[5, 6, 0]], checks: [], status: 'complete', unresolved: 0
+            }
+        },
+        {
+            id: 'flow-scalar-break',
+            producers: [[1, 12, 0]],
+            readers: [[7, 9, 0]],
+            consumed: 'required',
+            additionalUsage: {
+                at: [1, 12], producers: [[1, 12, 0]], readers: [[7, 9, 0]], checks: [], status: 'complete', unresolved: 0
+            }
+        },
+        {
+            id: 'flow-rebind',
+            producers: [[2, 12, 0]],
+            readers: [[7, 9, 0]],
+            consumed: 'never',
+            shapeProducers: [[1, 12, 0]],
+            shapeReaders: [],
+            additionalUsage: {
+                at: [1, 12], producers: [[1, 12, 0]], readers: [], checks: [], status: 'complete', unresolved: 0
+            }
+        },
+        {
+            id: 'flow-unknown-input',
+            producers: [],
+            readers: [[8, 9, 0]],
+            consumed: 'never',
+            status: 'partial',
+            unresolved: 1,
+            shapeStatus: 'complete',
+            shapeUnresolved: 0,
+            shapeProducers: [[2, 12, 0]],
+            shapeReaders: [],
+            additionalUsage: {
+                at: [2, 12], producers: [[2, 12, 0]], readers: [], checks: [], status: 'partial', unresolved: 1
+            }
+        },
+        { id: 'flow-inline-in-helper', producers: [[1, 12, 0]], readers: [], consumed: 'never' },
+        { id: 'flow-loop-in-helper', producers: [[1, 12, 0]], readers: [], consumed: 'never' },
+        { id: 'flow-maybe-local', producers: [[1, 12, 0]], readers: [[10, 6, 1]], consumed: 'optional' },
+        { id: 'flow-clear-local', producers: [[1, 12, 0]], readers: [[9, 6, 1]], consumed: 'optional' },
+        { id: 'flow-maybe-src', producers: [[1, 12, 0]], readers: [], consumed: 'never' },
+        {
+            id: 'flow-direct',
+            producers: [[2, 12, 0]],
+            readers: [[8, 6, 1]],
+            consumed: 'never',
+            shapeProducers: [[1, 12, 0]],
+            shapeReaders: []
+        },
+        {
+            id: 'flow-after-call',
+            producers: [[1, 12, 0]],
+            readers: [[8, 6, 1]],
+            consumed: 'optional',
+            shapeProducers: [[1, 12, 0]],
+            shapeReaders: [[8, 6, 1]]
+        },
+        {
+            id: 'flow-both',
+            producers: [[1, 12, 0], [2, 12, 0]],
+            readers: [[9, 6, 1]],
+            consumed: 'optional',
+            status: 'partial',
+            unresolved: 3,
+            shapeUnresolved: 1,
+            shapeProducers: [[1, 12, 0]],
+            shapeReaders: [[9, 6, 1]],
+            unresolvedKind: 'try_catch_ambiguous'
+        },
+        {
+            id: 'flow-loop-throw',
+            producers: [[2, 12, 0]],
+            readers: [[10, 6, 1]],
+            consumed: 'never',
+            shapeProducers: [[1, 12, 0]],
+            shapeReaders: []
+        },
+        {
+            id: 'flow-nested',
+            producers: [[2, 12, 0]],
+            readers: [[12, 6, 1]],
+            consumed: 'never',
+            shapeProducers: [[1, 12, 0]],
+            shapeReaders: []
+        }
     ]
 
     for (const c of reviewedFieldCases) {
@@ -4482,6 +4594,9 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
                 assert.deepStrictEqual(siteTuples(usage.existenceChecks), [])
                 if (c.unresolvedCategory != null) {
                     assert.ok(usage.unresolvedCandidates.some(candidate => candidate.category === c.unresolvedCategory))
+                }
+                if (c.unresolvedKind != null) {
+                    assert.ok(usage.unresolvedCandidates.some(candidate => candidate.kind === c.unresolvedKind))
                 }
                 if (c.readerFile === 'helper') {
                     assert.deepStrictEqual(usage.readers.map(reader => reader.uri), [toCanonicalFileUri('/repo/private/helper.m')])
@@ -4534,6 +4649,17 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
             }
 
             check(await execute())
+            if (fixture.helper != null) {
+                check(await runReachabilityCase({
+                    consumer: fixture.source,
+                    helper: fixture.helper.source,
+                    helperName: fixture.helper.name,
+                    usageAt: fixture.usagePosition,
+                    shapeAt: fixture.shapePosition,
+                    additionalUsageAt: c.additionalUsage?.at,
+                    reverseFileOrder: true
+                }))
+            }
             if (c.id === 'rewrite-one' || c.id === 'reverse-one' || c.id === 'rewrite-two') {
                 check(await execute(fixture.source.replace('\ndisp(k);', '')))
             } else if (c.id === 'read-empty') {

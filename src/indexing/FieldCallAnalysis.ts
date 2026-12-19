@@ -502,13 +502,14 @@ export class FieldCallAnalysis {
             return expr.args.some(arg => this.expressionMayThrow(sc, arg, assigned))
         }
         if (expr.kind === 'var') {
+            const varName = expr.name
             if (this.isUnboundVariableExpr(sc, expr)) {
                 return true
             }
             return assigned != null &&
-                !sc.globalVars.has(expr.name) &&
-                !sc.persistentVars.has(expr.name) &&
-                !assigned.has(expr.name)
+                !sc.globalVars.has(varName) &&
+                !sc.persistentVars.has(varName) &&
+                !assigned.has(varName)
         }
         if (expr.kind === 'short_circuit') {
             if (expr.evaluationContext === 'value' && expr.operator !== '&&' && expr.operator !== '||') {
