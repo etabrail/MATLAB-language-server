@@ -3736,26 +3736,32 @@ interface StructMergeMatchContext {
     readonly nestedMutatedVars: ReadonlySet<string>
 }
 
-/** Indexes each statement list by its last variable mention without copying suffixes. */
+/** Lazily indexes a statement list by its last variable mention without copying suffixes. */
 export class SuffixVarMentionIndex {
-    private readonly lastUseByName = new Map<string, number>()
+    private lastUseByName: Map<string, number> | null = null
 
-    constructor (stmts: readonly FieldStmt[]) {
-        for (let i = 0; i < stmts.length; i++) {
-            const mentions = new Set<string>()
-            collectVarMentionsInStmts([stmts[i]], mentions)
-            for (const name of mentions) {
-                this.lastUseByName.set(name, i)
-            }
-        }
-    }
+    constructor (private readonly stmts: readonly FieldStmt[]) {}
 
     hasAfter (statementIndex: number, name: string): boolean {
-        return (this.lastUseByName.get(name) ?? -1) > statementIndex
+        return (this.lastUses().get(name) ?? -1) > statementIndex
     }
 
     following (statementIndex: number, baseFollowing: ReadonlySet<string>): ReadonlySet<string> {
-        return new SuffixVarMentions(this.lastUseByName, statementIndex, baseFollowing)
+        return new SuffixVarMentions(this.lastUses(), statementIndex, baseFollowing)
+    }
+
+    private lastUses (): Map<string, number> {
+        if (this.lastUseByName == null) {
+            this.lastUseByName = new Map<string, number>()
+            for (let i = 0; i < this.stmts.length; i++) {
+                const mentions = new Set<string>()
+                collectVarMentionsInStmts([this.stmts[i]], mentions)
+                for (const name of mentions) {
+                    this.lastUseByName.set(name, i)
+                }
+            }
+        }
+        return this.lastUseByName
     }
 }
 
@@ -3813,14 +3819,6 @@ class SuffixVarMentions implements ReadonlySet<string> {
     }
 }
 
-function buildSuffixVarMentions (
-    stmts: readonly FieldStmt[],
-    baseFollowing: ReadonlySet<string>
-): ReadonlyArray<ReadonlySet<string>> {
-    const index = new SuffixVarMentionIndex(stmts)
-    return stmts.map((_, statementIndex) => index.following(statementIndex, baseFollowing))
-}
-
 function collectWholeReassignedVarsInStmts (stmts: readonly FieldStmt[], out: Set<string>): void {
     for (const s of stmts) {
         if (s.kind === 'assign') {
@@ -3866,7 +3864,7 @@ function collapseCanonicalStructMerges (
     followingMentions: ReadonlySet<string>,
     isLoopBody = false
 ): FieldStmt[] {
-    const suffixMentions = buildSuffixVarMentions(stmts, followingMentions)
+    const suffixMentionIndex = new SuffixVarMentionIndex(stmts)
     const prefixMentions = new Set<string>()
     const out: FieldStmt[] = []
     let i = 0
@@ -3944,7 +3942,7 @@ function collapseCanonicalStructMerges (
                     !ctx.persistentVars.has(matchedDst) &&
                     !ctx.nestedMutatedVars.has(matchedDst)
                 ) {
-                    const afterPair = suffixMentions[i + 1]
+                    const afterPair = suffixMentionIndex.following(i + 1, followingMentions)
                     const usedLaterOrEarlier =
                         afterPair.has(fn) ||
                         afterPair.has(idx) ||
@@ -3976,9 +3974,8 @@ function collapseCanonicalStructMerges (
             }
         }
 
-        const afterMentions = suffixMentions[i]
-
         if (s0.kind === 'branch') {
+            const afterMentions = suffixMentionIndex.following(i, followingMentions)
             out.push({
                 ...s0,
                 branches: s0.branches.map(br => ({
@@ -3987,7 +3984,7 @@ function collapseCanonicalStructMerges (
                 }))
             })
         } else if (s0.kind === 'loop') {
-            const loopFollow = new Set<string>(afterMentions)
+            const loopFollow = new Set<string>(suffixMentionIndex.following(i, followingMentions))
             if (s0.iterOrCondExpr != null) {
                 collectReferencedVarsInExpr(s0.iterOrCondExpr, new Set(), loopFollow)
             }
@@ -4001,6 +3998,7 @@ function collapseCanonicalStructMerges (
                 body: collapseCanonicalStructMerges(s0.body, ctx, loopFollow, true)
             })
         } else if (s0.kind === 'try_catch') {
+            const afterMentions = suffixMentionIndex.following(i, followingMentions)
             const tryFollow = new Set<string>(afterMentions)
             if (s0.catchBody != null) {
                 collectVarMentionsInStmts(s0.catchBody, tryFollow)
@@ -4088,13 +4086,12 @@ function detectKeyListParams (
         }
 
         const scanStmts = (list: readonly FieldStmt[], followingMentions: ReadonlySet<string>): void => {
-            const suffixMentions = buildSuffixVarMentions(list, followingMentions)
+            const suffixMentionIndex = new SuffixVarMentionIndex(list)
             for (let idx = 0; idx < list.length; idx++) {
                 if (invalidUse) {
                     return
                 }
                 const s = list[idx]
-                const laterMentions = suffixMentions[idx]
 
                 if (
                     s.kind === 'loop' &&
@@ -4132,7 +4129,7 @@ function detectKeyListParams (
                         globalVars: ctx.globalVars,
                         outputParams
                     })
-                    if (alias != null && laterMentions.has(alias.aliasVar)) {
+                    if (alias != null && (followingMentions.has(alias.aliasVar) || suffixMentionIndex.hasAfter(idx, alias.aliasVar))) {
                         alias = null
                     }
                     const bodyDynKeys = new Set<string>()
@@ -4168,6 +4165,7 @@ function detectKeyListParams (
                         invalidUse = true
                     }
                 } else if (s.kind === 'branch') {
+                    const laterMentions = suffixMentionIndex.following(idx, followingMentions)
                     if (s.switchExpr != null) {
                         checkExprNoParam(s.switchExpr)
                     }
@@ -4181,8 +4179,9 @@ function detectKeyListParams (
                     if (s.iterOrCondExpr != null) {
                         checkExprNoParam(s.iterOrCondExpr)
                     }
-                    scanStmts(s.body, laterMentions)
+                    scanStmts(s.body, suffixMentionIndex.following(idx, followingMentions))
                 } else if (s.kind === 'try_catch') {
+                    const laterMentions = suffixMentionIndex.following(idx, followingMentions)
                     const tryFollow = new Set<string>(laterMentions)
                     if (s.catchBody != null) {
                         collectVarMentionsInStmts(s.catchBody, tryFollow)
