@@ -49,6 +49,13 @@ describe('FieldLoopExecution', () => {
                     deleteVars: (env, vars) => {
                         for (const name of vars) env.delete(name)
                     },
+                    clearLoopVar: (env, loopVar) => {
+                        env.delete(loopVar)
+                    },
+                    bindLoopVar: (env, loopVar) => {
+                        env.add(loopVar)
+                    },
+                    evaluateForHeader: () => assert.fail('No control expression is present'),
                     evaluateControlExpr: () => assert.fail('No control expression is present'),
                     execBody: (_body, env) => {
                         env.add('k')
@@ -74,5 +81,83 @@ describe('FieldLoopExecution', () => {
 
         assert.deepStrictEqual([...execute(2)].sort(), ['k'])
         assert.deepStrictEqual([...execute(1)].sort(), ['k'])
+    })
+
+    it('clears prebound loop variable on known-empty and possible-zero serial exits without clearing after an exact prefix', () => {
+        const makeStatement = (): Extract<FieldStmt, { kind: 'loop' }> => ({
+            kind: 'loop',
+            loopKind: 'for',
+            loopVar: 'item',
+            iterOrCondExpr: { kind: 'var', name: 'xs', range },
+            body: [],
+            range
+        })
+
+        const runLoop = (
+            headerResult: { kind: 'known_empty', canThrow: boolean } | { kind: 'exact', count: number, canThrow: boolean, scalarValue?: string } | { kind: 'unknown', canThrow: boolean },
+            exactBudget: number
+        ): Set<string> => {
+            let unrollSteps = 0
+            return executeFieldLoop<Set<string>, string>({
+                statement: makeStatement(),
+                entryEnv: new Set(['item', 'before']),
+                incomingConditional: false,
+                captureThrowPoints: false,
+                unroll: {
+                    facts: { staticKeys: null, count: { kind: 'unknown' } },
+                    keySubstitution: null,
+                    canConsumeUnrollStep: () => unrollSteps < exactBudget,
+                    consumeUnrollStep: () => {
+                        unrollSteps += 1
+                    }
+                },
+                budgets: {
+                    canContinueLoopIter: () => true,
+                    consumeLoopIter: () => {},
+                    maxIterations: 4
+                },
+                ops: {
+                    cloneEnv: env => new Set(env),
+                    joinEnvs: envs => new Set(envs.flatMap(env => [...env])),
+                    deleteVars: (env, vars) => {
+                        for (const name of vars) env.delete(name)
+                    },
+                    clearLoopVar: (env, loopVar) => {
+                        env.delete(loopVar)
+                        env.add(`${loopVar}:empty`)
+                    },
+                    bindLoopVar: (env, loopVar, value) => {
+                        env.delete(loopVar)
+                        env.add(`${loopVar}:${value}`)
+                    },
+                    evaluateForHeader: () => headerResult,
+                    evaluateControlExpr: () => assert.fail('Serial for loop must not call evaluateControlExpr'),
+                    execBody: (_body, env) => ({
+                        env,
+                        canFallThrough: true,
+                        allPathsThrow: false,
+                        hasNormalReturn: false,
+                        returnEnvs: [],
+                        breakEnvs: [],
+                        continueEnvs: [],
+                        throwEnvs: []
+                    }),
+                    hasEnvChanged: () => ({ changed: false, hitDepthCap: false }),
+                    onUnrollBudgetExceeded: () => {},
+                    onNonConverged: () => {},
+                    withUnspecializedLoopVars: fn => fn()
+                }
+            }).env
+        }
+
+        // Known-empty and unknown-count serial loops clear the previous binding via the zero-visit exit.
+        assert.deepStrictEqual([...runLoop({ kind: 'known_empty', canThrow: false }, 4)].sort(), ['before', 'item:empty'])
+        assert.deepStrictEqual([...runLoop({ kind: 'unknown', canThrow: false }, 4)].sort(), ['before', 'item:empty'])
+        // Scalar binding applies on both exact execution and budget fallback.
+        assert.deepStrictEqual([...runLoop({ kind: 'exact', count: 1, canThrow: false, scalarValue: 's' }, 4)].sort(), ['before', 'item:s'])
+        assert.deepStrictEqual([...runLoop({ kind: 'exact', count: 1, canThrow: false, scalarValue: 's' }, 0)].sort(), ['before', 'item:s'])
+        // After an exact prefix runs, budget fallback must not introduce a zero-visit empty binding.
+        const afterPrefix = runLoop({ kind: 'exact', count: 2, canThrow: false }, 1)
+        assert.strictEqual(afterPrefix.has('item:empty'), false)
     })
 })

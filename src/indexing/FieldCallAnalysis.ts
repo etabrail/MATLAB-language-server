@@ -624,7 +624,7 @@ export class FieldCallAnalysis {
                 const bodyOutcome = this.analyzeBlockThrowOutcome(sc, stmt.body)
                 const certainEntry = stmt.loopKind === 'while'
                     ? !headerOutcome.canBeFalse
-                    : iterationCount?.kind === 'positive' || (iterationCount?.kind === 'exact' && iterationCount.value > 0)
+                    : iterationCount?.kind === 'exact' && iterationCount.value > 0
                 sawMayThrow ||= bodyOutcome.mayThrow
                 sawNormalReturn ||= bodyOutcome.hasNormalReturn
                 if (certainEntry && bodyOutcome.allPathsThrow && !bodyOutcome.hasNormalReturn && !bodyOutcome.hasBreak && !bodyOutcome.hasContinue) {

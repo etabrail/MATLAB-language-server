@@ -1650,6 +1650,31 @@ function cloneEnv (env: VarEnv): VarEnv {
     return new Map(env)
 }
 
+function resolveExactScalarStructValue (graph: VersionGraph, versions: VersionSet): VersionSet | null {
+    if (versions.size !== 1) {
+        return null
+    }
+    let current = versions
+    const seen = new Set<VersionId>()
+    while (current.size === 1) {
+        const [id] = current
+        if (seen.has(id) || (graph.nodeTaints.get(id)?.length ?? 0) > 0) {
+            return null
+        }
+        seen.add(id)
+        const node = graph.nodes.get(id)
+        if (node == null) {
+            return null
+        }
+        if (node.kind === 'copy') {
+            current = node.from
+            continue
+        }
+        return node.kind === 'struct_literal' && node.shape === 'scalar' ? versions : null
+    }
+    return null
+}
+
 function joinEnvs (envs: readonly VarEnv[], graph: VersionGraph): VarEnv {
     if (envs.length === 0) {
         return new Map()
@@ -4815,7 +4840,7 @@ async function buildWorkspaceFieldGraph (
                             }
 
                             const MAX_LOOP_ITERS = 4
-                            const loopRes = executeFieldLoop({
+                            const loopRes = executeFieldLoop<VarEnv, VersionSet>({
                                 statement: stmt,
                                 entryEnv: block.env,
                                 incomingConditional: block.conditional,
@@ -4845,6 +4870,40 @@ async function buildWorkspaceFieldGraph (
                                         for (const v of vars) {
                                             targetEnv.delete(v)
                                         }
+                                    },
+                                    clearLoopVar: (targetEnv, loopVar) => {
+                                        targetEnv.delete(loopVar)
+                                    },
+                                    bindLoopVar: (targetEnv, loopVar, value) => {
+                                        const cpId = iterGraph.addNode({
+                                            kind: 'copy',
+                                            id: iterGraph.allocId('copy'),
+                                            from: value,
+                                            uri: sc.uri,
+                                            range: stmt.range
+                                        })
+                                        targetEnv.set(loopVar, new Set([cpId]))
+                                    },
+                                    evaluateForHeader: (expr, conditional, targetEnv, facts) => {
+                                        let headerVs: VersionSet
+                                        try {
+                                            headerVs = evalExpr(expr, conditional, targetEnv)
+                                        } catch (error) {
+                                            if (error !== mandatoryThrow) {
+                                                throw error
+                                            }
+                                            return { kind: 'always_throws' }
+                                        }
+                                        if (facts.count.kind === 'exact') {
+                                            return facts.count.value === 0
+                                                ? { kind: 'known_empty', canThrow: false }
+                                                : { kind: 'exact', count: facts.count.value, canThrow: false }
+                                        }
+                                        const scalarValue = resolveExactScalarStructValue(iterGraph, headerVs)
+                                        if (scalarValue != null) {
+                                            return { kind: 'exact', count: 1, canThrow: false, scalarValue }
+                                        }
+                                        return { kind: 'unknown', canThrow: false }
                                     },
                                     evaluateControlExpr: (expr, conditional, targetEnv) =>
                                         evalLogicalExpr(expr, conditional, targetEnv),

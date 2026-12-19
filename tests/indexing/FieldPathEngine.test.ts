@@ -5018,4 +5018,186 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
         assert.deepStrictEqual(siteTuples(returningTryRes.usage.readers), [[3, 6, 0]])
         assert.strictEqual(returningTryRes.sampled.fields.x.consumed, 'required')
     })
+
+    it('binds scalar struct for-loop values once and discards prior bindings on zero-visit exits', async () => {
+        // prebound: loop visits s once, replacing prior item = t
+        const prebound = await runReachabilityCase({
+            consumer: [
+                'function v = consumer(flag)',
+                's = struct(\'x\',7);',
+                't = struct(\'x\',8);',
+                'v = 0;',
+                'item = t;',
+                'for item = s',
+                'v = 2;',
+                'end',
+                'v = item.x;',
+                'end'
+            ].join('\n'),
+            usageAt: [8, 9],
+            additionalUsageAt: [1, 12],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(prebound.usage.coverageCauses, [])
+        assert.deepStrictEqual(siteTuples(prebound.usage.producers), [[1, 12, 0]])
+        assert.deepStrictEqual(siteTuples(prebound.usage.readers), [[8, 9, 0]])
+        assert.deepStrictEqual(siteTuples(prebound.additionalUsage!.readers), [[8, 9, 0]])
+        assert.strictEqual(prebound.sampled.fields.x.consumed, 'required')
+        assert.strictEqual(prebound.counts.fields.x.consumed, 'required')
+        assert.strictEqual(shapeSiteCount(prebound.counts.fields.x, 'readers'), 1)
+
+        // unknown-input: prior item = t cannot supply reads or existence checks
+        for (const [tail, isCheck] of [
+            ['v = item.x;', false],
+            ['v = isfield(item,\'x\');', true]
+        ] as const) {
+            const unknownRes = await runReachabilityCase({
+                consumer: [
+                    'function v = consumer(flag)',
+                    's = struct(\'x\',7);',
+                    't = struct(\'x\',8);',
+                    'v = 0;',
+                    'item = t;',
+                    'for item = flag',
+                    'v = 2;',
+                    'end',
+                    tail,
+                    'end'
+                ].join('\n'),
+                usageAt: [8, isCheck ? 18 : 9],
+                shapeAt: [2, 0]
+            })
+            assert.strictEqual(unknownRes.usage.unresolvedCandidateCount, 1)
+            assert.deepStrictEqual(siteTuples(unknownRes.usage.producers), [])
+            assert.strictEqual(unknownRes.sampled.fields.x.consumed, 'never')
+            assert.strictEqual(unknownRes.counts.fields.x.consumed, 'never')
+            assert.strictEqual(shapeSiteCount(unknownRes.counts.fields.x, 'readers'), 0)
+            assert.strictEqual(shapeSiteCount(unknownRes.counts.fields.x, 'existenceChecks'), 0)
+        }
+
+        // maybe-empty: branch mixing struct and [] leaves loop variable cleared on skipped exit
+        const maybeEmpty = await runReachabilityCase({
+            consumer: [
+                'function v = consumer(flag)',
+                's = struct(\'x\',7);',
+                't = struct(\'x\',8);',
+                'v = 0;',
+                'item = t;',
+                'if flag',
+                'a = s;',
+                'else',
+                'a = [];',
+                'end',
+                'for item = a',
+                'v = 2;',
+                'end',
+                'v = isfield(item,\'x\');',
+                'end'
+            ].join('\n'),
+            usageAt: [13, 18],
+            shapeAt: [1, 0]
+        })
+        assert.strictEqual(maybeEmpty.usage.unresolvedCandidateCount, 1)
+        assert.deepStrictEqual(siteTuples(maybeEmpty.usage.producers), [])
+        assert.deepStrictEqual(siteTuples(maybeEmpty.usage.existenceChecks), [[13, 18, 0]])
+
+        // scalar-double, self, scalar-break, scalar-continue, scalar-copy, rebind, scalar-receiver, scalar-multi, literal-after
+        const scalarDouble = await runReachabilityCase({
+            consumer: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\nfor item = s\nv = item.x;\nend\nv = v + item.x;\nend',
+            usageAt: [7, 13],
+            additionalUsageAt: [1, 12],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(siteTuples(scalarDouble.usage.producers), [[1, 12, 0]])
+        assert.deepStrictEqual(siteTuples(scalarDouble.usage.readers), [[5, 9, 0], [7, 13, 0]])
+        assert.deepStrictEqual(siteTuples(scalarDouble.additionalUsage!.readers), [[5, 9, 0], [7, 13, 0]])
+        assert.strictEqual(shapeSiteCount(scalarDouble.counts.fields.x, 'readers'), 2)
+
+        const selfLoop = await runReachabilityCase({
+            consumer: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\nfor s = s\nv = s.x;\nend\nend',
+            usageAt: [5, 6],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(siteTuples(selfLoop.usage.producers), [[1, 12, 0]])
+        assert.deepStrictEqual(siteTuples(selfLoop.usage.readers), [[5, 6, 0]])
+        assert.strictEqual(selfLoop.sampled.fields.x.consumed, 'required')
+
+        for (const jump of ['break', 'continue'] as const) {
+            const jumpRes = await runReachabilityCase({
+                consumer: `function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nfor item = s\n${jump}\nend\nv = item.x;\nend`,
+                usageAt: [7, 9],
+                shapeAt: [1, 0]
+            })
+            assert.deepStrictEqual(jumpRes.usage.coverageCauses, [])
+            assert.deepStrictEqual(siteTuples(jumpRes.usage.producers), [[1, 12, 0]])
+            assert.deepStrictEqual(siteTuples(jumpRes.usage.readers), [[7, 9, 0]])
+        }
+
+        const copyRes = await runReachabilityCase({
+            consumer: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\na = s;\nfor item = a\nv = item.x;\nend\nend',
+            usageAt: [6, 9],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(siteTuples(copyRes.usage.producers), [[1, 12, 0]])
+        assert.deepStrictEqual(siteTuples(copyRes.usage.readers), [[6, 9, 0]])
+
+        const rebindRes = await runReachabilityCase({
+            consumer: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\nfor item = s\nitem = t;\nend\nv = item.x;\nend',
+            usageAt: [7, 9],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(siteTuples(rebindRes.usage.producers), [[2, 12, 0]])
+        assert.strictEqual(rebindRes.sampled.fields.x.consumed, 'never')
+
+        const receiverRes = await runReachabilityCase({
+            consumer: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\nfor item = s\nitem.x = 9;\nend\nv = s.x;\nend',
+            usageAt: [7, 6],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(siteTuples(receiverRes.usage.producers), [[1, 12, 0]])
+
+        const multiRes = await runReachabilityCase({
+            consumer: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\nfor item = struct(\'x\',{1,2})\nv = item.x;\nend\nend',
+            usageAt: [5, 9],
+            shapeAt: [1, 0]
+        })
+        assert.strictEqual(multiRes.usage.unresolvedCandidateCount, 1)
+        assert.deepStrictEqual(siteTuples(multiRes.usage.producers), [])
+
+        const literalAfter = await runReachabilityCase({
+            consumer: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\nfor item = struct(\'x\',9)\nv = 2;\nend\nv = item.x;\nend',
+            usageAt: [7, 9],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(literalAfter.usage.coverageCauses, [])
+        assert.deepStrictEqual(siteTuples(literalAfter.usage.producers), [[4, 19, 0]])
+
+        // Throwing header and header field read execute once.
+        const throwingHeader = await runReachabilityCase({
+            consumer: 'function v = consumer()\ns = struct(\'x\',7);\nfor item = struct(\'x\',fail())\nv = 1;\nend\nv = s.x;\nend',
+            usageAt: [1, 12],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(siteTuples(throwingHeader.usage.readers), [])
+        assert.strictEqual(throwingHeader.sampled.fields.x.consumed, 'never')
+
+        const headerRead = await runReachabilityCase({
+            consumer: 'function v = consumer()\ns = struct(\'x\',7);\nfor item = struct(\'x\',s.x)\nv = 1;\nend\nend',
+            usageAt: [1, 12],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(siteTuples(headerRead.usage.readers), [[2, 24, 0]])
+        assert.strictEqual(shapeSiteCount(headerRead.counts.fields.x, 'readers'), 1)
+
+        // Scalar struct loop after the 256-step scope unroll budget is exhausted still binds item once.
+        const budgetWs = makeWorkspace()
+        const budgetLines = ['function v = consumer()', 's = struct(\'x\',7);']
+        for (let i = 0; i < 2; i++) {
+            budgetLines.push('for k = 1:200', 'v = 1;', 'end')
+        }
+        budgetLines.push('for item = s', 'v = item.x;', 'end', 'end')
+        const budgetUri = budgetWs.addFile('/repo/consumer.m', budgetLines.join('\n'))
+        const budgetUsage = await budgetWs.query(budgetUri, Position.create(1, 12))
+        assert.deepStrictEqual(siteTuples(budgetUsage.readers), [[9, 9, 0]])
+    })
 })
