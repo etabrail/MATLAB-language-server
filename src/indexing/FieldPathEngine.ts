@@ -419,6 +419,31 @@ const HARMLESS_PURE_EXTERNAL_BUILTINS = new Set([
     'nargin', 'nargout', 'exist', 'class', 'isa', 'disp', 'tic', 'toc', 'randstream'
 ])
 
+const PRODUCER_PRESENCE_TAINT_KINDS: ReadonlySet<FieldPathUnresolvedKind> = new Set([
+    'dynamic_field_access',
+    'dynamic_rmfield',
+    'dynamic_setfield_getfield',
+    'non_scalar_indexing',
+    'eval_or_assignin_taint',
+    'mutated_persistent_storage',
+    'nested_shared_mutation'
+])
+
+const STRUCT_INTROSPECTION_TAINT_KINDS: ReadonlySet<FieldPathUnresolvedKind> = new Set([
+    'fieldnames_introspection',
+    'dynamic_field_access',
+    'dynamic_rmfield',
+    'dynamic_setfield_getfield'
+])
+
+const ESCAPE_TAINT_KINDS: ReadonlySet<FieldPathUnresolvedKind> = new Set([
+    'eval_or_assignin_taint',
+    'unresolved_call_edge',
+    'nested_shared_mutation',
+    'mutated_persistent_storage',
+    'non_scalar_indexing'
+])
+
 const MAX_FIXED_POINT_ITERS = 8
 const MAX_SHAPE_FIELDS = 500
 const MAX_SHAPE_VISITS = 20_000
@@ -459,6 +484,11 @@ function pathsOverlap (a: readonly string[], b: readonly string[]): boolean {
 
 function pathScopeOverlaps (scope: PathScope, path: readonly string[]): boolean {
     return scope.kind === 'all' || pathsOverlap(scope.path, path)
+}
+
+function taintAppliesToPath (taint: NodeTaint, scopeKey: string, path: readonly string[]): boolean {
+    return (taint.onlyForScopeKey == null || taint.onlyForScopeKey === scopeKey) &&
+        pathScopeOverlaps(taint.pathScope, path)
 }
 
 function unionSets<T> (...sets: Array<ReadonlySet<T>>): Set<T> {
@@ -832,15 +862,7 @@ class VersionGraph {
                 t.onlyForScopeKey == null &&
                 (t.role === 'producer' || t.role === 'all') &&
                 pathScopeOverlaps(t.pathScope, path) &&
-                (
-                    t.kind === 'dynamic_field_access' ||
-                    t.kind === 'dynamic_rmfield' ||
-                    t.kind === 'dynamic_setfield_getfield' ||
-                    t.kind === 'non_scalar_indexing' ||
-                    t.kind === 'eval_or_assignin_taint' ||
-                    t.kind === 'mutated_persistent_storage' ||
-                    t.kind === 'nested_shared_mutation'
-                )
+                PRODUCER_PRESENCE_TAINT_KINDS.has(t.kind)
             ) === true) {
                 this.pathPresenceMemo.set(memoKey, 'unknown')
                 nodeOutcomes.push('unknown')
@@ -1084,15 +1106,7 @@ class VersionGraph {
                 t.onlyForScopeKey == null &&
                 (t.role === 'producer' || t.role === 'all') &&
                 pathScopeOverlaps(t.pathScope, prefix) &&
-                (
-                    t.kind === 'dynamic_field_access' ||
-                    t.kind === 'dynamic_rmfield' ||
-                    t.kind === 'dynamic_setfield_getfield' ||
-                    t.kind === 'non_scalar_indexing' ||
-                    t.kind === 'eval_or_assignin_taint' ||
-                    t.kind === 'mutated_persistent_storage' ||
-                    t.kind === 'nested_shared_mutation'
-                )
+                PRODUCER_PRESENCE_TAINT_KINDS.has(t.kind)
             ) === true) {
                 nodeComplete = false
             }
@@ -5839,10 +5853,7 @@ export async function findFieldPathUsages (
 
         // Check taints attached to this node
         for (const t of graph.nodeTaints.get(nodeId) ?? []) {
-            if (t.onlyForScopeKey != null && t.onlyForScopeKey !== selected.scopeKey) {
-                continue
-            }
-            if (!pathScopeOverlaps(t.pathScope, path)) {
+            if (!taintAppliesToPath(t, selected.scopeKey, path)) {
                 continue
             }
             if (t.role === 'producer' || t.role === 'all') {
@@ -6155,12 +6166,14 @@ export async function findFieldPathUsages (
         return true
     }
 
+    const addConsumerCandidate = (entry: Omit<FieldPathUnresolvedCandidate, 'category'>): void => {
+        candidates.add({ ...entry, category: 'reader' })
+        candidates.add({ ...entry, category: 'existence_check' })
+    }
+
     const collectSliceNodeTaints = (nodeId: VersionId, path: readonly string[]): void => {
         for (const t of graph.nodeTaints.get(nodeId) ?? []) {
-            if (t.onlyForScopeKey != null && t.onlyForScopeKey !== selected.scopeKey) {
-                continue
-            }
-            if (!pathScopeOverlaps(t.pathScope, path)) {
+            if (!taintAppliesToPath(t, selected.scopeKey, path)) {
                 continue
             }
             // Forward slice taints NEVER retroactively downgrade producers!
@@ -6174,19 +6187,10 @@ export async function findFieldPathUsages (
                     reason: t.reason
                 })
             } else if (t.role === 'all') {
-                candidates.add({
+                addConsumerCandidate({
                     uri: t.uri,
                     range: t.range,
                     expression: t.expression,
-                    category: 'reader',
-                    kind: t.kind,
-                    reason: t.reason
-                })
-                candidates.add({
-                    uri: t.uri,
-                    range: t.range,
-                    expression: t.expression,
-                    category: 'existence_check',
                     kind: t.kind,
                     reason: t.reason
                 })
@@ -6202,22 +6206,12 @@ export async function findFieldPathUsages (
 
     const walkBackwardVersionPreserving = (nodeId: VersionId, path: readonly string[]): void => {
         if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || (backVpActive.get(nodeId) ?? 0) >= MAX_SAME_NODE_ACTIVE_STACK) {
-            const reason = 'Recursive or growing-prefix struct cycle encountered during version-preserving walk.'
-            candidates.add({
+            addConsumerCandidate({
                 uri: targetIR.uri,
                 range: selected.range,
                 expression: selected.rootVarName,
-                category: 'reader',
                 kind: 'recursive_cycle',
-                reason
-            })
-            candidates.add({
-                uri: targetIR.uri,
-                range: selected.range,
-                expression: selected.rootVarName,
-                category: 'existence_check',
-                kind: 'recursive_cycle',
-                reason
+                reason: 'Recursive or growing-prefix struct cycle encountered during version-preserving walk.'
             })
             return
         }
@@ -6267,19 +6261,10 @@ export async function findFieldPathUsages (
                 case 'dynamic_write':
                 case 'dynamic_kill':
                     if (pathScopeOverlaps(node.pathScope, path)) {
-                        candidates.add({
+                        addConsumerCandidate({
                             uri: node.uri,
                             range: node.range,
                             expression: node.keyExpr,
-                            category: 'reader',
-                            kind: node.kind === 'dynamic_write' ? node.kindTag : 'dynamic_rmfield',
-                            reason: node.reason
-                        })
-                        candidates.add({
-                            uri: node.uri,
-                            range: node.range,
-                            expression: node.keyExpr,
-                            category: 'existence_check',
                             kind: node.kind === 'dynamic_write' ? node.kindTag : 'dynamic_rmfield',
                             reason: node.reason
                         })
@@ -6369,19 +6354,10 @@ export async function findFieldPathUsages (
                                 walkBackwardVersionPreserving(s, path)
                             }
                         } else {
-                            candidates.add({
+                            addConsumerCandidate({
                                 uri: node.uri,
                                 range: node.range,
                                 expression: node.expression,
-                                category: 'reader',
-                                kind: 'fieldnames_introspection',
-                                reason: `Destination presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
-                            })
-                            candidates.add({
-                                uri: node.uri,
-                                range: node.range,
-                                expression: node.expression,
-                                category: 'existence_check',
                                 kind: 'fieldnames_introspection',
                                 reason: `Destination presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
                             })
@@ -6404,19 +6380,10 @@ export async function findFieldPathUsages (
                                 walkBackwardVersionPreserving(d, path)
                             }
                         } else {
-                            candidates.add({
+                            addConsumerCandidate({
                                 uri: node.uri,
                                 range: node.range,
                                 expression: node.expression,
-                                category: 'reader',
-                                kind: 'fieldnames_introspection',
-                                reason: `Source presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
-                            })
-                            candidates.add({
-                                uri: node.uri,
-                                range: node.range,
-                                expression: node.expression,
-                                category: 'existence_check',
                                 kind: 'fieldnames_introspection',
                                 reason: `Source presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
                             })
@@ -6445,22 +6412,12 @@ export async function findFieldPathUsages (
         canCrossSymbolicOutput = true
     ): void => {
         if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || (fwdVpActive.get(nodeId) ?? 0) >= MAX_SAME_NODE_ACTIVE_STACK) {
-            const reason = 'Recursive or growing-prefix struct cycle encountered during forward version-preserving walk.'
-            candidates.add({
+            addConsumerCandidate({
                 uri: targetIR.uri,
                 range: selected.range,
                 expression: selected.rootVarName,
-                category: 'reader',
                 kind: 'recursive_cycle',
-                reason
-            })
-            candidates.add({
-                uri: targetIR.uri,
-                range: selected.range,
-                expression: selected.rootVarName,
-                category: 'existence_check',
-                kind: 'recursive_cycle',
-                reason
+                reason: 'Recursive or growing-prefix struct cycle encountered during forward version-preserving walk.'
             })
             return
         }
@@ -6583,19 +6540,10 @@ export async function findFieldPathUsages (
                                 if (sP === 'never' || sP === 'conditional') {
                                     walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
                                 } else if (sP === 'unknown') {
-                                    candidates.add({
+                                    addConsumerCandidate({
                                         uri: child.uri,
                                         range: child.range,
                                         expression: child.expression,
-                                        category: 'reader',
-                                        kind: 'fieldnames_introspection',
-                                        reason: `Source presence of top-level key "${topKey}" in ${child.expression} is statically unknown.`
-                                    })
-                                    candidates.add({
-                                        uri: child.uri,
-                                        range: child.range,
-                                        expression: child.expression,
-                                        category: 'existence_check',
                                         kind: 'fieldnames_introspection',
                                         reason: `Source presence of top-level key "${topKey}" in ${child.expression} is statically unknown.`
                                     })
@@ -6615,19 +6563,10 @@ export async function findFieldPathUsages (
                                         walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
                                     }
                                 } else if (dP === 'unknown') {
-                                    candidates.add({
+                                    addConsumerCandidate({
                                         uri: child.uri,
                                         range: child.range,
                                         expression: child.expression,
-                                        category: 'reader',
-                                        kind: 'fieldnames_introspection',
-                                        reason: `Destination presence of top-level key "${topKey}" in ${child.expression} is statically unknown.`
-                                    })
-                                    candidates.add({
-                                        uri: child.uri,
-                                        range: child.range,
-                                        expression: child.expression,
-                                        category: 'existence_check',
                                         kind: 'fieldnames_introspection',
                                         reason: `Destination presence of top-level key "${topKey}" in ${child.expression} is statically unknown.`
                                     })
@@ -6641,19 +6580,10 @@ export async function findFieldPathUsages (
                     case 'dynamic_kill': {
                         const kindTag: FieldPathUnresolvedKind = child.kind === 'dynamic_write' ? child.kindTag : 'dynamic_rmfield'
                         if (child.kind === 'dynamic_write' && child.sourceVersions.has(nodeId)) {
-                            candidates.add({
+                            addConsumerCandidate({
                                 uri: child.uri,
                                 range: child.range,
                                 expression: child.keyExpr,
-                                category: 'reader',
-                                kind: kindTag,
-                                reason: child.reason
-                            })
-                            candidates.add({
-                                uri: child.uri,
-                                range: child.range,
-                                expression: child.keyExpr,
-                                category: 'existence_check',
                                 kind: kindTag,
                                 reason: child.reason
                             })
@@ -6661,19 +6591,10 @@ export async function findFieldPathUsages (
                         if (child.prev.has(nodeId)) {
                             // Treat overlapping dynamic mutation as a non-traversable taint boundary; propagate over strictly disjoint mutations!
                             if (pathScopeOverlaps(child.pathScope, path)) {
-                                candidates.add({
+                                addConsumerCandidate({
                                     uri: child.uri,
                                     range: child.range,
                                     expression: child.keyExpr,
-                                    category: 'reader',
-                                    kind: kindTag,
-                                    reason: child.reason
-                                })
-                                candidates.add({
-                                    uri: child.uri,
-                                    range: child.range,
-                                    expression: child.keyExpr,
-                                    category: 'existence_check',
                                     kind: kindTag,
                                     reason: child.reason
                                 })
@@ -6701,19 +6622,10 @@ export async function findFieldPathUsages (
                             const kindTag: FieldPathUnresolvedKind = child.originClass === 'aggregate_element'
                                 ? 'non_scalar_indexing'
                                 : 'unresolved_call_edge'
-                            candidates.add({
+                            addConsumerCandidate({
                                 uri: child.uri,
                                 range: child.range,
                                 expression: child.originClass,
-                                category: 'reader',
-                                kind: kindTag,
-                                reason: child.reason
-                            })
-                            candidates.add({
-                                uri: child.uri,
-                                range: child.range,
-                                expression: child.originClass,
-                                category: 'existence_check',
                                 kind: kindTag,
                                 reason: child.reason
                             })
@@ -7086,13 +6998,7 @@ function hasStructSpecificNodeTaint (graph: VersionGraph, vs: VersionSet, scopeK
             if (t.onlyForScopeKey != null && scopeKey != null && t.onlyForScopeKey !== scopeKey) {
                 continue
             }
-            if (
-                t.kind === 'fieldnames_introspection' ||
-                t.kind === 'dynamic_field_access' ||
-                t.kind === 'dynamic_rmfield' ||
-                t.kind === 'dynamic_setfield_getfield' ||
-                t.kind === 'recursive_cycle'
-            ) {
+            if (STRUCT_INTROSPECTION_TAINT_KINDS.has(t.kind) || t.kind === 'recursive_cycle') {
                 return true
             }
         }
@@ -7632,30 +7538,16 @@ export async function describeStructShape (
 
         // Check taints attached to st.nodeId
         for (const t of graph.nodeTaints.get(st.nodeId) ?? []) {
-            if (t.onlyForScopeKey != null && t.onlyForScopeKey !== selected.scopeKey) {
-                continue
-            }
-            if (!pathScopeOverlaps(t.pathScope, st.currentPath)) {
+            if (!taintAppliesToPath(t, selected.scopeKey, st.currentPath)) {
                 continue
             }
             if (t.role !== 'reader' && t.role !== 'existence_check' && t.role !== 'all') {
                 continue
             }
-            if (
-                t.kind === 'fieldnames_introspection' ||
-                t.kind === 'dynamic_field_access' ||
-                t.kind === 'dynamic_rmfield' ||
-                t.kind === 'dynamic_setfield_getfield'
-            ) {
+            if (STRUCT_INTROSPECTION_TAINT_KINDS.has(t.kind)) {
                 sawStructTaintInForward = true
             }
-            if (
-                t.kind === 'eval_or_assignin_taint' ||
-                t.kind === 'unresolved_call_edge' ||
-                t.kind === 'nested_shared_mutation' ||
-                t.kind === 'mutated_persistent_storage' ||
-                t.kind === 'non_scalar_indexing'
-            ) {
+            if (ESCAPE_TAINT_KINDS.has(t.kind)) {
                 consumedHasEscapeTaint = true
             }
             let relScope: readonly string[] | undefined = st.consumerRelPrefix.length > 0 ? st.consumerRelPrefix : undefined
@@ -8902,22 +8794,13 @@ export async function describeStructShape (
 
             // Apply node-level producer taints overlapping prefixPath
             for (const t of graph.nodeTaints.get(nodeId) ?? []) {
-                if (t.onlyForScopeKey != null && t.onlyForScopeKey !== selected.scopeKey) {
-                    continue
-                }
-                if (!pathScopeOverlaps(t.pathScope, prefixPath)) {
+                if (!taintAppliesToPath(t, selected.scopeKey, prefixPath)) {
                     continue
                 }
                 if (t.role !== 'producer' && t.role !== 'all') {
                     continue
                 }
-                if (
-                    t.kind === 'eval_or_assignin_taint' ||
-                    t.kind === 'unresolved_call_edge' ||
-                    t.kind === 'nested_shared_mutation' ||
-                    t.kind === 'mutated_persistent_storage' ||
-                    t.kind === 'non_scalar_indexing'
-                ) {
+                if (ESCAPE_TAINT_KINDS.has(t.kind)) {
                     backwardHasEscapeTaint = true
                 }
                 resTree.unresolved.add({
