@@ -19,7 +19,7 @@ import type { ExpectedAbsentRenamePath } from './MatlabRenameValidator'
 import { isWorkspaceAnalysisSnapshotUnchanged } from '../indexing/WorkspaceAnalysisSnapshot'
 import { WorkspaceIndexState, WorkspaceIndexTimeoutError } from '../indexing/WorkspaceIndexer'
 import ClientCapabilitiesManager from '../lifecycle/ClientCapabilitiesManager'
-import ConfigurationManager from '../lifecycle/ConfigurationManager'
+import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs } from '../lifecycle/ConfigurationManager'
 import { PlanMutationParams } from '../providers/navigation/MatlabNavigationProtocol'
 import { RecordedReferenceOccurrence } from '../indexing/ReferenceOccurrences'
 import { canonicalFileKey } from '../utils/CanonicalUriUtils'
@@ -132,7 +132,8 @@ export async function analyzeMutation (
     if (selection != null && !deps.matlabLifecycleManager.isMatlabConnected()) {
         return refuse('unsupported', 'matlab_unavailable', 'MATLAB connection is required for mutation planning.')
     }
-    if (!(await ConfigurationManager.getConfiguration()).indexWorkspace) {
+    const config = await ConfigurationManager.getConfiguration()
+    if (!config.indexWorkspace) {
         return refuse('unsupported', 'indexing_disabled', 'MATLAB.indexWorkspace must be enabled for mutation planning.')
     }
     if (selection != null && (!ClientCapabilitiesManager.hasWorkspaceEditDocumentChanges() ||
@@ -151,7 +152,9 @@ export async function analyzeMutation (
     selection?.guard.throwIfCancelled()
     let workspace: WorkspaceIndexState
     try {
-        workspace = await workspaceIndexer.ensureWorkspaceIndexed(deps.workspaceIndexTimeoutMs ?? 60_000)
+        workspace = await workspaceIndexer.ensureWorkspaceIndexed(
+            resolveWorkspaceIndexTimeoutMs(deps.workspaceIndexTimeoutMs, config.workspaceIndexTimeoutMs)
+        )
     } catch (error) {
         return refuse('partial', error instanceof WorkspaceIndexTimeoutError ? 'indexing_timeout' : 'indexing_failed',
             `Workspace indexing failed: ${error instanceof Error ? error.message : String(error)}`)

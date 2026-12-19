@@ -89,6 +89,7 @@ export default class WorkspaceIndexer {
     private epoch = 0
     private mutationEpoch = 0
     private needsReindex = true
+    private needsFullReparse = false
     private activeIndexPromise: Promise<WorkspaceIndexState> | null = null
     private activeBarrierToken: BarrierCancellationToken | null = null
     private cachedWorkspaceFolderUris: string[] = []
@@ -514,6 +515,7 @@ export default class WorkspaceIndexer {
         this.epoch++
         this.mutationEpoch++
         this.needsReindex = true
+        this.needsFullReparse = true
         this.lastMutationError = undefined
         this.discoveryErrors = []
         this.classFolderErrorsByKey.clear()
@@ -1305,7 +1307,8 @@ export default class WorkspaceIndexer {
 
                 const result = await this.indexer.indexFolders(folderUris, {
                     ignoreMatcher,
-                    isRunActive: () => !barrierToken.cancelled && this.epoch === runEpoch
+                    isRunActive: () => !barrierToken.cancelled && this.epoch === runEpoch,
+                    reuseUnchangedClosedFiles: !this.needsFullReparse
                 })
 
                 if (barrierToken.cancelled) {
@@ -1359,6 +1362,7 @@ export default class WorkspaceIndexer {
                     this.currentError = result.fatalError
                     this.needsReindex = true
                 } else {
+                    this.needsFullReparse = false
                     // Clear stale standalone errors for @Class folders covered by this fresh workspace pass
                     for (const [fKey, fErr] of Array.from(this.classFolderErrorsByKey.entries())) {
                         if (folderUris.some(root => isPathWithinFolder(fErr.folderUri, root))) {

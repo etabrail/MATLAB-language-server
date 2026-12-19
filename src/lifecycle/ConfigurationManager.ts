@@ -40,11 +40,14 @@ export interface Settings {
     ignoredPathsBaseUri?: string
     telemetry: boolean
     maxFileSizeForAnalysis: number
+    workspaceIndexTimeoutMs?: number
     signIn: boolean
     prewarmGraphics: boolean
     defaultEditor: boolean
     [otherKey: string]: unknown // Other settings not explicitly used by the language server
 }
+
+export const DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS = 180_000
 
 const DEFAULT_SETTINGS: Settings = {
     installPath: '',
@@ -54,9 +57,24 @@ const DEFAULT_SETTINGS: Settings = {
     ignoredPathsBaseUri: undefined,
     telemetry: true,
     maxFileSizeForAnalysis: 0,
+    workspaceIndexTimeoutMs: DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS,
     signIn: false,
     prewarmGraphics: true,
     defaultEditor: true
+}
+
+function normalizeWorkspaceIndexTimeoutMs (value: unknown): number {
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 1) {
+        return Math.floor(value)
+    }
+    return DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS
+}
+
+export function resolveWorkspaceIndexTimeoutMs (override?: number, configured?: number): number {
+    if (override != null && Number.isFinite(override) && override >= 1) {
+        return Math.floor(override)
+    }
+    return normalizeWorkspaceIndexTimeoutMs(configured)
 }
 
 function normalizeIgnoredPaths (value: unknown): string[] {
@@ -115,6 +133,7 @@ export class ConfigurationManager {
             ignoredPathsBaseUri: DEFAULT_SETTINGS.ignoredPathsBaseUri,
             telemetry: DEFAULT_SETTINGS.telemetry,
             maxFileSizeForAnalysis: DEFAULT_SETTINGS.maxFileSizeForAnalysis,
+            workspaceIndexTimeoutMs: DEFAULT_SETTINGS.workspaceIndexTimeoutMs,
             signIn: DEFAULT_SETTINGS.signIn,
             prewarmGraphics: DEFAULT_SETTINGS.prewarmGraphics,
             defaultEditor: DEFAULT_SETTINGS.defaultEditor
@@ -198,6 +217,7 @@ export class ConfigurationManager {
         // Explicitly reset collection/optional fields so removed entries are not retained by Object.assign
         this.settings.ignoredPaths = normalizeIgnoredPaths(config.ignoredPaths)
         this.settings.ignoredPathsBaseUri = normalizeOptionalString(config.ignoredPathsBaseUri)
+        this.settings.workspaceIndexTimeoutMs = normalizeWorkspaceIndexTimeoutMs(config.workspaceIndexTimeoutMs)
     }
 
     /**

@@ -21,7 +21,7 @@ import Indexer, { computeRawByteSha256 } from '../indexing/Indexer'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
 import PathResolver from '../providers/navigation/PathResolver'
 import { ExternalClassMetadataProvider } from '../indexing/ClassHierarchyIndex'
-import ConfigurationManager from '../lifecycle/ConfigurationManager'
+import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs } from '../lifecycle/ConfigurationManager'
 import { isWorkspaceAnalysisSnapshotUnchanged, WorkspaceAnalysisSnapshot } from '../indexing/WorkspaceAnalysisSnapshot'
 import { ConsistencyInvalidatedError } from '../indexing/MatlabNavigationSession'
 import WorkspaceIgnoreMatcher from '../utils/WorkspaceIgnoreMatcher'
@@ -190,7 +190,6 @@ export type PrepareMutationPlanInput = {
 
 const MAX_STORED_PLANS = 64
 const PLAN_TTL_MS = 5 * 60 * 1000 // 5 minutes
-const DEFAULT_SYNC_TIMEOUT_MS = 60_000
 
 /**
  * Produces a deterministic canonical JSON representation (recursively sorting object
@@ -1090,7 +1089,8 @@ export default class MutationPlanManager {
             this.deps.externalMetadataProvider?.invalidateCache?.()
 
             // 4. Await workspace indexing barrier convergence.
-            const timeoutMs = this.deps.workspaceIndexTimeoutMs ?? DEFAULT_SYNC_TIMEOUT_MS
+            const syncConfig = await ConfigurationManager.getConfiguration()
+            const timeoutMs = resolveWorkspaceIndexTimeoutMs(this.deps.workspaceIndexTimeoutMs, syncConfig.workspaceIndexTimeoutMs)
             const wsState = await this.deps.workspaceIndexer.ensureWorkspaceIndexed(timeoutMs)
 
             if (wsState.state !== 'complete') {

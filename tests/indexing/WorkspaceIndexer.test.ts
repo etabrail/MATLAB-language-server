@@ -11,7 +11,12 @@ import { URI } from 'vscode-uri'
 
 import ClientConnection from '../../src/ClientConnection'
 import ClientCapabilitiesManager from '../../src/lifecycle/ClientCapabilitiesManager'
-import ConfigurationManager, { ConnectionTiming, Settings } from '../../src/lifecycle/ConfigurationManager'
+import ConfigurationManager, {
+    ConnectionTiming,
+    DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS,
+    resolveWorkspaceIndexTimeoutMs,
+    Settings
+} from '../../src/lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import Indexer, { computeRawByteSha256 } from '../../src/indexing/Indexer'
@@ -1639,5 +1644,82 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
         assert.strictEqual(failedState.state, 'failed')
         assert.strictEqual(closeResB.status, 'ok')
         assert.strictEqual(fileInfoIndex.hasCodeInfo(helperUri), true, 'Close-triggered standalone sibling task must complete even when barrier exits failed via lastMutationError')
+    })
+
+    it('normalizes configurable workspaceIndexTimeoutMs with explicit override precedence', async () => {
+        const mockConnection: any = {
+            client: { register: sinon.stub().resolves() },
+            onDidChangeConfiguration: sinon.stub(),
+            workspace: { getConfiguration: sinon.stub() }
+        }
+        ClientConnection._setConnection(mockConnection)
+        ClientCapabilitiesManager.initialize({ workspace: { configuration: true } })
+
+        const { ConfigurationManager: ConfigClass } = await import('../../src/lifecycle/ConfigurationManager')
+        const cfg = new ConfigClass()
+        cfg.setup()
+
+        assert.strictEqual(DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS, 180_000)
+        assert.strictEqual(resolveWorkspaceIndexTimeoutMs(500, 90_000), 500)
+        assert.strictEqual(resolveWorkspaceIndexTimeoutMs(undefined, 90_000.9), 90_000)
+        assert.strictEqual(resolveWorkspaceIndexTimeoutMs(0, 90_000), 90_000)
+        assert.strictEqual(resolveWorkspaceIndexTimeoutMs(undefined, -1), DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS)
+        assert.strictEqual(resolveWorkspaceIndexTimeoutMs(undefined, Number.NaN), DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS)
+
+        mockConnection.workspace.getConfiguration.resolves({ workspaceIndexTimeoutMs: 240_000.7 })
+        const loaded = await cfg.getConfiguration()
+        assert.strictEqual(loaded.workspaceIndexTimeoutMs, 240_000)
+
+        mockConnection.workspace.getConfiguration.resolves({ workspaceIndexTimeoutMs: 0 })
+        const handler = mockConnection.onDidChangeConfiguration.firstCall.args[0]
+        await handler({ settings: {} })
+        const reset = await cfg.getConfiguration()
+        assert.strictEqual(reset.workspaceIndexTimeoutMs, DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS)
+    })
+
+    it('reuses unchanged closed files during indexFiles and reparses on content or limit changes', async () => {
+        const root = await createTempWorkspace()
+        const filePath = path.join(root, 'stable.m')
+        const initialSource = 'function stable()\nend\n'
+        const updatedSource = 'function stable()\nx = 1;\nend\n'
+        await fs.writeFile(filePath, initialSource, 'utf8')
+        const fileUri = URI.file(filePath).toString()
+        const file = { fsPath: filePath, canonicalKey: canonicalFileKey(filePath), uri: fileUri }
+
+        const parsedBatches: string[][] = []
+        mockMvm.feval.callsFake(async (_fn: string, _nargout: number, args: any[]) => {
+            const filePaths: string[] = args[0].mwdata
+            parsedBatches.push([...filePaths])
+            const results = await Promise.all(filePaths.map(async fp => {
+                const raw = await fs.readFile(fp, 'utf8')
+                return {
+                    filePath: fp,
+                    status: 'ok',
+                    codeData: createRawCodeInfo(path.basename(fp, '.m')),
+                    normalizedSource: raw,
+                    rawByteSha256: computeRawByteSha256(raw)
+                }
+            }))
+            return { result: [makeMdaCell(results)] }
+        })
+
+        const first = await indexer.indexFiles([file])
+        assert.strictEqual(first.status, 'complete')
+        assert.strictEqual(parsedBatches.length, 1)
+
+        const second = await indexer.indexFiles([file])
+        assert.strictEqual(second.status, 'complete')
+        assert.deepStrictEqual(second.indexedFiles, [fileUri])
+        assert.strictEqual(parsedBatches.length, 1, 'Unchanged closed file with matching SHA-256 should not be reparsed')
+
+        await fs.writeFile(filePath, updatedSource, 'utf8')
+        const third = await indexer.indexFiles([file])
+        assert.strictEqual(third.status, 'complete')
+        assert.strictEqual(parsedBatches.length, 2, 'Modified disk bytes must trigger a reparse')
+
+        currentSettings.maxFileSizeForAnalysis = 10
+        const fourth = await indexer.indexFiles([file])
+        assert.strictEqual(fourth.status, 'complete')
+        assert.strictEqual(parsedBatches.length, 3, 'Lowered maxFileSizeForAnalysis must bypass reuse and re-evaluate')
     })
 })

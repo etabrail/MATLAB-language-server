@@ -23,7 +23,7 @@ import {
     makeUnsupportedResult,
     UnsupportedFieldAnalysis
 } from '../../indexing/FieldPathEngine'
-import ConfigurationManager from '../../lifecycle/ConfigurationManager'
+import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs } from '../../lifecycle/ConfigurationManager'
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
@@ -59,8 +59,6 @@ export interface FieldPathProviderDependencies {
     readonly externalMetadataProvider?: ExternalClassMetadataProvider
     readonly workspaceIndexTimeoutMs?: number
 }
-
-const DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS = 60_000
 
 class FieldPathProvider {
     constructor (private readonly deps: FieldPathProviderDependencies) {}
@@ -117,7 +115,7 @@ class FieldPathProvider {
 
             const { canonicalUri } = await guard.prepare()
             const targetKey = canonicalFileKey(canonicalUri)
-            const timeoutMs = this.deps.workspaceIndexTimeoutMs ?? DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS
+            const timeoutMs = resolveWorkspaceIndexTimeoutMs(this.deps.workspaceIndexTimeoutMs, config.workspaceIndexTimeoutMs)
             const workspaceIndexer = this.deps.workspaceIndexer
             const pathSynchronizer = this.deps.pathSynchronizer
 

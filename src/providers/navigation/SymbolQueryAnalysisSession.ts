@@ -28,7 +28,7 @@ import {
     isWorkspaceAnalysisSnapshotUnchanged,
     WorkspaceAnalysisSnapshotDependencies
 } from '../../indexing/WorkspaceAnalysisSnapshot'
-import ConfigurationManager, { Settings } from '../../lifecycle/ConfigurationManager'
+import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs, Settings } from '../../lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import {
@@ -100,7 +100,6 @@ function keyToPathCandidate (canonicalKey: string, fileInfoIndex: FileInfoIndex)
  */
 export default class SymbolQueryAnalysisSession {
     private static readonly MAX_ATTEMPTS = 2
-    private static readonly DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS = 60_000
 
     constructor (
         private readonly services: SymbolQueryAnalysisServices,
@@ -185,8 +184,8 @@ export default class SymbolQueryAnalysisSession {
         throw new ResponseError(LSPErrorCodes.ContentModified, exhaustedMessage)
     }
 
-    private getWorkspaceIndexTimeoutMs (): number {
-        return this.services.workspaceIndexTimeoutMs ?? SymbolQueryAnalysisSession.DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS
+    private getWorkspaceIndexTimeoutMs (config?: Settings): number {
+        return resolveWorkspaceIndexTimeoutMs(this.services.workspaceIndexTimeoutMs, config?.workspaceIndexTimeoutMs)
     }
 
     private createSnapshotDeps (): WorkspaceAnalysisSnapshotDependencies {
@@ -277,7 +276,7 @@ export default class SymbolQueryAnalysisSession {
 
         let wsState: WorkspaceIndexState
         try {
-            wsState = await workspaceIndexer.ensureWorkspaceIndexed(this.getWorkspaceIndexTimeoutMs())
+            wsState = await workspaceIndexer.ensureWorkspaceIndexed(this.getWorkspaceIndexTimeoutMs(config))
         } catch (err: unknown) {
             const limitation = err instanceof WorkspaceIndexTimeoutError ? 'indexing_timeout' : 'indexing_failed'
             return this.query({ eligibleKeys: new Set(), failedFiles: [], skippedFiles: [] }, new Set([limitation]))

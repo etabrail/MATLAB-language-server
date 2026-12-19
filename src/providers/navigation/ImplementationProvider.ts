@@ -30,7 +30,7 @@ import DocumentIndexer from '../../indexing/DocumentIndexer'
 import Indexer from '../../indexing/Indexer'
 import MatlabNavigationSession, { BoundAnalysisOptions } from '../../indexing/MatlabNavigationSession'
 import WorkspaceIndexer, { WorkspaceIndexState } from '../../indexing/WorkspaceIndexer'
-import ConfigurationManager from '../../lifecycle/ConfigurationManager'
+import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs } from '../../lifecycle/ConfigurationManager'
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
@@ -41,7 +41,6 @@ import Logger from '../../logging/Logger'
 import { ActionErrorConditions } from '../../logging/TelemetryUtils'
 import { toCanonicalFileUri } from '../../utils/CanonicalUriUtils'
 
-const DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS = 60_000
 const MAX_SNAPSHOT_ATTEMPTS = 2
 
 interface StandardImplementationResult extends ImplementationDiagnostics {
@@ -113,7 +112,7 @@ export async function findImplementations (
         return unsupported('MATLAB find_implementations requires MATLAB.indexWorkspace to be enabled.')
     }
 
-    const timeoutMs = deps.workspaceIndexTimeoutMs ?? DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS
+    const timeoutMs = resolveWorkspaceIndexTimeoutMs(deps.workspaceIndexTimeoutMs, config.workspaceIndexTimeoutMs)
 
     for (let attempt = 0; attempt < MAX_SNAPSHOT_ATTEMPTS; attempt++) {
         // 1. Flush ALL open MATLAB documents so class hierarchy reflects live editor buffers

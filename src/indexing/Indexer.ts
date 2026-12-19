@@ -64,6 +64,7 @@ export interface IndexFoldersResult extends BatchIndexResult {
 export interface IndexFilesOptions {
     isRunActive?: () => boolean
     batchSize?: number
+    reuseUnchangedClosedFiles?: boolean
 }
 
 export interface IndexFoldersOptions extends IndexFilesOptions {
@@ -297,6 +298,7 @@ export default class Indexer {
     async indexFiles (files: DiscoveredFile[], options: IndexFilesOptions = {}): Promise<BatchIndexResult> {
         const isRunActive = options.isRunActive ?? (() => true)
         const batchSize = Math.max(1, options.batchSize ?? DEFAULT_INDEX_BATCH_SIZE)
+        const reuseUnchangedClosedFiles = options.reuseUnchangedClosedFiles !== false
 
         if (files.length === 0) {
             return {
@@ -336,6 +338,46 @@ export default class Indexer {
             const closedTargets: Array<{ file: DiscoveredFile, token: IndexWriteToken }> = []
 
             for (const file of slice) {
+                const existing = reuseUnchangedClosedFiles ? this.fileInfoIndex.getEntry(file.uri) : undefined
+                if (
+                    existing != null &&
+                    existing.lifecycleState === 'closed' &&
+                    existing.status === 'ok' &&
+                    existing.codeInfo != null &&
+                    typeof existing.rawByteSha256 === 'string' &&
+                    typeof existing.normalizedSourceText === 'string' &&
+                    (analysisLimit === 0 || existing.normalizedSourceText.length <= analysisLimit)
+                ) {
+                    const expectedGeneration = existing.generation
+                    const expectedSha256 = existing.rawByteSha256
+                    let currentSha256: string | null = null
+                    try {
+                        currentSha256 = computeRawByteSha256(await fs.readFile(file.fsPath))
+                    } catch {
+                        currentSha256 = null
+                    }
+                    if (!isRunActive()) {
+                        return {
+                            status: 'cancelled',
+                            indexedFiles,
+                            failedFiles,
+                            skippedFiles
+                        }
+                    }
+                    const afterRead = this.fileInfoIndex.getEntry(file.uri)
+                    if (
+                        currentSha256 === expectedSha256 &&
+                        afterRead != null &&
+                        afterRead.lifecycleState === 'closed' &&
+                        afterRead.status === 'ok' &&
+                        afterRead.generation === expectedGeneration &&
+                        afterRead.rawByteSha256 === expectedSha256
+                    ) {
+                        indexedFiles.push(file.uri)
+                        continue
+                    }
+                }
+
                 const token = this.fileInfoIndex.beginDiskIndex(file.uri)
                 if (token == null) {
                     // Open editor buffer is authoritative; reflect its current status if present.

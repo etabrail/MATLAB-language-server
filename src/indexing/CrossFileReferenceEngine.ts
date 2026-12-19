@@ -39,7 +39,7 @@ import {
 import WorkspaceIndexer, { WorkspaceIndexDiagnosticState, WorkspaceIndexState, WorkspaceIndexStatusView } from './WorkspaceIndexer'
 import Indexer from './Indexer'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
-import ConfigurationManager from '../lifecycle/ConfigurationManager'
+import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs } from '../lifecycle/ConfigurationManager'
 import PathResolver from '../providers/navigation/PathResolver'
 import MatlabRunResolver, {
     BARE_SCRIPT_NAME_RE,
@@ -336,7 +336,6 @@ function belongsToClass (file: PreparedFile, classKey: string): boolean {
     return file.key === classKey || file.associatedClassKey === classKey
 }
 
-const DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS = 60_000
 const MAX_SNAPSHOT_ATTEMPTS = 2
 
 // ============================================================================
@@ -6297,7 +6296,10 @@ async function awaitActiveClassFolderIndexing (
     classDefFolder: string | undefined,
     deps: CrossFileReferencesDependencies
 ): Promise<WorkspaceIndexDiagnosticState> {
-    const timeoutMs = deps.workspaceIndexTimeoutMs ?? DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS
+    const timeoutMs = resolveWorkspaceIndexTimeoutMs(
+        deps.workspaceIndexTimeoutMs,
+        (await ConfigurationManager.getConfiguration()).workspaceIndexTimeoutMs
+    )
     if (classDefFolder != null && typeof deps.workspaceIndexer.ensureClassFolderReady === 'function') {
         try {
             await deps.workspaceIndexer.ensureClassFolderReady(classDefFolder, timeoutMs)
@@ -6460,7 +6462,7 @@ export async function runSingleCrossFileReferencesAttempt (
                 let wsEnsureError: string | undefined
                 try {
                     wsState = preparedWorkspace ?? await deps.workspaceIndexer.ensureWorkspaceIndexed(
-                        deps.workspaceIndexTimeoutMs ?? DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS
+                        resolveWorkspaceIndexTimeoutMs(deps.workspaceIndexTimeoutMs, cfg.workspaceIndexTimeoutMs)
                     )
                 } catch (err: unknown) {
                     wsEnsureError = err instanceof Error ? err.message : String(err)
@@ -6591,7 +6593,10 @@ export async function runSingleCrossFileReferencesAttempt (
         )
     }
 
-    const timeoutMs = deps.workspaceIndexTimeoutMs ?? DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS
+    const timeoutMs = resolveWorkspaceIndexTimeoutMs(
+        deps.workspaceIndexTimeoutMs,
+        (await ConfigurationManager.getConfiguration()).workspaceIndexTimeoutMs
+    )
     if (preparedWorkspace == null) await deps.documentIndexer.ensureAllOpenDocumentsIndexed(deps.documentManager.all())
 
     const refreshedTargetEntry = deps.fileInfoIndex.getEntry(canonicalUri)

@@ -28,7 +28,7 @@ import Indexer from '../../indexing/Indexer'
 import WorkspaceIndexer from '../../indexing/WorkspaceIndexer'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import PathResolver from '../navigation/PathResolver'
-import ConfigurationManager from '../../lifecycle/ConfigurationManager'
+import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs } from '../../lifecycle/ConfigurationManager'
 import ClientCapabilitiesManager from '../../lifecycle/ClientCapabilitiesManager'
 import {
     buildClassHierarchyIndex,
@@ -88,7 +88,6 @@ export interface RenameCrossFileDependencies {
     readonly workspaceIndexTimeoutMs?: number
 }
 
-const DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS = 60_000
 const MAX_SNAPSHOT_ATTEMPTS = 2
 
 function rejectRename (
@@ -180,7 +179,7 @@ class RenameSymbolProvider {
             indexer: deps.indexer,
             requestType: RequestType.RenameSymbol,
             externalMetadataProvider: deps.externalMetadataProvider,
-            workspaceIndexTimeoutMs: deps.workspaceIndexTimeoutMs ?? DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS,
+            workspaceIndexTimeoutMs: resolveWorkspaceIndexTimeoutMs(deps.workspaceIndexTimeoutMs, config.workspaceIndexTimeoutMs),
             inheritNestedImports: renameEnvInfo.isR2019bOrLater
         }
 

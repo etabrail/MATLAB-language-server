@@ -54,7 +54,7 @@ import {
 } from './MatlabDefinitionResolver'
 import { NavigationFileBuilder } from './NavigationFileBuilder'
 import type { ReferenceRole } from './ReferenceOccurrences'
-import ConfigurationManager from '../lifecycle/ConfigurationManager'
+import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs } from '../lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
 import LifecycleNotificationHelper from '../lifecycle/LifecycleNotificationHelper'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
@@ -102,7 +102,6 @@ import { isPositionWithinRange } from '../utils/PositionUtils'
 import { areRangesEqual } from '../utils/RangeUtils'
 
 const MAX_CONSISTENCY_ATTEMPTS = 2
-const DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS = 60_000
 
 type ReferenceOwner =
     | { readonly kind: 'entity', readonly entityId: string }
@@ -1359,7 +1358,7 @@ export default class MatlabNavigationSession {
         const { canonicalUri } = await guard.prepare()
 
         // Await single-flight workspace indexing barrier
-        const timeoutMs = this.deps.workspaceIndexTimeoutMs ?? DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS
+        const timeoutMs = resolveWorkspaceIndexTimeoutMs(this.deps.workspaceIndexTimeoutMs, config.workspaceIndexTimeoutMs)
         let wsState: WorkspaceIndexState
         try {
             wsState = await workspaceIndexer.ensureWorkspaceIndexed(timeoutMs)
