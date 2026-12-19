@@ -3129,7 +3129,7 @@ function parseStatementBlock (
 // Scope-Level Analyses: Always-Throws, Persistent Init Groups, Key Params
 // ============================================================================
 
-function collectLhsRootVar (lhs: AssignLhsTarget): string | null {
+export function collectLhsRootVar (lhs: AssignLhsTarget): string | null {
     switch (lhs.kind) {
         case 'var':
             return lhs.name
