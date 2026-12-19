@@ -4752,13 +4752,10 @@ async function buildWorkspaceFieldGraph (
                                     block.sawNormalReturn || branchAnalysis.exit.hasNormalReturn
                                 )
                             }
-                            if (branchAnalysis.exit.hasNormalReturn) {
-                                block.sawNormalReturn = true
-                                block.conditional = true
-                            }
-                            if (branchAnalysis.exit.hasBreak || branchAnalysis.exit.hasContinue) {
-                                block.conditional = true
-                            }
+                            block.noteExit(
+                                branchAnalysis.exit.hasNormalReturn,
+                                branchAnalysis.exit.hasBreak || branchAnalysis.exit.hasContinue
+                            )
                             block.env = joinEnvs(liveBranchEnvs, iterGraph)
                             break
                         }
@@ -4965,10 +4962,7 @@ async function buildWorkspaceFieldGraph (
                                 )
                             }
                             block.env = loopRes.env
-                            if (loopRes.hasNormalReturn) {
-                                block.sawNormalReturn = true
-                                block.conditional = true
-                            }
+                            block.noteExit(loopRes.hasNormalReturn)
                             break
                         }
                         case 'try_catch': {
@@ -5039,13 +5033,7 @@ async function buildWorkspaceFieldGraph (
                                     block.sawNormalReturn || tryCatchHadNormalReturn
                                 )
                             }
-                            if (tryCatchHadNormalReturn) {
-                                block.sawNormalReturn = true
-                                block.conditional = true
-                            }
-                            if (tryCatchHadBreakOrContinue) {
-                                block.conditional = true
-                            }
+                            block.noteExit(tryCatchHadNormalReturn, tryCatchHadBreakOrContinue)
                             block.env = joinEnvs(exitEnvs, iterGraph)
                             break
                         }

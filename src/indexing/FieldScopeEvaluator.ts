@@ -39,6 +39,11 @@ export class FieldBlockExecution<TEnv> {
         }
     }
 
+    noteExit (hasNormalReturn: boolean, hasBreakOrContinue = false): void {
+        this.sawNormalReturn ||= hasNormalReturn
+        this.conditional ||= hasNormalReturn || hasBreakOrContinue
+    }
+
     recordReturn (): FieldBlockExecutionResult<TEnv> {
         this.sawNormalReturn = true
         this.returnEnvs.push(this.cloneEnv(this.env))
