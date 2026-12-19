@@ -146,20 +146,24 @@ export class FieldCallAnalysis {
         return false
     }
 
-    get (callerScope: ScopeFieldIR, calleeName: string): FieldCallTarget | undefined {
+    private lookupResolvedTarget<T extends ScopeFieldIR> (
+        callerScope: ScopeFieldIR,
+        calleeName: string,
+        targets: ReadonlyMap<string, T>
+    ): T | 'external' | 'ambiguous' | 'unavailable' | undefined {
         const target = this.resolvedCalls.get(FieldCallAnalysis.key(callerScope, calleeName))
         if (target == null || target === 'external' || target === 'ambiguous' || target === 'unavailable') {
             return target
         }
-        return this.selectedScopes.get(target.scopeKey)
+        return targets.get(target.scopeKey)
+    }
+
+    get (callerScope: ScopeFieldIR, calleeName: string): FieldCallTarget | undefined {
+        return this.lookupResolvedTarget(callerScope, calleeName, this.selectedScopes)
     }
 
     getBound (callerScope: ScopeFieldIR, calleeName: string): BoundFieldCallTarget | undefined {
-        const target = this.resolvedCalls.get(FieldCallAnalysis.key(callerScope, calleeName))
-        if (target == null || target === 'external' || target === 'ambiguous' || target === 'unavailable') {
-            return target
-        }
-        return this.boundScopesByKey.get(target.scopeKey)
+        return this.lookupResolvedTarget(callerScope, calleeName, this.boundScopesByKey)
     }
 
     isBuiltinShadowedInWorkspace (sc: ScopeFieldIR, builtinName: string): boolean {
