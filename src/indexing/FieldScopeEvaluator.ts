@@ -67,24 +67,24 @@ export class FieldBlockExecution<TEnv> {
     }
 }
 
-export interface FieldScopeEvaluatorOps<TEnv, TOutcome extends FieldBlockOutcome<TEnv>> {
+export interface FieldScopeEvaluatorOps<TEnv> {
     readonly mayThrowStatement: (statement: FieldStmt) => boolean
-    readonly recordThrowPoint: () => void
-    readonly executeStatement: (statement: FieldStmt, statementIndex: number) => TOutcome | null
+    readonly executeStatement: (statement: FieldStmt, statementIndex: number) => FieldBlockExecutionResult<TEnv> | null
     readonly isMandatoryThrow: (error: unknown) => boolean
-    readonly mandatoryThrowOutcome: () => TOutcome
-    readonly fallthroughOutcome: () => TOutcome
 }
 
-/** Owns statement sequencing for one scope invocation; construct-specific evaluation stays in its caller. */
-export class FieldScopeEvaluator<TEnv, TOutcome extends FieldBlockOutcome<TEnv>> {
-    constructor (private readonly ops: FieldScopeEvaluatorOps<TEnv, TOutcome>) {}
+/** Sequences statements while the shared block owns snapshots and terminal outcomes. */
+export class FieldScopeEvaluator<TEnv> {
+    constructor (
+        private readonly block: FieldBlockExecution<TEnv>,
+        private readonly ops: FieldScopeEvaluatorOps<TEnv>
+    ) {}
 
-    execute (statements: readonly FieldStmt[], captureThrowPoints: boolean): TOutcome {
+    execute (statements: readonly FieldStmt[], captureThrowPoints: boolean): FieldBlockExecutionResult<TEnv> {
         for (let statementIndex = 0; statementIndex < statements.length; statementIndex++) {
             const statement = statements[statementIndex]
             if (captureThrowPoints && this.ops.mayThrowStatement(statement)) {
-                this.ops.recordThrowPoint()
+                this.block.recordThrow()
             }
             try {
                 const result = this.ops.executeStatement(statement, statementIndex)
@@ -95,9 +95,13 @@ export class FieldScopeEvaluator<TEnv, TOutcome extends FieldBlockOutcome<TEnv>>
                 if (!this.ops.isMandatoryThrow(error)) {
                     throw error
                 }
-                return this.ops.mandatoryThrowOutcome()
+                this.block.recordThrow()
+                return this.block.outcome(
+                    false,
+                    !this.block.sawNormalReturn && this.block.breakEnvs.length === 0 && this.block.continueEnvs.length === 0
+                )
             }
         }
-        return this.ops.fallthroughOutcome()
+        return this.block.outcome(true)
     }
 }

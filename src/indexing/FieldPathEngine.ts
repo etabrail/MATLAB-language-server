@@ -5060,16 +5060,10 @@ async function buildWorkspaceFieldGraph (
                     return null
                 }
 
-                return new FieldScopeEvaluator<VarEnv, ExecResult>({
+                return new FieldScopeEvaluator(block, {
                     mayThrowStatement: statement => fieldCalls.mayThrowStatement(sc, statement),
-                    recordThrowPoint: () => block.recordThrow(),
                     executeStatement: execStatement,
-                    isMandatoryThrow: error => error === mandatoryThrow,
-                    mandatoryThrowOutcome: () => {
-                        block.recordThrow()
-                        return block.outcome(false, !block.sawNormalReturn && breakEnvs.length === 0 && continueEnvs.length === 0)
-                    },
-                    fallthroughOutcome: () => block.outcome(true)
+                    isMandatoryThrow: error => error === mandatoryThrow
                 }).execute(stmts, captureThrowPoints)
             }
 
