@@ -4424,16 +4424,38 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
                 check(await execute(fixture.source.replace('switch 2', 'switch "b"').replace('case 1', 'case "a"').replace('case 2', 'case "b"')))
                 check(await execute(fixture.source.replace('switch 2', "switch 'b'").replace('case 1', "case 'a'").replace('case 2', "case 'b'")))
             } else if (c.id === 'for-column') {
-                for (const header of ['1:2:1', 'false', '1.5']) {
+                for (const header of ['1:2:1', 'false', '1.5', '["a";"b"]']) {
                     check(await execute(fixture.source.replace('[1;2]', header)))
                 }
             } else if (c.id === 'for-row') {
                 check(await execute(fixture.source.replace('[1 2]', '2:-1:1')))
+                check(await execute(fixture.source.replace('[1 2]', "['a' 'b']")))
             } else if (c.id === 'for-dynamic') {
                 check(await execute(fixture.source.replace('for k = "x"', "for k = 'x'")))
+                check(await execute(fixture.source.replace('for k = "x"', "for k = ['x','x']")), [[3, 10, 0], [3, 14, 0]])
             }
         })
     }
+
+    it('enters handlers for possibly throwing composite and unary operations', async () => {
+        for (const operation of ['[s 1]', '~s', '[1;2 3]']) {
+            const consumer = [
+                'function v = consumer(flag)',
+                's = struct(\'x\',1);',
+                'v = 0;',
+                'try',
+                `v = ${operation};`,
+                'catch',
+                'v = s.x;',
+                'end',
+                'end'
+            ].join('\n')
+            const res = await runReachabilityCase({ consumer, usageAt: [1, 12], shapeAt: [1, 0] })
+            assert.deepStrictEqual(siteTuples(res.usage.readers), [[6, 6, 1]], operation)
+            assert.strictEqual(res.sampled.fields.x.consumed, 'optional', operation)
+            assert.strictEqual(res.counts.fields.x.consumed, 'optional', operation)
+        }
+    })
 
     it('does not enter a handler for bare loop transfers', async () => {
         for (const transfer of ['break', 'continue']) {

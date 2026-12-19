@@ -49,6 +49,7 @@ export class FieldCallAnalysis {
     private readonly shadowedWorkspaceBuiltins = new Set<string>()
     private readonly alwaysThrowsScopes = new Set<string>()
     private readonly throwDependents = new Map<string, Set<string>>()
+    private readonly statementThrowCache = new WeakMap<ScopeFieldIR, WeakMap<FieldStmt, boolean>>()
     private evaluatingThrowScope: string | null = null
 
     private constructor (
@@ -433,7 +434,28 @@ export class FieldCallAnalysis {
 
     /** Conservatively establishes whether a statement provides an error edge into its nearest handler. */
     mayThrowStatement (sc: ScopeFieldIR, stmt: FieldStmt): boolean {
-        return this.analyzeBlockThrowOutcome(sc, [stmt]).mayThrow
+        let scopeCache = this.statementThrowCache.get(sc)
+        if (scopeCache == null) {
+            scopeCache = new WeakMap<FieldStmt, boolean>()
+            this.statementThrowCache.set(sc, scopeCache)
+        }
+        const cached = scopeCache.get(stmt)
+        if (cached != null) {
+            return cached
+        }
+        const mayThrow = this.analyzeBlockThrowOutcome(sc, [stmt]).mayThrow
+        scopeCache.set(stmt, mayThrow)
+        return mayThrow
+    }
+
+    private isLiteralOnlyExpr (expr: FieldExpr): boolean {
+        if (expr.kind === 'literal') {
+            return true
+        }
+        if (expr.kind === 'composite') {
+            return expr.subExprs.every(sub => this.isLiteralOnlyExpr(sub))
+        }
+        return expr.kind === 'unary_not' && this.isLiteralOnlyExpr(expr.operand)
     }
 
     private expressionMayThrow (sc: ScopeFieldIR, expr: FieldExpr): boolean {
@@ -444,10 +466,19 @@ export class FieldCallAnalysis {
             return !sc.localVarNames.has(expr.name) && !sc.globalVars.has(expr.name) && !sc.persistentVars.has(expr.name)
         }
         if (expr.kind === 'composite') {
-            return expr.subExprs.some(sub => this.expressionMayThrow(sc, sub))
+            if (expr.integerRange != null) {
+                return false
+            }
+            if (expr.matrixColumnCount != null) {
+                const allNumeric = expr.subExprs.every(sub => sub.kind === 'literal' && sub.scalarType === 'numeric_or_logical')
+                const allChar = expr.subExprs.every(sub => sub.kind === 'literal' && sub.scalarType === 'string' && sub.quoteStyle === 'single')
+                const allStrings = expr.subExprs.every(sub => sub.kind === 'literal' && sub.scalarType === 'string' && sub.quoteStyle === 'double')
+                return !allNumeric && !allChar && !allStrings
+            }
+            return true
         }
         if (expr.kind === 'unary_not') {
-            return this.expressionMayThrow(sc, expr.operand)
+            return !this.isLiteralOnlyExpr(expr)
         }
         if (expr.kind === 'short_circuit') {
             if (expr.evaluationContext === 'value' && expr.operator !== '&&' && expr.operator !== '||') {

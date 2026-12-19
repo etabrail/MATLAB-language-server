@@ -245,6 +245,7 @@ export type FieldExpr =
         readonly isProvenNonCellScalar: boolean
         readonly integerRange?: { readonly start: number, readonly step: number, readonly end: number }
         readonly matrixColumnCount?: number
+        readonly matrixRowCount?: number
         readonly range: Range
         readonly rawText: string
     }
@@ -1017,6 +1018,25 @@ export function parseStaticRowStringArrayLiterals (expr: FieldExpr): readonly Ke
         !expr.rawText.endsWith(']')
     ) {
         return null
+    }
+    if (expr.matrixRowCount === 1 && expr.subExprs.every(el =>
+        el.kind === 'literal' && el.scalarType === 'string' && el.quoteStyle === 'single' && el.stringValue != null
+    )) {
+        const keys: KeyLiteralItem[] = []
+        for (const el of expr.subExprs) {
+            if (el.kind !== 'literal' || el.stringValue == null) {
+                return null
+            }
+            const range = el.innerRange ?? el.range
+            for (let index = 0; index < el.stringValue.length; index++) {
+                const key = el.stringValue[index]
+                if (!isValidMatlabFieldName(key)) {
+                    return null
+                }
+                keys.push({ key, range })
+            }
+        }
+        return keys.length > 0 ? keys : null
     }
     const raw = expr.rawText
     let i = 1
@@ -1974,30 +1994,41 @@ function parseExpression (
             const rows = splitTopLevelMatrixRows(ctx.text, trimmed.startOffset + 1, trimmed.endOffset - 1)
             const subExprs: FieldExpr[] = []
             let matrixColumnCount: number | undefined
+            let matrixRowCount: number | undefined
             if (rows != null) {
                 let rectangular = true
                 let knownScalars = true
-                let width = 0
+                let width: number | null = null
                 for (const row of rows) {
                     const { spans, hasEmpty } = splitTopLevelSpans(ctx.text, row.startOffset, row.endOffset, ',')
                     const items = spans.flatMap(span => {
                         const wsItems = splitWhitespaceMatrixItems(ctx.text, span.startOffset, span.endOffset)
                         return wsItems.length > 1 ? wsItems : [span]
                     })
-                    if (hasEmpty || items.length === 0 || (width > 0 && items.length !== width)) {
+                    if (hasEmpty || items.length === 0) {
                         rectangular = false
                     }
-                    if (width === 0) {
-                        width = items.length
-                    }
+                    let rowWidth = 0
                     for (const item of items) {
                         const parsed = parseExpression(item.startOffset, item.endOffset, ctx, depth + 1)
-                        knownScalars &&= parsed.kind === 'literal' && NUMBER_LITERAL_RE.test(ctx.text.slice(item.startOffset, item.endOffset))
+                        if (parsed.kind === 'literal' && NUMBER_LITERAL_RE.test(ctx.text.slice(item.startOffset, item.endOffset))) {
+                            rowWidth += 1
+                        } else if (parsed.kind === 'literal' && parsed.scalarType === 'string' && parsed.stringValue != null) {
+                            rowWidth += parsed.quoteStyle === 'single' ? parsed.stringValue.length : 1
+                        } else {
+                            knownScalars = false
+                        }
                         subExprs.push(parsed)
+                    }
+                    if (width == null) {
+                        width = rowWidth
+                    } else if (width !== rowWidth) {
+                        rectangular = false
                     }
                 }
                 if (rectangular && knownScalars) {
-                    matrixColumnCount = width
+                    matrixColumnCount = width ?? 0
+                    matrixRowCount = rows.length
                 }
             }
             if (rows == null) {
@@ -2014,6 +2045,7 @@ function parseExpression (
                 subExprs,
                 isProvenNonCellScalar: true,
                 matrixColumnCount,
+                matrixRowCount,
                 range,
                 rawText
             }
