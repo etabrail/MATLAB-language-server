@@ -491,6 +491,29 @@ function taintAppliesToPath (taint: NodeTaint, scopeKey: string, path: readonly 
         pathScopeOverlaps(taint.pathScope, path)
 }
 
+type MergeVersionNode = Extract<ValueVersionNode, { readonly kind: 'merge' }>
+type MergeSideLabel = 'Destination' | 'Source'
+
+interface MergePrecedence {
+    readonly primary: VersionSet
+    readonly secondary: VersionSet
+    readonly primaryLabel: MergeSideLabel
+}
+
+function getMergePrecedence (node: MergeVersionNode): MergePrecedence {
+    return node.mode === 'fill_missing'
+        ? { primary: node.dst, secondary: node.src, primaryLabel: 'Destination' }
+        : { primary: node.src, secondary: node.dst, primaryLabel: 'Source' }
+}
+
+function unknownMergePresenceReason (
+    label: MergeSideLabel,
+    topKey: string,
+    expression: string
+): string {
+    return `${label} presence of top-level key "${topKey}" in ${expression} is statically unknown.`
+}
+
 function unionSets<T> (...sets: Array<ReadonlySet<T>>): Set<T> {
     const out = new Set<T>()
     for (const s of sets) {
@@ -967,37 +990,22 @@ class VersionGraph {
                             } else {
                                 nodeVal = 'conditional'
                             }
-                        } else if (node.mode === 'fill_missing') {
-                            if (dTop === 'always') {
-                                const sub = this.getPathPresenceInner(node.dst, path, inProgress, activeNodeCounts)
-                                nodeVal = sub.val
-                                nodeCycle = nodeCycle || sub.hitCycle
-                            } else if (dTop === 'never') {
-                                const sub = this.getPathPresenceInner(node.src, path, inProgress, activeNodeCounts)
-                                nodeVal = sub.val
-                                nodeCycle = nodeCycle || sub.hitCycle
-                            } else if (dTop === 'conditional') {
-                                const subD = this.getPathPresenceInner(node.dst, path, inProgress, activeNodeCounts)
-                                const subS = this.getPathPresenceInner(node.src, path, inProgress, activeNodeCounts)
-                                nodeVal = combineOutcomes([subD.val, subS.val])
-                                nodeCycle = nodeCycle || subD.hitCycle || subS.hitCycle
-                            } else {
-                                nodeVal = 'unknown'
-                            }
                         } else {
-                            if (sTop === 'always') {
-                                const sub = this.getPathPresenceInner(node.src, path, inProgress, activeNodeCounts)
+                            const { primary, secondary } = getMergePrecedence(node)
+                            const pTop = node.mode === 'fill_missing' ? dTop : sTop
+                            if (pTop === 'always') {
+                                const sub = this.getPathPresenceInner(primary, path, inProgress, activeNodeCounts)
                                 nodeVal = sub.val
                                 nodeCycle = nodeCycle || sub.hitCycle
-                            } else if (sTop === 'never') {
-                                const sub = this.getPathPresenceInner(node.dst, path, inProgress, activeNodeCounts)
+                            } else if (pTop === 'never') {
+                                const sub = this.getPathPresenceInner(secondary, path, inProgress, activeNodeCounts)
                                 nodeVal = sub.val
                                 nodeCycle = nodeCycle || sub.hitCycle
-                            } else if (sTop === 'conditional') {
-                                const subS = this.getPathPresenceInner(node.src, path, inProgress, activeNodeCounts)
-                                const subD = this.getPathPresenceInner(node.dst, path, inProgress, activeNodeCounts)
-                                nodeVal = combineOutcomes([subS.val, subD.val])
-                                nodeCycle = nodeCycle || subS.hitCycle || subD.hitCycle
+                            } else if (pTop === 'conditional') {
+                                const subP = this.getPathPresenceInner(primary, path, inProgress, activeNodeCounts)
+                                const subS = this.getPathPresenceInner(secondary, path, inProgress, activeNodeCounts)
+                                nodeVal = combineOutcomes([subP.val, subS.val])
+                                nodeCycle = nodeCycle || subP.hitCycle || subS.hitCycle
                             } else {
                                 nodeVal = 'unknown'
                             }
@@ -1202,28 +1210,16 @@ class VersionGraph {
                             mergeSub(this.collectKnownTopLevelKeysInner(node.src, [], inProgress, activeNodeCounts))
                         } else {
                             const k = prefix[0]
-                            if (node.mode === 'fill_missing') {
-                                const dP = this.getTopLevelKeyPresence(node.dst, k)
-                                if (dP !== 'never') {
-                                    mergeSub(this.collectKnownTopLevelKeysInner(node.dst, prefix, inProgress, activeNodeCounts))
-                                }
-                                if (dP !== 'always') {
-                                    mergeSub(this.collectKnownTopLevelKeysInner(node.src, prefix, inProgress, activeNodeCounts))
-                                }
-                                if (dP === 'unknown') {
-                                    nodeComplete = false
-                                }
-                            } else {
-                                const sP = this.getTopLevelKeyPresence(node.src, k)
-                                if (sP !== 'never') {
-                                    mergeSub(this.collectKnownTopLevelKeysInner(node.src, prefix, inProgress, activeNodeCounts))
-                                }
-                                if (sP !== 'always') {
-                                    mergeSub(this.collectKnownTopLevelKeysInner(node.dst, prefix, inProgress, activeNodeCounts))
-                                }
-                                if (sP === 'unknown') {
-                                    nodeComplete = false
-                                }
+                            const { primary, secondary } = getMergePrecedence(node)
+                            const pP = this.getTopLevelKeyPresence(primary, k)
+                            if (pP !== 'never') {
+                                mergeSub(this.collectKnownTopLevelKeysInner(primary, prefix, inProgress, activeNodeCounts))
+                            }
+                            if (pP !== 'always') {
+                                mergeSub(this.collectKnownTopLevelKeysInner(secondary, prefix, inProgress, activeNodeCounts))
+                            }
+                            if (pP === 'unknown') {
+                                nodeComplete = false
                             }
                         }
                         break
@@ -6016,63 +6012,33 @@ export async function findFieldPathUsages (
                         break
                     }
                     const topKey = path[0]
-                    if (node.mode === 'fill_missing') {
-                        const dP = graph.getTopLevelKeyPresence(node.dst, topKey)
-                        if (dP === 'always') {
-                            for (const d of node.dst) {
-                                walkBackwardProducers(d, path)
-                            }
-                        } else if (dP === 'never') {
-                            for (const s of node.src) {
-                                walkBackwardProducers(s, path)
-                            }
-                        } else {
-                            for (const d of node.dst) {
-                                walkBackwardProducers(d, path)
-                            }
-                            for (const s of node.src) {
-                                walkBackwardProducers(s, path)
-                            }
-                            if (dP === 'unknown') {
-                                backwardHasUncertainFieldPresence = true
-                                candidates.add({
-                                    uri: node.uri,
-                                    range: node.range,
-                                    expression: node.expression,
-                                    category: 'producer',
-                                    kind: 'fieldnames_introspection',
-                                    reason: `Destination presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
-                                })
-                            }
+                    const { primary, secondary, primaryLabel } = getMergePrecedence(node)
+                    const pP = graph.getTopLevelKeyPresence(primary, topKey)
+                    if (pP === 'always') {
+                        for (const p of primary) {
+                            walkBackwardProducers(p, path)
+                        }
+                    } else if (pP === 'never') {
+                        for (const s of secondary) {
+                            walkBackwardProducers(s, path)
                         }
                     } else {
-                        const sP = graph.getTopLevelKeyPresence(node.src, topKey)
-                        if (sP === 'always') {
-                            for (const s of node.src) {
-                                walkBackwardProducers(s, path)
-                            }
-                        } else if (sP === 'never') {
-                            for (const d of node.dst) {
-                                walkBackwardProducers(d, path)
-                            }
-                        } else {
-                            for (const s of node.src) {
-                                walkBackwardProducers(s, path)
-                            }
-                            for (const d of node.dst) {
-                                walkBackwardProducers(d, path)
-                            }
-                            if (sP === 'unknown') {
-                                backwardHasUncertainFieldPresence = true
-                                candidates.add({
-                                    uri: node.uri,
-                                    range: node.range,
-                                    expression: node.expression,
-                                    category: 'producer',
-                                    kind: 'fieldnames_introspection',
-                                    reason: `Source presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
-                                })
-                            }
+                        for (const p of primary) {
+                            walkBackwardProducers(p, path)
+                        }
+                        for (const s of secondary) {
+                            walkBackwardProducers(s, path)
+                        }
+                        if (pP === 'unknown') {
+                            backwardHasUncertainFieldPresence = true
+                            candidates.add({
+                                uri: node.uri,
+                                range: node.range,
+                                expression: node.expression,
+                                category: 'producer',
+                                kind: 'fieldnames_introspection',
+                                reason: unknownMergePresenceReason(primaryLabel, topKey, node.expression)
+                            })
                         }
                     }
                     break
@@ -6336,58 +6302,31 @@ export async function findFieldPathUsages (
                         break
                     }
                     const topKey = path[0]
-                    if (node.mode === 'fill_missing') {
-                        const dP = graph.getTopLevelKeyPresence(node.dst, topKey)
-                        if (dP === 'always') {
-                            for (const d of node.dst) {
-                                walkBackwardVersionPreserving(d, path)
-                            }
-                        } else if (dP === 'never') {
-                            for (const s of node.src) {
-                                walkBackwardVersionPreserving(s, path)
-                            }
-                        } else if (dP === 'conditional') {
-                            for (const d of node.dst) {
-                                walkBackwardVersionPreserving(d, path)
-                            }
-                            for (const s of node.src) {
-                                walkBackwardVersionPreserving(s, path)
-                            }
-                        } else {
-                            addConsumerCandidate({
-                                uri: node.uri,
-                                range: node.range,
-                                expression: node.expression,
-                                kind: 'fieldnames_introspection',
-                                reason: `Destination presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
-                            })
+                    const { primary, secondary, primaryLabel } = getMergePrecedence(node)
+                    const pP = graph.getTopLevelKeyPresence(primary, topKey)
+                    if (pP === 'always') {
+                        for (const p of primary) {
+                            walkBackwardVersionPreserving(p, path)
+                        }
+                    } else if (pP === 'never') {
+                        for (const s of secondary) {
+                            walkBackwardVersionPreserving(s, path)
+                        }
+                    } else if (pP === 'conditional') {
+                        for (const p of primary) {
+                            walkBackwardVersionPreserving(p, path)
+                        }
+                        for (const s of secondary) {
+                            walkBackwardVersionPreserving(s, path)
                         }
                     } else {
-                        const sP = graph.getTopLevelKeyPresence(node.src, topKey)
-                        if (sP === 'always') {
-                            for (const s of node.src) {
-                                walkBackwardVersionPreserving(s, path)
-                            }
-                        } else if (sP === 'never') {
-                            for (const d of node.dst) {
-                                walkBackwardVersionPreserving(d, path)
-                            }
-                        } else if (sP === 'conditional') {
-                            for (const s of node.src) {
-                                walkBackwardVersionPreserving(s, path)
-                            }
-                            for (const d of node.dst) {
-                                walkBackwardVersionPreserving(d, path)
-                            }
-                        } else {
-                            addConsumerCandidate({
-                                uri: node.uri,
-                                range: node.range,
-                                expression: node.expression,
-                                kind: 'fieldnames_introspection',
-                                reason: `Source presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
-                            })
-                        }
+                        addConsumerCandidate({
+                            uri: node.uri,
+                            range: node.range,
+                            expression: node.expression,
+                            kind: 'fieldnames_introspection',
+                            reason: unknownMergePresenceReason(primaryLabel, topKey, node.expression)
+                        })
                     }
                     break
                 }
@@ -6532,20 +6471,21 @@ export async function findFieldPathUsages (
                             break
                         }
                         const topKey = path[0]
+                        const { primary, primaryLabel } = getMergePrecedence(child)
                         if (child.dst.has(nodeId)) {
                             if (child.mode === 'fill_missing') {
                                 walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
                             } else {
-                                const sP = graph.getTopLevelKeyPresence(child.src, topKey)
-                                if (sP === 'never' || sP === 'conditional') {
+                                const pP = graph.getTopLevelKeyPresence(primary, topKey)
+                                if (pP === 'never' || pP === 'conditional') {
                                     walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
-                                } else if (sP === 'unknown') {
+                                } else if (pP === 'unknown') {
                                     addConsumerCandidate({
                                         uri: child.uri,
                                         range: child.range,
                                         expression: child.expression,
                                         kind: 'fieldnames_introspection',
-                                        reason: `Source presence of top-level key "${topKey}" in ${child.expression} is statically unknown.`
+                                        reason: unknownMergePresenceReason(primaryLabel, topKey, child.expression)
                                     })
                                     walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
                                 }
@@ -6557,18 +6497,18 @@ export async function findFieldPathUsages (
                                     walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
                                 }
                             } else {
-                                const dP = graph.getTopLevelKeyPresence(child.dst, topKey)
-                                if (dP === 'never' || dP === 'conditional') {
+                                const pP = graph.getTopLevelKeyPresence(primary, topKey)
+                                if (pP === 'never' || pP === 'conditional') {
                                     if (graph.getTopLevelKeyPresence(child.src, topKey) !== 'never') {
                                         walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
                                     }
-                                } else if (dP === 'unknown') {
+                                } else if (pP === 'unknown') {
                                     addConsumerCandidate({
                                         uri: child.uri,
                                         range: child.range,
                                         expression: child.expression,
                                         kind: 'fieldnames_introspection',
-                                        reason: `Destination presence of top-level key "${topKey}" in ${child.expression} is statically unknown.`
+                                        reason: unknownMergePresenceReason(primaryLabel, topKey, child.expression)
                                     })
                                     walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
                                 }
@@ -8580,59 +8520,30 @@ export async function describeStructShape (
                     case 'merge': {
                         if (prefixPath.length > 0) {
                             const topKey = prefixPath[0]
-                            if (node.mode === 'fill_missing') {
-                                const dP = graph.getTopLevelKeyPresence(node.dst, topKey)
-                                if (dP === 'always') {
-                                    const sub = computeProducedSet(node.dst, prefixPath, depth, relPrefix)
-                                    resTree = sub.tree
-                                    hitCycle = sub.hitCycle
-                                } else if (dP === 'never') {
-                                    const sub = computeProducedSet(node.src, prefixPath, depth, relPrefix)
-                                    resTree = sub.tree
-                                    hitCycle = sub.hitCycle
-                                } else {
-                                    const dSub = computeProducedSet(node.dst, prefixPath, depth, relPrefix)
-                                    const sSub = computeProducedSet(node.src, prefixPath, depth, relPrefix)
-                                    resTree = joinProducedTrees([dSub.tree, sSub.tree], false, materializationBudget)
-                                    hitCycle = dSub.hitCycle || sSub.hitCycle
-                                    if (dP === 'unknown') {
-                                        const reason = `Destination presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
-                                        resTree.unresolved.add({
-                                            uri: node.uri,
-                                            range: node.range,
-                                            expression: node.expression,
-                                            category: 'producer',
-                                            kind: 'fieldnames_introspection',
-                                            reason
-                                        })
-                                    }
-                                }
+                            const { primary, secondary, primaryLabel } = getMergePrecedence(node)
+                            const pP = graph.getTopLevelKeyPresence(primary, topKey)
+                            if (pP === 'always') {
+                                const sub = computeProducedSet(primary, prefixPath, depth, relPrefix)
+                                resTree = sub.tree
+                                hitCycle = sub.hitCycle
+                            } else if (pP === 'never') {
+                                const sub = computeProducedSet(secondary, prefixPath, depth, relPrefix)
+                                resTree = sub.tree
+                                hitCycle = sub.hitCycle
                             } else {
-                                const sP = graph.getTopLevelKeyPresence(node.src, topKey)
-                                if (sP === 'always') {
-                                    const sub = computeProducedSet(node.src, prefixPath, depth, relPrefix)
-                                    resTree = sub.tree
-                                    hitCycle = sub.hitCycle
-                                } else if (sP === 'never') {
-                                    const sub = computeProducedSet(node.dst, prefixPath, depth, relPrefix)
-                                    resTree = sub.tree
-                                    hitCycle = sub.hitCycle
-                                } else {
-                                    const sSub = computeProducedSet(node.src, prefixPath, depth, relPrefix)
-                                    const dSub = computeProducedSet(node.dst, prefixPath, depth, relPrefix)
-                                    resTree = joinProducedTrees([sSub.tree, dSub.tree], false, materializationBudget)
-                                    hitCycle = sSub.hitCycle || dSub.hitCycle
-                                    if (sP === 'unknown') {
-                                        const reason = `Source presence of top-level key "${topKey}" in ${node.expression} is statically unknown.`
-                                        resTree.unresolved.add({
-                                            uri: node.uri,
-                                            range: node.range,
-                                            expression: node.expression,
-                                            category: 'producer',
-                                            kind: 'fieldnames_introspection',
-                                            reason
-                                        })
-                                    }
+                                const pSub = computeProducedSet(primary, prefixPath, depth, relPrefix)
+                                const sSub = computeProducedSet(secondary, prefixPath, depth, relPrefix)
+                                resTree = joinProducedTrees([pSub.tree, sSub.tree], false, materializationBudget)
+                                hitCycle = pSub.hitCycle || sSub.hitCycle
+                                if (pP === 'unknown') {
+                                    resTree.unresolved.add({
+                                        uri: node.uri,
+                                        range: node.range,
+                                        expression: node.expression,
+                                        category: 'producer',
+                                        kind: 'fieldnames_introspection',
+                                        reason: unknownMergePresenceReason(primaryLabel, topKey, node.expression)
+                                    })
                                 }
                             }
                             break
