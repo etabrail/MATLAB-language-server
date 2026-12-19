@@ -9,7 +9,7 @@ import sinon from 'sinon'
 import { FileChangeType, TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import { URI } from 'vscode-uri'
-import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
+import FileInfoIndex, { CodeInfo, FileIndexEntry } from '../../src/indexing/FileInfoIndex'
 import WorkspaceIndexer from '../../src/indexing/WorkspaceIndexer'
 import Indexer, { computeRawByteSha256 } from '../../src/indexing/Indexer'
 import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
@@ -19,6 +19,7 @@ import PathResolver from '../../src/providers/navigation/PathResolver'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../../src/lifecycle/ConfigurationManager'
 import {
     captureWorkspaceAnalysisSnapshot,
+    classifyWorkspaceEntry,
     computeScannedFileSetDigest,
     isWorkspaceAnalysisSnapshotUnchanged
 } from '../../src/indexing/WorkspaceAnalysisSnapshot'
@@ -44,6 +45,20 @@ function makeEmptyCodeInfo (): CodeInfo {
 describe('WorkspaceAnalysisSnapshot (Wave 3.1 Hardening)', () => {
     afterEach(() => {
         sinon.restore()
+    })
+
+    it('classifies the selected open entry by version, size status, and usable code', () => {
+        const current = {
+            lifecycleState: 'open',
+            indexedOpenVersion: 7,
+            status: 'ok',
+            codeInfo: makeEmptyCodeInfo()
+        } as FileIndexEntry
+        assert.strictEqual(classifyWorkspaceEntry(current, 7), 'usable')
+        assert.strictEqual(classifyWorkspaceEntry(current, 8), 'failed')
+        assert.strictEqual(classifyWorkspaceEntry({ ...current, status: 'skippedSizeLimit' } as FileIndexEntry, 7), 'size-skipped')
+        assert.strictEqual(classifyWorkspaceEntry({ ...current, status: 'error' } as FileIndexEntry, 7), 'failed')
+        assert.strictEqual(classifyWorkspaceEntry(undefined, 7), 'failed')
     })
 
     it('detects closed-file generation invalidation synchronously while shouldIndexWorkspace() is paused before workspaceEpoch advances', async () => {

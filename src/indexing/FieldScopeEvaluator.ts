@@ -3,6 +3,70 @@
 import type { FieldBlockOutcome } from './FieldControlFlow'
 import type { FieldStmt } from './FieldPathExtractor'
 
+export interface FieldBlockExecutionResult<TEnv> extends FieldBlockOutcome<TEnv> {
+    readonly returnEnvs: TEnv[]
+    readonly breakEnvs: TEnv[]
+    readonly continueEnvs: TEnv[]
+    readonly throwEnvs: TEnv[]
+}
+
+/** Mutable execution state and destination-specific environments for one block. */
+export class FieldBlockExecution<TEnv> {
+    env: TEnv
+    conditional: boolean
+    sawNormalReturn = false
+    readonly returnEnvs: TEnv[] = []
+    readonly breakEnvs: TEnv[] = []
+    readonly continueEnvs: TEnv[] = []
+    readonly throwEnvs: TEnv[] = []
+
+    constructor (
+        env: TEnv,
+        conditional: boolean,
+        private readonly cloneEnv: (env: TEnv) => TEnv
+    ) {
+        this.env = env
+        this.conditional = conditional
+    }
+
+    outcome (
+        canFallThrough: boolean,
+        allPathsThrow = false,
+        hasNormalReturn = this.sawNormalReturn
+    ): FieldBlockExecutionResult<TEnv> {
+        return {
+            env: this.env,
+            canFallThrough,
+            hasNormalReturn,
+            allPathsThrow,
+            returnEnvs: this.returnEnvs,
+            breakEnvs: this.breakEnvs,
+            continueEnvs: this.continueEnvs,
+            throwEnvs: this.throwEnvs
+        }
+    }
+
+    recordReturn (): FieldBlockExecutionResult<TEnv> {
+        this.sawNormalReturn = true
+        this.returnEnvs.push(this.cloneEnv(this.env))
+        return this.outcome(false)
+    }
+
+    recordBreak (): FieldBlockExecutionResult<TEnv> {
+        this.breakEnvs.push(this.cloneEnv(this.env))
+        return this.outcome(false)
+    }
+
+    recordContinue (): FieldBlockExecutionResult<TEnv> {
+        this.continueEnvs.push(this.cloneEnv(this.env))
+        return this.outcome(false)
+    }
+
+    recordThrow (): void {
+        this.throwEnvs.push(this.cloneEnv(this.env))
+    }
+}
+
 export interface FieldScopeEvaluatorOps<TEnv, TOutcome extends FieldBlockOutcome<TEnv>> {
     readonly mayThrowStatement: (statement: FieldStmt) => boolean
     readonly recordThrowPoint: () => void

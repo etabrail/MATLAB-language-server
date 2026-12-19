@@ -49,6 +49,8 @@ export function analyzeForLoopIteration (
             ? end < start ? 0 : Math.floor((end - start) / step) + 1
             : end > start ? 0 : Math.floor((start - end) / -step) + 1
         count = { kind: 'exact', value }
+    } else if (expr.kind === 'cell_literal' && expr.dimensions != null) {
+        count = { kind: 'exact', value: expr.dimensions.columns }
     } else if (expr.kind === 'composite' && expr.matrixShape != null) {
         count = { kind: 'exact', value: expr.matrixShape.columns }
     } else if (expr.kind === 'composite' && expr.subExprs.length === 0 && expr.rawText.startsWith('[') && expr.rawText.endsWith(']')) {
@@ -193,7 +195,7 @@ function executeExactForLoop<TEnv> (params: ExactForLoopParams<TEnv>): ExactForL
     }
 
     const keySubstitution = unroll.keySubstitution
-    const varsToDelete = [loopVar, ...(keySubstitution?.safeAliasVars ?? [])]
+    const temporaryAliasVars = keySubstitution?.safeAliasVars ?? []
     let iterEnv = ops.cloneEnv(entryEnv)
     let iterConditional = incomingConditional
     const breakEnvs: TEnv[] = []
@@ -221,7 +223,8 @@ function executeExactForLoop<TEnv> (params: ExactForLoopParams<TEnv>): ExactForL
         unroll.consumeUnrollStep()
         const keyItem = keySubstitution?.keys[kIdx]
         const bodyStart = ops.cloneEnv(iterEnv)
-        ops.deleteVars(bodyStart, varsToDelete)
+        ops.deleteVars(bodyStart, [loopVar])
+        ops.deleteVars(bodyStart, temporaryAliasVars)
         const iterRes = keySubstitution != null && keyItem != null
             ? keySubstitution.withKeySubst(keyItem, () =>
                 ops.execBody(statement.body, bodyStart, iterConditional, captureThrowPoints)
@@ -261,7 +264,7 @@ function executeExactForLoop<TEnv> (params: ExactForLoopParams<TEnv>): ExactForL
         exitEnvs.push(iterEnv)
     }
     for (const exitEnv of exitEnvs) {
-        ops.deleteVars(exitEnv, varsToDelete)
+        ops.deleteVars(exitEnv, temporaryAliasVars)
     }
     return {
         kind: 'complete',
@@ -327,6 +330,9 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
 
     const exactCount = !isWhile && unroll.facts.count.kind === 'exact' ? unroll.facts.count.value : null
     if (exactCount === 0) {
+        if (statement.loopVar != null) {
+            ops.deleteVars(afterHeaderEnv, [statement.loopVar])
+        }
         return {
             env: afterHeaderEnv,
             canFallThrough: true,
@@ -387,6 +393,7 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
             if (statement.loopVar != null) {
                 ops.deleteVars(bodyStart, [statement.loopVar])
             }
+            ops.deleteVars(bodyStart, unroll.keySubstitution?.safeAliasVars ?? [])
             const bodyRes = ops.execBody(statement.body, bodyStart, bodyConditional, captureThrowPoints)
             throwEnvs.push(...bodyRes.throwEnvs)
             returnEnvs.push(...bodyRes.returnEnvs)

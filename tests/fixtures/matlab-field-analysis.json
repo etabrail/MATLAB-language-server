@@ -244,9 +244,105 @@
     },
     {
       "id": "for-helper",
-      "source": "function v = consumer(flag)\ns = struct('x',1);\nv = 0;\ncheck();\nv = s.x;\nend",
+      "source": "function v = consumer(flag)\ns = struct('x',1);\nv = 0;\ncheck();\nv = s.x;\nend\n",
       "helper": { "name": "check", "source": "function check()\nfor k = [1;2]\nerror('stop');\nend\nend" },
       "visibility": "admitted",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "state-if-after",
+      "source": "function v = consumer()\ns = struct('x',7);\nv = 0;\nk = s;\nif true\nk = 2;\nend\nv = isfield(k,'x');\nend",
+      "visibility": "direct",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "state-loop-empty",
+      "source": "function v = consumer()\ns = struct('x',7);\nv = 0;\nk = s;\nfor k = []\nend\nv = isfield(k,'x');\nend",
+      "visibility": "direct",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "state-loop-rebind",
+      "source": "function v = consumer()\ns = struct('x',7);\nv = 0;\nk = s;\nfor k = 1:2\nk = struct('x',8);\nend\nv = k.x;\nend",
+      "visibility": "direct",
+      "usagePosition": [7, 6],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "state-loop-break",
+      "source": "function v = consumer()\ns = struct('x',7);\nv = 0;\nfor k = 1:2\nk = s;\nbreak;\nend\nv = k.x;\nend",
+      "visibility": "direct",
+      "usagePosition": [7, 6],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "state-loop-continue",
+      "source": "function v = consumer()\ns = struct('x',7);\nv = 0;\nfor k = 1:2\nk = s;\ncontinue;\nend\nv = k.x;\nend",
+      "visibility": "direct",
+      "usagePosition": [7, 6],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "state-loop-helper",
+      "source": "function v = consumer()\ns = struct('x',7);\nv = 0;\nk = check(s);\nv = k.x;\nend",
+      "helper": {
+        "name": "check",
+        "source": "function k = check(s)\nfor k = 1:2\nk = s;\nend\nend"
+      },
+      "visibility": "admitted",
+      "usagePosition": [4, 6],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "state-assert-true",
+      "source": "function v = consumer()\ns = struct('x',7);\nv = 0;\ntry\nassert(true);\ncatch\nv = s.x;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "state-assert-helper",
+      "source": "function v = consumer()\ns = struct('x',7);\nv = 0;\ncheck();\nv = s.x;\nend",
+      "helper": {
+        "name": "check",
+        "source": "function check()\nassert(false);\nend"
+      },
+      "visibility": "admitted",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "state-switch-hit",
+      "source": "function v = consumer()\ns = struct('x',7);\nv = 0;\nswitch 2\ncase {1,2}\ns.x = 2;\notherwise\ns.x = 3;\nend\nv = s.x;\nend",
+      "visibility": "direct",
+      "usagePosition": [9, 6],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "state-switch-helper",
+      "source": "function v = consumer()\ns = struct('x',7);\nv = 0;\ncheck();\nv = s.x;\nend",
+      "helper": {
+        "name": "check",
+        "source": "function check()\nswitch 2\ncase {1,2}\nerror('stop');\notherwise\nreturn;\nend\nend"
+      },
+      "visibility": "admitted",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "state-for-col",
+      "source": "function v = consumer()\ns = struct('x',7);\nv = 0;\nfor k = {1;2}\nv = s.x;\ns = struct('x',8);\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [4, 6],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "state-for-empty",
+      "source": "function v = consumer()\ns = struct('x',7);\nv = 0;\nfor k = {}\nv = s.x;\ns = struct('x',8);\nend\nend",
+      "visibility": "direct",
       "usagePosition": [1, 12],
       "shapePosition": [1, 0]
     }

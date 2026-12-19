@@ -778,5 +778,16 @@ The gate requires every case in Serena's `test/solidlsp/matlab/paired_cases.txt`
 | 456-473 | Omitted and explicit handlers run only on error exits; return, break, continue, nested handlers and rethrow remain distinct, while caught writes retain partial ambiguity evidence. |
 | 474-485 | Ordered literal switch comparisons skip missed and unreachable arms, stop later case effects after a match and retain unknown earlier alternatives. |
 | 486-500 | Matrix columns, scalar strings and stepped integer ranges drive one exact iteration count for direct execution and helper termination. |
+| 501-503 | Rebinding an alias on an unconditional branch removes stale original-key checks while retaining partial usage coverage and complete original-shape evidence (`state-if-after`). |
+| 504-506 | A proven empty loop clears the old loop-variable origin without adding a reader or shape check to the original struct (`state-loop-empty`). |
+| 507-509 | A later constructor inside an exact loop supplies the final read, while the original constructor remains complete and unconsumed (`state-loop-rebind`). |
+| 510-515 | Exact-loop break, final continue and ordinary exit retain the last body assignment in both usage directions and both shape modes (`state-loop-break`, `state-loop-continue`). |
+| 516-518 | Helper loop outputs retain the original producer and final caller reader with complete usage and required shape consumption (`state-loop-helper`). |
+| 519-521 | A bound `assert(true)` returns normally, so its unreachable handler contributes no usage or shape reader (`state-assert-true`). |
+| 522-524 | A bound `assert(false)` helper definitely throws, making the caller read unreachable without changing returning overrides or message-argument reads (`state-assert-helper`). |
+| 525-527 | Literal-cell switch alternatives select only the matching producer and preserve eager operand throws and unknown alternatives (`state-switch-hit`). |
+| 528-530 | Ordered helper switch analysis recognizes a throwing matching cell arm, so the caller read is unreachable (`state-switch-helper`). |
+| 531-533 | A rectangular cell column executes one serial iteration, retaining the initial producer at the body read in both usage directions and shape modes (`state-for-col`). |
+| 534-536 | A known empty cell skips its body and preserves complete original-shape evidence with no readers (`state-for-empty`). |
 
 Release or roll back the two builds together.

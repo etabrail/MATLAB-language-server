@@ -69,6 +69,26 @@ export function compareStaticFieldValues (selector: FieldStaticValue | null, can
     return selector.value === candidate.value ? 'match' : 'miss'
 }
 
+/** Matches scalar and nonempty literal-cell switch alternatives without discarding unknown comparisons. */
+export function compareStaticSwitchCase (selector: FieldStaticValue | null, condition: FieldExpr): SwitchCaseMatch {
+    const scalar = staticFieldValue(condition)
+    if (scalar != null) {
+        return compareStaticFieldValues(selector, scalar)
+    }
+    if (selector == null || condition.kind !== 'cell_literal' || condition.elements.length === 0) {
+        return 'unknown'
+    }
+    let unknown = false
+    for (const element of condition.elements) {
+        const match = compareStaticFieldValues(selector, staticFieldValue(element))
+        if (match === 'match') {
+            return 'match'
+        }
+        unknown ||= match === 'unknown'
+    }
+    return unknown ? 'unknown' : 'miss'
+}
+
 export interface FieldBlockExitFacts {
     readonly canFallThrough: boolean
     readonly allPathsThrow: boolean
@@ -305,12 +325,7 @@ export function analyzeOrderedBranches<TContext, TOutcome> (
         bodyConditional: boolean
     ) => TOutcome,
     facts: (outcome: TOutcome) => OrderedBranchFacts,
-    compareSwitchCase?: (
-        condition: FieldExpr,
-        context: TContext,
-        branchIndex: number,
-        conditionConditional: boolean
-    ) => SwitchCaseMatch
+    switchSelector?: FieldStaticValue | null
 ): OrderedBranchAnalysis {
     let conditionThrew = false
     let anyConditionCanThrow = false
@@ -347,13 +362,10 @@ export function analyzeOrderedBranches<TContext, TOutcome> (
             if (statement.branchKind === 'if') {
                 canEnterBody = outcome.canBeTrue
                 canContinueAfterCondition = outcome.canBeFalse
-            } else if (compareSwitchCase != null) {
-                const match = compareSwitchCase(branch.condExpr, context, branchIndex, conditionConditional)
+            } else {
+                const match = compareStaticSwitchCase(switchSelector ?? null, branch.condExpr)
                 canEnterBody = match !== 'miss'
                 canContinueAfterCondition = match !== 'match'
-            } else {
-                canEnterBody = true
-                canContinueAfterCondition = true
             }
         }
 

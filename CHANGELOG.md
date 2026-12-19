@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Only matched v35 clients are accepted; v34 is rejected.
 
 ### Fixed
+- Kept protocol v54 unchanged while binding field reads to the active execution state, retaining exact-loop assignments through exits, pruning proven assertion and literal-cell switch paths, and deriving serial loop visits from rectangular cell columns.
 - Kept protocol v54 unchanged while preserving handler reachability for composite and unary operations and deriving exact loop visits for character and string matrix literals.
 - Kept protocol v54 unchanged while routing caught errors, returns and loop transfers through distinct field-analysis exits, pruning ordered literal switch arms, and deriving exact loop visits from matrix columns, scalar strings and signed stepped ranges.
 - Kept protocol v54 unchanged while executing short exact `for` loops by iteration count rather than key substitution, folding small integer conditions, preserving local `Inf`/`NaN` bindings, and scoping known dynamic keys to loop bodies without later-use vetoes.

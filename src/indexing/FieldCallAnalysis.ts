@@ -15,7 +15,6 @@ import {
     alwaysThrowsOutcome,
     analyzeExprLogicalOutcome,
     analyzeOrderedBranches,
-    compareStaticFieldValues,
     FieldBlockExitFacts,
     LogicalOutcome,
     staticFieldValue,
@@ -27,6 +26,7 @@ import { analyzeForLoopIteration } from './FieldLoopExecution'
 
 export type FieldCallTarget = ScopeFieldIR | 'external' | 'ambiguous' | 'unavailable'
 export type BoundFieldCallTarget = BoundScopeFieldIR | 'external' | 'ambiguous' | 'unavailable'
+type BoundCallEffect = 'guaranteed_throw' | 'possible_throw' | 'normal_return'
 
 export interface FieldCallAnalysisDependencies {
     readonly pathResolver: Pick<PathResolver, 'resolvePathDetailed'>
@@ -99,6 +99,29 @@ export class FieldCallAnalysis {
         return bound
     }
 
+    private classifyBoundCallEffect (
+        scope: ScopeFieldIR,
+        expr: Extract<FieldExpr, { kind: 'call' }>
+    ): BoundCallEffect {
+        const calleeName = expr.calleeName
+        if (
+            (calleeName === 'error' || calleeName === 'rethrow' || calleeName === 'assert') &&
+            !this.isBuiltinShadowedInWorkspace(scope, calleeName)
+        ) {
+            if (calleeName !== 'assert') {
+                return 'guaranteed_throw'
+            }
+            if (expr.args.length === 1) {
+                const argument = staticFieldValue(expr.args[0])
+                if (argument?.kind === 'logical') {
+                    return argument.value ? 'normal_return' : 'guaranteed_throw'
+                }
+            }
+            return 'possible_throw'
+        }
+        return this.isResolvedAlwaysThrow(this.get(scope, calleeName)) ? 'guaranteed_throw' : 'possible_throw'
+    }
+
     private isPersistentGuardExitExpr (scope: ScopeFieldIR, expr: FieldExpr): boolean {
         if (expr.kind === 'call') {
             const calleeName = expr.calleeName
@@ -106,7 +129,7 @@ export class FieldCallAnalysis {
                 (calleeName === 'error' || calleeName === 'rethrow' || calleeName === 'assert') &&
                 !this.isBuiltinShadowedInWorkspace(scope, calleeName)
             ) {
-                return true
+                return this.classifyBoundCallEffect(scope, expr) !== 'normal_return'
             }
             return this.isResolvedAlwaysThrow(this.get(scope, calleeName))
         }
@@ -150,12 +173,7 @@ export class FieldCallAnalysis {
 
     isDirectAlwaysThrowExpr (sc: ScopeFieldIR, expr: FieldExpr): boolean {
         if (expr.kind === 'call') {
-            const cname = expr.calleeName
-            if ((cname === 'error' || cname === 'rethrow') && !this.isBuiltinShadowedInWorkspace(sc, cname)) {
-                return true
-            }
-            const resolved = this.get(sc, cname)
-            return this.isResolvedAlwaysThrow(resolved)
+            return this.classifyBoundCallEffect(sc, expr) === 'guaranteed_throw'
         }
         if (
             expr.kind === 'var' &&
@@ -454,6 +472,9 @@ export class FieldCallAnalysis {
         if (expr.kind === 'literal' || expr.kind === 'anonymous_func') {
             return false
         }
+        if (expr.kind === 'call' && this.classifyBoundCallEffect(sc, expr) === 'normal_return') {
+            return expr.args.some(arg => this.expressionMayThrow(sc, arg))
+        }
         if (expr.kind === 'var') {
             return !sc.localVarNames.has(expr.name) && !sc.globalVars.has(expr.name) && !sc.persistentVars.has(expr.name)
         }
@@ -570,7 +591,7 @@ export class FieldCallAnalysis {
                     },
                     body => this.analyzeBlockThrowOutcome(sc, body),
                     outcome => outcome,
-                    condition => compareStaticFieldValues(selector, staticFieldValue(condition))
+                    selector
                 )
                 sawMayThrow ||= branch.exit.mayThrow
                 if (branch.exit.allPathsThrow) {

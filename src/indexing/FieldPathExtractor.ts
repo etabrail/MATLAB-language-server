@@ -41,7 +41,6 @@ import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils
 import {
     analyzeExprLogicalOutcome,
     analyzeOrderedBranches,
-    compareStaticFieldValues,
     someAssignmentTargetExpr,
     staticFieldValue
 } from './FieldControlFlow'
@@ -104,6 +103,7 @@ export type FieldExpr =
         readonly elements: readonly FieldExpr[]
         readonly isSingleton: boolean
         readonly isEmpty: boolean
+        readonly dimensions?: { readonly rows: number, readonly columns: number }
         readonly range: Range
     }
     | {
@@ -1236,18 +1236,46 @@ function parseCellLiteralExpr (span: TextSpan, ctx: ParseContext, depth: number)
     const range = ctx.sourceIndex.rangeFromOffsets(span.startOffset, span.endOffset)
     const { spans, hasEmpty } = splitTopLevelSpans(ctx.text, innerStart, innerEnd, ';,')
     if (spans.length === 0 && !hasEmpty) {
-        return { kind: 'cell_literal', elements: [], isSingleton: false, isEmpty: true, range }
+        return {
+            kind: 'cell_literal',
+            elements: [],
+            isSingleton: false,
+            isEmpty: true,
+            dimensions: { rows: 0, columns: 0 },
+            range
+        }
     }
     const elements: FieldExpr[] = []
-    for (const elSpan of spans) {
-        // Also detect whitespace-separated cell elements like `{1 2}`
-        const wsSplit = splitWhitespaceMatrixItems(ctx.text, elSpan.startOffset, elSpan.endOffset)
-        if (wsSplit.length > 1) {
-            for (const sub of wsSplit) {
-                elements.push(parseExpression(sub.startOffset, sub.endOffset, ctx, depth + 1))
+    const rows = splitTopLevelMatrixRows(ctx.text, innerStart, innerEnd)
+    let dimensions: { readonly rows: number, readonly columns: number } | undefined
+    if (rows != null) {
+        let rectangular = true
+        let width: number | null = null
+        for (const row of rows) {
+            const rowItems = splitTopLevelSpans(ctx.text, row.startOffset, row.endOffset, ',')
+            const itemSpans = rowItems.spans.flatMap(item => {
+                const whitespaceItems = splitWhitespaceMatrixItems(ctx.text, item.startOffset, item.endOffset)
+                return whitespaceItems.length > 1 ? whitespaceItems : [item]
+            })
+            rectangular &&= !rowItems.hasEmpty && itemSpans.length > 0
+            if (width == null) {
+                width = itemSpans.length
+            } else if (width !== itemSpans.length) {
+                rectangular = false
             }
-        } else {
-            elements.push(parseExpression(elSpan.startOffset, elSpan.endOffset, ctx, depth + 1))
+            for (const item of itemSpans) {
+                elements.push(parseExpression(item.startOffset, item.endOffset, ctx, depth + 1))
+            }
+        }
+        if (rectangular) {
+            dimensions = { rows: rows.length, columns: width ?? 0 }
+        }
+    } else {
+        for (const span of spans) {
+            const whitespaceItems = splitWhitespaceMatrixItems(ctx.text, span.startOffset, span.endOffset)
+            for (const item of whitespaceItems.length > 1 ? whitespaceItems : [span]) {
+                elements.push(parseExpression(item.startOffset, item.endOffset, ctx, depth + 1))
+            }
         }
     }
     return {
@@ -1255,6 +1283,7 @@ function parseCellLiteralExpr (span: TextSpan, ctx: ParseContext, depth: number)
         elements,
         isSingleton: !hasEmpty && elements.length === 1,
         isEmpty: elements.length === 0,
+        dimensions,
         range
     }
 }
@@ -3293,7 +3322,7 @@ function hasPossibleEarlyExitInBlock (
                     hasContinue: false,
                     mayThrow: earlyExit
                 }),
-                condition => compareStaticFieldValues(selector, staticFieldValue(condition))
+                selector
             )
             if (
                 unsafeBranch ||

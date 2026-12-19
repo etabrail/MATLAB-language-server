@@ -29,7 +29,6 @@ import {
     ALWAYS_THROW_OUTCOME,
     alwaysThrowsOutcome,
     analyzeOrderedBranches,
-    compareStaticFieldValues,
     evaluateLogicalExpr,
     FieldBlockOutcome,
     LogicalOutcome,
@@ -38,7 +37,7 @@ import {
     UNKNOWN_LOGICAL_OUTCOME
 } from './FieldControlFlow'
 import { analyzeForLoopIteration, executeFieldLoop, LoopKeySubstitution } from './FieldLoopExecution'
-import { FieldScopeEvaluator } from './FieldScopeEvaluator'
+import { FieldBlockExecution, FieldScopeEvaluator } from './FieldScopeEvaluator'
 import {
     ClassNameResolutionDeps,
     resolveStaticReceiverClass
@@ -2371,8 +2370,8 @@ async function buildWorkspaceFieldGraph (
                 }
             }
 
-            const getVarVersions = (name: string, range: Range): VersionSet => {
-                const existing = env.get(name)
+            const getVarVersions = (curEnv: VarEnv, name: string, range: Range): VersionSet => {
+                const existing = curEnv.get(name)
                 if (existing != null && existing.size > 0) {
                     return existing
                 }
@@ -2497,15 +2496,6 @@ async function buildWorkspaceFieldGraph (
             }
 
             const evalExpr = (expr: FieldExpr, conditional: boolean, curEnv: VarEnv, suppressBaseRead = false): VersionSet => {
-                // Temporarily swap active env reference via parameter
-                const getVar = (name: string, r: Range): VersionSet => {
-                    const ex = curEnv.get(name)
-                    if (ex != null && ex.size > 0) {
-                        return ex
-                    }
-                    return getVarVersions(name, r)
-                }
-
                 switch (expr.kind) {
                     case 'literal':
                         return new Set()
@@ -2533,7 +2523,7 @@ async function buildWorkspaceFieldGraph (
                                 return outs[0] ?? new Set()
                             }
                         }
-                        const varVs = getVar(expr.name, expr.range)
+                        const varVs = getVarVersions(curEnv, expr.name, expr.range)
                         if (
                             curEnv.has(expr.name) ||
                             sc.localVarNames.has(expr.name) ||
@@ -2555,7 +2545,7 @@ async function buildWorkspaceFieldGraph (
                         return varVs
                     }
                     case 'dotted_access': {
-                        const rootVs = getVar(expr.rootName, expr.componentRanges[0])
+                        const rootVs = getVarVersions(curEnv, expr.rootName, expr.componentRanges[0])
                         if (shouldRecordStructCursor(expr.componentRanges[0])) {
                             iterCursors.push({
                                 range: expr.componentRanges[0],
@@ -4532,60 +4522,25 @@ async function buildWorkspaceFieldGraph (
                 conditional: boolean,
                 captureThrowPoints = false
             ): ExecResult => {
-                let curEnv = startEnv
-                let effConditional = conditional
-                let sawNormalReturn = false
-                const returnEnvs: VarEnv[] = []
-                const breakEnvs: VarEnv[] = []
-                const continueEnvs: VarEnv[] = []
-                const throwEnvs: VarEnv[] = []
+                const block = new FieldBlockExecution(startEnv, conditional, cloneEnv)
+                const { returnEnvs, breakEnvs, continueEnvs, throwEnvs } = block
 
                 const execStatement = (stmt: FieldStmt, stmtIdx: number): ExecResult | null => {
                     switch (stmt.kind) {
                         case 'return': {
-                            attachScopeTaints(curEnv)
-                            returnEnvs.push(cloneEnv(curEnv))
-                            return {
-                                env: curEnv,
-                                canFallThrough: false,
-                                hasNormalReturn: true,
-                                allPathsThrow: false,
-                                returnEnvs,
-                                breakEnvs,
-                                continueEnvs,
-                                throwEnvs
-                            }
+                            attachScopeTaints(block.env)
+                            return block.recordReturn()
                         }
                         case 'break': {
-                            breakEnvs.push(cloneEnv(curEnv))
-                            return {
-                                env: curEnv,
-                                canFallThrough: false,
-                                hasNormalReturn: sawNormalReturn,
-                                allPathsThrow: false,
-                                returnEnvs,
-                                breakEnvs,
-                                continueEnvs,
-                                throwEnvs
-                            }
+                            return block.recordBreak()
                         }
                         case 'continue': {
-                            continueEnvs.push(cloneEnv(curEnv))
-                            return {
-                                env: curEnv,
-                                canFallThrough: false,
-                                hasNormalReturn: sawNormalReturn,
-                                allPathsThrow: false,
-                                returnEnvs,
-                                breakEnvs,
-                                continueEnvs,
-                                throwEnvs
-                            }
+                            return block.recordContinue()
                         }
                         case 'clear': {
                             if (stmt.targets === 'all') {
                                 applyWorkspaceDynamicMutation(
-                                    curEnv,
+                                    block.env,
                                     stmt.range,
                                     stmt.rawText,
                                     `Bare "${stmt.rawText}" clears workspace variables.`,
@@ -4593,14 +4548,14 @@ async function buildWorkspaceFieldGraph (
                                 )
                             } else {
                                 for (const v of stmt.targets) {
-                                    curEnv.delete(v)
+                                    block.env.delete(v)
                                 }
                             }
                             break
                         }
                         case 'bare_load': {
                             applyWorkspaceDynamicMutation(
-                                curEnv,
+                                block.env,
                                 stmt.range,
                                 stmt.rawText,
                                 `Bare "${stmt.rawText}" injects dynamic variables into function workspace.`,
@@ -4611,30 +4566,30 @@ async function buildWorkspaceFieldGraph (
                         case 'syntax_error':
                             break
                         case 'expr': {
-                            evalExpr(stmt.expr, effConditional, curEnv)
+                            evalExpr(stmt.expr, block.conditional, block.env)
                             break
                         }
                         case 'assign': {
-                            const rhsVs = evalExpr(stmt.rhs, effConditional, curEnv)
-                            applyAssignTarget(stmt.lhs, rhsVs, stmt.rawText, effConditional, curEnv)
+                            const rhsVs = evalExpr(stmt.rhs, block.conditional, block.env)
+                            applyAssignTarget(stmt.lhs, rhsVs, stmt.rawText, block.conditional, block.env)
                             break
                         }
                         case 'multi_assign': {
                             let outs: VersionSet[]
                             if (stmt.rhs.kind === 'call') {
-                                outs = evalCallExpr(stmt.rhs, effConditional, curEnv, stmt.targets.length)
+                                outs = evalCallExpr(stmt.rhs, block.conditional, block.env, stmt.targets.length)
                             } else {
-                                const single = evalExpr(stmt.rhs, effConditional, curEnv)
+                                const single = evalExpr(stmt.rhs, block.conditional, block.env)
                                 outs = [single]
                             }
                             for (let i = 0; i < stmt.targets.length; i++) {
-                                applyAssignTarget(stmt.targets[i], outs[i] ?? new Set(), stmt.rawText, effConditional, curEnv)
+                                applyAssignTarget(stmt.targets[i], outs[i] ?? new Set(), stmt.rawText, block.conditional, block.env)
                             }
                             break
                         }
                         case 'struct_merge': {
-                            const dstVs = curEnv.get(stmt.dstVar) ?? new Set<VersionId>()
-                            const srcVs = evalExpr(stmt.srcExpr, effConditional, curEnv, true)
+                            const dstVs = block.env.get(stmt.dstVar) ?? new Set<VersionId>()
+                            const srcVs = evalExpr(stmt.srcExpr, block.conditional, block.env, true)
                             const mergeId = iterGraph.addNode({
                                 kind: 'merge',
                                 id: iterGraph.allocId('merge'),
@@ -4646,7 +4601,7 @@ async function buildWorkspaceFieldGraph (
                                 expression: stmt.rawText,
                                 enclosingScope: sc.qualifiedName
                             })
-                            curEnv.set(stmt.dstVar, new Set([mergeId]))
+                            block.env.set(stmt.dstVar, new Set([mergeId]))
                             if (!isUnspecializedLocalHelper) {
                                 const srcRootName = stmt.srcExpr.kind === 'var'
                                     ? stmt.srcExpr.name
@@ -4663,7 +4618,7 @@ async function buildWorkspaceFieldGraph (
                                     expression: helperContext?.callSiteExpr ?? stmt.rawText,
                                     enclosingScope: sc.qualifiedName,
                                     enclosingScopeKey: sc.scopeKey,
-                                    conditional: effConditional,
+                                    conditional: block.conditional,
                                     viaHelper: helperContext?.helperName,
                                     wasInstantiated: false
                                 }
@@ -4674,7 +4629,7 @@ async function buildWorkspaceFieldGraph (
                         }
                         case 'branch': {
                             if (stmt.switchExpr != null) {
-                                evalExpr(stmt.switchExpr, effConditional, curEnv)
+                                evalExpr(stmt.switchExpr, block.conditional, block.env)
                             }
                             // Special handling: shared persistent init-once guard (`if isempty(expected) ... end`)
                             if (
@@ -4684,7 +4639,7 @@ async function buildWorkspaceFieldGraph (
                                 stmt.branches[0].isEmptyPersistentGuard != null &&
                                 sc.persistentClassifications.get(stmt.branches[0].isEmptyPersistentGuard)?.mode === 'init_once'
                             ) {
-                                const initEnv = cloneEnv(curEnv)
+                                const initEnv = cloneEnv(block.env)
                                 const initRes = execStmts(stmt.branches[0].body, initEnv, false, captureThrowPoints)
                                 returnEnvs.push(...initRes.returnEnvs)
                                 throwEnvs.push(...initRes.throwEnvs)
@@ -4721,7 +4676,7 @@ async function buildWorkspaceFieldGraph (
                                                     reason: `Persistent variable "${pName}" initialization depends on caller arguments (first-call order sensitive).`
                                                 })
                                             }
-                                            curEnv.set(pName, new Set([pNode]))
+                                            block.env.set(pName, new Set([pNode]))
                                         }
                                     }
                                 }
@@ -4730,17 +4685,17 @@ async function buildWorkspaceFieldGraph (
 
                             const liveBranchEnvs: VarEnv[] = []
                             const isSingleUncondIf =
-                                !effConditional &&
+                                !block.conditional &&
                                 stmt.branchKind === 'if' &&
                                 stmt.branches.length === 1 &&
                                 !stmt.hasElseOrOtherwise
-                            let branchTestEnv = cloneEnv(curEnv)
+                            let branchTestEnv = cloneEnv(block.env)
                             const switchSelector = staticFieldValue(stmt.switchExpr)
                             const branchAnalysis = analyzeOrderedBranches(
                                 stmt,
                                 () => ({ env: cloneEnv(branchTestEnv), enforcedCandidateVisits: new Array<RecordedAccessVisit>() }),
                                 (condition, context, brIdx, conditionConditional) => {
-                                    const condEvalConditional = effConditional || conditionConditional
+                                    const condEvalConditional = block.conditional || conditionConditional
                                     const prevEnforcing = activeEnforcingIsfields
                                     const prevVisits = activeEnforcedVisits
                                     let outcome: LogicalOutcome
@@ -4763,7 +4718,7 @@ async function buildWorkspaceFieldGraph (
                                     return outcome
                                 },
                                 (body, context, brIdx, bodyConditional) => {
-                                    const brRes = execStmts(body, context.env, effConditional || bodyConditional, captureThrowPoints)
+                                    const brRes = execStmts(body, context.env, block.conditional || bodyConditional, captureThrowPoints)
                                     returnEnvs.push(...brRes.returnEnvs)
                                     breakEnvs.push(...brRes.breakEnvs)
                                     continueEnvs.push(...brRes.continueEnvs)
@@ -4792,31 +4747,26 @@ async function buildWorkspaceFieldGraph (
                                     hasContinue: brRes.continueEnvs.length > 0,
                                     mayThrow: brRes.throwEnvs.length > 0
                                 }),
-                                condition => compareStaticFieldValues(switchSelector, staticFieldValue(condition))
+                                switchSelector
                             )
                             if (branchAnalysis.fellThroughWithoutBody) {
                                 liveBranchEnvs.push(cloneEnv(branchTestEnv))
                             }
                             if (!branchAnalysis.exit.canFallThrough) {
-                                return {
-                                    env: curEnv,
-                                    canFallThrough: false,
-                                    hasNormalReturn: sawNormalReturn || branchAnalysis.exit.hasNormalReturn,
-                                    allPathsThrow: !sawNormalReturn && branchAnalysis.exit.allPathsThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
-                                    returnEnvs,
-                                    breakEnvs,
-                                    continueEnvs,
-                                    throwEnvs
-                                }
+                                return block.outcome(
+                                    false,
+                                    !block.sawNormalReturn && branchAnalysis.exit.allPathsThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
+                                    block.sawNormalReturn || branchAnalysis.exit.hasNormalReturn
+                                )
                             }
                             if (branchAnalysis.exit.hasNormalReturn) {
-                                sawNormalReturn = true
-                                effConditional = true
+                                block.sawNormalReturn = true
+                                block.conditional = true
                             }
                             if (branchAnalysis.exit.hasBreak || branchAnalysis.exit.hasContinue) {
-                                effConditional = true
+                                block.conditional = true
                             }
-                            curEnv = joinEnvs(liveBranchEnvs, iterGraph)
+                            block.env = joinEnvs(liveBranchEnvs, iterGraph)
                             break
                         }
                         case 'loop': {
@@ -4877,8 +4827,8 @@ async function buildWorkspaceFieldGraph (
                             const MAX_LOOP_ITERS = 4
                             const loopRes = executeFieldLoop({
                                 statement: stmt,
-                                entryEnv: curEnv,
-                                incomingConditional: effConditional,
+                                entryEnv: block.env,
+                                incomingConditional: block.conditional,
                                 captureThrowPoints,
                                 unroll: {
                                     facts: loopFacts,
@@ -5015,27 +4965,22 @@ async function buildWorkspaceFieldGraph (
                             returnEnvs.push(...loopRes.returnEnvs)
                             throwEnvs.push(...loopRes.throwEnvs)
                             if (!loopRes.canFallThrough) {
-                                return {
-                                    env: curEnv,
-                                    canFallThrough: false,
-                                    hasNormalReturn: sawNormalReturn || loopRes.hasNormalReturn,
-                                    allPathsThrow: !sawNormalReturn && loopRes.allPathsThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
-                                    returnEnvs,
-                                    breakEnvs,
-                                    continueEnvs,
-                                    throwEnvs
-                                }
+                                return block.outcome(
+                                    false,
+                                    !block.sawNormalReturn && loopRes.allPathsThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
+                                    block.sawNormalReturn || loopRes.hasNormalReturn
+                                )
                             }
-                            curEnv = loopRes.env
+                            block.env = loopRes.env
                             if (loopRes.hasNormalReturn) {
-                                sawNormalReturn = true
-                                effConditional = true
+                                block.sawNormalReturn = true
+                                block.conditional = true
                             }
                             break
                         }
                         case 'try_catch': {
-                            const preTry = cloneEnv(curEnv)
-                            const tryRes = execStmts(stmt.tryBody, cloneEnv(curEnv), true, true)
+                            const preTry = cloneEnv(block.env)
+                            const tryRes = execStmts(stmt.tryBody, cloneEnv(block.env), true, true)
                             const exitEnvs: VarEnv[] = []
                             let tryCatchHadNormalReturn = tryRes.hasNormalReturn
                             let tryCatchHadBreakOrContinue = tryRes.breakEnvs.length > 0 || tryRes.continueEnvs.length > 0
@@ -5095,25 +5040,20 @@ async function buildWorkspaceFieldGraph (
                                     !catchRes.hasNormalReturn
                             }
                             if (exitEnvs.length === 0) {
-                                return {
-                                    env: curEnv,
-                                    canFallThrough: false,
-                                    hasNormalReturn: sawNormalReturn || tryCatchHadNormalReturn,
-                                    allPathsThrow: !sawNormalReturn && tryCatchAllThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
-                                    returnEnvs,
-                                    breakEnvs,
-                                    continueEnvs,
-                                    throwEnvs
-                                }
+                                return block.outcome(
+                                    false,
+                                    !block.sawNormalReturn && tryCatchAllThrow && breakEnvs.length === 0 && continueEnvs.length === 0,
+                                    block.sawNormalReturn || tryCatchHadNormalReturn
+                                )
                             }
                             if (tryCatchHadNormalReturn) {
-                                sawNormalReturn = true
-                                effConditional = true
+                                block.sawNormalReturn = true
+                                block.conditional = true
                             }
                             if (tryCatchHadBreakOrContinue) {
-                                effConditional = true
+                                block.conditional = true
                             }
-                            curEnv = joinEnvs(exitEnvs, iterGraph)
+                            block.env = joinEnvs(exitEnvs, iterGraph)
                             break
                         }
                     }
@@ -5122,32 +5062,14 @@ async function buildWorkspaceFieldGraph (
 
                 return new FieldScopeEvaluator<VarEnv, ExecResult>({
                     mayThrowStatement: statement => fieldCalls.mayThrowStatement(sc, statement),
-                    recordThrowPoint: () => throwEnvs.push(cloneEnv(curEnv)),
+                    recordThrowPoint: () => block.recordThrow(),
                     executeStatement: execStatement,
                     isMandatoryThrow: error => error === mandatoryThrow,
                     mandatoryThrowOutcome: () => {
-                        throwEnvs.push(cloneEnv(curEnv))
-                        return {
-                            env: curEnv,
-                            canFallThrough: false,
-                            hasNormalReturn: sawNormalReturn,
-                            allPathsThrow: !sawNormalReturn && breakEnvs.length === 0 && continueEnvs.length === 0,
-                            returnEnvs,
-                            breakEnvs,
-                            continueEnvs,
-                            throwEnvs
-                        }
+                        block.recordThrow()
+                        return block.outcome(false, !block.sawNormalReturn && breakEnvs.length === 0 && continueEnvs.length === 0)
                     },
-                    fallthroughOutcome: () => ({
-                        env: curEnv,
-                        canFallThrough: true,
-                        hasNormalReturn: sawNormalReturn,
-                        allPathsThrow: false,
-                        returnEnvs,
-                        breakEnvs,
-                        continueEnvs,
-                        throwEnvs
-                    })
+                    fallthroughOutcome: () => block.outcome(true)
                 }).execute(stmts, captureThrowPoints)
             }
 

@@ -763,4 +763,55 @@ describe('FieldPathExtractor (Wave 9a)', () => {
             }
         }
     })
+
+    it('preserves rectangular cell dimensions without widening character vectors or nested literals', () => {
+        const cases: ReadonlyArray<{
+            readonly header: string
+            readonly dimensions?: { readonly rows: number, readonly columns: number }
+            readonly elements: number
+        }> = [
+            { header: '{}', dimensions: { rows: 0, columns: 0 }, elements: 0 },
+            { header: '{1;2}', dimensions: { rows: 2, columns: 1 }, elements: 2 },
+            { header: '{1,2}', dimensions: { rows: 1, columns: 2 }, elements: 2 },
+            { header: '{1 2}', dimensions: { rows: 1, columns: 2 }, elements: 2 },
+            { header: '{1\n2}', dimensions: { rows: 2, columns: 1 }, elements: 2 },
+            { header: '{1,...\n2}', dimensions: { rows: 1, columns: 2 }, elements: 2 },
+            { header: "{{1,2};'ab'}", dimensions: { rows: 2, columns: 1 }, elements: 2 },
+            { header: "{'ab','c'}", dimensions: { rows: 1, columns: 2 }, elements: 2 },
+            { header: '{1,2;3}', elements: 3 },
+            { header: '{1,,2}', elements: 2 }
+        ]
+        const lines = ['function v = cells()']
+        for (let index = 0; index < cases.length; index++) {
+            lines.push(`for k = ${cases[index].header}`, `v = ${index};`, 'end')
+        }
+        lines.push('end')
+        const source = lines.join('\n')
+        const index = new FileInfoIndex()
+        const ci = index.parseAndStoreCodeInfo(
+            toCanonicalFileUri('/repo/cells.m'),
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeRawFunction('cells', [0, 13, 0, 17], [0, 0, lines.length - 1, 3], { outputArgs: ['v'] })]
+                }
+            }),
+            source
+        )
+        const ir = extractFileFieldPathIR(ci, source, '/repo/cells.m')
+        const loops = ir.scopes[0].statements.filter(statement => statement.kind === 'loop')
+        assert.strictEqual(loops.length, cases.length)
+        for (let index = 0; index < cases.length; index++) {
+            const loop = loops[index]
+            assert.strictEqual(loop.kind, 'loop')
+            if (loop.kind !== 'loop' || loop.iterOrCondExpr?.kind !== 'cell_literal') {
+                assert.fail(`Expected cell loop header for ${cases[index].header}`)
+            }
+            assert.deepStrictEqual(loop.iterOrCondExpr.dimensions, cases[index].dimensions, cases[index].header)
+            assert.strictEqual(loop.iterOrCondExpr.elements.length, cases[index].elements, cases[index].header)
+        }
+    })
 })

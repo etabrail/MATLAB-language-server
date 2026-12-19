@@ -81,6 +81,7 @@ import {
 import {
     captureWorkspaceAnalysisSnapshot,
     classifyClassFolderRelation,
+    classifyWorkspaceEntry,
     collectEligibleWorkspaceKeys,
     ClassFolderRelation,
     isWorkspaceAnalysisSnapshotUnchanged,
@@ -6060,14 +6061,13 @@ function collectClassFolderDiagnostics (
         }
         const key = canonicalFileKey(canonicalDocUri)
         const entry = fileInfoIndex.getEntryByCanonicalKey(key)
-        const isCurrentVersion = entry != null &&
-            (entry.lifecycleState !== 'open' || entry.indexedOpenVersion === doc.version)
+        const classification = classifyWorkspaceEntry(entry, doc.version)
 
-        if (isCurrentVersion && entry.status === 'ok' && entry.codeInfo != null) {
+        if (classification === 'usable') {
             addValidKey(relation, key)
             failedByKey.delete(key)
             skippedByKey.delete(key)
-        } else if (isCurrentVersion && entry.status === 'skippedSizeLimit') {
+        } else if (classification === 'size-skipped') {
             removeValidKey(key)
             failedByKey.delete(key)
             skippedByKey.set(key, canonicalDocUri)

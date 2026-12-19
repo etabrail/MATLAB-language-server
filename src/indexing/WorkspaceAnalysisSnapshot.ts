@@ -3,7 +3,7 @@
 import * as crypto from 'crypto'
 import { TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import FileInfoIndex, { TrackedFileInfoView } from './FileInfoIndex'
+import FileInfoIndex, { FileIndexEntry, TrackedFileInfoView } from './FileInfoIndex'
 import WorkspaceIndexer, { WorkspaceIndexState } from './WorkspaceIndexer'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
 import { Settings } from '../lifecycle/ConfigurationManager'
@@ -277,6 +277,18 @@ export interface EligibleWorkspaceFilesResult {
     readonly skippedFiles: readonly string[]
 }
 
+export type WorkspaceEntryClassification = 'usable' | 'size-skipped' | 'failed'
+
+/** Classify the entry selected by a caller against the current open-document version. */
+export function classifyWorkspaceEntry (entry: FileIndexEntry | undefined, openVersion: number): WorkspaceEntryClassification {
+    const isCurrentVersion = entry != null &&
+        (entry.lifecycleState !== 'open' || entry.indexedOpenVersion === openVersion)
+    if (isCurrentVersion && entry.status === 'ok' && entry.codeInfo != null) {
+        return 'usable'
+    }
+    return isCurrentVersion && entry.status === 'skippedSizeLimit' ? 'size-skipped' : 'failed'
+}
+
 export interface CollectEligibleWorkspaceKeysDeps {
     readonly documentManager: TextDocuments<TextDocument>
     readonly fileInfoIndex: FileInfoIndex
@@ -314,11 +326,10 @@ export function collectEligibleWorkspaceKeys (
         const entry = deps.trackedView != null
             ? deps.trackedView.getEntryByCanonicalKey(docKey)
             : deps.fileInfoIndex.getEntryByCanonicalKey(docKey)
-        const isCurrentVersion = entry != null &&
-            (entry.lifecycleState !== 'open' || entry.indexedOpenVersion === doc.version)
-        if (isCurrentVersion && entry.status === 'ok' && entry.codeInfo != null) {
+        const classification = classifyWorkspaceEntry(entry, doc.version)
+        if (classification === 'usable') {
             eligibleOpenOkKeys.add(docKey)
-        } else if (isCurrentVersion && entry.status === 'skippedSizeLimit') {
+        } else if (classification === 'size-skipped') {
             extraOpenSkippedByKey.set(docKey, canonicalDocUri)
         } else {
             extraOpenFailedByKey.set(docKey, canonicalDocUri)
