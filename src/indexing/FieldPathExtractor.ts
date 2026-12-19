@@ -88,6 +88,7 @@ export type FieldExpr =
         readonly scalarType: 'string' | 'numeric_or_logical'
         readonly stringValue?: string
         readonly logicalValue?: boolean
+        readonly numericValue?: number
         readonly quoteStyle?: 'single' | 'double'
         readonly innerRange?: Range
         readonly range: Range
@@ -236,6 +237,7 @@ export type FieldExpr =
         readonly kind: 'composite'
         readonly subExprs: readonly FieldExpr[]
         readonly isProvenNonCellScalar: boolean
+        readonly integerRange?: readonly [number, number]
         readonly range: Range
         readonly rawText: string
     }
@@ -463,6 +465,7 @@ const PROVEN_NON_CELL_BUILTINS = new Set([
 
 const IDENT_START_RE = /[A-Za-z]/
 const NUMBER_LITERAL_RE = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eEdD][+-]?\d+)?[iIjJ]?$/
+const SMALL_UNSIGNED_DECIMAL_RE = /^\d{1,6}$/
 
 const MATLAB_KEYWORDS = new Set([
     'break', 'case', 'catch', 'classdef', 'continue', 'else', 'elseif', 'end',
@@ -1835,11 +1838,12 @@ function parseExpression (
         }
     }
 
-    // 2. Numeric literal (bare `true`/`false` stay identifiers until name resolution binds them)
-    if (NUMBER_LITERAL_RE.test(rawText) || rawText === 'NaN' || rawText === 'Inf') {
+    // 2. Numeric literal (bare constants stay identifiers until name resolution binds them)
+    if (NUMBER_LITERAL_RE.test(rawText)) {
         return {
             kind: 'literal',
             scalarType: 'numeric_or_logical',
+            numericValue: SMALL_UNSIGNED_DECIMAL_RE.test(rawText) ? Number(rawText) : undefined,
             range
         }
     }
@@ -2007,6 +2011,16 @@ function parseExpression (
                 }
                 ctx.syntaxIssues.length = issueCountBefore
             } else {
+                const numericText = ctx.text.slice(afterStart, trimmed.endOffset)
+                if (NUMBER_LITERAL_RE.test(numericText)) {
+                    const operand = parseExpression(afterStart, trimmed.endOffset, ctx, depth + 1, allowSingleLogicalShortCircuit)
+                    return {
+                        kind: 'unary_not',
+                        operand,
+                        range,
+                        rawText
+                    }
+                }
                 const negLeadId = readIdentifierAt(ctx.text, afterStart)
                 if (negLeadId != null && !MATLAB_KEYWORDS.has(negLeadId.name) && negLeadId.endOffset <= trimmed.endOffset) {
                     const negVarAtom: FieldExpr = {
@@ -2038,6 +2052,24 @@ function parseExpression (
                     }
                     ctx.syntaxIssues.length = issueCountBefore
                 }
+            }
+        }
+    }
+
+    // 6d. Two integer endpoints separated by one colon form a unit-step range
+    const integerRangeMatch = /^(\d{1,6})\s*:\s*(\d{1,6})$/.exec(rawText)
+    if (integerRangeMatch != null) {
+        const colonOffset = trimmed.startOffset + rawText.indexOf(':')
+        const start = parseExpression(trimmed.startOffset, colonOffset, ctx, depth + 1)
+        const end = parseExpression(colonOffset + 1, trimmed.endOffset, ctx, depth + 1)
+        if (start.kind === 'literal' && start.numericValue != null && end.kind === 'literal' && end.numericValue != null) {
+            return {
+                kind: 'composite',
+                subExprs: [start, end],
+                isProvenNonCellScalar: false,
+                integerRange: [start.numericValue, end.numericValue],
+                range,
+                rawText
             }
         }
     }
@@ -3553,7 +3585,6 @@ export interface LoopKeyAliasContext {
     readonly persistentVars: ReadonlySet<string>
     readonly globalVars: ReadonlySet<string>
     readonly outputParams: ReadonlyArray<string | null>
-    readonly laterMentionedVars: ReadonlySet<string>
 }
 
 export function findSafeLoopKeyAlias (
@@ -3583,8 +3614,7 @@ export function findSafeLoopKeyAlias (
                 ctx.nestedMutatedVars.has(aliasVar) ||
                 ctx.persistentVars.has(aliasVar) ||
                 ctx.globalVars.has(aliasVar) ||
-                outputSet.has(aliasVar) ||
-                ctx.laterMentionedVars.has(aliasVar)
+                outputSet.has(aliasVar)
             ) {
                 continue
             }
@@ -4073,22 +4103,24 @@ function detectKeyListParams (
                         ctx.nestedMutatedVars.has(loopVar) ||
                         ctx.persistentVars.has(loopVar) ||
                         ctx.globalVars.has(loopVar) ||
-                        outputSet.has(loopVar) ||
-                        laterMentions.has(loopVar)
+                        outputSet.has(loopVar)
                     ) {
                         invalidUse = true
                         return
                     }
-                    const alias = findSafeLoopKeyAlias(s.body, loopVar, {
+                    let alias = findSafeLoopKeyAlias(s.body, loopVar, {
                         shadowedBuiltins: ctx.shadowedBuiltins,
                         hasWildcardImport: ctx.hasWildcardImport,
                         nestedMutatedVars: ctx.nestedMutatedVars,
                         persistentVars: ctx.persistentVars,
                         globalVars: ctx.globalVars,
-                        outputParams,
-                        laterMentionedVars: laterMentions
+                        outputParams
                     })
+                    if (alias != null && laterMentions.has(alias.aliasVar)) {
+                        alias = null
+                    }
                     const bodyDynKeys = new Set<string>()
+
                     const bodyDynTargets = new Map<string, RawKeyTarget>()
                     collectDynamicKeyVarsInStmts(s.body, bodyDynKeys, bodyDynTargets)
                     const loopVarUsed = bodyDynKeys.has(loopVar)

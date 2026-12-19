@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Only matched v35 clients are accepted; v34 is rejected.
 
 ### Fixed
+- Kept protocol v54 unchanged while executing short exact `for` loops by iteration count rather than key substitution, folding small integer conditions, preserving local `Inf`/`NaN` bindings, and scoping known dynamic keys to loop bodies without later-use vetoes.
 - Prevent stale document-symbol results and out-of-order cache updates while documents are being re-indexed (Addresses [mathworks/MATLAB-language-server#97](https://github.com/mathworks/MATLAB-language-server/issues/97))
 - Return hierarchical document symbols with declaration-name selection ranges when supported by the client (Addresses [mathworks/MATLAB-language-server#95](https://github.com/mathworks/MATLAB-language-server/issues/95))
 - Honor `context.includeDeclaration` for reference requests (Addresses [mathworks/MATLAB-language-server#96](https://github.com/mathworks/MATLAB-language-server/issues/96))

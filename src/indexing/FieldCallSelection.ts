@@ -33,9 +33,9 @@ export class FieldCallSelection {
         return selected
     }
 
-    private selectLogicalBuiltin (
+    private selectConstantBuiltin (
         scope: ScopeFieldIR,
-        name: 'true' | 'false',
+        name: 'true' | 'false' | 'Inf' | 'NaN',
         range: Range,
         boundLambdaParams: ReadonlySet<string>,
         promoteHelperToCall: boolean
@@ -52,7 +52,7 @@ export class FieldCallSelection {
             return {
                 kind: 'literal',
                 scalarType: 'numeric_or_logical',
-                logicalValue: name === 'true',
+                logicalValue: name === 'true' ? true : name === 'false' ? false : undefined,
                 range
             }
         }
@@ -112,14 +112,15 @@ export class FieldCallSelection {
 
         switch (expr.kind) {
             case 'var': {
-                if (expr.name === 'true' || expr.name === 'false') {
-                    return this.selectLogicalBuiltin(scope, expr.name, expr.range, boundLambdaParams, true) ?? expr
+                if (expr.name === 'true' || expr.name === 'false' || expr.name === 'Inf' || expr.name === 'NaN') {
+                    return this.selectConstantBuiltin(scope, expr.name, expr.range, boundLambdaParams, true) ?? expr
                 }
                 return expr
             }
             case 'call': {
-                if ((expr.calleeName === 'true' || expr.calleeName === 'false') && expr.args.length === 0) {
-                    const constant = this.selectLogicalBuiltin(scope, expr.calleeName, expr.range, boundLambdaParams, false)
+                if ((expr.calleeName === 'true' || expr.calleeName === 'false' || expr.calleeName === 'Inf' || expr.calleeName === 'NaN') && expr.args.length === 0) {
+                    const constant = this.selectConstantBuiltin(scope, expr.calleeName, expr.range, boundLambdaParams, false)
+
                     if (constant != null) {
                         return constant
                     }

@@ -20,6 +20,15 @@ interface HelperCall {
     expectedHelperRange: [number, number, number, number]
 }
 
+interface FieldAnalysisCase {
+    id: string
+    source: string
+    helper?: { name: string, source: string }
+    visibility: 'builtin' | 'direct' | 'admitted' | 'hidden' | 'skipped'
+    usagePosition: [number, number]
+    shapePosition: [number, number]
+}
+
 interface MatlabFixtures {
     'matlab-source-revision': {
         vectors: {
@@ -28,6 +37,9 @@ interface MatlabFixtures {
             non_bmp: ClosedSource
             open_bom_crlf: { text: string, textUtf8Sha256: string }
         }
+    }
+    'matlab-field-analysis': {
+        cases: FieldAnalysisCase[]
     }
     'matlab-navigation': {
         fixtures: {

@@ -12,9 +12,14 @@ import {
     UNKNOWN_LOGICAL_OUTCOME
 } from './FieldControlFlow'
 
+export type ForLoopIterationCount =
+    | { readonly kind: 'exact', readonly value: number }
+    | { readonly kind: 'positive' }
+    | { readonly kind: 'unknown' }
+
 export interface ForLoopIterationFacts {
     readonly staticKeys: readonly KeyLiteralItem[] | null
-    readonly isGuaranteedNonEmpty: boolean
+    readonly count: ForLoopIterationCount
 }
 
 /** Derives static serial `for`-loop iteration facts once for both throw summaries and execution. */
@@ -23,16 +28,24 @@ export function analyzeForLoopIteration (
     resolveKeyListVar?: (varName: string) => readonly KeyLiteralItem[] | null
 ): ForLoopIterationFacts {
     if (statement.loopKind !== 'for' || statement.isParfor === true || statement.iterOrCondExpr == null) {
-        return { staticKeys: null, isGuaranteedNonEmpty: false }
+        return { staticKeys: null, count: { kind: 'unknown' } }
     }
-    let staticKeys = parseStaticRowStringArrayLiterals(statement.iterOrCondExpr)
-    if (staticKeys == null && statement.iterOrCondExpr.kind === 'var' && resolveKeyListVar != null) {
-        staticKeys = resolveKeyListVar(statement.iterOrCondExpr.name)
+    const expr = statement.iterOrCondExpr
+    let staticKeys = parseStaticRowStringArrayLiterals(expr)
+    if (staticKeys == null && expr.kind === 'var' && resolveKeyListVar != null) {
+        staticKeys = resolveKeyListVar(expr.name)
     }
-    return {
-        staticKeys,
-        isGuaranteedNonEmpty: staticKeys != null && staticKeys.length >= 1
+    let count: ForLoopIterationCount = { kind: 'unknown' }
+    if (staticKeys != null) {
+        count = { kind: 'exact', value: staticKeys.length }
+    } else if (expr.kind === 'literal' && expr.numericValue != null) {
+        count = { kind: 'exact', value: 1 }
+    } else if (expr.kind === 'composite' && expr.integerRange != null) {
+        count = { kind: 'exact', value: Math.max(0, expr.integerRange[1] - expr.integerRange[0] + 1) }
+    } else if (expr.kind === 'composite' && expr.subExprs.length === 0 && expr.rawText.startsWith('[') && expr.rawText.endsWith(']')) {
+        count = { kind: 'exact', value: 0 }
     }
+    return { staticKeys, count }
 }
 
 export interface LoopBodyResult<TEnv> {
@@ -55,7 +68,7 @@ export interface LoopExecutionResult<TEnv> {
 
 export interface LoopUnrollConfig {
     readonly facts: ForLoopIterationFacts
-    readonly eligibleForUnroll: boolean
+    readonly substituteKeys: boolean
     readonly safeAliasVars: readonly string[]
     readonly canConsumeUnrollStep: () => boolean
     readonly consumeUnrollStep: () => void
@@ -168,7 +181,18 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
     const preSeededBreakEnvs: TEnv[] = []
 
     const staticKeys = unroll.facts.staticKeys
-    if (!isWhile && unroll.eligibleForUnroll && staticKeys != null && staticKeys.length >= 1 && statement.loopVar != null) {
+    const exactCount = !isWhile && unroll.facts.count.kind === 'exact' ? unroll.facts.count.value : null
+    if (exactCount === 0) {
+        return {
+            env: afterHeaderEnv,
+            canFallThrough: true,
+            hasNormalReturn: false,
+            allPathsThrow: false,
+            throwEnvs
+        }
+    }
+    let remainingExactCount = exactCount
+    if (!isWhile && exactCount != null && exactCount > 0 && statement.loopVar != null) {
         if (!unroll.canConsumeUnrollStep()) {
             unrollBudgetExceeded = true
         } else {
@@ -183,20 +207,23 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
             let loopCanFallThrough = true
             let abortedByBudget = false
 
-            for (let kIdx = 0; kIdx < staticKeys.length; kIdx++) {
+            for (let kIdx = 0; kIdx < exactCount; kIdx++) {
                 if (!unroll.canConsumeUnrollStep()) {
                     abortedByBudget = true
                     unrollBudgetExceeded = true
                     break
                 }
                 unroll.consumeUnrollStep()
-                const keyItem = staticKeys[kIdx]
+                const keyItem = staticKeys?.[kIdx]
                 const bodyStart = ops.cloneEnv(iterEnv)
                 ops.deleteVars(bodyStart, varsToDelete)
-                const iterRes = unroll.withKeySubst(keyItem, () =>
-                    ops.execBody(statement.body, bodyStart, iterConditional, captureThrowPoints)
-                )
+                const iterRes = unroll.substituteKeys && keyItem != null
+                    ? unroll.withKeySubst(keyItem, () =>
+                        ops.execBody(statement.body, bodyStart, iterConditional, captureThrowPoints)
+                    )
+                    : ops.execBody(statement.body, bodyStart, iterConditional, captureThrowPoints)
                 completedAnyUnrolledIter = true
+                remainingExactCount = exactCount - kIdx - 1
                 throwEnvs.push(...iterRes.throwEnvs)
                 unrollBreakEnvs.push(...iterRes.breakEnvs)
                 if (iterRes.hasNormalReturn) {
@@ -255,7 +282,9 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
 
     const certainEntry = isWhile
         ? !headerOutcome.canBeFalse
-        : (!completedAnyUnrolledIter && unroll.facts.isGuaranteedNonEmpty)
+        : remainingExactCount != null
+            ? remainingExactCount > 0
+            : unroll.facts.count.kind === 'positive'
 
     const maxIters = (unrollBudgetExceeded || !budgets.canContinueLoopIter()) ? 1 : budgets.maxIterations
     const preLoopEnv = ops.cloneEnv(curEnv)
@@ -296,6 +325,12 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
                         stoppedByReturn = true
                     }
                 }
+                break
+            }
+
+            if (!isWhile && remainingExactCount === 1) {
+                loopExitCandidates.push(...backEdges)
+                loopConverged = true
                 break
             }
 

@@ -260,7 +260,7 @@ The detailed JSON reports `coverage_causes`, `unresolved_candidate_count`, `unre
 
 Both methods return the same `query` structure. The only keys are `sourceId`, `range`, `rootVariable`, `segments`, `enclosingScope` and `origins`. The root variable is a nonempty string. The scope is a string and the origins are an array of strings. Each segment is a nonempty field name. A usage query needs at least one segment. A shape query can select the root with an empty array.
 
-For example, a selection of `radio` in `cfg.radio.channel.gain` has root variable `cfg` and segments `["radio"]`. Selecting `gain` in `isfield(cfg.radio, 'gain')` gives root variable `cfg` and segments `["radio", "gain"]`. The range covers only `gain`. Serena joins the segments with dots for display. Detailed answers use `query.segments` for both methods.
+For example, a selection of `radio` in `cfg.radio.channel.gain` has root variable `cfg` and segments `["radio"]`. Selecting `gain` in `isfield(cfg.radio, 'gain')` gives root variable `cfg` and segments `["radio", "gain"]`. The range covers only `gain`. Serena joins the segments with dots for display. Detailed answers use `query.segments` for both methods. Their `query` object and every admitted unresolved example include the zero-based start `line` and UTF-16 `character`; summary target labels omit coordinates.
 
 Each analyzed response includes a source table. Field usages and sampled shapes also include a site context table. Build the tables after applying the sampling and field limits. IDs are zero-based indices local to the response. Reject unused or duplicate entries and out-of-range IDs.
 
@@ -324,7 +324,7 @@ Add the raw sample length and the unsampled counts for each role to obtain its t
 
 Excluded producers affect production coverage. Excluded readers and checks affect consumption coverage. Mark the affected nodes, their ancestors and overall coverage partial. In this example both modes report four reads. Excluding the helper makes consumption partial and adds one filtered occurrence.
 
-Serena stores `site_mode` on the Python result. In `counts` mode, Python site lists are empty. In `sampled` mode, the result retains all admitted samples even if the answer limit hides them. A detailed sampled answer numbers admitted contexts in first-use order. `site_contexts` contains project-relative paths and the shared expression, scope, syntax kind, conditional flag and optional helper. Each displayed site has `context_id` and the zero-based start `line`. If no sites remain, return an empty table. Counts and reduced answers omit the table. Reducing the answer never triggers another request.
+Serena stores `site_mode` on the Python result. In `counts` mode, Python site lists are empty. In `sampled` mode, the result retains all admitted samples even if the answer limit hides them. A detailed sampled answer numbers admitted contexts in first-use order. `site_contexts` contains project-relative paths and the shared expression, scope, syntax kind, conditional flag and optional helper. Each displayed site has `context_id` and the zero-based start `line` and UTF-16 `character`. If no sites remain, return an empty table. Counts and reduced answers omit the table. Reducing the answer never triggers another request.
 
 #### Source revisions for field results
 
@@ -506,7 +506,7 @@ Serena derives completeness after it applies project rules. If a site loses its 
 
 When several wildcard imports match a call, use qualified names as candidate labels. Keep the list of matches in the candidate records only. This lets Serena omit an ignored match without exposing its path in the reason.
 
-Serena emits one warning for a partial or unsupported result. It counts unresolved sites separately from rejected edges and candidates. The entire answer, including the warning, must fit `max_answer_chars`. A warning requires at least eight characters. For small budgets, prioritize the status and counts. Shortening the answer does not trigger another request.
+Serena emits one warning for a partial or unsupported result. It counts unresolved sites separately from rejected edges and candidates. Full per-site output retains complete ranges. Every reduced resolved or unresolved site retains its zero-based start line and UTF-16 character, while count-only summaries stay compact. The entire answer, including the warning, must fit `max_answer_chars`. A warning requires at least eight characters. For small budgets, prioritize the status and counts. Shortening the answer does not trigger another request.
 
 ### `matlab/planMutation`
 
@@ -769,5 +769,11 @@ The gate requires every case in Serena's `test/solidlsp/matlab/paired_cases.txt`
 | 354-380 | Logical name binding (`paramF`), short-circuit conditional `&`/`|` (`ifAnd`, `throwOr`, `guardAnd`, `skip-body`, `skipBodyTrue`), grouped logical expressions (`nest`, `failAnd`) and helper throw summaries (`callNested`) propagate through field, sampled and counts responses. |
 | 381-404 | `while` condition re-evaluation (`back-new`, `cont-head`, `mixed-head`, `unchanged`, `break-new`) with separate usage and shape expectations and guaranteed-nonempty `for`-loop entry (`forUsed`, `forWriteUsed`, `retFirst`) preserve exact counts, samples and consumption across all three modes. |
 | 405-407 | Same-line field reads (`double`) preserve distinct UTF-16 start columns `(2, 6)` and `(2, 12)` in detailed usages, compact usages and sampled shapes while keeping counts mode free of samples. |
+| 408-419 | Exact one-item and two-item loops (`rewrite-one`, `reverse-one`, `rewrite-two`, `exit-cond`) exclude impossible later visits and preserve conditional exits in both query directions and all three modes. |
+| 420-431 | Empty, scalar and unit-step ranges (`read-empty`, `read-scalar`, `call-numThree`, `write-one`) share entry and termination facts between execution and helper summaries. |
+| 432-440 | Small integer conditions (`if-skip`, `if-unary`, `while-0`) cover short-circuiting, unary negation and zero-trip loops. |
+| 441-446 | Local `Inf` and `NaN` names (`formal-Inf`, `alias-NaN`) retain helper and alias reads instead of folding to built-in constants. |
+| 447-452 | Dynamic loop keys (`keys-display`, `keys-conditional`) retain literal key sites after later key mentions and preserve conditional second-key consumption. |
+| 453-455 | Non-BMP field examples (`cols-emoji`) preserve query and unresolved UTF-16 start columns in usages, sampled shapes and counts shapes. |
 
 Release or roll back the two builds together.

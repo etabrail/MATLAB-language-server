@@ -4801,31 +4801,34 @@ async function buildWorkspaceFieldGraph (
                                 stmt,
                                 varName => keyListSubst?.get(varName) ?? null
                             )
-                            let eligibleForUnroll = false
+                            let substituteKeys = false
                             let safeAlias: { readonly aliasVar: string, readonly assignStmtIdx: number, readonly builtinName: 'char' | 'string' } | null = null
                             if (loopFacts.staticKeys != null && loopFacts.staticKeys.length >= 1 && stmt.loopVar != null) {
                                 const bodyWritten = new Set<string>()
                                 collectWrittenVarsInStmts(stmt.body, bodyWritten)
-                                const laterMentions = new Set<string>()
-                                collectVarMentionsInStmts(stmts.slice(stmtIdx + 1), laterMentions)
                                 if (
                                     !bodyWritten.has(stmt.loopVar) &&
                                     !sc.nestedMutatedVars.has(stmt.loopVar) &&
                                     !sc.persistentVars.has(stmt.loopVar) &&
                                     !sc.globalVars.has(stmt.loopVar) &&
-                                    !outputParamSet.has(stmt.loopVar) &&
-                                    !laterMentions.has(stmt.loopVar)
+                                    !outputParamSet.has(stmt.loopVar)
                                 ) {
-                                    eligibleForUnroll = true
+                                    substituteKeys = true
                                     safeAlias = findSafeLoopKeyAlias(stmt.body, stmt.loopVar, {
                                         shadowedBuiltins: sc.shadowedBuiltins,
                                         hasWildcardImport: sc.hasWildcardImport,
                                         nestedMutatedVars: sc.nestedMutatedVars,
                                         persistentVars: sc.persistentVars,
                                         globalVars: sc.globalVars,
-                                        outputParams: sc.outputParams,
-                                        laterMentionedVars: laterMentions
+                                        outputParams: sc.outputParams
                                     })
+                                    if (safeAlias != null) {
+                                        const laterMentions = new Set<string>()
+                                        collectVarMentionsInStmts(stmts.slice(stmtIdx + 1), laterMentions)
+                                        if (laterMentions.has(safeAlias.aliasVar)) {
+                                            safeAlias = null
+                                        }
+                                    }
                                     if (safeAlias != null && fieldCalls.isBuiltinShadowedInWorkspace(sc, safeAlias.builtinName)) {
                                         safeAlias = null
                                     }
@@ -4840,7 +4843,7 @@ async function buildWorkspaceFieldGraph (
                                 captureThrowPoints,
                                 unroll: {
                                     facts: loopFacts,
-                                    eligibleForUnroll,
+                                    substituteKeys,
                                     safeAliasVars: safeAlias != null ? [safeAlias.aliasVar] : [],
                                     canConsumeUnrollStep: () =>
                                         scopeUnrollSteps < MAX_SCOPE_UNROLL_STEPS &&
@@ -4956,17 +4959,21 @@ async function buildWorkspaceFieldGraph (
                                                 specializedKeyParamNames.add(stmt.loopVar)
                                                 tempSpecKeyVars.push(stmt.loopVar)
                                             }
-                                            const laterMentions = new Set<string>()
-                                            collectVarMentionsInStmts(stmts.slice(stmtIdx + 1), laterMentions)
-                                            const unspecAlias = findSafeLoopKeyAlias(stmt.body, stmt.loopVar, {
+                                            let unspecAlias = findSafeLoopKeyAlias(stmt.body, stmt.loopVar, {
                                                 shadowedBuiltins: sc.shadowedBuiltins,
                                                 hasWildcardImport: sc.hasWildcardImport,
                                                 nestedMutatedVars: sc.nestedMutatedVars,
                                                 persistentVars: sc.persistentVars,
                                                 globalVars: sc.globalVars,
-                                                outputParams: sc.outputParams,
-                                                laterMentionedVars: laterMentions
+                                                outputParams: sc.outputParams
                                             })
+                                            if (unspecAlias != null) {
+                                                const laterMentions = new Set<string>()
+                                                collectVarMentionsInStmts(stmts.slice(stmtIdx + 1), laterMentions)
+                                                if (laterMentions.has(unspecAlias.aliasVar)) {
+                                                    unspecAlias = null
+                                                }
+                                            }
                                             if (
                                                 unspecAlias != null &&
                                                 !fieldCalls.isBuiltinShadowedInWorkspace(sc, unspecAlias.builtinName) &&

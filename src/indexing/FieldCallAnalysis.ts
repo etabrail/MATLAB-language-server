@@ -507,10 +507,14 @@ export class FieldCallAnalysis {
                 if (stmt.loopKind === 'while' && !headerOutcome.canBeTrue) {
                     continue
                 }
+                const iterationCount = stmt.loopKind === 'for' ? analyzeForLoopIteration(stmt).count : null
+                if (iterationCount?.kind === 'exact' && iterationCount.value === 0) {
+                    continue
+                }
                 const bodyOutcome = this.analyzeBlockThrowOutcome(sc, stmt.body)
                 const certainEntry = stmt.loopKind === 'while'
                     ? !headerOutcome.canBeFalse
-                    : analyzeForLoopIteration(stmt).isGuaranteedNonEmpty
+                    : iterationCount?.kind === 'positive' || (iterationCount?.kind === 'exact' && iterationCount.value > 0)
                 if (
                     certainEntry &&
                     bodyOutcome.alwaysThrows &&

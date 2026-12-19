@@ -114,6 +114,9 @@ export function evaluateLogicalExpr (
         if (expr.logicalValue === false) {
             return FALSE_LOGICAL_OUTCOME
         }
+        if (expr.numericValue != null) {
+            return expr.numericValue === 0 ? FALSE_LOGICAL_OUTCOME : TRUE_LOGICAL_OUTCOME
+        }
         return evaluateOther(expr, conditional)
     }
     if (expr.kind === 'unary_not') {
