@@ -43,6 +43,7 @@ import {
     analyzeOrderedBranches,
     someAssignmentTargetExpr,
     someFieldExprChild,
+    someFieldStmtChild,
     staticFieldValue
 } from './FieldControlFlow'
 
@@ -3275,13 +3276,6 @@ function hasPossibleEarlyExitInBlock (
     return false
 }
 
-function collectReferencedVarsInTarget (lhs: AssignLhsTarget, out: Set<string>): void {
-    someAssignmentTargetExpr(lhs, expr => {
-        collectReferencedVarsInExpr(expr, NO_BOUND_PARAMS, out)
-        return false
-    })
-}
-
 function collectReferencedVarsInStmts (stmts: readonly FieldStmt[], out: Set<string>): void {
     for (const s of stmts) {
         collectReferencedVarsInStmt(s, out)
@@ -3289,38 +3283,20 @@ function collectReferencedVarsInStmts (stmts: readonly FieldStmt[], out: Set<str
 }
 
 function collectReferencedVarsInStmt (s: FieldStmt, out: Set<string>): void {
-    if (s.kind === 'assign') {
-        collectReferencedVarsInTarget(s.lhs, out)
-        collectReferencedVarsInExpr(s.rhs, NO_BOUND_PARAMS, out)
-    } else if (s.kind === 'multi_assign') {
-        for (const t of s.targets) {
-            collectReferencedVarsInTarget(t, out)
-        }
-        collectReferencedVarsInExpr(s.rhs, NO_BOUND_PARAMS, out)
-    } else if (s.kind === 'expr') {
-        collectReferencedVarsInExpr(s.expr, NO_BOUND_PARAMS, out)
-    } else if (s.kind === 'branch') {
-        if (s.switchExpr != null) {
-            collectReferencedVarsInExpr(s.switchExpr, NO_BOUND_PARAMS, out)
-        }
-        for (const b of s.branches) {
-            if (b.condExpr != null) {
-                collectReferencedVarsInExpr(b.condExpr, NO_BOUND_PARAMS, out)
-            }
-            collectReferencedVarsInStmts(b.body, out)
-        }
-    } else if (s.kind === 'loop') {
-        if (s.iterOrCondExpr != null) {
-            collectReferencedVarsInExpr(s.iterOrCondExpr, NO_BOUND_PARAMS, out)
-        }
-        collectReferencedVarsInStmts(s.body, out)
-    } else if (s.kind === 'try_catch') {
-        collectReferencedVarsInStmts(s.tryBody, out)
-        collectReferencedVarsInStmts(s.catchBody, out)
-    } else if (s.kind === 'struct_merge') {
+    if (s.kind === 'struct_merge') {
         out.add(s.dstVar)
-        collectReferencedVarsInExpr(s.srcExpr, NO_BOUND_PARAMS, out)
     }
+    someFieldStmtChild(s, {
+        onExpr: expr => {
+            collectReferencedVarsInExpr(expr, NO_BOUND_PARAMS, out)
+            return false
+        },
+        onBlock: body => {
+            collectReferencedVarsInStmts(body, out)
+            return false
+        },
+        includeStructMergeFallback: false
+    })
 }
 
 function classifyPersistentVars (
@@ -3522,37 +3498,21 @@ function collectDynamicKeyVarsInTarget (lhs: AssignLhsTarget, out: Set<string>, 
 
 function collectDynamicKeyVarsInStmts (stmts: readonly FieldStmt[], out: Set<string>, targets: Map<string, RawKeyTarget>): void {
     for (const s of stmts) {
-        if (s.kind === 'assign') {
-            collectDynamicKeyVarsInTarget(s.lhs, out, targets)
-            collectDynamicKeyVarsInExpr(s.rhs, out, targets)
-        } else if (s.kind === 'multi_assign') {
-            for (const t of s.targets) {
-                collectDynamicKeyVarsInTarget(t, out, targets)
-            }
-            collectDynamicKeyVarsInExpr(s.rhs, out, targets)
-        } else if (s.kind === 'expr') {
-            collectDynamicKeyVarsInExpr(s.expr, out, targets)
-        } else if (s.kind === 'branch') {
-            if (s.switchExpr != null) {
-                collectDynamicKeyVarsInExpr(s.switchExpr, out, targets)
-            }
-            for (const b of s.branches) {
-                if (b.condExpr != null) {
-                    collectDynamicKeyVarsInExpr(b.condExpr, out, targets)
-                }
-                collectDynamicKeyVarsInStmts(b.body, out, targets)
-            }
-        } else if (s.kind === 'loop') {
-            if (s.iterOrCondExpr != null) {
-                collectDynamicKeyVarsInExpr(s.iterOrCondExpr, out, targets)
-            }
-            collectDynamicKeyVarsInStmts(s.body, out, targets)
-        } else if (s.kind === 'try_catch') {
-            collectDynamicKeyVarsInStmts(s.tryBody, out, targets)
-            collectDynamicKeyVarsInStmts(s.catchBody, out, targets)
-        } else if (s.kind === 'struct_merge') {
-            collectDynamicKeyVarsInExpr(s.srcExpr, out, targets)
-        }
+        someFieldStmtChild(s, {
+            onExpr: expr => {
+                collectDynamicKeyVarsInExpr(expr, out, targets)
+                return false
+            },
+            onTarget: target => {
+                collectDynamicKeyVarsInTarget(target, out, targets)
+                return false
+            },
+            onBlock: body => {
+                collectDynamicKeyVarsInStmts(body, out, targets)
+                return false
+            },
+            includeStructMergeFallback: false
+        })
     }
 }
 

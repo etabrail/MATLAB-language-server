@@ -311,6 +311,42 @@ export function someAssignmentTargetExpr (
     return target.kind === 'indexed' && target.indexExprs.some(predicate)
 }
 
+export interface FieldStmtVisitor {
+    readonly onExpr: (expr: FieldExpr) => boolean
+    readonly onTarget?: (target: AssignLhsTarget) => boolean
+    readonly onBlock: (stmts: readonly FieldStmt[]) => boolean
+    readonly includeStructMergeFallback: boolean
+}
+
+/** Visits direct expressions, assignment targets, and child blocks of a statement until one matches. */
+export function someFieldStmtChild (stmt: FieldStmt, visitor: FieldStmtVisitor): boolean {
+    const visitTarget = visitor.onTarget ?? (target => someAssignmentTargetExpr(target, visitor.onExpr))
+    switch (stmt.kind) {
+        case 'assign':
+            return visitTarget(stmt.lhs) || visitor.onExpr(stmt.rhs)
+        case 'multi_assign':
+            return stmt.targets.some(visitTarget) || visitor.onExpr(stmt.rhs)
+        case 'expr':
+            return visitor.onExpr(stmt.expr)
+        case 'branch':
+            return (stmt.switchExpr != null && visitor.onExpr(stmt.switchExpr)) ||
+                stmt.branches.some(branch =>
+                    (branch.condExpr != null && visitor.onExpr(branch.condExpr)) ||
+                    visitor.onBlock(branch.body)
+                )
+        case 'loop':
+            return (stmt.iterOrCondExpr != null && visitor.onExpr(stmt.iterOrCondExpr)) ||
+                visitor.onBlock(stmt.body)
+        case 'try_catch':
+            return visitor.onBlock(stmt.tryBody) || visitor.onBlock(stmt.catchBody)
+        case 'struct_merge':
+            return visitor.onExpr(stmt.srcExpr) ||
+                (visitor.includeStructMergeFallback && visitor.onBlock(stmt.fallbackStmts))
+        default:
+            return false
+    }
+}
+
 export interface OrderedBranchFacts extends FieldBlockExitFacts {}
 
 export interface OrderedBranchAnalysis {

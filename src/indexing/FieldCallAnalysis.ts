@@ -22,6 +22,7 @@ import {
     staticFieldValue,
     someAssignmentTargetExpr,
     someFieldExprChild,
+    someFieldStmtChild,
     UNKNOWN_LOGICAL_OUTCOME
 } from './FieldControlFlow'
 import { analyzeForLoopIteration } from './FieldLoopExecution'
@@ -152,54 +153,14 @@ export class FieldCallAnalysis {
         predicate: (expr: FieldExpr) => boolean,
         stmtPredicate?: (stmt: FieldStmt) => boolean
     ): boolean {
-        for (const stmt of stmts) {
-            if (stmtPredicate?.(stmt) === true) {
-                return true
-            }
-            if (stmt.kind === 'expr' && predicate(stmt.expr)) {
-                return true
-            }
-            if (stmt.kind === 'assign' && (
-                someAssignmentTargetExpr(stmt.lhs, predicate) ||
-                predicate(stmt.rhs)
-            )) {
-                return true
-            }
-            if (stmt.kind === 'multi_assign' && (
-                stmt.targets.some(t => someAssignmentTargetExpr(t, predicate)) ||
-                predicate(stmt.rhs)
-            )) {
-                return true
-            }
-            if (stmt.kind === 'branch' && (
-                (stmt.switchExpr != null && predicate(stmt.switchExpr)) ||
-                stmt.branches.some(b =>
-                    (b.condExpr != null && predicate(b.condExpr)) ||
-                    this.stmtsMatchExpr(b.body, predicate, stmtPredicate)
-                )
-            )) {
-                return true
-            }
-            if (stmt.kind === 'loop' && (
-                (stmt.iterOrCondExpr != null && predicate(stmt.iterOrCondExpr)) ||
-                this.stmtsMatchExpr(stmt.body, predicate, stmtPredicate)
-            )) {
-                return true
-            }
-            if (stmt.kind === 'try_catch' && (
-                this.stmtsMatchExpr(stmt.tryBody, predicate, stmtPredicate) ||
-                this.stmtsMatchExpr(stmt.catchBody, predicate, stmtPredicate)
-            )) {
-                return true
-            }
-            if (stmt.kind === 'struct_merge' && (
-                predicate(stmt.srcExpr) ||
-                this.stmtsMatchExpr(stmt.fallbackStmts, predicate, stmtPredicate)
-            )) {
-                return true
-            }
-        }
-        return false
+        return stmts.some(stmt =>
+            stmtPredicate?.(stmt) === true ||
+            someFieldStmtChild(stmt, {
+                onExpr: predicate,
+                onBlock: body => this.stmtsMatchExpr(body, predicate, stmtPredicate),
+                includeStructMergeFallback: true
+            })
+        )
     }
 
     private calleeMutatesCallerWorkspace (sc: ScopeFieldIR, calleeName: string): boolean {
@@ -470,54 +431,27 @@ export class FieldCallAnalysis {
         })
     }
 
-    private collectCallsInTarget (lhs: AssignLhsTarget, localVars: ReadonlySet<string>, out: Set<string>): void {
-        someAssignmentTargetExpr(lhs, expr => {
-            this.collectCallsInExpr(expr, localVars, out)
-            return false
-        })
-    }
-
     private collectCallsInStmts (stmts: readonly FieldStmt[], localVars: ReadonlySet<string>, out: Set<string>): void {
         for (const s of stmts) {
-            if (s.kind === 'assign') {
-                this.collectCallsInTarget(s.lhs, localVars, out)
-                this.collectCallsInExpr(s.rhs, localVars, out)
-            } else if (s.kind === 'multi_assign') {
-                for (const t of s.targets) {
-                    this.collectCallsInTarget(t, localVars, out)
-                }
-                this.collectCallsInExpr(s.rhs, localVars, out)
-            } else if (s.kind === 'expr') {
-                this.collectCallsInExpr(s.expr, localVars, out)
-            } else if (s.kind === 'branch') {
-                if (s.switchExpr != null) {
-                    this.collectCallsInExpr(s.switchExpr, localVars, out)
-                }
-                for (const b of s.branches) {
-                    if (b.condExpr != null) {
-                        this.collectCallsInExpr(b.condExpr, localVars, out)
-                    }
-                    this.collectCallsInStmts(b.body, localVars, out)
-                }
-            } else if (s.kind === 'loop') {
-                if (s.iterOrCondExpr != null) {
-                    this.collectCallsInExpr(s.iterOrCondExpr, localVars, out)
-                }
-                if (s.loopKind === 'for' && s.isParfor !== true && s.loopVar != null) {
-                    out.add('char')
-                    out.add('string')
-                }
-                this.collectCallsInStmts(s.body, localVars, out)
-            } else if (s.kind === 'try_catch') {
-                this.collectCallsInStmts(s.tryBody, localVars, out)
-                this.collectCallsInStmts(s.catchBody, localVars, out)
+            if (s.kind === 'loop' && s.loopKind === 'for' && s.isParfor !== true && s.loopVar != null) {
+                out.add('char')
+                out.add('string')
             } else if (s.kind === 'struct_merge') {
-                this.collectCallsInExpr(s.srcExpr, localVars, out)
                 for (const b of s.requiredBuiltins) {
                     out.add(b)
                 }
-                this.collectCallsInStmts(s.fallbackStmts, localVars, out)
             }
+            someFieldStmtChild(s, {
+                onExpr: expr => {
+                    this.collectCallsInExpr(expr, localVars, out)
+                    return false
+                },
+                onBlock: body => {
+                    this.collectCallsInStmts(body, localVars, out)
+                    return false
+                },
+                includeStructMergeFallback: true
+            })
         }
     }
 
