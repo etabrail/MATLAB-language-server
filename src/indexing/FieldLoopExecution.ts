@@ -135,6 +135,127 @@ function finalizeLoopOutcome<TEnv> (
     }
 }
 
+interface ExactForLoopParams<TEnv> {
+    readonly statement: Extract<FieldStmt, { kind: 'loop' }>
+    readonly loopVar: string
+    readonly entryEnv: TEnv
+    readonly incomingConditional: boolean
+    readonly captureThrowPoints: boolean
+    readonly exactCount: number
+    readonly unroll: LoopUnrollConfig
+    readonly ops: LoopExecutionOps<TEnv>
+    readonly throwEnvs: TEnv[]
+}
+
+interface ExactForLoopFallback<TEnv> {
+    readonly entryEnv: TEnv
+    readonly remainingCount: number
+    readonly breakEnvs: readonly TEnv[]
+    readonly hadNormalReturn: boolean
+    readonly conditional: boolean
+}
+
+type ExactForLoopOutcome<TEnv> =
+    | { readonly kind: 'complete', readonly result: LoopExecutionResult<TEnv> }
+    | { readonly kind: 'fallback', readonly fallback: ExactForLoopFallback<TEnv> }
+
+/** Executes an exact nonempty serial loop, returning one explicit state transition on budget exhaustion. */
+function executeExactForLoop<TEnv> (params: ExactForLoopParams<TEnv>): ExactForLoopOutcome<TEnv> {
+    const { statement, loopVar, entryEnv, incomingConditional, captureThrowPoints, exactCount, unroll, ops, throwEnvs } = params
+    if (!unroll.canConsumeUnrollStep()) {
+        return {
+            kind: 'fallback',
+            fallback: {
+                entryEnv,
+                remainingCount: exactCount,
+                breakEnvs: [],
+                hadNormalReturn: false,
+                conditional: incomingConditional
+            }
+        }
+    }
+
+    const varsToDelete = [loopVar, ...unroll.safeAliasVars]
+    let iterEnv = ops.cloneEnv(entryEnv)
+    let iterConditional = incomingConditional
+    const breakEnvs: TEnv[] = []
+    let hadNormalReturn = false
+    let stoppedByThrow = false
+    let stoppedByReturn = false
+    let loopCanFallThrough = true
+    let completedIterations = 0
+
+    for (let kIdx = 0; kIdx < exactCount; kIdx++) {
+        if (!unroll.canConsumeUnrollStep()) {
+            return {
+                kind: 'fallback',
+                fallback: {
+                    entryEnv: completedIterations > 0 ? iterEnv : ops.joinEnvs([entryEnv, iterEnv]),
+                    remainingCount: exactCount - completedIterations,
+                    breakEnvs,
+                    hadNormalReturn,
+                    conditional: iterConditional
+                }
+            }
+        }
+        unroll.consumeUnrollStep()
+        const keyItem = unroll.facts.staticKeys?.[kIdx]
+        const bodyStart = ops.cloneEnv(iterEnv)
+        ops.deleteVars(bodyStart, varsToDelete)
+        const iterRes = unroll.substituteKeys && keyItem != null
+            ? unroll.withKeySubst(keyItem, () =>
+                ops.execBody(statement.body, bodyStart, iterConditional, captureThrowPoints)
+            )
+            : ops.execBody(statement.body, bodyStart, iterConditional, captureThrowPoints)
+        completedIterations += 1
+        throwEnvs.push(...iterRes.throwEnvs)
+        breakEnvs.push(...iterRes.breakEnvs)
+        if (iterRes.hasNormalReturn) {
+            hadNormalReturn = true
+            iterConditional = true
+        }
+        if (iterRes.breakEnvs.length > 0) {
+            iterConditional = true
+        }
+        const nextIterEntries: TEnv[] = [...iterRes.continueEnvs]
+        if (iterRes.canFallThrough) {
+            nextIterEntries.push(iterRes.env)
+        }
+        if (nextIterEntries.length === 0) {
+            loopCanFallThrough = false
+            if (iterRes.breakEnvs.length === 0) {
+                if (iterRes.allPathsThrow && !iterRes.hasNormalReturn) {
+                    stoppedByThrow = true
+                } else if (iterRes.hasNormalReturn) {
+                    stoppedByReturn = true
+                }
+            }
+            break
+        }
+        iterEnv = ops.joinEnvs(nextIterEntries)
+    }
+
+    const exitEnvs: TEnv[] = [...breakEnvs]
+    if (loopCanFallThrough) {
+        exitEnvs.push(iterEnv)
+    }
+    for (const exitEnv of exitEnvs) {
+        ops.deleteVars(exitEnv, varsToDelete)
+    }
+    return {
+        kind: 'complete',
+        result: finalizeLoopOutcome(
+            entryEnv,
+            exitEnvs,
+            hadNormalReturn,
+            stoppedByThrow,
+            stoppedByReturn,
+            throwEnvs,
+            ops.joinEnvs
+        )
+    }
+}
+
 /**
  * Executes one `for`, `parfor`, or `while` loop with shared entry, continuation,
  * back-edge re-testing, exit, convergence, and budget rules.
@@ -177,10 +298,8 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
     let effConditional = incomingConditional
     let sawNormalReturn = false
     let unrollBudgetExceeded = false
-    let completedAnyUnrolledIter = false
     const preSeededBreakEnvs: TEnv[] = []
 
-    const staticKeys = unroll.facts.staticKeys
     const exactCount = !isWhile && unroll.facts.count.kind === 'exact' ? unroll.facts.count.value : null
     if (exactCount === 0) {
         return {
@@ -193,94 +312,27 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
     }
     let remainingExactCount = exactCount
     if (!isWhile && exactCount != null && exactCount > 0 && statement.loopVar != null) {
-        if (!unroll.canConsumeUnrollStep()) {
-            unrollBudgetExceeded = true
-        } else {
-            const loopVar = statement.loopVar
-            const varsToDelete = [loopVar, ...unroll.safeAliasVars]
-            let iterEnv = ops.cloneEnv(curEnv)
-            let iterConditional = effConditional
-            const unrollBreakEnvs: TEnv[] = []
-            let unrollHadNormalReturn = false
-            let stoppedByThrow = false
-            let stoppedByReturn = false
-            let loopCanFallThrough = true
-            let abortedByBudget = false
-
-            for (let kIdx = 0; kIdx < exactCount; kIdx++) {
-                if (!unroll.canConsumeUnrollStep()) {
-                    abortedByBudget = true
-                    unrollBudgetExceeded = true
-                    break
-                }
-                unroll.consumeUnrollStep()
-                const keyItem = staticKeys?.[kIdx]
-                const bodyStart = ops.cloneEnv(iterEnv)
-                ops.deleteVars(bodyStart, varsToDelete)
-                const iterRes = unroll.substituteKeys && keyItem != null
-                    ? unroll.withKeySubst(keyItem, () =>
-                        ops.execBody(statement.body, bodyStart, iterConditional, captureThrowPoints)
-                    )
-                    : ops.execBody(statement.body, bodyStart, iterConditional, captureThrowPoints)
-                completedAnyUnrolledIter = true
-                remainingExactCount = exactCount - kIdx - 1
-                throwEnvs.push(...iterRes.throwEnvs)
-                unrollBreakEnvs.push(...iterRes.breakEnvs)
-                if (iterRes.hasNormalReturn) {
-                    unrollHadNormalReturn = true
-                    iterConditional = true
-                }
-                if (iterRes.breakEnvs.length > 0) {
-                    iterConditional = true
-                }
-                const nextIterEntries: TEnv[] = [...iterRes.continueEnvs]
-                if (iterRes.canFallThrough) {
-                    nextIterEntries.push(iterRes.env)
-                }
-                if (nextIterEntries.length === 0) {
-                    loopCanFallThrough = false
-                    if (iterRes.breakEnvs.length === 0) {
-                        if (iterRes.allPathsThrow && !iterRes.hasNormalReturn) {
-                            stoppedByThrow = true
-                        } else if (iterRes.hasNormalReturn) {
-                            stoppedByReturn = true
-                        }
-                    }
-                    break
-                }
-                iterEnv = ops.joinEnvs(nextIterEntries)
-            }
-
-            if (!abortedByBudget) {
-                const exitEnvs: TEnv[] = [...unrollBreakEnvs]
-                if (loopCanFallThrough) {
-                    exitEnvs.push(iterEnv)
-                }
-                for (const ex of exitEnvs) {
-                    ops.deleteVars(ex, varsToDelete)
-                }
-                return finalizeLoopOutcome(
-                    curEnv,
-                    exitEnvs,
-                    unrollHadNormalReturn,
-                    stoppedByThrow,
-                    stoppedByReturn,
-                    throwEnvs,
-                    ops.joinEnvs
-                )
-            }
-
-            // Budget exhausted mid-unroll: keep break exits separate and continue from completed progress.
-            preSeededBreakEnvs.push(...unrollBreakEnvs)
-            curEnv = completedAnyUnrolledIter ? iterEnv : ops.joinEnvs([curEnv, iterEnv])
-            if (unrollHadNormalReturn) {
-                sawNormalReturn = true
-                effConditional = true
-            }
-            if (unrollBreakEnvs.length > 0) {
-                effConditional = true
-            }
+        const exactExecution = executeExactForLoop({
+            statement,
+            loopVar: statement.loopVar,
+            entryEnv: curEnv,
+            incomingConditional: effConditional,
+            captureThrowPoints,
+            exactCount,
+            unroll,
+            ops,
+            throwEnvs
+        })
+        if (exactExecution.kind === 'complete') {
+            return exactExecution.result
         }
+        const fallback = exactExecution.fallback
+        unrollBudgetExceeded = true
+        curEnv = fallback.entryEnv
+        effConditional = fallback.conditional
+        sawNormalReturn = fallback.hadNormalReturn
+        remainingExactCount = fallback.remainingCount
+        preSeededBreakEnvs.push(...fallback.breakEnvs)
     }
 
     const certainEntry = isWhile
