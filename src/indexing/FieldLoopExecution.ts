@@ -31,7 +31,8 @@ export type ForLoopHeaderOutcome<TValue> =
 /** Derives static serial `for`-loop iteration facts once for both throw summaries and execution. */
 export function analyzeForLoopIteration (
     statement: Extract<FieldStmt, { kind: 'loop' }>,
-    resolveKeyListVar?: (varName: string) => readonly KeyLiteralItem[] | null
+    resolveKeyListVar?: (varName: string) => readonly KeyLiteralItem[] | null,
+    isScalarStructExpr?: (expr: FieldExpr) => boolean
 ): ForLoopIterationFacts {
     if (statement.loopKind !== 'for' || statement.isParfor === true || statement.iterOrCondExpr == null) {
         return { staticKeys: null, count: { kind: 'unknown' } }
@@ -60,6 +61,8 @@ export function analyzeForLoopIteration (
         count = { kind: 'exact', value: expr.matrixShape.columns }
     } else if (expr.kind === 'composite' && expr.subExprs.length === 0 && expr.rawText.startsWith('[') && expr.rawText.endsWith(']')) {
         count = { kind: 'exact', value: 0 }
+    } else if (isScalarStructExpr?.(expr) === true) {
+        count = { kind: 'exact', value: 1 }
     }
     return { staticKeys, count }
 }

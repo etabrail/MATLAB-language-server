@@ -6,6 +6,7 @@ import {
     AssignLhsTarget,
     BoundScopeFieldIR,
     classifyBoundPersistentVars,
+    collectWrittenVarsInStmts,
     FieldExpr,
     FieldStmt,
     FileFieldPathIR,
@@ -529,20 +530,136 @@ export class FieldCallAnalysis {
         }
     }
 
-    private analyzeBlockThrowOutcome (sc: ScopeFieldIR, stmts: readonly FieldStmt[]): FieldBlockExitFacts {
+    private canTrackScalarStructLocal (sc: ScopeFieldIR, varName: string): boolean {
+        return !sc.nestedMutatedVars.has(varName) && !sc.globalVars.has(varName) && !sc.persistentVars.has(varName)
+    }
+
+    private isScalarStructExpr (expr: FieldExpr, scalarLocals: ReadonlySet<string>): boolean {
+        if (expr.kind === 'struct_literal') {
+            return expr.shape === 'scalar' && expr.operands.every(operand => operand.knownKey != null)
+        }
+        return expr.kind === 'var' && scalarLocals.has(expr.name)
+    }
+
+    private exprMayMutateWorkspace (sc: ScopeFieldIR, expr: FieldExpr): boolean {
+        if (expr.kind === 'call') {
+            const name = expr.calleeName
+            if (
+                (name === 'eval' || name === 'evalin' || name === 'assignin' || name === 'load' || name === 'clear') &&
+                !this.isBuiltinShadowedInWorkspace(sc, name)
+            ) {
+                return true
+            }
+        }
+        return someFieldExprChild(expr, (child, evaluation) =>
+            evaluation !== 'deferred' && this.exprMayMutateWorkspace(sc, child)
+        )
+    }
+
+    private stmtsMayMutateWorkspace (sc: ScopeFieldIR, stmts: readonly FieldStmt[]): boolean {
+        for (const stmt of stmts) {
+            if (stmt.kind === 'bare_load' || (stmt.kind === 'clear' && stmt.targets === 'all')) {
+                return true
+            }
+            if (stmt.kind === 'expr' && this.exprMayMutateWorkspace(sc, stmt.expr)) {
+                return true
+            }
+            if (stmt.kind === 'assign' && (
+                someAssignmentTargetExpr(stmt.lhs, e => this.exprMayMutateWorkspace(sc, e)) ||
+                this.exprMayMutateWorkspace(sc, stmt.rhs)
+            )) {
+                return true
+            }
+            if (stmt.kind === 'multi_assign' && (
+                stmt.targets.some(t => someAssignmentTargetExpr(t, e => this.exprMayMutateWorkspace(sc, e))) ||
+                this.exprMayMutateWorkspace(sc, stmt.rhs)
+            )) {
+                return true
+            }
+            if (stmt.kind === 'branch' && (
+                (stmt.switchExpr != null && this.exprMayMutateWorkspace(sc, stmt.switchExpr)) ||
+                stmt.branches.some(b =>
+                    (b.condExpr != null && this.exprMayMutateWorkspace(sc, b.condExpr)) ||
+                    this.stmtsMayMutateWorkspace(sc, b.body)
+                )
+            )) {
+                return true
+            }
+            if (stmt.kind === 'loop' && (
+                (stmt.iterOrCondExpr != null && this.exprMayMutateWorkspace(sc, stmt.iterOrCondExpr)) ||
+                this.stmtsMayMutateWorkspace(sc, stmt.body)
+            )) {
+                return true
+            }
+            if (stmt.kind === 'try_catch' && (
+                this.stmtsMayMutateWorkspace(sc, stmt.tryBody) ||
+                this.stmtsMayMutateWorkspace(sc, stmt.catchBody)
+            )) {
+                return true
+            }
+            if (stmt.kind === 'struct_merge' && (
+                this.exprMayMutateWorkspace(sc, stmt.srcExpr) ||
+                this.stmtsMayMutateWorkspace(sc, stmt.fallbackStmts)
+            )) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private intersectScalarLocals (sets: ReadonlyArray<ReadonlySet<string>>): Set<string> {
+        if (sets.length === 0) {
+            return new Set()
+        }
+        const out = new Set<string>(sets[0])
+        for (let i = 1; i < sets.length; i++) {
+            for (const name of out) {
+                if (!sets[i].has(name)) {
+                    out.delete(name)
+                }
+            }
+        }
+        return out
+    }
+
+    private applyScalarTargetKill (target: AssignLhsTarget, scalarLocals: Set<string>): void {
+        if (target.kind === 'var') {
+            scalarLocals.delete(target.name)
+        } else if (target.kind === 'dotted' || target.kind === 'dynamic_field' || target.kind === 'indexed') {
+            scalarLocals.delete(target.rootName)
+        }
+    }
+
+    private analyzeBlockThrowOutcome (
+        sc: ScopeFieldIR,
+        stmts: readonly FieldStmt[],
+        incomingScalarLocals: ReadonlySet<string> = new Set()
+    ): FieldBlockExitFacts {
+        return this.analyzeBlockThrowState(sc, stmts, incomingScalarLocals).exit
+    }
+
+    private analyzeBlockThrowState (
+        sc: ScopeFieldIR,
+        stmts: readonly FieldStmt[],
+        incomingScalarLocals: ReadonlySet<string>
+    ): { readonly exit: FieldBlockExitFacts, readonly scalarLocals: Set<string> } {
         let sawNormalReturn = false
         let sawBreak = false
         let sawContinue = false
         let sawMayThrow = false
-        const terminalOutcome = (allPathsThrow: boolean): FieldBlockExitFacts => ({
-            allPathsThrow,
-            canFallThrough: false,
-            hasNormalReturn: sawNormalReturn,
-            hasBreak: sawBreak,
-            hasContinue: sawContinue,
-            mayThrow: sawMayThrow
+        let scalarLocals = new Set<string>(incomingScalarLocals)
+        const terminalOutcome = (allPathsThrow: boolean): { readonly exit: FieldBlockExitFacts, readonly scalarLocals: Set<string> } => ({
+            exit: {
+                allPathsThrow,
+                canFallThrough: false,
+                hasNormalReturn: sawNormalReturn,
+                hasBreak: sawBreak,
+                hasContinue: sawContinue,
+                mayThrow: sawMayThrow
+            },
+            scalarLocals
         })
-        const alwaysThrowOutcome = (): FieldBlockExitFacts => {
+        const alwaysThrowOutcome = (): { readonly exit: FieldBlockExitFacts, readonly scalarLocals: Set<string> } => {
             sawMayThrow = true
             return terminalOutcome(!sawNormalReturn && !sawBreak && !sawContinue)
         }
@@ -581,17 +698,32 @@ export class FieldCallAnalysis {
                         return alwaysThrowOutcome()
                     }
                     sawMayThrow ||= this.expressionMayThrow(sc, stmt.switchExpr)
+                    if (this.exprMayMutateWorkspace(sc, stmt.switchExpr)) {
+                        scalarLocals.clear()
+                    }
                 }
                 const selector = staticFieldValue(stmt.switchExpr)
+                const continuingScalarLocals: Array<Set<string>> = []
+                let testScalarLocals = new Set<string>(scalarLocals)
                 const branch = analyzeOrderedBranches(
                     stmt,
-                    () => undefined,
-                    condition => {
+                    () => new Set<string>(testScalarLocals),
+                    (condition, branchLocals) => {
                         const outcome = this.analyzeExprOutcome(sc, condition)
+                        if (this.exprMayMutateWorkspace(sc, condition)) {
+                            branchLocals.clear()
+                        }
+                        testScalarLocals = new Set<string>(branchLocals)
                         return { ...outcome, canThrow: outcome.canThrow || this.expressionMayThrow(sc, condition) }
                     },
-                    body => this.analyzeBlockThrowOutcome(sc, body),
-                    outcome => outcome,
+                    (body, branchLocals) => {
+                        const state = this.analyzeBlockThrowState(sc, body, branchLocals)
+                        if (state.exit.canFallThrough) {
+                            continuingScalarLocals.push(state.scalarLocals)
+                        }
+                        return state
+                    },
+                    state => state.exit,
                     selector
                 )
                 sawMayThrow ||= branch.exit.mayThrow
@@ -604,6 +736,10 @@ export class FieldCallAnalysis {
                 if (!branch.exit.canFallThrough) {
                     return terminalOutcome(false)
                 }
+                if (branch.fellThroughWithoutBody) {
+                    continuingScalarLocals.push(testScalarLocals)
+                }
+                scalarLocals = this.intersectScalarLocals(continuingScalarLocals)
             } else if (stmt.kind === 'loop') {
                 const headerOutcome = stmt.iterOrCondExpr != null
                     ? this.analyzeExprOutcome(sc, stmt.iterOrCondExpr)
@@ -613,18 +749,45 @@ export class FieldCallAnalysis {
                 }
                 if (stmt.iterOrCondExpr != null) {
                     sawMayThrow ||= this.expressionMayThrow(sc, stmt.iterOrCondExpr)
+                    if (this.exprMayMutateWorkspace(sc, stmt.iterOrCondExpr)) {
+                        scalarLocals.clear()
+                    }
                 }
                 if (stmt.loopKind === 'while' && !headerOutcome.canBeTrue) {
                     continue
                 }
-                const iterationCount = stmt.loopKind === 'for' ? analyzeForLoopIteration(stmt).count : null
+                const headerIsScalarStruct = stmt.iterOrCondExpr != null && this.isScalarStructExpr(stmt.iterOrCondExpr, scalarLocals)
+                const iterationCount = stmt.loopKind === 'for'
+                    ? analyzeForLoopIteration(stmt, undefined, expr => this.isScalarStructExpr(expr, scalarLocals)).count
+                    : null
                 if (iterationCount?.kind === 'exact' && iterationCount.value === 0) {
+                    if (stmt.loopKind === 'for' && stmt.isParfor !== true && stmt.loopVar != null) {
+                        scalarLocals.delete(stmt.loopVar)
+                    }
                     continue
                 }
-                const bodyOutcome = this.analyzeBlockThrowOutcome(sc, stmt.body)
                 const certainEntry = stmt.loopKind === 'while'
                     ? !headerOutcome.canBeFalse
                     : iterationCount?.kind === 'exact' && iterationCount.value > 0
+                const bodyMutatesWorkspace = this.stmtsMayMutateWorkspace(sc, stmt.body)
+                const bodyWrittenVars = new Set<string>()
+                collectWrittenVarsInStmts(stmt.body, bodyWrittenVars)
+                const bodyScalarLocals = new Set<string>(scalarLocals)
+                if (bodyMutatesWorkspace) {
+                    bodyScalarLocals.clear()
+                } else if (!(stmt.loopKind === 'for' && stmt.isParfor !== true && iterationCount?.kind === 'exact' && iterationCount.value === 1)) {
+                    for (const written of bodyWrittenVars) {
+                        bodyScalarLocals.delete(written)
+                    }
+                }
+                if (stmt.loopVar != null) {
+                    if (stmt.loopKind === 'for' && stmt.isParfor !== true && headerIsScalarStruct && this.canTrackScalarStructLocal(sc, stmt.loopVar) && !bodyMutatesWorkspace) {
+                        bodyScalarLocals.add(stmt.loopVar)
+                    } else {
+                        bodyScalarLocals.delete(stmt.loopVar)
+                    }
+                }
+                const bodyOutcome = this.analyzeBlockThrowState(sc, stmt.body, bodyScalarLocals).exit
                 sawMayThrow ||= bodyOutcome.mayThrow
                 sawNormalReturn ||= bodyOutcome.hasNormalReturn
                 if (certainEntry && bodyOutcome.allPathsThrow && !bodyOutcome.hasNormalReturn && !bodyOutcome.hasBreak && !bodyOutcome.hasContinue) {
@@ -633,19 +796,51 @@ export class FieldCallAnalysis {
                 if (certainEntry && !bodyOutcome.canFallThrough && !bodyOutcome.hasBreak && !bodyOutcome.hasContinue) {
                     return terminalOutcome(false)
                 }
+                if (bodyMutatesWorkspace) {
+                    scalarLocals.clear()
+                } else {
+                    for (const written of bodyWrittenVars) {
+                        scalarLocals.delete(written)
+                    }
+                    if (stmt.loopVar != null) {
+                        scalarLocals.delete(stmt.loopVar)
+                    }
+                }
             } else if (stmt.kind === 'try_catch') {
-                const tryOutcome = this.analyzeBlockThrowOutcome(sc, stmt.tryBody)
+                const tryState = this.analyzeBlockThrowState(sc, stmt.tryBody, scalarLocals)
+                const tryOutcome = tryState.exit
                 sawNormalReturn ||= tryOutcome.hasNormalReturn
                 sawBreak ||= tryOutcome.hasBreak
                 sawContinue ||= tryOutcome.hasContinue
                 let canFallThrough = tryOutcome.canFallThrough
+                const continuingScalarLocals: Array<Set<string>> = []
+                if (tryOutcome.canFallThrough) {
+                    continuingScalarLocals.push(tryState.scalarLocals)
+                }
                 if (tryOutcome.mayThrow) {
-                    const catchOutcome = this.analyzeBlockThrowOutcome(sc, stmt.catchBody)
+                    const catchEntryLocals = new Set<string>(scalarLocals)
+                    if (this.stmtsMayMutateWorkspace(sc, stmt.tryBody)) {
+                        catchEntryLocals.clear()
+                    } else {
+                        const tryWrittenVars = new Set<string>()
+                        collectWrittenVarsInStmts(stmt.tryBody, tryWrittenVars)
+                        for (const written of tryWrittenVars) {
+                            catchEntryLocals.delete(written)
+                        }
+                    }
+                    if (stmt.catchVar != null) {
+                        catchEntryLocals.delete(stmt.catchVar)
+                    }
+                    const catchState = this.analyzeBlockThrowState(sc, stmt.catchBody, catchEntryLocals)
+                    const catchOutcome = catchState.exit
                     sawNormalReturn ||= catchOutcome.hasNormalReturn
                     sawBreak ||= catchOutcome.hasBreak
                     sawContinue ||= catchOutcome.hasContinue
                     sawMayThrow ||= catchOutcome.mayThrow
                     canFallThrough ||= catchOutcome.canFallThrough
+                    if (catchOutcome.canFallThrough) {
+                        continuingScalarLocals.push(catchState.scalarLocals)
+                    }
                     if (!canFallThrough && tryOutcome.allPathsThrow && catchOutcome.allPathsThrow) {
                         return alwaysThrowOutcome()
                     }
@@ -653,17 +848,68 @@ export class FieldCallAnalysis {
                 if (!canFallThrough) {
                     return terminalOutcome(false)
                 }
+                scalarLocals = this.intersectScalarLocals(continuingScalarLocals)
             } else {
                 sawMayThrow ||= this.simpleStatementMayThrow(sc, stmt)
+                if (stmt.kind === 'clear') {
+                    if (stmt.targets === 'all') {
+                        scalarLocals.clear()
+                    } else {
+                        for (const name of stmt.targets) {
+                            scalarLocals.delete(name)
+                        }
+                    }
+                } else if (stmt.kind === 'bare_load') {
+                    scalarLocals.clear()
+                } else if (stmt.kind === 'expr') {
+                    if (this.exprMayMutateWorkspace(sc, stmt.expr)) {
+                        scalarLocals.clear()
+                    }
+                } else if (stmt.kind === 'assign') {
+                    if (
+                        someAssignmentTargetExpr(stmt.lhs, e => this.exprMayMutateWorkspace(sc, e)) ||
+                        this.exprMayMutateWorkspace(sc, stmt.rhs)
+                    ) {
+                        scalarLocals.clear()
+                    } else if (stmt.lhs.kind === 'var') {
+                        if (this.canTrackScalarStructLocal(sc, stmt.lhs.name) && this.isScalarStructExpr(stmt.rhs, scalarLocals)) {
+                            scalarLocals.add(stmt.lhs.name)
+                        } else {
+                            scalarLocals.delete(stmt.lhs.name)
+                        }
+                    } else {
+                        this.applyScalarTargetKill(stmt.lhs, scalarLocals)
+                    }
+                } else if (stmt.kind === 'multi_assign') {
+                    if (
+                        stmt.targets.some(t => someAssignmentTargetExpr(t, e => this.exprMayMutateWorkspace(sc, e))) ||
+                        this.exprMayMutateWorkspace(sc, stmt.rhs)
+                    ) {
+                        scalarLocals.clear()
+                    } else {
+                        for (const target of stmt.targets) {
+                            this.applyScalarTargetKill(target, scalarLocals)
+                        }
+                    }
+                } else if (stmt.kind === 'struct_merge') {
+                    if (this.exprMayMutateWorkspace(sc, stmt.srcExpr)) {
+                        scalarLocals.clear()
+                    } else {
+                        scalarLocals.delete(stmt.dstVar)
+                    }
+                }
             }
         }
         return {
-            allPathsThrow: false,
-            canFallThrough: true,
-            hasNormalReturn: sawNormalReturn,
-            hasBreak: sawBreak,
-            hasContinue: sawContinue,
-            mayThrow: sawMayThrow
+            exit: {
+                allPathsThrow: false,
+                canFallThrough: true,
+                hasNormalReturn: sawNormalReturn,
+                hasBreak: sawBreak,
+                hasContinue: sawContinue,
+                mayThrow: sawMayThrow
+            },
+            scalarLocals
         }
     }
 }

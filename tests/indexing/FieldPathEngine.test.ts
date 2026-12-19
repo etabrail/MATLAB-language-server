@@ -5200,4 +5200,68 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
         const budgetUsage = await budgetWs.query(budgetUri, Position.create(1, 12))
         assert.deepStrictEqual(siteTuples(budgetUsage.readers), [[9, 9, 0]])
     })
+
+    it('proves always-throwing scalar struct for-loop helpers independently of file order', async () => {
+        const consumer = 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ncheck();\nv = s.x;\nend'
+        const alwaysThrowHelpers = [
+            'function check()\nfor item = struct(\'x\',9)\nerror(\'stop\');\nend\nend',
+            'function check()\na = struct(\'x\',9);\nfor item = a\nerror(\'stop\');\nend\nend',
+            'function check()\na = struct(\'x\',9);\nb = a;\nfor item = b\nerror(\'stop\');\nend\nend'
+        ]
+        for (const helper of alwaysThrowHelpers) {
+            for (const reverseFileOrder of [false, true]) {
+                const res = await runReachabilityCase({
+                    consumer,
+                    helper,
+                    helperName: 'check',
+                    usageAt: [1, 12],
+                    shapeAt: [1, 0],
+                    reverseFileOrder
+                })
+                assert.deepStrictEqual(res.usage.coverageCauses, [])
+                assert.deepStrictEqual(siteTuples(res.usage.readers), [])
+                assert.strictEqual(res.sampled.fields.x.consumed, 'never')
+                assert.strictEqual(res.counts.fields.x.consumed, 'never')
+                assert.strictEqual(shapeSiteCount(res.counts.fields.x, 'readers'), 0)
+
+                const directWs = makeWorkspace({ pathMap: { check: '/repo/private/check.m' } })
+                const directConsumerUri = directWs.addFile('/repo/consumer.m', consumer)
+                directWs.addFile('/repo/private/check.m', helper)
+                const directRead = await directWs.tryQuery(directConsumerUri, Position.create(5, 6))
+                assert.strictEqual(directRead.outcome, 'unsupported')
+            }
+        }
+
+        // Controls that must keep the caller read reachable: empty reassignment, early return, conditional break, shadowed struct
+        const returningHelpers = [
+            'function check()\na = struct(\'x\',9);\na = [];\nfor item = a\nerror(\'stop\');\nend\nend',
+            'function check(flag)\na = struct(\'x\',9);\nfor item = a\nif flag\nreturn;\nend\nerror(\'stop\');\nend\nend',
+            'function check(flag)\na = struct(\'x\',9);\nfor item = a\nif flag\nbreak;\nend\nerror(\'stop\');\nend\nend'
+        ]
+        for (const helper of returningHelpers) {
+            const res = await runReachabilityCase({
+                consumer,
+                helper,
+                helperName: 'check',
+                usageAt: [1, 12],
+                shapeAt: [1, 0]
+            })
+            assert.deepStrictEqual(siteTuples(res.usage.readers), [[5, 6, 0]])
+            assert.strictEqual(res.sampled.fields.x.consumed, 'required')
+        }
+
+        // Shadowed struct constructor returning normally must follow the override body, not the builtin proof.
+        const shadowWs = makeWorkspace({
+            pathMap: {
+                check: '/repo/private/check.m',
+                struct: '/repo/private/struct.m'
+            }
+        })
+        const shadowConsumer = 'function v = consumer()\ns.x = 7;\ncheck();\nv = s.x;\nend'
+        const shadowConsumerUri = shadowWs.addFile('/repo/consumer.m', shadowConsumer)
+        shadowWs.addFile('/repo/private/check.m', 'function check()\na = struct(\'x\',9);\nfor item = a\nerror(\'stop\');\nend\nend')
+        shadowWs.addFile('/repo/private/struct.m', 'function out = struct(k, v)\nout = [];\nend')
+        const shadowUsage = await shadowWs.query(shadowConsumerUri, Position.create(1, 2))
+        assert.deepStrictEqual(siteTuples(shadowUsage.readers), [[3, 6, 0]])
+    })
 })
