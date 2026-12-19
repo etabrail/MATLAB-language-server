@@ -424,7 +424,22 @@ export class FieldCallAnalysis {
             this.evaluatingThrowScope = sc.scopeKey
             let allPathsThrow = false
             try {
-                allPathsThrow = this.analyzeBlockThrowOutcome(sc, sc.statements).allPathsThrow
+                const initialAssigned = new Set<string>()
+                for (const param of sc.inputParams) {
+                    if (param != null) {
+                        initialAssigned.add(param)
+                    }
+                }
+                if (sc.isConstructor && sc.outputParams.length > 0 && sc.outputParams[0] != null) {
+                    initialAssigned.add(sc.outputParams[0])
+                }
+                for (const gName of sc.globalVars) {
+                    initialAssigned.add(gName)
+                }
+                for (const pName of sc.persistentVars) {
+                    initialAssigned.add(pName)
+                }
+                allPathsThrow = this.analyzeBlockThrowOutcome(sc, sc.statements, new Set(), initialAssigned).allPathsThrow
             } finally {
                 this.evaluatingThrowScope = null
             }
@@ -470,15 +485,21 @@ export class FieldCallAnalysis {
         return expr.kind === 'unary_not' && this.isLiteralOnlyExpr(expr.operand)
     }
 
-    private expressionMayThrow (sc: ScopeFieldIR, expr: FieldExpr): boolean {
+    private expressionMayThrow (sc: ScopeFieldIR, expr: FieldExpr, assigned: ReadonlySet<string> | null = null): boolean {
         if (expr.kind === 'literal' || expr.kind === 'anonymous_func') {
             return false
         }
         if (expr.kind === 'call' && this.classifyBoundCallEffect(sc, expr) === 'normal_return') {
-            return expr.args.some(arg => this.expressionMayThrow(sc, arg))
+            return expr.args.some(arg => this.expressionMayThrow(sc, arg, assigned))
         }
         if (expr.kind === 'var') {
-            return this.isUnboundVariableExpr(sc, expr)
+            if (this.isUnboundVariableExpr(sc, expr)) {
+                return true
+            }
+            return assigned != null &&
+                !sc.globalVars.has(expr.name) &&
+                !sc.persistentVars.has(expr.name) &&
+                !assigned.has(expr.name)
         }
         if (expr.kind === 'composite') {
             if (expr.integerRange != null) {
@@ -497,13 +518,13 @@ export class FieldCallAnalysis {
         }
         if (expr.kind === 'short_circuit') {
             if (expr.evaluationContext === 'value' && expr.operator !== '&&' && expr.operator !== '||') {
-                return expr.operands.some(operand => this.expressionMayThrow(sc, operand))
+                return expr.operands.some(operand => this.expressionMayThrow(sc, operand, assigned))
             }
             const isAnd = expr.operator === '&&' || expr.operator === '&'
             let mayThrow = false
             for (const operand of expr.operands) {
                 const outcome = this.analyzeExprOutcome(sc, operand)
-                mayThrow ||= this.expressionMayThrow(sc, operand)
+                mayThrow ||= this.expressionMayThrow(sc, operand, assigned)
                 if (alwaysThrowsOutcome(outcome) || (isAnd ? !outcome.canBeTrue : !outcome.canBeFalse)) {
                     break
                 }
@@ -513,14 +534,14 @@ export class FieldCallAnalysis {
         return true
     }
 
-    private simpleStatementMayThrow (sc: ScopeFieldIR, stmt: FieldStmt): boolean {
+    private simpleStatementMayThrow (sc: ScopeFieldIR, stmt: FieldStmt, assigned: ReadonlySet<string> | null = null): boolean {
         switch (stmt.kind) {
             case 'expr':
-                return this.expressionMayThrow(sc, stmt.expr)
+                return this.expressionMayThrow(sc, stmt.expr, assigned)
             case 'assign':
-                return (stmt.lhs.kind !== 'var' && stmt.lhs.kind !== 'discard') || this.expressionMayThrow(sc, stmt.rhs)
+                return (stmt.lhs.kind !== 'var' && stmt.lhs.kind !== 'discard') || this.expressionMayThrow(sc, stmt.rhs, assigned)
             case 'multi_assign':
-                return stmt.targets.some(target => target.kind !== 'var' && target.kind !== 'discard') || this.expressionMayThrow(sc, stmt.rhs)
+                return stmt.targets.some(target => target.kind !== 'var' && target.kind !== 'discard') || this.expressionMayThrow(sc, stmt.rhs, assigned)
             case 'struct_merge':
             case 'clear':
             case 'bare_load':
@@ -630,25 +651,57 @@ export class FieldCallAnalysis {
         }
     }
 
+    private collectClearedVarsInStmts (stmts: readonly FieldStmt[], out: Set<string>): void {
+        for (const stmt of stmts) {
+            if (stmt.kind === 'clear' && stmt.targets !== 'all') {
+                for (const name of stmt.targets) {
+                    out.add(name)
+                }
+            } else if (stmt.kind === 'branch') {
+                for (const branch of stmt.branches) {
+                    this.collectClearedVarsInStmts(branch.body, out)
+                }
+            } else if (stmt.kind === 'loop') {
+                this.collectClearedVarsInStmts(stmt.body, out)
+            } else if (stmt.kind === 'try_catch') {
+                this.collectClearedVarsInStmts(stmt.tryBody, out)
+                this.collectClearedVarsInStmts(stmt.catchBody, out)
+            } else if (stmt.kind === 'struct_merge') {
+                this.collectClearedVarsInStmts(stmt.fallbackStmts, out)
+            }
+        }
+    }
+
+    private applyAssignedTarget (target: AssignLhsTarget, assigned: Set<string>): void {
+        if (target.kind === 'var') {
+            assigned.add(target.name)
+        } else if (target.kind === 'dotted' || target.kind === 'dynamic_field' || target.kind === 'indexed') {
+            assigned.add(target.rootName)
+        }
+    }
+
     private analyzeBlockThrowOutcome (
         sc: ScopeFieldIR,
         stmts: readonly FieldStmt[],
-        incomingScalarLocals: ReadonlySet<string> = new Set()
+        incomingScalarLocals: ReadonlySet<string> = new Set(),
+        incomingAssigned: ReadonlySet<string> | null = null
     ): FieldBlockExitFacts {
-        return this.analyzeBlockThrowState(sc, stmts, incomingScalarLocals).exit
+        return this.analyzeBlockThrowState(sc, stmts, incomingScalarLocals, incomingAssigned).exit
     }
 
     private analyzeBlockThrowState (
         sc: ScopeFieldIR,
         stmts: readonly FieldStmt[],
-        incomingScalarLocals: ReadonlySet<string>
-    ): { readonly exit: FieldBlockExitFacts, readonly scalarLocals: Set<string> } {
+        incomingScalarLocals: ReadonlySet<string>,
+        incomingAssigned: ReadonlySet<string> | null
+    ): { readonly exit: FieldBlockExitFacts, readonly scalarLocals: Set<string>, readonly assigned: Set<string> | null } {
         let sawNormalReturn = false
         let sawBreak = false
         let sawContinue = false
         let sawMayThrow = false
         let scalarLocals = new Set<string>(incomingScalarLocals)
-        const terminalOutcome = (allPathsThrow: boolean): { readonly exit: FieldBlockExitFacts, readonly scalarLocals: Set<string> } => ({
+        let assigned = incomingAssigned != null ? new Set<string>(incomingAssigned) : null
+        const terminalOutcome = (allPathsThrow: boolean): { readonly exit: FieldBlockExitFacts, readonly scalarLocals: Set<string>, readonly assigned: Set<string> | null } => ({
             exit: {
                 allPathsThrow,
                 canFallThrough: false,
@@ -657,9 +710,10 @@ export class FieldCallAnalysis {
                 hasContinue: sawContinue,
                 mayThrow: sawMayThrow
             },
-            scalarLocals
+            scalarLocals,
+            assigned
         })
-        const alwaysThrowOutcome = (): { readonly exit: FieldBlockExitFacts, readonly scalarLocals: Set<string> } => {
+        const alwaysThrowOutcome = (): { readonly exit: FieldBlockExitFacts, readonly scalarLocals: Set<string>, readonly assigned: Set<string> | null } => {
             sawMayThrow = true
             return terminalOutcome(!sawNormalReturn && !sawBreak && !sawContinue)
         }
@@ -697,29 +751,41 @@ export class FieldCallAnalysis {
                     if (this.isMandatoryAlwaysThrowExpr(sc, stmt.switchExpr)) {
                         return alwaysThrowOutcome()
                     }
-                    sawMayThrow ||= this.expressionMayThrow(sc, stmt.switchExpr)
+                    sawMayThrow ||= this.expressionMayThrow(sc, stmt.switchExpr, assigned)
                     if (this.exprMayMutateWorkspace(sc, stmt.switchExpr)) {
                         scalarLocals.clear()
+                        assigned?.clear()
                     }
                 }
                 const selector = staticFieldValue(stmt.switchExpr)
                 const continuingScalarLocals: Array<Set<string>> = []
+                const continuingAssigned: Array<Set<string>> = []
                 let testScalarLocals = new Set<string>(scalarLocals)
+                let testAssigned = assigned != null ? new Set<string>(assigned) : null
                 const branch = analyzeOrderedBranches(
                     stmt,
-                    () => new Set<string>(testScalarLocals),
-                    (condition, branchLocals) => {
+                    () => ({
+                        scalarLocals: new Set<string>(testScalarLocals),
+                        assigned: testAssigned != null ? new Set<string>(testAssigned) : null
+                    }),
+                    (condition, branchFacts) => {
                         const outcome = this.analyzeExprOutcome(sc, condition)
+                        const condMayThrow = this.expressionMayThrow(sc, condition, branchFacts.assigned)
                         if (this.exprMayMutateWorkspace(sc, condition)) {
-                            branchLocals.clear()
+                            branchFacts.scalarLocals.clear()
+                            branchFacts.assigned?.clear()
                         }
-                        testScalarLocals = new Set<string>(branchLocals)
-                        return { ...outcome, canThrow: outcome.canThrow || this.expressionMayThrow(sc, condition) }
+                        testScalarLocals = new Set<string>(branchFacts.scalarLocals)
+                        testAssigned = branchFacts.assigned != null ? new Set<string>(branchFacts.assigned) : null
+                        return { ...outcome, canThrow: outcome.canThrow || condMayThrow }
                     },
-                    (body, branchLocals) => {
-                        const state = this.analyzeBlockThrowState(sc, body, branchLocals)
+                    (body, branchFacts) => {
+                        const state = this.analyzeBlockThrowState(sc, body, branchFacts.scalarLocals, branchFacts.assigned)
                         if (state.exit.canFallThrough) {
                             continuingScalarLocals.push(state.scalarLocals)
+                            if (state.assigned != null) {
+                                continuingAssigned.push(state.assigned)
+                            }
                         }
                         return state
                     },
@@ -738,8 +804,14 @@ export class FieldCallAnalysis {
                 }
                 if (branch.fellThroughWithoutBody) {
                     continuingScalarLocals.push(testScalarLocals)
+                    if (testAssigned != null) {
+                        continuingAssigned.push(testAssigned)
+                    }
                 }
                 scalarLocals = this.intersectScalarLocals(continuingScalarLocals)
+                if (assigned != null) {
+                    assigned = this.intersectScalarLocals(continuingAssigned)
+                }
             } else if (stmt.kind === 'loop') {
                 const headerOutcome = stmt.iterOrCondExpr != null
                     ? this.analyzeExprOutcome(sc, stmt.iterOrCondExpr)
@@ -748,9 +820,10 @@ export class FieldCallAnalysis {
                     return alwaysThrowOutcome()
                 }
                 if (stmt.iterOrCondExpr != null) {
-                    sawMayThrow ||= this.expressionMayThrow(sc, stmt.iterOrCondExpr)
+                    sawMayThrow ||= this.expressionMayThrow(sc, stmt.iterOrCondExpr, assigned)
                     if (this.exprMayMutateWorkspace(sc, stmt.iterOrCondExpr)) {
                         scalarLocals.clear()
+                        assigned?.clear()
                     }
                 }
                 if (stmt.loopKind === 'while' && !headerOutcome.canBeTrue) {
@@ -763,6 +836,7 @@ export class FieldCallAnalysis {
                 if (iterationCount?.kind === 'exact' && iterationCount.value === 0) {
                     if (stmt.loopKind === 'for' && stmt.isParfor !== true && stmt.loopVar != null) {
                         scalarLocals.delete(stmt.loopVar)
+                        assigned?.add(stmt.loopVar)
                     }
                     continue
                 }
@@ -772,12 +846,21 @@ export class FieldCallAnalysis {
                 const bodyMutatesWorkspace = this.stmtsMayMutateWorkspace(sc, stmt.body)
                 const bodyWrittenVars = new Set<string>()
                 collectWrittenVarsInStmts(stmt.body, bodyWrittenVars)
+                const bodyClearedVars = new Set<string>()
+                this.collectClearedVarsInStmts(stmt.body, bodyClearedVars)
                 const bodyScalarLocals = new Set<string>(scalarLocals)
+                const bodyAssigned = assigned != null ? new Set<string>(assigned) : null
                 if (bodyMutatesWorkspace) {
                     bodyScalarLocals.clear()
-                } else if (!(stmt.loopKind === 'for' && stmt.isParfor !== true && iterationCount?.kind === 'exact' && iterationCount.value === 1)) {
-                    for (const written of bodyWrittenVars) {
-                        bodyScalarLocals.delete(written)
+                    bodyAssigned?.clear()
+                } else {
+                    if (!(stmt.loopKind === 'for' && stmt.isParfor !== true && iterationCount?.kind === 'exact' && iterationCount.value === 1)) {
+                        for (const written of bodyWrittenVars) {
+                            bodyScalarLocals.delete(written)
+                        }
+                    }
+                    for (const cleared of bodyClearedVars) {
+                        bodyAssigned?.delete(cleared)
                     }
                 }
                 if (stmt.loopVar != null) {
@@ -786,8 +869,12 @@ export class FieldCallAnalysis {
                     } else {
                         bodyScalarLocals.delete(stmt.loopVar)
                     }
+                    if (stmt.loopKind === 'for') {
+                        bodyAssigned?.add(stmt.loopVar)
+                    }
                 }
-                const bodyOutcome = this.analyzeBlockThrowState(sc, stmt.body, bodyScalarLocals).exit
+                const bodyState = this.analyzeBlockThrowState(sc, stmt.body, bodyScalarLocals, bodyAssigned)
+                const bodyOutcome = bodyState.exit
                 sawMayThrow ||= bodyOutcome.mayThrow
                 sawNormalReturn ||= bodyOutcome.hasNormalReturn
                 if (certainEntry && bodyOutcome.allPathsThrow && !bodyOutcome.hasNormalReturn && !bodyOutcome.hasBreak && !bodyOutcome.hasContinue) {
@@ -798,40 +885,59 @@ export class FieldCallAnalysis {
                 }
                 if (bodyMutatesWorkspace) {
                     scalarLocals.clear()
+                    assigned?.clear()
                 } else {
                     for (const written of bodyWrittenVars) {
                         scalarLocals.delete(written)
                     }
+                    for (const cleared of bodyClearedVars) {
+                        assigned?.delete(cleared)
+                    }
                     if (stmt.loopVar != null) {
                         scalarLocals.delete(stmt.loopVar)
+                        if (stmt.loopKind === 'for' && stmt.isParfor !== true) {
+                            assigned?.add(stmt.loopVar)
+                        }
                     }
                 }
             } else if (stmt.kind === 'try_catch') {
-                const tryState = this.analyzeBlockThrowState(sc, stmt.tryBody, scalarLocals)
+                const tryState = this.analyzeBlockThrowState(sc, stmt.tryBody, scalarLocals, assigned)
                 const tryOutcome = tryState.exit
                 sawNormalReturn ||= tryOutcome.hasNormalReturn
                 sawBreak ||= tryOutcome.hasBreak
                 sawContinue ||= tryOutcome.hasContinue
                 let canFallThrough = tryOutcome.canFallThrough
                 const continuingScalarLocals: Array<Set<string>> = []
+                const continuingAssigned: Array<Set<string>> = []
                 if (tryOutcome.canFallThrough) {
                     continuingScalarLocals.push(tryState.scalarLocals)
+                    if (tryState.assigned != null) {
+                        continuingAssigned.push(tryState.assigned)
+                    }
                 }
                 if (tryOutcome.mayThrow) {
                     const catchEntryLocals = new Set<string>(scalarLocals)
+                    const catchEntryAssigned = assigned != null ? new Set<string>(assigned) : null
                     if (this.stmtsMayMutateWorkspace(sc, stmt.tryBody)) {
                         catchEntryLocals.clear()
+                        catchEntryAssigned?.clear()
                     } else {
                         const tryWrittenVars = new Set<string>()
                         collectWrittenVarsInStmts(stmt.tryBody, tryWrittenVars)
                         for (const written of tryWrittenVars) {
                             catchEntryLocals.delete(written)
                         }
+                        const tryClearedVars = new Set<string>()
+                        this.collectClearedVarsInStmts(stmt.tryBody, tryClearedVars)
+                        for (const cleared of tryClearedVars) {
+                            catchEntryAssigned?.delete(cleared)
+                        }
                     }
                     if (stmt.catchVar != null) {
                         catchEntryLocals.delete(stmt.catchVar)
+                        catchEntryAssigned?.add(stmt.catchVar)
                     }
-                    const catchState = this.analyzeBlockThrowState(sc, stmt.catchBody, catchEntryLocals)
+                    const catchState = this.analyzeBlockThrowState(sc, stmt.catchBody, catchEntryLocals, catchEntryAssigned)
                     const catchOutcome = catchState.exit
                     sawNormalReturn ||= catchOutcome.hasNormalReturn
                     sawBreak ||= catchOutcome.hasBreak
@@ -840,6 +946,9 @@ export class FieldCallAnalysis {
                     canFallThrough ||= catchOutcome.canFallThrough
                     if (catchOutcome.canFallThrough) {
                         continuingScalarLocals.push(catchState.scalarLocals)
+                        if (catchState.assigned != null) {
+                            continuingAssigned.push(catchState.assigned)
+                        }
                     }
                     if (!canFallThrough && tryOutcome.allPathsThrow && catchOutcome.allPathsThrow) {
                         return alwaysThrowOutcome()
@@ -849,21 +958,28 @@ export class FieldCallAnalysis {
                     return terminalOutcome(false)
                 }
                 scalarLocals = this.intersectScalarLocals(continuingScalarLocals)
+                if (assigned != null) {
+                    assigned = this.intersectScalarLocals(continuingAssigned)
+                }
             } else {
-                sawMayThrow ||= this.simpleStatementMayThrow(sc, stmt)
+                sawMayThrow ||= this.simpleStatementMayThrow(sc, stmt, assigned)
                 if (stmt.kind === 'clear') {
                     if (stmt.targets === 'all') {
                         scalarLocals.clear()
+                        assigned?.clear()
                     } else {
                         for (const name of stmt.targets) {
                             scalarLocals.delete(name)
+                            assigned?.delete(name)
                         }
                     }
                 } else if (stmt.kind === 'bare_load') {
                     scalarLocals.clear()
+                    assigned?.clear()
                 } else if (stmt.kind === 'expr') {
                     if (this.exprMayMutateWorkspace(sc, stmt.expr)) {
                         scalarLocals.clear()
+                        assigned?.clear()
                     }
                 } else if (stmt.kind === 'assign') {
                     if (
@@ -871,14 +987,19 @@ export class FieldCallAnalysis {
                         this.exprMayMutateWorkspace(sc, stmt.rhs)
                     ) {
                         scalarLocals.clear()
+                        assigned?.clear()
                     } else if (stmt.lhs.kind === 'var') {
                         if (this.canTrackScalarStructLocal(sc, stmt.lhs.name) && this.isScalarStructExpr(stmt.rhs, scalarLocals)) {
                             scalarLocals.add(stmt.lhs.name)
                         } else {
                             scalarLocals.delete(stmt.lhs.name)
                         }
+                        assigned?.add(stmt.lhs.name)
                     } else {
                         this.applyScalarTargetKill(stmt.lhs, scalarLocals)
+                        if (assigned != null) {
+                            this.applyAssignedTarget(stmt.lhs, assigned)
+                        }
                     }
                 } else if (stmt.kind === 'multi_assign') {
                     if (
@@ -886,16 +1007,22 @@ export class FieldCallAnalysis {
                         this.exprMayMutateWorkspace(sc, stmt.rhs)
                     ) {
                         scalarLocals.clear()
+                        assigned?.clear()
                     } else {
                         for (const target of stmt.targets) {
                             this.applyScalarTargetKill(target, scalarLocals)
+                            if (assigned != null) {
+                                this.applyAssignedTarget(target, assigned)
+                            }
                         }
                     }
                 } else if (stmt.kind === 'struct_merge') {
                     if (this.exprMayMutateWorkspace(sc, stmt.srcExpr)) {
                         scalarLocals.clear()
+                        assigned?.clear()
                     } else {
                         scalarLocals.delete(stmt.dstVar)
+                        assigned?.add(stmt.dstVar)
                     }
                 }
             }
@@ -909,7 +1036,8 @@ export class FieldCallAnalysis {
                 hasContinue: sawContinue,
                 mayThrow: sawMayThrow
             },
-            scalarLocals
+            scalarLocals,
+            assigned
         }
     }
 }

@@ -5264,4 +5264,98 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
         const shadowUsage = await shadowWs.query(shadowConsumerUri, Position.create(1, 2))
         assert.deepStrictEqual(siteTuples(shadowUsage.readers), [[3, 6, 0]])
     })
+
+    it('tracks definite assignment separately from struct versions for handler reachability', async () => {
+        const expectedHandlerRead = [
+            {
+                name: 'maybe-local',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\nif flag\na = 1;\nend\ntry\nv = a;\ncatch\nv = s.x;\nend\nend',
+                readAt: [10, 6] as const
+            },
+            {
+                name: 'clear-local',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\na = 5;\nclear a\ntry\nv = a;\ncatch\nv = s.x;\nend\nend',
+                readAt: [9, 6] as const
+            },
+            {
+                name: 'maybe-local2',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\nif flag\na = t;\nend\ntry\nv = a;\ncatch\nv = s.x;\nend\nend',
+                readAt: [10, 6] as const
+            },
+            {
+                name: 'false-local',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\nif false\na = 1;\nend\ntry\nv = a;\ncatch\nv = s.x;\nend\nend',
+                readAt: [10, 6] as const
+            }
+        ]
+        for (const c of expectedHandlerRead) {
+            const res = await runReachabilityCase({
+                consumer: c.source,
+                usageAt: [1, 12],
+                additionalUsageAt: c.readAt,
+                shapeAt: [1, 0]
+            })
+            assert.deepStrictEqual(res.usage.coverageCauses, [], c.name)
+            assert.deepStrictEqual(siteTuples(res.usage.readers), [[c.readAt[0], c.readAt[1], 1]], c.name)
+            assert.deepStrictEqual(siteTuples(res.additionalUsage!.producers), [[1, 12, 0]], c.name)
+            assert.strictEqual(res.sampled.fields.x.consumed, 'optional', c.name)
+            assert.strictEqual(res.counts.fields.x.consumed, 'optional', c.name)
+        }
+
+        const unreachableHandlers = [
+            {
+                name: 'maybe-src',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\nif flag\na = 1;\nelse\na = t;\nend\ntry\nv = a;\ncatch\nv = s.x;\nend\nend',
+                readAt: [12, 6] as const
+            },
+            {
+                name: 'local',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\na = 1;\ntry\nv = a;\ncatch\nv = s.x;\nend\nend',
+                readAt: [8, 6] as const
+            },
+            {
+                name: 'maybe-two',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\nif flag\na = 1;\nelse\na = 2;\nend\ntry\nv = a;\ncatch\nv = s.x;\nend\nend',
+                readAt: [12, 6] as const
+            },
+            {
+                name: 'argument',
+                source: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ntry\nv = flag;\ncatch\nv = s.x;\nend\nend',
+                readAt: [7, 6] as const
+            }
+        ]
+        for (const c of unreachableHandlers) {
+            const res = await runReachabilityCase({
+                consumer: c.source,
+                usageAt: [1, 12],
+                shapeAt: [1, 0]
+            })
+            assert.deepStrictEqual(res.usage.coverageCauses, [], c.name)
+            assert.deepStrictEqual(siteTuples(res.usage.readers), [], c.name)
+            assert.strictEqual(res.sampled.fields.x.consumed, 'never', c.name)
+            assert.strictEqual(res.counts.fields.x.consumed, 'never', c.name)
+            const directWs = makeWorkspace()
+            const directUri = directWs.addFile('/repo/consumer.m', c.source)
+            assert.strictEqual((await directWs.tryQuery(directUri, Position.create(c.readAt[0], c.readAt[1]))).outcome, 'unsupported', c.name)
+        }
+
+        // Possible unassigned local read must not be promoted to a mandatory throw in direct or helper form.
+        const tryMustLocal = await runReachabilityCase({
+            consumer: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\nif false\na = 1;\nend\ntry\nv = a;\nv = s.x;\ncatch\nv = 2;\nend\nend',
+            usageAt: [1, 12],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(siteTuples(tryMustLocal.usage.readers), [[9, 6, 1]])
+        assert.strictEqual(tryMustLocal.sampled.fields.x.consumed, 'optional')
+
+        const tryHelperLocal = await runReachabilityCase({
+            consumer: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\nv = 0;\ncheck();\nv = s.x;\nend',
+            helper: 'function check()\nif false\na = 1;\nend\ntry\nv = a;\ncatch\nerror(\'stop\');\nend\nend',
+            helperName: 'check',
+            usageAt: [1, 12],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(siteTuples(tryHelperLocal.usage.readers), [[5, 6, 0]])
+        assert.strictEqual(tryHelperLocal.sampled.fields.x.consumed, 'required')
+    })
 })

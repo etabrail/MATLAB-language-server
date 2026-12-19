@@ -1644,10 +1644,137 @@ class VersionGraph {
 // Workspace Field-Path Analyzer
 // ============================================================================
 
-type VarEnv = Map<string, VersionSet>
+/** Owns field-version bindings separately from definite variable assignment using copy-on-write maps. */
+class FieldVarEnv {
+    private versions: Map<string, VersionSet>
+    private assigned: Set<string>
+    private versionsShared: boolean
+    private assignedShared: boolean
+
+    private constructor (
+        versions: Map<string, VersionSet>,
+        assigned: Set<string>,
+        versionsShared = false,
+        assignedShared = false
+    ) {
+        this.versions = versions
+        this.assigned = assigned
+        this.versionsShared = versionsShared
+        this.assignedShared = assignedShared
+    }
+
+    static empty (): FieldVarEnv {
+        return new FieldVarEnv(new Map(), new Set())
+    }
+
+    static fromParts (versions: Map<string, VersionSet>, assigned: Set<string>): FieldVarEnv {
+        return new FieldVarEnv(versions, assigned)
+    }
+
+    clone (): FieldVarEnv {
+        this.versionsShared = true
+        this.assignedShared = true
+        return new FieldVarEnv(this.versions, this.assigned, true, true)
+    }
+
+    private ensureOwnVersions (): Map<string, VersionSet> {
+        if (this.versionsShared) {
+            this.versions = new Map(this.versions)
+            this.versionsShared = false
+        }
+        return this.versions
+    }
+
+    private ensureOwnAssigned (): Set<string> {
+        if (this.assignedShared) {
+            this.assigned = new Set(this.assigned)
+            this.assignedShared = false
+        }
+        return this.assigned
+    }
+
+    getVersions (name: string): VersionSet | undefined {
+        return this.versions.get(name)
+    }
+
+    hasVersions (name: string): boolean {
+        return this.versions.has(name)
+    }
+
+    isDefinitelyAssigned (name: string): boolean {
+        return this.assigned.has(name)
+    }
+
+    hasBinding (name: string): boolean {
+        return this.versions.has(name) || this.assigned.has(name)
+    }
+
+    versionKeys (): IterableIterator<string> {
+        return this.versions.keys()
+    }
+
+    versionEntries (): IterableIterator<[string, VersionSet]> {
+        return this.versions.entries()
+    }
+
+    assignedCount (): number {
+        return this.assigned.size
+    }
+
+    assignedNames (): ReadonlySet<string> {
+        return this.assigned
+    }
+
+    /** Records a definite variable value, clearing struct versions when the value is non-struct. */
+    assign (name: string, versions: VersionSet | null): void {
+        if (!this.assigned.has(name)) {
+            this.ensureOwnAssigned().add(name)
+        }
+        if (versions != null && versions.size > 0) {
+            this.ensureOwnVersions().set(name, versions)
+        } else if (this.versions.has(name)) {
+            this.ensureOwnVersions().delete(name)
+        }
+    }
+
+    /** Sets field versions for an existing dynamic mutation result without changing assignment status. */
+    replaceVersions (name: string, versions: VersionSet): void {
+        this.ensureOwnVersions().set(name, versions)
+    }
+
+    /** Removes both assignment knowledge and struct versions (explicit clear or shadowing). */
+    clear (name: string): void {
+        if (this.versions.has(name)) {
+            this.ensureOwnVersions().delete(name)
+        }
+        if (this.assigned.has(name)) {
+            this.ensureOwnAssigned().delete(name)
+        }
+    }
+
+    /** Discards definite assignment facts when workspace-wide mutation may remove locals. */
+    clearAllAssigned (): void {
+        if (this.assigned.size > 0) {
+            this.assigned = new Set()
+            this.assignedShared = false
+        }
+    }
+
+    /** Records an empty loop variable binding on a zero-visit or unmodeled serial `for` exit. */
+    clearLoopVar (name: string): void {
+        this.assign(name, null)
+    }
+
+    /** Binds a caught exception object without inheriting any prior struct value. */
+    bindCatchVar (name: string): void {
+        this.assign(name, null)
+    }
+}
+
+type VarEnv = FieldVarEnv
 
 function cloneEnv (env: VarEnv): VarEnv {
-    return new Map(env)
+    return env.clone()
 }
 
 function resolveExactScalarStructValue (graph: VersionGraph, versions: VersionSet): VersionSet | null {
@@ -1677,31 +1804,39 @@ function resolveExactScalarStructValue (graph: VersionGraph, versions: VersionSe
 
 function joinEnvs (envs: readonly VarEnv[], graph: VersionGraph): VarEnv {
     if (envs.length === 0) {
-        return new Map()
+        return FieldVarEnv.empty()
     }
     if (envs.length === 1) {
-        return cloneEnv(envs[0])
+        return envs[0].clone()
+    }
+    const joinedAssigned = new Set<string>(envs[0].assignedNames())
+    for (let i = 1; i < envs.length; i++) {
+        for (const name of joinedAssigned) {
+            if (!envs[i].isDefinitelyAssigned(name)) {
+                joinedAssigned.delete(name)
+            }
+        }
     }
     const allVars = new Set<string>()
     for (const e of envs) {
-        for (const k of e.keys()) {
+        for (const k of e.versionKeys()) {
             allVars.add(k)
         }
     }
-    const joined: VarEnv = new Map()
+    const joinedVersions = new Map<string, VersionSet>()
     for (const v of allVars) {
         // Fast path: if every incoming env carries the exact same non-empty VersionSet,
         // reuse it directly instead of allocating a fresh duplicate branch_join node!
-        const firstVs = envs[0].get(v)
+        const firstVs = envs[0].getVersions(v)
         if (
             firstVs != null &&
             firstVs.size > 0 &&
             envs.every(e => {
-                const cur = e.get(v)
+                const cur = e.getVersions(v)
                 return cur != null && setsEqual(cur, firstVs)
             })
         ) {
-            joined.set(v, firstVs)
+            joinedVersions.set(v, firstVs)
             continue
         }
 
@@ -1722,7 +1857,7 @@ function joinEnvs (envs: readonly VarEnv[], graph: VersionGraph): VarEnv {
         }
 
         for (const e of envs) {
-            const vs = e.get(v)
+            const vs = e.getVersions(v)
             if (vs == null || vs.size === 0) {
                 hasAbsentBranch = true
             } else {
@@ -1730,7 +1865,7 @@ function joinEnvs (envs: readonly VarEnv[], graph: VersionGraph): VarEnv {
             }
         }
         if (distinctBranches.length === 1 && !hasAbsentBranch) {
-            joined.set(v, distinctBranches[0])
+            joinedVersions.set(v, distinctBranches[0])
         } else if (distinctBranches.length > 0) {
             const joinId = graph.addNode({
                 kind: 'branch_join',
@@ -1738,10 +1873,10 @@ function joinEnvs (envs: readonly VarEnv[], graph: VersionGraph): VarEnv {
                 branches: distinctBranches,
                 hasAbsentBranch: hasAbsentBranch || undefined
             })
-            joined.set(v, new Set([joinId]))
+            joinedVersions.set(v, new Set([joinId]))
         }
     }
-    return joined
+    return FieldVarEnv.fromParts(joinedVersions, joinedAssigned)
 }
 
 export interface FindFieldPathUsagesOptions extends WorkspaceCoverage {
@@ -2185,10 +2320,11 @@ async function buildWorkspaceFieldGraph (
             let activeLambdaParams: ReadonlySet<string> = new Set()
             let activeEnforcingIsfields: ReadonlySet<FieldExpr> | null = null
             let activeEnforcedVisits: RecordedAccessVisit[] | null = null
+            let activeThrowEnvs: VarEnv[] | null = null
             let scopeUnrollSteps = 0
             let scopeLoopIters = 0
             const emitUnlinkedHere = !isUnspecializedLocalHelper
-            const env: VarEnv = new Map()
+            const env: VarEnv = FieldVarEnv.empty()
             const returnExitEnvs: VarEnv[] = []
             let callerEvalMutated = sc.hasCallerWorkspaceMutation
             let baseEvalMutated = sc.hasBaseWorkspaceMutation
@@ -2226,7 +2362,7 @@ async function buildWorkspaceFieldGraph (
                     continue
                 }
                 if (argBindings != null) {
-                    env.set(pName, argBindings[k] != null ? new Set(argBindings[k]) : new Set())
+                    env.assign(pName, argBindings[k] != null ? new Set(argBindings[k]) : null)
                 } else if (isGuaranteedSelfReceiver && k === 0) {
                     // First parameter of a non-static, non-constructor classdef method is a class instance, not a plain struct.
                     const objId = iterGraph.addNode({
@@ -2238,10 +2374,10 @@ async function buildWorkspaceFieldGraph (
                         inputVersions: new Set(),
                         reason: `Instance method receiver "${pName}" in ${sc.qualifiedName} is a class instance.`
                     })
-                    env.set(pName, new Set([objId]))
+                    env.assign(pName, new Set([objId]))
                 } else {
                     const paramId = iterGraph.getOrCreateParam(sc.scopeKey, k, `${sc.qualifiedName}#param[${k}](${pName})`)
-                    env.set(pName, new Set([paramId]))
+                    env.assign(pName, new Set([paramId]))
                 }
                 const paramRange = sc.inputParamRanges[k]
                 if (paramRange != null) {
@@ -2253,14 +2389,14 @@ async function buildWorkspaceFieldGraph (
                             enclosingScope: sc.qualifiedName,
                             scopeKey: sc.scopeKey,
                             cursorKind: 'param',
-                            versions: env.get(pName) ?? new Set()
+                            versions: env.getVersions(pName) ?? new Set()
                         })
                     }
                 }
             }
             if (sc.isConstructor && sc.outputParams.length > 0 && sc.outputParams[0] != null) {
                 const ctorObjName = sc.outputParams[0]
-                if (!env.has(ctorObjName)) {
+                if (!env.hasBinding(ctorObjName)) {
                     const ctorObjId = iterGraph.addNode({
                         kind: 'unknown',
                         id: iterGraph.allocId('cls_ctor'),
@@ -2270,7 +2406,7 @@ async function buildWorkspaceFieldGraph (
                         inputVersions: new Set(),
                         reason: `Constructor output "${ctorObjName}" in ${sc.qualifiedName} is a class instance.`
                     })
-                    env.set(ctorObjName, new Set([ctorObjId]))
+                    env.assign(ctorObjName, new Set([ctorObjId]))
                 }
             }
 
@@ -2296,12 +2432,12 @@ async function buildWorkspaceFieldGraph (
                         reason: `Persistent variable "${pName}" in ${sc.qualifiedName} is mutated outside a single init-once guard.`
                     })
                 }
-                env.set(pName, new Set([persId]))
+                env.assign(pName, new Set([persId]))
             }
 
             // Initialize global variables conservatively as unknown
             for (const gName of sc.globalVars) {
-                if (!env.has(gName)) {
+                if (!env.hasBinding(gName)) {
                     const gId = iterGraph.addNode({
                         kind: 'unknown',
                         id: iterGraph.allocId('glob'),
@@ -2311,7 +2447,7 @@ async function buildWorkspaceFieldGraph (
                         inputVersions: new Set(),
                         reason: `Global variable "${gName}" may be read or mutated across workspaces.`
                     })
-                    env.set(gName, new Set([gId]))
+                    env.assign(gName, new Set([gId]))
                 }
             }
 
@@ -2326,7 +2462,7 @@ async function buildWorkspaceFieldGraph (
             ): void => {
                 const onlyScriptOrGlobal = options?.onlyScriptOrGlobal === true
                 const mayReadPreState = options?.mayReadPreState === true
-                for (const [vName, vs] of Array.from(targetEnv.entries())) {
+                for (const [vName, vs] of Array.from(targetEnv.versionEntries())) {
                     if (vs.size === 0) {
                         continue
                     }
@@ -2365,7 +2501,10 @@ async function buildWorkspaceFieldGraph (
                         kindTag: 'eval_or_assignin_taint',
                         reason: mutationReason
                     })
-                    targetEnv.set(vName, new Set([dynId]))
+                    targetEnv.replaceVersions(vName, new Set([dynId]))
+                }
+                if (!onlyScriptOrGlobal) {
+                    targetEnv.clearAllAssigned()
                 }
             }
 
@@ -2373,7 +2512,7 @@ async function buildWorkspaceFieldGraph (
             // Eval/assignin/run/load/clear mutations are applied inline at statement/call points (non-retroactive).
             const attachScopeTaints = (targetEnv: VarEnv): void => {
                 for (const mutVar of sc.nestedMutatedVars) {
-                    const vs = targetEnv.get(mutVar)
+                    const vs = targetEnv.getVersions(mutVar)
                     if (vs != null && vs.size > 0) {
                         iterGraph.addTaint(vs, {
                             uri: sc.uri,
@@ -2389,7 +2528,7 @@ async function buildWorkspaceFieldGraph (
             }
 
             const getVarVersions = (curEnv: VarEnv, name: string, range: Range): VersionSet => {
-                const existing = curEnv.get(name)
+                const existing = curEnv.getVersions(name)
                 if (existing != null && existing.size > 0) {
                     return existing
                 }
@@ -2522,7 +2661,7 @@ async function buildWorkspaceFieldGraph (
                             return new Set()
                         }
                         if (
-                            !curEnv.has(expr.name) &&
+                            !curEnv.hasBinding(expr.name) &&
                             !sc.localVarNames.has(expr.name) &&
                             !sc.globalVars.has(expr.name) &&
                             !sc.persistentVars.has(expr.name)
@@ -2543,7 +2682,15 @@ async function buildWorkspaceFieldGraph (
                         }
                         const varVs = getVarVersions(curEnv, expr.name, expr.range)
                         if (
-                            curEnv.has(expr.name) ||
+                            activeThrowEnvs != null &&
+                            !curEnv.isDefinitelyAssigned(expr.name) &&
+                            !sc.globalVars.has(expr.name) &&
+                            !sc.persistentVars.has(expr.name)
+                        ) {
+                            activeThrowEnvs.push(cloneEnv(curEnv))
+                        }
+                        if (
+                            curEnv.hasBinding(expr.name) ||
                             sc.localVarNames.has(expr.name) ||
                             sc.globalVars.has(expr.name) ||
                             sc.persistentVars.has(expr.name)
@@ -3352,7 +3499,7 @@ async function buildWorkspaceFieldGraph (
                         // Capture free variables at handle-creation time and evaluate inline body reads!
                         const capturedSet = new Set<VersionId>()
                         for (const capVar of expr.capturedVars) {
-                            const cv = curEnv.get(capVar)
+                            const cv = curEnv.getVersions(capVar)
                             if (cv != null) {
                                 for (const id of cv) {
                                     capturedSet.add(id)
@@ -3364,11 +3511,13 @@ async function buildWorkspaceFieldGraph (
                         if (expr.params.length > 0) {
                             const nextLambdaParams = new Set(activeLambdaParams)
                             for (const p of expr.params) {
-                                lambdaEnv.delete(p)
+                                lambdaEnv.clear(p)
                                 nextLambdaParams.add(p)
                             }
                             activeLambdaParams = nextLambdaParams
                         }
+                        const prevThrowEnvs = activeThrowEnvs
+                        activeThrowEnvs = null
                         try {
                             evalExpr(expr.bodyExpr, true, lambdaEnv)
                         } catch (error) {
@@ -3376,6 +3525,7 @@ async function buildWorkspaceFieldGraph (
                                 throw error
                             }
                         } finally {
+                            activeThrowEnvs = prevThrowEnvs
                             activeLambdaParams = prevLambdaParams
                         }
                         // If handle is stored/escaped (returned as a value), attach conservative capture taint
@@ -4049,7 +4199,7 @@ async function buildWorkspaceFieldGraph (
                         return
                     case 'var': {
                         if (rhsVs.size === 0) {
-                            curEnv.delete(lhs.name)
+                            curEnv.assign(lhs.name, null)
                             if (shouldRecordStructCursor(lhs.range)) {
                                 iterCursors.push({
                                     range: lhs.range,
@@ -4072,7 +4222,7 @@ async function buildWorkspaceFieldGraph (
                             range: lhs.range
                         })
                         const nextSet = new Set([cpId])
-                        curEnv.set(lhs.name, nextSet)
+                        curEnv.assign(lhs.name, nextSet)
                         if (shouldRecordStructCursor(lhs.range)) {
                             iterCursors.push({
                                 range: lhs.range,
@@ -4087,7 +4237,7 @@ async function buildWorkspaceFieldGraph (
                         return
                     }
                     case 'dotted': {
-                        let prevVs = curEnv.get(lhs.rootName) ?? new Set<VersionId>()
+                        let prevVs = curEnv.getVersions(lhs.rootName) ?? new Set<VersionId>()
                         if (
                             prevVs.size === 0 &&
                             (sc.isScriptGlobal || sc.parentScopeKey != null || sc.globalVars.has(lhs.rootName))
@@ -4138,7 +4288,7 @@ async function buildWorkspaceFieldGraph (
                                 reason: `Persistent variable "${lhs.rootName}" in ${sc.qualifiedName} is mutated outside a single init-once guard.`
                             })
                         }
-                        curEnv.set(lhs.rootName, nextSet)
+                        curEnv.assign(lhs.rootName, nextSet)
                         if (shouldRecordStructCursor(lhs.componentRanges[0])) {
                             iterCursors.push({
                                 range: lhs.componentRanges[0],
@@ -4197,7 +4347,7 @@ async function buildWorkspaceFieldGraph (
                         return
                     }
                     case 'dynamic_field': {
-                        const prevVs = curEnv.get(lhs.rootName) ?? new Set<VersionId>()
+                        const prevVs = curEnv.getVersions(lhs.rootName) ?? new Set<VersionId>()
                         const subst = lhs.keyVarName != null && lhs.hasTrailingDynamicOrIndex !== true ? activeKeySubst?.get(lhs.keyVarName) : undefined
                         const skipSpecializedKey = lhs.keyVarName != null && specializedKeyParamNames.has(lhs.keyVarName) && hasParamDependency(prevVs)
                         someAssignmentTargetExpr(lhs, targetExpr => {
@@ -4250,7 +4400,7 @@ async function buildWorkspaceFieldGraph (
                                     })
                                 }
                             }
-                            curEnv.set(lhs.rootName, new Set([wrId]))
+                            curEnv.assign(lhs.rootName, new Set([wrId]))
                             return
                         }
                         if (skipSpecializedKey) {
@@ -4284,7 +4434,7 @@ async function buildWorkspaceFieldGraph (
                             kindTag: 'dynamic_field_access',
                             reason
                         })
-                        curEnv.set(lhs.rootName, new Set([dynWr]))
+                        curEnv.assign(lhs.rootName, new Set([dynWr]))
                         if (emitUnlinkedHere) {
                             iterUnlinked.push({
                                 uri: sc.uri,
@@ -4304,7 +4454,7 @@ async function buildWorkspaceFieldGraph (
                             evalExpr(targetExpr, conditional, curEnv)
                             return false
                         })
-                        const prevVs = curEnv.get(lhs.rootName) ?? new Set<VersionId>()
+                        const prevVs = curEnv.getVersions(lhs.rootName) ?? new Set<VersionId>()
                         const shortRaw = rawText.replace(/\s+/g, ' ').trim()
                         const boundedRaw = shortRaw.length > 100 ? `${shortRaw.slice(0, 97)}...` : shortRaw
                         const reason = `Indexed aggregate write "${boundedRaw}".`
@@ -4355,7 +4505,7 @@ async function buildWorkspaceFieldGraph (
                                 reason
                             })
                         }
-                        curEnv.set(lhs.rootName, new Set([aggId]))
+                        curEnv.assign(lhs.rootName, new Set([aggId]))
                         break
                     }
                     case 'unsupported':
@@ -4566,7 +4716,7 @@ async function buildWorkspaceFieldGraph (
                                 )
                             } else {
                                 for (const v of stmt.targets) {
-                                    block.env.delete(v)
+                                    block.env.clear(v)
                                 }
                             }
                             break
@@ -4606,7 +4756,7 @@ async function buildWorkspaceFieldGraph (
                             break
                         }
                         case 'struct_merge': {
-                            const dstVs = block.env.get(stmt.dstVar) ?? new Set<VersionId>()
+                            const dstVs = block.env.getVersions(stmt.dstVar) ?? new Set<VersionId>()
                             const srcVs = evalExpr(stmt.srcExpr, block.conditional, block.env, true)
                             const mergeId = iterGraph.addNode({
                                 kind: 'merge',
@@ -4619,7 +4769,7 @@ async function buildWorkspaceFieldGraph (
                                 expression: stmt.rawText,
                                 enclosingScope: sc.qualifiedName
                             })
-                            block.env.set(stmt.dstVar, new Set([mergeId]))
+                            block.env.assign(stmt.dstVar, new Set([mergeId]))
                             if (!isUnspecializedLocalHelper) {
                                 const srcRootName = stmt.srcExpr.kind === 'var'
                                     ? stmt.srcExpr.name
@@ -4663,7 +4813,7 @@ async function buildWorkspaceFieldGraph (
                                 throwEnvs.push(...initRes.throwEnvs)
                                 for (const [pName, cls] of sc.persistentClassifications.entries()) {
                                     if (cls.mode === 'init_once' && cls.guardVar === stmt.branches[0].isEmptyPersistentGuard) {
-                                        const initVal = initRes.env.get(pName)
+                                        const initVal = initRes.env.getVersions(pName)
                                         if (initVal != null && initVal.size > 0) {
                                             const guardKey = `${sc.scopeKey}|${cls.guardVar}|${pName}`
                                             const computedParamDep = hasParamDependency(initVal)
@@ -4694,7 +4844,7 @@ async function buildWorkspaceFieldGraph (
                                                     reason: `Persistent variable "${pName}" initialization depends on caller arguments (first-call order sensitive).`
                                                 })
                                             }
-                                            block.env.set(pName, new Set([pNode]))
+                                            block.env.assign(pName, new Set([pNode]))
                                         }
                                     }
                                 }
@@ -4868,11 +5018,11 @@ async function buildWorkspaceFieldGraph (
                                     joinEnvs: envs => joinEnvs(envs, iterGraph),
                                     deleteVars: (targetEnv, vars) => {
                                         for (const v of vars) {
-                                            targetEnv.delete(v)
+                                            targetEnv.clear(v)
                                         }
                                     },
                                     clearLoopVar: (targetEnv, loopVar) => {
-                                        targetEnv.delete(loopVar)
+                                        targetEnv.clearLoopVar(loopVar)
                                     },
                                     bindLoopVar: (targetEnv, loopVar, value) => {
                                         const cpId = iterGraph.addNode({
@@ -4882,7 +5032,7 @@ async function buildWorkspaceFieldGraph (
                                             uri: sc.uri,
                                             range: stmt.range
                                         })
-                                        targetEnv.set(loopVar, new Set([cpId]))
+                                        targetEnv.assign(loopVar, new Set([cpId]))
                                     },
                                     evaluateForHeader: (expr, conditional, targetEnv, facts) => {
                                         let headerVs: VersionSet
@@ -4910,12 +5060,20 @@ async function buildWorkspaceFieldGraph (
                                     execBody: (body, startEnv, conditional, capture) =>
                                         execStmts(body, startEnv, conditional, capture),
                                     hasEnvChanged: (prevEnv, nextEnv) => {
-                                        let envChanged = false
+                                        let envChanged = prevEnv.assignedCount() !== nextEnv.assignedCount()
+                                        if (!envChanged) {
+                                            for (const name of prevEnv.assignedNames()) {
+                                                if (!nextEnv.isDefinitelyAssigned(name)) {
+                                                    envChanged = true
+                                                    break
+                                                }
+                                            }
+                                        }
                                         let hitDepthCap = false
-                                        const allVars = new Set<string>([...prevEnv.keys(), ...nextEnv.keys()])
+                                        const allVars = new Set<string>([...prevEnv.versionKeys(), ...nextEnv.versionKeys()])
                                         for (const v of allVars) {
-                                            const sPrev = computeEnvVarSig(prevEnv.get(v))
-                                            const sNext = computeEnvVarSig(nextEnv.get(v))
+                                            const sPrev = computeEnvVarSig(prevEnv.getVersions(v))
+                                            const sNext = computeEnvVarSig(nextEnv.getVersions(v))
                                             if (sNext.truncated) {
                                                 hitDepthCap = true
                                             }
@@ -4931,7 +5089,7 @@ async function buildWorkspaceFieldGraph (
                                         collectWrittenVarsInStmts(stmt.body, touchedVars)
                                         const budgetReason = `Static loop unrolling exceeded aggregate budget (${MAX_SCOPE_UNROLL_STEPS} per scope / ${MAX_WORKSPACE_UNROLL_STEPS} per workspace pass); fell back to conservative loop analysis.`
                                         for (const v of touchedVars) {
-                                            const vs = unionSets(preLoopEnv.get(v) ?? new Set<VersionId>(), exitEnv.get(v) ?? new Set<VersionId>())
+                                            const vs = unionSets(preLoopEnv.getVersions(v) ?? new Set<VersionId>(), exitEnv.getVersions(v) ?? new Set<VersionId>())
                                             if (vs.size > 0) {
                                                 iterGraph.addTaint(vs, {
                                                     uri: sc.uri,
@@ -4946,12 +5104,12 @@ async function buildWorkspaceFieldGraph (
                                         }
                                     },
                                     onNonConverged: (preLoopEnv, exitEnv) => {
-                                        const allVars = new Set<string>([...preLoopEnv.keys(), ...exitEnv.keys()])
+                                        const allVars = new Set<string>([...preLoopEnv.versionKeys(), ...exitEnv.versionKeys()])
                                         for (const v of allVars) {
-                                            const preSig = computeEnvVarSig(preLoopEnv.get(v)).sig
-                                            const postSig = computeEnvVarSig(exitEnv.get(v)).sig
+                                            const preSig = computeEnvVarSig(preLoopEnv.getVersions(v)).sig
+                                            const postSig = computeEnvVarSig(exitEnv.getVersions(v)).sig
                                             if (preSig !== postSig) {
-                                                const vs = exitEnv.get(v)
+                                                const vs = exitEnv.getVersions(v)
                                                 if (vs != null && vs.size > 0) {
                                                     iterGraph.addTaint(vs, {
                                                         uri: sc.uri,
@@ -5044,9 +5202,9 @@ async function buildWorkspaceFieldGraph (
                                 }
                                 const catchEntry = joinEnvs(catchEntrySources, iterGraph)
                                 // Flag variables with multiple distinct throw-point versions in try/catch when ordering may be ambiguous
-                                for (const [vName, vs] of catchEntry.entries()) {
+                                for (const [vName, vs] of catchEntry.versionEntries()) {
                                     const distinctSigs = new Set(
-                                        catchEntrySources.map(e => computeEnvVarSig(e.get(vName)).sig).filter(s => s.length > 0)
+                                        catchEntrySources.map(e => computeEnvVarSig(e.getVersions(vName)).sig).filter(s => s.length > 0)
                                     )
                                     if (distinctSigs.size > 1 && vs.size > 0) {
                                         iterGraph.addTaint(vs, {
@@ -5061,7 +5219,7 @@ async function buildWorkspaceFieldGraph (
                                     }
                                 }
                                 if (stmt.catchVar != null) {
-                                    catchEntry.delete(stmt.catchVar)
+                                    catchEntry.bindCatchVar(stmt.catchVar)
                                 }
                                 const catchRes = execStmts(stmt.catchBody, catchEntry, true, captureThrowPoints)
                                 returnEnvs.push(...catchRes.returnEnvs)
@@ -5100,11 +5258,17 @@ async function buildWorkspaceFieldGraph (
                     return null
                 }
 
-                return new FieldScopeEvaluator(block, {
-                    mayThrowStatement: statement => fieldCalls.mayThrowStatement(sc, statement),
-                    executeStatement: execStatement,
-                    isMandatoryThrow: error => error === mandatoryThrow
-                }).execute(stmts, captureThrowPoints)
+                const prevThrowEnvs = activeThrowEnvs
+                activeThrowEnvs = captureThrowPoints ? throwEnvs : null
+                try {
+                    return new FieldScopeEvaluator(block, {
+                        mayThrowStatement: statement => fieldCalls.mayThrowStatement(sc, statement),
+                        executeStatement: execStatement,
+                        isMandatoryThrow: error => error === mandatoryThrow
+                    }).execute(stmts, captureThrowPoints)
+                } finally {
+                    activeThrowEnvs = prevThrowEnvs
+                }
             }
 
             const finalRes = execStmts(sc.statements, env, helperContext != null ? callSiteConditional : false)
@@ -5120,7 +5284,7 @@ async function buildWorkspaceFieldGraph (
                 if (outName == null) {
                     return new Set<VersionId>()
                 }
-                const outVs = mergedExit.get(outName) ?? new Set<VersionId>()
+                const outVs = mergedExit.getVersions(outName) ?? new Set<VersionId>()
                 if (outRange != null) {
                     if (returnExitEnvs.length === 0) {
                         if (shouldRecordStructCursor(outRange)) {
