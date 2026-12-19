@@ -4262,6 +4262,7 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
         readonly id: string
         readonly producers: ReadonlyArray<readonly [number, number, number]>
         readonly readers: ReadonlyArray<readonly [number, number, number]>
+        readonly checks?: ReadonlyArray<readonly [number, number, number]>
         readonly consumed: 'required' | 'optional' | 'never'
         readonly status?: 'complete' | 'partial'
         readonly unresolved?: number
@@ -4269,6 +4270,7 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
         readonly shapeUnresolved?: number
         readonly shapeProducers?: ReadonlyArray<readonly [number, number, number]>
         readonly shapeReaders?: ReadonlyArray<readonly [number, number, number]>
+        readonly shapeChecks?: ReadonlyArray<readonly [number, number, number]>
         readonly unresolvedCategory?: 'existence_check'
         readonly unresolvedKind?: 'try_catch_ambiguous'
         readonly additionalUsage?: {
@@ -4561,6 +4563,58 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
             consumed: 'never',
             shapeProducers: [[1, 12, 0]],
             shapeReaders: []
+        },
+        { id: 'visit-join-same', producers: [[1, 12, 0]], readers: [[10, 9, 0]], consumed: 'required' },
+        {
+            id: 'visit-join-choice',
+            producers: [[1, 12, 0], [2, 12, 0]],
+            readers: [[10, 9, 0]],
+            consumed: 'required',
+            shapeProducers: [[1, 12, 0]],
+            shapeReaders: [[10, 9, 0]]
+        },
+        {
+            id: 'visit-join-after',
+            producers: [[1, 12, 0], [2, 12, 0]],
+            readers: [[12, 9, 0]],
+            consumed: 'required',
+            shapeProducers: [[1, 12, 0]],
+            shapeReaders: [[12, 9, 0]]
+        },
+        { id: 'visit-join-check', producers: [[1, 12, 0]], readers: [], checks: [[10, 18, 0]], consumed: 'never' },
+        { id: 'visit-write-sibling', producers: [[1, 12, 0]], readers: [[7, 9, 0]], consumed: 'required' },
+        {
+            id: 'visit-write-replace',
+            producers: [[5, 2, 0]],
+            readers: [[7, 9, 0]],
+            consumed: 'never',
+            shapeProducers: [[1, 12, 0]],
+            shapeReaders: []
+        },
+        { id: 'visit-throw-local', producers: [[1, 12, 0]], readers: [], consumed: 'never' },
+        { id: 'visit-throw-helper', producers: [[1, 12, 0]], readers: [], consumed: 'never' },
+        { id: 'visit-write-helper', producers: [[1, 12, 0]], readers: [], consumed: 'never' },
+        { id: 'visit-second-local', producers: [[1, 12, 0]], readers: [], consumed: 'never' },
+        { id: 'visit-second-helper', producers: [[1, 12, 0]], readers: [], consumed: 'never' },
+        { id: 'visit-maybe-read', producers: [[1, 12, 0]], readers: [[10, 9, 1]], consumed: 'optional' },
+        { id: 'visit-maybe-check', producers: [[1, 12, 0]], readers: [], checks: [[10, 18, 1]], consumed: 'never' },
+        { id: 'visit-after-check', producers: [[1, 12, 0]], readers: [], checks: [[13, 18, 0]], consumed: 'never' },
+        {
+            id: 'visit-after-rebind',
+            producers: [[2, 12, 0]],
+            readers: [],
+            checks: [[13, 18, 0]],
+            consumed: 'never',
+            shapeProducers: [[1, 12, 0]],
+            shapeReaders: [],
+            shapeChecks: []
+        },
+        {
+            id: 'visit-read-check',
+            producers: [[1, 12, 0]],
+            readers: [[11, 9, 1]],
+            checks: [[13, 18, 0]],
+            consumed: 'optional'
         }
     ]
 
@@ -4584,14 +4638,16 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
                 const status = c.status ?? 'complete'
                 const shapeStatus = c.shapeStatus ?? c.status ?? 'complete'
                 const shapeUnresolved = c.shapeUnresolved ?? c.unresolved ?? 0
+                const checks = c.checks ?? []
                 const shapeProducers = c.shapeProducers ?? c.producers
                 const shapeReaders = c.shapeReaders ?? expectedReaders
+                const shapeChecks = c.shapeChecks ?? checks
                 assert.strictEqual(usage.unresolvedCandidateCount, c.unresolved ?? 0)
                 assert.strictEqual(sampled.unresolvedCandidateCount, shapeUnresolved)
                 assert.strictEqual(counts.unresolvedCandidateCount, shapeUnresolved)
                 assert.deepStrictEqual(siteTuples(usage.producers), expectedProducers)
                 assert.deepStrictEqual(siteTuples(usage.readers), expectedReaders)
-                assert.deepStrictEqual(siteTuples(usage.existenceChecks), [])
+                assert.deepStrictEqual(siteTuples(usage.existenceChecks), checks)
                 if (c.unresolvedCategory != null) {
                     assert.ok(usage.unresolvedCandidates.some(candidate => candidate.category === c.unresolvedCategory))
                 }
@@ -4620,10 +4676,11 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
                     assert.strictEqual(x.consumed, c.consumed)
                     assert.strictEqual(shapeSiteCount(x, 'producers'), shapeProducers.length)
                     assert.strictEqual(shapeSiteCount(x, 'readers'), shapeReaders.length)
-                    assert.strictEqual(shapeSiteCount(x, 'existenceChecks'), 0)
+                    assert.strictEqual(shapeSiteCount(x, 'existenceChecks'), shapeChecks.length)
                     if (shape.siteMode === 'sampled') {
                         assert.deepStrictEqual(siteTuples(x.producers), shapeProducers)
                         assert.deepStrictEqual(siteTuples(x.readers), shapeReaders)
+                        assert.deepStrictEqual(siteTuples(x.existenceChecks), shapeChecks)
                     }
                     if (c.y != null) {
                         const y = shape.fields.y
@@ -5201,7 +5258,7 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
             assert.strictEqual(shapeSiteCount(unknownRes.counts.fields.x, 'existenceChecks'), 0)
         }
 
-        // maybe-empty: branch mixing struct and [] leaves loop variable cleared on skipped exit
+        // maybe-empty: branch mixing struct and [] leaves empty numeric on skipped exit and scalar struct on visited exit
         const maybeEmpty = await runReachabilityCase({
             consumer: [
                 'function v = consumer(flag)',
@@ -5223,9 +5280,166 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
             usageAt: [13, 18],
             shapeAt: [1, 0]
         })
-        assert.strictEqual(maybeEmpty.usage.unresolvedCandidateCount, 1)
-        assert.deepStrictEqual(siteTuples(maybeEmpty.usage.producers), [])
+        assert.strictEqual(maybeEmpty.usage.unresolvedCandidateCount, 0)
+        assert.deepStrictEqual(siteTuples(maybeEmpty.usage.producers), [[1, 12, 0]])
         assert.deepStrictEqual(siteTuples(maybeEmpty.usage.existenceChecks), [[13, 18, 0]])
+        for (const shape of [maybeEmpty.sampled, maybeEmpty.counts]) {
+            assert.strictEqual(shape.unresolvedCandidateCount, 0)
+            assert.strictEqual(shape.fields.x.consumed, 'never')
+            assert.strictEqual(shapeSiteCount(shape.fields.x, 'readers'), 0)
+            assert.strictEqual(shapeSiteCount(shape.fields.x, 'existenceChecks'), 1)
+        }
+        const preboundT = await runReachabilityCase({
+            consumer: [
+                'function v = consumer(flag)',
+                's = struct(\'x\',7);',
+                't = struct(\'x\',8);',
+                'v = 0;',
+                'item = t;',
+                'if flag',
+                'a = s;',
+                'else',
+                'a = [];',
+                'end',
+                'for item = a',
+                'v = 2;',
+                'end',
+                'v = isfield(item,\'x\');',
+                'end'
+            ].join('\n'),
+            usageAt: [13, 18],
+            shapeAt: [2, 0]
+        })
+        assert.strictEqual(shapeSiteCount(preboundT.counts.fields.x, 'existenceChecks'), 0)
+
+        // C1 edge cases: copy propagation of [], nested join of s|[]|t, invalidation by clear and numeric overwrite
+        const copyEmpty = await runReachabilityCase({
+            consumer: [
+                'function v = consumer(flag)',
+                's = struct(\'x\',7);',
+                'e = [];',
+                'if flag',
+                'a = s;',
+                'else',
+                'a = e;',
+                'end',
+                'b = a;',
+                'for item = b',
+                'v = item.x;',
+                'end',
+                'end'
+            ].join('\n'),
+            usageAt: [10, 9],
+            shapeAt: [1, 0]
+        })
+        assert.strictEqual(copyEmpty.usage.unresolvedCandidateCount, 0)
+        assert.deepStrictEqual(siteTuples(copyEmpty.usage.producers), [[1, 12, 0]])
+        assert.deepStrictEqual(siteTuples(copyEmpty.usage.readers), [[10, 9, 1]])
+        assert.strictEqual(copyEmpty.counts.fields.x.consumed, 'optional')
+
+        const nestedEmptyJoin = await runReachabilityCase({
+            consumer: [
+                'function v = consumer(f1, f2)',
+                's = struct(\'x\',7);',
+                't = struct(\'x\',8);',
+                'if f1',
+                'a = s;',
+                'else',
+                'a = [];',
+                'end',
+                'if f2',
+                'b = a;',
+                'else',
+                'b = t;',
+                'end',
+                'for item = b',
+                'v = item.x;',
+                'end',
+                'end'
+            ].join('\n'),
+            usageAt: [14, 9],
+            shapeAt: [1, 0]
+        })
+        assert.strictEqual(nestedEmptyJoin.usage.unresolvedCandidateCount, 0)
+        assert.deepStrictEqual(siteTuples(nestedEmptyJoin.usage.producers), [[1, 12, 0], [2, 12, 0]])
+        assert.deepStrictEqual(siteTuples(nestedEmptyJoin.usage.readers), [[14, 9, 1]])
+        assert.strictEqual(nestedEmptyJoin.counts.fields.x.consumed, 'optional')
+
+        for (const altAssign of ['a = 2;', 'clear a;']) {
+            const invalidated = await runReachabilityCase({
+                consumer: [
+                    'function v = consumer(f1, f2)',
+                    's = struct(\'x\',7);',
+                    'if f1',
+                    'a = s;',
+                    'else',
+                    'a = [];',
+                    'end',
+                    'if f2',
+                    altAssign,
+                    'end',
+                    'for item = a',
+                    'v = item.x;',
+                    'end',
+                    'end'
+                ].join('\n'),
+                usageAt: [11, 9],
+                shapeAt: [1, 0]
+            })
+            assert.strictEqual(invalidated.usage.unresolvedCandidateCount, 1, altAssign)
+            assert.deepStrictEqual(siteTuples(invalidated.usage.producers), [], altAssign)
+        }
+
+        // D1: unmodeled composite loop elements propagate partial consumption only when a read/check reaches the source path
+        for (const header of ['[s t]', '[s]']) {
+            const res = await runReachabilityCase({
+                consumer: `function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nfor item = ${header}\nv = item.x;\nend\nend`,
+                usageAt: [5, 9],
+                shapeAt: [1, 0]
+            })
+            assert.strictEqual(res.sampled.unresolvedCandidateCount, 1, header)
+            assert.strictEqual(res.counts.unresolvedCandidateCount, 1, header)
+            assert.ok(res.counts.coverageCauses.some(cause => cause.kind === 'unresolved_candidates' && cause.affects.length === 1 && cause.affects[0] === 'consumed'), header)
+            assert.strictEqual(res.counts.fields.x.status, 'partial', header)
+        }
+        const compositeViaVar = await runReachabilityCase({
+            consumer: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\narr = [s t];\nfor item = arr\nv = item.x;\nend\nend',
+            usageAt: [5, 9],
+            shapeAt: [1, 0]
+        })
+        assert.strictEqual(compositeViaVar.counts.unresolvedCandidateCount, 1)
+        assert.strictEqual(compositeViaVar.counts.fields.x.status, 'partial')
+
+        for (const [label, body, shapeAt] of [
+            ['empty-body', '', [1, 0] as const],
+            ['overwritten-item', 'item = t;\nv = item.x;\n', [1, 0] as const],
+            ['unrelated-struct', 'v = u.x;\n', [1, 0] as const],
+            ['unrelated-field', 'v = item.y;\n', [1, 0] as const]
+        ]) {
+            const clean = await runReachabilityCase({
+                consumer: `function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nu = struct('x',9);\nfor item = [s t]\n${body}end\nend`,
+                usageAt: [1, 12],
+                shapeAt
+            })
+            assert.strictEqual(clean.counts.fields.x.status, 'complete', label)
+            if (label !== 'unrelated-field') {
+                assert.strictEqual(clean.counts.unresolvedCandidateCount, 0, label)
+            }
+        }
+        const overwrittenBeforeLoop = await runReachabilityCase({
+            consumer: 'function v = consumer(flag)\ns = struct(\'x\',7);\nt = struct(\'x\',8);\na = s;\na.x = 3;\nfor item = [a t]\nv = item.x;\nend\nend',
+            usageAt: [1, 12],
+            shapeAt: [1, 0]
+        })
+        assert.strictEqual(overwrittenBeforeLoop.counts.unresolvedCandidateCount, 0)
+        assert.strictEqual(overwrittenBeforeLoop.counts.fields.x.status, 'complete')
+        const unrelatedParamLoop = await runReachabilityCase({
+            consumer: 'function v = consumer(flag)\ns = struct(\'x\',7);\nfor item = flag\nv = item.x;\nend\nend',
+            usageAt: [1, 12],
+            shapeAt: [1, 0]
+        })
+        assert.strictEqual(unrelatedParamLoop.counts.unresolvedCandidateCount, 0)
+        assert.strictEqual(unrelatedParamLoop.counts.fields.x.status, 'complete')
 
         // scalar-double, self, scalar-break, scalar-continue, scalar-copy, rebind, scalar-receiver, scalar-multi, literal-after
         const scalarDouble = await runReachabilityCase({

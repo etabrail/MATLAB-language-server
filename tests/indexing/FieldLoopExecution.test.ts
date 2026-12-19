@@ -52,6 +52,12 @@ describe('FieldLoopExecution', () => {
                     clearLoopVar: (env, loopVar) => {
                         env.delete(loopVar)
                     },
+                    bindEmptyLoopVar: (env, loopVar) => {
+                        env.delete(loopVar)
+                    },
+                    bindUnmodeledLoopVar: (env, loopVar) => {
+                        env.delete(loopVar)
+                    },
                     bindLoopVar: (env, loopVar) => {
                         env.add(loopVar)
                     },
@@ -94,7 +100,11 @@ describe('FieldLoopExecution', () => {
         })
 
         const runLoop = (
-            headerResult: { kind: 'known_empty', canThrow: boolean } | { kind: 'exact', count: number, canThrow: boolean, scalarValue?: string } | { kind: 'unknown', canThrow: boolean },
+            headerResult:
+                | { kind: 'known_empty', canThrow: boolean, emptyNumeric?: boolean }
+                | { kind: 'exact', count: number, canThrow: boolean, scalarValue?: string }
+                | { kind: 'maybe_scalar', canThrow: boolean, scalarValue: string }
+                | { kind: 'unknown', canThrow: boolean, unmodeledInput?: string },
             exactBudget: number,
             bodyTag?: string
         ): Set<string> => {
@@ -126,6 +136,14 @@ describe('FieldLoopExecution', () => {
                     clearLoopVar: (env, loopVar) => {
                         env.delete(loopVar)
                         env.add(`${loopVar}:empty`)
+                    },
+                    bindEmptyLoopVar: (env, loopVar) => {
+                        env.delete(loopVar)
+                        env.add(`${loopVar}:empty_numeric`)
+                    },
+                    bindUnmodeledLoopVar: (env, loopVar, input) => {
+                        env.delete(loopVar)
+                        env.add(`${loopVar}:unmodeled:${input}`)
                     },
                     bindLoopVar: (env, loopVar, value) => {
                         env.delete(loopVar)
@@ -168,6 +186,10 @@ describe('FieldLoopExecution', () => {
         assert.deepStrictEqual([...runLoop({ kind: 'exact', count: 1, canThrow: false, scalarValue: 's' }, 0)].sort(), ['before', 'item:s'])
         // After an exact prefix runs, budget fallback must not introduce a zero-visit empty binding alongside the body result.
         assert.deepStrictEqual([...runLoop({ kind: 'exact', count: 2, canThrow: false }, 1, 'item:body')].sort(), ['before', 'item:body'])
+        // Known-empty numeric and maybe-scalar zero-visit exits preserve empty-numeric distinction.
+        assert.deepStrictEqual([...runLoop({ kind: 'known_empty', canThrow: false, emptyNumeric: true }, 4)].sort(), ['before', 'item:empty_numeric'])
+        assert.deepStrictEqual([...runLoop({ kind: 'maybe_scalar', canThrow: false, scalarValue: 's' }, 4)].sort(), ['before', 'item:empty_numeric', 'item:s'])
+        assert.deepStrictEqual([...runLoop({ kind: 'unknown', canThrow: false, unmodeledInput: 'arr' }, 4)].sort(), ['before', 'item:empty', 'item:unmodeled:arr'])
     })
 
     it('reports always-throwing while retests and non-converging while exits through the shared loop runner', () => {
@@ -205,6 +227,8 @@ describe('FieldLoopExecution', () => {
                         for (const name of vars) env.delete(name)
                     },
                     clearLoopVar: () => assert.fail('While loop must not clear a loop variable'),
+                    bindEmptyLoopVar: () => assert.fail('While loop must not bind an empty loop variable'),
+                    bindUnmodeledLoopVar: () => assert.fail('While loop must not bind an unmodeled loop variable'),
                     bindLoopVar: () => assert.fail('While loop must not bind a loop variable'),
                     evaluateForHeader: () => assert.fail('While loop must not call evaluateForHeader'),
                     evaluateControlExpr: () => outcomes[Math.min(calls++, outcomes.length - 1)],

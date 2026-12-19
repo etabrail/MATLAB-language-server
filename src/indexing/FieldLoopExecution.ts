@@ -24,9 +24,18 @@ export interface ForLoopIterationFacts {
 
 export type ForLoopHeaderOutcome<TValue> =
     | { readonly kind: 'always_throws' }
-    | { readonly kind: 'known_empty', readonly canThrow: boolean }
+    | { readonly kind: 'known_empty', readonly canThrow: boolean, readonly emptyNumeric?: boolean }
     | { readonly kind: 'exact', readonly count: number, readonly canThrow: boolean, readonly scalarValue?: TValue }
-    | { readonly kind: 'unknown', readonly canThrow: boolean }
+    | { readonly kind: 'maybe_scalar', readonly canThrow: boolean, readonly scalarValue: TValue }
+    | { readonly kind: 'unknown', readonly canThrow: boolean, readonly unmodeledInput?: TValue }
+
+/** True when an expression is an empty numeric matrix literal such as `[]`. */
+export function isEmptyNumericLiteralExpr (expr: FieldExpr): boolean {
+    return expr.kind === 'composite' &&
+        expr.subExprs.length === 0 &&
+        expr.rawText.startsWith('[') &&
+        expr.rawText.endsWith(']')
+}
 
 /** Derives static serial `for`-loop iteration facts once for both throw summaries and execution. */
 export function analyzeForLoopIteration (
@@ -59,7 +68,7 @@ export function analyzeForLoopIteration (
         count = { kind: 'exact', value: expr.dimensions.columns }
     } else if (expr.kind === 'composite' && expr.matrixShape != null) {
         count = { kind: 'exact', value: expr.matrixShape.columns }
-    } else if (expr.kind === 'composite' && expr.subExprs.length === 0 && expr.rawText.startsWith('[') && expr.rawText.endsWith(']')) {
+    } else if (isEmptyNumericLiteralExpr(expr)) {
         count = { kind: 'exact', value: 0 }
     } else if (isScalarStructExpr?.(expr) === true) {
         count = { kind: 'exact', value: 1 }
@@ -101,6 +110,8 @@ export interface LoopExecutionOps<TEnv, TValue> {
     readonly joinEnvs: (envs: readonly TEnv[]) => TEnv
     readonly deleteVars: (env: TEnv, vars: readonly string[]) => void
     readonly clearLoopVar: (env: TEnv, loopVar: string) => void
+    readonly bindEmptyLoopVar: (env: TEnv, loopVar: string) => void
+    readonly bindUnmodeledLoopVar: (env: TEnv, loopVar: string, input: TValue) => void
     readonly bindLoopVar: (env: TEnv, loopVar: string, value: TValue) => void
     readonly evaluateForHeader: (
         expr: FieldExpr,
@@ -164,11 +175,16 @@ function finalizeLoopOutcome<TEnv> (
 function formZeroVisitExit<TEnv, TValue> (
     postHeaderEnv: TEnv,
     statement: Extract<FieldStmt, { kind: 'loop' }>,
-    ops: Pick<LoopExecutionOps<TEnv, TValue>, 'cloneEnv' | 'clearLoopVar'>
+    ops: Pick<LoopExecutionOps<TEnv, TValue>, 'cloneEnv' | 'clearLoopVar' | 'bindEmptyLoopVar'>,
+    knownEmptyNumeric = false
 ): TEnv {
     const exitEnv = ops.cloneEnv(postHeaderEnv)
     if (statement.loopKind === 'for' && statement.isParfor !== true && statement.loopVar != null) {
-        ops.clearLoopVar(exitEnv, statement.loopVar)
+        if (knownEmptyNumeric) {
+            ops.bindEmptyLoopVar(exitEnv, statement.loopVar)
+        } else {
+            ops.clearLoopVar(exitEnv, statement.loopVar)
+        }
     }
     return exitEnv
 }
@@ -466,6 +482,7 @@ export function executeFieldLoop<TEnv, TValue> (params: ExecuteFieldLoopParams<T
     const afterHeaderEnv = ops.cloneEnv(entryEnv)
     let exactCount: number | null = null
     let scalarValue: TValue | undefined
+    let unmodeledInput: TValue | undefined
 
     if (isSerialFor) {
         let headerResult: ForLoopHeaderOutcome<TValue>
@@ -495,7 +512,12 @@ export function executeFieldLoop<TEnv, TValue> (params: ExecuteFieldLoopParams<T
         }
         if (headerResult.kind === 'known_empty' || (headerResult.kind === 'exact' && headerResult.count === 0)) {
             return {
-                env: formZeroVisitExit(afterHeaderEnv, statement, ops),
+                env: formZeroVisitExit(
+                    afterHeaderEnv,
+                    statement,
+                    ops,
+                    headerResult.kind === 'known_empty' && headerResult.emptyNumeric === true
+                ),
                 canFallThrough: true,
                 hasNormalReturn: false,
                 allPathsThrow: false,
@@ -503,9 +525,40 @@ export function executeFieldLoop<TEnv, TValue> (params: ExecuteFieldLoopParams<T
                 throwEnvs
             }
         }
+        if (headerResult.kind === 'maybe_scalar') {
+            const temporaryAliasVars = unroll.keySubstitution?.safeAliasVars ?? []
+            const maybeScalarValue = headerResult.scalarValue
+            return executeIterativeLoop({
+                body: statement.body,
+                preLoopEnv: afterHeaderEnv,
+                incomingConditional,
+                captureThrowPoints,
+                certainEntry: false,
+                forceSinglePass: false,
+                initialExitCandidates: [formZeroVisitExit(afterHeaderEnv, statement, ops, true)],
+                initialBreakEnvs: [],
+                initialHadNormalReturn: false,
+                temporaryAliasVars,
+                budgets,
+                throwEnvs,
+                returnEnvs,
+                prepareBodyStart: bodyStart => {
+                    if (statement.loopVar != null) {
+                        ops.bindLoopVar(bodyStart, statement.loopVar, maybeScalarValue)
+                    }
+                    ops.deleteVars(bodyStart, temporaryAliasVars)
+                },
+                handleBackEdges: (backEdges, _bodyConditional, _bodyRes, _iteration, state) => {
+                    state.exitCandidates.push(...backEdges)
+                    return { done: true }
+                }
+            }, ops)
+        }
         if (headerResult.kind === 'exact') {
             exactCount = headerResult.count
             scalarValue = headerResult.scalarValue
+        } else {
+            unmodeledInput = headerResult.unmodeledInput
         }
     } else {
         const headerOutcome = statement.iterOrCondExpr != null
@@ -635,6 +688,8 @@ export function executeFieldLoop<TEnv, TValue> (params: ExecuteFieldLoopParams<T
             if (statement.loopVar != null) {
                 if (scalarValue !== undefined) {
                     ops.bindLoopVar(bodyStart, statement.loopVar, scalarValue)
+                } else if (unmodeledInput !== undefined) {
+                    ops.bindUnmodeledLoopVar(bodyStart, statement.loopVar, unmodeledInput)
                 } else {
                     ops.clearLoopVar(bodyStart, statement.loopVar)
                 }

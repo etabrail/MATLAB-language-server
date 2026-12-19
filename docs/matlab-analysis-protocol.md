@@ -805,5 +805,21 @@ The gate requires every case in Serena's `test/solidlsp/matlab/paired_cases.txt`
 | 576-578 | A possibly throwing call before reassignment followed by `error('stop')` reaches `catch` with both producers and preserves `try_catch_ambiguous` (`flow-both`). |
 | 579-581 | Throwing inside a loop after a local reassignment passes only the reassigned state to the enclosing `catch` (`flow-loop-throw`). |
 | 582-584 | Rethrowing from an inner handler after a local reassignment passes only the reassigned state to the outer `catch` (`flow-nested`). |
+| 585-587 | A complete branch join assigning the same scalar struct proves one visit and retains producer and unconditional reader (`visit-join-same`). |
+| 588-590 | A complete branch join choosing between two scalar structs proves one visit, keeps both producers, and counts one unconditional reader (`visit-join-choice`). |
+| 591-593 | A post-loop read after a joined scalar struct loop retains both producers and the unconditional reader (`visit-join-after`). |
+| 594-596 | An `isfield` check inside a joined scalar struct loop resolves to the original producer with one unconditional check (`visit-join-check`). |
+| 597-599 | A sibling dotted field write preserves scalar struct cardinality and the original field producer and reader (`visit-write-sibling`). |
+| 600-602 | Replacing a field via a dotted write preserves scalar struct cardinality while attributing the read only to the new write (`visit-write-replace`). |
+| 603-605 | Inline throwing after a joined scalar struct loop proves one visit and makes the later read unreachable (`visit-throw-local`). |
+| 606-608 | Helper throwing after a joined scalar struct loop proves one visit and keeps the caller read unreachable (`visit-throw-helper`). |
+| 609-611 | Helper throwing after a scalar-preserving dotted write proves one visit and makes the caller read unreachable (`visit-write-helper`). |
+| 612-614 | Inline normal fallthrough from a single-visit scalar struct loop feeds the next throwing loop (`visit-second-local`). |
+| 615-617 | Helper normal fallthrough from a single-visit scalar struct loop feeds the next throwing loop and makes the caller read unreachable (`visit-second-helper`). |
+| 618-620 | Joining a scalar struct with `[]` models zero or one visit and keeps the body read conditional and optional (`visit-maybe-read`). |
+| 621-623 | Joining a scalar struct with `[]` keeps the body `isfield` check conditional with complete coverage (`visit-maybe-check`). |
+| 624-626 | A post-loop `isfield` check after a scalar-or-empty loop drops the prebound value and attributes only the scalar producer unconditionally (`visit-after-check`). |
+| 627-629 | Rebinding the loop variable inside a scalar-or-empty loop supplies the post-loop check without checking the source struct (`visit-after-rebind`). |
+| 630-632 | A scalar-or-empty loop with both a body read and a post-loop check marks the read conditional and the check unconditional (`visit-read-check`). |
 
 Release or roll back the two builds together.

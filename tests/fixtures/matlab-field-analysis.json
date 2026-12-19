@@ -465,6 +465,130 @@
       "visibility": "direct",
       "usagePosition": [12, 6],
       "shapePosition": [1, 0]
+    },
+    {
+      "id": "visit-join-same",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nif flag\na = s;\nelse\na = s;\nend\nfor item = a\nv = item.x;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [10, 9],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "visit-join-choice",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nif flag\na = s;\nelse\na = t;\nend\nfor item = a\nv = item.x;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [10, 9],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "visit-join-after",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nif flag\na = s;\nelse\na = t;\nend\nfor item = a\nv = 1;\nend\nv = item.x;\nend",
+      "visibility": "direct",
+      "usagePosition": [12, 9],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "visit-join-check",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nif flag\na = s;\nelse\na = s;\nend\nfor item = a\nv = isfield(item,'x');\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [10, 18],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "visit-write-sibling",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\na = s;\na.y = 2;\nfor item = a\nv = item.x;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [7, 9],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "visit-write-replace",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\na = s;\na.x = 3;\nfor item = a\nv = item.x;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [7, 9],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "visit-throw-local",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nu = struct('q',1);\nif flag\na = u;\nelse\na = u;\nend\nfor k = a\nerror('stop');\nend\nv = s.x;\nend",
+      "visibility": "direct",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "visit-throw-helper",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nhelper(flag);\nv = s.x;\nend",
+      "helper": {
+        "name": "helper",
+        "source": "function helper(flag)\nu = struct('q',1);\nif flag\na = u;\nelse\na = u;\nend\nfor k = a\nerror('stop');\nend\nend"
+      },
+      "visibility": "admitted",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "visit-write-helper",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nhelper(flag);\nv = s.x;\nend",
+      "helper": {
+        "name": "helper",
+        "source": "function helper(flag)\na = struct('q',1);\na.y = 2;\nfor k = a\nerror('stop');\nend\nend"
+      },
+      "visibility": "admitted",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "visit-second-local",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nfor a = struct('q',1)\nk = 1;\nend\nfor k = a\nerror('stop');\nend\nv = s.x;\nend",
+      "visibility": "direct",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "visit-second-helper",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nhelper(flag);\nv = s.x;\nend",
+      "helper": {
+        "name": "helper",
+        "source": "function helper(flag)\nfor a = struct('q',1)\nk = 1;\nend\nfor k = a\nerror('stop');\nend\nend"
+      },
+      "visibility": "admitted",
+      "usagePosition": [1, 12],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "visit-maybe-read",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nif flag\na = s;\nelse\na = [];\nend\nfor item = a\nv = item.x;\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [10, 9],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "visit-maybe-check",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nif flag\na = s;\nelse\na = [];\nend\nfor item = a\nv = isfield(item,'x');\nend\nend",
+      "visibility": "direct",
+      "usagePosition": [10, 18],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "visit-after-check",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nitem = t;\nif flag\na = s;\nelse\na = [];\nend\nfor item = a\nv = 2;\nend\nv = isfield(item,'x');\nend",
+      "visibility": "direct",
+      "usagePosition": [13, 18],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "visit-after-rebind",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nitem = t;\nif flag\na = s;\nelse\na = [];\nend\nfor item = a\nitem = t;\nend\nv = isfield(item,'x');\nend",
+      "visibility": "direct",
+      "usagePosition": [13, 18],
+      "shapePosition": [1, 0]
+    },
+    {
+      "id": "visit-read-check",
+      "source": "function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\nitem = t;\nif flag\na = s;\nelse\na = [];\nend\nfor item = a\nv = item.x;\nend\nv = isfield(item,'x');\nend",
+      "visibility": "direct",
+      "usagePosition": [13, 18],
+      "shapePosition": [1, 0]
     }
   ]
 }

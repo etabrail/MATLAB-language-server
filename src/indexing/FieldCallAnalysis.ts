@@ -864,6 +864,17 @@ export class FieldCallAnalysis {
                 }
                 if (bodyMutatesWorkspace) {
                     clearFacts()
+                } else if (
+                    stmt.loopKind === 'for' &&
+                    stmt.isParfor !== true &&
+                    iterationCount?.kind === 'exact' &&
+                    iterationCount.value === 1 &&
+                    bodyOutcome.canFallThrough &&
+                    !bodyOutcome.hasBreak &&
+                    !bodyOutcome.hasContinue
+                ) {
+                    scalarLocals = new Set<string>(bodyState.scalarLocals)
+                    assigned = new Set<string>(bodyState.assigned)
                 } else {
                     for (const written of bodyWrittenVars) {
                         scalarLocals.delete(written)
@@ -966,7 +977,15 @@ export class FieldCallAnalysis {
                     } else {
                         const root = collectLhsRootVar(stmt.lhs)
                         if (root != null) {
-                            recordNonScalarWrite(root)
+                            if (
+                                stmt.lhs.kind === 'dotted' &&
+                                this.canTrackScalarStructLocal(sc, root) &&
+                                scalarLocals.has(root)
+                            ) {
+                                assigned.add(root)
+                            } else {
+                                recordNonScalarWrite(root)
+                            }
                         }
                     }
                 } else if (stmt.kind === 'multi_assign') {

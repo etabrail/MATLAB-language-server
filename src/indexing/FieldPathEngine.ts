@@ -36,7 +36,13 @@ import {
     someAssignmentTargetExpr,
     UNKNOWN_LOGICAL_OUTCOME
 } from './FieldControlFlow'
-import { analyzeForLoopIteration, executeFieldLoop, LoopKeySubstitution } from './FieldLoopExecution'
+import {
+    analyzeForLoopIteration,
+    executeFieldLoop,
+    isEmptyNumericLiteralExpr,
+    LoopExecutionResult,
+    LoopKeySubstitution
+} from './FieldLoopExecution'
 import { FieldBlockExecution, FieldScopeEvaluator } from './FieldScopeEvaluator'
 import {
     ClassNameResolutionDeps,
@@ -368,6 +374,7 @@ interface UnlinkedAccessRecord {
     readonly path: readonly string[]
     readonly baseVersions: VersionSet
     readonly kind?: FieldPathUnresolvedKind
+    readonly unmodeledLoopHeaders?: VersionSet
     readonly reason: string
 }
 
@@ -1664,37 +1671,67 @@ class VersionGraph {
 // Workspace Field-Path Analyzer
 // ============================================================================
 
-/** Owns field-version bindings separately from definite variable assignment using copy-on-write maps. */
+type EmptyNumericState = 'exact' | 'absent'
+
+/** Owns field-version bindings separately from definite assignment, empty-numeric, and unmodeled-loop facts using copy-on-write maps. */
 class FieldVarEnv {
     private versions: Map<string, VersionSet>
     private assigned: Set<string>
+    private emptyNumeric: Map<string, EmptyNumericState>
+    private unmodeledLoopInputs: Map<string, VersionSet>
     private versionsShared: boolean
     private assignedShared: boolean
+    private emptyNumericShared: boolean
+    private unmodeledLoopInputsShared: boolean
 
     private constructor (
         versions: Map<string, VersionSet>,
         assigned: Set<string>,
+        emptyNumeric: Map<string, EmptyNumericState>,
+        unmodeledLoopInputs: Map<string, VersionSet>,
         versionsShared = false,
-        assignedShared = false
+        assignedShared = false,
+        emptyNumericShared = false,
+        unmodeledLoopInputsShared = false
     ) {
         this.versions = versions
         this.assigned = assigned
+        this.emptyNumeric = emptyNumeric
+        this.unmodeledLoopInputs = unmodeledLoopInputs
         this.versionsShared = versionsShared
         this.assignedShared = assignedShared
+        this.emptyNumericShared = emptyNumericShared
+        this.unmodeledLoopInputsShared = unmodeledLoopInputsShared
     }
 
     static empty (): FieldVarEnv {
-        return new FieldVarEnv(new Map(), new Set())
+        return new FieldVarEnv(new Map(), new Set(), new Map(), new Map())
     }
 
-    static fromParts (versions: Map<string, VersionSet>, assigned: Set<string>): FieldVarEnv {
-        return new FieldVarEnv(versions, assigned)
+    static fromParts (
+        versions: Map<string, VersionSet>,
+        assigned: Set<string>,
+        emptyNumeric: Map<string, EmptyNumericState> = new Map(),
+        unmodeledLoopInputs: Map<string, VersionSet> = new Map()
+    ): FieldVarEnv {
+        return new FieldVarEnv(versions, assigned, emptyNumeric, unmodeledLoopInputs)
     }
 
     clone (): FieldVarEnv {
         this.versionsShared = true
         this.assignedShared = true
-        return new FieldVarEnv(this.versions, this.assigned, true, true)
+        this.emptyNumericShared = true
+        this.unmodeledLoopInputsShared = true
+        return new FieldVarEnv(
+            this.versions,
+            this.assigned,
+            this.emptyNumeric,
+            this.unmodeledLoopInputs,
+            true,
+            true,
+            true,
+            true
+        )
     }
 
     private ensureOwnVersions (): Map<string, VersionSet> {
@@ -1713,12 +1750,56 @@ class FieldVarEnv {
         return this.assigned
     }
 
+    private ensureOwnEmptyNumeric (): Map<string, EmptyNumericState> {
+        if (this.emptyNumericShared) {
+            this.emptyNumeric = new Map(this.emptyNumeric)
+            this.emptyNumericShared = false
+        }
+        return this.emptyNumeric
+    }
+
+    private ensureOwnUnmodeledLoopInputs (): Map<string, VersionSet> {
+        if (this.unmodeledLoopInputsShared) {
+            this.unmodeledLoopInputs = new Map(this.unmodeledLoopInputs)
+            this.unmodeledLoopInputsShared = false
+        }
+        return this.unmodeledLoopInputs
+    }
+
     getVersions (name: string): VersionSet | undefined {
         return this.versions.get(name)
     }
 
     hasVersions (name: string): boolean {
         return this.versions.has(name)
+    }
+
+    getEmptyNumeric (name: string): EmptyNumericState | undefined {
+        return this.emptyNumeric.get(name)
+    }
+
+    emptyNumericKeys (): IterableIterator<string> {
+        return this.emptyNumeric.keys()
+    }
+
+    deleteEmptyNumeric (name: string): void {
+        if (this.emptyNumeric.has(name)) {
+            this.ensureOwnEmptyNumeric().delete(name)
+        }
+    }
+
+    getUnmodeledLoopInputs (name: string): VersionSet | undefined {
+        return this.unmodeledLoopInputs.get(name)
+    }
+
+    unmodeledLoopInputKeys (): IterableIterator<string> {
+        return this.unmodeledLoopInputs.keys()
+    }
+
+    deleteUnmodeledLoopInputs (name: string): void {
+        if (this.unmodeledLoopInputs.has(name)) {
+            this.ensureOwnUnmodeledLoopInputs().delete(name)
+        }
     }
 
     isDefinitelyAssigned (name: string): boolean {
@@ -1746,7 +1827,7 @@ class FieldVarEnv {
     }
 
     /** Records a definite variable value, clearing struct versions when the value is non-struct. */
-    assign (name: string, versions: VersionSet | null): void {
+    assign (name: string, versions: VersionSet | null, emptyState?: EmptyNumericState, unmodeledInputs?: VersionSet): void {
         if (!this.assigned.has(name)) {
             this.ensureOwnAssigned().add(name)
         }
@@ -1755,11 +1836,23 @@ class FieldVarEnv {
         } else if (this.versions.has(name)) {
             this.ensureOwnVersions().delete(name)
         }
+        if (emptyState != null) {
+            this.ensureOwnEmptyNumeric().set(name, emptyState)
+        } else if (this.emptyNumeric.has(name)) {
+            this.ensureOwnEmptyNumeric().delete(name)
+        }
+        if (unmodeledInputs != null && unmodeledInputs.size > 0) {
+            this.ensureOwnUnmodeledLoopInputs().set(name, unmodeledInputs)
+        } else if (this.unmodeledLoopInputs.has(name)) {
+            this.ensureOwnUnmodeledLoopInputs().delete(name)
+        }
     }
 
     /** Sets field versions for an existing dynamic mutation result without changing assignment status. */
     replaceVersions (name: string, versions: VersionSet): void {
         this.ensureOwnVersions().set(name, versions)
+        this.deleteEmptyNumeric(name)
+        this.deleteUnmodeledLoopInputs(name)
     }
 
     /** Removes both assignment knowledge and struct versions (explicit clear or shadowing). */
@@ -1770,6 +1863,8 @@ class FieldVarEnv {
         if (this.assigned.has(name)) {
             this.ensureOwnAssigned().delete(name)
         }
+        this.deleteEmptyNumeric(name)
+        this.deleteUnmodeledLoopInputs(name)
     }
 
     /** Discards definite assignment facts when workspace-wide mutation may remove locals. */
@@ -1778,11 +1873,29 @@ class FieldVarEnv {
             this.assigned = new Set()
             this.assignedShared = false
         }
+        if (this.emptyNumeric.size > 0) {
+            this.emptyNumeric = new Map()
+            this.emptyNumericShared = false
+        }
+        if (this.unmodeledLoopInputs.size > 0) {
+            this.unmodeledLoopInputs = new Map()
+            this.unmodeledLoopInputsShared = false
+        }
     }
 
-    /** Records an empty loop variable binding on a zero-visit or unmodeled serial `for` exit. */
+    /** Records an unknown loop variable binding on an unmodeled serial `for` exit. */
     clearLoopVar (name: string): void {
         this.assign(name, null)
+    }
+
+    /** Records a proven empty numeric loop variable binding on a zero-visit serial `for` exit. */
+    bindEmptyLoopVar (name: string): void {
+        this.assign(name, null, 'exact')
+    }
+
+    /** Records the header versions that fed an unmodeled serial `for` loop element. */
+    bindUnmodeledLoopVar (name: string, inputs: VersionSet): void {
+        this.assign(name, null, undefined, inputs)
     }
 
     /** Binds a caught exception object without inheriting any prior struct value. */
@@ -1791,29 +1904,203 @@ class FieldVarEnv {
     }
 }
 
+function proveExactScalarStructNode (graph: VersionGraph, rootId: VersionId, proven: Set<VersionId>): boolean {
+    const visiting = new Set<VersionId>()
+    const stack: Array<{ readonly id: VersionId, readonly leaving: boolean }> = [{ id: rootId, leaving: false }]
+    for (let frame = stack.pop(); frame != null; frame = stack.pop()) {
+        const { id, leaving } = frame
+        if (leaving) {
+            visiting.delete(id)
+            proven.add(id)
+            continue
+        }
+        if (proven.has(id)) {
+            continue
+        }
+        if (visiting.has(id) || (graph.nodeTaints.get(id)?.length ?? 0) > 0) {
+            return false
+        }
+        const node = graph.nodes.get(id)
+        if (node == null) {
+            return false
+        }
+        switch (node.kind) {
+            case 'struct_literal':
+                if (node.shape !== 'scalar') {
+                    return false
+                }
+                proven.add(id)
+                break
+            case 'copy':
+                if (node.from.size === 0) {
+                    return false
+                }
+                visiting.add(id)
+                stack.push({ id, leaving: true })
+                for (const parentId of node.from) {
+                    stack.push({ id: parentId, leaving: false })
+                }
+                break
+            case 'branch_join':
+                if (node.hasAbsentBranch === true || node.branches.length === 0) {
+                    return false
+                }
+                visiting.add(id)
+                stack.push({ id, leaving: true })
+                for (const branch of node.branches) {
+                    if (branch.size === 0) {
+                        return false
+                    }
+                    for (const parentId of branch) {
+                        stack.push({ id: parentId, leaving: false })
+                    }
+                }
+                break
+            case 'write':
+                // Only ordinary dotted writes preserve scalarity of an already-proven scalar struct.
+                if (
+                    (node.occurrence.syntaxKind !== 'dotted_write' && node.occurrence.syntaxKind !== 'helper_write') ||
+                    node.prev.size === 0
+                ) {
+                    return false
+                }
+                visiting.add(id)
+                stack.push({ id, leaving: true })
+                for (const parentId of node.prev) {
+                    stack.push({ id: parentId, leaving: false })
+                }
+                break
+            default:
+                return false
+        }
+    }
+    return proven.has(rootId)
+}
+
 function resolveExactScalarStructValue (graph: VersionGraph, versions: VersionSet): VersionSet | null {
-    if (versions.size !== 1) {
+    if (versions.size === 0) {
         return null
     }
-    let current = versions
-    const seen = new Set<VersionId>()
-    while (current.size === 1) {
-        const [id] = current
-        if (seen.has(id) || (graph.nodeTaints.get(id)?.length ?? 0) > 0) {
+    const proven = new Set<VersionId>()
+    for (const id of versions) {
+        if (!proveExactScalarStructNode(graph, id, proven)) {
             return null
+        }
+    }
+    return versions
+}
+
+function containsAbsentBranch (graph: VersionGraph, versions: VersionSet): boolean {
+    const seen = new Set<VersionId>()
+    const stack = Array.from(versions)
+    for (let id = stack.pop(); id != null; id = stack.pop()) {
+        if (seen.has(id)) {
+            continue
         }
         seen.add(id)
         const node = graph.nodes.get(id)
         if (node == null) {
-            return null
-        }
-        if (node.kind === 'copy') {
-            current = node.from
             continue
         }
-        return node.kind === 'struct_literal' && node.shape === 'scalar' ? versions : null
+        if (node.kind === 'copy') {
+            for (const parentId of node.from) {
+                stack.push(parentId)
+            }
+        } else if (node.kind === 'branch_join') {
+            if (node.hasAbsentBranch === true) {
+                return true
+            }
+            for (const branch of node.branches) {
+                for (const parentId of branch) {
+                    stack.push(parentId)
+                }
+            }
+        }
     }
-    return null
+    return false
+}
+
+function collectNonAbsentScalarBranches (
+    graph: VersionGraph,
+    versions: VersionSet,
+    visiting: Set<VersionId>,
+    okIds: Set<VersionId>,
+    out: VersionSet[]
+): boolean {
+    if (versions.size === 0) {
+        return false
+    }
+    const pushUnique = (vs: VersionSet): void => {
+        if (!out.some(existing => setsEqual(existing, vs))) {
+            out.push(vs)
+        }
+    }
+    const proven = new Set<VersionId>()
+    for (const id of versions) {
+        if (okIds.has(id)) {
+            continue
+        }
+        if (visiting.has(id) || (graph.nodeTaints.get(id)?.length ?? 0) > 0) {
+            return false
+        }
+        // Keep complete subgraphs intact so shape walks starting at a copy node retain the edge.
+        if (!containsAbsentBranch(graph, new Set([id]))) {
+            if (!proveExactScalarStructNode(graph, id, proven)) {
+                return false
+            }
+            okIds.add(id)
+            pushUnique(new Set([id]))
+            continue
+        }
+        const node = graph.nodes.get(id)
+        if (node == null) {
+            return false
+        }
+        switch (node.kind) {
+            case 'copy':
+                visiting.add(id)
+                if (!collectNonAbsentScalarBranches(graph, node.from, visiting, okIds, out)) {
+                    visiting.delete(id)
+                    return false
+                }
+                visiting.delete(id)
+                okIds.add(id)
+                break
+            case 'branch_join':
+                if (node.branches.length === 0) {
+                    return false
+                }
+                visiting.add(id)
+                for (const branch of node.branches) {
+                    if (!collectNonAbsentScalarBranches(graph, branch, visiting, okIds, out)) {
+                        visiting.delete(id)
+                        return false
+                    }
+                }
+                visiting.delete(id)
+                okIds.add(id)
+                break
+            default:
+                return false
+        }
+    }
+    return out.length > 0
+}
+
+function resolveScalarStructWithoutAbsent (graph: VersionGraph, versions: VersionSet): VersionSet | null {
+    const branches: VersionSet[] = []
+    if (!collectNonAbsentScalarBranches(graph, versions, new Set(), new Set(), branches)) {
+        return null
+    }
+    if (branches.length === 1) {
+        return branches[0]
+    }
+    const joinId = graph.addNode({
+        kind: 'branch_join',
+        id: graph.allocId('join'),
+        branches
+    })
+    return new Set([joinId])
 }
 
 function joinEnvs (envs: readonly FieldVarEnv[], graph: VersionGraph): FieldVarEnv {
@@ -1836,30 +2123,43 @@ function joinEnvs (envs: readonly FieldVarEnv[], graph: VersionGraph): FieldVarE
         for (const k of e.versionKeys()) {
             allVars.add(k)
         }
+        for (const k of e.emptyNumericKeys()) {
+            allVars.add(k)
+        }
     }
     const joinedVersions = new Map<string, VersionSet>()
+    const joinedEmptyNumeric = new Map<string, EmptyNumericState>()
     for (const v of allVars) {
-        // Fast path: if every incoming env carries the exact same non-empty VersionSet,
+        // Fast path: if every incoming env carries the exact same non-empty VersionSet and empty state,
         // reuse it directly instead of allocating a fresh duplicate branch_join node!
         const firstVs = envs[0].getVersions(v)
+        const firstEmp = envs[0].getEmptyNumeric(v)
         if (
             firstVs != null &&
             firstVs.size > 0 &&
             envs.every(e => {
                 const cur = e.getVersions(v)
-                return cur != null && setsEqual(cur, firstVs)
+                return cur != null && setsEqual(cur, firstVs) && e.getEmptyNumeric(v) === firstEmp
             })
         ) {
             joinedVersions.set(v, firstVs)
+            if (firstEmp != null) {
+                joinedEmptyNumeric.set(v, firstEmp)
+            }
             continue
         }
 
         const distinctBranches: VersionSet[] = []
         let hasAbsentBranch = false
+        let anyBranchHasAbsent = false
+        let allAbsentAreEmpty = true
+        let allExactEmpty = true
+        let hasAnyExactEmpty = false
 
         const addBranchSet = (bSet: VersionSet): void => {
             if (bSet.size === 0) {
                 hasAbsentBranch = true
+                anyBranchHasAbsent = true
                 return
             }
             // Retain nested branch_join nodes directly so intermediate join identity and node-local
@@ -1872,14 +2172,32 @@ function joinEnvs (envs: readonly FieldVarEnv[], graph: VersionGraph): FieldVarE
 
         for (const e of envs) {
             const vs = e.getVersions(v)
+            const emp = e.getEmptyNumeric(v)
             if (vs == null || vs.size === 0) {
                 hasAbsentBranch = true
+                anyBranchHasAbsent = true
+                if (emp === 'exact') {
+                    hasAnyExactEmpty = true
+                } else {
+                    allExactEmpty = false
+                    allAbsentAreEmpty = false
+                }
             } else {
+                allExactEmpty = false
+                if (containsAbsentBranch(graph, vs)) {
+                    anyBranchHasAbsent = true
+                    if (emp !== 'absent') {
+                        allAbsentAreEmpty = false
+                    }
+                }
                 addBranchSet(vs)
             }
         }
         if (distinctBranches.length === 1 && !hasAbsentBranch) {
             joinedVersions.set(v, distinctBranches[0])
+            if (anyBranchHasAbsent && allAbsentAreEmpty) {
+                joinedEmptyNumeric.set(v, 'absent')
+            }
         } else if (distinctBranches.length > 0) {
             const joinId = graph.addNode({
                 kind: 'branch_join',
@@ -1888,9 +2206,460 @@ function joinEnvs (envs: readonly FieldVarEnv[], graph: VersionGraph): FieldVarE
                 hasAbsentBranch: hasAbsentBranch || undefined
             })
             joinedVersions.set(v, new Set([joinId]))
+            if (anyBranchHasAbsent && allAbsentAreEmpty) {
+                joinedEmptyNumeric.set(v, 'absent')
+            }
+        } else if (allExactEmpty && hasAnyExactEmpty) {
+            joinedEmptyNumeric.set(v, 'exact')
         }
     }
-    return FieldVarEnv.fromParts(joinedVersions, joinedAssigned)
+    const joinedUnmodeledLoopInputs = new Map<string, VersionSet>()
+    const unmodeledVars = new Set<string>()
+    for (const e of envs) {
+        for (const k of e.unmodeledLoopInputKeys()) {
+            unmodeledVars.add(k)
+        }
+    }
+    for (const v of unmodeledVars) {
+        let merged: Set<VersionId> | null = null
+        for (const e of envs) {
+            const inputs = e.getUnmodeledLoopInputs(v)
+            if (inputs != null && inputs.size > 0) {
+                if (merged == null) {
+                    merged = new Set(inputs)
+                } else {
+                    for (const id of inputs) {
+                        merged.add(id)
+                    }
+                }
+            }
+        }
+        if (merged != null && merged.size > 0) {
+            joinedUnmodeledLoopInputs.set(v, merged)
+        }
+    }
+    return FieldVarEnv.fromParts(joinedVersions, joinedAssigned, joinedEmptyNumeric, joinedUnmodeledLoopInputs)
+}
+
+interface ScopeLoopRuntime {
+    readonly mandatoryThrow: Error
+    readonly iterGraph: VersionGraph
+    readonly fieldCalls: FieldCallAnalysis
+    readonly evalExpr: (expr: FieldExpr, conditional: boolean, curEnv: FieldVarEnv) => VersionSet
+    readonly evalEmptyNumericKind: (expr: FieldExpr, curEnv: FieldVarEnv) => EmptyNumericState | undefined
+    readonly evalLogicalExpr: (expr: FieldExpr, conditional: boolean, curEnv: FieldVarEnv) => LogicalOutcome
+    readonly execStmts: (
+        stmts: readonly FieldStmt[],
+        startEnv: FieldVarEnv,
+        conditional: boolean,
+        captureThrowPoints: boolean
+    ) => FieldBlockExecutionResult<FieldVarEnv>
+    readonly computeEnvVarSig: (vs: VersionSet | undefined) => { readonly sig: string, readonly truncated: boolean }
+    readonly hasWorkspaceUnrollBudget: () => boolean
+    readonly consumeWorkspaceUnrollStep: () => void
+}
+
+/** Owns per-invocation key substitutions, handler destinations, loop counters, and loop runner wiring. */
+class ScopeExecutionState {
+    private static readonly MAX_LOOP_ITERS = 4
+    activeKeySubst: ReadonlyMap<string, KeyLiteralItem> | null
+    activeLambdaParams: ReadonlySet<string> = new Set()
+    activeEnforcingIsfields: ReadonlySet<FieldExpr> | null = null
+    activeEnforcedVisits: RecordedAccessVisit[] | null = null
+    activeThrowEnvs: FieldVarEnv[] | null = null
+    readonly specializedKeyParamNames: Set<string>
+    private readonly keyListParamNames: ReadonlySet<string>
+    private readonly outputParamSet: ReadonlySet<string>
+    private readonly suffixMentionIndexes = new Map<readonly FieldStmt[], SuffixVarMentionIndex>()
+    private scopeUnrollSteps = 0
+    private scopeLoopIters = 0
+
+    constructor (
+        private readonly sc: BoundScopeFieldIR,
+        initialKeySubst: ReadonlyMap<string, KeyLiteralItem> | null,
+        private readonly keyListSubst: ReadonlyMap<string, readonly KeyLiteralItem[]> | null,
+        private readonly isUnspecializedLocalHelper: boolean
+    ) {
+        this.activeKeySubst = initialKeySubst
+        this.specializedKeyParamNames = new Set<string>(
+            isUnspecializedLocalHelper
+                ? sc.keyParamIndices
+                    .map(idx => sc.inputParams[idx])
+                    .filter((n): n is string => n != null)
+                : []
+        )
+        this.outputParamSet = new Set(sc.outputParams.filter((name): name is string => name != null))
+        this.keyListParamNames = new Set(
+            sc.keyListParamIndices
+                .map(index => sc.inputParams[index])
+                .filter((name): name is string => name != null)
+        )
+    }
+
+    hasLaterMention (stmts: readonly FieldStmt[], statementIndex: number, name: string): boolean {
+        let index = this.suffixMentionIndexes.get(stmts)
+        if (index == null) {
+            index = new SuffixVarMentionIndex(stmts)
+            this.suffixMentionIndexes.set(stmts, index)
+        }
+        return index.hasAfter(statementIndex, name)
+    }
+
+    resolveSafeLoopKeyAlias (
+        stmts: readonly FieldStmt[],
+        stmtIdx: number,
+        body: readonly FieldStmt[],
+        loopVar: string,
+        fieldCalls: FieldCallAnalysis
+    ): { readonly aliasVar: string, readonly assignStmtIdx: number, readonly builtinName: 'char' | 'string' } | null {
+        const alias = findSafeLoopKeyAlias(body, loopVar, {
+            shadowedBuiltins: this.sc.shadowedBuiltins,
+            hasWildcardImport: this.sc.hasWildcardImport,
+            nestedMutatedVars: this.sc.nestedMutatedVars,
+            persistentVars: this.sc.persistentVars,
+            globalVars: this.sc.globalVars,
+            outputParams: this.sc.outputParams
+        })
+        if (
+            alias == null ||
+            this.hasLaterMention(stmts, stmtIdx, alias.aliasVar) ||
+            fieldCalls.isBuiltinShadowedInWorkspace(this.sc, alias.builtinName)
+        ) {
+            return null
+        }
+        return alias
+    }
+
+    withThrowEnvs<R> (throwEnvs: FieldVarEnv[] | null, fn: () => R): R {
+        const prev = this.activeThrowEnvs
+        this.activeThrowEnvs = throwEnvs
+        try {
+            return fn()
+        } finally {
+            this.activeThrowEnvs = prev
+        }
+    }
+
+    withLambdaParams<R> (params: readonly string[], fn: () => R): R {
+        const prevLambdaParams = this.activeLambdaParams
+        if (params.length > 0) {
+            const nextLambdaParams = new Set(prevLambdaParams)
+            for (const p of params) {
+                nextLambdaParams.add(p)
+            }
+            this.activeLambdaParams = nextLambdaParams
+        }
+        try {
+            return this.withThrowEnvs(null, fn)
+        } finally {
+            this.activeLambdaParams = prevLambdaParams
+        }
+    }
+
+    withEnforcingIsfields<R> (
+        enforcingNodes: ReadonlySet<FieldExpr> | null,
+        visits: RecordedAccessVisit[] | null,
+        fn: () => R
+    ): R {
+        const prevEnforcing = this.activeEnforcingIsfields
+        const prevVisits = this.activeEnforcedVisits
+        this.activeEnforcingIsfields = enforcingNodes != null && enforcingNodes.size > 0 ? enforcingNodes : null
+        this.activeEnforcedVisits = visits
+        try {
+            return fn()
+        } finally {
+            this.activeEnforcingIsfields = prevEnforcing
+            this.activeEnforcedVisits = prevVisits
+        }
+    }
+
+    private buildKeySubstitution (
+        stmt: Extract<FieldStmt, { kind: 'loop' }>,
+        stmts: readonly FieldStmt[],
+        stmtIdx: number,
+        staticKeys: readonly KeyLiteralItem[] | null,
+        fieldCalls: FieldCallAnalysis
+    ): LoopKeySubstitution | null {
+        if (staticKeys == null || staticKeys.length < 1 || stmt.loopVar == null) {
+            return null
+        }
+        const bodyWritten = new Set<string>()
+        collectWrittenVarsInStmts(stmt.body, bodyWritten)
+        if (
+            bodyWritten.has(stmt.loopVar) ||
+            this.sc.nestedMutatedVars.has(stmt.loopVar) ||
+            this.sc.persistentVars.has(stmt.loopVar) ||
+            this.sc.globalVars.has(stmt.loopVar) ||
+            this.outputParamSet.has(stmt.loopVar)
+        ) {
+            return null
+        }
+        const safeAlias = this.resolveSafeLoopKeyAlias(stmts, stmtIdx, stmt.body, stmt.loopVar, fieldCalls)
+        return {
+            keys: staticKeys,
+            safeAliasVars: safeAlias != null ? [safeAlias.aliasVar] : [],
+            withKeySubst: (keyItem, fn) => {
+                const iterMap = new Map<string, KeyLiteralItem>(this.activeKeySubst ?? [])
+                if (stmt.loopVar != null) {
+                    iterMap.set(stmt.loopVar, keyItem)
+                }
+                if (safeAlias != null) {
+                    iterMap.set(safeAlias.aliasVar, keyItem)
+                }
+                const prevKeySubst = this.activeKeySubst
+                this.activeKeySubst = iterMap
+                try {
+                    return fn()
+                } finally {
+                    this.activeKeySubst = prevKeySubst
+                }
+            }
+        }
+    }
+
+    private withUnspecializedLoopVars<R> (
+        stmt: Extract<FieldStmt, { kind: 'loop' }>,
+        stmts: readonly FieldStmt[],
+        stmtIdx: number,
+        fieldCalls: FieldCallAnalysis,
+        fn: () => R
+    ): R {
+        const tempSpecKeyVars: string[] = []
+        if (
+            this.isUnspecializedLocalHelper &&
+            stmt.loopKind === 'for' &&
+            stmt.isParfor !== true &&
+            stmt.loopVar != null &&
+            stmt.iterOrCondExpr?.kind === 'var' &&
+            this.keyListParamNames.has(stmt.iterOrCondExpr.name)
+        ) {
+            if (!this.specializedKeyParamNames.has(stmt.loopVar)) {
+                this.specializedKeyParamNames.add(stmt.loopVar)
+                tempSpecKeyVars.push(stmt.loopVar)
+            }
+            const unspecAlias = this.resolveSafeLoopKeyAlias(stmts, stmtIdx, stmt.body, stmt.loopVar, fieldCalls)
+            if (unspecAlias != null && !this.specializedKeyParamNames.has(unspecAlias.aliasVar)) {
+                this.specializedKeyParamNames.add(unspecAlias.aliasVar)
+                tempSpecKeyVars.push(unspecAlias.aliasVar)
+            }
+        }
+        try {
+            return fn()
+        } finally {
+            for (const tv of tempSpecKeyVars) {
+                this.specializedKeyParamNames.delete(tv)
+            }
+        }
+    }
+
+    private hasLoopEnvChanged (
+        prevEnv: FieldVarEnv,
+        nextEnv: FieldVarEnv,
+        computeEnvVarSig: ScopeLoopRuntime['computeEnvVarSig']
+    ): { readonly changed: boolean, readonly hitDepthCap: boolean } {
+        let envChanged = prevEnv.assignedCount() !== nextEnv.assignedCount()
+        if (!envChanged) {
+            for (const name of prevEnv.assignedNames()) {
+                if (!nextEnv.isDefinitelyAssigned(name)) {
+                    envChanged = true
+                    break
+                }
+            }
+        }
+        if (!envChanged) {
+            const emptyVars = new Set<string>([...prevEnv.emptyNumericKeys(), ...nextEnv.emptyNumericKeys()])
+            for (const name of emptyVars) {
+                if (prevEnv.getEmptyNumeric(name) !== nextEnv.getEmptyNumeric(name)) {
+                    envChanged = true
+                    break
+                }
+            }
+        }
+        if (!envChanged) {
+            const unmodeledVars = new Set<string>([...prevEnv.unmodeledLoopInputKeys(), ...nextEnv.unmodeledLoopInputKeys()])
+            for (const name of unmodeledVars) {
+                const prevIn = prevEnv.getUnmodeledLoopInputs(name)
+                const nextIn = nextEnv.getUnmodeledLoopInputs(name)
+                if (prevIn == null && nextIn == null) {
+                    continue
+                }
+                if (prevIn == null || nextIn == null || !setsEqual(prevIn, nextIn)) {
+                    envChanged = true
+                    break
+                }
+            }
+        }
+        let hitDepthCap = false
+        const allVars = new Set<string>([...prevEnv.versionKeys(), ...nextEnv.versionKeys()])
+        for (const v of allVars) {
+            const sPrev = computeEnvVarSig(prevEnv.getVersions(v))
+            const sNext = computeEnvVarSig(nextEnv.getVersions(v))
+            if (sNext.truncated) {
+                hitDepthCap = true
+            }
+            if (sPrev.sig !== sNext.sig) {
+                envChanged = true
+            }
+        }
+        return { changed: envChanged, hitDepthCap }
+    }
+
+    executeLoop (
+        stmt: Extract<FieldStmt, { kind: 'loop' }>,
+        stmts: readonly FieldStmt[],
+        stmtIdx: number,
+        entryEnv: FieldVarEnv,
+        incomingConditional: boolean,
+        captureThrowPoints: boolean,
+        runtime: ScopeLoopRuntime
+    ): LoopExecutionResult<FieldVarEnv> {
+        const { iterGraph, fieldCalls } = runtime
+        const loopFacts = analyzeForLoopIteration(
+            stmt,
+            varName => this.keyListSubst?.get(varName) ?? null
+        )
+        const keySubstitution = this.buildKeySubstitution(stmt, stmts, stmtIdx, loopFacts.staticKeys, fieldCalls)
+        return executeFieldLoop<FieldVarEnv, VersionSet>({
+            statement: stmt,
+            entryEnv,
+            incomingConditional,
+            captureThrowPoints,
+            unroll: {
+                facts: loopFacts,
+                keySubstitution,
+                canConsumeUnrollStep: () =>
+                    this.scopeUnrollSteps < MAX_SCOPE_UNROLL_STEPS &&
+                    runtime.hasWorkspaceUnrollBudget(),
+                consumeUnrollStep: () => {
+                    this.scopeUnrollSteps += 1
+                    runtime.consumeWorkspaceUnrollStep()
+                }
+            },
+            budgets: {
+                canContinueLoopIter: () => this.scopeLoopIters < MAX_SCOPE_LOOP_ITERS,
+                consumeLoopIter: () => {
+                    this.scopeLoopIters += 1
+                },
+                maxIterations: ScopeExecutionState.MAX_LOOP_ITERS
+            },
+            ops: {
+                cloneEnv: env => env.clone(),
+                joinEnvs: envs => joinEnvs(envs, iterGraph),
+                deleteVars: (targetEnv, vars) => {
+                    for (const v of vars) {
+                        targetEnv.clear(v)
+                    }
+                },
+                clearLoopVar: (targetEnv, loopVar) => {
+                    targetEnv.clearLoopVar(loopVar)
+                },
+                bindEmptyLoopVar: (targetEnv, loopVar) => {
+                    targetEnv.bindEmptyLoopVar(loopVar)
+                },
+                bindUnmodeledLoopVar: (targetEnv, loopVar, input) => {
+                    targetEnv.bindUnmodeledLoopVar(loopVar, input)
+                },
+                bindLoopVar: (targetEnv, loopVar, value) => {
+                    const cpId = iterGraph.addNode({
+                        kind: 'copy',
+                        id: iterGraph.allocId('copy'),
+                        from: value,
+                        uri: this.sc.uri,
+                        range: stmt.range
+                    })
+                    targetEnv.assign(loopVar, new Set([cpId]))
+                },
+                evaluateForHeader: (expr, conditional, targetEnv, facts) => {
+                    const headerEmpty = runtime.evalEmptyNumericKind(expr, targetEnv)
+                    let headerVs: VersionSet
+                    try {
+                        headerVs = runtime.evalExpr(expr, conditional, targetEnv)
+                    } catch (error) {
+                        if (error !== runtime.mandatoryThrow) {
+                            throw error
+                        }
+                        return { kind: 'always_throws' }
+                    }
+                    if (facts.count.kind === 'exact') {
+                        if (facts.count.value === 0) {
+                            return {
+                                kind: 'known_empty',
+                                canThrow: false,
+                                emptyNumeric: isEmptyNumericLiteralExpr(expr) || (expr.kind === 'composite' && expr.integerRange != null)
+                            }
+                        }
+                        return { kind: 'exact', count: facts.count.value, canThrow: false }
+                    }
+                    if (headerEmpty === 'exact') {
+                        return { kind: 'known_empty', canThrow: false, emptyNumeric: true }
+                    }
+                    if (headerVs.size === 0) {
+                        return { kind: 'unknown', canThrow: false }
+                    }
+                    const scalarValue = resolveExactScalarStructValue(iterGraph, headerVs)
+                    if (scalarValue != null) {
+                        return { kind: 'exact', count: 1, canThrow: false, scalarValue }
+                    }
+                    if (headerEmpty === 'absent') {
+                        const nonAbsentScalar = resolveScalarStructWithoutAbsent(iterGraph, headerVs)
+                        if (nonAbsentScalar != null) {
+                            return { kind: 'maybe_scalar', canThrow: false, scalarValue: nonAbsentScalar }
+                        }
+                    }
+                    return { kind: 'unknown', canThrow: false, unmodeledInput: headerVs }
+                },
+                evaluateControlExpr: (expr, conditional, targetEnv) =>
+                    runtime.evalLogicalExpr(expr, conditional, targetEnv),
+                execBody: (body, startEnv, conditional, capture) =>
+                    runtime.execStmts(body, startEnv, conditional, capture),
+                hasEnvChanged: (prevEnv, nextEnv) =>
+                    this.hasLoopEnvChanged(prevEnv, nextEnv, runtime.computeEnvVarSig),
+                onUnrollBudgetExceeded: (preLoopEnv, exitEnv) => {
+                    const touchedVars = new Set<string>()
+                    collectVarMentionsInStmts(stmt.body, touchedVars)
+                    collectWrittenVarsInStmts(stmt.body, touchedVars)
+                    const budgetReason = `Static loop unrolling exceeded aggregate budget (${MAX_SCOPE_UNROLL_STEPS} per scope / ${MAX_WORKSPACE_UNROLL_STEPS} per workspace pass); fell back to conservative loop analysis.`
+                    for (const v of touchedVars) {
+                        const vs = unionSets(preLoopEnv.getVersions(v) ?? new Set<VersionId>(), exitEnv.getVersions(v) ?? new Set<VersionId>())
+                        if (vs.size > 0) {
+                            iterGraph.addTaint(vs, {
+                                uri: this.sc.uri,
+                                range: stmt.range,
+                                expression: v,
+                                pathScope: { kind: 'all' },
+                                kind: 'loop_carried_taint',
+                                role: 'all',
+                                reason: budgetReason
+                            })
+                        }
+                    }
+                },
+                onNonConverged: (preLoopEnv, exitEnv) => {
+                    const allVars = new Set<string>([...preLoopEnv.versionKeys(), ...exitEnv.versionKeys()])
+                    for (const v of allVars) {
+                        const preSig = runtime.computeEnvVarSig(preLoopEnv.getVersions(v)).sig
+                        const postSig = runtime.computeEnvVarSig(exitEnv.getVersions(v)).sig
+                        if (preSig !== postSig) {
+                            const vs = exitEnv.getVersions(v)
+                            if (vs != null && vs.size > 0) {
+                                iterGraph.addTaint(vs, {
+                                    uri: this.sc.uri,
+                                    range: stmt.range,
+                                    expression: v,
+                                    pathScope: { kind: 'all' },
+                                    kind: 'loop_carried_taint',
+                                    role: 'all',
+                                    reason: `Loop-carried struct value "${v}" did not converge within ${ScopeExecutionState.MAX_LOOP_ITERS} iterations.`
+                                })
+                            }
+                        }
+                    }
+                },
+                withUnspecializedLoopVars: fn =>
+                    this.withUnspecializedLoopVars(stmt, stmts, stmtIdx, fieldCalls, fn)
+            }
+        })
+    }
 }
 
 export interface FindFieldPathUsagesOptions extends WorkspaceCoverage {
@@ -2379,65 +3148,12 @@ async function buildWorkspaceFieldGraph (
             if (isUnspecializedLocalHelper) {
                 iterUnspecializedHelpers.add(sc.scopeKey)
             }
-            const specializedKeyParamNames = new Set<string>(
-                isUnspecializedLocalHelper
-                    ? sc.keyParamIndices
-                        .map(idx => sc.inputParams[idx])
-                        .filter((n): n is string => n != null)
-                    : []
-            )
-            let activeKeySubst: ReadonlyMap<string, KeyLiteralItem> | null = keySubst
-            let activeLambdaParams: ReadonlySet<string> = new Set()
-            let activeEnforcingIsfields: ReadonlySet<FieldExpr> | null = null
-            let activeEnforcedVisits: RecordedAccessVisit[] | null = null
-            let activeThrowEnvs: FieldVarEnv[] | null = null
-            let scopeUnrollSteps = 0
-            let scopeLoopIters = 0
+            const scopeState = new ScopeExecutionState(sc, keySubst, keyListSubst, isUnspecializedLocalHelper)
             const emitUnlinkedHere = !isUnspecializedLocalHelper
             const env = FieldVarEnv.empty()
             const returnExitEnvs: FieldVarEnv[] = []
             let callerEvalMutated = sc.hasCallerWorkspaceMutation
             let baseEvalMutated = sc.hasBaseWorkspaceMutation
-            const suffixMentionIndexes = new Map<readonly FieldStmt[], SuffixVarMentionIndex>()
-            const outputParamSet = new Set(sc.outputParams.filter((name): name is string => name != null))
-            const keyListParamNames = new Set(
-                sc.keyListParamIndices
-                    .map(index => sc.inputParams[index])
-                    .filter((name): name is string => name != null)
-            )
-
-            const resolveSafeLoopKeyAlias = (
-                stmts: readonly FieldStmt[],
-                stmtIdx: number,
-                body: readonly FieldStmt[],
-                loopVar: string
-            ): { readonly aliasVar: string, readonly assignStmtIdx: number, readonly builtinName: 'char' | 'string' } | null => {
-                const alias = findSafeLoopKeyAlias(body, loopVar, {
-                    shadowedBuiltins: sc.shadowedBuiltins,
-                    hasWildcardImport: sc.hasWildcardImport,
-                    nestedMutatedVars: sc.nestedMutatedVars,
-                    persistentVars: sc.persistentVars,
-                    globalVars: sc.globalVars,
-                    outputParams: sc.outputParams
-                })
-                if (
-                    alias == null ||
-                    hasLaterMention(stmts, stmtIdx, alias.aliasVar) ||
-                    fieldCalls.isBuiltinShadowedInWorkspace(sc, alias.builtinName)
-                ) {
-                    return null
-                }
-                return alias
-            }
-
-            const hasLaterMention = (stmts: readonly FieldStmt[], statementIndex: number, name: string): boolean => {
-                let index = suffixMentionIndexes.get(stmts)
-                if (index == null) {
-                    index = new SuffixVarMentionIndex(stmts)
-                    suffixMentionIndexes.set(stmts, index)
-                }
-                return index.hasAfter(statementIndex, name)
-            }
 
             const shouldRecordUsageCursor = (range: Range): boolean =>
                 recordTarget && cursorRequest.kind === 'usage' && isPositionWithinRange(cursorRequest.position, range)
@@ -2597,6 +3313,16 @@ async function buildWorkspaceFieldGraph (
                     })
                     targetEnv.replaceVersions(vName, new Set([dynId]))
                 }
+                for (const vName of Array.from(targetEnv.emptyNumericKeys())) {
+                    if (!onlyScriptOrGlobal || sc.isScriptGlobal || sc.globalVars.has(vName)) {
+                        targetEnv.deleteEmptyNumeric(vName)
+                    }
+                }
+                for (const vName of Array.from(targetEnv.unmodeledLoopInputKeys())) {
+                    if (!onlyScriptOrGlobal || sc.isScriptGlobal || sc.globalVars.has(vName)) {
+                        targetEnv.deleteUnmodeledLoopInputs(vName)
+                    }
+                }
                 if (!onlyScriptOrGlobal || sc.isScriptGlobal) {
                     targetEnv.clearAllAssigned()
                 }
@@ -2656,6 +3382,13 @@ async function buildWorkspaceFieldGraph (
                 return `${effUri}|${rangeKey(effRange)}|${sc.scopeKey}|${rangeKey(sourceSiteRange)}|${callCtx}|${role}|${syntaxKind}|${pathToKey(path)}`
             }
 
+            const unmodeledLoopBase = (curEnv: FieldVarEnv, rootVarName: string | undefined): VersionSet | undefined => {
+                if (rootVarName == null || scopeState.activeKeySubst?.has(rootVarName) === true || scopeState.activeLambdaParams.has(rootVarName)) {
+                    return undefined
+                }
+                return curEnv.getUnmodeledLoopInputs(rootVarName)
+            }
+
             const emitRead = (
                 baseVersions: VersionSet,
                 path: readonly string[],
@@ -2664,7 +3397,8 @@ async function buildWorkspaceFieldGraph (
                 exprText: string,
                 syntaxKind: FieldOccurrenceSyntaxKind,
                 conditional: boolean,
-                sourceSiteRange: Range = occRange
+                sourceSiteRange: Range = occRange,
+                unmodeledBaseVersions?: VersionSet
             ): void => {
                 const effUri = helperContext?.callSiteUri ?? sc.uri
                 const effRange = helperContext?.callSiteRange ?? occRange
@@ -2689,6 +3423,7 @@ async function buildWorkspaceFieldGraph (
                     rootVarName,
                     conditional
                 )
+                const fromUnmodeled = unmodeledBaseVersions != null && unmodeledBaseVersions.size > 0
                 iterUnlinked.push({
                     uri: effUri,
                     range: effRange,
@@ -2697,7 +3432,10 @@ async function buildWorkspaceFieldGraph (
                     isDynamic: false,
                     path,
                     baseVersions,
-                    reason: `Unlinked read "${effExpr}".`
+                    unmodeledLoopHeaders: fromUnmodeled ? unmodeledBaseVersions : undefined,
+                    reason: fromUnmodeled
+                        ? `Read "${effExpr}" through unmodeled serial for-loop element.`
+                        : `Unlinked read "${effExpr}".`
                 })
             }
 
@@ -2708,7 +3446,8 @@ async function buildWorkspaceFieldGraph (
                 occRange: Range,
                 exprText: string,
                 conditional: boolean,
-                sourceSiteRange: Range = occRange
+                sourceSiteRange: Range = occRange,
+                unmodeledBaseVersions?: VersionSet
             ): RecordedAccessVisit => {
                 const effUri = helperContext?.callSiteUri ?? sc.uri
                 const effRange = helperContext?.callSiteRange ?? occRange
@@ -2733,6 +3472,7 @@ async function buildWorkspaceFieldGraph (
                     rootVarName,
                     conditional
                 )
+                const fromUnmodeled = unmodeledBaseVersions != null && unmodeledBaseVersions.size > 0
                 iterUnlinked.push({
                     uri: effUri,
                     range: effRange,
@@ -2741,14 +3481,17 @@ async function buildWorkspaceFieldGraph (
                     isDynamic: false,
                     path,
                     baseVersions,
-                    reason: `Unlinked existence check "${effExpr}".`
+                    unmodeledLoopHeaders: fromUnmodeled ? unmodeledBaseVersions : undefined,
+                    reason: fromUnmodeled
+                        ? `Existence check "${effExpr}" through unmodeled serial for-loop element.`
+                        : `Unlinked existence check "${effExpr}".`
                 })
                 return visit
             }
 
             const recordPossibleThrow = (targetEnv: FieldVarEnv): void => {
-                if (activeThrowEnvs != null) {
-                    activeThrowEnvs.push(targetEnv.clone())
+                if (scopeState.activeThrowEnvs != null) {
+                    scopeState.activeThrowEnvs.push(targetEnv.clone())
                 }
             }
 
@@ -2765,7 +3508,7 @@ async function buildWorkspaceFieldGraph (
                     case 'literal':
                         return new Set()
                     case 'var': {
-                        if (activeKeySubst?.has(expr.name) === true || activeLambdaParams.has(expr.name)) {
+                        if (scopeState.activeKeySubst?.has(expr.name) === true || scopeState.activeLambdaParams.has(expr.name)) {
                             return new Set()
                         }
                         if (
@@ -2865,7 +3608,9 @@ async function buildWorkspaceFieldGraph (
                                 expr.componentRanges[expr.componentRanges.length - 1],
                                 expr.rawText,
                                 'dotted_read',
-                                conditional
+                                conditional,
+                                undefined,
+                                unmodeledLoopBase(curEnv, expr.rootName)
                             )
                         }
                         return iterGraph.projectVersions(rootVs, expr.path, sc.uri, expr.range)
@@ -2873,7 +3618,7 @@ async function buildWorkspaceFieldGraph (
                     case 'dynamic_field': {
                         const baseVs = evalExpr(expr.base, conditional, curEnv, true)
                         // Check parametric key substitution!
-                        const subst = expr.keyVarName != null ? activeKeySubst?.get(expr.keyVarName) : undefined
+                        const subst = expr.keyVarName != null ? scopeState.activeKeySubst?.get(expr.keyVarName) : undefined
                         if (subst != null) {
                             if (!isValidMatlabFieldName(subst.key)) {
                                 return new Set()
@@ -2892,10 +3637,20 @@ async function buildWorkspaceFieldGraph (
                                     })
                                 }
                             }
-                            emitRead(baseVs, [subst.key], receiver.rootVarName, subst.range, expr.rawText, 'helper_read', conditional, expr.range)
+                            emitRead(
+                                baseVs,
+                                [subst.key],
+                                receiver.rootVarName,
+                                subst.range,
+                                expr.rawText,
+                                'helper_read',
+                                conditional,
+                                expr.range,
+                                expr.base.kind === 'var' ? unmodeledLoopBase(curEnv, expr.base.name) : undefined
+                            )
                             return iterGraph.projectVersions(baseVs, [subst.key], sc.uri, expr.range)
                         }
-                        if (expr.keyVarName != null && specializedKeyParamNames.has(expr.keyVarName) && hasParamDependency(baseVs)) {
+                        if (expr.keyVarName != null && scopeState.specializedKeyParamNames.has(expr.keyVarName) && hasParamDependency(baseVs)) {
                             // Handled by per-call-site specialization; do not taint symbolic struct params when no unspecialized call exists
                             return new Set()
                         }
@@ -2923,6 +3678,10 @@ async function buildWorkspaceFieldGraph (
                             reason
                         })
                         if (emitUnlinkedHere) {
+                            const unmodeledBase = expr.base.kind === 'var'
+                                ? unmodeledLoopBase(curEnv, expr.base.name)
+                                : undefined
+                            const fromUnmodeled = unmodeledBase != null && unmodeledBase.size > 0
                             iterUnlinked.push({
                                 uri: sc.uri,
                                 range: expr.range,
@@ -2931,6 +3690,7 @@ async function buildWorkspaceFieldGraph (
                                 isDynamic: true,
                                 path: [],
                                 baseVersions: baseVs,
+                                unmodeledLoopHeaders: fromUnmodeled ? unmodeledBase : undefined,
                                 reason
                             })
                         }
@@ -3114,7 +3874,7 @@ async function buildWorkspaceFieldGraph (
                     case 'isfield': {
                         const baseVs = evalExpr(expr.base, conditional, curEnv, true)
                         const receiver = fieldReceiver(expr.base)
-                        const isEnforcedNode = activeEnforcingIsfields?.has(expr) === true
+                        const isEnforcedNode = scopeState.activeEnforcingIsfields?.has(expr) === true
                         if (expr.literalKeys != null) {
                             for (const lk of expr.literalKeys) {
                                 // Skip legal MATLAB probes of impossible field names (e.g. "", "__proto__", "1bad")
@@ -3132,13 +3892,22 @@ async function buildWorkspaceFieldGraph (
                                         versions: baseVs
                                     })
                                 }
-                                const visit = emitExistenceCheck(baseVs, [lk.key], receiver.rootVarName, lk.range, expr.rawText, conditional, expr.range)
-                                if (isEnforcedNode && activeEnforcedVisits != null) {
-                                    activeEnforcedVisits.push(visit)
+                                const visit = emitExistenceCheck(
+                                    baseVs,
+                                    [lk.key],
+                                    receiver.rootVarName,
+                                    lk.range,
+                                    expr.rawText,
+                                    conditional,
+                                    expr.range,
+                                    expr.base.kind === 'var' ? unmodeledLoopBase(curEnv, expr.base.name) : undefined
+                                )
+                                if (isEnforcedNode && scopeState.activeEnforcedVisits != null) {
+                                    scopeState.activeEnforcedVisits.push(visit)
                                 }
                             }
                         } else {
-                            const subst = expr.keyVarName != null ? activeKeySubst?.get(expr.keyVarName) : undefined
+                            const subst = expr.keyVarName != null ? scopeState.activeKeySubst?.get(expr.keyVarName) : undefined
                             if (subst != null) {
                                 if (isValidMatlabFieldName(subst.key)) {
                                     if (helperContext == null) {
@@ -3154,12 +3923,21 @@ async function buildWorkspaceFieldGraph (
                                             })
                                         }
                                     }
-                                    const visit = emitExistenceCheck(baseVs, [subst.key], receiver.rootVarName, subst.range, expr.rawText, conditional, expr.range)
-                                    if (isEnforcedNode && activeEnforcedVisits != null) {
-                                        activeEnforcedVisits.push(visit)
+                                    const visit = emitExistenceCheck(
+                                        baseVs,
+                                        [subst.key],
+                                        receiver.rootVarName,
+                                        subst.range,
+                                        expr.rawText,
+                                        conditional,
+                                        expr.range,
+                                        expr.base.kind === 'var' ? unmodeledLoopBase(curEnv, expr.base.name) : undefined
+                                    )
+                                    if (isEnforcedNode && scopeState.activeEnforcedVisits != null) {
+                                        scopeState.activeEnforcedVisits.push(visit)
                                     }
                                 }
-                            } else if (expr.keyVarName != null && specializedKeyParamNames.has(expr.keyVarName) && hasParamDependency(baseVs)) {
+                            } else if (expr.keyVarName != null && scopeState.specializedKeyParamNames.has(expr.keyVarName) && hasParamDependency(baseVs)) {
                                 // Handled by per-call-site specialization; skip symbolic taint when no unspecialized call exists
                             } else {
                                 if (expr.dynamicKey != null) {
@@ -3176,6 +3954,10 @@ async function buildWorkspaceFieldGraph (
                                     reason
                                 })
                                 if (emitUnlinkedHere) {
+                                    const unmodeledBase = expr.base.kind === 'var'
+                                        ? unmodeledLoopBase(curEnv, expr.base.name)
+                                        : undefined
+                                    const fromUnmodeled = unmodeledBase != null && unmodeledBase.size > 0
                                     iterUnlinked.push({
                                         uri: sc.uri,
                                         range: expr.range,
@@ -3184,6 +3966,7 @@ async function buildWorkspaceFieldGraph (
                                         isDynamic: true,
                                         path: [],
                                         baseVersions: baseVs,
+                                        unmodeledLoopHeaders: fromUnmodeled ? unmodeledBase : undefined,
                                         reason
                                     })
                                 }
@@ -3272,7 +4055,7 @@ async function buildWorkspaceFieldGraph (
                             }
                             return curVs
                         }
-                        const subst = expr.keyVarName != null ? activeKeySubst?.get(expr.keyVarName) : undefined
+                        const subst = expr.keyVarName != null ? scopeState.activeKeySubst?.get(expr.keyVarName) : undefined
                         if (subst != null) {
                             if (!isValidMatlabFieldName(subst.key)) {
                                 return baseVs
@@ -3315,7 +4098,7 @@ async function buildWorkspaceFieldGraph (
                             }
                             return new Set([killId])
                         }
-                        if (expr.keyVarName != null && specializedKeyParamNames.has(expr.keyVarName) && hasParamDependency(baseVs)) {
+                        if (expr.keyVarName != null && scopeState.specializedKeyParamNames.has(expr.keyVarName) && hasParamDependency(baseVs)) {
                             return baseVs
                         }
                         if (expr.dynamicKey != null) {
@@ -3362,14 +4145,14 @@ async function buildWorkspaceFieldGraph (
                                 ? [...expr.literalPath]
                                 : undefined
                         let viaSubst = false
-                        if (resolvedLiteralPath == null && activeKeySubst != null && keyArgExprs.length > 0) {
+                        if (resolvedLiteralPath == null && scopeState.activeKeySubst != null && keyArgExprs.length > 0) {
                             const substPath: KeyLiteralItem[] = []
                             let allResolved = true
                             for (const kArg of keyArgExprs) {
                                 if (kArg.kind === 'literal' && kArg.scalarType === 'string' && kArg.stringValue != null) {
                                     substPath.push({ key: kArg.stringValue, range: kArg.innerRange ?? kArg.range })
                                 } else if (kArg.kind === 'var') {
-                                    const substItem = activeKeySubst.get(kArg.name)
+                                    const substItem = scopeState.activeKeySubst.get(kArg.name)
                                     if (substItem != null) {
                                         substPath.push(substItem)
                                         viaSubst = true
@@ -3445,7 +4228,7 @@ async function buildWorkspaceFieldGraph (
                             keyArgExprs.length > 0 &&
                             keyArgExprs.every(kArg =>
                                 (kArg.kind === 'literal' && kArg.scalarType === 'string' && kArg.stringValue != null) ||
-                                (kArg.kind === 'var' && specializedKeyParamNames.has(kArg.name))
+                                (kArg.kind === 'var' && scopeState.specializedKeyParamNames.has(kArg.name))
                             ) &&
                             hasParamDependency(baseVs)
                         ) {
@@ -3493,14 +4276,14 @@ async function buildWorkspaceFieldGraph (
                                 ? [...expr.literalPath]
                                 : undefined
                         let viaSubst = false
-                        if (resolvedLiteralPath == null && activeKeySubst != null && keyArgExprs.length > 0) {
+                        if (resolvedLiteralPath == null && scopeState.activeKeySubst != null && keyArgExprs.length > 0) {
                             const substPath: KeyLiteralItem[] = []
                             let allResolved = true
                             for (const kArg of keyArgExprs) {
                                 if (kArg.kind === 'literal' && kArg.scalarType === 'string' && kArg.stringValue != null) {
                                     substPath.push({ key: kArg.stringValue, range: kArg.innerRange ?? kArg.range })
                                 } else if (kArg.kind === 'var') {
-                                    const substItem = activeKeySubst.get(kArg.name)
+                                    const substItem = scopeState.activeKeySubst.get(kArg.name)
                                     if (substItem != null) {
                                         substPath.push(substItem)
                                         viaSubst = true
@@ -3536,7 +4319,17 @@ async function buildWorkspaceFieldGraph (
                                     }
                                 }
                             }
-                            emitRead(baseVs, path, receiver.rootVarName, lastKey.range, expr.rawText, viaSubst ? 'helper_read' : 'getfield_literal', conditional, expr.range)
+                            emitRead(
+                                baseVs,
+                                path,
+                                receiver.rootVarName,
+                                lastKey.range,
+                                expr.rawText,
+                                viaSubst ? 'helper_read' : 'getfield_literal',
+                                conditional,
+                                expr.range,
+                                expr.base.kind === 'var' ? unmodeledLoopBase(curEnv, expr.base.name) : undefined
+                            )
                             return iterGraph.projectVersions(baseVs, path, sc.uri, expr.range)
                         }
                         if (
@@ -3544,7 +4337,7 @@ async function buildWorkspaceFieldGraph (
                             keyArgExprs.length > 0 &&
                             keyArgExprs.every(kArg =>
                                 (kArg.kind === 'literal' && kArg.scalarType === 'string' && kArg.stringValue != null) ||
-                                (kArg.kind === 'var' && specializedKeyParamNames.has(kArg.name))
+                                (kArg.kind === 'var' && scopeState.specializedKeyParamNames.has(kArg.name))
                             ) &&
                             hasParamDependency(baseVs)
                         ) {
@@ -3561,6 +4354,10 @@ async function buildWorkspaceFieldGraph (
                             reason
                         })
                         if (emitUnlinkedHere) {
+                            const unmodeledBase = expr.base.kind === 'var'
+                                ? unmodeledLoopBase(curEnv, expr.base.name)
+                                : undefined
+                            const fromUnmodeled = unmodeledBase != null && unmodeledBase.size > 0
                             iterUnlinked.push({
                                 uri: sc.uri,
                                 range: expr.range,
@@ -3570,6 +4367,7 @@ async function buildWorkspaceFieldGraph (
                                 path: [],
                                 baseVersions: baseVs,
                                 kind: 'dynamic_setfield_getfield',
+                                unmodeledLoopHeaders: fromUnmodeled ? unmodeledBase : undefined,
                                 reason
                             })
                         }
@@ -3614,27 +4412,18 @@ async function buildWorkspaceFieldGraph (
                             }
                         }
                         const lambdaEnv = expr.params.length > 0 ? curEnv.clone() : curEnv
-                        const prevLambdaParams = activeLambdaParams
-                        if (expr.params.length > 0) {
-                            const nextLambdaParams = new Set(activeLambdaParams)
-                            for (const p of expr.params) {
-                                lambdaEnv.clear(p)
-                                nextLambdaParams.add(p)
-                            }
-                            activeLambdaParams = nextLambdaParams
+                        for (const p of expr.params) {
+                            lambdaEnv.clear(p)
                         }
-                        const prevThrowEnvs = activeThrowEnvs
-                        activeThrowEnvs = null
-                        try {
-                            evalExpr(expr.bodyExpr, true, lambdaEnv)
-                        } catch (error) {
-                            if (error !== mandatoryThrow) {
-                                throw error
+                        scopeState.withLambdaParams(expr.params, () => {
+                            try {
+                                evalExpr(expr.bodyExpr, true, lambdaEnv)
+                            } catch (error) {
+                                if (error !== mandatoryThrow) {
+                                    throw error
+                                }
                             }
-                        } finally {
-                            activeThrowEnvs = prevThrowEnvs
-                            activeLambdaParams = prevLambdaParams
-                        }
+                        })
                         // If handle is stored/escaped (returned as a value), attach conservative capture taint
                         const unkHandle = iterGraph.addNode({
                             kind: 'unknown',
@@ -4301,19 +5090,43 @@ async function buildWorkspaceFieldGraph (
                 return outputs
             }
 
+            const evalEmptyNumericKind = (expr: FieldExpr, curEnv: FieldVarEnv): EmptyNumericState | undefined => {
+                if (isEmptyNumericLiteralExpr(expr)) {
+                    return 'exact'
+                }
+                if (expr.kind === 'var' && scopeState.activeKeySubst?.has(expr.name) !== true && !scopeState.activeLambdaParams.has(expr.name)) {
+                    if (
+                        !curEnv.hasBinding(expr.name) &&
+                        !sc.localVarNames.has(expr.name) &&
+                        !sc.globalVars.has(expr.name) &&
+                        !sc.persistentVars.has(expr.name)
+                    ) {
+                        return undefined
+                    }
+                    return curEnv.getEmptyNumeric(expr.name)
+                }
+                return undefined
+            }
+
             const applyAssignTarget = (
                 lhs: AssignLhsTarget,
                 rhsVs: VersionSet,
                 rawText: string,
                 conditional: boolean,
-                curEnv: FieldVarEnv
+                curEnv: FieldVarEnv,
+                emptyState?: EmptyNumericState,
+                unmodeledInputs?: VersionSet
             ): void => {
                 switch (lhs.kind) {
                     case 'discard':
                         return
                     case 'var': {
-                        if (rhsVs.size === 0) {
-                            curEnv.assign(lhs.name, null)
+                        if (
+                            rhsVs.size === 0 ||
+                            emptyState === 'exact' ||
+                            (unmodeledInputs != null && unmodeledInputs.size > 0)
+                        ) {
+                            curEnv.assign(lhs.name, null, emptyState, unmodeledInputs)
                             if (shouldRecordStructCursor(lhs.range)) {
                                 iterCursors.push({
                                     range: lhs.range,
@@ -4336,7 +5149,7 @@ async function buildWorkspaceFieldGraph (
                             range: lhs.range
                         })
                         const nextSet = new Set([cpId])
-                        curEnv.assign(lhs.name, nextSet)
+                        curEnv.assign(lhs.name, nextSet, emptyState)
                         if (shouldRecordStructCursor(lhs.range)) {
                             iterCursors.push({
                                 range: lhs.range,
@@ -4463,8 +5276,8 @@ async function buildWorkspaceFieldGraph (
                     }
                     case 'dynamic_field': {
                         const prevVs = curEnv.getVersions(lhs.rootName) ?? new Set<VersionId>()
-                        const subst = lhs.keyVarName != null && lhs.hasTrailingDynamicOrIndex !== true ? activeKeySubst?.get(lhs.keyVarName) : undefined
-                        const skipSpecializedKey = lhs.keyVarName != null && specializedKeyParamNames.has(lhs.keyVarName) && hasParamDependency(prevVs)
+                        const subst = lhs.keyVarName != null && lhs.hasTrailingDynamicOrIndex !== true ? scopeState.activeKeySubst?.get(lhs.keyVarName) : undefined
+                        const skipSpecializedKey = lhs.keyVarName != null && scopeState.specializedKeyParamNames.has(lhs.keyVarName) && hasParamDependency(prevVs)
                         someAssignmentTargetExpr(lhs, targetExpr => {
                             if (targetExpr === lhs.keyExpr) {
                                 if (subst != null && !isValidMatlabFieldName(subst.key)) {
@@ -4860,8 +5673,14 @@ async function buildWorkspaceFieldGraph (
                             break
                         }
                         case 'assign': {
+                            const emptyState = stmt.lhs.kind === 'var'
+                                ? evalEmptyNumericKind(stmt.rhs, block.env)
+                                : undefined
+                            const unmodeledInputs = stmt.lhs.kind === 'var' && stmt.rhs.kind === 'var'
+                                ? unmodeledLoopBase(block.env, stmt.rhs.name)
+                                : undefined
                             const rhsVs = evalExpr(stmt.rhs, block.conditional, block.env)
-                            applyAssignTarget(stmt.lhs, rhsVs, stmt.rawText, block.conditional, block.env)
+                            applyAssignTarget(stmt.lhs, rhsVs, stmt.rawText, block.conditional, block.env, emptyState, unmodeledInputs)
                             break
                         }
                         case 'multi_assign': {
@@ -4987,21 +5806,18 @@ async function buildWorkspaceFieldGraph (
                                 () => ({ env: branchTestEnv.clone(), enforcedCandidateVisits: new Array<RecordedAccessVisit>() }),
                                 (condition, context, brIdx, conditionConditional) => {
                                     const condEvalConditional = block.conditional || conditionConditional
-                                    const prevEnforcing = activeEnforcingIsfields
-                                    const prevVisits = activeEnforcedVisits
-                                    let outcome: LogicalOutcome
+                                    let enforcingNodes: Set<FieldExpr> | null = null
+                                    let visits: RecordedAccessVisit[] | null = null
                                     if (isSingleUncondIf && brIdx === 0) {
-                                        const enforcingNodes = new Set<FieldExpr>()
-                                        collectEnforcingIsfieldNodes(condition, activeKeySubst, enforcingNodes, false)
-                                        activeEnforcingIsfields = enforcingNodes.size > 0 ? enforcingNodes : null
-                                        activeEnforcedVisits = context.enforcedCandidateVisits
+                                        enforcingNodes = new Set<FieldExpr>()
+                                        collectEnforcingIsfieldNodes(condition, scopeState.activeKeySubst, enforcingNodes, false)
+                                        visits = context.enforcedCandidateVisits
                                     }
-                                    try {
-                                        outcome = evalLogicalExpr(condition, condEvalConditional, context.env)
-                                    } finally {
-                                        activeEnforcingIsfields = prevEnforcing
-                                        activeEnforcedVisits = prevVisits
-                                    }
+                                    const outcome = scopeState.withEnforcingIsfields(
+                                        enforcingNodes,
+                                        visits,
+                                        () => evalLogicalExpr(condition, condEvalConditional, context.env)
+                                    )
                                     branchTestEnv = context.env.clone()
                                     if (outcome.canThrow && (captureThrowPoints || alwaysThrowsOutcome(outcome))) {
                                         throwEnvs.push(context.env.clone())
@@ -5058,212 +5874,15 @@ async function buildWorkspaceFieldGraph (
                             break
                         }
                         case 'loop': {
-                            const loopFacts = analyzeForLoopIteration(
+                            const loopRes = scopeState.executeLoop(
                                 stmt,
-                                varName => keyListSubst?.get(varName) ?? null
-                            )
-                            let keySubstitution: LoopKeySubstitution | null = null
-                            let safeAlias: { readonly aliasVar: string, readonly assignStmtIdx: number, readonly builtinName: 'char' | 'string' } | null = null
-                            const staticKeys = loopFacts.staticKeys
-                            if (staticKeys != null && staticKeys.length >= 1 && stmt.loopVar != null) {
-                                const bodyWritten = new Set<string>()
-                                collectWrittenVarsInStmts(stmt.body, bodyWritten)
-                                if (
-                                    !bodyWritten.has(stmt.loopVar) &&
-                                    !sc.nestedMutatedVars.has(stmt.loopVar) &&
-                                    !sc.persistentVars.has(stmt.loopVar) &&
-                                    !sc.globalVars.has(stmt.loopVar) &&
-                                    !outputParamSet.has(stmt.loopVar)
-                                ) {
-                                    safeAlias = resolveSafeLoopKeyAlias(stmts, stmtIdx, stmt.body, stmt.loopVar)
-                                    keySubstitution = {
-                                        keys: staticKeys,
-                                        safeAliasVars: safeAlias != null ? [safeAlias.aliasVar] : [],
-                                        withKeySubst: (keyItem, fn) => {
-                                            const iterMap = new Map<string, KeyLiteralItem>(activeKeySubst ?? [])
-                                            if (stmt.loopVar != null) {
-                                                iterMap.set(stmt.loopVar, keyItem)
-                                            }
-                                            if (safeAlias != null) {
-                                                iterMap.set(safeAlias.aliasVar, keyItem)
-                                            }
-                                            const prevKeySubst = activeKeySubst
-                                            activeKeySubst = iterMap
-                                            try {
-                                                return fn()
-                                            } finally {
-                                                activeKeySubst = prevKeySubst
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            const MAX_LOOP_ITERS = 4
-                            const loopRes = executeFieldLoop<FieldVarEnv, VersionSet>({
-                                statement: stmt,
-                                entryEnv: block.env,
-                                incomingConditional: block.conditional,
+                                stmts,
+                                stmtIdx,
+                                block.env,
+                                block.conditional,
                                 captureThrowPoints,
-                                unroll: {
-                                    facts: loopFacts,
-                                    keySubstitution,
-                                    canConsumeUnrollStep: () =>
-                                        scopeUnrollSteps < MAX_SCOPE_UNROLL_STEPS &&
-                                        iterUnrollSteps < MAX_WORKSPACE_UNROLL_STEPS,
-                                    consumeUnrollStep: () => {
-                                        scopeUnrollSteps += 1
-                                        iterUnrollSteps += 1
-                                    }
-                                },
-                                budgets: {
-                                    canContinueLoopIter: () => scopeLoopIters < MAX_SCOPE_LOOP_ITERS,
-                                    consumeLoopIter: () => {
-                                        scopeLoopIters += 1
-                                    },
-                                    maxIterations: MAX_LOOP_ITERS
-                                },
-                                ops: {
-                                    cloneEnv: env => env.clone(),
-                                    joinEnvs: envs => joinEnvs(envs, iterGraph),
-                                    deleteVars: (targetEnv, vars) => {
-                                        for (const v of vars) {
-                                            targetEnv.clear(v)
-                                        }
-                                    },
-                                    clearLoopVar: (targetEnv, loopVar) => {
-                                        targetEnv.clearLoopVar(loopVar)
-                                    },
-                                    bindLoopVar: (targetEnv, loopVar, value) => {
-                                        const cpId = iterGraph.addNode({
-                                            kind: 'copy',
-                                            id: iterGraph.allocId('copy'),
-                                            from: value,
-                                            uri: sc.uri,
-                                            range: stmt.range
-                                        })
-                                        targetEnv.assign(loopVar, new Set([cpId]))
-                                    },
-                                    evaluateForHeader: (expr, conditional, targetEnv, facts) => {
-                                        let headerVs: VersionSet
-                                        try {
-                                            headerVs = evalExpr(expr, conditional, targetEnv)
-                                        } catch (error) {
-                                            if (error !== mandatoryThrow) {
-                                                throw error
-                                            }
-                                            return { kind: 'always_throws' }
-                                        }
-                                        if (facts.count.kind === 'exact') {
-                                            return facts.count.value === 0
-                                                ? { kind: 'known_empty', canThrow: false }
-                                                : { kind: 'exact', count: facts.count.value, canThrow: false }
-                                        }
-                                        const scalarValue = resolveExactScalarStructValue(iterGraph, headerVs)
-                                        if (scalarValue != null) {
-                                            return { kind: 'exact', count: 1, canThrow: false, scalarValue }
-                                        }
-                                        return { kind: 'unknown', canThrow: false }
-                                    },
-                                    evaluateControlExpr: (expr, conditional, targetEnv) =>
-                                        evalLogicalExpr(expr, conditional, targetEnv),
-                                    execBody: (body, startEnv, conditional, capture) =>
-                                        execStmts(body, startEnv, conditional, capture),
-                                    hasEnvChanged: (prevEnv, nextEnv) => {
-                                        let envChanged = prevEnv.assignedCount() !== nextEnv.assignedCount()
-                                        if (!envChanged) {
-                                            for (const name of prevEnv.assignedNames()) {
-                                                if (!nextEnv.isDefinitelyAssigned(name)) {
-                                                    envChanged = true
-                                                    break
-                                                }
-                                            }
-                                        }
-                                        let hitDepthCap = false
-                                        const allVars = new Set<string>([...prevEnv.versionKeys(), ...nextEnv.versionKeys()])
-                                        for (const v of allVars) {
-                                            const sPrev = computeEnvVarSig(prevEnv.getVersions(v))
-                                            const sNext = computeEnvVarSig(nextEnv.getVersions(v))
-                                            if (sNext.truncated) {
-                                                hitDepthCap = true
-                                            }
-                                            if (sPrev.sig !== sNext.sig) {
-                                                envChanged = true
-                                            }
-                                        }
-                                        return { changed: envChanged, hitDepthCap }
-                                    },
-                                    onUnrollBudgetExceeded: (preLoopEnv, exitEnv) => {
-                                        const touchedVars = new Set<string>()
-                                        collectVarMentionsInStmts(stmt.body, touchedVars)
-                                        collectWrittenVarsInStmts(stmt.body, touchedVars)
-                                        const budgetReason = `Static loop unrolling exceeded aggregate budget (${MAX_SCOPE_UNROLL_STEPS} per scope / ${MAX_WORKSPACE_UNROLL_STEPS} per workspace pass); fell back to conservative loop analysis.`
-                                        for (const v of touchedVars) {
-                                            const vs = unionSets(preLoopEnv.getVersions(v) ?? new Set<VersionId>(), exitEnv.getVersions(v) ?? new Set<VersionId>())
-                                            if (vs.size > 0) {
-                                                iterGraph.addTaint(vs, {
-                                                    uri: sc.uri,
-                                                    range: stmt.range,
-                                                    expression: v,
-                                                    pathScope: { kind: 'all' },
-                                                    kind: 'loop_carried_taint',
-                                                    role: 'all',
-                                                    reason: budgetReason
-                                                })
-                                            }
-                                        }
-                                    },
-                                    onNonConverged: (preLoopEnv, exitEnv) => {
-                                        const allVars = new Set<string>([...preLoopEnv.versionKeys(), ...exitEnv.versionKeys()])
-                                        for (const v of allVars) {
-                                            const preSig = computeEnvVarSig(preLoopEnv.getVersions(v)).sig
-                                            const postSig = computeEnvVarSig(exitEnv.getVersions(v)).sig
-                                            if (preSig !== postSig) {
-                                                const vs = exitEnv.getVersions(v)
-                                                if (vs != null && vs.size > 0) {
-                                                    iterGraph.addTaint(vs, {
-                                                        uri: sc.uri,
-                                                        range: stmt.range,
-                                                        expression: v,
-                                                        pathScope: { kind: 'all' },
-                                                        kind: 'loop_carried_taint',
-                                                        role: 'all',
-                                                        reason: `Loop-carried struct value "${v}" did not converge within ${MAX_LOOP_ITERS} iterations.`
-                                                    })
-                                                }
-                                            }
-                                        }
-                                    },
-                                    withUnspecializedLoopVars: fn => {
-                                        const tempSpecKeyVars: string[] = []
-                                        if (
-                                            isUnspecializedLocalHelper &&
-                                            stmt.loopKind === 'for' &&
-                                            stmt.isParfor !== true &&
-                                            stmt.loopVar != null &&
-                                            stmt.iterOrCondExpr?.kind === 'var' &&
-                                            keyListParamNames.has(stmt.iterOrCondExpr.name)
-                                        ) {
-                                            if (!specializedKeyParamNames.has(stmt.loopVar)) {
-                                                specializedKeyParamNames.add(stmt.loopVar)
-                                                tempSpecKeyVars.push(stmt.loopVar)
-                                            }
-                                            const unspecAlias = resolveSafeLoopKeyAlias(stmts, stmtIdx, stmt.body, stmt.loopVar)
-                                            if (unspecAlias != null && !specializedKeyParamNames.has(unspecAlias.aliasVar)) {
-                                                specializedKeyParamNames.add(unspecAlias.aliasVar)
-                                                tempSpecKeyVars.push(unspecAlias.aliasVar)
-                                            }
-                                        }
-                                        try {
-                                            return fn()
-                                        } finally {
-                                            for (const tv of tempSpecKeyVars) {
-                                                specializedKeyParamNames.delete(tv)
-                                            }
-                                        }
-                                    }
-                                }
-                            })
+                                loopRuntime
+                            )
 
                             returnEnvs.push(...loopRes.returnEnvs)
                             throwEnvs.push(...loopRes.throwEnvs)
@@ -5350,15 +5969,27 @@ async function buildWorkspaceFieldGraph (
                     return null
                 }
 
-                const prevThrowEnvs = activeThrowEnvs
-                activeThrowEnvs = captureThrowPoints ? throwEnvs : null
-                try {
-                    return new FieldScopeEvaluator(block, {
+                return scopeState.withThrowEnvs(
+                    captureThrowPoints ? throwEnvs : null,
+                    () => new FieldScopeEvaluator(block, {
                         executeStatement: execStatement,
                         isMandatoryThrow: error => error === mandatoryThrow
                     }).execute(stmts)
-                } finally {
-                    activeThrowEnvs = prevThrowEnvs
+                )
+            }
+
+            const loopRuntime: ScopeLoopRuntime = {
+                mandatoryThrow,
+                iterGraph,
+                fieldCalls,
+                evalExpr,
+                evalEmptyNumericKind,
+                evalLogicalExpr,
+                execStmts,
+                computeEnvVarSig,
+                hasWorkspaceUnrollBudget: () => iterUnrollSteps < MAX_WORKSPACE_UNROLL_STEPS,
+                consumeWorkspaceUnrollStep: () => {
+                    iterUnrollSteps += 1
                 }
             }
 
@@ -7451,6 +8082,57 @@ export async function describeStructShape (
         }
     }
 
+    const unmodeledLoopAccessesByHeader = new Map<VersionId, UnlinkedAccessRecord[]>()
+    const unmodeledLoopOpaqueNodes = new Set<VersionId>()
+    for (const ul of unlinkedAccesses) {
+        if (ul.unmodeledLoopHeaders == null || ul.unmodeledLoopHeaders.size === 0) {
+            continue
+        }
+        for (const bv of ul.unmodeledLoopHeaders) {
+            let list = unmodeledLoopAccessesByHeader.get(bv)
+            if (list == null) {
+                list = []
+                unmodeledLoopAccessesByHeader.set(bv, list)
+            }
+            list.push(ul)
+        }
+    }
+    if (unmodeledLoopAccessesByHeader.size > 0) {
+        // Only opaque_expr nodes feeding an actual unmodeled loop read/check are traversed.
+        const seenBack = new Set<VersionId>()
+        const backStack = Array.from(unmodeledLoopAccessesByHeader.keys())
+        for (let id = backStack.pop(); id != null; id = backStack.pop()) {
+            if (seenBack.has(id)) {
+                continue
+            }
+            seenBack.add(id)
+            const node = graph.nodes.get(id)
+            if (node == null) {
+                continue
+            }
+            if (node.kind === 'unknown' && node.originClass === 'opaque_expr') {
+                unmodeledLoopOpaqueNodes.add(id)
+                for (const inp of node.inputVersions) {
+                    backStack.push(inp)
+                }
+            } else if (node.kind === 'copy') {
+                for (const parentId of node.from) {
+                    backStack.push(parentId)
+                }
+            } else if (node.kind === 'branch_join') {
+                for (const br of node.branches) {
+                    for (const parentId of br) {
+                        backStack.push(parentId)
+                    }
+                }
+            } else if (node.kind === 'project') {
+                for (const parentId of node.base) {
+                    backStack.push(parentId)
+                }
+            }
+        }
+    }
+
     for (const v of selected.versions) {
         enqueueConsumedState(v, selected.prefixPath, [], true, [], [])
     }
@@ -7470,6 +8152,45 @@ export async function describeStructShape (
             continue
         }
         consumedVisitedNodes.add(st.nodeId)
+
+        const unmodeledAccessesHere = unmodeledLoopAccessesByHeader.get(st.nodeId)
+        if (unmodeledAccessesHere != null) {
+            for (const ul of unmodeledAccessesHere) {
+                const candKind = ul.kind ?? (ul.isDynamic ? 'dynamic_field_access' : 'non_scalar_indexing')
+                if (ul.path.length === 0) {
+                    consumedHasEscapeTaint = true
+                    addConsumedUnresolved({
+                        uri: ul.uri,
+                        range: ul.range,
+                        expression: ul.expression,
+                        category: ul.role,
+                        kind: candKind,
+                        reason: ul.reason
+                    }, st.consumerRelPrefix)
+                } else if (isPathPrefix(st.currentPath, ul.path)) {
+                    const rel = ul.path.slice(st.currentPath.length)
+                    if (!maskCoversPath(st.anyMask, rel)) {
+                        addConsumedUnresolved({
+                            uri: ul.uri,
+                            range: ul.range,
+                            expression: ul.expression,
+                            category: ul.role,
+                            kind: candKind,
+                            reason: ul.reason
+                        }, [...st.consumerRelPrefix, ...rel])
+                    }
+                } else if (isPathPrefix(ul.path, st.currentPath)) {
+                    addConsumedUnresolved({
+                        uri: ul.uri,
+                        range: ul.range,
+                        expression: ul.expression,
+                        category: ul.role,
+                        kind: candKind,
+                        reason: ul.reason
+                    }, st.consumerRelPrefix)
+                }
+            }
+        }
 
         // Check taints attached to st.nodeId
         for (const t of graph.nodeTaints.get(st.nodeId) ?? []) {
@@ -7921,6 +8642,8 @@ export async function describeStructShape (
                             kind: unknownOriginUnresolvedKind(child.originClass),
                             reason: child.reason
                         }, st.consumerRelPrefix)
+                    } else if (child.originClass === 'opaque_expr' && unmodeledLoopOpaqueNodes.has(childId)) {
+                        enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask)
                     }
                     break
                 }
@@ -8758,6 +9481,9 @@ export async function describeStructShape (
 
     const isCovered = (id: VersionId): boolean => consumedVisitedNodes.has(id) || backwardVisitedNodes.has(id)
     for (const ul of unlinkedAccesses) {
+        if (ul.unmodeledLoopHeaders != null && ul.unmodeledLoopHeaders.size > 0) {
+            continue
+        }
         let directlyReachable = false
         for (const bv of ul.baseVersions) {
             if (isCovered(bv)) {
