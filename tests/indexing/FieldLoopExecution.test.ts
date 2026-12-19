@@ -21,7 +21,7 @@ describe('FieldLoopExecution', () => {
 
         const execute = (exactBudget: number): Set<string> => {
             let unrollSteps = 0
-            return executeFieldLoop<Set<string>>({
+            return executeFieldLoop<Set<string>, never>({
                 statement,
                 entryEnv: new Set(),
                 incomingConditional: false,
@@ -168,5 +168,83 @@ describe('FieldLoopExecution', () => {
         assert.deepStrictEqual([...runLoop({ kind: 'exact', count: 1, canThrow: false, scalarValue: 's' }, 0)].sort(), ['before', 'item:s'])
         // After an exact prefix runs, budget fallback must not introduce a zero-visit empty binding alongside the body result.
         assert.deepStrictEqual([...runLoop({ kind: 'exact', count: 2, canThrow: false }, 1, 'item:body')].sort(), ['before', 'item:body'])
+    })
+
+    it('reports always-throwing while retests and non-converging while exits through the shared loop runner', () => {
+        const statement: Extract<FieldStmt, { kind: 'loop' }> = {
+            kind: 'loop',
+            loopKind: 'while',
+            iterOrCondExpr: { kind: 'var', name: 'cond', range },
+            body: [],
+            range
+        }
+
+        const runWhile = (outcomes: Array<{ canBeTrue: boolean, canBeFalse: boolean, canThrow: boolean }>) => {
+            let calls = 0
+            let nonConverged = 0
+            const result = executeFieldLoop<Set<string>, never>({
+                statement,
+                entryEnv: new Set(['entry']),
+                incomingConditional: false,
+                captureThrowPoints: true,
+                unroll: {
+                    facts: { staticKeys: null, count: { kind: 'unknown' } },
+                    keySubstitution: null,
+                    canConsumeUnrollStep: () => true,
+                    consumeUnrollStep: () => {}
+                },
+                budgets: {
+                    canContinueLoopIter: () => true,
+                    consumeLoopIter: () => {},
+                    maxIterations: 2
+                },
+                ops: {
+                    cloneEnv: env => new Set(env),
+                    joinEnvs: envs => new Set(envs.flatMap(env => [...env])),
+                    deleteVars: (env, vars) => {
+                        for (const name of vars) env.delete(name)
+                    },
+                    clearLoopVar: () => assert.fail('While loop must not clear a loop variable'),
+                    bindLoopVar: () => assert.fail('While loop must not bind a loop variable'),
+                    evaluateForHeader: () => assert.fail('While loop must not call evaluateForHeader'),
+                    evaluateControlExpr: () => outcomes[Math.min(calls++, outcomes.length - 1)],
+                    execBody: (_body, env) => {
+                        env.add('body')
+                        return {
+                            env,
+                            canFallThrough: true,
+                            allPathsThrow: false,
+                            hasNormalReturn: false,
+                            returnEnvs: [],
+                            breakEnvs: [],
+                            continueEnvs: [],
+                            throwEnvs: []
+                        }
+                    },
+                    hasEnvChanged: () => ({ changed: true, hitDepthCap: false }),
+                    onUnrollBudgetExceeded: () => assert.fail('While loop must not report unroll budget exhaustion'),
+                    onNonConverged: () => {
+                        nonConverged += 1
+                    },
+                    withUnspecializedLoopVars: fn => fn()
+                }
+            })
+            return { result, nonConverged }
+        }
+
+        const throwingRetest = runWhile([
+            { canBeTrue: true, canBeFalse: false, canThrow: false },
+            { canBeTrue: false, canBeFalse: false, canThrow: true }
+        ])
+        assert.strictEqual(throwingRetest.result.canFallThrough, false)
+        assert.strictEqual(throwingRetest.result.allPathsThrow, true)
+        assert.strictEqual(throwingRetest.result.throwEnvs.length, 1)
+        assert.deepStrictEqual([...throwingRetest.result.throwEnvs[0]].sort(), ['body', 'entry'])
+        assert.strictEqual(throwingRetest.nonConverged, 0)
+
+        const diverging = runWhile([{ canBeTrue: true, canBeFalse: true, canThrow: false }])
+        assert.strictEqual(diverging.result.canFallThrough, true)
+        assert.deepStrictEqual([...diverging.result.env].sort(), ['body', 'entry'])
+        assert.strictEqual(diverging.nonConverged, 1)
     })
 })

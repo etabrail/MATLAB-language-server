@@ -96,7 +96,7 @@ export interface LoopBudgetConfig {
     readonly maxIterations: number
 }
 
-export interface LoopExecutionOps<TEnv, TValue = never> {
+export interface LoopExecutionOps<TEnv, TValue> {
     readonly cloneEnv: (env: TEnv) => TEnv
     readonly joinEnvs: (envs: readonly TEnv[]) => TEnv
     readonly deleteVars: (env: TEnv, vars: readonly string[]) => void
@@ -121,7 +121,7 @@ export interface LoopExecutionOps<TEnv, TValue = never> {
     readonly withUnspecializedLoopVars: <R>(fn: () => R) => R
 }
 
-export interface ExecuteFieldLoopParams<TEnv, TValue = never> {
+export interface ExecuteFieldLoopParams<TEnv, TValue> {
     readonly statement: Extract<FieldStmt, { kind: 'loop' }>
     readonly entryEnv: TEnv
     readonly incomingConditional: boolean
@@ -307,11 +307,156 @@ function executeExactForLoop<TEnv, TValue> (params: ExactForLoopParams<TEnv, TVa
     }
 }
 
+type BackEdgeStep<TEnv> =
+    | { readonly done: true, readonly stoppedByThrow?: boolean }
+    | { readonly done: false, readonly nextState: TEnv }
+
+interface IterativeLoopSpec<TEnv> {
+    readonly body: readonly FieldStmt[]
+    readonly preLoopEnv: TEnv
+    readonly incomingConditional: boolean
+    readonly captureThrowPoints: boolean
+    readonly certainEntry: boolean
+    readonly forceSinglePass: boolean
+    readonly initialExitCandidates: readonly TEnv[]
+    readonly initialBreakEnvs: readonly TEnv[]
+    readonly initialHadNormalReturn: boolean
+    readonly temporaryAliasVars: readonly string[]
+    readonly budgets: LoopBudgetConfig
+    readonly throwEnvs: TEnv[]
+    readonly returnEnvs: TEnv[]
+    readonly prepareBodyStart?: (bodyStart: TEnv) => void
+    readonly handleBackEdges: (
+        backEdges: TEnv[],
+        bodyConditional: boolean,
+        bodyRes: FieldBlockExecutionResult<TEnv>,
+        iteration: number,
+        state: {
+            readonly exitCandidates: TEnv[]
+            readonly breakEnvs: readonly TEnv[]
+            readonly hadNormalReturn: boolean
+        }
+    ) => BackEdgeStep<TEnv>
+}
+
+/** Runs the shared fixed-point convergence loop for `for`, `parfor`, and `while` loops. */
+function executeIterativeLoop<TEnv, TValue> (
+    spec: IterativeLoopSpec<TEnv>,
+    ops: LoopExecutionOps<TEnv, TValue>
+): LoopExecutionResult<TEnv> {
+    const maxIters = (spec.forceSinglePass || !spec.budgets.canContinueLoopIter()) ? 1 : spec.budgets.maxIterations
+    const loopBreakEnvs: TEnv[] = [...spec.initialBreakEnvs]
+    const loopExitCandidates: TEnv[] = [...spec.initialExitCandidates]
+    let loopConverged = false
+    let loopHadNormalReturn = spec.initialHadNormalReturn
+    let stoppedByThrow = false
+    let stoppedByReturn = false
+    let bodyEntry = ops.cloneEnv(spec.preLoopEnv)
+    let subsequentEntry: TEnv | null = null
+
+    ops.withUnspecializedLoopVars(() => {
+        for (let lIter = 0; lIter < maxIters; lIter++) {
+            spec.budgets.consumeLoopIter()
+            const bodyConditional = (spec.certainEntry && lIter === 0) ? spec.incomingConditional : true
+            const bodyStart = ops.cloneEnv(bodyEntry)
+            spec.prepareBodyStart?.(bodyStart)
+            const bodyRes = ops.execBody(spec.body, bodyStart, bodyConditional, spec.captureThrowPoints)
+            spec.throwEnvs.push(...bodyRes.throwEnvs)
+            spec.returnEnvs.push(...bodyRes.returnEnvs)
+            loopBreakEnvs.push(...bodyRes.breakEnvs)
+            if (bodyRes.hasNormalReturn) {
+                loopHadNormalReturn = true
+            }
+
+            const backEdges: TEnv[] = [...bodyRes.continueEnvs]
+            if (bodyRes.canFallThrough) {
+                backEdges.push(bodyRes.env)
+            }
+            if (backEdges.length === 0) {
+                loopConverged = true
+                if (spec.certainEntry && lIter === 0 && loopBreakEnvs.length === 0) {
+                    if (bodyRes.allPathsThrow && !bodyRes.hasNormalReturn) {
+                        stoppedByThrow = true
+                    } else if (bodyRes.hasNormalReturn) {
+                        stoppedByReturn = true
+                    }
+                }
+                break
+            }
+
+            const step = spec.handleBackEdges(backEdges, bodyConditional, bodyRes, lIter, {
+                exitCandidates: loopExitCandidates,
+                breakEnvs: loopBreakEnvs,
+                hadNormalReturn: loopHadNormalReturn
+            })
+            if (step.done) {
+                loopConverged = true
+                stoppedByThrow = step.stoppedByThrow === true
+                break
+            }
+
+            let nextEntry: TEnv
+            let prevComparableEntry: TEnv
+            if (spec.certainEntry) {
+                if (subsequentEntry == null) {
+                    nextEntry = step.nextState
+                    prevComparableEntry = spec.preLoopEnv
+                } else {
+                    nextEntry = ops.joinEnvs([subsequentEntry, step.nextState])
+                    prevComparableEntry = subsequentEntry
+                }
+                subsequentEntry = nextEntry
+            } else {
+                nextEntry = ops.joinEnvs([spec.preLoopEnv, step.nextState])
+                prevComparableEntry = bodyEntry
+            }
+
+            if (spec.forceSinglePass || !spec.budgets.canContinueLoopIter()) {
+                bodyEntry = nextEntry
+                break
+            }
+
+            const cmp = ops.hasEnvChanged(prevComparableEntry, nextEntry)
+            bodyEntry = nextEntry
+            if (!cmp.changed && !cmp.hitDepthCap) {
+                loopConverged = true
+                break
+            }
+        }
+    })
+
+    const allLoopExits = [...loopExitCandidates, ...loopBreakEnvs]
+    for (const exitEnv of allLoopExits) {
+        ops.deleteVars(exitEnv, spec.temporaryAliasVars)
+    }
+    const outcome = finalizeLoopOutcome(
+        spec.preLoopEnv,
+        allLoopExits,
+        loopHadNormalReturn,
+        stoppedByThrow,
+        stoppedByReturn,
+        spec.returnEnvs,
+        spec.throwEnvs,
+        ops.joinEnvs
+    )
+
+    if (outcome.canFallThrough) {
+        if (spec.forceSinglePass) {
+            ops.onUnrollBudgetExceeded(spec.preLoopEnv, outcome.env)
+        }
+        if (!loopConverged) {
+            ops.onNonConverged(spec.preLoopEnv, outcome.env)
+        }
+    }
+
+    return outcome
+}
+
 /**
  * Executes one `for`, `parfor`, or `while` loop with shared entry, continuation,
  * back-edge re-testing, exit, convergence, and budget rules.
  */
-export function executeFieldLoop<TEnv, TValue = never> (params: ExecuteFieldLoopParams<TEnv, TValue>): LoopExecutionResult<TEnv> {
+export function executeFieldLoop<TEnv, TValue> (params: ExecuteFieldLoopParams<TEnv, TValue>): LoopExecutionResult<TEnv> {
     const { statement, entryEnv, incomingConditional, captureThrowPoints, unroll, budgets, ops } = params
     const throwEnvs: TEnv[] = []
     const returnEnvs: TEnv[] = []
@@ -348,7 +493,7 @@ export function executeFieldLoop<TEnv, TValue = never> (params: ExecuteFieldLoop
         if (captureThrowPoints && headerResult.canThrow) {
             throwEnvs.push(ops.cloneEnv(afterHeaderEnv))
         }
-        if (headerResult.kind === 'known_empty') {
+        if (headerResult.kind === 'known_empty' || (headerResult.kind === 'exact' && headerResult.count === 0)) {
             return {
                 env: formZeroVisitExit(afterHeaderEnv, statement, ops),
                 canFallThrough: true,
@@ -392,11 +537,48 @@ export function executeFieldLoop<TEnv, TValue = never> (params: ExecuteFieldLoop
             }
         }
         if (isWhile) {
-            return executeWhileLoop(statement, afterHeaderEnv, incomingConditional, captureThrowPoints, headerOutcome, unroll, budgets, ops, throwEnvs, returnEnvs)
-        }
-        // parfor loops preserve conservative unknown iteration counts
-        if (unroll.facts.count.kind === 'exact') {
-            exactCount = unroll.facts.count.value
+            const certainEntry = !headerOutcome.canBeFalse
+            return executeIterativeLoop({
+                body: statement.body,
+                preLoopEnv: afterHeaderEnv,
+                incomingConditional,
+                captureThrowPoints,
+                certainEntry,
+                forceSinglePass: false,
+                initialExitCandidates: certainEntry ? [] : [ops.cloneEnv(afterHeaderEnv)],
+                initialBreakEnvs: [],
+                initialHadNormalReturn: false,
+                temporaryAliasVars: [],
+                budgets,
+                throwEnvs,
+                returnEnvs,
+                handleBackEdges: (backEdges, bodyConditional, bodyRes, iteration, state) => {
+                    const retestEnv = ops.joinEnvs(backEdges)
+                    const retestConditional = bodyConditional || bodyRes.hasNormalReturn || bodyRes.breakEnvs.length > 0
+                    const retestOutcome = statement.iterOrCondExpr != null
+                        ? ops.evaluateControlExpr(statement.iterOrCondExpr, retestConditional, retestEnv)
+                        : UNKNOWN_LOGICAL_OUTCOME
+                    if (retestOutcome.canThrow && (captureThrowPoints || alwaysThrowsOutcome(retestOutcome))) {
+                        throwEnvs.push(ops.cloneEnv(retestEnv))
+                    }
+                    if (retestOutcome.canBeFalse) {
+                        state.exitCandidates.push(ops.cloneEnv(retestEnv))
+                    }
+                    if (!retestOutcome.canBeTrue) {
+                        return {
+                            done: true,
+                            stoppedByThrow:
+                                certainEntry &&
+                                iteration === 0 &&
+                                state.exitCandidates.length === 0 &&
+                                state.breakEnvs.length === 0 &&
+                                alwaysThrowsOutcome(retestOutcome) &&
+                                !state.hadNormalReturn
+                        }
+                    }
+                    return { done: false, nextState: retestEnv }
+                }
+            }, ops)
         }
     }
 
@@ -406,16 +588,6 @@ export function executeFieldLoop<TEnv, TValue = never> (params: ExecuteFieldLoop
     let unrollBudgetExceeded = false
     const preSeededBreakEnvs: TEnv[] = []
 
-    if (exactCount === 0) {
-        return {
-            env: formZeroVisitExit(afterHeaderEnv, statement, ops),
-            canFallThrough: true,
-            hasNormalReturn: false,
-            allPathsThrow: false,
-            returnEnvs,
-            throwEnvs
-        }
-    }
     let remainingExactCount = exactCount
     if (exactCount != null && exactCount > 0 && statement.loopVar != null) {
         const exactExecution = executeExactForLoop({
@@ -444,23 +616,22 @@ export function executeFieldLoop<TEnv, TValue = never> (params: ExecuteFieldLoop
     }
 
     const certainEntry = remainingExactCount != null && remainingExactCount > 0
-
-    const maxIters = (unrollBudgetExceeded || !budgets.canContinueLoopIter()) ? 1 : budgets.maxIterations
-    const preLoopEnv = ops.cloneEnv(curEnv)
-    const loopBreakEnvs: TEnv[] = [...preSeededBreakEnvs]
-    const loopExitCandidates: TEnv[] = certainEntry ? [] : [formZeroVisitExit(preLoopEnv, statement, ops)]
-    let loopConverged = false
-    let loopHadNormalReturn = sawNormalReturn
-    let stoppedByThrow = false
-    let stoppedByReturn = false
-    let bodyEntry = ops.cloneEnv(preLoopEnv)
-    let subsequentEntry: TEnv | null = null
-
-    ops.withUnspecializedLoopVars(() => {
-        for (let lIter = 0; lIter < maxIters; lIter++) {
-            budgets.consumeLoopIter()
-            const bodyConditional = (certainEntry && lIter === 0) ? effConditional : true
-            const bodyStart = ops.cloneEnv(bodyEntry)
+    const temporaryAliasVars = unroll.keySubstitution?.safeAliasVars ?? []
+    return executeIterativeLoop({
+        body: statement.body,
+        preLoopEnv: curEnv,
+        incomingConditional: effConditional,
+        captureThrowPoints,
+        certainEntry,
+        forceSinglePass: unrollBudgetExceeded,
+        initialExitCandidates: certainEntry ? [] : [formZeroVisitExit(curEnv, statement, ops)],
+        initialBreakEnvs: preSeededBreakEnvs,
+        initialHadNormalReturn: sawNormalReturn,
+        temporaryAliasVars,
+        budgets,
+        throwEnvs,
+        returnEnvs,
+        prepareBodyStart: bodyStart => {
             if (statement.loopVar != null) {
                 if (scalarValue !== undefined) {
                     ops.bindLoopVar(bodyStart, statement.loopVar, scalarValue)
@@ -468,224 +639,14 @@ export function executeFieldLoop<TEnv, TValue = never> (params: ExecuteFieldLoop
                     ops.clearLoopVar(bodyStart, statement.loopVar)
                 }
             }
-            ops.deleteVars(bodyStart, unroll.keySubstitution?.safeAliasVars ?? [])
-            const bodyRes = ops.execBody(statement.body, bodyStart, bodyConditional, captureThrowPoints)
-            throwEnvs.push(...bodyRes.throwEnvs)
-            returnEnvs.push(...bodyRes.returnEnvs)
-            loopBreakEnvs.push(...bodyRes.breakEnvs)
-            if (bodyRes.hasNormalReturn) {
-                loopHadNormalReturn = true
-            }
-
-            const backEdges: TEnv[] = [...bodyRes.continueEnvs]
-            if (bodyRes.canFallThrough) {
-                backEdges.push(bodyRes.env)
-            }
-            if (backEdges.length === 0) {
-                loopConverged = true
-                if (certainEntry && lIter === 0 && loopBreakEnvs.length === 0) {
-                    if (bodyRes.allPathsThrow && !bodyRes.hasNormalReturn) {
-                        stoppedByThrow = true
-                    } else if (bodyRes.hasNormalReturn) {
-                        stoppedByReturn = true
-                    }
-                }
-                break
-            }
-
+            ops.deleteVars(bodyStart, temporaryAliasVars)
+        },
+        handleBackEdges: (backEdges, _bodyConditional, _bodyRes, _iteration, state) => {
+            state.exitCandidates.push(...backEdges)
             if (remainingExactCount === 1) {
-                loopExitCandidates.push(...backEdges)
-                loopConverged = true
-                break
+                return { done: true }
             }
-
-            for (const edge of backEdges) {
-                loopExitCandidates.push(edge)
-            }
-            const nextBackEdgeState = ops.joinEnvs(backEdges)
-
-            let nextEntry: TEnv
-            let prevComparableEntry: TEnv
-            if (certainEntry) {
-                if (subsequentEntry == null) {
-                    nextEntry = nextBackEdgeState
-                    prevComparableEntry = preLoopEnv
-                } else {
-                    nextEntry = ops.joinEnvs([subsequentEntry, nextBackEdgeState])
-                    prevComparableEntry = subsequentEntry
-                }
-                subsequentEntry = nextEntry
-            } else {
-                nextEntry = ops.joinEnvs([preLoopEnv, nextBackEdgeState])
-                prevComparableEntry = bodyEntry
-            }
-
-            if (unrollBudgetExceeded || !budgets.canContinueLoopIter()) {
-                bodyEntry = nextEntry
-                break
-            }
-
-            const cmp = ops.hasEnvChanged(prevComparableEntry, nextEntry)
-            bodyEntry = nextEntry
-            if (!cmp.changed && !cmp.hitDepthCap) {
-                loopConverged = true
-                break
-            }
+            return { done: false, nextState: ops.joinEnvs(backEdges) }
         }
-    })
-
-    const allLoopExits = [...loopExitCandidates, ...loopBreakEnvs]
-    const temporaryAliasVars = unroll.keySubstitution?.safeAliasVars ?? []
-    for (const exitEnv of allLoopExits) {
-        ops.deleteVars(exitEnv, temporaryAliasVars)
-    }
-    const outcome = finalizeLoopOutcome(
-        preLoopEnv,
-        allLoopExits,
-        loopHadNormalReturn,
-        stoppedByThrow,
-        stoppedByReturn,
-        returnEnvs,
-        throwEnvs,
-        ops.joinEnvs
-    )
-
-    if (outcome.canFallThrough) {
-        if (unrollBudgetExceeded) {
-            ops.onUnrollBudgetExceeded(preLoopEnv, outcome.env)
-        }
-        if (!loopConverged) {
-            ops.onNonConverged(preLoopEnv, outcome.env)
-        }
-    }
-
-    return outcome
-}
-
-function executeWhileLoop<TEnv, TValue> (
-    statement: Extract<FieldStmt, { kind: 'loop' }>,
-    afterHeaderEnv: TEnv,
-    incomingConditional: boolean,
-    captureThrowPoints: boolean,
-    headerOutcome: LogicalOutcome,
-    unroll: LoopUnrollConfig,
-    budgets: LoopBudgetConfig,
-    ops: LoopExecutionOps<TEnv, TValue>,
-    throwEnvs: TEnv[],
-    returnEnvs: TEnv[]
-): LoopExecutionResult<TEnv> {
-    const certainEntry = !headerOutcome.canBeFalse
-    const maxIters = !budgets.canContinueLoopIter() ? 1 : budgets.maxIterations
-    const preLoopEnv = ops.cloneEnv(afterHeaderEnv)
-    const loopBreakEnvs: TEnv[] = []
-    const loopExitCandidates: TEnv[] = certainEntry ? [] : [ops.cloneEnv(preLoopEnv)]
-    let loopConverged = false
-    let loopHadNormalReturn = false
-    let stoppedByThrow = false
-    let stoppedByReturn = false
-    let bodyEntry = ops.cloneEnv(preLoopEnv)
-    let subsequentEntry: TEnv | null = null
-
-    ops.withUnspecializedLoopVars(() => {
-        for (let lIter = 0; lIter < maxIters; lIter++) {
-            budgets.consumeLoopIter()
-            const bodyConditional = (certainEntry && lIter === 0) ? incomingConditional : true
-            const bodyStart = ops.cloneEnv(bodyEntry)
-            const bodyRes = ops.execBody(statement.body, bodyStart, bodyConditional, captureThrowPoints)
-            throwEnvs.push(...bodyRes.throwEnvs)
-            returnEnvs.push(...bodyRes.returnEnvs)
-            loopBreakEnvs.push(...bodyRes.breakEnvs)
-            if (bodyRes.hasNormalReturn) {
-                loopHadNormalReturn = true
-            }
-
-            const backEdges: TEnv[] = [...bodyRes.continueEnvs]
-            if (bodyRes.canFallThrough) {
-                backEdges.push(bodyRes.env)
-            }
-            if (backEdges.length === 0) {
-                loopConverged = true
-                if (certainEntry && lIter === 0 && loopBreakEnvs.length === 0) {
-                    if (bodyRes.allPathsThrow && !bodyRes.hasNormalReturn) {
-                        stoppedByThrow = true
-                    } else if (bodyRes.hasNormalReturn) {
-                        stoppedByReturn = true
-                    }
-                }
-                break
-            }
-
-            const retestEnv = ops.joinEnvs(backEdges)
-            const retestConditional = bodyConditional || bodyRes.hasNormalReturn || bodyRes.breakEnvs.length > 0
-            const retestOutcome = statement.iterOrCondExpr != null
-                ? ops.evaluateControlExpr(statement.iterOrCondExpr, retestConditional, retestEnv)
-                : UNKNOWN_LOGICAL_OUTCOME
-            if (retestOutcome.canThrow && (captureThrowPoints || alwaysThrowsOutcome(retestOutcome))) {
-                throwEnvs.push(ops.cloneEnv(retestEnv))
-            }
-            if (retestOutcome.canBeFalse) {
-                loopExitCandidates.push(ops.cloneEnv(retestEnv))
-            }
-            if (!retestOutcome.canBeTrue) {
-                loopConverged = true
-                if (
-                    certainEntry &&
-                    lIter === 0 &&
-                    loopExitCandidates.length === 0 &&
-                    loopBreakEnvs.length === 0 &&
-                    alwaysThrowsOutcome(retestOutcome) &&
-                    !loopHadNormalReturn
-                ) {
-                    stoppedByThrow = true
-                }
-                break
-            }
-
-            let nextEntry: TEnv
-            let prevComparableEntry: TEnv
-            if (certainEntry) {
-                if (subsequentEntry == null) {
-                    nextEntry = retestEnv
-                    prevComparableEntry = preLoopEnv
-                } else {
-                    nextEntry = ops.joinEnvs([subsequentEntry, retestEnv])
-                    prevComparableEntry = subsequentEntry
-                }
-                subsequentEntry = nextEntry
-            } else {
-                nextEntry = ops.joinEnvs([preLoopEnv, retestEnv])
-                prevComparableEntry = bodyEntry
-            }
-
-            if (!budgets.canContinueLoopIter()) {
-                bodyEntry = nextEntry
-                break
-            }
-
-            const cmp = ops.hasEnvChanged(prevComparableEntry, nextEntry)
-            bodyEntry = nextEntry
-            if (!cmp.changed && !cmp.hitDepthCap) {
-                loopConverged = true
-                break
-            }
-        }
-    })
-
-    const allLoopExits = [...loopExitCandidates, ...loopBreakEnvs]
-    const outcome = finalizeLoopOutcome(
-        preLoopEnv,
-        allLoopExits,
-        loopHadNormalReturn,
-        stoppedByThrow,
-        stoppedByReturn,
-        returnEnvs,
-        throwEnvs,
-        ops.joinEnvs
-    )
-
-    if (outcome.canFallThrough && !loopConverged) {
-        ops.onNonConverged(preLoopEnv, outcome.env)
-    }
-
-    return outcome
+    }, ops)
 }
