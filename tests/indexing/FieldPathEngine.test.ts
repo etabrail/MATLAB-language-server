@@ -5646,4 +5646,97 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
         assert.deepStrictEqual(siteTuples(retestUsage.producers), [[1, 12, 0], [2, 12, 0]])
         assert.ok(retestUsage.unresolvedCandidates.some(candidate => candidate.kind === 'try_catch_ambiguous'))
     })
+
+    it('covers post-review edge cases for loop assignment, summary invalidation, condition unary negation, script evalin, and invalid helper keys', async () => {
+        // Non-scalar and unknown-count serial for loops keep the loop variable definitely assigned inside and after the loop.
+        for (const [label, header] of [['range', '1:2'], ['unknown', 'flag']] as const) {
+            const loopVarAssigned = await runReachabilityCase({
+                consumer: `function v = consumer(flag)\ns = struct('x',7);\nfor k = ${header}\ntry\nv = k;\ncatch\nv = s.x;\nend\nend\ntry\nv = k;\ncatch\nv = s.x;\nend\nend`,
+                usageAt: [1, 12],
+                shapeAt: [1, 0]
+            })
+            assert.deepStrictEqual(siteTuples(loopVarAssigned.usage.readers), [], label)
+            assert.strictEqual(loopVarAssigned.sampled.fields.x.consumed, 'never', label)
+        }
+
+        // A clear on the loop variable inside the loop body keeps the variable possibly unassigned in throw summaries.
+        const consumer = 'function v = consumer(flag)\ns = struct(\'x\',7);\ncheck();\nv = s.x;\nend'
+        const clearedLoopHelper = await runReachabilityCase({
+            consumer,
+            helper: 'function check()\nfor k = 1:2\nclear k\nend\ntry\nv = k;\nerror(\'stop\');\ncatch\nreturn;\nend\nend',
+            helperName: 'check',
+            usageAt: [1, 12],
+            shapeAt: [1, 0]
+        })
+        assert.deepStrictEqual(siteTuples(clearedLoopHelper.usage.readers), [[3, 6, 0]])
+        assert.strictEqual(clearedLoopHelper.sampled.fields.x.consumed, 'required')
+
+        // evalc, run, and invalid field names in struct(...) prevent proving a single scalar struct iteration in throw summaries.
+        for (const [label, helper] of [
+            ['evalc', 'function check()\na = struct(\'x\',9);\nevalc(\'a = []\');\nfor item = a\nerror(\'stop\');\nend\nend'],
+            ['run', 'function check()\na = struct(\'x\',9);\nrun(\'other.m\');\nfor item = a\nerror(\'stop\');\nend\nend'],
+            ['invalid-key', 'function check()\na = struct(\'1bad\',9);\nfor item = a\nerror(\'stop\');\nend\nend']
+        ] as const) {
+            const res = await runReachabilityCase({
+                consumer,
+                helper,
+                helperName: 'check',
+                usageAt: [1, 12],
+                shapeAt: [1, 0]
+            })
+            assert.deepStrictEqual(siteTuples(res.usage.readers), [[3, 6, 0]], label)
+            assert.strictEqual(res.sampled.fields.x.consumed, 'required', label)
+        }
+
+        // Non-literal unary negation in branch/loop/short-circuit conditions records a possible throw into catch.
+        for (const [label, guard, readLine] of [
+            ['if-unary', 'if ~s\ns = t;\nend', 9],
+            ['and-unary', 'if flag && ~s\ns = t;\nend', 9],
+            ['while-unary', 'while ~s\ns = t;\nbreak\nend', 10]
+        ] as const) {
+            const res = await runReachabilityCase({
+                consumer: `function v = consumer(flag)\ns = struct('x',7);\nt = struct('x',8);\nv = 0;\ntry\n${guard}\ncatch\nv = s.x;\nend\nend`,
+                usageAt: [1, 12],
+                shapeAt: [1, 0]
+            })
+            assert.deepStrictEqual(siteTuples(res.usage.readers), [[readLine, 6, 1]], label)
+            assert.strictEqual(res.sampled.fields.x.consumed, 'optional', label)
+        }
+
+        // Script evalin('base', ...) clears definite assignment for script variables.
+        const scriptWs = makeWorkspace()
+        const scriptSrc = [
+            's = struct(\'x\',7);',
+            'a = 1;',
+            'evalin(\'base\',\'clear a\');',
+            'try',
+            'v = a;',
+            'catch',
+            'v = s.x;',
+            'end'
+        ].join('\n')
+        const scriptUri = scriptWs.addFile('/repo/run_script.m', scriptSrc)
+        const scriptRead = await scriptWs.tryQuery(scriptUri, Position.create(6, 6))
+        assert.strictEqual(scriptRead.outcome, 'analyzed')
+        assert.deepStrictEqual(siteTuples(scriptRead.readers), [[6, 6, 1]])
+
+        // Dynamic field write with an invalid substituted key records a possible throw before returning.
+        const badKeyWs = makeWorkspace()
+        const badKeySrc = [
+            'function v = consumer()',
+            's = struct(\'x\',7);',
+            'try',
+            's = writeKey(s, \'1bad\', 9);',
+            'catch',
+            'v = s.x;',
+            'end',
+            'end',
+            'function s = writeKey(s, k, val)',
+            's.(k) = val;',
+            'end'
+        ].join('\n')
+        const badKeyUri = badKeyWs.addFile('/repo/consumer.m', badKeySrc)
+        const badKeyUsage = await badKeyWs.query(badKeyUri, Position.create(1, 12))
+        assert.deepStrictEqual(siteTuples(badKeyUsage.readers), [[5, 6, 1]])
+    })
 })

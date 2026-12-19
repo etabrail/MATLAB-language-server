@@ -185,7 +185,8 @@ export function someFieldExprChild (
 export function evaluateLogicalExpr (
     expr: FieldExpr,
     conditional: boolean,
-    evaluateOther: (expr: FieldExpr, conditional: boolean) => LogicalOutcome
+    evaluateOther: (expr: FieldExpr, conditional: boolean) => LogicalOutcome,
+    onUnaryNot?: (expr: Extract<FieldExpr, { kind: 'unary_not' }>, conditional: boolean) => void
 ): LogicalOutcome {
     if (expr.kind === 'literal') {
         if (expr.logicalValue === true) {
@@ -200,7 +201,10 @@ export function evaluateLogicalExpr (
         return evaluateOther(expr, conditional)
     }
     if (expr.kind === 'unary_not') {
-        const inner = evaluateLogicalExpr(expr.operand, conditional, evaluateOther)
+        const inner = evaluateLogicalExpr(expr.operand, conditional, evaluateOther, onUnaryNot)
+        if (!alwaysThrowsOutcome(inner)) {
+            onUnaryNot?.(expr, conditional)
+        }
         return {
             canBeTrue: inner.canBeFalse,
             canBeFalse: inner.canBeTrue,
@@ -216,7 +220,7 @@ export function evaluateLogicalExpr (
             let bypassedBefore = false
             for (let i = 0; i < expr.operands.length; i++) {
                 const operand = expr.operands[i]
-                const outcome = evaluateLogicalExpr(operand, conditional || bypassedBefore, evaluateOther)
+                const outcome = evaluateLogicalExpr(operand, conditional || bypassedBefore, evaluateOther, onUnaryNot)
                 canThrow ||= outcome.canThrow
                 if (isAnd) {
                     if (outcome.canBeFalse) {
@@ -252,7 +256,7 @@ export function evaluateLogicalExpr (
         }
         let canThrow = false
         for (const operand of expr.operands) {
-            const outcome = evaluateLogicalExpr(operand, conditional, evaluateOther)
+            const outcome = evaluateLogicalExpr(operand, conditional, evaluateOther, onUnaryNot)
             canThrow ||= outcome.canThrow
             if (alwaysThrowsOutcome(outcome)) {
                 return ALWAYS_THROW_OUTCOME

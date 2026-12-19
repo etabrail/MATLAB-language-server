@@ -10,6 +10,7 @@ import {
     FieldExpr,
     FieldStmt,
     FileFieldPathIR,
+    isValidMatlabFieldName,
     ScopeFieldIR
 } from './FieldPathExtractor'
 import {
@@ -552,16 +553,19 @@ export class FieldCallAnalysis {
 
     private isScalarStructExpr (expr: FieldExpr, scalarLocals: ReadonlySet<string>): boolean {
         if (expr.kind === 'struct_literal') {
-            return expr.shape === 'scalar' && expr.operands.every(operand => operand.knownKey != null)
+            return expr.shape === 'scalar' && expr.operands.every(operand =>
+                operand.knownKey != null && isValidMatlabFieldName(operand.knownKey.key)
+            )
         }
         return expr.kind === 'var' && scalarLocals.has(expr.name)
     }
 
     private exprMayMutateWorkspace (sc: ScopeFieldIR, expr: FieldExpr): boolean {
         if (expr.kind === 'call') {
-            const name = expr.calleeName
+            const name = expr.calleeName.toLowerCase()
             if (
-                (name === 'eval' || name === 'evalin' || name === 'assignin' || name === 'load' || name === 'clear') &&
+                (name === 'eval' || name === 'evalc' || name === 'evalin' || name === 'assignin' || name === 'run' || name === 'load' || name === 'clear') &&
+                !this.isBuiltinShadowedInWorkspace(sc, expr.calleeName) &&
                 !this.isBuiltinShadowedInWorkspace(sc, name)
             ) {
                 return true
@@ -890,7 +894,7 @@ export class FieldCallAnalysis {
                     }
                     if (stmt.loopVar != null) {
                         scalarLocals.delete(stmt.loopVar)
-                        if (stmt.loopKind === 'for' && stmt.isParfor !== true) {
+                        if (stmt.loopKind === 'for' && stmt.isParfor !== true && !bodyClearedVars.has(stmt.loopVar)) {
                             assigned?.add(stmt.loopVar)
                         }
                     }

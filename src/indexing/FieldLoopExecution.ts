@@ -248,7 +248,7 @@ function executeExactForLoop<TEnv, TValue> (params: ExactForLoopParams<TEnv, TVa
         if (scalarValue !== undefined) {
             ops.bindLoopVar(bodyStart, loopVar, scalarValue)
         } else {
-            ops.deleteVars(bodyStart, [loopVar])
+            ops.clearLoopVar(bodyStart, loopVar)
         }
         ops.deleteVars(bodyStart, temporaryAliasVars)
         const iterRes = keySubstitution != null && keyItem != null
@@ -391,16 +391,12 @@ export function executeFieldLoop<TEnv, TValue = never> (params: ExecuteFieldLoop
                 throwEnvs
             }
         }
-        if (isWhile && !headerOutcome.canBeFalse) {
-            exactCount = null
-        }
-        // parfor loops preserve conservative unknown iteration counts
-        if (!isWhile && unroll.facts.count.kind === 'exact') {
-            exactCount = unroll.facts.count.value
-        }
-        // keep while entry truthiness available below
         if (isWhile) {
             return executeWhileLoop(statement, afterHeaderEnv, incomingConditional, captureThrowPoints, headerOutcome, unroll, budgets, ops, throwEnvs, returnEnvs)
+        }
+        // parfor loops preserve conservative unknown iteration counts
+        if (unroll.facts.count.kind === 'exact') {
+            exactCount = unroll.facts.count.value
         }
     }
 
@@ -469,7 +465,7 @@ export function executeFieldLoop<TEnv, TValue = never> (params: ExecuteFieldLoop
                 if (scalarValue !== undefined) {
                     ops.bindLoopVar(bodyStart, statement.loopVar, scalarValue)
                 } else {
-                    ops.deleteVars(bodyStart, [statement.loopVar])
+                    ops.clearLoopVar(bodyStart, statement.loopVar)
                 }
             }
             ops.deleteVars(bodyStart, unroll.keySubstitution?.safeAliasVars ?? [])

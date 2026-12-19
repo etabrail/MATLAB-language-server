@@ -83,7 +83,7 @@ describe('FieldLoopExecution', () => {
         assert.deepStrictEqual([...execute(1)].sort(), ['k'])
     })
 
-    it('clears prebound loop variable on known-empty and possible-zero serial exits without clearing after an exact prefix', () => {
+    it('clears prebound loop variable on known-empty, possible-zero, and non-scalar body entry without adding a zero-visit exit after an exact prefix', () => {
         const makeStatement = (): Extract<FieldStmt, { kind: 'loop' }> => ({
             kind: 'loop',
             loopKind: 'for',
@@ -95,7 +95,8 @@ describe('FieldLoopExecution', () => {
 
         const runLoop = (
             headerResult: { kind: 'known_empty', canThrow: boolean } | { kind: 'exact', count: number, canThrow: boolean, scalarValue?: string } | { kind: 'unknown', canThrow: boolean },
-            exactBudget: number
+            exactBudget: number,
+            bodyTag?: string
         ): Set<string> => {
             let unrollSteps = 0
             return executeFieldLoop<Set<string>, string>({
@@ -132,16 +133,22 @@ describe('FieldLoopExecution', () => {
                     },
                     evaluateForHeader: () => headerResult,
                     evaluateControlExpr: () => assert.fail('Serial for loop must not call evaluateControlExpr'),
-                    execBody: (_body, env) => ({
-                        env,
-                        canFallThrough: true,
-                        allPathsThrow: false,
-                        hasNormalReturn: false,
-                        returnEnvs: [],
-                        breakEnvs: [],
-                        continueEnvs: [],
-                        throwEnvs: []
-                    }),
+                    execBody: (_body, env) => {
+                        if (bodyTag != null) {
+                            env.delete('item:empty')
+                            env.add(bodyTag)
+                        }
+                        return {
+                            env,
+                            canFallThrough: true,
+                            allPathsThrow: false,
+                            hasNormalReturn: false,
+                            returnEnvs: [],
+                            breakEnvs: [],
+                            continueEnvs: [],
+                            throwEnvs: []
+                        }
+                    },
                     hasEnvChanged: () => ({ changed: false, hitDepthCap: false }),
                     onUnrollBudgetExceeded: () => {},
                     onNonConverged: () => {},
@@ -153,11 +160,13 @@ describe('FieldLoopExecution', () => {
         // Known-empty and unknown-count serial loops clear the previous binding via the zero-visit exit.
         assert.deepStrictEqual([...runLoop({ kind: 'known_empty', canThrow: false }, 4)].sort(), ['before', 'item:empty'])
         assert.deepStrictEqual([...runLoop({ kind: 'unknown', canThrow: false }, 4)].sort(), ['before', 'item:empty'])
+        // Non-scalar body entry also uses clearLoopVar (retaining definite assignment while clearing struct versions).
+        assert.deepStrictEqual([...runLoop({ kind: 'exact', count: 1, canThrow: false }, 4)].sort(), ['before', 'item:empty'])
+        assert.deepStrictEqual([...runLoop({ kind: 'exact', count: 1, canThrow: false }, 0)].sort(), ['before', 'item:empty'])
         // Scalar binding applies on both exact execution and budget fallback.
         assert.deepStrictEqual([...runLoop({ kind: 'exact', count: 1, canThrow: false, scalarValue: 's' }, 4)].sort(), ['before', 'item:s'])
         assert.deepStrictEqual([...runLoop({ kind: 'exact', count: 1, canThrow: false, scalarValue: 's' }, 0)].sort(), ['before', 'item:s'])
-        // After an exact prefix runs, budget fallback must not introduce a zero-visit empty binding.
-        const afterPrefix = runLoop({ kind: 'exact', count: 2, canThrow: false }, 1)
-        assert.strictEqual(afterPrefix.has('item:empty'), false)
+        // After an exact prefix runs, budget fallback must not introduce a zero-visit empty binding alongside the body result.
+        assert.deepStrictEqual([...runLoop({ kind: 'exact', count: 2, canThrow: false }, 1, 'item:body')].sort(), ['before', 'item:body'])
     })
 })

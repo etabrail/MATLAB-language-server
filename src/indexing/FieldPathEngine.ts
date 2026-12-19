@@ -2503,7 +2503,7 @@ async function buildWorkspaceFieldGraph (
                     })
                     targetEnv.replaceVersions(vName, new Set([dynId]))
                 }
-                if (!onlyScriptOrGlobal) {
+                if (!onlyScriptOrGlobal || sc.isScriptGlobal) {
                     targetEnv.clearAllAssigned()
                 }
             }
@@ -2660,7 +2660,7 @@ async function buildWorkspaceFieldGraph (
 
             const evalExpr = (expr: FieldExpr, conditional: boolean, curEnv: VarEnv, suppressBaseRead = false): VersionSet => {
                 const result = evalExprBody(expr, conditional, curEnv, suppressBaseRead)
-                if (expr.kind !== 'var' && expr.kind !== 'call' && fieldCalls.mayThrowExprSelf(sc, expr)) {
+                if (expr.kind !== 'var' && expr.kind !== 'call' && expr.kind !== 'unary_not' && fieldCalls.mayThrowExprSelf(sc, expr)) {
                     recordPossibleThrow(curEnv)
                 }
                 return result
@@ -3633,20 +3633,29 @@ async function buildWorkspaceFieldGraph (
                 conditional: boolean,
                 curEnv: VarEnv
             ): LogicalOutcome => {
-                return evaluateLogicalExpr(expr, conditional, (other, otherConditional) => {
-                    if (other.kind === 'literal') {
-                        return UNKNOWN_LOGICAL_OUTCOME
-                    }
-                    try {
-                        evalExpr(other, otherConditional, curEnv)
-                    } catch (error) {
-                        if (error !== mandatoryThrow) {
-                            throw error
+                return evaluateLogicalExpr(
+                    expr,
+                    conditional,
+                    (other, otherConditional) => {
+                        if (other.kind === 'literal') {
+                            return UNKNOWN_LOGICAL_OUTCOME
                         }
-                        return ALWAYS_THROW_OUTCOME
+                        try {
+                            evalExpr(other, otherConditional, curEnv)
+                        } catch (error) {
+                            if (error !== mandatoryThrow) {
+                                throw error
+                            }
+                            return ALWAYS_THROW_OUTCOME
+                        }
+                        return UNKNOWN_LOGICAL_OUTCOME
+                    },
+                    unaryExpr => {
+                        if (fieldCalls.mayThrowExprSelf(sc, unaryExpr)) {
+                            recordPossibleThrow(curEnv)
+                        }
                     }
-                    return UNKNOWN_LOGICAL_OUTCOME
-                })
+                )
             }
 
             const evalCallExprUnchecked = (
@@ -4381,6 +4390,7 @@ async function buildWorkspaceFieldGraph (
                         })
                         if (subst != null) {
                             if (!isValidMatlabFieldName(subst.key)) {
+                                recordPossibleThrow(curEnv)
                                 return
                             }
                             recordPossibleThrow(curEnv)
