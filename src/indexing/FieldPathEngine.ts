@@ -22,6 +22,7 @@ import {
     isTrackableLocalVar,
     isValidMatlabFieldName,
     KeyLiteralItem,
+    KeyTargetSpec,
     parseStaticRowStringArrayLiterals,
     ScopeFieldIR,
     SuffixVarMentionIndex
@@ -3494,7 +3495,8 @@ async function buildWorkspaceFieldGraph (
                 }
             }
 
-            const emitRead = (
+            const emitAccess = (
+                role: 'reader' | 'existence_check',
                 baseVersions: VersionSet,
                 path: readonly string[],
                 rootVarName: string,
@@ -3504,60 +3506,13 @@ async function buildWorkspaceFieldGraph (
                 conditional: boolean,
                 sourceSiteRange: Range = occRange,
                 unmodeledBaseVersions?: VersionSet
-            ): void => {
-                const effUri = helperContext?.callSiteUri ?? sc.uri
-                const effRange = helperContext?.callSiteRange ?? occRange
-                const effExpr = helperContext?.callSiteExpr ?? exprText
-                const effKind: FieldOccurrenceSyntaxKind = helperContext != null ? 'helper_read' : syntaxKind
-                const occ: FieldPathOccurrence = {
-                    uri: effUri,
-                    range: effRange,
-                    expression: effExpr,
-                    enclosingScope: sc.qualifiedName,
-                    syntaxKind: effKind,
-                    matchRole: 'exact',
-                    conditional,
-                    viaHelper: helperContext?.helperName
-                }
-                recordAccessVisit(
-                    makeAccessSiteKey(effUri, effRange, 'reader', effKind, sourceSiteRange, path),
-                    'reader',
-                    baseVersions,
-                    path,
-                    occ,
-                    rootVarName,
-                    conditional
-                )
-                const fromUnmodeled = unmodeledBaseVersions != null && unmodeledBaseVersions.size > 0
-                iterUnlinked.push({
-                    uri: effUri,
-                    range: effRange,
-                    expression: effExpr,
-                    role: 'reader',
-                    isDynamic: false,
-                    path,
-                    baseVersions,
-                    unmodeledLoopHeaders: fromUnmodeled ? unmodeledBaseVersions : undefined,
-                    reason: fromUnmodeled
-                        ? `Read "${effExpr}" through unmodeled serial for-loop element.`
-                        : `Unlinked read "${effExpr}".`
-                })
-            }
-
-            const emitExistenceCheck = (
-                baseVersions: VersionSet,
-                path: readonly string[],
-                rootVarName: string,
-                occRange: Range,
-                exprText: string,
-                conditional: boolean,
-                sourceSiteRange: Range = occRange,
-                unmodeledBaseVersions?: VersionSet
             ): RecordedAccessVisit => {
                 const effUri = helperContext?.callSiteUri ?? sc.uri
                 const effRange = helperContext?.callSiteRange ?? occRange
                 const effExpr = helperContext?.callSiteExpr ?? exprText
-                const effKind: FieldOccurrenceSyntaxKind = helperContext != null ? 'helper_existence_check' : 'isfield_literal'
+                const effKind: FieldOccurrenceSyntaxKind = helperContext != null
+                    ? (role === 'reader' ? 'helper_read' : 'helper_existence_check')
+                    : syntaxKind
                 const occ: FieldPathOccurrence = {
                     uri: effUri,
                     range: effRange,
@@ -3569,8 +3524,8 @@ async function buildWorkspaceFieldGraph (
                     viaHelper: helperContext?.helperName
                 }
                 const visit = recordAccessVisit(
-                    makeAccessSiteKey(effUri, effRange, 'existence_check', effKind, sourceSiteRange, path),
-                    'existence_check',
+                    makeAccessSiteKey(effUri, effRange, role, effKind, sourceSiteRange, path),
+                    role,
                     baseVersions,
                     path,
                     occ,
@@ -3578,18 +3533,19 @@ async function buildWorkspaceFieldGraph (
                     conditional
                 )
                 const fromUnmodeled = unmodeledBaseVersions != null && unmodeledBaseVersions.size > 0
+                const label = role === 'reader' ? 'Read' : 'Existence check'
                 iterUnlinked.push({
                     uri: effUri,
                     range: effRange,
                     expression: effExpr,
-                    role: 'existence_check',
+                    role,
                     isDynamic: false,
                     path,
                     baseVersions,
                     unmodeledLoopHeaders: fromUnmodeled ? unmodeledBaseVersions : undefined,
                     reason: fromUnmodeled
-                        ? `Existence check "${effExpr}" through unmodeled serial for-loop element.`
-                        : `Unlinked existence check "${effExpr}".`
+                        ? `${label} "${effExpr}" through unmodeled serial for-loop element.`
+                        : `Unlinked ${label.toLowerCase()} "${effExpr}".`
                 })
                 return visit
             }
@@ -3706,7 +3662,8 @@ async function buildWorkspaceFieldGraph (
                             }
                         }
                         if (!suppressBaseRead) {
-                            emitRead(
+                            emitAccess(
+                                'reader',
                                 rootVs,
                                 expr.path,
                                 expr.rootName,
@@ -3742,7 +3699,8 @@ async function buildWorkspaceFieldGraph (
                                     })
                                 }
                             }
-                            emitRead(
+                            emitAccess(
+                                'reader',
                                 baseVs,
                                 [subst.key],
                                 receiver.rootVarName,
@@ -3996,12 +3954,14 @@ async function buildWorkspaceFieldGraph (
                                         versions: baseVs
                                     })
                                 }
-                                const visit = emitExistenceCheck(
+                                const visit = emitAccess(
+                                    'existence_check',
                                     baseVs,
                                     [lk.key],
                                     receiver.rootVarName,
                                     lk.range,
                                     expr.rawText,
+                                    'isfield_literal',
                                     conditional,
                                     expr.range,
                                     unmodeledLoopHeadersForBase(expr.base, curEnv)
@@ -4027,12 +3987,14 @@ async function buildWorkspaceFieldGraph (
                                             })
                                         }
                                     }
-                                    const visit = emitExistenceCheck(
+                                    const visit = emitAccess(
+                                        'existence_check',
                                         baseVs,
                                         [subst.key],
                                         receiver.rootVarName,
                                         subst.range,
                                         expr.rawText,
+                                        'isfield_literal',
                                         conditional,
                                         expr.range,
                                         unmodeledLoopHeadersForBase(expr.base, curEnv)
@@ -4341,7 +4303,8 @@ async function buildWorkspaceFieldGraph (
                                 baseVs,
                                 viaSubst
                             )
-                            emitRead(
+                            emitAccess(
+                                'reader',
                                 baseVs,
                                 path,
                                 receiver.rootVarName,
@@ -4865,39 +4828,47 @@ async function buildWorkspaceFieldGraph (
                         }
 
                         // Record cursor sites on the literal key argument(s) at the call site!
+                        const recordSpecializedKeyCursor = (
+                            item: KeyLiteralItem,
+                            targetSpec: KeyTargetSpec | undefined,
+                            paramKindLabel: string
+                        ): void => {
+                            if (!shouldRecordUsageCursor(item.range)) {
+                                return
+                            }
+                            // Bind cursor strictly to the uniquely proven struct parameter + prefix; never guess arg 0!
+                            if (targetSpec == null || targetSpec === 'ambiguous') {
+                                iterCursors.push({
+                                    range: item.range,
+                                    rootVarName: '<expr>',
+                                    path: [item.key],
+                                    enclosingScope: sc.qualifiedName,
+                                    scopeKey: sc.scopeKey,
+                                    cursorKind: 'unsupported',
+                                    versions: new Set(),
+                                    unsupportedReason: `Helper ${paramKindLabel} parameter in "${callee.qualifiedName}" targets multiple or non-parameter structs and cannot be uniquely bound at the call site.`
+                                })
+                                return
+                            }
+                            const structArgIdx = targetSpec.paramIndex
+                            iterCursors.push({
+                                range: item.range,
+                                ...fieldReceiver(callExpr.args[structArgIdx]),
+                                path: [...targetSpec.prefix, item.key],
+                                enclosingScope: sc.qualifiedName,
+                                scopeKey: sc.scopeKey,
+                                cursorKind: 'helper_key',
+                                versions: argVersions[structArgIdx] ?? new Set<VersionId>()
+                            })
+                        }
                         for (const kIdx of callee.keyParamIndices) {
                             const kArgExpr = callExpr.args[kIdx]
                             if (kArgExpr?.kind === 'literal' && kArgExpr.stringValue != null && isValidMatlabFieldName(kArgExpr.stringValue)) {
-                                // Bind cursor strictly to the uniquely proven struct parameter + prefix; never guess arg 0!
-                                const targetSpec = callee.keyTargetSpecByKeyParam.get(kIdx)
-                                if (targetSpec == null || targetSpec === 'ambiguous') {
-                                    if (shouldRecordUsageCursor(kArgExpr.innerRange ?? kArgExpr.range)) {
-                                        iterCursors.push({
-                                            range: kArgExpr.innerRange ?? kArgExpr.range,
-                                            rootVarName: '<expr>',
-                                            path: [kArgExpr.stringValue],
-                                            enclosingScope: sc.qualifiedName,
-                                            scopeKey: sc.scopeKey,
-                                            cursorKind: 'unsupported',
-                                            versions: new Set(),
-                                            unsupportedReason: `Helper key parameter in "${callee.qualifiedName}" targets multiple or non-parameter structs and cannot be uniquely bound at the call site.`
-                                        })
-                                    }
-                                    continue
-                                }
-                                const structArgIdx = targetSpec.paramIndex
-                                const targetStructVs = argVersions[structArgIdx] ?? new Set<VersionId>()
-                                if (shouldRecordUsageCursor(kArgExpr.innerRange ?? kArgExpr.range)) {
-                                    iterCursors.push({
-                                        range: kArgExpr.innerRange ?? kArgExpr.range,
-                                        ...fieldReceiver(callExpr.args[structArgIdx]),
-                                        path: [...targetSpec.prefix, kArgExpr.stringValue],
-                                        enclosingScope: sc.qualifiedName,
-                                        scopeKey: sc.scopeKey,
-                                        cursorKind: 'helper_key',
-                                        versions: targetStructVs
-                                    })
-                                }
+                                recordSpecializedKeyCursor(
+                                    { key: kArgExpr.stringValue, range: kArgExpr.innerRange ?? kArgExpr.range },
+                                    callee.keyTargetSpecByKeyParam.get(kIdx),
+                                    'key'
+                                )
                             }
                         }
                         for (const klIdx of callee.keyListParamIndices) {
@@ -4908,34 +4879,7 @@ async function buildWorkspaceFieldGraph (
                             }
                             const targetSpec = callee.keyListTargetSpecByParam.get(klIdx)
                             for (const item of items) {
-                                if (targetSpec == null || targetSpec === 'ambiguous') {
-                                    if (shouldRecordUsageCursor(item.range)) {
-                                        iterCursors.push({
-                                            range: item.range,
-                                            rootVarName: '<expr>',
-                                            path: [item.key],
-                                            enclosingScope: sc.qualifiedName,
-                                            scopeKey: sc.scopeKey,
-                                            cursorKind: 'unsupported',
-                                            versions: new Set(),
-                                            unsupportedReason: `Helper key-list parameter in "${callee.qualifiedName}" targets multiple or non-parameter structs and cannot be uniquely bound at the call site.`
-                                        })
-                                    }
-                                    continue
-                                }
-                                const structArgIdx = targetSpec.paramIndex
-                                const targetStructVs = argVersions[structArgIdx] ?? new Set<VersionId>()
-                                if (shouldRecordUsageCursor(item.range)) {
-                                    iterCursors.push({
-                                        range: item.range,
-                                        ...fieldReceiver(callExpr.args[structArgIdx]),
-                                        path: [...targetSpec.prefix, item.key],
-                                        enclosingScope: sc.qualifiedName,
-                                        scopeKey: sc.scopeKey,
-                                        cursorKind: 'helper_key',
-                                        versions: targetStructVs
-                                    })
-                                }
+                                recordSpecializedKeyCursor(item, targetSpec, 'key-list')
                             }
                         }
 
