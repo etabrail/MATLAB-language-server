@@ -490,6 +490,10 @@ export function executeFieldLoop<TEnv> (params: ExecuteFieldLoopParams<TEnv>): L
     })
 
     const allLoopExits = [...loopExitCandidates, ...loopBreakEnvs]
+    const temporaryAliasVars = unroll.keySubstitution?.safeAliasVars ?? []
+    for (const exitEnv of allLoopExits) {
+        ops.deleteVars(exitEnv, temporaryAliasVars)
+    }
     const outcome = finalizeLoopOutcome(
         preLoopEnv,
         allLoopExits,
