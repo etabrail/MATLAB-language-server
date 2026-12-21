@@ -7,6 +7,7 @@ import { FieldCandidates, FieldPathUnresolvedCandidate, FieldPathUnresolvedKind,
 import { FieldCoverage, FieldCoverageResult, ShapeDimension, WorkspaceCoverage } from './FieldCoverage'
 import { classifyEvalWorkspaceCall, FieldCallAnalysis } from './FieldCallAnalysis'
 import { FieldKeyFacts } from './FieldKeyFacts'
+import { CellEntries, projectedKeys } from './FieldCellKeys'
 import { FieldNumericFacts } from './FieldNumericFacts'
 import { CellPayloads, PersistentCellFlow } from './PersistentCellFlow'
 import { MemoizedValue } from './MemoizedValue'
@@ -166,6 +167,7 @@ interface CellLayout {
     readonly rows: number
     readonly columns: number
     readonly slots: readonly VersionSet[]
+    readonly entries?: CellEntries
 }
 
 function readCellSlots (layout: CellLayout, indices: readonly FieldExpr[], counters: ReadonlySet<string>): VersionSet | null {
@@ -213,6 +215,7 @@ type ValueVersionNode =
         readonly shape: 'scalar' | 'non_scalar' | 'unknown_cell'
         readonly checkAtCall?: readonly string[]
         readonly fields: ReadonlyMap<string, VersionSet>
+        readonly literals?: ReadonlyMap<string, FieldStaticValue>
         readonly fieldWrites: ReadonlyMap<string, FieldPathOccurrence>
         readonly label: string
     }
@@ -763,16 +766,20 @@ class VersionGraph {
     }
 
     cellLayout (versions: VersionSet): CellLayout | undefined {
+        const value = this.singleValue(versions)
+        return value?.kind === 'unknown' ? value.cell : undefined
+    }
+
+    singleValue (versions: VersionSet): ValueVersionNode | undefined {
         const seen = new Set<VersionId>()
         while (versions.size === 1) {
             const id: VersionId = versions.values().next().value as VersionId
             if (seen.has(id)) break
             seen.add(id)
             const node = this.nodes.get(id)
-            if (node?.kind === 'unknown') return node.cell
             if (node?.kind === 'copy') versions = node.from
             else if (node?.kind === 'call_return') versions = node.body
-            else break
+            else return node
         }
         return undefined
     }
@@ -4087,6 +4094,7 @@ async function buildWorkspaceFieldGraph (
             const cacheHits = new Map<FieldExpr, VersionSet>()
             const comparedSlices = new Set<FieldExpr>()
             const callbackRows = new WeakMap<FieldExpr, VersionSet>()
+            const projectedCells = new Map<VersionId, { layout: CellLayout, keys: string[] }>()
             const recordComparedSlices = (args: readonly FieldExpr[], numeric = false): void => {
                 for (const arg of args.slice(0, 2)) {
                     const values = numeric && arg.kind === 'composite' ? arg.subExprs : [arg]
@@ -4109,13 +4117,22 @@ async function buildWorkspaceFieldGraph (
                 sc.scope.parentScope.baseClasses.some(b => b.name === 'matlab.unittest.TestCase')
                 ? sc.scope.parentScope
                 : null
-            const markImmediateCallback = (callee: string, callback?: FieldExpr): void => {
+            const markImmediateCallback = (callee: string, args: readonly FieldExpr[]): FieldExpr | undefined => {
+                const callback = args[0]
                 // TestCase assertions call their literal zero-argument handle
                 // synchronously. Its body still receives ordinary call analysis.
                 if (testClass == null || sc.inputParams[0] !== 'testCase' || callback?.kind !== 'anonymous_func' ||
                     callback.params.length !== 0 || callback.bodyExpr.kind !== 'call') return
                 const method = /^testCase\.((?:verify|assert)(?:Error|Warning|WarningFree))$/.exec(callee)?.[1]
-                if (method != null && !testClass.classInfo.functionScopes.has(method)) immediateCallbacks.add(callback)
+                if (method == null || testClass.classInfo.functionScopes.has(method)) return
+                immediateCallbacks.add(callback)
+                // A warning-free qualification forwards the handle's output.
+                // Keep other assertions and replaced receivers opaque.
+                if (method.endsWith('WarningFree') && args.length === 1 && isGuaranteedSelfReceiver) {
+                    const writes = new Set<string>()
+                    collectWrittenVarsInStmts(sc.statements, writes)
+                    if (!writes.has('testCase')) return callback.bodyExpr
+                }
             }
             const evalExprBody = (expr: FieldExpr, conditional: boolean, curEnv: FieldVarEnv, suppressBaseRead = false): VersionSet => {
                 switch (expr.kind) {
@@ -4371,7 +4388,10 @@ async function buildWorkspaceFieldGraph (
                         return new Set([dynProj])
                     }
                     case 'indexed_access': {
-                        if (expr.indexKind === 'paren') markImmediateCallback(expr.rawText.split('(', 1)[0].trim(), expr.indexExprs[0])
+                        if (expr.indexKind === 'paren') {
+                            const body = markImmediateCallback(expr.rawText.split('(', 1)[0].trim(), expr.indexExprs)
+                            if (body != null && expr.trailingSegments.length === 0) return evalExpr(body, conditional, curEnv)
+                        }
                         // A method on a formal receiver is parsed as indexing.
                         if (expr.indexKind === 'paren' && expr.trailingSegments.length === 0 && expr.base.kind === 'dotted_access' &&
                             expr.base.rootName === 'testCase' && sc.inputParams.includes(expr.base.rootName) &&
@@ -4401,6 +4421,20 @@ async function buildWorkspaceFieldGraph (
                             if (layout != null) {
                                 const values = readCellSlots(layout, expr.indexExprs, scopeState.scalarCounters)
                                 if (values != null) return values
+                                // A logical mask selects one record only when the projection
+                                // belongs to this exact cell version and the match is unique.
+                                const mask = expr.indexExprs[0]
+                                if (expr.indexExprs.length === 1 && mask.kind === 'call' && mask.calleeName === 'strcmp' &&
+                                    mask.args.length === 2 && !fieldCalls.isBuiltinShadowedInWorkspace(sc, 'strcmp')) {
+                                    const [names, key] = mask.args
+                                    const ids = names.kind === 'var' ? curEnv.getVersions(names.name) : undefined
+                                    const source = ids != null ? iterGraph.singleValue(ids) : undefined
+                                    const projected = source != null ? projectedCells.get(source.id) : undefined
+                                    if (projected?.layout === layout && key.kind === 'literal' && key.stringValue != null) {
+                                        const i = projected.keys.indexOf(key.stringValue)
+                                        if (i >= 0 && i === projected.keys.lastIndexOf(key.stringValue)) return layout.slots[i]
+                                    }
+                                }
                             }
                             const index = expr.indexExprs[0]
                             if (keyFacts.canBindSlots(sc) && expr.base.kind === 'var' && expr.base.name === 'varargin' &&
@@ -4524,6 +4558,7 @@ async function buildWorkspaceFieldGraph (
                             : expr
                         const fields = new Map<string, VersionSet>()
                         const fieldWrites = new Map<string, FieldPathOccurrence>()
+                        let literals: Map<string, FieldStaticValue> | undefined
                         const slId = iterGraph.allocId('sl')
 
                         let hasDynamicKey = false
@@ -4539,6 +4574,11 @@ async function buildWorkspaceFieldGraph (
                             }
                             if (!isValidMatlabFieldName(knownKey.key) || operand.valueExpr == null) {
                                 continue
+                            }
+                            const literal = staticFieldValue(operand.valueExpr)
+                            if (literal != null && operand.valueWrapper === 'direct') {
+                                literals ??= new Map()
+                                literals.set(knownKey.key, literal)
                             }
                             fields.set(knownKey.key, [...valVs].every(id => validatedValues.has(id)) ? new Set() : valVs)
                             fieldWrites.set(knownKey.key, {
@@ -4568,6 +4608,7 @@ async function buildWorkspaceFieldGraph (
                             uri: sc.uri,
                             range: expr.range,
                             shape: shape.shape,
+                            literals: fields.size === expr.operands.length ? literals : undefined,
                             fields,
                             fieldWrites,
                             label: `${sc.qualifiedName}#struct@${expr.range.start.line + 1}`
@@ -5158,7 +5199,7 @@ async function buildWorkspaceFieldGraph (
                             range: expr.range,
                             originClass: 'aggregate_element',
                             inputVersions: inputs,
-                            cell: expr.dimensions == null ? undefined : { ...expr.dimensions, slots },
+                            cell: expr.dimensions == null ? undefined : { ...expr.dimensions, slots, entries: { scope: sc, values: expr.elements } },
                             reason: 'Cell array literal.'
                         })
                         return new Set([cellId])
@@ -5312,7 +5353,10 @@ async function buildWorkspaceFieldGraph (
                 minOutputs: number
             ): VersionSet[] => {
                 const resolved = fieldCalls.getBound(sc, callExpr.calleeName) ?? 'external'
-                if (resolved === 'external') markImmediateCallback(callExpr.calleeName, callExpr.args[0])
+                if (resolved === 'external') {
+                    const body = markImmediateCallback(callExpr.calleeName, callExpr.args)
+                    if (body != null && minOutputs <= 1) return [evalExpr(body, conditional, curEnv)]
+                }
                 const assertion = resolved === 'external' && callExpr.calleeComponents.length === 2 &&
                     callExpr.calleeComponents[0].name === 'testCase' &&
                     /^(verify|assert|assume|fatalAssert)/.test(callExpr.calleeComponents[1].name)
@@ -5320,6 +5364,37 @@ async function buildWorkspaceFieldGraph (
                 if (resolved === 'external' && /^(isfinite|isnan|isinf|double|single|all|any|abs)$/.test(callExpr.calleeName) &&
                     !fieldCalls.isBuiltinShadowedInWorkspace(sc, callExpr.calleeName)) recordComparedSlices(callExpr.args, true)
                 const argVersions: VersionSet[] = []
+                if (resolved === 'external' && callExpr.calleeName === 'cellfun' && minOutputs <= 1 && callExpr.args[1]?.kind === 'var') {
+                    const rows = curEnv.getVersions(callExpr.args[1].name)
+                    const layout = rows == null ? undefined : iterGraph.cellLayout(rows)
+                    if (layout?.entries != null && layout.slots.length > 0 && layout.slots.length <= MAX_SCOPE_UNROLL_STEPS &&
+                        layout.slots.every(slot => {
+                            const value = iterGraph.singleValue(slot)
+                            return value?.kind === 'struct_literal' && value.shape === 'scalar'
+                        })) {
+                        const keys = projectedKeys(callExpr, layout.entries, sc, fieldCalls)
+                        if (keys != null) {
+                            // Evaluate the callback on all records. Its character results
+                            // do not carry arbitrary fields from their source records.
+                            const callback = callExpr.args[0]
+                            callbackRows.set(callback, unionSets(...layout.slots))
+                            evalExpr(callback, conditional, curEnv)
+                            callbackRows.delete(callback)
+                            recordPossibleThrow(curEnv)
+                            const id = iterGraph.addNode({
+                                kind: 'unknown',
+                                id: iterGraph.allocId('cell_keys'),
+                                uri: sc.uri,
+                                range: callExpr.range,
+                                originClass: 'independent_external_api',
+                                inputVersions: new Set(),
+                                reason: 'Cell array of literal keys.'
+                            })
+                            projectedCells.set(id, { layout, keys })
+                            return [new Set([id])]
+                        }
+                    }
+                }
                 const boundTables = new Set<number>()
                 for (const [index, a] of callExpr.args.entries()) {
                     if (a.kind === 'anonymous_func' && a.params.length > 0 && typeof resolved === 'object') {
@@ -5810,16 +5885,25 @@ async function buildWorkspaceFieldGraph (
                     }
                 }
 
-                // A switch on an unchanged input can select a different varargout
-                // layout for each operation. Keep the generic summary for unknown callers.
+                // A switch on an unchanged argument or one of its literal fields
+                // selects the return layout for this call. Keep the generic summary
+                // for other callers.
                 let summaryKey = callee.scopeKey
                 let selector: typeof switchInput
-                if (callee.hasVarargout && !callee.hasCallerWorkspaceMutation) {
+                if (!callee.hasCallerWorkspaceMutation) {
                     const branch = callee.statements.find(s => s.kind === 'branch' && s.switchExpr != null)
-                    if (branch?.kind === 'branch' && branch.switchExpr?.kind === 'var') {
-                        const name = branch.switchExpr.name
+                    const test = branch?.kind === 'branch' ? branch.switchExpr : undefined
+                    if ((test?.kind === 'var' && callee.hasVarargout) || (test?.kind === 'dotted_access' && test.path.length === 1)) {
+                        const name = test.kind === 'var' ? test.name : test.rootName
                         const input = callee.inputParams.indexOf(name)
-                        const literal = staticFieldValue(callExpr.args[input])
+                        const record = test.kind === 'dotted_access' && argVersions[input] != null
+                            ? iterGraph.singleValue(argVersions[input])
+                            : undefined
+                        const literal = test.kind === 'var'
+                            ? staticFieldValue(callExpr.args[input])
+                            : record?.kind === 'struct_literal' && record.shape === 'scalar'
+                                ? record.literals?.get(test.path[0])
+                                : undefined
                         const writes = new Set<string>()
                         collectWrittenVarsInStmts(callee.statements, writes)
                         if (literal != null && !writes.has(name) && isTrackableLocalVar(callee, name)) {
@@ -5827,7 +5911,7 @@ async function buildWorkspaceFieldGraph (
                                 !callExpr.args.some(arg => arg.kind === 'indexed_access' && arg.indexKind === 'brace')
                                 ? callExpr.args.length === rest
                                 : undefined
-                            selector = { expr: branch.switchExpr, value: literal, emptyRest }
+                            selector = { expr: test, value: literal, emptyRest }
                             summaryKey += '|switch:' + JSON.stringify([literal, emptyRest])
                         }
                     }
@@ -5960,7 +6044,8 @@ async function buildWorkspaceFieldGraph (
                 conditional: boolean,
                 curEnv: FieldVarEnv,
                 emptyState?: EmptyNumericState,
-                unmodeledInputs?: VersionSet
+                unmodeledInputs?: VersionSet,
+                rhs?: FieldExpr
             ): void => {
                 switch (lhs.kind) {
                     case 'discard':
@@ -6247,7 +6332,10 @@ async function buildWorkspaceFieldGraph (
                         if (lhs.indexKind === 'brace' && /^\w+\s*\{\s*end\s*\+\s*1\s*\}$/.test(lhs.rawText.trim())) {
                             const prev = iterGraph.cellLayout(prevVs)
                             if (prev != null && prev.rows <= 1 && prev.columns < MAX_SCOPE_UNROLL_STEPS) {
-                                const cell = { rows: 1, columns: prev.columns + 1, slots: [...prev.slots, rhsVs] }
+                                const entries = rhs != null && prev.entries?.scope === sc
+                                    ? { scope: sc, values: [...prev.entries.values, rhs] }
+                                    : undefined
+                                const cell = { rows: 1, columns: prev.columns + 1, slots: [...prev.slots, rhsVs], entries }
                                 const id = iterGraph.addNode({
                                     kind: 'unknown',
                                     id: iterGraph.allocId('cell_append'),
@@ -6584,7 +6672,7 @@ async function buildWorkspaceFieldGraph (
                                 : undefined
                             const hit = cacheHits.get(stmt.rhs)
                             const assigned = hit == null ? rhsVs : iterGraph.cacheHit(rhsVs, hit, sc.uri, stmt.rhs.range)
-                            applyAssignTarget(stmt.lhs, assigned, stmt.rawText, block.conditional, block.env, emptyState, unmodeledInputs)
+                            applyAssignTarget(stmt.lhs, assigned, stmt.rawText, block.conditional, block.env, emptyState, unmodeledInputs, stmt.rhs)
                             break
                         }
                         case 'multi_assign': {

@@ -1286,6 +1286,114 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         assert.deepStrictEqual(result.unresolvedCandidates, [])
     })
 
+    describe('cell record selection', () => {
+        const select = [
+            "names = cellfun(@(r) char(r.id), rows, 'UniformOutput', false);",
+            "picked = rows{strcmp(names, 'red')};",
+            'out = picked.value;'
+        ]
+        const red = "struct('id', 'red', 'value', 1)"
+        const blue = "struct('id', 'blue', 'value', 2)"
+        const direct = ['function out = readRows()', 'rows = {' + blue + ', ' + red + '};', ...select, 'end'].join('\n')
+
+        it('matches a unique literal key and records the callback reads for every row', async () => {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/readRows.m', direct)
+            for (const slot of [0, 1]) {
+                const value = await ws.query(uri, findPos(direct, 'value', slot))
+                assert.deepStrictEqual(value.coverageCauses, [])
+                assert.strictEqual(value.readers.some(r => r.expression === 'picked.value'), slot === 1)
+                const key = await ws.query(uri, findPos(direct, 'id', slot))
+                assert.ok(key.readers.some(r => r.expression === 'r.id'))
+            }
+        })
+
+        it('preserves payload origins through ordered appends and a record constructor', async () => {
+            const src = [
+                'function out = readRows()', "payload = struct('gain', 2);", 'rows = registry(payload);',
+                ...select, 'out = out.gain;', 'end',
+                'function list = registry(p)', 'list = {};', "list{end+1} = record('blue', 5);",
+                'list{end + 1} = record("red", p);', 'end',
+                'function entry = record(label, payload)', "entry = struct('id', label, 'value', payload);", 'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/readRows.m', src)
+            const shape = await ws.queryShape(uri, Position.create(1, 0))
+            assert.deepStrictEqual(shape.coverageCauses, [])
+            assert.ok(shape.fields.gain.readers.some(r => r.expression === 'out.gain'))
+        })
+
+        it('keeps other return branches reachable unless the record discriminator is proven', async () => {
+            for (const kind of ['"filter"', '"wave"', 'unknownKind']) {
+                const src = [
+                    'function y = readRows(unknownKind)',
+                    "f = struct('value',1);", "w = struct('value',2);",
+                    "entry = struct('kind'," + kind + ');',
+                    'selected = dispatch(entry,f,w);', 'y = selected.value;', 'end',
+                    'function out = dispatch(entry,f,w)', 'switch entry.kind',
+                    'case "filter"', '    out = f;', 'case "wave"', '    out = w;',
+                    'otherwise', "    error('Unknown entry');", 'end', 'end'
+                ].join('\n')
+                const ws = makeWorkspace()
+                const uri = ws.addFile('/repo/readRows.m', src)
+                for (const slot of [0, 1]) {
+                    const result = await ws.query(uri, findPos(src, 'value', slot))
+                    assert.strictEqual(result.readers.some(r => r.expression === 'selected.value'),
+                        kind === 'unknownKind' || kind === (slot === 0 ? '"filter"' : '"wave"'))
+                }
+            }
+        })
+
+        it('does not infer builtin equality through a workspace replacement', async () => {
+            const ws = makeWorkspace({ pathMap: { strcmp: '/repo/strcmp.m' } })
+            ws.addFile('/repo/strcmp.m', 'function result = strcmp(a,b)\nresult = false;\nend')
+            const uri = ws.addFile('/repo/readRows.m', direct)
+            const value = await ws.query(uri, findPos(direct, 'value', 0))
+            assert.ok(value.unresolvedCandidates.some(c => c.expression.includes('rows{strcmp')))
+        })
+
+        it('retains uncertainty for mismatched arrays, unknown keys and nonunique selections', async () => {
+            for (const src of [
+                direct.replace("'blue'", "'red'"),
+                direct.replace("names, 'red'", "names, 'missing'"),
+                direct.replace("'blue'", 'inputName()'),
+                direct.replace('picked =', 'rows{end+1} = ' + red + ';\npicked ='),
+                direct.replace('picked =', 'names = otherNames();\npicked ='),
+                direct.replace('char(r.id)', 'other(r.id)')
+            ]) {
+                const ws = makeWorkspace()
+                const uri = ws.addFile('/repo/readRows.m', src)
+                const result = await ws.query(uri, findPos(src, 'value', 0))
+                assert.ok(result.unresolvedCandidates.some(c => c.expression.includes('rows{strcmp')), src)
+            }
+        })
+    })
+
+    it('propagates the result of a direct TestCase warning-free callback only on the framework method', async () => {
+        for (const base of ['matlab.unittest.TestCase', 'OtherCase']) {
+            const program = [
+                'classdef Probe < ' + base, 'methods (Test)', 'function replay(testCase)',
+                'result = testCase.verifyWarningFree(@() generate());', 'x = result.gain;', 'end', 'end', 'end'
+            ].join('\n')
+            const ws = makeWorkspace({ pathMap: { generate: '/repo/generate.m' } })
+            const ci = buildFunctionCodeInfo(program)
+            const methods = ci.globalScope.functionScopes.splice(0, 1)
+            methods[0].range = [2, 0, 5, 3]
+            ci.hasClassInfo = true
+            ci.globalScope.classScope = {
+                declarationNameId: { name: 'Probe', range: [0, 9, 0, 14] }, range: [0, 0, 7, 3], isPublic: true,
+                baseClasses: [{ name: base, range: [0, 17, 0, 17 + base.length] }],
+                properties: [], enumerations: [], propertiesBlocks: [], enumerationsBlocks: [],
+                methodsBlocks: [], eventsBlocks: [], nestedScopes: methods
+            }
+            ws.addFile('/repo/Probe.m', program, '', ci)
+            const producer = "function y = generate()\ny = struct('gain',1);\nend"
+            const uri = ws.addFile('/repo/generate.m', producer)
+            const value = await ws.query(uri, findPos(producer, 'gain', 0))
+            assert.strictEqual(value.readers.some(r => r.expression === 'result.gain'), base === 'matlab.unittest.TestCase')
+        }
+    })
+
     it('binds the callback to its source column only for a scalar row loop', async () => {
         const src = [
             'function first = bench()',
