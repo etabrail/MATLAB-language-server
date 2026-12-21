@@ -1246,32 +1246,69 @@ export function testClassPathRoot (
     return value != null && path.isAbsolute(value) ? normalizeFileSystemPath(value) : null
 }
 
-/** A conditional path local is usable when its initializer, save, cleanup
- * and addition form one straight-line sequence in the same function. */
+/** Match a single call protected by explicit catch and normal path restores.
+ * A return, reassignment or missing restore prevents this proof. */
+function guardedPathLocals (
+    lines: readonly string[], addRow: number, restores: readonly PathMutationCall[], directory: string
+): Array<[string, number]> | null {
+    const previous = (row: number): number => {
+        do { row-- } while (row >= 0 && /^\s*(?:%.*)?$/.test(lines[row]))
+        return row
+    }
+    const start = previous(addRow)
+    const saveRow = previous(start)
+    if (saveRow < 1 || lines[start].trim() !== 'try') return null
+    const saved = /^([A-Za-z]\w*)\s*=\s*path\s*;$/.exec(lines[saveRow].trim())?.[1]
+    if (saved == null || saved === directory) return null
+    const [exception, success] = restores.map(m => m.range.start.line).sort((a, b) => a - b)
+    const handler = /^catch\s+([A-Za-z]\w*)$/.exec(lines[exception - 1]?.trim() ?? '')?.[1]
+    if (handler == null || handler === saved || exception <= addRow + 2 || success !== exception + 3 ||
+        lines[exception + 2].trim() !== 'end' ||
+        !new RegExp('^rethrow\\(\\s*' + handler + '\\s*\\)\\s*;$').test(lines[exception + 1].trim())) return null
+    const restore = new RegExp('^path\\(\\s*' + saved + '\\s*\\)\\s*;$')
+    if (!restore.test(lines[exception].trim()) || !restore.test(lines[success].trim())) return null
+
+    const statement = lines.slice(addRow + 1, exception - 1).join('\n').replace(/\.\.\.[ \t]*\r?\n/g, ' ').trim()
+    const call = /^([A-Za-z]\w*)\s*=\s*[A-Za-z]\w*\s*(?=\()/.exec(statement)
+    if (call == null || call[1] === saved || call[1] === directory) return null
+    const args = readCallArguments(statement, 0, call[0].length)
+    if (args.kind !== 'functional' || args.hasEmpty || statement.slice(args.closeOffset).trim() !== ';' ||
+        !args.spans.every(span => /^[A-Za-z]\w*(?:\.[A-Za-z]\w*)*$/.test(statement.slice(span.startOffset, span.endOffset).trim()))) return null
+    return [[directory, saveRow - 1], [saved, saveRow]]
+}
+
+/** Verify the unchanged folder and saved path for a scoped path addition. */
 export function scopedPathAddition (
     source: SourceIndex, context: PurePathEvalContext, file: string, mutations: readonly PathMutationCall[]
 ): string | null {
-    if (mutations.length !== 2) return null
-    const restore = mutations.find(m => m.kind === 'mutating_path')
+    const restores = mutations.filter(m => m.kind === 'mutating_path')
     const add = mutations.find(m => m.kind === 'addpath')
-    const scope = restore?.scope
-    if (restore == null || add == null || !(scope instanceof MatlabFunctionScopeInfo) || add.scope !== scope ||
-        ['path', 'onCleanup', 'addpath'].some(n => isNameShadowedInPathEval(n, scope, source, context))) return null
-    const row = restore.range.start.line
+    const scope = add?.scope
+    if (add == null || !(scope instanceof MatlabFunctionScopeInfo) || restores.length + 1 !== mutations.length ||
+        restores.some(r => r.scope !== scope) || ['path', 'addpath'].some(n => isNameShadowedInPathEval(n, scope, source, context))) return null
     const lines = source.text.split('\n')
-    const cleanup = /^([A-Za-z]\w*)\s*=\s*onCleanup\(\s*@\(\s*\)\s*path\(\s*(\w+)\s*\)\s*\)\s*;\s*(?:%.*)?$/.exec(lines[row].trim())
-    const addition = /^addpath\(\s*([A-Za-z]\w*)\s*\)\s*;$/.exec(lines[row + 1]?.trim() ?? '')
-    if (cleanup == null || addition == null || add.range.start.line !== row + 1 ||
-        !new RegExp('^' + cleanup[2] + '\\s*=\\s*path\\s*;$').test(lines[row - 1]?.trim())) return null
-    const locals = [addition[1], cleanup[2], cleanup[1]]
+    const addRow = add.range.start.line
+    const directory = /^addpath\(\s*([A-Za-z]\w*)\s*\)\s*;$/.exec(lines[addRow].trim())?.[1]
+    if (directory == null) return null
+    let locals: Array<[string, number]> | null
+    if (restores.length === 1) {
+        const row = restores[0].range.start.line
+        const cleanup = /^([A-Za-z]\w*)\s*=\s*onCleanup\(\s*@\(\s*\)\s*path\(\s*(\w+)\s*\)\s*\)\s*;\s*(?:%.*)?$/.exec(lines[row].trim())
+        if (cleanup == null || addRow !== row + 1 || isNameShadowedInPathEval('onCleanup', scope, source, context) ||
+            !new RegExp('^' + cleanup[2] + '\\s*=\\s*path\\s*;$').test(lines[row - 1]?.trim())) return null
+        locals = [[directory, row - 2], [cleanup[2], row - 1], [cleanup[1], row]]
+    } else if (restores.length === 2) {
+        locals = guardedPathLocals(lines, addRow, restores, directory)
+        if (locals == null) return null
+    } else return null
     const persistent = parsePersistentDeclarations(source, scope)
-    for (const [i, name] of locals.entries()) {
+    for (const [name, row] of locals) {
         const defs = scope.variables.get(name)?.definitions
-        if (defs?.length !== 1 || defs[0].range.start.line !== row - 2 + i || defs[0].components.length !== 1 ||
+        if (defs?.length !== 1 || defs[0].range.start.line !== row || defs[0].components.length !== 1 ||
             scope.inputArgs.has(name) || scope.outputArgs.has(name) || scope.globals.has(name) || persistent.has(name) ||
             hasNestedMutationOfVar(scope, name) || context.parentFunctionScopes.some(s => s.variables.has(name))) return null
     }
-    const def = scope.variables.get(addition[1])?.definitions[0]
+    const def = scope.variables.get(directory)?.definitions[0]
     if (def == null) return null
     const rhs = extractSingleAssignmentRhsSpan(source, def.range, source.positionToOffset(scope.range.end))
     if (rhs == null) return null

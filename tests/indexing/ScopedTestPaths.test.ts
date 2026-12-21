@@ -71,6 +71,27 @@ describe('Scoped test paths', () => {
         assert.strictEqual(visit(lines.map(line => line.replace("fullfile(root, 'bench')", 'chooseFolder()'))), null)
     })
 
+    it('checks path restoration on both exits of a guarded directory visit', () => {
+        const src = [
+            'function out = visit(opts)', "dirName = fullfile(fileparts(mfilename('fullpath')), 'bench');",
+            'saved = path;', '', '% Visit the benchmark directory.', 'try', '    addpath(dirName);',
+            '    out = measure( ...', '        opts.count, opts.warmup);',
+            'catch problem', '    path(saved);', '    rethrow(problem);', 'end', 'path(saved);', 'end'
+        ]
+        const check = (changes: Record<number, string>) => {
+            const { source, context, dispatch } = fixture(src.map((line, i) => changes[i] ?? line))
+            return scopedPathAddition(source, context, testFile, dispatch.pathMutations)
+        }
+        assert.strictEqual(check({}), path.join(path.dirname(testFile), 'bench'))
+        assert.strictEqual(check({ 2: 'saved = getPath();' }), null)
+        assert.strictEqual(check({ 7: '    return; out = measure( ...' }), null)
+        assert.strictEqual(check({ 7: '    saved = measure( ...' }), null)
+        assert.strictEqual(check({ 10: '    path(other);' }), null)
+        assert.strictEqual(check({ 11: '    rethrow(other);' }), null)
+        assert.strictEqual(check({ 13: '' }), null)
+        assert.strictEqual(check({ 13: 'path(other);' }), null)
+    })
+
     it('follows a pure path through local test and benchmark helpers', () => {
         const lines = [
             'function runChecks(flag)', "base = fileparts(mfilename('fullpath'));",
