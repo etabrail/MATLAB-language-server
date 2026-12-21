@@ -1,0 +1,254 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import { FieldCallAnalysis } from './FieldCallAnalysis'
+import { CacheTupleFacts } from './CacheTuple'
+import { someFieldExprChild, someFieldStmtChild } from './FieldControlFlow'
+import { BoundScopeFieldIR, collectWrittenVarsInStmts, FieldExpr, FieldStmt, isTrackableLocalVar, isValidMatlabFieldName } from './FieldPathExtractor'
+
+type Names = readonly string[]
+
+function literalNames (expr: FieldExpr | undefined): Names | undefined {
+    if (expr?.kind !== 'cell_literal' || expr.elements.length === 0) return
+    const keys: string[] = []
+    for (const item of expr.elements) {
+        if (item.kind !== 'literal' || item.stringValue == null || !isValidMatlabFieldName(item.stringValue)) return
+        keys.push(item.stringValue)
+    }
+    return keys
+}
+
+/** Literal field names visible at an expression. A variable-length argument
+ * has a finite domain only when every caller supplying that slot is known. */
+export class FieldKeyFacts {
+    readonly tuples = new CacheTupleFacts()
+    readonly checkedFields = new WeakMap<FieldExpr, Names>()
+    readonly excluded = new WeakMap<FieldExpr, Names>()
+    readonly selections = new WeakMap<FieldExpr, Names>()
+    private readonly names = new WeakMap<FieldExpr, Names>()
+    private readonly argumentsByKey = new Map<string, Map<string, Set<string> | null>>()
+    private readonly rest = new Map<string, Map<number, Set<string> | null>>()
+    private readonly rootKeys = new Map<string, Map<string, Names>>()
+
+    constructor (private readonly calls: FieldCallAnalysis) {
+        for (const sc of calls.boundScopes.values()) this.visitScope(sc, true)
+        for (const sc of calls.boundScopes.values()) {
+            if (this.rest.has(sc.scopeKey)) this.visitScope(sc, false)
+            for (const name of sc.persistentVars) {
+                const keys = this.persistentFields(sc, name)
+                if (keys != null) {
+                    const table = this.rootKeys.get(sc.scopeKey) ?? new Map<string, Names>()
+                    table.set(name, keys)
+                    this.rootKeys.set(sc.scopeKey, table)
+                }
+            }
+        }
+    }
+
+    get (expr: FieldExpr | undefined): Names | undefined {
+        return expr == null ? undefined : this.names.get(expr)
+    }
+
+    canBindSlots (sc: BoundScopeFieldIR): boolean {
+        return sc.hasVarargin && this.rest.get(sc.scopeKey)?.has(0) !== true
+    }
+
+    fields (sc: BoundScopeFieldIR, name: string): Names | undefined {
+        return this.rootKeys.get(sc.scopeKey)?.get(name)
+    }
+
+    /** A persistent dictionary can hold arbitrary values even when all of its
+     * top-level names are fixed by the indexed writes. */
+    private persistentFields (sc: BoundScopeFieldIR, name: string): Names | undefined {
+        if (sc.nestedMutatedVars.has(name) || sc.hasCallerWorkspaceMutation) return undefined
+        const keys = new Set<string>()
+        let initialized = false
+        const unknownWrite = (stmts: readonly FieldStmt[]): boolean => stmts.some(stmt => {
+            if (stmt.kind === 'bare_load') return true
+            if (someFieldStmtChild(stmt, {
+                onExpr: e => e.kind === 'call' && ['eval', 'evalc', 'assignin', 'run'].includes(e.calleeName),
+                onBlock: unknownWrite,
+                includeStructMergeFallback: false
+            })) return true
+            if (stmt.kind === 'branch' || stmt.kind === 'try_catch' || stmt.kind === 'loop') {
+                return (stmt.kind === 'loop' && stmt.loopVar === name) || (stmt.kind === 'try_catch' && stmt.catchVar === name)
+            }
+            const written = new Set<string>()
+            collectWrittenVarsInStmts([stmt], written)
+            if (!written.has(name)) return false
+            if (stmt.kind !== 'assign') return true
+            const { lhs, rhs } = stmt
+            if (lhs.kind === 'var') {
+                if (rhs.kind === 'rmfield' && rhs.base.kind === 'var' && rhs.base.name === name) return false
+                if (rhs.kind !== 'struct_literal' || rhs.operands.length !== 0) return true
+                initialized = true
+            } else if (lhs.kind === 'dotted') keys.add(lhs.path[0])
+            else if (lhs.kind === 'dynamic_field') {
+                const names = lhs.staticPrefix.length > 0 ? [lhs.staticPrefix[0]] : this.get(lhs.keyExpr)
+                if (names == null) return true
+                for (const key of names) keys.add(key)
+            } else return true
+            return false
+        })
+        return !unknownWrite(sc.statements) && initialized ? [...keys] : undefined
+    }
+
+    /** Bound an unlinked selector by its workspace call sites. Do not
+     * substitute this union into the body of a particular invocation. */
+    argumentNames (sc: BoundScopeFieldIR, expr: FieldExpr): Names | undefined {
+        if (expr.kind !== 'var' || sc.hasCallerWorkspaceMutation) return
+        const names = this.argumentsByKey.get(sc.scopeKey)?.get(expr.name)
+        if (names == null) return
+        const changed = new Set<string>()
+        collectWrittenVarsInStmts(sc.statements, changed)
+        if (!changed.has(expr.name)) return [...names]
+    }
+
+    private recordArguments (callee: BoundScopeFieldIR, args: readonly FieldExpr[]): void {
+        for (const index of callee.keyParamIndices) {
+            const param = callee.inputParams[index]
+            const arg = args[index]
+            if (param == null) continue
+            const slots = this.argumentsByKey.get(callee.scopeKey) ?? new Map<string, Set<string> | null>()
+            this.argumentsByKey.set(callee.scopeKey, slots)
+            const names = this.get(arg) ?? this.selections.get(arg)
+            if (names == null || args.slice(0, index).some(a => a.kind === 'indexed_access' && a.indexKind === 'brace')) slots.set(param, null)
+            else if (slots.get(param) !== null) slots.set(param, new Set([...(slots.get(param) ?? []), ...names]))
+        }
+        if (!callee.hasVarargin) return
+        const start = callee.inputParams.indexOf('varargin')
+        if (start < 0) return
+        let slots = this.rest.get(callee.scopeKey)
+        if (slots == null) {
+            slots = new Map()
+            this.rest.set(callee.scopeKey, slots)
+        }
+        for (let i = 0; i < args.length; i++) {
+            const arg = args[i]
+            if (arg.kind === 'indexed_access' && arg.indexKind === 'brace' && arg.indexExprs.some(index => index.kind !== 'literal')) {
+                // A comma-separated list can shift every subsequent argument.
+                slots.set(0, null)
+                break
+            }
+            if (i < start) continue
+            const slot = i - start + 1
+            const keys = this.get(arg)
+            if (keys == null) slots.set(slot, null)
+            else if (slots.get(slot) !== null) slots.set(slot, new Set([...(slots.get(slot) ?? []), ...keys]))
+        }
+    }
+
+    private visitScope (sc: BoundScopeFieldIR, collect: boolean): void {
+        const written = new Set<string>()
+        collectWrittenVarsInStmts(sc.statements, written)
+        const slots = !collect && !written.has('varargin') ? this.rest.get(sc.scopeKey) : undefined
+        const builtin = (name: string): boolean => this.calls.getBound(sc, name) === 'external' &&
+            !this.calls.isBuiltinShadowedInWorkspace(sc, name)
+        // On a normal exit, setdiff(fieldnames(s), allowed) must be empty.
+        // Do not treat arbitrary fieldnames calls as validation.
+        const checkAllowed = (stmt: FieldStmt, next: FieldStmt | undefined, locals: Map<string, FieldExpr>): void => {
+            if (stmt.kind !== 'assign' || stmt.lhs.kind !== 'var' || stmt.rhs.kind !== 'call' ||
+                stmt.rhs.calleeName !== 'setdiff' || stmt.rhs.args.length !== 2 || next?.kind !== 'branch' ||
+                next.branchKind !== 'if' || next.branches.length !== 1 || next.hasElseOrOtherwise) return
+            const [fields, list] = stmt.rhs.args
+            const { condExpr, body } = next.branches[0]
+            if (fields.kind !== 'fieldnames' || condExpr?.kind !== 'unary_not' || condExpr.operand.kind !== 'call' ||
+                condExpr.operand.calleeName !== 'isempty' || condExpr.operand.args.length !== 1 ||
+                condExpr.operand.args[0].kind !== 'var' || condExpr.operand.args[0].name !== stmt.lhs.name ||
+                !['setdiff', 'fieldnames', 'isempty'].every(builtin)) return
+            const keys = literalNames(list.kind === 'var' ? locals.get(list.name) : list)
+            if (keys == null) return
+            const first = body[0]
+            if (first?.kind === 'expr' && this.calls.isDirectAlwaysThrowExpr(sc, first.expr)) {
+                this.checkedFields.set(fields, keys)
+                return
+            }
+            // Iterating the difference can only select names outside the list.
+            // Keep the open domain for queries about any other field.
+            if (first?.kind !== 'loop' || first.loopKind !== 'for' || fields.base.kind !== 'var') return
+            const guard = first.body[0]
+            if (guard?.kind !== 'branch' || guard.branchKind !== 'if') return
+            const test = guard.branches[0].condExpr
+            if (test?.kind !== 'unary_not' || test.operand.kind !== 'call' || test.operand.calleeName !== 'isempty') return
+            const read = test.operand.args[0]
+            if (read?.kind !== 'dynamic_field' || read.base.kind !== 'var' || read.base.name !== fields.base.name) return
+            const key = read.keyExpr
+            if (key.kind !== 'indexed_access' || key.indexKind !== 'brace' || key.base.kind !== 'var' ||
+                key.base.name !== stmt.lhs.name || key.trailingSegments.length !== 0) return
+            const written = new Set<string>()
+            collectWrittenVarsInStmts(first.body, written)
+            if (written.has(key.base.name) || written.has(read.base.name) || sc.hasCallerWorkspaceMutation) return
+            this.excluded.set(fields, keys)
+            this.excluded.set(read, keys)
+        }
+        const visitBlock = (stmts: readonly FieldStmt[], locals: Map<string, FieldExpr>, counter?: string, columns?: Names): boolean => {
+            const visit = (expr: FieldExpr): boolean => {
+                someFieldExprChild(expr, visit)
+                if (collect) this.tuples.record(expr, locals, builtin)
+                let names: Names | undefined
+                if (expr.kind === 'literal' && expr.scalarType === 'string' && expr.stringValue != null &&
+                    isValidMatlabFieldName(expr.stringValue)) {
+                    names = [expr.stringValue]
+                } else if (expr.kind === 'var') {
+                    names = this.get(locals.get(expr.name))
+                    const choices = this.selections.get(locals.get(expr.name) ?? expr)
+                    if (choices != null) this.selections.set(expr, choices)
+                } else if (expr.kind === 'call') {
+                    const target = this.calls.getBound(sc, expr.calleeName)
+                    if (collect && typeof target === 'object') this.recordArguments(target, expr.args)
+                    if (target === 'external' && (expr.calleeName === 'char' || expr.calleeName === 'string') &&
+                        expr.args.length === 1 && !this.calls.isBuiltinShadowedInWorkspace(sc, expr.calleeName)) {
+                        names = this.get(expr.args[0])
+                    }
+                    if ((typeof target === 'object' && target.hasCallerWorkspaceMutation) ||
+                        ['eval', 'evalc', 'evalin', 'assignin', 'run', 'load', 'clear'].includes(expr.calleeName)) locals.clear()
+                } else if (columns != null && expr.kind === 'indexed_access' && expr.indexKind === 'brace' &&
+                    expr.base.kind === 'var' && expr.base.name === counter && expr.trailingSegments.length === 0 &&
+                    expr.indexExprs.length === 1 && expr.indexExprs[0].kind === 'literal' && expr.indexExprs[0].numericValue === 1) {
+                    this.selections.set(expr, columns)
+                } else if (slots != null && this.canBindSlots(sc) && expr.kind === 'indexed_access' && expr.indexKind === 'brace' &&
+                    expr.base.kind === 'var' && expr.base.name === 'varargin' && expr.trailingSegments.length === 0 &&
+                    expr.indexExprs.length === 1 && expr.indexExprs[0].kind === 'literal') {
+                    const keys = slots.get(expr.indexExprs[0].numericValue ?? 0)
+                    if (keys != null) names = [...keys]
+                } else if (counter != null && expr.kind === 'indexed_access' && expr.indexKind === 'brace' &&
+                    expr.base.kind === 'var' && expr.trailingSegments.length === 0 && expr.indexExprs.length === 1 &&
+                    expr.indexExprs[0].kind === 'var' && expr.indexExprs[0].name === counter) {
+                    const choices = literalNames(locals.get(expr.base.name))
+                    if (choices != null) this.selections.set(expr, choices)
+                }
+                if (names != null) this.names.set(expr, names)
+                return false
+            }
+            for (const [index, stmt] of stmts.entries()) {
+                checkAllowed(stmt, stmts[index + 1], locals)
+                const modified = new Set<string>()
+                collectWrittenVarsInStmts([stmt], modified)
+                if (stmt.kind === 'loop' || stmt.kind === 'try_catch') {
+                    for (const key of modified) locals.delete(key)
+                }
+                if (stmt.kind === 'bare_load' || stmt.kind === 'clear') locals.clear()
+                someFieldStmtChild(stmt, {
+                    onExpr: visit,
+                    onBlock: nested => {
+                        if (stmt.kind !== 'loop') return visitBlock(nested, new Map(locals), counter, columns)
+                        const input = stmt.iterOrCondExpr
+                        const bodyWrites = new Set<string>()
+                        collectWrittenVarsInStmts(nested, bodyWrites)
+                        const loopVar = stmt.loopKind === 'for' ? stmt.loopVar : undefined
+                        const names = loopVar != null && !bodyWrites.has(loopVar) && input?.kind === 'cell_literal' && input.dimensions?.rows === 1
+                            ? literalNames(input)
+                            : undefined
+                        return visitBlock(nested, new Map(locals), loopVar, names)
+                    },
+                    includeStructMergeFallback: false
+                })
+                for (const key of modified) locals.delete(key)
+                if (stmt.kind === 'assign' && stmt.lhs.kind === 'var' && isTrackableLocalVar(sc, stmt.lhs.name)) {
+                    locals.set(stmt.lhs.name, stmt.rhs)
+                }
+            }
+            return false
+        }
+        visitBlock(sc.statements, new Map())
+    }
+}

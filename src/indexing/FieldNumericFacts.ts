@@ -1,0 +1,205 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import { FieldCallAnalysis } from './FieldCallAnalysis'
+import { someFieldExprChild } from './FieldControlFlow'
+import { BoundScopeFieldIR, collectLhsRootVar, collectWrittenVarsInStmts, FieldExpr, FieldStmt, isProvenNonCellValueExpr, isTrackableLocalVar } from './FieldPathExtractor'
+
+interface Summary {
+    readonly outputs: readonly boolean[]
+    readonly required: ReadonlyArray<{ index: number, suffix: string }>
+}
+
+function path (expr: FieldExpr): string | undefined {
+    if (expr.kind === 'var') return expr.name
+    if (expr.kind === 'dotted_access') return [expr.rootName, ...expr.path].join('.')
+    return undefined
+}
+
+function intersect (sets: Array<Set<string>>): Set<string> {
+    return new Set([...(sets[0] ?? [])].filter(key => sets.every(s => s.has(key))))
+}
+
+/** Numeric arrays do not expand struct constructors. Track this separately
+ * from field origins so a successful conversion never hides a field read. */
+export class FieldNumericFacts {
+    private readonly known = new WeakSet<FieldExpr>()
+    private readonly summaries = new Map<string, Summary>()
+
+    constructor (private readonly calls: FieldCallAnalysis) {}
+
+    proves (scope: BoundScopeFieldIR, value: FieldExpr): boolean {
+        this.analyze(scope)
+        return this.known.has(value)
+    }
+
+    /** After the conversion, either the original input was already complex
+     * or the branch produced a complex array. Both paths exclude structs. */
+    complexOutput (sc: BoundScopeFieldIR, stmt: FieldStmt): string | undefined {
+        if (stmt.kind !== 'branch' || stmt.branchKind !== 'if' || stmt.branches.length !== 1 || stmt.hasElseOrOtherwise) return
+        const { condExpr, body } = stmt.branches[0]
+        if (condExpr?.kind !== 'call' || condExpr.calleeName !== 'isreal' || condExpr.args[0]?.kind !== 'var' ||
+            condExpr.args.length !== 1 || body.length !== 1) return
+        const name = condExpr.args[0].name
+        const conversion = body[0]
+        if (conversion.kind === 'assign' && conversion.lhs.kind === 'var' && conversion.lhs.name === name &&
+            conversion.rhs.kind === 'call' && conversion.rhs.calleeName === 'complex' && conversion.rhs.args.length === 1 &&
+            conversion.rhs.args[0].kind === 'var' && conversion.rhs.args[0].name === name &&
+            isTrackableLocalVar(sc, name) && ['isreal', 'complex'].every(f => this.calls.getBound(sc, f) === 'external' &&
+                !this.calls.isBuiltinShadowedInWorkspace(sc, f))) return name
+    }
+
+    /** Only the first disjunct must be false to reach the normal exit of
+     * a throwing guard. Accept only built-in numeric class predicates. */
+    guardedInput (sc: BoundScopeFieldIR, guard?: FieldExpr): string | undefined {
+        const first = guard?.kind === 'short_circuit' && guard.operator === '||' ? guard.operands[0] : guard
+        if (first?.kind !== 'unary_not' || first.operand.kind !== 'call') return
+        const { args, calleeName } = first.operand
+        if (args[0]?.kind !== 'var' || !isTrackableLocalVar(sc, args[0].name) ||
+            this.calls.getBound(sc, calleeName) !== 'external' || this.calls.isBuiltinShadowedInWorkspace(sc, calleeName)) return
+        if (calleeName === 'isnumeric' && args.length === 1) return args[0].name
+        if (calleeName === 'isa' && args.length === 2 && args[1].kind === 'literal' &&
+            /^(?:double|single|u?int(?:8|16|32|64))$/.test(args[1].stringValue ?? '')) return args[0].name
+    }
+
+    /** Follow only unconditional forwarding of the original input. */
+    validatesNumeric (scope: BoundScopeFieldIR, call: FieldExpr, seen = new Set<string>()): boolean {
+        if (call.kind !== 'call' || call.args[0]?.kind !== 'var') return false
+        const callee = this.calls.getBound(scope, call.calleeName)
+        if (typeof callee !== 'object' || callee.inputParams[0] == null || seen.has(callee.scopeKey) ||
+            callee.hasCallerWorkspaceMutation) return false
+        seen.add(callee.scopeKey)
+        // Optional argument defaults can precede the type check.
+        const first = callee.statements.find(s => {
+            if (s.kind !== 'branch' || s.branches.length !== 1 || s.hasElseOrOtherwise) return true
+            const test = s.branches[0].condExpr
+            return test?.kind !== 'composite' || !/^\s*nargin\s*<\s*\d+\s*$/.test(test.rawText) ||
+                !s.branches[0].body.every(b => b.kind === 'assign' && b.lhs.kind === 'var' &&
+                    b.lhs.name !== callee.inputParams[0] && callee.inputParams.includes(b.lhs.name))
+        })
+        if (first?.kind === 'expr' && first.expr.kind === 'call' && first.expr.args[0]?.kind === 'var' &&
+            first.expr.args[0].name === callee.inputParams[0]) return this.validatesNumeric(callee, first.expr, seen)
+        if (first?.kind !== 'branch' || first.branchKind !== 'if' || this.calls.isBuiltinShadowedInWorkspace(callee, 'isnumeric')) return false
+        const guard = first.branches[0]?.condExpr
+        const check = guard?.kind === 'short_circuit' && guard.operator === '||' ? guard.operands[0] : guard
+        const fails = (body: readonly FieldStmt[]): boolean => {
+            const failure = body[0]
+            if (failure?.kind === 'expr') return this.calls.isDirectAlwaysThrowExpr(callee, failure.expr)
+            return failure?.kind === 'branch' && failure.hasElseOrOtherwise && failure.branches.every(b => fails(b.body))
+        }
+        if (check?.kind !== 'unary_not' || check.operand.kind !== 'call' || check.operand.calleeName !== 'isnumeric' ||
+            check.operand.args[0]?.kind !== 'var' || check.operand.args[0].name !== callee.inputParams[0] ||
+            !fails(first.branches[0].body)) return false
+        return true
+    }
+
+    private analyze (sc: BoundScopeFieldIR): Summary {
+        const memo = this.summaries.get(sc.scopeKey)
+        if (memo != null) return memo
+        const empty: Summary = { outputs: [], required: [] }
+        this.summaries.set(sc.scopeKey, empty)
+        if (sc.hasCallerWorkspaceMutation) return empty
+        const builtin = (name: string): boolean => this.calls.getBound(sc, name) === 'external' &&
+            !this.calls.isBuiltinShadowedInWorkspace(sc, name)
+        const exits: Array<Set<string>> = []
+        const written = new Set<string>()
+        collectWrittenVarsInStmts(sc.statements, written)
+        const block = (body: readonly FieldStmt[], initial: Set<string>): Set<string> | undefined => {
+            let facts = initial
+            const forget = (name: string): void => {
+                for (const key of facts) if (key === name || key.startsWith(name + '.')) facts.delete(key)
+            }
+            const evaluate = (expr: FieldExpr): readonly boolean[] => {
+                if (expr.kind === 'short_circuit' || expr.kind === 'anonymous_func') return []
+                someFieldExprChild(expr, (child, mode) => {
+                    if (mode === 'eager') evaluate(child)
+                    return false
+                })
+                const key = path(expr)
+                let proven = key != null ? facts.has(key) : isProvenNonCellValueExpr(expr, builtin)
+                if (expr.kind === 'composite') {
+                    // An integer power requires a non-cell base on success.
+                    const base = expr.subExprs.length === 1 ? path(expr.subExprs[0]) : undefined
+                    if (base != null && /^[\w.]+\s*\.?\^\s*\d+$/.test(expr.rawText)) {
+                        facts.add(base)
+                        proven = true
+                    } else {
+                        proven = proven && expr.subExprs.length > 0 && expr.subExprs.every(e => this.known.has(e))
+                    }
+                }
+                if (expr.kind === 'call') {
+                    const target = this.calls.getBound(sc, expr.calleeName)
+                    if (typeof target === 'object') {
+                        const callee = this.analyze(target)
+                        if (target.hasCallerWorkspaceMutation) facts.clear()
+                        for (const { index, suffix } of callee.required) {
+                            const arg = expr.args[index]
+                            const root = arg != null ? path(arg) : undefined
+                            if (root != null) facts.add(root + suffix)
+                        }
+                        if (callee.outputs[0]) this.known.add(expr)
+                        return callee.outputs
+                    }
+                    if (['double', 'single'].includes(expr.calleeName) && expr.args.length === 1 && builtin(expr.calleeName)) {
+                        const arg = path(expr.args[0])
+                        if (arg != null) facts.add(arg)
+                    }
+                }
+                if (proven) this.known.add(expr)
+                return [proven]
+            }
+            for (const stmt of body) {
+                if (stmt.kind === 'return') {
+                    exits.push(facts)
+                    return
+                }
+                if (stmt.kind === 'branch') {
+                    const live = stmt.branches.flatMap(arm => {
+                        const out = block(arm.body, new Set(facts))
+                        return out == null ? [] : [out]
+                    })
+                    if (!stmt.hasElseOrOtherwise) live.push(facts)
+                    if (live.length === 0) return
+                    facts = intersect(live)
+                    const numeric = this.complexOutput(sc, stmt)
+                    if (numeric != null) facts.add(numeric)
+                } else if (stmt.kind === 'assign' || stmt.kind === 'multi_assign') {
+                    const outputs = evaluate(stmt.rhs)
+                    const targets = stmt.kind === 'assign' ? [stmt.lhs] : stmt.targets
+                    for (const [i, lhs] of targets.entries()) {
+                        const root = collectLhsRootVar(lhs)
+                        if (root == null) continue
+                        // Parenthesis assignment preserves an existing numeric array.
+                        if (lhs.kind === 'indexed' && lhs.indexKind === 'paren' && lhs.staticPrefix.length === 0 &&
+                            lhs.trailingStatic.length === 0 && !lhs.hasTrailingDynamic && facts.has(root)) continue
+                        forget(root)
+                        if (lhs.kind === 'var' && outputs[i] && isTrackableLocalVar(sc, root)) facts.add(root)
+                    }
+                } else if (stmt.kind === 'expr') {
+                    evaluate(stmt.expr)
+                } else if (stmt.kind === 'bare_load' || stmt.kind === 'clear') {
+                    facts.clear()
+                } else {
+                    const changed = new Set<string>()
+                    collectWrittenVarsInStmts([stmt], changed)
+                    for (const name of changed) forget(name)
+                    // A loop or try can exit before a later assignment.
+                    if (stmt.kind === 'loop' || stmt.kind === 'try_catch') exits.push(new Set(facts))
+                }
+            }
+            return facts
+        }
+        const end = block(sc.statements, new Set())
+        if (end != null) exits.push(end)
+        const shared = intersect(exits)
+        const required = [...shared].flatMap(key => {
+            const root = key.split('.')[0]
+            const index = sc.inputParams.indexOf(root)
+            return index >= 0 && !written.has(root) && isTrackableLocalVar(sc, root)
+                ? [{ index, suffix: key.slice(root.length) }]
+                : []
+        })
+        const summary = { outputs: sc.outputParams.map(name => name != null && shared.has(name)), required }
+        this.summaries.set(sc.scopeKey, summary)
+        return summary
+    }
+}

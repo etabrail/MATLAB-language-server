@@ -45,6 +45,16 @@ export class FieldCandidates {
         return this.entries.size
     }
 
+    /** Count distinct candidates before sampling, without exposing project paths or source text. */
+    breakdown (): Record<string, number> {
+        const counts: Record<string, number> = {}
+        for (const { origin, candidate } of this.entries.values()) {
+            const group = `${origin}/${candidate.category}/${candidate.kind}`
+            counts[group] = (counts[group] ?? 0) + 1
+        }
+        return counts
+    }
+
     get categories (): ReadonlySet<UsageDimension | 'all'> {
         const categories = new Set<UsageDimension | 'all'>()
         for (const { candidate } of this.entries.values()) categories.add(candidate.category)

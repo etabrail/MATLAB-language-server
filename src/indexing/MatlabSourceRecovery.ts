@@ -1368,6 +1368,7 @@ export type ScopeImportEvent =
         readonly position: Position
         readonly reason: string
         readonly specialForm?: 'conditional_import' | 'clear_import'
+        readonly expression?: string
         readonly isInherited?: boolean
         /**
          * When set, this ambiguity applies specifically to references starting with `alias`
@@ -2397,6 +2398,7 @@ export function parseScopeImports (
                 events.push({
                     kind: 'ambiguous',
                     specialForm: 'clear_import',
+                    expression: text.slice(sourceIndex.positionToOffset(ref.range.start), closeOffset),
                     position: ref.range.start,
                     reason: 'Dynamic functional clear(...) cannot be statically verified.'
                 })

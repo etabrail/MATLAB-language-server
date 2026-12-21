@@ -945,7 +945,7 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         assert.strictEqual(resKnobsBad.coverageCauses.some(cause => cause.affects.includes('existence_check')), true)
     })
 
-    it('keeps producers independent of downstream writes on iqScenarioModel while flagging forward dynamic writes, and separates independent jsondecode vs dependent externalIdentity', async () => {
+    it('resolves constant field writes on a copy and separates independent jsondecode from dependent externalIdentity', async () => {
         const src = [
             'function testDisjointAndDynamic()',
             'schema = jsondecode(fileread(\'schema.json\'));',
@@ -970,17 +970,890 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const u1 = ws.addFile('/repo/testDisjointAndDynamic.m', src)
         const u2 = ws.addFile('/repo/testDependentExternal.m', depSrc)
 
-        // The downstream dynamic write on the copy affects readers of model.name.
         const r1 = await ws.query(u1, findPos(src, 'name', 2))
         assert.strictEqual(r1.coverageCauses.some(cause => cause.affects.includes('producer')), false)
         assert.strictEqual(r1.producers.length, 1)
-        assert.strictEqual(r1.coverageCauses.some(cause => cause.affects.includes('reader')), true)
+        assert.deepStrictEqual(r1.coverageCauses, [])
+        const dynamic = src.replace('testDisjointAndDynamic()', 'testDisjointAndDynamic(fn)').replace("fn = 'name';", '')
+        const unknown = makeWorkspace()
+        const uri = unknown.addFile('/repo/testDisjointAndDynamic.m', dynamic)
+        const partial = await unknown.query(uri, findPos(dynamic, 'name', 2))
+        assert.ok(partial.coverageCauses.some(cause => cause.affects.includes('reader')))
         assert.strictEqual(r1.unresolvedCandidates.some(c => c.expression.includes('schema.name')), false)
 
         // Dependent external API `externalIdentity(cfg)` must NOT be treated as disjoint!
         const r2 = await ws.query(u2, findPos(depSrc, 'alpha', 1))
         assert.strictEqual(r2.coverageCauses.some(cause => cause.affects.includes('producer')), true)
         assert.ok(r2.unresolvedCandidates.some(c => c.kind === 'unresolved_call_edge'))
+    })
+
+    it('keeps numeric validation separate from an unresolved call that can inspect fields', async () => {
+        for (const callee of ['fix', 'isvector', 'externalValidator']) {
+            const src = [
+                'function result = validateInput(cfg)',
+                'value = cfg.limit;',
+                'result = ' + callee + '(value);',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/validateInput.m', src)
+            const result = await ws.queryShape(uri, findPos(src, 'cfg', 0))
+            assert.strictEqual(result.unresolvedCandidates.some(c => c.kind === 'unresolved_call_edge'), callee === 'externalValidator')
+        }
+    })
+
+    it('binds a converted local field key and drops it after a conditional overwrite', async () => {
+        for (const branch of ['', 'if change, key = userKey; end']) {
+            const src = [
+                'function y = lookup(change, userKey)',
+                "s = struct('rate', 4);",
+                "name = 'rate';",
+                'key = char(name);',
+                branch,
+                'y = s.(key);',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/lookup.m', src)
+            const r = await ws.query(uri, findPos(src, 'rate'))
+            assert.strictEqual(r.coverageCauses.some(c => c.affects.includes('reader')), branch !== '')
+            if (!branch) assert.deepStrictEqual(r.readers.map(reader => reader.expression), ['s.(key)'])
+        }
+    })
+
+    it('keeps a constant varargin field key only when the supplying calls bound its name', async () => {
+        for (const extra of ['', 'y = readKey(s, name);', 'y = readKey(s, args{:});']) {
+            const src = [
+                'function y = lookup(name, args)',
+                "s = struct('rate', 4);",
+                "y = readKey(s, 'rate');",
+                extra,
+                'end',
+                'function v = readKey(p, varargin)',
+                'key = char(varargin{1});',
+                'v = p.(key);',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/lookup.m', src)
+            const r = await ws.query(uri, findPos(src, 'rate'))
+            assert.strictEqual(r.coverageCauses.some(c => c.affects.includes('reader')), extra !== '', extra)
+            if (!extra) assert.deepStrictEqual(r.readers.map(reader => reader.expression), ['p.(key)'])
+        }
+    })
+
+    it('traces a consumer through a selected varargin input and varargout result', async () => {
+        const src = [
+            'function z = lookup()',
+            "x = struct('rate', 1);",
+            "y = struct('rate', 2);",
+            "[~, a] = choose('right', x, y);",
+            "[~, b] = choose('left', x, y);",
+            'z = a.rate + b.rate;',
+            'end',
+            'function varargout = choose(action, varargin)',
+            'switch action',
+            "case 'right'",
+            '    varargout = {varargin{1}, varargin{2}};',
+            'otherwise',
+            '    varargout = {varargin{2}, varargin{1}};',
+            'end',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/lookup.m', src)
+        for (const [i, expected] of [2, 1].entries()) {
+            const r = await ws.query(uri, findPos(src, 'rate', i + 2))
+            assert.deepStrictEqual(r.producers.map(site => site.range.start.line), [expected])
+        }
+    })
+
+    it('reports each finite fieldnames key at the reader without adding unrelated fields', async () => {
+        const source = [
+            'function y = describe()',
+            "s = struct('rate', 4, 'speed', 5);",
+            'names = fieldnames(s);',
+            'for i = 1:numel(names)',
+            '    y = s.(names{i});',
+            'end',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/describe.m', source)
+        const shape = await ws.queryShape(uri, Position.create(1, 0))
+        for (const key of ['rate', 'speed']) {
+            assert.deepStrictEqual(shape.fields[key].readers.map(s => s.expression), ['s.(names{i})'])
+            assert.deepStrictEqual(shape.fields[key].existenceChecks.map(s => s.expression), ['fieldnames(s)'])
+        }
+        assert.deepStrictEqual(shape.unresolvedCandidates, [])
+    })
+
+    it('binds a fieldnames loop to its own keys, including through a recursive name alias', async () => {
+        const source = [
+            'function y = serialize()',
+            "s = struct('child', struct('rate', 2));",
+            'y = encode(s);',
+            'end',
+            'function text = encode(value)',
+            "text = '';",
+            'if isstruct(value)',
+            '    keys = fieldnames(value);',
+            '    for i = 1:numel(keys)',
+            '        key = keys{i};',
+            '        text = encode(value.(key));',
+            '    end',
+            'end',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/serialize.m', source)
+        const r = await ws.queryShape(uri, Position.create(1, 0))
+        assert.deepStrictEqual(r.fields.child.readers.map(s => s.expression), ['value.(key)'])
+        assert.deepStrictEqual(r.fields.child.children?.rate.readers.map(s => s.expression), ['value.(key)'])
+        const other = makeWorkspace()
+        const changed = source.replace('keys = fieldnames(value)', 'keys = fieldnames(otherValue())')
+        const uri2 = other.addFile('/repo/serialize.m', changed)
+        const res = await other.queryShape(uri2, Position.create(1, 0))
+        assert.strictEqual(res.fields.child.readers.length, 0)
+        assert.ok(res.unresolvedCandidates.some(c => c.kind === 'dynamic_field_access'))
+    })
+
+    it('retains conditional recursive reads when one possible value has no known origin', async () => {
+        const src = [
+            'function s = serialize(flag)',
+            'if flag',
+            "    obj = struct('gain', 1);",
+            'else',
+            '    obj = fromOutside();',
+            'end',
+            's = struct();',
+            's.item = obj;',
+            'encode(s);',
+            'end',
+            'function encode(v)',
+            'if isstruct(v)',
+            '    names = fieldnames(v);',
+            '    for k = 1:numel(names)',
+            '        encode(v.(names{k}));',
+            '    end',
+            'end',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/serialize.m', src)
+        const shape = await ws.queryShape(uri, Position.create(7, 0))
+        const gain = shape.fields.item.children?.gain
+        assert.deepStrictEqual(gain?.readers.map(s => [s.expression, s.conditional]), [['v.(names{k})', true]])
+        assert.strictEqual(gain?.existenceChecks.length, 1)
+        assert.notStrictEqual(gain?.produced, 'always')
+        assert.ok(shape.coverageCauses.length > 0)
+    })
+
+    it('keeps projected constructor values separate across calls and across two outputs', async () => {
+        const src = [
+            'function [s, other] = build()',
+            'a.rate = 2;',
+            'b.rate = {1,2};',
+            '[s, ignored] = pack(a);',
+            '[other, alsoIgnored] = pack(b);',
+            'end',
+            'function [result, raw] = pack(input)',
+            "result = struct('rate', input.rate);",
+            'raw = input;',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/build.m', src)
+        const plain = await ws.queryShape(uri, findPos(src, 's, other'))
+        const cells = await ws.queryShape(uri, findPos(src, 'other'))
+        assert.strictEqual(plain.fields.rate.produced, 'always')
+        assert.deepStrictEqual(plain.coverageCauses, [])
+        assert.ok(cells.unresolvedCandidates.some(c => c.kind === 'non_scalar_indexing'))
+    })
+
+    it('recognizes guarded choices from an immutable list without resolving unknown selectors', async () => {
+        const src = [
+            'function s = run()',
+            "s = struct('red', 1, 'blue', 2);",
+            "names = {'red', 'blue'};",
+            'unknown = setdiff(fieldnames(s), names);',
+            'if ~isempty(unknown)',
+            "    error('unexpected');",
+            'end',
+            'for k = 1:numel(names)',
+            '    key = names{k};',
+            '    if isfield(s, key)',
+            '        disp(s.(key));',
+            '    end',
+            'end',
+            'end'
+        ].join('\n')
+        for (const sample of [src, src.replace("error('unexpected')", "disp('unexpected')"), src.replace('names{k}', 'externalKey()')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/run.m', sample)
+            const shape = await ws.queryShape(uri, Position.create(1, 0))
+            if (sample === src) {
+                assert.ok(shape.fields.blue.readers.some(o => o.expression === 's.(key)' && o.conditional))
+                assert.ok(shape.fields.red.existenceChecks.some(o => o.expression === 'fieldnames(s)'))
+            }
+            assert.strictEqual(shape.unresolvedCandidates.some(c =>
+                c.kind === 'dynamic_field_access' || c.kind === 'fieldnames_introspection'), sample !== src)
+        }
+    })
+
+    it('drops numeric input origins only on the normal exit of a throwing class guard', async () => {
+        const src = [
+            'function s = check()',
+            "s = struct('seeds', dataSource());",
+            'use(s.seeds);',
+            'end',
+            'function use(v)',
+            "if ~isa(v,'double') || isempty(v)",
+            "    error('bad');",
+            'end',
+            'y = v(:);',
+            'end'
+        ].join('\n')
+        for (const sample of [src, src.replace("error('bad')", "disp('bad')"), src.replace('||', '&&')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/check.m', sample)
+            const shape = await ws.queryShape(uri, Position.create(1, 0))
+            assert.strictEqual(shape.unresolvedCandidates.some(c => c.expression === 'v(:)'), sample !== src)
+        }
+    })
+
+    it('does not project a checked missing key into another caller of the consumer', async () => {
+        const src = [
+            'function s = sample()',
+            "s = struct('alpha',1);",
+            'inspect(s);',
+            'end',
+            'function inspect(s)',
+            "if isfield(s,'gain')",
+            '    x = s.gain;',
+            '    y = x(:);',
+            'end',
+            'end'
+        ].join('\n')
+        const numeric = src.replace("'alpha'", "'gain'")
+        const nested = numeric.replace("'gain',1", "'gain',struct('x',1)")
+        for (const sample of [src, numeric, nested]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/sample.m', sample)
+            const shape = await ws.queryShape(uri, Position.create(1, 0))
+            assert.strictEqual(shape.fields.gain.readers.length, 1)
+            assert.strictEqual(shape.fields.gain.hasExistenceCheck, true)
+            assert.strictEqual(shape.unresolvedCandidates.some(c => c.expression === 'x(:)'), sample === nested)
+        }
+    })
+
+    it('excludes only the keys removed by setdiff before checking extra fields', async () => {
+        const src = [
+            'function cfg = make()',
+            "cfg = struct('rate',1,'other',2);",
+            "allowed = {'rate'};",
+            'extra = setdiff(fieldnames(cfg), allowed);',
+            'if ~isempty(extra)',
+            '    for k = 1:numel(extra)',
+            '        if ~isempty(cfg.(extra{k})), error("unknown"); end',
+            '    end',
+            'end', 'end'
+        ].join('\n')
+        for (const sample of [src, src.replace('end\n    end', "end\n        extra = fieldnames(cfg);\n    end")]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/make.m', sample)
+            const rate = await ws.query(uri, findPos(sample, 'rate', 0))
+            if (sample === src) assert.ok(rate.existenceChecks.some(e => e.expression === 'fieldnames(cfg)'))
+            assert.strictEqual(rate.unresolvedCandidates.some(c => c.expression === 'cfg.(extra{k})'), sample !== src)
+            const other = await ws.query(uri, findPos(sample, 'other', 0))
+            assert.ok(other.unresolvedCandidates.some(c => c.expression === 'cfg.(extra{k})'))
+        }
+    })
+
+    it('keeps field reads when arithmetic on scientific literals produces primitive values', async () => {
+        const src = [
+            'function result = measure()',
+            "cfg = struct('gain', 2);",
+            "result = struct('seconds', cfg.gain * 135e-9);",
+            'v = result.seconds(:);', 'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/measure.m', src)
+        const gain = await ws.query(uri, findPos(src, 'gain', 0))
+        assert.deepStrictEqual(gain.readers.map(o => o.expression), ['cfg.gain'])
+        const result = await ws.queryShape(uri, Position.create(0, 10))
+        assert.strictEqual(result.fields.seconds.produced, 'always')
+        assert.deepStrictEqual(result.unresolvedCandidates, [])
+    })
+
+    it('binds the callback to its source column only for a scalar row loop', async () => {
+        const src = [
+            'function first = bench()',
+            "first = struct('rate',1);",
+            "other = struct('rate',2);",
+            'rows = {other,first};',
+            'runRows(rows, @(row) use(row{2}));',
+            'end',
+            'function runRows(specs,invoke)',
+            'n = size(specs,1);',
+            'for k = 1:n',
+            '    r = specs(k,:);',
+            '    invoke(r);',
+            'end',
+            'end',
+            'function use(item)',
+            'v = item.rate;',
+            'end'
+        ].join('\n')
+        for (const sample of [src, src.replace('row{2}', 'row{1}'), src.replace('1:n', '{1:n}')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/bench.m', sample)
+            const shape = await ws.queryShape(uri, Position.create(1, 0))
+            assert.strictEqual(shape.fields.rate.readers.some(o => o.expression === 'item.rate'), sample === src)
+            const uses = await ws.query(uri, findPos(sample, 'rate', 0))
+            assert.strictEqual(uses.unresolvedCandidates.some(c => c.expression === 'specs(k,:)'), sample.includes('{1:n}'))
+        }
+        const escaped = src.replace('invoke(r);', 'invoke(r); sendElsewhere(r);')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/bench.m', escaped)
+        const uses = await ws.query(uri, findPos(escaped, 'rate', 0))
+        assert.ok(uses.unresolvedCandidates.some(c => c.expression === 'specs(k,:)'))
+    })
+
+    it('tracks the inputs of a captured package call and preserves unknown workspace effects', async () => {
+        const src = [
+            'function s = sample()',
+            "s = struct('rate', 1);",
+            "text = evalc('p.check(s, -3, true, RandStream(''mt19937ar'', ''Seed'', 4));');",
+            'end'
+        ].join('\n')
+        for (const sample of [src, src.replace('p.check', 'p.missing'), src.replace('p.check', 's = p.check')]) {
+            const ws = makeWorkspace({ pathMap: { 'p.check': '/repo/+p/check.m' } })
+            ws.addFile('/repo/+p/check.m', 'function check(cfg,a,b,r)\ny = cfg.rate;\nend', 'p')
+            const uri = ws.addFile('/repo/sample.m', sample)
+            const shape = await ws.queryShape(uri, Position.create(1, 0))
+            if (sample === src) assert.ok(shape.fields.rate.readers.some(o => o.expression === 'cfg.rate'))
+            assert.strictEqual(shape.unresolvedCandidates.some(c => c.kind === 'eval_or_assignin_taint'), sample !== src)
+        }
+    })
+
+    it('follows unconditional validator delegation before indexing a numeric input', async () => {
+        const src = [
+            'function y = sample(flag)',
+            "s = struct('ratio', dataSource());",
+            'z = s.ratio;',
+            'checkRange(z);',
+            'y = use(z);',
+            'end',
+            'function y = use(x)',
+            'y = double(x(1));',
+            'end',
+            'function checkRange(a)',
+            'checkValue(a);',
+            'end',
+            'function checkValue(b)',
+            'if ~isnumeric(b) || ~isreal(b)',
+            "    error('Numeric input required');",
+            'end',
+            'end'
+        ].join('\n')
+        for (const sample of [src, src.replace('checkRange(z);', 'if flag, checkRange(z); end'),
+            src.replace('checkValue(a);', 'checkValue(1);')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/sample.m', sample)
+            const shape = await ws.queryShape(uri, Position.create(1, 0))
+            assert.strictEqual(shape.unresolvedCandidates.some(c => c.expression === 'x(1)'), sample !== src)
+        }
+    })
+
+    it('proves numeric array operands through helpers only on every successful return', async () => {
+        const src = [
+            'function s = sample(x, flag)',
+            '[p, q] = powerRows(x, flag);',
+            'apply(x, flag);',
+            'r = x.gain^2;',
+            "s = struct('energy', p, 'power', q, 'delay', x.delay, 'gain', x.gain, 'ref', r);",
+            'end',
+            'function [a, b] = powerRows(x, flag)',
+            'a = zeros(3,1);',
+            'if flag',
+            '    a(1) = mean(x.samples);',
+            '    b = sum(a) / numel(a);',
+            '    return',
+            'end',
+            'b = mean(a);',
+            'end',
+            'function apply(z, flag)',
+            'if flag',
+            '    d = double(z.delay);',
+            '    return',
+            'end',
+            'd = single(z.delay);',
+            'end'
+        ].join('\n')
+        for (const sample of [src, src.replace('b = mean(a);', 'b = {1, 2};'),
+            src.replace('d = double(z.delay);', 'd = 1;'), src.replace('r = x.gain^2;', 'r = x.gain^2;\nx = other();')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/sample.m', sample)
+            const shape = await ws.queryShape(uri, findPos(sample, 's = struct', 0))
+            assert.strictEqual(shape.unresolvedCandidates.some(c => c.kind === 'non_scalar_indexing'), sample !== src)
+        }
+    })
+
+    it('binds recursive parity reads only after a field-set mismatch returns', async () => {
+        const source = [
+            'function s = example(ref)',
+            "s = struct('inner', struct('gain', 1));",
+            'compare([], s, ref);',
+            'end',
+            'function compare(testCase, actual, expected)',
+            'if isstruct(expected)',
+            '    af = fieldnames(actual);',
+            '    ef = fieldnames(expected);',
+            '    if ~isequal(sort(af),sort(ef))',
+            '        return',
+            '    end',
+            '    for i = 1:numel(ef)',
+            '        k = ef{i};',
+            '        compare(testCase, actual.(k), expected.(k));',
+            '    end',
+            'elseif isstring(expected)',
+            '    present = ~ismissing(expected);',
+            '    testCase.verifyEqual(actual(present), expected(present));',
+            'end',
+            'end'
+        ].join('\n')
+        for (const src of [source, source.replace('return', 'disp(1);'), source.replace('for i =', 'af = other();\n    for i ='),
+            source.replace('for i =', 'actual = other();\n    for i =')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/example.m', src)
+            const tree = await ws.queryShape(uri, Position.create(1, 0))
+            const gain = tree.fields.inner.children.gain
+            if (src === source) {
+                assert.deepStrictEqual(gain.readers.map(s => [s.expression, s.conditional]), [['actual.(k)', true]])
+                assert.deepStrictEqual(gain.existenceChecks.map(s => s.expression), ['fieldnames(actual)'])
+                assert.deepStrictEqual(tree.unresolvedCandidates, [])
+                const shallow = await ws.queryShape(uri, Position.create(1, 0), 1)
+                assert.ok(shallow.truncatedByDepth)
+                assert.ok(shallow.fields.inner.truncatedByDepth)
+                assert.deepStrictEqual(shallow.fields.inner.children, {})
+                assert.deepStrictEqual(shallow.unresolvedCandidates, [])
+            } else {
+                assert.strictEqual(gain.readers.length, 0)
+            }
+        }
+    })
+
+    const typedStore = [
+        'function varargout = store(action, varargin)',
+        'persistent dict',
+        'if isempty(dict), dict = struct(); end',
+        'switch action',
+        "case 'put'",
+        '    ns = char(varargin{1});',
+        '    key = varargin{2};',
+        '    data = varargin{3};',
+        '    if ~isfield(dict, ns), dict.(ns) = fresh(); end',
+        '    bucket = dict.(ns);',
+        '    at = locate(bucket.names, key);',
+        '    if at > 0',
+        '        bucket.items{at} = data;',
+        '    else',
+        '        bucket.names{end+1} = key;',
+        '        bucket.items{end+1} = data;',
+        '    end',
+        '    dict.(ns) = bucket;',
+        "case 'get'",
+        '    ns = char(varargin{1});',
+        '    key = varargin{2};',
+        '    bucket = dict.(ns);',
+        '    at = locate(bucket.names, key);',
+        '    if at > 0',
+        '        data = bucket.items{at};',
+        '        varargout = {true, data};',
+        '    else',
+        '        varargout = {false, []};',
+        '    end',
+        'end',
+        'end',
+        'function b = fresh()',
+        "b = struct('names', {{}}, 'items', {{}});",
+        'end',
+        'function ix = locate(keys, query)',
+        'ix = 0;',
+        'for i = numel(keys):-1:1',
+        '    if same(keys{i}, query)',
+        '        ix = i;',
+        '        return',
+        '    end',
+        'end',
+        'end',
+        'function ok = same(left, right)',
+        'count = numel(left);',
+        'if count ~= numel(right)',
+        '    ok = false;',
+        '    return',
+        'end',
+        'for j = 1:count',
+        '    a = left{j};',
+        '    b = right{j};',
+        '    if ~strcmp(class(a),class(b)) || ~isequal(size(a),size(b)) || ...',
+        '            isreal(a) ~= isreal(b) || ~isequaln(a,b)',
+        '        ok = false;',
+        '        return',
+        '    end',
+        'end',
+        'ok = true;',
+        'end'
+    ].join('\n')
+
+    it('narrows a guarded memoized result only for the matching publication and paired cells', async () => {
+        const src = [
+            'function s = sample(k)',
+            's = struct();',
+            's.waveform = build(k);',
+            'end',
+            'function result = build(k)',
+            'key = {k};',
+            "[hit, cached] = store('get', 'wave', key);",
+            'if hit',
+            '    result = cached;',
+            '    return',
+            'end',
+            "result = struct('rate', 1);",
+            "store('put', 'wave', key, result);",
+            'end',
+            typedStore
+        ].join('\n')
+        const check = async (program: string, complete: boolean): Promise<void> => {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/sample.m', program)
+            const shape = await ws.queryShape(uri, Position.create(2, 0))
+            const wf = shape.fields.waveform
+            assert.strictEqual(wf.status, complete ? 'complete' : 'partial')
+            if (complete) {
+                assert.strictEqual(wf.children.rate.produced, 'always')
+                assert.deepStrictEqual(wf.children.rate.producers.map(p => p.range.start.line), [11])
+                const guarded = await ws.queryShape(uri, findPos(program, 'cached', 1))
+                assert.strictEqual(guarded.fields.rate.produced, 'always')
+                assert.deepStrictEqual(guarded.fields.rate.producers.map(p => p.range.start.line), [11])
+                const raw = await ws.queryShape(uri, findPos(program, 'cached', 0))
+                assert.ok(raw.coverageCauses.some(c => c.affects.includes('produced')))
+            }
+        }
+        await check(src, true)
+        const recursive = src.replace(/    a = left\{j\};[\s\S]*?    end\nend\nok = true;/, [
+            '    if ~equivalent(left{j}, right{j})',
+            '        ok = false; return',
+            '    end',
+            'end',
+            'ok = true;'
+        ].join('\n')) + [
+            '', 'function tf = equivalent(x,y)',
+            'if ~strcmp(class(x),class(y)) || ~isequal(size(x),size(y)) || isreal(x) ~= isreal(y) || issparse(x) ~= issparse(y)',
+            '    tf = false; return',
+            'end',
+            'if iscell(x)',
+            '    for k = 1:numel(x)',
+            '        if ~equivalent(x{k}, y{k}), tf = false; return; end',
+            '    end',
+            '    tf = true;',
+            'elseif isstruct(x)',
+            '    a = fieldnames(x); b = fieldnames(y);',
+            '    if ~isequal(a,b), tf = false; return; end',
+            '    for i = 1:numel(x)',
+            '        for k = 1:numel(a)',
+            '            f = a{k};',
+            '            if ~equivalent(x(i).(f), y(i).(f)), tf = false; return; end',
+            '        end',
+            '    end',
+            '    tf = true;',
+            'else',
+            '    tf = isequaln(x,y);',
+            'end', 'end'
+        ].join('\n')
+        await check(recursive, true)
+        await check(recursive.replace('y(i).(f)', 'y(1).(f)'), false)
+        await check(recursive.replace('issparse(x) ~= issparse(y)', 'false'), false)
+        const promoted = src.replace('bucket.items{at} = data;', 'bucket.items{at} = data;\n        bucket = move(bucket, at);') + [
+            '', 'function b = move(b,i)', 'if i > 1', 'order = [2, 1];',
+            'b.names = b.names(order);', 'b.items = b.items(order);', 'end', 'end'
+        ].join('\n')
+        await check(promoted, true)
+        await check(promoted.replace('b.items(order)', 'b.items(i)'), false)
+        const evict = src.replace('    dict.(ns) = bucket;', [
+            '    if numel(bucket.names) > 3', '        bucket.names(1) = [];',
+            '        bucket.items(1) = [];', '    end', '    dict.(ns) = bucket;'
+        ].join('\n'))
+        await check(evict, true)
+        await check(evict.replace('bucket.items(1) = [];', ''), false)
+        await check(src.replace('{false, []}', '{true, []}'), false)
+        await check(src.replace('if hit', 'if ~hit'), false)
+        await check(src.replace("store('put'", "key = {k+1};\nstore('put'"), false)
+        await check(src.replace("store('put'", "store('put', 'wave', key, other());\nstore('put'"), false)
+        await check(src.replace('bucket.items{end+1} = data;', 'bucket.items{end+1} = other();'), false)
+    })
+
+    it('joins a private singleton store only across the same instance, payload slot and namespace', async () => {
+        const caller = [
+            'function s = example(k)',
+            's = struct();',
+            's.wave = build(k);',
+            'end',
+            'function result = build(k)',
+            'key = {k};',
+            "[hit, cached] = Bank.get('wave', key);",
+            'if hit',
+            '    result = cached;',
+            '    return',
+            'end',
+            "result = struct('rate', 1);",
+            "Bank.put('wave', key, result);",
+            'end'
+        ].join('\n')
+        const storage = [
+            'classdef Bank < handle', 'properties (Access = private)', 'items struct = struct()', 'end',
+            'methods (Static)',
+            'function [hit, value] = get(name, key)',
+            'obj = Bank.instance();', 'ns = char(name);',
+            'if ~isfield(obj.items, ns)', '    obj.items.(ns) = fresh();', 'end',
+            'bucket = obj.items.(ns);', 'pos = locate(bucket.names, key);',
+            'if pos > 0', '    value = bucket.items{pos};', '    hit = true;', '    return', 'end',
+            'obj.items.(ns) = bucket;', 'hit = false;', 'value = [];', 'end',
+            'function put(name, key, data)',
+            'obj = Bank.instance();', 'ns = char(name);',
+            'if ~isfield(obj.items, ns)', '    obj.items.(ns) = fresh();', 'end',
+            'bucket = obj.items.(ns);', 'pos = locate(bucket.names, key);',
+            'if pos > 0', '    bucket.items{pos} = data;', 'else',
+            '    bucket.names{end+1} = key;', '    bucket.items{end+1} = data;', 'end',
+            'obj.items.(ns) = bucket;', 'end', 'end',
+            'methods (Static, Access = private)',
+            'function obj = instance()', 'persistent saved',
+            'if isempty(saved)', '    saved = Bank();', 'end', 'obj = saved;', 'end',
+            'end', 'end', typedStore.slice(typedStore.indexOf('function b = fresh()'))
+        ].join('\n')
+        const check = async (src: string, program: string, expected: boolean): Promise<void> => {
+            const bank = '/repo/Bank.m'
+            const ws = makeWorkspace({ pathMap: { 'Bank.instance': bank, 'Bank.put': bank, 'Bank.get': bank, Bank: bank } })
+            const ci = buildFunctionCodeInfo(src)
+            const methods = ci.globalScope.functionScopes.splice(0, 3)
+            const end = methods[2].range[2]
+            for (const method of methods) {
+                method.isStaticMethod = true
+                method.isPublic = method !== methods[2]
+                const last = method.range[2] - (method === methods[0] ? 0 : 2)
+                method.range = [method.range[0], 0, last, 3]
+            }
+            ci.hasClassInfo = true
+            ci.globalScope.classScope = {
+                declarationNameId: { name: 'Bank', range: [0, 9, 0, 13] }, range: [0, 0, end, 3], isPublic: true,
+                baseClasses: [{ name: 'handle', range: [0, 16, 0, 22] }],
+                properties: [{ name: 'items', range: [2, 0, 2, 5], isPublic: false }], enumerations: [],
+                propertiesBlocks: [], enumerationsBlocks: [], methodsBlocks: [], eventsBlocks: [], nestedScopes: methods
+            }
+            ws.addFile(bank, src, '', ci)
+            const uri = ws.addFile('/repo/example.m', program)
+            const shape = await ws.queryShape(uri, Position.create(2, 0))
+            assert.strictEqual(shape.fields.wave.status, expected ? 'complete' : 'partial')
+            if (expected) {
+                const guarded = await ws.queryShape(uri, findPos(program, 'cached', 1))
+                assert.strictEqual(guarded.fields.rate.produced, 'always')
+                assert.deepStrictEqual(guarded.fields.rate.producers.map(p => p.range.start.line), [11])
+                const raw = await ws.queryShape(uri, findPos(program, 'cached', 0))
+                assert.deepStrictEqual(raw.fields.rate.producers.map(p => p.range.start.line), [11])
+                assert.ok(raw.coverageCauses.some(c => c.affects.includes('produced')))
+                assert.strictEqual(shape.fields.wave.children.rate.produced, 'always')
+            }
+        }
+        await check(storage, caller, true)
+        await check(storage.replace('persistent saved', ''), caller, false)
+        await check(storage.replace('items struct = struct()', 'items struct = preload()'), caller, false)
+        await check(storage.replace('{pos};', '{1};'), caller, false)
+        await check(storage.replace('bucket.items{end+1} = data', 'bucket.items{end+1} = key'), caller, false)
+        await check(storage, caller.replace("put('wave'", "put('other'"), false)
+        await check(storage, caller.replace("Bank.put('wave'", "Bank.put('wave', key, other());\nBank.put('wave'"), false)
+    })
+
+    it('partitions persistent lookups by the exact tuple and keeps possible matches for unknown components', async () => {
+        const src = [
+            'function y = sample(k)',
+            'number = 1;',
+            'saved = {number, 5};',
+            'number = 2;',
+            "[~, row] = store('get', 'test', saved);",
+            "store('put', 'test', {uint8(1), 5}, struct('rate', 1));",
+            "store('put', 'test', {1, 5}, struct('rate', 2));",
+            "store('put', 'test', {1}, struct('rate', 3));",
+            "store('put', 'test', {k, 5}, struct('rate', 4));",
+            "store('put', 'test', {number, 5}, struct('rate', 5));",
+            "store('put', 'test', {1, 5.01}, struct('rate', 6));",
+            "store('put', 'test', {[1, 2], 5}, struct('rate', 7));",
+            "store('put', 'test', {[1; 2], 5}, struct('rate', 8));",
+            "store('put', 'test', {1i, 5}, struct('rate', 9));",
+            'y = row.rate;',
+            'end',
+            typedStore
+        ].join('\n')
+        const check = async (sample: string, expected: number[]): Promise<void> => {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/sample.m', sample)
+            const usage = await ws.query(uri, findPos(sample, 'rate', 9))
+            assert.deepStrictEqual(usage.producers.map(p => p.range.start.line).sort((a, b) => a - b), expected)
+            assert.ok(usage.coverageCauses.some(c => c.affects.includes('producer')))
+        }
+        await check(src, [6, 8])
+        await check(src.replace('saved);', '{uint8(1), 5});'), [5, 8])
+        await check(src.replace('saved);', '{[1; 2], 5});'), [8, 12])
+        await check(src.replace('saved);', '{complex(0, 1), 5});'), [8, 13])
+        await check(src.replace('saved);', '{1; 5});'), [6, 8])
+        await check(src.replace('saved);', '{1, 5.01});'), [10])
+        await check(src.replace('{number, 5};', '{1, NaN};').replace('1, 5.01', '1, NaN'), [10])
+        await check(src.replace('number = 2;', 'saved{1} = k;'), [5, 6, 7, 8, 9, 10, 11, 12, 13])
+        await check(src.replace('saved);', '{k, 5});'), [5, 6, 8, 9, 11, 12, 13])
+        await check(src.replace('~strcmp(class(a),class(b)) || ', ''), [5, 6, 7, 8, 9, 10, 11, 12, 13])
+    })
+
+    it('links a persistent cell lookup to possible payloads in the same namespace only', async () => {
+        const src = [
+            'function y = useStore()',
+            "a = struct('rate', 1);",
+            "b = struct('rate', 2);",
+            "store('put', 'alpha', a);",
+            "store('put', 'beta', b);",
+            "[~, row] = store('get', 'alpha');",
+            'y = row.rate;',
+            'end',
+            'function varargout = store(action, varargin)',
+            'persistent dict',
+            'if isempty(dict), dict = struct(); end',
+            'switch action',
+            "case 'put'",
+            '    name = char(varargin{1});',
+            '    payload = varargin{2};',
+            '    if ~isfield(dict, name), dict.(name) = struct(); end',
+            '    bucket = dict.(name);',
+            '    bucket.items{1} = payload;',
+            '    dict.(name) = bucket;',
+            "case 'get'",
+            '    name = char(varargin{1});',
+            '    bucket = dict.(name);',
+            '    data = bucket.items{1};',
+            '    varargout = {true, data};',
+            'end',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/useStore.m', src)
+        const r = await ws.query(uri, findPos(src, 'rate', 2))
+        assert.deepStrictEqual(r.producers.map(site => site.range.start.line), [1])
+        assert.ok(r.coverageCauses.some(c => c.affects.includes('producer')))
+        const shape = await ws.queryShape(uri, Position.create(1, 0))
+        assert.deepStrictEqual(shape.fields.rate.readers.map(s => s.expression), ['row.rate'])
+        const replaced = src.replace('bucket.items{1} = payload;', "payload = struct('rate', 3);\n    bucket.items{1} = payload;")
+        const other = makeWorkspace()
+        const otherUri = other.addFile('/repo/useStore.m', replaced)
+        const disconnected = await other.queryShape(otherUri, Position.create(1, 0))
+        assert.strictEqual(disconnected.fields.rate.readers.length, 0)
+    })
+
+    it('separates array receiver origins from unknown fields and dimension inputs', async () => {
+        for (const source of ["struct('rate', externalValue())", 'externalValue()']) {
+            const src = [
+                'function [s, y] = arrays(n)',
+                "s = struct('rate', 4);",
+                'externalSink(s);',
+                'seed = ' + source + ';',
+                'rows = repmat(seed, n, 1);',
+                'rows(1) = seed;',
+                'view = reshape(rows, 1, n);',
+                'y = consume(view(1));',
+                'end',
+                'function y = consume(row)',
+                'y = row.rate;',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/arrays.m', src)
+            const result = await ws.queryShape(uri, Position.create(1, 0))
+            assert.strictEqual(result.unresolvedCandidates.some(c => c.expression === 'row.rate'), source === 'externalValue()', source)
+            assert.strictEqual(result.fields.rate.readers.length, 0)
+        }
+    })
+
+    it('resolves linear and row-column cell selectors in MATLAB order', async () => {
+        for (const selector of ['2', '2, 1']) {
+            const src = [
+                'function y = selectEntry()',
+                'a.k = 1; b.k = 2; c.k = 3; d.k = 4;',
+                'values = {a, b; c, d};',
+                'item = values{' + selector + '};',
+                'y = item.k;', 'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/selectEntry.m', src)
+            const r = await ws.query(uri, findPos(src, 'k', 4))
+            assert.deepStrictEqual(r.coverageCauses, [])
+            assert.deepStrictEqual(r.producers.map(p => p.expression), ['c.k = 3'])
+        }
+    })
+
+    it('follows a fresh copy across sibling field writes inside an open loop', async () => {
+        const src = [
+            'function testCopy(types)', 'base.channel.cfo = 1;',
+            'for k = types', '    cfg = base;', '    cfg.jammer = k;',
+            '    y = cfg.channel.cfo;', 'end', 'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/testCopy.m', src)
+        const r = await ws.query(uri, findPos(src, 'cfo', 1))
+        assert.deepStrictEqual(r.producers.map(p => p.expression), ['base.channel.cfo = 1'])
+        assert.ok(!r.unresolvedCandidates.some(c => c.kind === 'loop_carried_taint'))
+    })
+
+    it('preserves the numeric origin of an initial value and a validated loop counter', async () => {
+        const source = [
+            'function result = search(L)',
+            'validateLength(L);',
+            'offset = 5; best = offset;',
+            'for i = offset + (-L:L)',
+            '    if i > 2, best = i; end',
+            'end',
+            'result = struct();',
+            'result.delay = best;',
+            'end',
+            'function validateLength(x, minValue)',
+            'if nargin < 2, minValue = 1; end',
+            'if ~isnumeric(x) || x < minValue',
+            "    if minValue > 0, error('invalid value'); else, error('invalid minimum'); end",
+            'end',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/search.m', source)
+        const r = await ws.queryShape(uri, Position.create(0, 9))
+        assert.strictEqual(r.fields.delay.produced, 'always')
+        assert.deepStrictEqual(r.unresolvedCandidates, [])
+    })
+
+    it('separates branch-local resets from feedback through an earlier iteration', async () => {
+        for (const carry of [false, true]) {
+            const src = [
+                'function output = runCases(n, active)',
+                "s = struct('rate', 0);",
+                'for k = 1:n',
+                '    if active(k)',
+                '        inspect(k);',
+                carry ? "        s = struct('rate', s);" : "        s = struct('rate', k);",
+                '        output = s.rate;',
+                '    end',
+                'end',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/runCases.m', src)
+            const r = await ws.query(uri, findPos(src, 'rate', 2))
+            assert.strictEqual(r.unresolvedCandidates.some(c => c.kind === 'loop_carried_taint' && c.expression === 's'), carry)
+        }
     })
 
     it('handles badCfgs aggregate escape, rmfield kill + pre-kill cursor, orderfields, conditional writes, and per-call-site isolation', async () => {
@@ -1025,8 +1898,15 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const ws1 = makeWorkspace()
         const u1 = ws1.addFile('/repo/testBadCfgs.m', src)
         const rBad = await ws1.query(u1, findPos(src, 'cfo', 2))
-        assert.strictEqual(rBad.coverageCauses.some(cause => cause.affects.includes('producer')), true)
-        assert.ok(rBad.unresolvedCandidates.some(c => c.kind === 'non_scalar_indexing'))
+        assert.deepStrictEqual(rBad.coverageCauses, [])
+        assert.deepStrictEqual(rBad.producers.map(p => p.expression), ['c.channel.cfo = -0.01'])
+        assert.deepStrictEqual(rBad.readers.map(p => p.expression), ['cfg.channel.cfo'])
+
+        const uncertain = src.replace('badCfgs{1}', 'badCfgs{idx}').replace('testBadCfgs()', 'testBadCfgs(idx)')
+        const wsUnknown = makeWorkspace()
+        const uUnknown = wsUnknown.addFile('/repo/testBadCfgs.m', uncertain)
+        const unresolved = await wsUnknown.query(uUnknown, findPos(uncertain, 'cfo', 2))
+        assert.ok(unresolved.unresolvedCandidates.some(c => c.kind === 'non_scalar_indexing'))
 
         const ws2 = makeWorkspace()
         const u2 = ws2.addFile('/repo/testRmAndOrder.m', rmAndOrderSrc)
@@ -2258,7 +3138,8 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const wsAgg = makeWorkspace()
         const aggUri = wsAgg.addFile('/repo/aggCyc.m', aggCycSrc)
         const aggRes = await wsAgg.queryShape(aggUri, findPos(aggCycSrc, 'b', 0))
-        assert.strictEqual(aggRes.coverageCauses.some(cause => cause.affects.includes('produced')), true)
+        assert.deepStrictEqual(aggRes.coverageCauses, [])
+        assert.strictEqual(aggRes.fields.foo.produced, 'always')
         assert.strictEqual(aggRes.fields.foo.consumed, 'required')
 
         // H2b: mutated persistent arg-dependent growing-prefix merge cycle does not stack-overflow
@@ -5043,11 +5924,10 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
         {
             id: 'keys-overwrite',
             source: 'function v = consumer(flag)\ns = struct(\'x\',1,\'y\',2);\nv = 0;\nfor k = ["x","y"]\nk = "x";\nv = s.(k);\nend\ndisp(k);\nend',
-            readers: [],
-            xConsumed: 'never',
+            readers: [[5, 7, 0]],
+            xConsumed: 'required',
             yConsumed: 'never',
-            yReaders: [],
-            unresolved: 1
+            yReaders: []
         },
         {
             id: 'keys-alias',

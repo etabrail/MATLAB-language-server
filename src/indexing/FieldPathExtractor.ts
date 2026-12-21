@@ -81,6 +81,7 @@ export interface StructLiteralShapeResult {
 
 export interface FieldCallExpr {
     readonly kind: 'call'
+    readonly capturedCall?: FieldCallExpr
     readonly calleeName: string
     readonly calleeComponents: readonly NamedRange[]
     readonly args: readonly FieldExpr[]
@@ -96,6 +97,7 @@ export type FieldExpr =
         readonly stringValue?: string
         readonly logicalValue?: boolean
         readonly numericValue?: number
+        readonly numericText?: string
         readonly quoteStyle?: 'single' | 'double'
         readonly innerRange?: Range
         readonly range: Range
@@ -245,6 +247,7 @@ export type FieldExpr =
         readonly kind: 'composite'
         readonly subExprs: readonly FieldExpr[]
         readonly isProvenNonCellScalar: boolean
+        readonly arithmetic?: readonly string[]
         readonly integerRange?: { readonly start: number, readonly step: number, readonly end: number }
         readonly matrixShape?: { readonly rows: number, readonly columns: number }
         readonly range: Range
@@ -479,11 +482,17 @@ const PROVEN_NON_CELL_BUILTINS = new Set([
     'numel', 'length', 'size', 'isempty', 'isscalar', 'isstruct', 'isstring', 'ischar',
     'isnumeric', 'isfinite', 'isnan', 'isreal', 'islogical', 'ismissing', 'ismember',
     'isequal', 'sum', 'mean', 'abs', 'real', 'imag', 'max', 'min', 'log10', 'sqrt', 'rand',
-    'randn', 'floor', 'ceil', 'round', 'mod', 'rem', 'sprintf', 'strcmp', 'strcmpi'
+    'randn', 'floor', 'ceil', 'round', 'mod', 'rem', 'sprintf', 'strcmp', 'strcmpi',
+    'sin', 'cos', 'atan2', 'hypot', 'sort'
 ])
 
 const IDENT_START_RE = /[A-Za-z]/
 const NUMBER_LITERAL_RE = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eEdD][+-]?\d+)?[iIjJ]?$/
+const NUMBER_TOKEN = /(?:\d+(?:\.(?![*/\\^'])\d*)?|\.\d+)(?:[eEdD][+-]?\d+)?[iIjJ]?/y
+const ARITHMETIC_OPERATORS = new Map([
+    ['+', 'plus'], ['-', 'minus'], ['*', 'mtimes'], ['/', 'mrdivide'], ['^', 'mpower'],
+    ['.*', 'times'], ['./', 'rdivide'], ['.^', 'power']
+])
 const SMALL_UNSIGNED_DECIMAL_RE = /^\d{1,6}$/
 
 const MATLAB_KEYWORDS = new Set([
@@ -1797,6 +1806,7 @@ function parsePostfixChainFromAtom (
                             })()
                     const ordinaryCall: FieldCallExpr = {
                         kind: 'call',
+                        capturedCall: calleeName === 'evalc' ? capturedCall(argExprs, ctx, depth) : undefined,
                         calleeName,
                         calleeComponents,
                         args: argExprs,
@@ -1859,6 +1869,37 @@ function parsePostfixChainFromAtom (
     return { expr: current, endOffset: cur }
 }
 
+/** Parse a single statement in a captured console transcript. Reject writes,
+ * multiple statements and expressions with unmodeled effects. The literal
+ * stays the source location even when MATLAB unescapes doubled quotes. */
+function capturedCall (args: readonly FieldExpr[], ctx: ParseContext, depth: number): FieldCallExpr | undefined {
+    const literal = args[0]
+    if (args.length !== 1 || literal?.kind !== 'literal' || literal.stringValue == null ||
+        !isUnshadowedBuiltin('evalc', ctx)) return
+    const text = literal.stringValue.trim().replace(/;$/, '').trim()
+    if (!/^[a-zA-Z]\w*(?:\.[a-zA-Z]\w*)+\s*\([^;\r\n=%]*\)$/.test(text)) return
+    const nested = { ...ctx, text, sourceIndex: new SourceIndex(text), syntaxIssues: [], nonStructDeclRanges: [] }
+    const parsed = parseExpression(0, text.length, nested, depth + 1)
+    if (parsed.kind !== 'call' || nested.syntaxIssues.length > 0 || parsed.rawText !== text) return
+    const range = literal.range
+    const located = (call: FieldCallExpr, inputs: FieldExpr[]): FieldCallExpr => ({
+        ...call, range, args: inputs, calleeComponents: call.calleeComponents.map(c => ({ name: c.name, range }))
+    })
+    const inputs: FieldExpr[] = []
+    for (const arg of parsed.args) {
+        if (arg.kind === 'var' && ctx.localVarNames.has(arg.name)) inputs.push({ ...arg, range })
+        else if (arg.kind === 'var' && ['true', 'false'].includes(arg.name) && isUnshadowedBuiltin(arg.name, ctx)) {
+            inputs.push({ kind: 'literal', scalarType: 'numeric_or_logical', logicalValue: arg.name === 'true', range })
+        } else if (arg.kind === 'composite' && /^[-+]\d+(?:\.\d+)?$/.test(arg.rawText)) {
+            inputs.push({ kind: 'literal', scalarType: 'numeric_or_logical', numericValue: Number(arg.rawText), range })
+        } else if (arg.kind === 'literal') inputs.push({ ...arg, range, innerRange: undefined })
+        else if (arg.kind === 'call' && arg.calleeName === 'RandStream' && arg.args.every(a => a.kind === 'literal')) {
+            inputs.push(located(arg, arg.args.map(a => ({ ...a, range, innerRange: undefined }))))
+        } else return
+    }
+    return located(parsed, inputs)
+}
+
 function parseExpression (
     rawStart: number,
     rawEnd: number,
@@ -1907,6 +1948,7 @@ function parseExpression (
             kind: 'literal',
             scalarType: 'numeric_or_logical',
             numericValue: SMALL_UNSIGNED_DECIMAL_RE.test(rawText) ? Number(rawText) : undefined,
+            numericText: rawText,
             range
         }
     }
@@ -1953,6 +1995,14 @@ function parseExpression (
         const closeOff = skipBalancedDelimited(ctx.text, trimmed.startOffset)
         if (closeOff === trimmed.endOffset) {
             return parseCellLiteralExpr(trimmed, ctx, depth)
+        }
+        if (ctx.text.slice(closeOff, trimmed.endOffset).trim() === ".'") {
+            const cell = parseCellLiteralExpr({ ...trimmed, endOffset: closeOff }, ctx, depth)
+            if (cell.kind === 'cell_literal' && cell.dimensions != null) {
+                const { rows, columns } = cell.dimensions
+                const elements = cell.elements.map((_, i) => cell.elements[(i % rows) * columns + Math.floor(i / rows)])
+                return { ...cell, elements, dimensions: { rows: columns, columns: rows }, range }
+            }
         }
     }
 
@@ -2197,6 +2247,8 @@ function parseExpression (
     const subExprs: FieldExpr[] = []
     let i = trimmed.startOffset
     let sawNonScalarOp = false
+    const arithmetic: string[] = []
+    let arithmeticOnly = true
     while (i < trimmed.endOffset) {
         const ch = ctx.text[i]
         if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
@@ -2256,6 +2308,20 @@ function parseExpression (
             i = closeOff
             continue
         }
+        if ((ch >= '0' && ch <= '9') || ch === '.') {
+            NUMBER_TOKEN.lastIndex = i
+            if (NUMBER_TOKEN.test(ctx.text) && NUMBER_TOKEN.lastIndex <= trimmed.endOffset) {
+                i = NUMBER_TOKEN.lastIndex
+                continue
+            }
+        }
+        const op = ARITHMETIC_OPERATORS.get(ch === '.' ? ctx.text.slice(i, i + 2) : ch)
+        if (op != null) {
+            arithmetic.push(op)
+            if (ch === '-' || ch === '+') arithmetic.push(ch === '-' ? 'uminus' : 'uplus')
+            i += ch === '.' ? 2 : 1
+            continue
+        }
         if (IDENT_START_RE.test(ch)) {
             const id = readIdentifierAt(ctx.text, i)
             if (id != null && id.endOffset <= trimmed.endOffset) {
@@ -2274,6 +2340,7 @@ function parseExpression (
                 continue
             }
         }
+        arithmeticOnly = false
         i += 1
     }
 
@@ -2281,6 +2348,7 @@ function parseExpression (
         kind: 'composite',
         subExprs,
         isProvenNonCellScalar: !sawNonScalarOp,
+        arithmetic: arithmeticOnly && arithmetic.length > 0 && !sawNonScalarOp ? arithmetic : undefined,
         range,
         rawText
     }

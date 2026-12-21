@@ -425,6 +425,7 @@ export class FieldCallAnalysis {
         }
         if (expr.kind === 'call') {
             out.add(expr.calleeName)
+            if (expr.capturedCall != null) this.collectCallsInExpr(expr.capturedCall, localVars, out)
         }
         if (expr.kind === 'anonymous_func') {
             const innerLocals = expr.params.length > 0

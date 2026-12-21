@@ -14,6 +14,7 @@ import {
 } from './FileInfoIndex'
 import {
     ActiveImportsSnapshot,
+    classifyMethodAttributes,
     extractNamedHandleWithAtOffset,
     getBlockCommentMarkerOnLine,
     isAnonymousHandleSpan,
@@ -822,7 +823,7 @@ export interface PurePathEvalContext {
     readonly shadowedPathBuiltins?: ReadonlySet<string>
 }
 
-function isNameShadowedInPathEval (
+export function isNameShadowedInPathEval (
     name: string,
     scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
     sourceIndex: SourceIndex,
@@ -1049,6 +1050,13 @@ export function evaluatePurePathExpression (
         return fileFsPath.replace(/\.m$/i, '')
     }
 
+    if (ident.name === 'string' && spans.length === 1) {
+        // A scalar path already proved to be text retains its value under string().
+        return evaluatePurePathExpression(
+            sourceIndex, spans[0], scope, fileFsPath, conditionalBlocks, useSiteOffset, depth + 1, visitingVars, referencedVarsOut, evalCtx
+        )
+    }
+
     if (ident.name === 'fileparts') {
         if (spans.length !== 1) {
             return null
@@ -1085,6 +1093,153 @@ export function evaluatePurePathExpression (
 // ============================================================================
 // Pass 5: Dynamic Dispatch & Path-Mutation File Analysis
 // ============================================================================
+
+/**
+ * Recover a test class's setup root only when the same property is used in the
+ * adjacent addTeardown callback. Path precedence is verified separately by the
+ * reference engine. Ordinary rmpath calls never acquire this lifetime.
+ */
+export function testClassPathRoot (
+    source: SourceIndex,
+    context: PurePathEvalContext,
+    filePath: string,
+    mutations: readonly PathMutationCall[]
+): string | null {
+    if (mutations.length !== 2) return null
+    const add = mutations.find(call => call.kind === 'addpath')
+    const remove = mutations.find(call => call.kind === 'rmpath')
+    if (add == null || remove == null || add.scope !== remove.scope) return null
+    const scope = add.scope
+    if (!(scope instanceof MatlabFunctionScopeInfo) || !(scope.parentScope instanceof MatlabClassdefInfo)) return null
+    const cls = scope.parentScope
+    if (cls.baseClasses.length !== 1 || cls.baseClasses[0].name !== 'matlab.unittest.TestCase' ||
+        classifyMethodAttributes(source, cls, scope.declarationNameId.range.start)?.isTestClassSetup !== true) return null
+
+    const match = /^addpath\(\s*([A-Za-z]\w*)\.([A-Za-z]\w*)\s*\)$/.exec(add.expression)
+    if (match == null || scope.inputArgs.size !== 1 || !scope.inputArgs.has(match[1])) return null
+    const [, receiver, prop] = match
+    if (!cls.classInfo.properties.has(prop) || !new RegExp('^rmpath\\(\\s*' + receiver + '\\.' + prop + '\\s*\\)$').test(remove.expression)) return null
+    if (isPositionInsideAnyConditional(add.range.start, context.codeInfo.conditionalBlocks) ||
+        isPositionInsideAnyConditional(remove.range.start, context.codeInfo.conditionalBlocks)) return null
+    const addOffset = source.positionToOffset(add.range.start)
+    const between = source.text.slice(source.positionToOffset(add.range.end), source.positionToOffset(remove.range.start))
+    if (!new RegExp('^\\s*;\\s*' + receiver + '\\.addTeardown\\(\\s*@\\(\\s*\\)\\s*$').test(between)) return null
+    const tail = source.text.slice(source.positionToOffset(remove.range.end), source.positionToOffset(scope.range.end))
+    if (!/^\s*\)\s*;?\s*end\s*$/.test(tail)) return null
+
+    // Use the source coordinates of the assignment. The receiver is a handle,
+    // so a second write anywhere in the class invalidates the captured value.
+    const writes = [...source.text.matchAll(new RegExp('\\.' + prop + '\\s*(?:\\([^)]*\\)\\s*)?=(?!=)', 'g'))]
+    if (writes.length !== 1) return null
+    const dot = writes[0].index
+    const start = dot - receiver.length
+    if (start < source.positionToOffset(scope.range.start) || dot >= addOffset ||
+        source.text.slice(source.text.lastIndexOf('\n', start) + 1, start).trim().length !== 0 ||
+        source.text.slice(start, dot) !== receiver || isPositionInsideAnyConditional(source.offsetToPosition(start), context.codeInfo.conditionalBlocks)) return null
+    const span = extractSingleAssignmentRhsSpan(source, source.rangeFromOffsets(start, dot + prop.length + 1), addOffset)
+    if (span == null) return null
+    const value = evaluatePurePathExpression(source, span, scope, filePath, context.codeInfo.conditionalBlocks, start, 0, new Set(), undefined, context)
+    return value != null && path.isAbsolute(value) ? normalizeFileSystemPath(value) : null
+}
+
+/** Recognize the test cleanup that restores a single, unchanged copy of path. */
+export function isTestPathRestore (source: SourceIndex, context: PurePathEvalContext, call: PathMutationCall): boolean {
+    const scope = call.scope
+    if (call.kind !== 'mutating_path' || !(scope instanceof MatlabFunctionScopeInfo) ||
+        !(scope.parentScope instanceof MatlabClassdefInfo) || isNameShadowedInPathEval('path', scope, source, context)) return false
+    const cls = scope.parentScope
+    if (cls.baseClasses.length !== 1 || cls.baseClasses[0].name !== 'matlab.unittest.TestCase' ||
+        classifyMethodAttributes(source, cls, scope.declarationNameId.range.start)?.isTest !== true) return false
+
+    const lines = source.text.split('\n')
+    const n = call.range.start.line
+    const restore = /^([A-Za-z]\w*)\.addTeardown\(\s*@\(\s*\)\s*path\(\s*([A-Za-z]\w*)\s*\)\s*\)\s*;$/.exec(lines[n].trim())
+    if (restore == null || scope.inputArgs.size !== 1 || !scope.inputArgs.has(restore[1])) return false
+    const saved = restore[2]
+    const defs = scope.variables.get(saved)?.definitions
+    if (defs?.length !== 1 || scope.inputArgs.has(saved) || scope.globals.has(saved)) return false
+    const pos = defs[0].range.start
+    return pos.line < n && new RegExp('^' + saved + '\\s*=\\s*path\\s*;$').test(lines[pos.line].trim()) &&
+        !isPositionInsideAnyConditional(pos, context.codeInfo.conditionalBlocks) &&
+        !isPositionInsideAnyConditional(call.range.start, context.codeInfo.conditionalBlocks)
+}
+
+/**
+ * Recover one call from a constant character vector. The caller verifies the
+ * callee's identity and treats the evaluation as a potential variable write.
+ */
+export function capturedCode (expression: string): string | null {
+    const flat = expression.replace(/\.\.\.[ \t]*\r?\n/g, ' ')
+    const list = /^evalc\(\s*\[\s*((?:'(?:[^'\r\n]|'')*'\s+)*'(?:[^'\r\n]|'')*')\s*\]\s*\)$/.exec(flat)
+    if (list == null) return null
+    return [...list[1].matchAll(/'((?:[^']|'')*)'/g)].map(m => m[1].replace(/''/g, "'")).join('')
+}
+
+export function capturedDirectCall (expression: string, target: string): string | null {
+    const single = /^evalc\(\s*'((?:[^'\r\n]|'')*)'\s*\)$/.exec(expression.replace(/\.\.\.[ \t]*\r?\n/g, ' '))
+    if (single != null) {
+        const code = single[1].replace(/''/g, "'")
+        // A qualified call can construct a stream from constant arguments.
+        // Never clear the diagnostic for a name mentioned inside the string.
+        const words = code.match(/[A-Za-z]\w*/g) ?? []
+        if (words.some(word => word.toLowerCase() === target.toLowerCase())) return null
+        const flat = code.replace(/\bRandStream\(\s*'[A-Za-z]\w*'\s*,\s*'Seed'\s*,\s*\d+\s*\)/g, '0')
+        const direct = /^\s*([A-Za-z]\w*(?:\.[A-Za-z]\w*)+)\s*\(([^()]*)\)\s*;\s*$/.exec(flat)
+        if (direct == null || !direct[2].split(',').every(arg => /^(?:[A-Za-z]\w*|[-+]?\d+)$/.test(arg.trim()))) return null
+        return direct[1]
+    }
+    const body = capturedCode(expression)
+    if (body == null) return null
+    const call = /^\s*[A-Za-z]\w*\s*=\s*([A-Za-z]\w*)\s*\(([^()]*)\)\s*;\s*$/.exec(body)
+    if (call == null || !call[2].split(',').every(arg => /^(?:[A-Za-z]\w*|\d+|"[A-Za-z]\w*")$/.test(arg.trim()))) return null
+    if (body.match(/[A-Za-z]\w*/g)?.some(word => word.toLowerCase() === target.toLowerCase()) === true) return null
+    return call[1]
+}
+
+/** Recognize a directory visit with a captured pwd and an onCleanup restore.
+ * Both cd sites come from the parser. The anchor must still resolve to an
+ * indexed file and the destination must be disjoint from the requested name.
+ */
+export function privateDirectoryVisits (
+    source: SourceIndex,
+    context: PurePathEvalContext,
+    calls: readonly CdDispatchCall[]
+): Array<{ anchor: string, enter: CdDispatchCall, restore: CdDispatchCall }> {
+    const visits: Array<{ anchor: string, enter: CdDispatchCall, restore: CdDispatchCall }> = []
+    if (calls.length < 2) return visits
+    const ordered = [...calls].sort((a, b) => a.range.start.line - b.range.start.line)
+    const lines = source.text.split('\n')
+    const line = (i: number): string => lines[i]?.trim() ?? ''
+    const folder = /^fullfile\(\s*fileparts\(\s*which\(\s*'([A-Za-z]\w*(?:\.[A-Za-z]\w*)+)'\s*\)\s*\)\s*,\s*'private'\s*\)$/
+    for (let i = 1; i < ordered.length; i++) {
+        const restore = ordered[i - 1]
+        const enter = ordered[i]
+        const scope = enter.scope
+        const n = enter.range.start.line
+        if (restore.scope !== scope || !(scope instanceof MatlabFunctionScopeInfo) ||
+            restore.range.start.line !== n - 1 || isPositionInsideAnyConditional(enter.range.start, context.codeInfo.conditionalBlocks)) continue
+        if (['pwd', 'onCleanup', 'which', 'fileparts', 'fullfile'].some(name => isNameShadowedInPathEval(name, scope, source, context))) continue
+        const cleanup = /^([A-Za-z]\w*)\s*=\s*onCleanup\(\s*@\(\s*\)\s*cd\(\s*([A-Za-z]\w*)\s*\)\s*\)\s*;$/.exec(line(n - 1))
+        const go = /^cd\((.+)\);$/.exec(line(n))
+        if (cleanup == null || go == null || cleanup[1] === cleanup[2]) continue
+        const save = new RegExp('^' + cleanup[2] + '\\s*=\\s*pwd\\s*;$')
+        let anchor = folder.exec(go[1].trim())
+        if (anchor != null) {
+            if (!save.test(line(n - 2))) continue
+        } else {
+            const variable = go[1].trim()
+            if (!/^[A-Za-z]\w*$/.test(variable) || variable === cleanup[1] || variable === cleanup[2]) continue
+            const assignment = new RegExp('^' + variable + '\\s*=\\s*(.+);$')
+            const savedLast = save.test(line(n - 2))
+            if (!savedLast && !save.test(line(n - 3))) continue
+            const def = assignment.exec(line(n - (savedLast ? 3 : 2)))
+            if (def == null) continue
+            anchor = folder.exec(def[1].trim())
+        }
+        if (anchor != null) visits.push({ anchor: anchor[1], enter, restore })
+    }
+    return visits
+}
 
 export interface EvalDispatchCall {
     readonly kind: DynamicExecutionBuiltin
@@ -2138,7 +2293,7 @@ function normalizePathCompareKey (dirPath: string): string {
     return process.platform === 'win32' ? normalized.toLowerCase() : normalized
 }
 
-async function collectFolderSymbolInventory (
+export async function collectFolderSymbolInventory (
     rootDir: string,
     inventoryCache: Map<string, FolderSymbolInventory | null>
 ): Promise<FolderSymbolInventory | null> {

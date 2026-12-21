@@ -1068,7 +1068,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         )
     })
 
-    it('classifies public instance methods, constant/public properties, enums, private/ folder functions, and untyped obj.member as unsupported, while keeping private class members complete', async () => {
+    it('distinguishes unsupported class members from private-folder helpers and private class members', async () => {
         const h = createHarness()
 
         const clsSrc = [
@@ -1188,8 +1188,10 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         assert.strictEqual((await h.query(clsUri, 11, 9)).status, 'unsupported')        // ColorEnum Red
         assert.strictEqual((await h.query(clsUri, 14, 18)).status, 'unsupported')       // public instance method add
         assert.strictEqual((await h.query(extCallerUri, 1, 6)).status, 'unsupported')   // untyped calc.add
-        assert.strictEqual((await h.query(privUri, 0, 12)).status, 'unsupported')       // private/ folder decl
-        assert.strictEqual((await h.query(extCallerUri, 2, 4)).status, 'unsupported')   // private/ folder caller
+        for (const result of [await h.query(privUri, 0, 12, false), await h.query(extCallerUri, 2, 4, false)]) {
+            assert.strictEqual(result.status, 'complete')
+            assert.deepStrictEqual(result.locations, [Location.create(extCallerUri, r([2, 0, 2, 12]))])
+        }
 
         // Supported class-private targets -> complete & symbolScope === 'class'
         const privPropRes = await h.query(clsUri, 5, 10)
@@ -1453,7 +1455,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         ))
     })
 
-    it('finds private static method self-calls in class scope without workspace scan and rejects private/ callers across script, function, and package files', async () => {
+    it('finds private static self-calls and resolves private-folder helpers by the calling script, function or package', async () => {
         const h = createHarness()
 
         // Non-packaged class with private static method called via Class.privStatic() (dropped from classReferences!)
@@ -1525,7 +1527,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             Location.create(privClsUri, r([3, 30, 3, 40]))
         ])
 
-        // private/ folder callers across script, function, and +package files -> all unsupported
+        // The private helper has priority over a same-named function on the path.
         const privFnUri = h.addFile(
             'file:///repo/mod/private/privUtil.m',
             makeCodeInfo({
@@ -1597,12 +1599,26 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             }),
             'function pkgCaller()\n    pkgPriv();\nend\n'
         )
-        h.resolveMap.set('privUtil', resolved(privFnUri))
-        h.resolveMap.set('pkgPriv', resolved(pkgPrivUri))
-
-        assert.strictEqual((await h.query(scriptCallerUri, 0, 2)).status, 'unsupported')
-        assert.strictEqual((await h.query(fnCallerUri, 1, 6)).status, 'unsupported')
-        assert.strictEqual((await h.query(pkgCallerUri, 1, 6)).status, 'unsupported')
+        h.resolveMap.set('privUtil', resolved('file:///outside/privUtil.m'))
+        const other = h.addFile('file:///repo/other/private/privUtil.m', makeCodeInfo({
+            globalScope: { variableDefinitions: [], variableReferences: [], functionOrUnboundReferences: [], globals: [],
+                functionScopes: [makeFn('privUtil', [0, 9, 0, 17], [0, 0, 1, 3])] }
+        }), 'function privUtil()\nend\n')
+        const otherCaller = h.addFile('file:///repo/other/start.m', makeCodeInfo({
+            globalScope: { variableDefinitions: [], variableReferences: [], functionOrUnboundReferences: [makeRef(0, 0, 'privUtil')],
+                globals: [], functionScopes: [] }
+        }), 'privUtil();\n')
+        for (const result of [await h.query(scriptCallerUri, 0, 2, false), await h.query(fnCallerUri, 1, 6, false),
+            await h.query(privFnUri, 0, 12, false)]) {
+            assert.strictEqual(result.status, 'complete')
+            assert.strictEqual(result.symbolScope, 'workspace')
+            assert.deepStrictEqual(result.locations, [Location.create(fnCallerUri, r([1, 4, 1, 12])), Location.create(scriptCallerUri, r([0, 0, 0, 8]))])
+        }
+        assert.deepStrictEqual((await h.query(other, 0, 11, false)).locations, [Location.create(otherCaller, r([0, 0, 0, 8]))])
+        for (const result of [await h.query(pkgCallerUri, 1, 6, false), await h.query(pkgPrivUri, 0, 11, false)]) {
+            assert.strictEqual(result.status, 'complete')
+            assert.deepStrictEqual(result.locations, [Location.create(pkgCallerUri, r([1, 4, 1, 11]))])
+        }
     })
 
     describe('Phase 2 Review Regressions (#1–#13)', () => {

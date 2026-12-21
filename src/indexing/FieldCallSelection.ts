@@ -53,6 +53,7 @@ export class FieldCallSelection {
                 kind: 'literal',
                 scalarType: 'numeric_or_logical',
                 logicalValue: name === 'true' ? true : name === 'false' ? false : undefined,
+                numericText: name === 'Inf' || name === 'NaN' ? name : undefined,
                 range
             }
         }

@@ -1,12 +1,20 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import { Position, Range } from 'vscode-languageserver'
+import Logger from '../logging/Logger'
 import { buildCommittedSource, matchesIndexedFile, SymbolSourceRecord } from './CommittedSource'
 import { FieldCandidates, FieldPathUnresolvedCandidate, FieldPathUnresolvedKind, UsageDimension } from './FieldCandidates'
 import { FieldCoverage, FieldCoverageResult, ShapeDimension, WorkspaceCoverage } from './FieldCoverage'
 import { classifyEvalWorkspaceCall, FieldCallAnalysis } from './FieldCallAnalysis'
+import { FieldKeyFacts } from './FieldKeyFacts'
+import { FieldNumericFacts } from './FieldNumericFacts'
+import { CellPayloads, PersistentCellFlow } from './PersistentCellFlow'
+import { MemoizedValue } from './MemoizedValue'
+import { registerSingletonCells } from './SingletonCellFlow'
+import { FieldNameLoops } from './FieldNameLoops'
+import { callbackTable, onlyCallbackRows } from './FieldCallbackRows'
 import { FieldMatchRole, FieldOccurrence, FieldOccurrences, FieldOccurrenceSyntaxKind, FieldPathOccurrence, KeyedFieldOccurrence } from './FieldOccurrences'
-import FileInfoIndex from './FileInfoIndex'
+import FileInfoIndex, { MatlabClassdefInfo, MatlabFunctionScopeInfo } from './FileInfoIndex'
 import { ExternalClassMetadataProvider } from './ClassHierarchyIndex'
 import PathResolver from '../providers/navigation/PathResolver'
 import {
@@ -14,12 +22,14 @@ import {
     BoundScopeFieldIR,
     collectVarMentionsInStmts,
     collectWrittenVarsInStmts,
+    deriveStructLiteralShape,
     FieldExpr,
     FieldStmt,
     FileFieldPathIR,
     findSafeLoopKeyAlias,
     getCachedOrExtractFileFieldPathIR,
     isTrackableLocalVar,
+    isProvenNonCellValueExpr,
     isValidMatlabFieldName,
     KeyLiteralItem,
     KeyTargetSpec,
@@ -32,10 +42,13 @@ import {
     alwaysThrowsOutcome,
     analyzeOrderedBranches,
     evaluateLogicalExpr,
+    FALSE_LOGICAL_OUTCOME,
     FieldBlockExecutionResult,
+    FieldStaticValue,
     LogicalOutcome,
     staticFieldValue,
     someAssignmentTargetExpr,
+    TRUE_LOGICAL_OUTCOME,
     UNKNOWN_LOGICAL_OUTCOME
 } from './FieldControlFlow'
 import {
@@ -148,6 +161,37 @@ export interface FieldPathEngineDependencies {
 type VersionId = string
 type VersionSet = ReadonlySet<VersionId>
 
+/** Cells retain row-major source order. Linear MATLAB indexing is column-major. */
+interface CellLayout {
+    readonly rows: number
+    readonly columns: number
+    readonly slots: readonly VersionSet[]
+}
+
+function readCellSlots (layout: CellLayout, indices: readonly FieldExpr[], counters: ReadonlySet<string>): VersionSet | null {
+    if (indices.length !== 1 && indices.length !== 2) return null
+    const dimensions = indices.length === 1 ? [layout.slots.length] : [layout.rows, layout.columns]
+    const selectors: Array<number | null> = []
+    for (const [n, index] of indices.entries()) {
+        if (index.kind === 'var' && counters.has(index.name)) {
+            selectors.push(null)
+        } else if (index.kind === 'literal' && index.numericValue != null &&
+            Number.isInteger(index.numericValue) && index.numericValue > 0 && index.numericValue <= dimensions[n]) {
+            selectors.push(index.numericValue - 1)
+        } else return null
+    }
+    const elements = new Set<VersionId>()
+    for (const [idx, slot] of layout.slots.entries()) {
+        const r = Math.floor(idx / layout.columns)
+        const c = idx % layout.columns
+        const coords = selectors.length === 1 ? [r + c * layout.rows] : [r, c]
+        if (selectors.every((v, i) => v == null || v === coords[i])) {
+            for (const id of slot) elements.add(id)
+        }
+    }
+    return elements
+}
+
 type PathScope =
     | { readonly kind: 'exact', readonly path: readonly string[] }
     | { readonly kind: 'subtree', readonly path: readonly string[] }
@@ -167,6 +211,7 @@ type ValueVersionNode =
         readonly uri: string
         readonly range: Range
         readonly shape: 'scalar' | 'non_scalar' | 'unknown_cell'
+        readonly checkAtCall?: readonly string[]
         readonly fields: ReadonlyMap<string, VersionSet>
         readonly fieldWrites: ReadonlyMap<string, FieldPathOccurrence>
         readonly label: string
@@ -257,6 +302,7 @@ type ValueVersionNode =
         readonly id: VersionId
         readonly branches: readonly VersionSet[]
         readonly hasAbsentBranch?: boolean
+        readonly unmodeledAlternative?: boolean
     }
     | {
         readonly kind: 'merge'
@@ -275,6 +321,8 @@ type ValueVersionNode =
         readonly scopeKey: string
         readonly varName: string
         readonly mode: 'init_once' | 'mutated'
+        readonly singleton?: boolean
+        readonly ownDictionary?: boolean
         readonly init: VersionSet
         readonly label: string
     }
@@ -284,6 +332,14 @@ type ValueVersionNode =
         readonly uri: string
         readonly range: Range
         readonly originClass: UnknownOriginClass
+        readonly nonCell?: boolean
+        readonly numericProduct?: boolean
+        readonly stream?: boolean
+        readonly cell?: CellLayout
+        readonly cellSlot?: number
+        readonly indexedMember?: readonly string[]
+        readonly fieldNames?: readonly string[]
+        readonly container?: VersionSet
         readonly inputVersions: VersionSet
         readonly reason: string
     }
@@ -346,6 +402,7 @@ interface RecordedStructCursorSite {
     readonly enclosingScope: string
     readonly scopeKey: string
     readonly cursorKind: 'param' | 'output' | 'var_read' | 'var_write' | 'dotted_root' | 'dotted_segment' | 'unsupported'
+    readonly guardedValues?: VersionSet
     readonly versions: VersionSet
     readonly unsupportedReason?: string
 }
@@ -378,6 +435,8 @@ interface UnlinkedAccessRecord {
     readonly expression: string
     readonly role: 'producer' | 'reader' | 'existence_check' | 'all'
     readonly isDynamic: boolean
+    readonly possibleKeys?: readonly string[]
+    readonly directMember?: boolean
     readonly path: readonly string[]
     readonly baseVersions: VersionSet
     readonly kind?: FieldPathUnresolvedKind
@@ -418,6 +477,7 @@ const OVERLOADABLE_OPERATOR_METHODS = new Set([
 const INDEPENDENT_STATELESS_EXTERNAL_APIS = new Set([
     'jsondecode',
     'readstruct',
+    'ver',
     'dir',
     'whos'
 ])
@@ -426,12 +486,14 @@ const HARMLESS_PURE_EXTERNAL_BUILTINS = new Set([
     'string', 'char', 'double', 'single', 'logical', 'int8', 'uint8', 'int16', 'uint16',
     'int32', 'uint32', 'int64', 'uint64', 'zeros', 'ones', 'nan', 'inf', 'true', 'false',
     'numel', 'length', 'size', 'isempty', 'isscalar', 'isstruct', 'isstring', 'ischar',
-    'isnumeric', 'isfinite', 'isnan', 'isreal', 'islogical', 'ismissing', 'ismember',
+    'isnumeric', 'isfinite', 'isnan', 'isreal', 'islogical', 'ismissing', 'ismember', 'isvector', 'isrow', 'iscolumn',
+    'any', 'all', 'randi', 'categorical', 'exp', 'log', 'typecast', 'complex', 'strings', 'string.empty', 'char.empty', 'sparse',
+    'issparse', 'iscell', 'nnz', 'sin', 'cos', 'atan2', 'hypot', 'conv', 'upfirdn', 'rcosdesign', 'xor', 'cast', 'linspace',
     'isequal', 'sum', 'mean', 'abs', 'real', 'imag', 'max', 'min', 'log10', 'sqrt',
-    'rand', 'randn', 'floor', 'ceil', 'round', 'mod', 'rem', 'sprintf', 'fprintf',
+    'rand', 'randn', 'floor', 'ceil', 'round', 'fix', 'mod', 'rem', 'sprintf', 'fprintf',
     'strcmp', 'strcmpi', 'sort', 'unique', 'lower', 'upper', 'strtrim', 'strlength',
     'fileread', 'fullfile', 'fileparts', 'error', 'rethrow', 'warning', 'assert',
-    'nargin', 'nargout', 'exist', 'class', 'isa', 'disp', 'tic', 'toc', 'randstream'
+    'nargin', 'nargout', 'exist', 'class', 'isa', 'disp', 'tic', 'toc'
 ])
 
 const PRODUCER_PRESENCE_TAINT_KINDS: ReadonlySet<FieldPathUnresolvedKind> = new Set([
@@ -461,7 +523,10 @@ const ESCAPE_TAINT_KINDS: ReadonlySet<FieldPathUnresolvedKind> = new Set([
 
 const MAX_FIXED_POINT_ITERS = 8
 const MAX_SHAPE_FIELDS = 500
-const MAX_SHAPE_VISITS = 20_000
+// Count distinct consumer contexts separately from reconstructed fields.
+// The multipath compiler traverses about 75,000 contexts for 285 paths.
+const MAX_SHAPE_VISITS = 100_000
+const MAX_PRODUCED_SHAPE_VISITS = 40_000
 const MAX_MATERIALIZED_FIELD_NODES = 50_000
 const MAX_TRAVERSAL_PREFIX_DEPTH = 16
 const MAX_SAME_NODE_ACTIVE_STACK = 4
@@ -634,12 +699,17 @@ class VersionGraph {
     readonly nodeTaints = new Map<VersionId, NodeTaint[]>()
     readonly paramNodes = new Map<string, VersionId>() // `${scopeKey}::param::${idx}` -> VersionId
     readonly paramIncomingArgs = new Map<VersionId, Set<VersionId>>()
+    readonly primitiveArguments = new Set<VersionId>()
+    readonly payloadParameters = new Set<VersionId>()
+    readonly dictionaryMembers = new Map<string, Set<VersionId>>()
+    readonly recursiveVisits = new Map<Range, RecursiveVisit>()
+    readonly excludedKeys = new Map<Range, readonly string[]>()
     readonly paramIncomingEdgeConditional = new Map<VersionId, Map<VersionId, boolean>>()
     readonly paramIncomingEdgeFromSpecializedOnly = new Map<VersionId, Map<VersionId, boolean>>()
     readonly symbolicOutputInstances = new Map<VersionId, Map<VersionId, boolean>>()
     readonly persistentNodes = new Map<string, VersionId>() // `${scopeKey}::pers::${varName}` -> VersionId
-    readonly forwardAdj = new Map<VersionId, Set<VersionId>>()
-    readonly reverseAdj = new Map<VersionId, Set<VersionId>>()
+    // Most versions have one consumer. Allocate a set only when the value branches.
+    private readonly forwardAdj = new Map<VersionId, VersionId | Set<VersionId>>()
     private readonly pathPresenceMemo = new Map<string, 'always' | 'conditional' | 'never' | 'unknown'>()
     private readonly knownKeysMemo = new Map<string, { readonly keys: ReadonlySet<string>, readonly isComplete: boolean }>()
     private readonly projectNonScalarFalseMemo = new Set<string>()
@@ -669,18 +739,160 @@ class VersionGraph {
     }
 
     private addEdge (parentId: VersionId, childId: VersionId): void {
-        let fwd = this.forwardAdj.get(parentId)
-        if (fwd == null) {
-            fwd = new Set()
-            this.forwardAdj.set(parentId, fwd)
+        const existing = this.forwardAdj.get(parentId)
+        if (existing == null) this.forwardAdj.set(parentId, childId)
+        else if (typeof existing !== 'string') existing.add(childId)
+        else if (existing !== childId) this.forwardAdj.set(parentId, new Set([existing, childId]))
+    }
+
+    consumers (id: VersionId): Iterable<VersionId> | undefined {
+        const children = this.forwardAdj.get(id)
+        return typeof children === 'string' ? [children] : children
+    }
+
+    hasMultipleConsumers (id: VersionId): boolean {
+        return this.forwardAdj.get(id) instanceof Set
+    }
+
+    /** The hit has the origins of its publishers. A query on the raw
+     * lookup still needs to reach the use inside the success branch. */
+    cacheHit (raw: VersionSet, from: VersionSet, uri: string, range: Range): VersionSet {
+        const id = this.addNode({ kind: 'copy', id: this.allocId('hit'), from, uri, range })
+        for (const lookup of raw) this.addEdge(lookup, id)
+        return new Set([id])
+    }
+
+    cellLayout (versions: VersionSet): CellLayout | undefined {
+        const seen = new Set<VersionId>()
+        while (versions.size === 1) {
+            const id: VersionId = versions.values().next().value as VersionId
+            if (seen.has(id)) break
+            seen.add(id)
+            const node = this.nodes.get(id)
+            if (node?.kind === 'unknown') return node.cell
+            if (node?.kind === 'copy') versions = node.from
+            else if (node?.kind === 'call_return') versions = node.body
+            else break
         }
-        fwd.add(childId)
-        let rev = this.reverseAdj.get(childId)
-        if (rev == null) {
-            rev = new Set()
-            this.reverseAdj.set(childId, rev)
+        return undefined
+    }
+
+    /** Read a linear cell subscript in each returning branch, in MATLAB column order. */
+    cellElement (versions: VersionSet, index: number): VersionSet | undefined {
+        const pending = [...versions]
+        const seen = new Set<VersionId>()
+        const values = new Set<VersionId>()
+        let found = false
+        while (pending.length > 0) {
+            const id = pending.pop() as VersionId
+            if (seen.has(id)) continue
+            seen.add(id)
+            const node = this.nodes.get(id)
+            if (node?.kind === 'copy') pending.push(...node.from)
+            else if (node?.kind === 'call_return') pending.push(...node.body)
+            else if (node?.kind === 'branch_join') {
+                for (const branch of node.branches) pending.push(...branch)
+            } else if (node?.kind === 'unknown' && node.cell != null) {
+                const { rows, columns, slots } = node.cell
+                if (index < 0 || index >= slots.length) continue
+                const slot = slots[(index % rows) * columns + Math.floor(index / rows)]
+                found = true
+                for (const v of slot) values.add(v)
+            } else return undefined
         }
-        rev.add(parentId)
+        return found ? values : undefined
+    }
+
+    /** A struct used as a value argument to struct() does not expand the constructor.
+     * A cell, an unknown parameter or a result with no known origin can expand it. */
+    isNonCellValue (versions: VersionSet, localScopes?: ReadonlyMap<string, BoundScopeFieldIR>): boolean {
+        return this.checkValue(versions, [], false, localScopes)
+    }
+
+    isPrimitiveField (versions: VersionSet, path: readonly string[]): boolean {
+        return this.checkValue(versions, path, true)
+    }
+
+    private checkValue (
+        versions: VersionSet, prefix: readonly string[], primitive: boolean, localScopes?: ReadonlyMap<string, BoundScopeFieldIR>
+    ): boolean {
+        if (versions.size === 0) return false
+        const pending = new VersionPathStack()
+        const seen = new Set<string>()
+        const active = new Set<string>()
+        pending.push(versions, prefix)
+        for (let step = pending.pop(); step != null; step = pending.pop()) {
+            if ('completedKey' in step) {
+                active.delete(step.completedKey)
+                seen.add(step.completedKey)
+                continue
+            }
+            const { id, path } = step
+            const key = id + '|' + pathToKey(path)
+            if (seen.has(key)) continue
+            if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || active.has(key) || !pending.enter(id, key)) return false
+            active.add(key)
+            const node = this.nodes.get(id)
+            if (node?.kind === 'copy') pending.push(node.from, path)
+            else if (node?.kind === 'call_return' && node.body.size > 0) pending.push(node.body, path)
+            // Versions include cells and unknown values. An absent branch
+            // either supplies a primitive or cannot return this output.
+            else if (node?.kind === 'branch_join' && node.unmodeledAlternative !== true) {
+                for (const branch of node.branches) pending.push(branch, path)
+            } else if (node?.kind === 'param' && (localScopes != null || this.payloadParameters.has(id))) {
+                const scope = localScopes?.get(node.scopeKey)
+                if (!this.payloadParameters.has(id) && (scope == null || scope.isPrimaryFunction || scope.isClassMethod)) return false
+                const args = this.paramIncomingArgs.get(id)
+                if (args == null || args.size === 0) {
+                    if (!this.primitiveArguments.has(id)) return false
+                } else pending.push(args, path)
+            } else if (node?.kind === 'project') pending.push(node.base, [...node.prefix, ...path])
+            else if (node?.kind === 'struct_literal') {
+                if (path.length === 0) {
+                    if (primitive) return false
+                    continue
+                }
+                const field = node.fields.get(path[0])
+                if (field == null) return false
+                pending.push(field, path.slice(1))
+            } else if (node?.kind === 'write' || node?.kind === 'kill') {
+                if (path.length === 0) {
+                    if (primitive) return false
+                    continue
+                }
+                if (isPathPrefix(node.path, path)) {
+                    if (node.kind === 'kill') return false
+                    pending.push(node.rhs, path.slice(node.path.length))
+                } else if (!isPathPrefix(path, node.path)) pending.push(node.prev, path)
+                else if (primitive) return false
+            } else if (node?.kind === 'unknown' && node.container != null && path.length === 0) {
+                // Parenthesis indexing preserves the class of an array.
+                pending.push(node.container, [])
+            } else if (node?.kind === 'unknown' && node.stream === true && path.length === 1 && path[0] === 'State') {
+                continue
+            } else if (!primitive && node?.kind === 'unknown' && node.nonCell === true && path.length === 0) {
+                continue
+            } else if (primitive || node?.kind !== 'merge' || path.length > 0) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /** A local helper's symbolic constructor also participates in forward walks.
+     * Resolve it only after every caller has supplied its inputs. */
+    resolveConstructors (scopes: ReadonlyMap<string, BoundScopeFieldIR>): void {
+        for (const [id, node] of this.nodes) {
+            if (node.kind !== 'struct_literal' || node.shape !== 'unknown_cell' || node.checkAtCall == null) continue
+            if (!node.checkAtCall.every(k => {
+                const ids = node.fields.get(k)
+                return ids != null && (ids.size === 0 || this.isNonCellValue(ids, scopes))
+            })) continue
+            this.nodes.set(id, { ...node, shape: 'scalar' })
+            const taints = this.nodeTaints.get(id)
+            if (taints != null) this.nodeTaints.set(id, taints.filter(t => t.kind !== 'non_scalar_indexing' || t.range !== node.range))
+        }
+        this.clearQueryCaches()
     }
 
     private indexNodeEdges (node: ValueVersionNode): void {
@@ -868,7 +1080,8 @@ class VersionGraph {
         vs: VersionSet,
         path: readonly string[],
         inProgress: Set<string>,
-        activeNodeCounts: Map<VersionId, number>
+        activeNodeCounts: Map<VersionId, number>,
+        witnessOnly = false
     ): { readonly val: 'always' | 'conditional' | 'never' | 'unknown', readonly hitCycle: boolean } {
         if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
             return { val: 'unknown', hitCycle: true }
@@ -886,6 +1099,9 @@ class VersionGraph {
                 return 'never'
             }
             if (outcomes.some(o => o === 'unknown')) {
+                // A cache miss can prove a reachable field even when the
+                // value on a hit is unknown. Never upgrade the full proof.
+                if (witnessOnly && outcomes.some(o => o === 'always' || o === 'conditional')) return 'conditional'
                 return 'unknown'
             }
             if (outcomes.every(o => o === 'always')) {
@@ -901,7 +1117,7 @@ class VersionGraph {
         const nodeOutcomes: Array<'always' | 'conditional' | 'never' | 'unknown'> = []
         let anyCycle = false
         for (const id of vs) {
-            const memoKey = `${id}|${pathKey}`
+            const memoKey = (witnessOnly ? 'witness:' : '') + `${id}|${pathKey}`
             const cached = this.pathPresenceMemo.get(memoKey)
             if (cached != null) {
                 nodeOutcomes.push(cached)
@@ -949,7 +1165,7 @@ class VersionGraph {
                         } else if (path.length === 1) {
                             nodeVal = 'always'
                         } else {
-                            const sub = this.getPathPresenceInner(child, path.slice(1), inProgress, activeNodeCounts)
+                            const sub = this.getPathPresenceInner(child, path.slice(1), inProgress, activeNodeCounts, witnessOnly)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         }
@@ -959,11 +1175,11 @@ class VersionGraph {
                         if (pathsEqual(node.path, path) || isPathPrefix(path, node.path)) {
                             nodeVal = 'always'
                         } else if (isPathPrefix(node.path, path)) {
-                            const sub = this.getPathPresenceInner(node.rhs, path.slice(node.path.length), inProgress, activeNodeCounts)
+                            const sub = this.getPathPresenceInner(node.rhs, path.slice(node.path.length), inProgress, activeNodeCounts, witnessOnly)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         } else {
-                            const sub = this.getPathPresenceInner(node.prev, path, inProgress, activeNodeCounts)
+                            const sub = this.getPathPresenceInner(node.prev, path, inProgress, activeNodeCounts, witnessOnly)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         }
@@ -973,26 +1189,26 @@ class VersionGraph {
                         if (isPathPrefix(node.path, path)) {
                             nodeVal = 'never'
                         } else {
-                            const sub = this.getPathPresenceInner(node.prev, path, inProgress, activeNodeCounts)
+                            const sub = this.getPathPresenceInner(node.prev, path, inProgress, activeNodeCounts, witnessOnly)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         }
                         break
                     }
                     case 'copy': {
-                        const sub = this.getPathPresenceInner(node.from, path, inProgress, activeNodeCounts)
+                        const sub = this.getPathPresenceInner(node.from, path, inProgress, activeNodeCounts, witnessOnly)
                         nodeVal = sub.val
                         nodeCycle = sub.hitCycle
                         break
                     }
                     case 'project': {
-                        const sub = this.getPathPresenceInner(node.base, [...node.prefix, ...path], inProgress, activeNodeCounts)
+                        const sub = this.getPathPresenceInner(node.base, [...node.prefix, ...path], inProgress, activeNodeCounts, witnessOnly)
                         nodeVal = sub.val
                         nodeCycle = sub.hitCycle
                         break
                     }
                     case 'call_return': {
-                        const sub = this.getPathPresenceInner(node.body, path, inProgress, activeNodeCounts)
+                        const sub = this.getPathPresenceInner(node.body, path, inProgress, activeNodeCounts, witnessOnly)
                         nodeVal = sub.val
                         nodeCycle = sub.hitCycle
                         break
@@ -1000,7 +1216,7 @@ class VersionGraph {
                     case 'branch_join': {
                         const brOutcomes: Array<'always' | 'conditional' | 'never' | 'unknown'> = []
                         for (const br of node.branches) {
-                            const sub = this.getPathPresenceInner(br, path, inProgress, activeNodeCounts)
+                            const sub = this.getPathPresenceInner(br, path, inProgress, activeNodeCounts, witnessOnly)
                             brOutcomes.push(sub.val)
                             if (sub.hitCycle) {
                                 nodeCycle = true
@@ -1033,16 +1249,16 @@ class VersionGraph {
                             const { primary, secondary } = getMergePrecedence(node)
                             const pTop = node.mode === 'fill_missing' ? dTop : sTop
                             if (pTop === 'always') {
-                                const sub = this.getPathPresenceInner(primary, path, inProgress, activeNodeCounts)
+                                const sub = this.getPathPresenceInner(primary, path, inProgress, activeNodeCounts, witnessOnly)
                                 nodeVal = sub.val
                                 nodeCycle = nodeCycle || sub.hitCycle
                             } else if (pTop === 'never') {
-                                const sub = this.getPathPresenceInner(secondary, path, inProgress, activeNodeCounts)
+                                const sub = this.getPathPresenceInner(secondary, path, inProgress, activeNodeCounts, witnessOnly)
                                 nodeVal = sub.val
                                 nodeCycle = nodeCycle || sub.hitCycle
                             } else if (pTop === 'conditional') {
-                                const subP = this.getPathPresenceInner(primary, path, inProgress, activeNodeCounts)
-                                const subS = this.getPathPresenceInner(secondary, path, inProgress, activeNodeCounts)
+                                const subP = this.getPathPresenceInner(primary, path, inProgress, activeNodeCounts, witnessOnly)
+                                const subS = this.getPathPresenceInner(secondary, path, inProgress, activeNodeCounts, witnessOnly)
                                 nodeVal = combineOutcomes([subP.val, subS.val])
                                 nodeCycle = nodeCycle || subP.hitCycle || subS.hitCycle
                             } else {
@@ -1053,7 +1269,7 @@ class VersionGraph {
                     }
                     case 'persistent': {
                         if (node.mode === 'init_once') {
-                            const sub = this.getPathPresenceInner(node.init, path, inProgress, activeNodeCounts)
+                            const sub = this.getPathPresenceInner(node.init, path, inProgress, activeNodeCounts, witnessOnly)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         } else {
@@ -1064,7 +1280,7 @@ class VersionGraph {
                     case 'param': {
                         const incoming = this.paramIncomingArgs.get(node.id)
                         if (incoming != null && incoming.size > 0) {
-                            const sub = this.getPathPresenceInner(incoming, path, inProgress, activeNodeCounts)
+                            const sub = this.getPathPresenceInner(incoming, path, inProgress, activeNodeCounts, witnessOnly)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         } else {
@@ -1075,8 +1291,10 @@ class VersionGraph {
                     case 'dynamic_write':
                     case 'dynamic_kill':
                     case 'dynamic_project':
-                    case 'unknown':
                         nodeVal = 'unknown'
+                        break
+                    case 'unknown':
+                        nodeVal = node.numericProduct === true ? 'never' : 'unknown'
                         break
                 }
             } finally {
@@ -1091,6 +1309,53 @@ class VersionGraph {
             nodeOutcomes.push(nodeVal)
         }
         return { val: combineOutcomes(nodeOutcomes), hitCycle: anyCycle }
+    }
+
+    /** Keep name sets local to the actual input. Following a recursive visitor
+     * into an unknown child would invent names, so stop at that child. */
+    visitEnumeratedFields (
+        receivers: VersionSet,
+        recursive: boolean,
+        visit: (source: VersionSet, prefix: readonly string[], name: string) => void
+    ): void {
+        const pending = [...receivers]
+        const seen = new Set<VersionId>()
+        // Each argument has its own shape. Repeated calls to a recursive
+        // visitor must not consume the next argument's share of the limit.
+        let budget = MAX_MATERIALIZED_FIELD_NODES
+        while (pending.length > 0 && budget > 0) {
+            const id = pending.pop() as VersionId
+            if (seen.has(id)) continue
+            seen.add(id)
+            const node = this.nodes.get(id)
+            if (node?.kind === 'param') {
+                pending.push(...this.paramIncomingArgs.get(id) ?? [])
+                continue
+            }
+            const source = new Set([id])
+            if (node?.kind === 'copy' && !this.collectKnownTopLevelKeys(source).isComplete) {
+                pending.push(...node.from)
+                continue
+            }
+            const paths: string[][] = [[]]
+            let remaining = MAX_SHAPE_FIELDS
+            for (const prefix of paths) {
+                if (remaining === 0) break
+                if (prefix.length >= MAX_TRAVERSAL_PREFIX_DEPTH) continue
+                const keys = this.collectKnownTopLevelKeys(source, prefix)
+                for (const key of keys.keys) {
+                    // A partial object can still have individually proven members.
+                    if (!keys.isComplete) {
+                        const proof = this.getPathPresenceInner(source, [...prefix, key], new Set(), new Map(), true)
+                        if (proof.val !== 'always' && proof.val !== 'conditional') continue
+                    }
+                    if (--budget < 0) return
+                    visit(source, prefix, key)
+                    if (recursive) paths.push([...prefix, key])
+                    if (--remaining === 0) break
+                }
+            }
+        }
     }
 
     collectKnownTopLevelKeys (
@@ -1284,7 +1549,7 @@ class VersionGraph {
                         }
                         break
                     case 'unknown':
-                        nodeComplete = false
+                        nodeComplete = nodeComplete && node.numericProduct === true
                         break
                 }
             } finally {
@@ -1494,7 +1759,7 @@ class VersionGraph {
 
         if (node.kind === 'param' && node.scopeKey === calleeScopeKey) {
             const bound = callerArgs[node.paramIndex]
-            const res = bound != null && bound.size > 0
+            const res = bound != null
                 ? bound
                 : new Set([this.addNode({
                     kind: 'unknown',
@@ -1537,6 +1802,7 @@ class VersionGraph {
             return { set: next, changed }
         }
 
+        let resolvedShape = false
         switch (node.kind) {
             case 'copy': {
                 const f = instSet(node.from)
@@ -1604,7 +1870,8 @@ class VersionGraph {
                         kind: 'branch_join',
                         id: this.allocId('join_i'),
                         branches: nextBranches,
-                        hasAbsentBranch: node.hasAbsentBranch
+                        hasAbsentBranch: node.hasAbsentBranch,
+                        unmodeledAlternative: node.unmodeledAlternative
                     })])
                 }
                 break
@@ -1635,7 +1902,13 @@ class VersionGraph {
                     nextFields.set(k, nf.set)
                 }
                 if (anyChanged) {
-                    res = new Set([this.addNode({ ...node, id: this.allocId('sl_i'), fields: nextFields })])
+                    resolvedShape = node.checkAtCall?.every(k => {
+                        const value = nextFields.get(k)
+                        return value != null && (value.size === 0 || this.isNonCellValue(value))
+                    }) === true
+                    res = new Set([this.addNode({
+                        ...node, id: this.allocId('sl_i'), fields: nextFields, shape: resolvedShape ? 'scalar' : node.shape
+                    })])
                 }
                 break
             }
@@ -1650,7 +1923,16 @@ class VersionGraph {
                 if (node.inputVersions.size > 0) {
                     const inp = instSet(node.inputVersions)
                     if (inp.changed) {
-                        res = new Set([this.addNode({ ...node, id: this.allocId('unk_i'), inputVersions: inp.set })])
+                        if (node.cellSlot != null) {
+                            const slot = this.cellElement(inp.set, node.cellSlot)
+                            if (slot != null) {
+                                res = slot
+                                break
+                            }
+                        }
+                        const cell = node.cell == null ? undefined : { ...node.cell, slots: node.cell.slots.map(slot => instSet(slot).set) }
+                        const container = node.container == null ? undefined : instSet(node.container).set
+                        res = new Set([this.addNode({ ...node, id: this.allocId('unk_i'), inputVersions: inp.set, cell, container })])
                     }
                 }
                 break
@@ -1664,6 +1946,7 @@ class VersionGraph {
             const origTaints = this.nodeTaints.get(id)
             if (origTaints != null && origTaints.length > 0) {
                 for (const t of origTaints) {
+                    if (resolvedShape && node.kind === 'struct_literal' && t.kind === 'non_scalar_indexing' && t.range === node.range) continue
                     this.addTaint(res, t, true)
                 }
             }
@@ -2140,6 +2423,13 @@ function joinEnvs (envs: readonly FieldVarEnv[], graph: VersionGraph): FieldVarE
         }
     }
     const joinedVersions = new Map<string, VersionSet>()
+    // A local can be unassigned on one path and primitive on every path
+    // where a value exists. Keep the throw edge separate from its value.
+    for (const e of envs) {
+        for (const name of e.assignedNames()) {
+            if (!joinedAssigned.has(name) && !allVars.has(name)) joinedVersions.set(name, new Set())
+        }
+    }
     const joinedEmptyNumeric = new Map<string, EmptyNumericState>()
     for (const v of allVars) {
         // Fast path: if every incoming env carries the exact same non-empty VersionSet and empty state,
@@ -2215,7 +2505,8 @@ function joinEnvs (envs: readonly FieldVarEnv[], graph: VersionGraph): FieldVarE
                 kind: 'branch_join',
                 id: graph.allocId('join'),
                 branches: distinctBranches,
-                hasAbsentBranch: hasAbsentBranch || undefined
+                hasAbsentBranch: hasAbsentBranch || undefined,
+                unmodeledAlternative: (hasAbsentBranch && envs.some(e => e.getUnmodeledLoopInputs(v) != null)) || undefined
             })
             joinedVersions.set(v, new Set([joinId]))
             if (anyBranchHasAbsent && allAbsentAreEmpty) {
@@ -2223,6 +2514,8 @@ function joinEnvs (envs: readonly FieldVarEnv[], graph: VersionGraph): FieldVarE
             }
         } else if (allExactEmpty && hasAnyExactEmpty) {
             joinedEmptyNumeric.set(v, 'exact')
+        } else if (envs.some(e => e.getVersions(v)?.size === 0)) {
+            joinedVersions.set(v, new Set())
         }
     }
     const joinedUnmodeledLoopInputs = new Map<string, VersionSet>()
@@ -2276,6 +2569,7 @@ class ScopeExecutionState {
     private static readonly MAX_LOOP_ITERS = 4
     activeKeySubst: ReadonlyMap<string, KeyLiteralItem> | null
     activeLambdaParams: ReadonlySet<string> = new Set()
+    readonly scalarCounters = new Set<string>()
     activeEnforcingIsfields: ReadonlySet<FieldExpr> | null = null
     activeEnforcedVisits: RecordedAccessVisit[] | null = null
     activeThrowEnvs: FieldVarEnv[] | null = null
@@ -2462,6 +2756,79 @@ class ScopeExecutionState {
         }
     }
 
+    /** Track resets along each arm. A branch-local value need not exist on
+     * every path, but each read must follow a reset on its own path. */
+    private iterationLocals (stmt: Extract<FieldStmt, { kind: 'loop' }>): Set<string> {
+        const locals = new Set<string>()
+        if (stmt.loopKind !== 'for' || stmt.loopVar == null || this.sc.hasCallerWorkspaceMutation) return locals
+        const written = new Set<string>()
+        collectWrittenVarsInStmts(stmt.body, written)
+        const carried = new Set<string>()
+        const visit = (body: readonly FieldStmt[], fresh: Set<string>): Set<string> => {
+            for (const item of body) {
+                const reads = new Set<string>()
+                if (item.kind === 'branch') {
+                    collectVarMentionsInStmts([{ ...item, branches: item.branches.map(b => ({ ...b, body: [] })) }], reads)
+                } else if (item.kind === 'loop' && item.loopKind === 'for') {
+                    collectVarMentionsInStmts([{ ...item, body: [] }], reads)
+                } else collectVarMentionsInStmts([item], reads)
+                const prior = [...reads].filter(v => written.has(v) && !fresh.has(v))
+                for (const name of prior) carried.add(name)
+                if (item.kind === 'branch') {
+                    const arms = item.branches.map(b => visit(b.body, new Set(fresh)))
+                    if (!item.hasElseOrOtherwise) arms.push(fresh)
+                    fresh = new Set([...arms[0]].filter(v => arms.every(arm => arm.has(v))))
+                    continue
+                }
+                if (item.kind === 'loop' && item.loopKind === 'for' && item.loopVar != null) {
+                    const inner = visit(item.body, new Set([...fresh, item.loopVar]))
+                    // The nested loop may execute zero times.
+                    for (const v of fresh) if (!inner.has(v)) fresh.delete(v)
+                    continue
+                }
+                if (item.kind !== 'assign' && item.kind !== 'multi_assign') {
+                    const otherWrites = new Set<string>()
+                    collectWrittenVarsInStmts([item], otherWrites)
+                    for (const name of otherWrites) {
+                        fresh.delete(name)
+                        carried.add(name)
+                    }
+                    continue
+                }
+                for (const target of item.kind === 'assign' ? [item.lhs] : item.targets) {
+                    const v = target.kind === 'var' ? target.name : 'rootName' in target ? target.rootName : undefined
+                    if (v == null) continue
+                    if (!prior.includes(v) && isTrackableLocalVar(this.sc, v) &&
+                        (target.kind === 'var' || (target.kind === 'dotted' && fresh.has(v)))) {
+                        fresh.add(v)
+                        locals.add(v)
+                    } else {
+                        fresh.delete(v)
+                        carried.add(v)
+                    }
+                }
+            }
+            return fresh
+        }
+        visit(stmt.body, new Set([stmt.loopVar]))
+        for (const v of carried) locals.delete(v)
+        return locals
+    }
+
+    private loopWriteScope (stmt: Extract<FieldStmt, { kind: 'loop' }>, name: string): PathScope {
+        let prefix: string[] | undefined
+        for (const item of stmt.body) {
+            const written = new Set<string>()
+            collectWrittenVarsInStmts([item], written)
+            if (!written.has(name)) continue
+            if (item.kind !== 'assign' || item.lhs.kind !== 'dotted' || item.lhs.rootName !== name) return { kind: 'all' }
+            const fields = item.lhs.path
+            if (prefix == null) prefix = [...fields]
+            else while (prefix.length > 0 && !isPathPrefix(prefix, fields)) prefix.pop()
+        }
+        return prefix != null && prefix.length > 0 ? { kind: 'subtree', path: prefix } : { kind: 'all' }
+    }
+
     private hasLoopEnvChanged (
         prevEnv: FieldVarEnv,
         nextEnv: FieldVarEnv,
@@ -2594,6 +2961,22 @@ class ScopeExecutionState {
                         }
                         return { kind: 'always_throws' }
                     }
+                    // MATLAB iterates over columns. Every column of a literal of
+                    // primitives has the same layout for brace indexing.
+                    if (expr.kind === 'cell_literal' && expr.dimensions != null && expr.dimensions.columns > 0 &&
+                        iterGraph.cellLayout(headerVs)?.slots.every(slot => slot.size === 0) === true) {
+                        const scalar = iterGraph.addNode({
+                            kind: 'unknown',
+                            id: iterGraph.allocId('column'),
+                            uri: this.sc.uri,
+                            range: expr.range,
+                            originClass: 'aggregate_element',
+                            inputVersions: new Set(),
+                            reason: 'Primitive cell column.',
+                            cell: { rows: expr.dimensions.rows, columns: 1, slots: Array.from({ length: expr.dimensions.rows }, () => new Set()) }
+                        })
+                        return { kind: 'exact', count: expr.dimensions.columns, canThrow: false, scalarValue: new Set([scalar]) }
+                    }
                     if (facts.count.kind === 'exact') {
                         if (facts.count.value === 0) {
                             return {
@@ -2624,8 +3007,23 @@ class ScopeExecutionState {
                 },
                 evaluateControlExpr: (expr, conditional, targetEnv) =>
                     runtime.evalLogicalExpr(expr, conditional, targetEnv),
-                execBody: (body, startEnv, conditional, capture) =>
-                    runtime.execStmts(body, startEnv, conditional, capture),
+                execBody: (body, startEnv, conditional, capture) => {
+                    const counter = stmt.loopVar
+                    if (counter == null) return runtime.execStmts(body, startEnv, conditional, capture)
+                    const original = this.scalarCounters.delete(counter)
+                    const written = new Set<string>()
+                    collectWrittenVarsInStmts(body, written)
+                    const iter = stmt.iterOrCondExpr
+                    if (iter != null && 'rawText' in iter && /^\s*1\s*:/.test(iter.rawText) && !written.has(counter)) {
+                        this.scalarCounters.add(counter)
+                    }
+                    try {
+                        return runtime.execStmts(body, startEnv, conditional, capture)
+                    } finally {
+                        if (original) this.scalarCounters.add(counter)
+                        else this.scalarCounters.delete(counter)
+                    }
+                },
                 hasEnvChanged: (prevEnv, nextEnv) =>
                     this.hasLoopEnvChanged(prevEnv, nextEnv, runtime.computeEnvVarSig),
                 onUnrollBudgetExceeded: (preLoopEnv, exitEnv) => {
@@ -2649,8 +3047,10 @@ class ScopeExecutionState {
                     }
                 },
                 onNonConverged: (preLoopEnv, exitEnv) => {
+                    const local = this.iterationLocals(stmt)
                     const allVars = new Set<string>([...preLoopEnv.versionKeys(), ...exitEnv.versionKeys()])
                     for (const v of allVars) {
+                        if (local.has(v)) continue
                         const preSig = runtime.computeEnvVarSig(preLoopEnv.getVersions(v)).sig
                         const postSig = runtime.computeEnvVarSig(exitEnv.getVersions(v)).sig
                         if (preSig !== postSig) {
@@ -2660,7 +3060,7 @@ class ScopeExecutionState {
                                     uri: this.sc.uri,
                                     range: stmt.range,
                                     expression: v,
-                                    pathScope: { kind: 'all' },
+                                    pathScope: this.loopWriteScope(stmt, v),
                                     kind: 'loop_carried_taint',
                                     role: 'all',
                                     reason: `Loop-carried struct value "${v}" did not converge within ${ScopeExecutionState.MAX_LOOP_ITERS} iterations.`
@@ -2720,6 +3120,9 @@ function fieldAnalysis<D> (
     coverage: FieldCoverageResult<D>
 ): FieldAnalysis<D> {
     const { data, failedFiles, skippedFiles } = workspace
+    if (candidates.size > 0) {
+        Logger.log(`Field candidate counts ${JSON.stringify(candidates.breakdown())}`)
+    }
     return {
         outcome: 'analyzed',
         ...coverage,
@@ -2968,6 +3371,18 @@ async function buildWorkspaceFieldGraph (
 
     // 2. Resolve calls, select specialized or ordinary statements, and evaluate definite throws.
     const fieldCalls = await FieldCallAnalysis.create(fileIRs, allScopesByKey, workspaceResolvableNamesLower, deps)
+    const keyFacts = new FieldKeyFacts(fieldCalls)
+    const numericFacts = new FieldNumericFacts(fieldCalls)
+    const fieldLoops = new FieldNameLoops(fieldCalls)
+    const cellFlows = new Map<string, Pick<PersistentCellFlow, 'bind'>>()
+    const memoized = new MemoizedValue(fieldCalls, keyFacts)
+    const singletonFactories = new Set<string>()
+    for (const file of fileIRs.values()) registerSingletonCells(file, fieldCalls, memoized, cellFlows, singletonFactories)
+    for (const sc of fieldCalls.boundScopes.values()) {
+        if (sc.persistentVars.size > 0 && sc.hasVarargin && sc.hasVarargout) {
+            cellFlows.set(sc.scopeKey, new PersistentCellFlow(sc, fieldCalls, memoized))
+        }
+    }
     const targetIR = indexedTargetIR
 
     // 3. Joint Bounded Fixed-Point Construction of Directed Value-Version Graph & Summaries
@@ -3091,9 +3506,16 @@ async function buildWorkspaceFieldGraph (
         const initialPersistentGuardCount = persistentArgDependentGuards.size
         const initialUnspecializedHelperCount = helperCalledUnspecialized.size
         const iterGraph = new VersionGraph()
+        const payloads = new CellPayloads(label => {
+            const id = iterGraph.getOrCreateParam(label, 0, label)
+            iterGraph.payloadParameters.add(id)
+            return id
+        },
+        (param, values) => iterGraph.linkCallArgToParam(param, values, true))
         const nextSummaries = new Map<string, ScopeSummary>()
         const iterCallEdgeSigs = new Set<string>()
         const iterAccesses: RecordedAccess[] = []
+        const finishEnumerations: Array<() => void> = []
         const iterAccessesBySiteKey = new Map<string, RecordedAccess>()
         const recordAccessVisit = (
             siteKey: string,
@@ -3148,9 +3570,10 @@ async function buildWorkspaceFieldGraph (
             helperContext: { readonly helperName: string, readonly callSiteUri: string, readonly callSiteRange: Range, readonly callSiteExpr: string } | null,
             callStack: ReadonlySet<string>,
             specializationDepth: number,
-            callSiteConditional = false
+            callSiteConditional = false,
+            switchInput?: { expr: FieldExpr, value: FieldStaticValue, emptyRest?: boolean }
         ): { readonly outputs: VersionSet[], readonly callerEvalMutated: boolean, readonly baseEvalMutated: boolean } => {
-            const recordTarget = sc.fileKey === targetKey
+            const recordTarget = sc.fileKey === targetKey && switchInput == null
             const hasKeySpecParams = sc.keyParamIndices.length > 0 || sc.keyListParamIndices.length > 0
             const isUnspecializedLocalHelper =
                 helperContext == null &&
@@ -3163,6 +3586,28 @@ async function buildWorkspaceFieldGraph (
                 iterUnspecializedHelpers.add(sc.scopeKey)
             }
             const scopeState = new ScopeExecutionState(sc, keySubst, keyListSubst, isUnspecializedLocalHelper)
+            const namesAt = (expr: FieldExpr | undefined, env: FieldVarEnv): readonly string[] | undefined => {
+                const known = keyFacts.get(expr)
+                if (known != null) return known
+                if (expr?.kind !== 'indexed_access' || expr.indexKind !== 'brace' || expr.base.kind !== 'var' ||
+                    expr.trailingSegments.length > 0 || expr.indexExprs.length !== 1 ||
+                    !['literal', 'var'].includes(expr.indexExprs[0].kind)) return undefined
+                let ids = env.getVersions(expr.base.name)
+                while (ids?.size === 1) {
+                    const node = iterGraph.nodes.get([...ids][0])
+                    if (node?.kind === 'unknown') return node.fieldNames
+                    if (node?.kind !== 'copy') break
+                    ids = node.from
+                }
+                return undefined
+            }
+            const keyAt = (expr: FieldExpr | undefined, env: FieldVarEnv): KeyLiteralItem | undefined => {
+                if (expr == null) return undefined
+                const subst = expr.kind === 'var' ? scopeState.activeKeySubst?.get(expr.name) : undefined
+                if (subst != null) return subst
+                const keys = namesAt(expr, env)
+                return keys?.length === 1 ? { key: keys[0], range: expr.range } : undefined
+            }
             const emitUnlinkedHere = !isUnspecializedLocalHelper
             const env = FieldVarEnv.empty()
             const returnExitEnvs: FieldVarEnv[] = []
@@ -3242,6 +3687,8 @@ async function buildWorkspaceFieldGraph (
                     scopeKey: sc.scopeKey,
                     varName: pName,
                     mode: cls.mode,
+                    singleton: singletonFactories.has(sc.scopeKey),
+                    ownDictionary: keyFacts.fields(sc, pName) != null,
                     init: new Set(),
                     label: `${sc.qualifiedName}#persistent(${pName})`
                 })
@@ -3551,7 +3998,8 @@ async function buildWorkspaceFieldGraph (
                 syntaxKind: FieldOccurrenceSyntaxKind,
                 conditional: boolean,
                 sourceSiteRange: Range = occRange,
-                unmodeledTarget?: UnmodeledLoopTarget
+                unmodeledTarget?: UnmodeledLoopTarget,
+                linkedEnumeration = false
             ): RecordedAccessVisit => {
                 const effUri = helperContext?.callSiteUri ?? sc.uri
                 const effRange = helperContext?.callSiteRange ?? occRange
@@ -3578,6 +4026,9 @@ async function buildWorkspaceFieldGraph (
                     rootVarName,
                     conditional
                 )
+                // The dynamic site already carries the uncertainty. A concrete
+                // instance of that site belongs only to the supplying argument.
+                if (linkedEnumeration) return visit
                 const fromUnmodeled = unmodeledTarget != null
                 const label = role === 'reader' ? 'Read' : 'Existence check'
                 iterUnlinked.push({
@@ -3610,12 +4061,69 @@ async function buildWorkspaceFieldGraph (
                 return result
             }
 
+            const validatedValues = new Set<VersionId>()
+            const structVectors = new Set<VersionId>()
+            const emptyReplicas = new Set<VersionId>()
+            const isVectorView = (versions: VersionSet): boolean => {
+                const stack = [...versions]
+                let guarded = false
+                const seen = new Set<VersionId>()
+                while (stack.length > 0) {
+                    const id = stack.pop() as VersionId
+                    if (structVectors.has(id)) {
+                        guarded = true
+                        continue
+                    }
+                    if (seen.has(id)) continue
+                    seen.add(id)
+                    const node = iterGraph.nodes.get(id)
+                    if (node?.kind === 'copy') stack.push(...node.from)
+                    else if (node?.kind === 'branch_join' && node.unmodeledAlternative !== true) {
+                        for (const branch of node.branches) stack.push(...branch)
+                    } else if (!emptyReplicas.has(id)) return false
+                }
+                return guarded
+            }
+            const cacheHits = new Map<FieldExpr, VersionSet>()
+            const comparedSlices = new Set<FieldExpr>()
+            const callbackRows = new WeakMap<FieldExpr, VersionSet>()
+            const recordComparedSlices = (args: readonly FieldExpr[], numeric = false): void => {
+                for (const arg of args.slice(0, 2)) {
+                    const values = numeric && arg.kind === 'composite' ? arg.subExprs : [arg]
+                    for (const v of values) {
+                        if (v.kind === 'indexed_access' && v.indexKind === 'paren' && v.trailingSegments.length === 0 &&
+                            (!numeric || v.base.kind === 'dotted_access' || v.indexExprs.some(e => e.kind === 'composite' && e.rawText.trim() === ':')) &&
+                            (v.base.kind === 'var' || v.base.kind === 'dotted_access')) comparedSlices.add(v)
+                    }
+                }
+            }
+            const refineNonStruct = (env: FieldVarEnv, arg: Extract<FieldExpr, { kind: 'var' }>): void => {
+                const from = env.getVersions(arg.name)
+                if (from == null || from.size === 0) return
+                const id = iterGraph.addNode({ kind: 'copy', id: iterGraph.allocId('validated'), uri: sc.uri, range: arg.range, from })
+                validatedValues.add(id)
+                env.assign(arg.name, new Set([id]))
+            }
+            const immediateCallbacks = new Set<FieldExpr>()
+            const testClass = sc.scope instanceof MatlabFunctionScopeInfo && sc.scope.parentScope instanceof MatlabClassdefInfo &&
+                sc.scope.parentScope.baseClasses.some(b => b.name === 'matlab.unittest.TestCase')
+                ? sc.scope.parentScope
+                : null
+            const markImmediateCallback = (callee: string, callback?: FieldExpr): void => {
+                // TestCase assertions call their literal zero-argument handle
+                // synchronously. Its body still receives ordinary call analysis.
+                if (testClass == null || sc.inputParams[0] !== 'testCase' || callback?.kind !== 'anonymous_func' ||
+                    callback.params.length !== 0 || callback.bodyExpr.kind !== 'call') return
+                const method = /^testCase\.((?:verify|assert)(?:Error|Warning|WarningFree))$/.exec(callee)?.[1]
+                if (method != null && !testClass.classInfo.functionScopes.has(method)) immediateCallbacks.add(callback)
+            }
             const evalExprBody = (expr: FieldExpr, conditional: boolean, curEnv: FieldVarEnv, suppressBaseRead = false): VersionSet => {
                 switch (expr.kind) {
                     case 'literal':
                         return new Set()
                     case 'var': {
-                        if (scopeState.activeKeySubst?.has(expr.name) === true || scopeState.activeLambdaParams.has(expr.name)) {
+                        if (scopeState.activeLambdaParams.has(expr.name)) return curEnv.getVersions(expr.name) ?? new Set()
+                        if (scopeState.activeKeySubst?.has(expr.name) === true) {
                             return new Set()
                         }
                         if (
@@ -3638,7 +4146,13 @@ async function buildWorkspaceFieldGraph (
                                 return outs[0] ?? new Set()
                             }
                         }
-                        const varVs = getVarVersions(curEnv, expr.name, expr.range)
+                        // A definite non-struct value has no version. Keep it distinct from an unbound input.
+                        const primitive = (curEnv.isDefinitelyAssigned(expr.name) && !curEnv.hasVersions(expr.name)) ||
+                            (curEnv.getVersions(expr.name)?.size === 0 && sc.localVarNames.has(expr.name) && !sc.hasCallerWorkspaceMutation)
+                        const varVs = !suppressBaseRead && primitive &&
+                            curEnv.getUnmodeledLoopInputs(expr.name) == null && isTrackableLocalVar(sc, expr.name)
+                            ? new Set<VersionId>()
+                            : getVarVersions(curEnv, expr.name, expr.range)
                         if (
                             !curEnv.isDefinitelyAssigned(expr.name) &&
                             !sc.globalVars.has(expr.name) &&
@@ -3660,6 +4174,7 @@ async function buildWorkspaceFieldGraph (
                                     enclosingScope: sc.qualifiedName,
                                     scopeKey: sc.scopeKey,
                                     cursorKind: 'var_read',
+                                    guardedValues: cacheHits.get(expr),
                                     versions: varVs
                                 })
                             }
@@ -3725,8 +4240,47 @@ async function buildWorkspaceFieldGraph (
                     }
                     case 'dynamic_field': {
                         const baseVs = evalExpr(expr.base, conditional, curEnv, true)
+                        const loop = fieldLoops.get(expr)
+                        if (loop != null && expr.base.kind === 'var') {
+                            const owner = expr.base.name
+                            if (loop.recursive && helperContext == null) {
+                                const visit = { read: expr.range, names: loop.names.range }
+                                iterGraph.recursiveVisits.set(visit.read, visit)
+                                iterGraph.recursiveVisits.set(visit.names, visit)
+                            }
+                            const visitFields = (source: VersionSet, path: readonly string[], key: string): void => {
+                                const full = [...path, key]
+                                emitAccess('reader', source, full, owner, expr.range, expr.rawText, 'helper_read', true, expr.range, undefined, true)
+                                emitAccess('existence_check', source, full, owner, loop.names.range, loop.names.rawText, 'helper_existence_check',
+                                    true, loop.names.range, undefined, true)
+                            }
+                            const concrete = !hasParamDependency(baseVs) && baseVs.size > 0
+                            const known = concrete ? iterGraph.collectKnownTopLevelKeys(baseVs) : undefined
+                            if (known?.isComplete === true && !loop.recursive) {
+                                const values = new Set<VersionId>()
+                                for (const key of known.keys) {
+                                    visitFields(baseVs, [], key)
+                                    for (const id of iterGraph.projectVersions(baseVs, [key], sc.uri, expr.range)) values.add(id)
+                                }
+                                return values
+                            }
+                            // Callers may be analyzed later. Bind each concrete value separately,
+                            // retaining the original uncertainty for dynamic and recursive inputs.
+                            finishEnumerations.push(() => iterGraph.visitEnumeratedFields(baseVs, loop.recursive, visitFields))
+                        }
                         // Check parametric key substitution!
-                        const subst = expr.keyVarName != null ? scopeState.activeKeySubst?.get(expr.keyVarName) : undefined
+                        const choices = keyFacts.selections.get(expr.keyExpr)
+                        if (choices != null) {
+                            const result = new Set<VersionId>()
+                            for (const key of choices) {
+                                emitAccess('reader', baseVs, [key], fieldReceiver(expr.base).rootVarName,
+                                    expr.keyRange, expr.rawText, 'helper_read', true, expr.range,
+                                    unmodeledLoopTargetForBase(expr.base, curEnv))
+                                for (const id of iterGraph.projectVersions(baseVs, [key], sc.uri, expr.range)) result.add(id)
+                            }
+                            return result
+                        }
+                        const subst = keyAt(expr.keyExpr, curEnv)
                         if (subst != null) {
                             if (!isValidMatlabFieldName(subst.key)) {
                                 return new Set()
@@ -3776,6 +4330,8 @@ async function buildWorkspaceFieldGraph (
                                 unsupportedReason: `Dynamic field selector "${expr.rawText}" cannot be statically targeted.`
                             })
                         }
+                        const excluded = keyFacts.excluded.get(expr)
+                        if (excluded != null) iterGraph.excludedKeys.set(expr.range, excluded)
                         const reason = `Dynamic field read "${expr.rawText}".`
                         iterGraph.addTaint(baseVs, {
                             uri: sc.uri,
@@ -3794,6 +4350,8 @@ async function buildWorkspaceFieldGraph (
                                 expression: expr.rawText,
                                 role: 'reader',
                                 isDynamic: true,
+                                possibleKeys: namesAt(expr.keyExpr, curEnv) ?? keyFacts.argumentNames(sc, expr.keyExpr),
+                                directMember: true,
                                 path: [],
                                 baseVersions: baseVs,
                                 ...unmodeledLoopRecordFields(unmodeledTarget),
@@ -3813,10 +4371,54 @@ async function buildWorkspaceFieldGraph (
                         return new Set([dynProj])
                     }
                     case 'indexed_access': {
+                        if (expr.indexKind === 'paren') markImmediateCallback(expr.rawText.split('(', 1)[0].trim(), expr.indexExprs[0])
+                        // A method on a formal receiver is parsed as indexing.
+                        if (expr.indexKind === 'paren' && expr.trailingSegments.length === 0 && expr.base.kind === 'dotted_access' &&
+                            expr.base.rootName === 'testCase' && sc.inputParams.includes(expr.base.rootName) &&
+                            /^(verify|assert|assume|fatalAssert)Equal$/.test(expr.base.path.join('.'))) {
+                            recordComparedSlices(expr.indexExprs)
+                        }
                         const baseVs = evalExpr(expr.base, conditional, curEnv)
                         for (const idx of expr.indexExprs) {
                             evalExpr(idx, conditional, curEnv)
                         }
+                        // A direct slice passed to a read-only comparison has no
+                        // field selector. Its index expressions still run above.
+                        if (comparedSlices.has(expr)) return baseVs
+                        if (expr.indexKind === 'paren' && expr.trailingSegments.length === 0 && expr.base.kind === 'var' &&
+                            expr.indexExprs.length === 1 && isVectorView(baseVs)) return baseVs
+                        // A static selection on a function result has no intervening array index.
+                        if (expr.base.kind === 'call' && expr.indexKind === 'paren' && expr.indexExprs.length === 0 &&
+                            expr.trailingSegments.length > 0 && expr.trailingSegments.every(s => s.kind === 'static') &&
+                            typeof fieldCalls.getBound(sc, expr.base.calleeName) === 'object') {
+                            const path = expr.trailingSegments.map(s => s.name)
+                            const range = expr.trailingSegments[path.length - 1].range
+                            emitAccess('reader', baseVs, path, '<expr>', range, expr.rawText, 'dotted_read', conditional)
+                            return iterGraph.projectVersions(baseVs, path, sc.uri, range)
+                        }
+                        if (expr.indexKind === 'brace' && expr.trailingSegments.length === 0) {
+                            const layout = iterGraph.cellLayout(baseVs)
+                            if (layout != null) {
+                                const values = readCellSlots(layout, expr.indexExprs, scopeState.scalarCounters)
+                                if (values != null) return values
+                            }
+                            const index = expr.indexExprs[0]
+                            if (keyFacts.canBindSlots(sc) && expr.base.kind === 'var' && expr.base.name === 'varargin' &&
+                                expr.indexExprs.length === 1 && index?.kind === 'literal' && index.numericValue != null &&
+                                Number.isInteger(index.numericValue) && index.numericValue > 0 && baseVs.size === 1) {
+                                const formal = iterGraph.nodes.get([...baseVs][0])
+                                if (formal?.kind === 'param' && formal.scopeKey === sc.scopeKey &&
+                                    formal.paramIndex === sc.inputParams.length - 1) {
+                                    // Bind a constant varargin subscript independently of the other slots.
+                                    const slot = formal.paramIndex + index.numericValue
+                                    return new Set([iterGraph.getOrCreateParam(sc.scopeKey, slot,
+                                        sc.qualifiedName + '#varargin{' + String(index.numericValue) + '}')])
+                                }
+                            }
+                        }
+                        if (expr.indexKind === 'paren' && expr.trailingSegments.length === 0 && baseVs.size === 0) return new Set()
+                        if (expr.indexKind === 'paren' && expr.trailingSegments.length === 0 && baseVs.size > 0 &&
+                            [...baseVs].every(id => validatedValues.has(id))) return new Set()
                         let hasDynamic = false
                         const staticTrail: string[] = []
                         for (const seg of expr.trailingSegments) {
@@ -3863,6 +4465,7 @@ async function buildWorkspaceFieldGraph (
                                 expression: expr.rawText,
                                 role: 'reader',
                                 isDynamic: hasDynamic,
+                                directMember: hasDynamic && expr.indexKind === 'paren' && expr.trailingSegments.length === 1,
                                 path: staticTrail,
                                 baseVersions: baseVs,
                                 ...unmodeledLoopRecordFields(unmodeledTarget),
@@ -3875,6 +4478,12 @@ async function buildWorkspaceFieldGraph (
                             uri: sc.uri,
                             range: expr.range,
                             originClass: 'aggregate_element',
+                            container: expr.indexKind === 'paren' && expr.trailingSegments.length === 0 ? baseVs : undefined,
+                            cellSlot: expr.indexKind === 'brace' && expr.trailingSegments.length === 0 &&
+                                expr.indexExprs.length === 1 && expr.indexExprs[0].kind === 'literal' &&
+                                expr.indexExprs[0].numericValue != null && Number.isInteger(expr.indexExprs[0].numericValue)
+                                ? expr.indexExprs[0].numericValue - 1
+                                : undefined,
                             inputVersions: baseVs,
                             reason
                         })
@@ -3894,6 +4503,25 @@ async function buildWorkspaceFieldGraph (
                         return new Set([unkId])
                     }
                     case 'struct_literal': {
+                        const isNonCell = (value: FieldExpr): boolean => {
+                            if (value.kind === 'struct_literal') return true
+                            if (numericFacts.proves(sc, value)) return true
+                            if (value.kind === 'indexed_access' && value.indexKind === 'brace' &&
+                                value.base.kind === 'var' && value.trailingSegments.length === 0) {
+                                const source = curEnv.getVersions(value.base.name)
+                                const layout = source == null ? undefined : iterGraph.cellLayout(source)
+                                const slots = layout == null ? null : readCellSlots(layout, value.indexExprs, scopeState.scalarCounters)
+                                return slots != null && (slots.size === 0 || iterGraph.isNonCellValue(slots))
+                            }
+                            const ids = value.kind === 'var' ? curEnv.getVersions(value.name) : undefined
+                            return (ids != null && (iterGraph.isNonCellValue(ids) ||
+                                (ids.size > 0 && [...ids].every(id => validatedValues.has(id))))) ||
+                                isProvenNonCellValueExpr(value, name => fieldCalls.getBound(sc, name) === 'external' &&
+                                    !fieldCalls.isBuiltinShadowedInWorkspace(sc, name))
+                        }
+                        const shape = expr.shape === 'unknown_cell'
+                            ? deriveStructLiteralShape(expr.operands, isNonCell)
+                            : expr
                         const fields = new Map<string, VersionSet>()
                         const fieldWrites = new Map<string, FieldPathOccurrence>()
                         const slId = iterGraph.allocId('sl')
@@ -3912,7 +4540,7 @@ async function buildWorkspaceFieldGraph (
                             if (!isValidMatlabFieldName(knownKey.key) || operand.valueExpr == null) {
                                 continue
                             }
-                            fields.set(knownKey.key, valVs)
+                            fields.set(knownKey.key, [...valVs].every(id => validatedValues.has(id)) ? new Set() : valVs)
                             fieldWrites.set(knownKey.key, {
                                 uri: sc.uri,
                                 range: knownKey.range,
@@ -3925,12 +4553,21 @@ async function buildWorkspaceFieldGraph (
                             })
                         }
 
+                        const checkAtCall = shape.shape === 'unknown_cell' &&
+                            fields.size === expr.operands.length && expr.operands.every(op => op.valueExpr != null &&
+                                (op.valueWrapper !== 'direct' || op.valueExpr.kind === 'var' || op.valueExpr.kind === 'dotted_access' || isNonCell(op.valueExpr)))
+                            ? expr.operands.flatMap(op => op.valueWrapper === 'direct' && op.valueExpr != null &&
+                                (op.valueExpr.kind === 'var' || op.valueExpr.kind === 'dotted_access') && op.knownKey != null && !isNonCell(op.valueExpr)
+                                ? [op.knownKey.key]
+                                : [])
+                            : undefined
                         iterGraph.addNode({
                             kind: 'struct_literal',
                             id: slId,
+                            checkAtCall,
                             uri: sc.uri,
                             range: expr.range,
-                            shape: expr.shape,
+                            shape: shape.shape,
                             fields,
                             fieldWrites,
                             label: `${sc.qualifiedName}#struct@${expr.range.start.line + 1}`
@@ -3955,7 +4592,7 @@ async function buildWorkspaceFieldGraph (
                             }
                         }
 
-                        if (expr.shape !== 'scalar') {
+                        if (shape.shape !== 'scalar') {
                             iterGraph.addTaint(new Set([slId]), {
                                 uri: sc.uri,
                                 range: expr.range,
@@ -3963,7 +4600,7 @@ async function buildWorkspaceFieldGraph (
                                 pathScope: { kind: 'all' },
                                 kind: 'non_scalar_indexing',
                                 role: 'all',
-                                reason: expr.shapeReason ?? 'struct(...) literal is not provably scalar.'
+                                reason: shape.shapeReason ?? 'struct(...) literal is not provably scalar.'
                             })
                         }
                         if (hasDynamicKey) {
@@ -4017,8 +4654,15 @@ async function buildWorkspaceFieldGraph (
                                 }
                             }
                         } else {
-                            const subst = expr.keyVarName != null ? scopeState.activeKeySubst?.get(expr.keyVarName) : undefined
-                            if (subst != null) {
+                            const subst = keyAt(expr.dynamicKey, curEnv)
+                            const choices = expr.dynamicKey != null ? keyFacts.selections.get(expr.dynamicKey) : undefined
+                            if (choices != null && expr.dynamicKey != null) {
+                                for (const key of choices) {
+                                    emitAccess('existence_check', baseVs, [key], fieldReceiver(expr.base).rootVarName,
+                                        expr.dynamicKey.range, expr.rawText, 'helper_existence_check', true, expr.range,
+                                        unmodeledLoopTargetForBase(expr.base, curEnv))
+                                }
+                            } else if (subst != null) {
                                 if (isValidMatlabFieldName(subst.key)) {
                                     if (helperContext == null) {
                                         if (shouldRecordUsageCursor(subst.range)) {
@@ -4073,6 +4717,8 @@ async function buildWorkspaceFieldGraph (
                                         expression: expr.rawText,
                                         role: 'existence_check',
                                         isDynamic: true,
+                                        possibleKeys: namesAt(expr.dynamicKey, curEnv),
+                                        directMember: true,
                                         path: [],
                                         baseVersions: baseVs,
                                         ...unmodeledLoopRecordFields(unmodeledTarget),
@@ -4085,34 +4731,58 @@ async function buildWorkspaceFieldGraph (
                     }
                     case 'fieldnames': {
                         const baseVs = evalExpr(expr.base, conditional, curEnv, true)
+                        let fieldNames = expr.base.kind === 'var' ? keyFacts.fields(sc, expr.base.name) : undefined
+                        if (fieldNames == null && baseVs.size > 0 && !hasParamDependency(baseVs)) {
+                            const keys = iterGraph.collectKnownTopLevelKeys(baseVs)
+                            if (keys.isComplete) fieldNames = [...keys.keys]
+                        }
                         const reason = `fieldnames(...) introspection "${expr.rawText}".`
-                        iterGraph.addTaint(baseVs, {
-                            uri: sc.uri,
-                            range: expr.range,
-                            expression: expr.rawText,
-                            pathScope: { kind: 'all' },
-                            kind: 'fieldnames_introspection',
-                            role: 'existence_check',
-                            reason
-                        })
-                        if (emitUnlinkedHere) {
-                            const unmodeledTarget = unmodeledLoopTargetForBase(expr.base, curEnv)
-                            iterUnlinked.push({
+                        const excluded = keyFacts.excluded.get(expr)
+                        if (excluded != null) {
+                            iterGraph.excludedKeys.set(expr.range, excluded)
+                            for (const name of excluded) {
+                                emitAccess('existence_check', baseVs, [name], fieldReceiver(expr.base).rootVarName,
+                                    expr.range, expr.rawText, 'helper_existence_check', true)
+                            }
+                        }
+                        const allowed = keyFacts.checkedFields.get(expr)
+                        if (allowed != null || (fieldLoops.enumerated(expr) && fieldNames != null && !hasParamDependency(baseVs))) {
+                            for (const name of allowed ?? fieldNames ?? []) {
+                                emitAccess('existence_check', baseVs, [name], fieldReceiver(expr.base).rootVarName,
+                                    expr.range, expr.rawText, 'helper_existence_check', true)
+                            }
+                        } else {
+                            iterGraph.addTaint(baseVs, {
                                 uri: sc.uri,
                                 range: expr.range,
                                 expression: expr.rawText,
+                                pathScope: { kind: 'all' },
+                                kind: 'fieldnames_introspection',
                                 role: 'existence_check',
-                                isDynamic: true,
-                                path: [],
-                                baseVersions: baseVs,
-                                kind: unmodeledTarget != null ? 'fieldnames_introspection' : undefined,
-                                ...unmodeledLoopRecordFields(unmodeledTarget),
                                 reason
                             })
+                            if (emitUnlinkedHere) {
+                                const unmodeledTarget = unmodeledLoopTargetForBase(expr.base, curEnv)
+                                iterUnlinked.push({
+                                    uri: sc.uri,
+                                    range: expr.range,
+                                    expression: expr.rawText,
+                                    role: 'existence_check',
+                                    isDynamic: true,
+                                    path: [],
+                                    baseVersions: baseVs,
+                                    possibleKeys: fieldNames,
+                                    directMember: true,
+                                    kind: unmodeledTarget != null ? 'fieldnames_introspection' : undefined,
+                                    ...unmodeledLoopRecordFields(unmodeledTarget),
+                                    reason
+                                })
+                            }
                         }
                         const namesId = iterGraph.addNode({
                             kind: 'unknown',
                             id: iterGraph.allocId('fieldnames_ret'),
+                            fieldNames,
                             uri: sc.uri,
                             range: expr.range,
                             originClass: 'independent_external_api',
@@ -4167,7 +4837,7 @@ async function buildWorkspaceFieldGraph (
                             }
                             return curVs
                         }
-                        const subst = expr.keyVarName != null ? scopeState.activeKeySubst?.get(expr.keyVarName) : undefined
+                        const subst = keyAt(expr.dynamicKey, curEnv)
                         if (subst != null) {
                             if (!isValidMatlabFieldName(subst.key)) {
                                 return baseVs
@@ -4234,6 +4904,8 @@ async function buildWorkspaceFieldGraph (
                                 expression: expr.rawText,
                                 role: 'producer',
                                 isDynamic: true,
+                                possibleKeys: namesAt(expr.dynamicKey, curEnv),
+                                directMember: true,
                                 path: [],
                                 baseVersions: baseVs,
                                 kind: 'dynamic_rmfield',
@@ -4435,6 +5107,8 @@ async function buildWorkspaceFieldGraph (
                         for (const p of expr.params) {
                             lambdaEnv.clear(p)
                         }
+                        const row = callbackRows.get(expr)
+                        if (row != null) lambdaEnv.assign(expr.params[0], row)
                         scopeState.withLambdaParams(expr.params, () => {
                             try {
                                 evalExpr(expr.bodyExpr, true, lambdaEnv)
@@ -4454,7 +5128,7 @@ async function buildWorkspaceFieldGraph (
                             inputVersions: capturedSet,
                             reason: `Anonymous function handle "${expr.rawText}" captures struct state for deferred invocation.`
                         })
-                        if (capturedSet.size > 0) {
+                        if (capturedSet.size > 0 && !immediateCallbacks.has(expr)) {
                             iterGraph.addTaint(capturedSet, {
                                 uri: sc.uri,
                                 range: expr.range,
@@ -4469,8 +5143,10 @@ async function buildWorkspaceFieldGraph (
                     }
                     case 'cell_literal': {
                         const inputs = new Set<VersionId>()
+                        const slots: VersionSet[] = []
                         for (const el of expr.elements) {
                             const ev = evalExpr(el, conditional, curEnv)
+                            slots.push(ev)
                             for (const id of ev) {
                                 inputs.add(id)
                             }
@@ -4482,6 +5158,7 @@ async function buildWorkspaceFieldGraph (
                             range: expr.range,
                             originClass: 'aggregate_element',
                             inputVersions: inputs,
+                            cell: expr.dimensions == null ? undefined : { ...expr.dimensions, slots },
                             reason: 'Cell array literal.'
                         })
                         return new Set([cellId])
@@ -4496,18 +5173,38 @@ async function buildWorkspaceFieldGraph (
                     }
                     case 'composite': {
                         const inputs = new Set<VersionId>()
+                        const arithmetic = expr.arithmetic?.every(op => !workspaceResolvableNamesLower.has(op) &&
+                            !fieldCalls.isBuiltinShadowedInWorkspace(sc, op)) === true
+                        if (arithmetic) recordComparedSlices(expr.subExprs, true)
                         for (const sub of expr.subExprs) {
                             const sv = evalExpr(sub, conditional, curEnv)
                             for (const id of sv) {
                                 inputs.add(id)
                             }
                         }
-                        if (expr.isProvenNonCellScalar && inputs.size === 0) {
+                        if (expr.subExprs.length === 1 && /^\w+\s*\(\s*:\s*\)\s*\.?'$/.test(expr.rawText) &&
+                            isVectorView(inputs)) return inputs
+                        if (arithmetic) {
+                            for (const sub of expr.subExprs) {
+                                if (sub.kind === 'var' && isTrackableLocalVar(sc, sub.name)) refineNonStruct(curEnv, sub)
+                            }
+                        }
+                        const numericRange = /^\s*[-+]?\w+\s*:\s*[-+]?\w+\s*$/.test(expr.rawText) &&
+                            !fieldCalls.isBuiltinShadowedInWorkspace(sc, 'colon')
+                        if (arithmetic || ((expr.isProvenNonCellScalar || numericRange) && [...inputs].every(id => validatedValues.has(id)))) {
                             return new Set()
                         }
                         const compId = iterGraph.addNode({
                             kind: 'unknown',
                             id: iterGraph.allocId('comp'),
+                            container: /^\s*\[\s*[\w.]+(?:\s*[,;]\s*[\w.]+)+\s*\]\s*$/.test(expr.rawText) &&
+                                !fieldCalls.isBuiltinShadowedInWorkspace(sc, 'horzcat') && !fieldCalls.isBuiltinShadowedInWorkspace(sc, 'vertcat')
+                                ? inputs
+                                : undefined,
+                            nonCell: expr.isProvenNonCellScalar,
+                            numericProduct: expr.isProvenNonCellScalar &&
+                                /^\s*\w+(?:\([^()]*\))?\s*\.\*/.test(expr.rawText) &&
+                                !fieldCalls.isBuiltinShadowedInWorkspace(sc, 'times'),
                             uri: sc.uri,
                             range: expr.range,
                             originClass: 'opaque_expr',
@@ -4542,6 +5239,11 @@ async function buildWorkspaceFieldGraph (
                     (other, otherConditional) => {
                         if (other.kind === 'literal') {
                             return UNKNOWN_LOGICAL_OUTCOME
+                        }
+                        if (switchInput?.emptyRest != null && other.kind === 'call' && other.calleeName === 'isempty' &&
+                            other.args.length === 1 && other.args[0].kind === 'var' && other.args[0].name === 'varargin' &&
+                            fieldCalls.getBound(sc, 'isempty') === 'external' && !fieldCalls.isBuiltinShadowedInWorkspace(sc, 'isempty')) {
+                            return switchInput.emptyRest ? TRUE_LOGICAL_OUTCOME : FALSE_LOGICAL_OUTCOME
                         }
                         try {
                             evalExpr(other, otherConditional, curEnv)
@@ -4609,8 +5311,44 @@ async function buildWorkspaceFieldGraph (
                 curEnv: FieldVarEnv,
                 minOutputs: number
             ): VersionSet[] => {
-                const argVersions: VersionSet[] = callExpr.args.map(a => evalExpr(a, conditional, curEnv))
                 const resolved = fieldCalls.getBound(sc, callExpr.calleeName) ?? 'external'
+                if (resolved === 'external') markImmediateCallback(callExpr.calleeName, callExpr.args[0])
+                const assertion = resolved === 'external' && callExpr.calleeComponents.length === 2 &&
+                    callExpr.calleeComponents[0].name === 'testCase' &&
+                    /^(verify|assert|assume|fatalAssert)/.test(callExpr.calleeComponents[1].name)
+                if (assertion && /Equal$/.test(callExpr.calleeName)) recordComparedSlices(callExpr.args)
+                if (resolved === 'external' && /^(isfinite|isnan|isinf|double|single|all|any|abs)$/.test(callExpr.calleeName) &&
+                    !fieldCalls.isBuiltinShadowedInWorkspace(sc, callExpr.calleeName)) recordComparedSlices(callExpr.args, true)
+                const argVersions: VersionSet[] = []
+                const boundTables = new Set<number>()
+                for (const [index, a] of callExpr.args.entries()) {
+                    if (a.kind === 'anonymous_func' && a.params.length > 0 && typeof resolved === 'object') {
+                        callbackRows.delete(a)
+                        const table = callbackTable(resolved, index)
+                        const layout = table == null ? undefined : iterGraph.cellLayout(argVersions[table])
+                        if (layout != null && table != null) {
+                            const columns = Array.from({ length: layout.columns }, () => new Set<VersionId>())
+                            layout.slots.forEach((slot, i) => {
+                                for (const id of slot) columns[i % layout.columns].add(id)
+                            })
+                            if (fieldCalls.getBound(resolved, 'size') === 'external' &&
+                                !fieldCalls.isBuiltinShadowedInWorkspace(resolved, 'size') &&
+                                onlyCallbackRows(resolved, table, index, columns.map(c => c.size === 0))) boundTables.add(table)
+                            callbackRows.set(a, new Set([iterGraph.addNode({
+                                kind: 'unknown',
+                                id: iterGraph.allocId('row'),
+                                uri: sc.uri,
+                                range: a.range,
+                                originClass: 'aggregate_element',
+                                cell: { rows: 1, columns: columns.length, slots: columns },
+                                inputVersions: unionSets(...columns),
+                                reason: 'Callback receives one row of the cell table.'
+                            })]))
+                        }
+                    }
+                    const ids = evalExpr(a, conditional, curEnv)
+                    argVersions.push(ids.size > 0 && [...ids].every(id => validatedValues.has(id)) ? new Set<VersionId>() : ids)
+                }
                 const outCount = Math.max(1, minOutputs)
                 if (fieldCalls.classifyBoundCallEffect(sc, callExpr) === 'possible_throw') {
                     recordPossibleThrow(curEnv)
@@ -4636,7 +5374,11 @@ async function buildWorkspaceFieldGraph (
                             id: iterGraph.allocId('ambig_ret'),
                             uri: sc.uri,
                             range: callExpr.range,
-                            originClass: 'dependent_external_api',
+                            // The verified factory has a single no-argument constructor
+                            // and initializes its private store with an empty struct.
+                            originClass: resolved === 'unavailable' && singletonFactories.has(sc.scopeKey) && callExpr.args.length === 0
+                                ? 'independent_external_api'
+                                : 'dependent_external_api',
                             inputVersions: allInputs,
                             reason
                         })
@@ -4646,8 +5388,29 @@ async function buildWorkspaceFieldGraph (
                 if (resolved === 'external') {
                     const lowerName = callExpr.calleeName.toLowerCase()
                     const allInputs = unionSets(...argVersions)
+                    if (lowerName === 'randstream') {
+                        const stream = iterGraph.addNode({
+                            kind: 'unknown',
+                            id: iterGraph.allocId('stream'),
+                            stream: !fieldCalls.isBuiltinShadowedInWorkspace(sc, callExpr.calleeName),
+                            uri: sc.uri,
+                            range: callExpr.range,
+                            originClass: 'independent_external_api',
+                            inputVersions: new Set(),
+                            reason: 'RandStream returns a class instance.'
+                        })
+                        return [new Set([stream])]
+                    }
 
                     // Inline non-retroactive dynamic workspace mutations (`eval`/`evalc`/`evalin`/`assignin`/`run`)
+                    const captured = callExpr.capturedCall
+                    if (captured != null && minOutputs <= 1 && typeof fieldCalls.getBound(sc, captured.calleeName) === 'object' &&
+                        !fieldCalls.isBuiltinShadowedInWorkspace(sc, 'evalc') && captured.args.every(a =>
+                        a.kind !== 'call' || (fieldCalls.getBound(sc, a.calleeName) === 'external' &&
+                                !fieldCalls.isBuiltinShadowedInWorkspace(sc, a.calleeName)))) {
+                        evalCallExpr(captured, conditional, curEnv, 0)
+                        return [new Set()]
+                    }
                     const evalTarget = !sc.shadowedBuiltins.has(lowerName)
                         ? classifyEvalWorkspaceCall(callExpr.calleeName, callExpr.args)
                         : null
@@ -4685,8 +5448,32 @@ async function buildWorkspaceFieldGraph (
                     }
 
                     // Harmless pure MATLAB scalar/validation builtins (e.g. `isstruct(cfg)`, `isscalar(cfg)`, `numel(x)`)
-                    if (HARMLESS_PURE_EXTERNAL_BUILTINS.has(lowerName)) {
+                    if (HARMLESS_PURE_EXTERNAL_BUILTINS.has(lowerName) ||
+                        (lowerName === 'repmat' && (argVersions[0]?.size === 0 ||
+                            /^repmat\(\s*\(\s*1\s*:\s*[A-Za-z]\w*\s*\)\s*\.?'\s*,/.test(callExpr.rawText)))) {
                         return Array.from({ length: outCount }, () => new Set())
+                    }
+
+                    // Dimensions affect the layout, but only the first argument supplies elements.
+                    // Retain aggregate uncertainty for queries about a particular element.
+                    if ((lowerName === 'repmat' || lowerName === 'reshape') && argVersions.length >= 2 &&
+                        !fieldCalls.isBuiltinShadowedInWorkspace(sc, lowerName)) {
+                        const input = argVersions[0]
+                        if (input.size === 0) return [new Set()]
+                        if (isVectorView(input)) return [input]
+                        const array = iterGraph.addNode({
+                            kind: 'unknown',
+                            id: iterGraph.allocId('array'),
+                            uri: sc.uri,
+                            range: callExpr.range,
+                            originClass: 'aggregate_element',
+                            container: input,
+                            inputVersions: input,
+                            reason: lowerName + ' preserves element values.'
+                        })
+                        const first = callExpr.args[0]
+                        if (first?.kind === 'struct_literal' && first.operands.length === 0) emptyReplicas.add(array)
+                        return [new Set([array])]
                     }
 
                     // Independent stateless external constructor allowlist (`jsondecode(fileread(...))`)
@@ -4707,11 +5494,7 @@ async function buildWorkspaceFieldGraph (
 
                     // TestCase assertion methods (`testCase.verifyEqual(a, b)`): read-only verification calls,
                     // NOT unknown struct mutations!
-                    if (
-                        callExpr.calleeComponents.length === 2 &&
-                        callExpr.calleeComponents[0].name === 'testCase' &&
-                        /^(verify|assert|assume|fatalAssert)/.test(callExpr.calleeComponents[1].name)
-                    ) {
+                    if (assertion) {
                         return Array.from({ length: outCount }, () => new Set())
                     }
 
@@ -4765,7 +5548,34 @@ async function buildWorkspaceFieldGraph (
 
                 // Resolved workspace callee `resolved`!
                 const callee = resolved
+                const rest = callee.inputParams.length - 1
+                if (callee.inputParams[rest] === 'varargin') {
+                    const slots = argVersions.splice(rest)
+                    argVersions.push(new Set([iterGraph.addNode({
+                        kind: 'unknown',
+                        id: iterGraph.allocId('args'),
+                        uri: sc.uri,
+                        range: callExpr.range,
+                        originClass: 'aggregate_element',
+                        cell: { rows: 1, columns: slots.length, slots },
+                        inputVersions: unionSets(...slots),
+                        reason: 'Variable-length input argument list.'
+                    })]))
+                    argVersions.push(...slots)
+                }
                 const callSiteId = `${sc.scopeKey}@${callExpr.range.start.line}:${callExpr.range.start.character}->${callee.scopeKey}`
+                const retained = new Map<number, Set<VersionId>>()
+                cellFlows.get(callee.scopeKey)?.bind(callExpr.args, keyFacts, (channel, transfer, key) => {
+                    if (transfer.direction === 'input') {
+                        const values = argVersions[transfer.index]
+                        if (values != null) payloads.bind(channel, key, values)
+                    } else {
+                        const param = payloads.bind(channel, key)
+                        const ids = retained.get(transfer.index) ?? new Set<VersionId>()
+                        ids.add(param)
+                        retained.set(transfer.index, ids)
+                    }
+                })
 
                 // Cycle check
                 if (callStack.has(callee.scopeKey)) {
@@ -4981,11 +5791,15 @@ async function buildWorkspaceFieldGraph (
                             dirtyScopes.add(callee.scopeKey)
                         }
                     }
-                    for (let k = 0; k < Math.min(argVersions.length, callee.inputParams.length); k++) {
-                        const pName = callee.inputParams[k]
-                        if (pName != null && argVersions[k].size > 0) {
+                    for (let k = 0; k < argVersions.length; k++) {
+                        const pName = callee.hasVarargin && k > rest ? 'varargin{' + String(k - rest) + '}' : callee.inputParams[k]
+                        if (pName != null) {
                             const paramId = iterGraph.getOrCreateParam(callee.scopeKey, k, `${callee.qualifiedName}#param[${k}](${pName})`)
-                            iterGraph.linkCallArgToParam(paramId, argVersions[k], conditional)
+                            if (argVersions[k].size === 0) {
+                                iterGraph.primitiveArguments.add(paramId)
+                                continue
+                            }
+                            iterGraph.linkCallArgToParam(paramId, argVersions[k], conditional, boundTables.has(k))
                             const edgeSig = `${callSiteId}|${k}|${conditional ? '1' : '0'}|${describeVersionSetSig(iterGraph, argVersions[k], 0, versionSetSigMemo)}`
                             iterCallEdgeSigs.add(edgeSig)
                             if (!prevCallEdgeSigs.has(edgeSig)) {
@@ -4996,14 +5810,34 @@ async function buildWorkspaceFieldGraph (
                     }
                 }
 
-                // Obtain callee's symbolic output summary in THIS iterGraph (memoized per scopeKey)
-                // and instantiate specifically for THIS call site!
-                let curCalleeSummary = currentIterSummaries.get(callee.scopeKey)
+                // A switch on an unchanged input can select a different varargout
+                // layout for each operation. Keep the generic summary for unknown callers.
+                let summaryKey = callee.scopeKey
+                let selector: typeof switchInput
+                if (callee.hasVarargout && !callee.hasCallerWorkspaceMutation) {
+                    const branch = callee.statements.find(s => s.kind === 'branch' && s.switchExpr != null)
+                    if (branch?.kind === 'branch' && branch.switchExpr?.kind === 'var') {
+                        const name = branch.switchExpr.name
+                        const input = callee.inputParams.indexOf(name)
+                        const literal = staticFieldValue(callExpr.args[input])
+                        const writes = new Set<string>()
+                        collectWrittenVarsInStmts(callee.statements, writes)
+                        if (literal != null && !writes.has(name) && isTrackableLocalVar(callee, name)) {
+                            const emptyRest = callee.hasVarargin && !writes.has('varargin') &&
+                                !callExpr.args.some(arg => arg.kind === 'indexed_access' && arg.indexKind === 'brace')
+                                ? callExpr.args.length === rest
+                                : undefined
+                            selector = { expr: branch.switchExpr, value: literal, emptyRest }
+                            summaryKey += '|switch:' + JSON.stringify([literal, emptyRest])
+                        }
+                    }
+                }
+                let curCalleeSummary = currentIterSummaries.get(summaryKey)
                 if (curCalleeSummary == null) {
                     const nextStack = new Set(callStack)
                     nextStack.add(callee.scopeKey)
-                    curCalleeSummary = evaluateScope(callee, null, null, null, null, nextStack, specializationDepth, false)
-                    currentIterSummaries.set(callee.scopeKey, curCalleeSummary)
+                    curCalleeSummary = evaluateScope(callee, null, null, null, null, nextStack, specializationDepth, false, selector)
+                    currentIterSummaries.set(summaryKey, curCalleeSummary)
                 }
 
                 // Propagate caller-workspace and base-workspace eval/assignin mutations inline at this call point!
@@ -5015,8 +5849,13 @@ async function buildWorkspaceFieldGraph (
                     callee.hasCallerWorkspaceMutation || prevSummary?.hasCallerEvalMutation === true || curCalleeSummary.callerEvalMutated,
                     callee.hasBaseWorkspaceMutation || prevSummary?.hasBaseEvalMutation === true || curCalleeSummary.baseEvalMutated
                 )
-                return Array.from({ length: Math.max(outCount, curCalleeSummary.outputs.length) }, (_, r) => {
-                    const symOut = curCalleeSummary?.outputs[r]
+                // Outputs of a single invocation share bindings. Keep the return
+                // wrappers distinct, but instantiate their common dependencies once.
+                const bindings = new Map<VersionId, VersionSet>()
+                return Array.from({ length: outCount }, (_, r) => {
+                    const restOutput = callee.outputParams.length - 1
+                    const variableOutput = callee.outputParams[restOutput] === 'varargout' && r >= restOutput
+                    const symOut = curCalleeSummary?.outputs[variableOutput ? restOutput : r]
                     if (symOut == null || symOut.size === 0) {
                         return new Set()
                     }
@@ -5027,7 +5866,7 @@ async function buildWorkspaceFieldGraph (
                         callSiteId,
                         sc.uri,
                         callExpr.range,
-                        new Map(),
+                        bindings,
                         (origMergeId, clonedMergeId, clonedDst, clonedSrc) => {
                             if (isUnspecializedLocalHelper) {
                                 return
@@ -5057,7 +5896,14 @@ async function buildWorkspaceFieldGraph (
                             iterPendingMergesById.set(clonedMergeId, clonedPending)
                         }
                     )
-                    if (instantiated.size === 0) {
+                    const result = variableOutput ? iterGraph.cellElement(instantiated, r - restOutput) ?? instantiated : instantiated
+                    const stored = retained.get(variableOutput ? r - restOutput : r)
+                    if (stored != null && r === 1) {
+                        const hit = memoized.hit(callExpr)
+                        if (hit != null) cacheHits.set(hit, stored)
+                    }
+                    const body = stored == null ? result : unionSets(result, stored)
+                    if (body.size === 0) {
                         return new Set()
                     }
                     const retId = iterGraph.addNode({
@@ -5066,7 +5912,7 @@ async function buildWorkspaceFieldGraph (
                         callSiteId,
                         calleeScopeKey: callee.scopeKey,
                         outputIndex: r,
-                        body: instantiated,
+                        body,
                         label: `${callee.qualifiedName}#out[${r}]`
                     })
                     for (const origOutId of symOut) {
@@ -5202,7 +6048,7 @@ async function buildWorkspaceFieldGraph (
                             siteId: helperContext != null
                                 ? makeAccessSiteKey(occ.uri, occ.range, 'producer', occ.syntaxKind, lhs.range, lhs.path)
                                 : undefined,
-                            rhs: rhsVs
+                            rhs: [...rhsVs].every(id => validatedValues.has(id)) ? new Set() : rhsVs
                         })
                         const nextSet = new Set([wrId])
                         if (sc.persistentClassifications.get(lhs.rootName)?.mode === 'mutated') {
@@ -5276,7 +6122,7 @@ async function buildWorkspaceFieldGraph (
                     }
                     case 'dynamic_field': {
                         const prevVs = curEnv.getVersions(lhs.rootName) ?? new Set<VersionId>()
-                        const subst = lhs.keyVarName != null && lhs.hasTrailingDynamicOrIndex !== true ? scopeState.activeKeySubst?.get(lhs.keyVarName) : undefined
+                        const subst = lhs.hasTrailingDynamicOrIndex !== true ? keyAt(lhs.keyExpr, curEnv) : undefined
                         const skipSpecializedKey = lhs.keyVarName != null && scopeState.specializedKeyParamNames.has(lhs.keyVarName) && hasParamDependency(prevVs)
                         someAssignmentTargetExpr(lhs, targetExpr => {
                             if (targetExpr === lhs.keyExpr) {
@@ -5373,6 +6219,10 @@ async function buildWorkspaceFieldGraph (
                                 expression: rawText,
                                 role: 'producer',
                                 isDynamic: true,
+                                possibleKeys: lhs.hasTrailingDynamicOrIndex !== true
+                                    ? namesAt(lhs.keyExpr, curEnv)?.concat(lhs.trailingStatic)
+                                    : undefined,
+                                directMember: lhs.hasTrailingDynamicOrIndex !== true && lhs.trailingStatic.length === 0,
                                 path: lhs.staticPrefix,
                                 baseVersions: prevVs,
                                 reason
@@ -5388,6 +6238,30 @@ async function buildWorkspaceFieldGraph (
                         recordPossibleThrow(curEnv)
                         const prevVs = curEnv.getVersions(lhs.rootName) ?? new Set<VersionId>()
                         const shortRaw = rawText.replace(/\s+/g, ' ').trim()
+                        if (lhs.indexKind === 'paren' && lhs.staticPrefix.length === 0 && !lhs.hasTrailingDynamic &&
+                            lhs.trailingStatic.length === 0 && prevVs.size === 0 && rhsVs.size === 0 &&
+                            curEnv.isDefinitelyAssigned(lhs.rootName) && curEnv.getUnmodeledLoopInputs(lhs.rootName) == null) {
+                            curEnv.assign(lhs.rootName, null)
+                            return
+                        }
+                        if (lhs.indexKind === 'brace' && /^\w+\s*\{\s*end\s*\+\s*1\s*\}$/.test(lhs.rawText.trim())) {
+                            const prev = iterGraph.cellLayout(prevVs)
+                            if (prev != null && prev.rows <= 1 && prev.columns < MAX_SCOPE_UNROLL_STEPS) {
+                                const cell = { rows: 1, columns: prev.columns + 1, slots: [...prev.slots, rhsVs] }
+                                const id = iterGraph.addNode({
+                                    kind: 'unknown',
+                                    id: iterGraph.allocId('cell_append'),
+                                    uri: sc.uri,
+                                    range: lhs.range,
+                                    originClass: 'aggregate_element',
+                                    inputVersions: unionSets(prevVs, rhsVs),
+                                    reason: 'Ordered cell append.',
+                                    cell
+                                })
+                                curEnv.assign(lhs.rootName, new Set([id]))
+                                return
+                            }
+                        }
                         const boundedRaw = shortRaw.length > 100 ? `${shortRaw.slice(0, 97)}...` : shortRaw
                         const reason = `Indexed aggregate write "${boundedRaw}".`
                         const aggInputs = unionSets(prevVs, rhsVs)
@@ -5395,10 +6269,23 @@ async function buildWorkspaceFieldGraph (
                         const aggId = iterGraph.addNode({
                             kind: 'unknown',
                             id: iterGraph.allocId('agg_wr'),
+                            nonCell: lhs.indexKind === 'paren' && lhs.staticPrefix.length === 0 &&
+                                lhs.trailingStatic.length === 0 && !lhs.hasTrailingDynamic &&
+                                prevVs.size === 0 && curEnv.isDefinitelyAssigned(lhs.rootName) &&
+                                curEnv.getUnmodeledLoopInputs(lhs.rootName) == null,
                             uri: sc.uri,
                             range: lhs.range,
                             originClass: 'aggregate_element',
                             inputVersions: aggInputs,
+                            indexedMember: lhs.indexKind === 'paren' && lhs.staticPrefix.length > 0 &&
+                                lhs.trailingStatic.length === 0 && !lhs.hasTrailingDynamic && rhsVs.size === 0
+                                ? lhs.staticPrefix
+                                : undefined,
+                            container: lhs.staticPrefix.length > 0
+                                ? prevVs
+                                : lhs.indexKind === 'paren' && !lhs.hasTrailingDynamic && lhs.trailingStatic.length === 0
+                                    ? aggInputs
+                                    : undefined,
                             reason
                         })
                         if (rhsVs.size > 0) {
@@ -5670,17 +6557,34 @@ async function buildWorkspaceFieldGraph (
                             break
                         case 'expr': {
                             evalExpr(stmt.expr, block.conditional, block.env)
+                            const call = stmt.expr
+                            if (call.kind === 'call' && call.args[0]?.kind === 'var' && numericFacts.validatesNumeric(sc, call)) {
+                                // Give the successful path its own version. Sibling branches keep the original.
+                                refineNonStruct(block.env, call.args[0])
+                            }
                             break
                         }
                         case 'assign': {
                             const rhsVs = evalExpr(stmt.rhs, block.conditional, block.env)
+                            const lhs = stmt.lhs
+                            if ((lhs.kind === 'dynamic_field' && lhs.staticPrefix.length === 0 && lhs.trailingStatic.length === 0) ||
+                                (lhs.kind === 'dotted' && lhs.path.length === 1)) {
+                                if (keyFacts.fields(sc, lhs.rootName) != null) {
+                                    const slot = sc.scopeKey + '::' + lhs.rootName
+                                    const members = iterGraph.dictionaryMembers.get(slot) ?? new Set<VersionId>()
+                                    for (const id of rhsVs) members.add(id)
+                                    iterGraph.dictionaryMembers.set(slot, members)
+                                }
+                            }
                             const emptyState = stmt.lhs.kind === 'var'
                                 ? evalEmptyNumericKind(stmt.rhs, block.env)
                                 : undefined
                             const unmodeledInputs = stmt.lhs.kind === 'var'
                                 ? unmodeledLoopInputsForValue(stmt.rhs, block.env)
                                 : undefined
-                            applyAssignTarget(stmt.lhs, rhsVs, stmt.rawText, block.conditional, block.env, emptyState, unmodeledInputs)
+                            const hit = cacheHits.get(stmt.rhs)
+                            const assigned = hit == null ? rhsVs : iterGraph.cacheHit(rhsVs, hit, sc.uri, stmt.rhs.range)
+                            applyAssignTarget(stmt.lhs, assigned, stmt.rawText, block.conditional, block.env, emptyState, unmodeledInputs)
                             break
                         }
                         case 'multi_assign': {
@@ -5794,13 +6698,17 @@ async function buildWorkspaceFieldGraph (
                             }
 
                             const liveBranchEnvs: FieldVarEnv[] = []
+                            let numericInput: string | undefined
+                            let vectorInput: string | undefined
                             const isSingleUncondIf =
                                 !block.conditional &&
                                 stmt.branchKind === 'if' &&
                                 stmt.branches.length === 1 &&
                                 !stmt.hasElseOrOtherwise
                             let branchTestEnv = block.env.clone()
-                            const switchSelector = staticFieldValue(stmt.switchExpr)
+                            const switchSelector = switchInput != null && stmt.switchExpr === switchInput.expr
+                                ? switchInput.value
+                                : staticFieldValue(stmt.switchExpr)
                             const branchAnalysis = analyzeOrderedBranches(
                                 stmt,
                                 () => ({ env: branchTestEnv.clone(), enforcedCandidateVisits: new Array<RecordedAccessVisit>() }),
@@ -5825,6 +6733,12 @@ async function buildWorkspaceFieldGraph (
                                     return outcome
                                 },
                                 (body, context, brIdx, bodyConditional) => {
+                                    const guard = stmt.branches[brIdx]?.condExpr
+                                    if (stmt.branchKind === 'if' && guard?.kind === 'call' && guard.args[0]?.kind === 'var' &&
+                                        /^(isnumeric|islogical|isinteger|isfloat|isstring|ischar)$/.test(guard.calleeName) &&
+                                        !fieldCalls.isBuiltinShadowedInWorkspace(sc, guard.calleeName)) {
+                                        refineNonStruct(context.env, guard.args[0])
+                                    }
                                     const brRes = execStmts(body, context.env, block.conditional || bodyConditional, captureThrowPoints)
                                     returnEnvs.push(...brRes.returnEnvs)
                                     breakEnvs.push(...brRes.breakEnvs)
@@ -5836,7 +6750,20 @@ async function buildWorkspaceFieldGraph (
                                         !brRes.hasNormalReturn &&
                                         brRes.breakEnvs.length === 0 &&
                                         brRes.continueEnvs.length === 0
+                                    if (brStrictlyThrows && stmt.branchKind === 'if' && stmt.branches.length === 1 &&
+                                        !stmt.hasElseOrOtherwise && guard?.kind === 'short_circuit' && guard.operator === '||' &&
+                                        !fieldCalls.isBuiltinShadowedInWorkspace(sc, 'isstruct') && !fieldCalls.isBuiltinShadowedInWorkspace(sc, 'isvector')) {
+                                        const checked = (test: FieldExpr, predicate: string): string | undefined =>
+                                            test.kind === 'unary_not' && test.operand.kind === 'call' && test.operand.calleeName === predicate &&
+                                            test.operand.args.length === 1 && test.operand.args[0].kind === 'var'
+                                                ? test.operand.args[0].name
+                                                : undefined
+                                        const input = checked(guard.operands[0], 'isstruct')
+                                        if (input != null && isTrackableLocalVar(sc, input) &&
+                                            guard.operands.some(test => checked(test, 'isvector') === input)) vectorInput = input
+                                    }
                                     if (isSingleUncondIf && brIdx === 0 && brStrictlyThrows) {
+                                        numericInput = numericFacts.guardedInput(sc, stmt.branches[0].condExpr)
                                         for (const visit of context.enforcedCandidateVisits) {
                                             visit.enforcesPresence = true
                                         }
@@ -5871,6 +6798,16 @@ async function buildWorkspaceFieldGraph (
                                 branchAnalysis.exit.hasBreak || branchAnalysis.exit.hasContinue
                             )
                             block.env = joinEnvs(liveBranchEnvs, iterGraph)
+                            if (vectorInput != null) {
+                                const from = block.env.getVersions(vectorInput)
+                                if (from != null && from.size > 0) {
+                                    const id = iterGraph.addNode({ kind: 'copy', id: iterGraph.allocId('vector'), uri: sc.uri, range: stmt.range, from })
+                                    structVectors.add(id)
+                                    block.env.assign(vectorInput, new Set([id]))
+                                }
+                            }
+                            const converted = numericInput ?? numericFacts.complexOutput(sc, stmt)
+                            if (converted != null) block.env.assign(converted, new Set())
                             break
                         }
                         case 'loop': {
@@ -6060,6 +6997,8 @@ async function buildWorkspaceFieldGraph (
             })
         }
 
+        iterGraph.resolveConstructors(fieldCalls.boundScopes)
+        for (const finish of finishEnumerations) finish()
         // Synthesize merge-local consumption AFTER all scope call edges are populated so
         // evaluation order never affects top-level key discovery or per-call-site instantiation.
         if (iterPendingMerges.length > 0) {
@@ -6285,12 +7224,26 @@ async function buildWorkspaceFieldGraph (
 function canExcludeUnlinkedAccess (
     graph: VersionGraph,
     access: UnlinkedAccessRecord,
-    isCovered: (id: VersionId) => boolean
+    isCovered: (id: VersionId) => boolean,
+    selectedPath?: readonly string[]
 ): boolean {
     if (access.baseVersions.size === 0) return false
     const seen = new Set<string>()
     const stack = new VersionPathStack()
-    stack.push(access.baseVersions, access.path, access.isDynamic)
+    // A shape consumer reads a member of the selected structure. In a.b.c the
+    // receiver is a.b. An opaque result for c cannot change the identity of a.b.
+    // Usage queries also include ancestor reads, so they must follow the value.
+    const receiverOnly = selectedPath == null
+        ? access.directMember === true || (!access.isDynamic && access.path.length > 0)
+        : access.directMember === true && (access.role !== 'reader' || graph.recursiveVisits.has(access.range))
+    let member = access.path
+    if (receiverOnly && !access.isDynamic) member = access.path.slice(0, -1)
+    else if (selectedPath != null && !access.isDynamic && access.path.length > 0 &&
+        selectedPath.length > 1 && access.path[access.path.length - 1] === selectedPath[0] && selectedPath.lastIndexOf(selectedPath[0]) === 0) {
+        // A read of the parent can only carry the selected field through the remaining suffix.
+        member = [...access.path.slice(0, -1), ...selectedPath]
+    }
+    stack.push(access.baseVersions, member, access.isDynamic && !receiverOnly)
     for (let step = stack.pop(); step != null; step = stack.pop()) {
         if ('completedKey' in step) continue
         const { id, path, dynamic } = step
@@ -6305,7 +7258,10 @@ function canExcludeUnlinkedAccess (
 
         switch (node.kind) {
             case 'struct_literal': {
-                if (dynamic || path.length === 0) {
+                if (receiverOnly && !dynamic && path.length === 0) break
+                if (receiverOnly && path[0] === '*') {
+                    for (const child of node.fields.values()) stack.push(child, path.slice(1))
+                } else if (dynamic || path.length === 0) {
                     const fields = Array.from(node.fields.values())
                     for (let i = fields.length - 1; i >= 0; i--) stack.push(fields[i], [], true)
                 } else {
@@ -6315,10 +7271,19 @@ function canExcludeUnlinkedAccess (
                 break
             }
             case 'unknown':
-                if (node.originClass !== 'independent_external_api') return false
+                if (receiverOnly && !dynamic && path.length === 0 && node.container != null && node.container.size > 0) {
+                    stack.push(node.container, [])
+                } else if (node.originClass === 'opaque_expr' && node.container != null) {
+                    stack.push(node.container, path, dynamic)
+                } else if (node.originClass === 'aggregate_element' && (node.cell != null || node.nonCell === true || node.inputVersions.size > 0)) {
+                    // Trace the values that enter a cell or indexed aggregate. An unbound input
+                    // still prevents exclusion even if all other slots are independent.
+                    if (receiverOnly && !dynamic && (node.cell != null || node.container == null)) stack.push(node.inputVersions, path)
+                    else stack.push(node.inputVersions, [], true)
+                } else if (node.originClass !== 'independent_external_api') return false
                 break
             case 'copy':
-                if (node.from.size === 0) return false
+                // An empty copy has only primitive inputs after specialization.
                 stack.push(node.from, path, dynamic)
                 break
             case 'project':
@@ -6327,10 +7292,18 @@ function canExcludeUnlinkedAccess (
                 break
             case 'dynamic_project':
                 if (node.base.size === 0) return false
-                stack.push(node.base, [], true)
+                // Preserve the remaining owner path through one dynamic selection.
+                // The wildcard stands for a single field, never its descendants.
+                if (receiverOnly && !dynamic) stack.push(node.base, ['*', ...path])
+                else stack.push(node.base, [], true)
                 break
             case 'write':
-                if (dynamic || path.length === 0) {
+                if (receiverOnly && !dynamic && path[0] === '*') {
+                    stack.push(node.prev, path)
+                    stack.push(node.rhs, path.slice(1), node.path.length !== 1)
+                } else if (receiverOnly && !dynamic && isPathPrefix(path, node.path) && path.length < node.path.length) {
+                    stack.push(node.prev, path)
+                } else if (dynamic || path.length === 0) {
                     stack.push(node.rhs, [], true)
                     stack.push(node.prev, [], true)
                 } else if (isPathPrefix(node.path, path)) {
@@ -6344,7 +7317,11 @@ function canExcludeUnlinkedAccess (
             case 'dynamic_kill':
             case 'dynamic_write':
                 if (node.prev.size === 0) return false
-                if (node.kind === 'dynamic_write') stack.push(node.sourceVersions, [], true)
+                if (node.kind === 'dynamic_write') {
+                    if (receiverOnly && !dynamic && path[0] === '*' && node.pathScope.kind === 'all') {
+                        stack.push(node.sourceVersions, path.slice(1))
+                    } else if (!receiverOnly || dynamic || path.length > 0) stack.push(node.sourceVersions, [], true)
+                }
                 stack.push(node.prev, path, dynamic)
                 break
             case 'call_return':
@@ -6364,11 +7341,21 @@ function canExcludeUnlinkedAccess (
                 stack.push(node.dst, path, dynamic)
                 break
             case 'persistent':
+                if (node.singleton === true) break
+                if (receiverOnly && !dynamic && node.ownDictionary === true) {
+                    if (path.length === 0) break
+                    const members = graph.dictionaryMembers.get(node.scopeKey + '::' + node.varName)
+                    if (path[0] === '*' && members != null && members.size > 0) {
+                        stack.push(members, path.slice(1))
+                        break
+                    }
+                }
                 if (node.mode !== 'init_once' || node.init.size === 0) return false
                 stack.push(node.init, path, dynamic)
                 break
             case 'param': {
                 const incoming = graph.paramIncomingArgs.get(id)
+                if (incoming == null && graph.primitiveArguments.has(id)) break
                 if (incoming == null || incoming.size === 0) return false
                 stack.push(incoming, path, dynamic)
                 break
@@ -6778,14 +7765,21 @@ export async function findFieldPathUsages (
         candidates.add({ ...entry, category: 'existence_check' })
     }
 
+    // Wait for the version-preserving slice before checking whether both
+    // sites of an enumerator have concrete occurrences for this exact path.
+    const deferredVisits = new Map<RecursiveVisit, FieldCandidates>()
     const collectSliceNodeTaints = (nodeId: VersionId, path: readonly string[]): void => {
         for (const t of graph.nodeTaints.get(nodeId) ?? []) {
             if (!taintAppliesToPath(t, selected.scopeKey, path)) {
                 continue
             }
+            if (graph.excludedKeys.get(t.range)?.includes(path[0]) === true) continue
             // Forward slice taints NEVER retroactively downgrade producers!
             if (t.role === 'reader' || t.role === 'existence_check') {
-                candidates.add({
+                const visitor = graph.recursiveVisits.get(t.range)
+                const results = visitor == null ? candidates : deferredVisits.get(visitor) ?? new FieldCandidates()
+                if (visitor != null) deferredVisits.set(visitor, results)
+                results.add({
                     uri: t.uri,
                     range: t.range,
                     expression: t.expression,
@@ -7017,7 +8011,7 @@ export async function findFieldPathUsages (
                 }
             }
 
-            const children = graph.forwardAdj.get(nodeId)
+            const children = graph.consumers(nodeId)
             if (children == null) {
                 return
             }
@@ -7182,8 +8176,11 @@ export async function findFieldPathUsages (
                         break
                     }
                     case 'dynamic_project': {
-                        if (pathScopeOverlaps(child.pathScope, path)) {
-                            candidates.add({
+                        if (pathScopeOverlaps(child.pathScope, path) && graph.excludedKeys.get(child.range)?.includes(path[0]) !== true) {
+                            const visitor = graph.recursiveVisits.get(child.range)
+                            const results = visitor == null ? candidates : deferredVisits.get(visitor) ?? new FieldCandidates()
+                            if (visitor != null) deferredVisits.set(visitor, results)
+                            results.add({
                                 uri: child.uri,
                                 range: child.range,
                                 expression: child.keyExpr,
@@ -7195,7 +8192,11 @@ export async function findFieldPathUsages (
                         break
                     }
                     case 'unknown': {
-                        if (child.originClass === 'aggregate_element' || child.originClass === 'dependent_external_api') {
+                        if (child.cell != null) {
+                            // Exact brace reads link directly to their source versions.
+                            // Follow the container as well for unmodelled uses and escapes.
+                            walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                        } else if (child.originClass === 'aggregate_element' || child.originClass === 'dependent_external_api') {
                             addConsumerCandidate({
                                 uri: child.uri,
                                 range: child.range,
@@ -7292,6 +8293,11 @@ export async function findFieldPathUsages (
         }
     }
 
+    for (const [visit, findings] of deferredVisits) {
+        if (![...readerItems.values()].some(r => r.range === visit.read && r.matchRole === 'exact') ||
+            ![...existenceItems.values()].some(r => r.range === visit.names && r.matchRole === 'exact')) candidates.addAll(findings)
+    }
+
     // Check path overlap before tracing the origins of an unlinked access.
     const isCovered = (id: VersionId): boolean => slicePairs.has(id) || backwardVisitedNodes.has(id)
 
@@ -7299,6 +8305,7 @@ export async function findFieldPathUsages (
     for (const ul of unlinkedAccesses) {
         let overlaps = false
         if (ul.isDynamic) {
+            if (ul.path.length === 0 && ul.possibleKeys != null && !ul.possibleKeys.some(key => selectedPath.includes(key))) continue
             overlaps = ul.path.length === 0 ||
                 selectedPath.some((_, idx) => pathsOverlap(selectedPath.slice(idx), ul.path))
         } else if (ul.path.length > 0 && targetLeaf != null) {
@@ -7308,7 +8315,7 @@ export async function findFieldPathUsages (
                 selectedPath.includes(ulLeaf) ||
                 ul.path.includes(targetLeaf)
         }
-        if (overlaps && !canExcludeUnlinkedAccess(graph, ul, isCovered)) {
+        if (overlaps && !canExcludeUnlinkedAccess(graph, ul, isCovered, selectedPath)) {
             candidates.add({
                 uri: ul.uri,
                 range: ul.range,
@@ -7621,6 +8628,59 @@ interface ConsumedFieldAcc {
     readonly existenceChecks: FieldOccurrences
     readonly children: Map<string, ConsumedFieldAcc>
     hasUnresolved: boolean
+}
+
+interface RecursiveVisit {
+    readonly read: Range
+    readonly names: Range
+}
+
+/** Follow forwarding parameters only through arguments that carry the
+ * selected value. A visitor may also process unrelated fixture data. */
+function visitorInputs (graph: VersionGraph, nodes: VersionSet, reachable: ReadonlySet<VersionId>): VersionSet {
+    const pending = [...nodes]
+    const seen = new Set<VersionId>()
+    const inputs = new Set<VersionId>()
+    while (pending.length > 0) {
+        const id = pending.pop() as VersionId
+        if (seen.has(id)) continue
+        seen.add(id)
+        if (graph.nodes.get(id)?.kind !== 'param') {
+            inputs.add(id)
+            continue
+        }
+        const args = [...graph.paramIncomingArgs.get(id) ?? []].filter(arg => reachable.has(arg))
+        if (args.length === 0) return new Set()
+        pending.push(...args)
+    }
+    return inputs
+}
+
+/** Match the independently reconstructed producer tree against the
+ * concrete occurrences emitted at both sites of this particular loop.
+ * A missing visit, a cut-off or an open input keeps the original finding. */
+function coversRecursiveVisit (
+    visit: RecursiveVisit,
+    produced: ReadonlyMap<string, ProducedFieldAcc>,
+    consumed: ReadonlyMap<string, ConsumedFieldAcc>,
+    graph: VersionGraph,
+    receivers: VersionSet,
+    prefix: readonly string[] = []
+): boolean {
+    for (const [name, field] of produced) {
+        const observed = consumed.get(name)
+        // The function output can aggregate more callers than reach this
+        // visitor. Require a definite absence at its own receiver.
+        const path = [...prefix, name]
+        if (field.presence === 'conditional' && receivers.size > 0 &&
+            graph.getPathPresence(receivers, path) === 'never') continue
+        if (observed == null || field.sites.length === 0 || field.unresolved.size > 0 || field.analysisLimited ||
+            field.truncatedByDepth || observed.truncatedByDepth || observed.hasUnresolved ||
+            ![...observed.readers.values()].some(s => s.range === visit.read) ||
+            ![...observed.existenceChecks.values()].some(s => s.range === visit.names) ||
+            !coversRecursiveVisit(visit, field.children, observed.children, graph, receivers, path)) return false
+    }
+    return true
 }
 
 function shallowCopyProducedFieldAcc (src: ProducedFieldAcc, budget: MaterializationBudget): ProducedFieldAcc {
@@ -7967,6 +9027,7 @@ export async function describeStructShape (
     })
     const bestCursor = matchingCursors[0]
     const mergedStructVersions = new Set<VersionId>()
+    const enumerationValues = new Set<VersionId>()
     for (const c of matchingCursors) {
         if (
             c.cursorKind === bestCursor.cursorKind &&
@@ -7974,9 +9035,10 @@ export async function describeStructShape (
             pathsEqual(c.prefixPath, bestCursor.prefixPath) &&
             sameCursorRange(c, bestCursor)
         ) {
-            for (const v of c.versions) {
+            for (const v of c.guardedValues ?? c.versions) {
                 mergedStructVersions.add(v)
             }
+            for (const v of c.guardedValues ?? c.versions) enumerationValues.add(v)
         }
     }
     const selected: RecordedStructCursorSite = { ...bestCursor, versions: mergedStructVersions }
@@ -8012,17 +9074,32 @@ export async function describeStructShape (
     const consumedVisitedNodes = new Set<VersionId>()
     const candidates = new FieldCandidates()
     const consumedTree = new Map<string, ConsumedFieldAcc>()
-    const consumedSubtreeTaints = new Set<string>()
+    const consumedSubtreeTaints = new Map<string, FieldCandidates>()
+    const escapedPaths = new Set<string>()
+    const pendingVisits = new Map<RecursiveVisit, { findings: FieldCandidates, nodes: Set<VersionId> }>()
     let consumedTruncatedByDepth = false
-    let consumedHasEscapeTaint = false
     let sawStructTaintInForward = false
     let consumedVisitCount = 0
 
     const addConsumedUnresolved = (cand: FieldPathUnresolvedCandidate, relScopePath?: readonly string[]): void => {
-        candidates.add(cand)
-        if (relScopePath != null && relScopePath.length > 0) {
-            consumedSubtreeTaints.add(pathToKey(relScopePath.slice(0, maxDepth)))
-        }
+        if (relScopePath == null || relScopePath.length === 0) return candidates.add(cand)
+        const key = pathToKey(relScopePath)
+        const findings = consumedSubtreeTaints.get(key) ?? new FieldCandidates()
+        findings.add(cand)
+        consumedSubtreeTaints.set(key, findings)
+    }
+
+    const deferVisit = (st: ConsumedReachState, candidate: FieldPathUnresolvedCandidate): boolean => {
+        // Instantiation can place the same visitor on the actual argument
+        // as well as the formal. Require an unmasked whole-value traversal.
+        if (selected.prefixPath.length !== 0 || st.consumerRelPrefix.length !== 0 || st.anyMask.length !== 0) return false
+        const visit = graph.recursiveVisits.get(candidate.range)
+        if (visit == null) return false
+        const entry = pendingVisits.get(visit) ?? { findings: new FieldCandidates(), nodes: new Set<VersionId>() }
+        entry.nodes.add(st.nodeId)
+        entry.findings.add(candidate)
+        pendingVisits.set(visit, entry)
+        return true
     }
 
     const enqueueConsumedState = (
@@ -8180,7 +9257,7 @@ export async function describeStructShape (
                     ? [...ul.unmodeledLoopPrefix, ...ul.path]
                     : ul.path
                 if (headerPath.length === 0) {
-                    consumedHasEscapeTaint = true
+                    escapedPaths.add(pathToKey(st.consumerRelPrefix))
                     addConsumedUnresolved({
                         uri: ul.uri,
                         range: ul.range,
@@ -8192,7 +9269,7 @@ export async function describeStructShape (
                 } else if (isPathPrefix(st.currentPath, headerPath)) {
                     const rel = headerPath.slice(st.currentPath.length)
                     if (rel.length === 0) {
-                        consumedHasEscapeTaint = true
+                        escapedPaths.add(pathToKey(st.consumerRelPrefix))
                     }
                     if (rel.length === 0 || !maskCoversPath(st.anyMask, rel)) {
                         addConsumedUnresolved({
@@ -8229,7 +9306,7 @@ export async function describeStructShape (
                 sawStructTaintInForward = true
             }
             if (ESCAPE_TAINT_KINDS.has(t.kind)) {
-                consumedHasEscapeTaint = true
+                escapedPaths.add(pathToKey(st.consumerRelPrefix))
             }
             let relScope: readonly string[] | undefined = st.consumerRelPrefix.length > 0 ? st.consumerRelPrefix : undefined
             if (t.pathScope.kind !== 'all' && isPathPrefix(st.currentPath, t.pathScope.path)) {
@@ -8239,14 +9316,15 @@ export async function describeStructShape (
                 }
                 relScope = [...st.consumerRelPrefix, ...sub]
             }
-            addConsumedUnresolved({
+            const candidate: FieldPathUnresolvedCandidate = {
                 uri: t.uri,
                 range: t.range,
                 expression: t.expression,
                 category: t.role === 'all' ? 'reader' : t.role,
                 kind: t.kind,
                 reason: t.reason
-            }, relScope)
+            }
+            if (!deferVisit(st, candidate)) addConsumedUnresolved(candidate, relScope)
         }
 
         // Bridge symbolic helper outputs to their call-site-instantiated returns without breaking call-site isolation
@@ -8260,7 +9338,7 @@ export async function describeStructShape (
             }
         }
 
-        const children = graph.forwardAdj.get(st.nodeId)
+        const children = graph.consumers(st.nodeId)
         if (children == null) {
             continue
         }
@@ -8295,7 +9373,7 @@ export async function describeStructShape (
                     if (child.mode === 'init_once') {
                         enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask)
                     } else {
-                        consumedHasEscapeTaint = true
+                        escapedPaths.add(pathToKey(st.consumerRelPrefix))
                         addConsumedUnresolved({
                             uri: targetIR.uri,
                             range: selected.range,
@@ -8335,6 +9413,9 @@ export async function describeStructShape (
                         if (maskCoversPath(st.anyMask, extra)) {
                             break
                         }
+                        // The member read itself is recorded on the receiver. Numeric
+                        // operations on a proven leaf cannot read any descendants.
+                        if (graph.isPrimitiveField(projVs, [...st.consumerRelPrefix, ...extra])) break
                         const rebasedAny = rebaseKilledMask(st.anyMask, extra)
                         const rebasedUncond = (st.uncondMask == null || maskCoversPath(st.uncondMask, extra))
                             ? null
@@ -8587,7 +9668,7 @@ export async function describeStructShape (
                 case 'dynamic_kill': {
                     const kindTag = dynamicMutationUnresolvedKind(child)
                     if (child.kind === 'dynamic_write' && child.sourceVersions.has(st.nodeId)) {
-                        consumedHasEscapeTaint = true
+                        escapedPaths.add(pathToKey(st.consumerRelPrefix))
                         sawStructTaintInForward = true
                         addConsumedUnresolved({
                             uri: child.uri,
@@ -8645,20 +9726,24 @@ export async function describeStructShape (
                 case 'dynamic_project': {
                     if (pathScopeOverlaps(child.pathScope, st.currentPath)) {
                         sawStructTaintInForward = true
-                        addConsumedUnresolved({
+                        const candidate: FieldPathUnresolvedCandidate = {
                             uri: child.uri,
                             range: child.range,
                             expression: child.keyExpr,
                             category: 'reader',
                             kind: 'dynamic_field_access',
                             reason: child.reason
-                        }, st.consumerRelPrefix)
+                        }
+                        if (!deferVisit(st, candidate)) addConsumedUnresolved(candidate, st.consumerRelPrefix)
                     }
                     break
                 }
                 case 'unknown': {
-                    if (child.originClass === 'aggregate_element' || child.originClass === 'dependent_external_api') {
-                        consumedHasEscapeTaint = true
+                    if (child.cell != null || (child.indexedMember != null && st.currentPath.length === 0 &&
+                        graph.isPrimitiveField(projVs, [...st.consumerRelPrefix, ...child.indexedMember]))) {
+                        enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask)
+                    } else if (child.originClass === 'aggregate_element' || child.originClass === 'dependent_external_api') {
+                        escapedPaths.add(pathToKey(st.consumerRelPrefix))
                         addConsumedUnresolved({
                             uri: child.uri,
                             range: child.range,
@@ -8687,6 +9772,10 @@ export async function describeStructShape (
         arr.push(st)
     }
 
+    // A recursive visitor needs the full descendant evidence, even when
+    // the caller asks for a shallow view. Use the protocol's depth limit.
+    const analysisDepth = pendingVisits.size === 0 ? maxDepth : 8
+    let responseTruncated = false
     const ensureConsumedNode = (relPath: readonly string[]): ConsumedFieldAcc => {
         let curMap = consumedTree
         let curNode: ConsumedFieldAcc | undefined
@@ -8737,6 +9826,10 @@ export async function describeStructShape (
                     if (rel.length === 0 || !rel.every(isValidMatlabFieldName)) {
                         continue
                     }
+                    // An enumeration on a union of returned structures can
+                    // visit fields that belong only to another alternative.
+                    if (graph.recursiveVisits.has(acc.occurrence.range) &&
+                        graph.getPathPresence(enumerationValues, [...selected.prefixPath, ...rel]) === 'never') continue
                     for (let j = 1; j < rel.length; j++) {
                         consumedParentPaths.add(pathToKey(rel.slice(0, j)))
                     }
@@ -8762,8 +9855,7 @@ export async function describeStructShape (
         for (const { rel, anyMandatoryVisit, anyRequiredHere } of perField.values()) {
             if (rel.length > maxDepth) {
                 const capNode = ensureConsumedNode(rel.slice(0, maxDepth))
-                capNode.truncatedByDepth = true
-                consumedTruncatedByDepth = true
+                responseTruncated = true
                 if (anyRequiredHere) {
                     capNode.consumed = 'required'
                 } else if (acc.role === 'reader' && capNode.consumed === 'never') {
@@ -8772,6 +9864,10 @@ export async function describeStructShape (
                 if (acc.role === 'existence_check') {
                     capNode.hasExistenceCheck = true
                 }
+            }
+            if (rel.length > analysisDepth) {
+                ensureConsumedNode(rel.slice(0, analysisDepth)).truncatedByDepth = true
+                consumedTruncatedByDepth = true
             } else {
                 const targetNode = ensureConsumedNode(rel)
                 if (anyRequiredHere) {
@@ -8794,12 +9890,20 @@ export async function describeStructShape (
     }
 
     // Attach subtree-scoped consumed taints to matching nodes
-    for (const pk of consumedSubtreeTaints) {
-        const segs = pk.split('.').filter(s => s.length > 0)
-        if (segs.length > 0) {
-            ensureConsumedNode(segs).hasUnresolved = true
+    for (const [pk, findings] of consumedSubtreeTaints) {
+        const segs = pk.split('.')
+        // Preserve optional reads and existence checks. A default or a
+        // different caller supplies the value if this producer lacks the key.
+        const target = ensureConsumedNode(segs.slice(0, analysisDepth))
+        if (segs.length <= analysisDepth && target.hasExistenceCheck && target.consumed === 'optional' &&
+            graph.getPathPresence(projVs, segs) === 'never') {
+            escapedPaths.delete(pk)
+            continue
         }
+        candidates.addAll(findings)
+        target.hasUnresolved = true
     }
+    const consumedHasEscapeTaint = escapedPaths.size > 0
 
     // ========================================================================
     // Step 2: Non-Struct / Scalar-Leaf Guard (on Projected Version!)
@@ -8877,7 +9981,7 @@ export async function describeStructShape (
         if (rel.length === 0) {
             return { tree: out, hitCycle: false }
         }
-        const remainingBudget = maxDepth - baseDepth
+        const remainingBudget = analysisDepth - baseDepth
         if (remainingBudget <= 0) {
             out.truncatedByDepth = true
             return { tree: out, hitCycle: false }
@@ -9021,7 +10125,7 @@ export async function describeStructShape (
             return { tree: cyc, hitCycle: true }
         }
         producedVisitCount += 1
-        if (producedVisitCount > MAX_SHAPE_VISITS) {
+        if (producedVisitCount > MAX_PRODUCED_SHAPE_VISITS) {
             const cap = makeEmptyProducedTree()
             cap.analysisLimited = true
             return { tree: cap, hitCycle: true }
@@ -9041,7 +10145,7 @@ export async function describeStructShape (
 
         try {
             // If at depth cap, detect whether any child fields exist under prefixPath without expanding them
-            if (depth >= maxDepth) {
+            if (depth >= analysisDepth) {
                 const keyInfo = graph.collectKnownTopLevelKeys(new Set([nodeId]), prefixPath)
                 if (keyInfo.keys.size > 0) {
                     resTree.truncatedByDepth = true
@@ -9467,7 +10571,7 @@ export async function describeStructShape (
         }
 
         // Memoization costs a root clone and only pays off when another consumer can reuse it.
-        if (!hitCycle && !materializationBudget.exhausted && (graph.reverseAdj.get(nodeId)?.size ?? 0) > 1) {
+        if (!hitCycle && !materializationBudget.exhausted && graph.hasMultipleConsumers(nodeId)) {
             producedMemo.set(memoKey, shallowCloneProducedTreeAcc(resTree))
         }
         return { tree: resTree, hitCycle }
@@ -9503,6 +10607,13 @@ export async function describeStructShape (
     candidates.addAll(producedTree.unresolved)
     const subtreeLimit = collectSurvivingProducedDiagnostics(producedTree.fields, candidates)
     candidates.addAll(workspaceCandidates)
+    const closedTree = producedTree.fields.size > 0 && !producedRootRes.hitCycle && !producedTree.analysisLimited &&
+        !producedTree.truncatedByDepth && !consumedTruncatedByDepth && !materializationBudget.exhausted && !subtreeLimit &&
+        producedTree.unresolved.size === 0 && workspaceCandidates.size === 0 && consumedVisitCount <= MAX_SHAPE_VISITS
+    for (const [visit, { findings, nodes }] of pendingVisits) {
+        const receivers = visitorInputs(graph, nodes, consumedVisitedNodes)
+        if (!closedTree || !coversRecursiveVisit(visit, producedTree.fields, consumedTree, graph, receivers)) candidates.addAll(findings)
+    }
 
     const isCovered = (id: VersionId): boolean => consumedVisitedNodes.has(id) || backwardVisitedNodes.has(id)
     for (const ul of unlinkedAccesses) {
@@ -9546,7 +10657,8 @@ export async function describeStructShape (
 
     const mergeShapeNodes = (
         pMap: ReadonlyMap<string, ProducedFieldAcc> | undefined,
-        cMap: ReadonlyMap<string, ConsumedFieldAcc> | undefined
+        cMap: ReadonlyMap<string, ConsumedFieldAcc> | undefined,
+        depth = 1
     ): { readonly record: Record<string, AnalyzedShapeNode>, readonly anyPartial: boolean } => {
         const keySet = new Set<string>()
         if (pMap != null) {
@@ -9573,12 +10685,14 @@ export async function describeStructShape (
 
             const pf = pMap?.get(k)
             const cf = cMap?.get(k)
-            const childRes = mergeShapeNodes(pf?.children, cf?.children)
+            const childRes = mergeShapeNodes(pf?.children, cf?.children, depth + 1)
+            const hidden = depth === maxDepth && ((pf?.children.size ?? 0) > 0 || (cf?.children.size ?? 0) > 0)
+            if (hidden) responseTruncated = true
 
             const produced: StructFieldPresence = pf?.presence ?? 'never'
             const consumed: StructFieldConsumption = cf?.consumed ?? 'never'
             const hasExistenceCheck = cf?.hasExistenceCheck === true
-            const nodeTruncated = pf?.truncatedByDepth === true || cf?.truncatedByDepth === true
+            const nodeTruncated = hidden || pf?.truncatedByDepth === true || cf?.truncatedByDepth === true
 
             const rawProducers = produced === 'never' ? [] : (pf?.sites.map(entry => entry.occurrence) ?? [])
             const rawReaders = consumed === 'never' ? [] : (cf?.readers.values() ?? [])
@@ -9603,7 +10717,7 @@ export async function describeStructShape (
                     status: nodeStatus,
                     ...(nodeTruncated ? { truncatedByDepth: true } : {}),
                     ...partitionShapeSites(siteMode, rawProducers, rawReaders, rawChecks),
-                    children: childRes.record
+                    children: hidden ? {} : childRes.record
                 },
                 enumerable: true,
                 writable: true,
@@ -9629,7 +10743,7 @@ export async function describeStructShape (
         ...fieldAnalysis(built, selected, producedTree.origins, candidates, coverage),
         maxDepth,
         siteMode,
-        truncatedByDepth: producedTree.truncatedByDepth || consumedTruncatedByDepth,
+        truncatedByDepth: responseTruncated || producedTree.truncatedByDepth || consumedTruncatedByDepth,
         fields: assembled.record
     }
 }

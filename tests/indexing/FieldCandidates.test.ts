@@ -47,6 +47,10 @@ describe('FieldCandidates', () => {
         }
 
         assert.strictEqual(candidates.size, 100)
+        assert.deepStrictEqual(candidates.breakdown(), {
+            'direct/reader/dynamic_field_access': 50,
+            'unlinked/producer/dynamic_field_access': 50
+        })
         assert.deepStrictEqual(candidates.examples(), expected.sort(compareEntries).slice(0, 40).map(entry => entry.candidate))
     })
 })

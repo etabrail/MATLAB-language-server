@@ -96,12 +96,18 @@ import {
 import {
     analyzeFileDynamicDispatch,
     analyzeFileMetaClassReferences,
+    collectFolderSymbolInventory,
     FileDynamicDispatchAnalysis,
     isTypeProvablyIncompatibleWithClass,
     parseArgumentsBlockTypes,
     parseTypedProperties,
+    privateDirectoryVisits,
+    testClassPathRoot,
+    isTestPathRestore,
+    capturedDirectCall,
     verifyAddpathMutation
 } from './DynamicDispatchAnalyzer'
+import { boundStartup, capturedErrorHandler, fixtureDirectoryVisit, independentStartup } from './ScopedExecution'
 import {
     findLocalReferencesAndDefinitions,
     RequestType,
@@ -322,6 +328,12 @@ interface ExternalUsageProbe {
 type LocalTargetInspection = TargetDescriptor | ExternalUsageProbe
 
 interface PreparedFile {
+    readonly shadowedPathBuiltins?: ReadonlySet<string>
+    readonly fixtureRoot: string | null
+    readonly verifiedClears: Set<string>
+    readonly restoresPath: boolean
+    readonly setupRoot: string | null
+    readonly visits: ReturnType<typeof privateDirectoryVisits>
     readonly key: string
     readonly uri: string
     readonly associatedClassKey: string | undefined
@@ -468,27 +480,31 @@ function buildClassTarget (
     }
 }
 
-function buildPublicFunctionTarget (
+function buildPrimaryFunctionTarget (
     defCodeInfo: MatlabCodeInfo,
     fnScope: MatlabFunctionScopeInfo,
     selectedDeclarationKind: SelectedDeclarationKind,
+    requestType: RequestType,
     localLocations: Location[] = [],
     localDeclarations: Location[] = []
 ): TargetDescriptor {
     const declLoc = Location.create(defCodeInfo.uri, fnScope.declarationNameId.range)
-    if (isInPrivateFolder(defCodeInfo.uri)) {
+    const privateHelper = isInPrivateFolder(defCodeInfo.uri)
+    if (privateHelper && requestType !== RequestType.References) {
         return {
             kind: 'unsupported',
             symbolScope: 'file',
             selectedDeclarationKind,
-            reason: 'Cross-file references for functions inside private/ folders are not supported.',
+            reason: 'Mutating functions inside private/ folders is not supported.',
             localLocations: localLocations.length > 0 ? localLocations : [declLoc],
             localDeclarations: localDeclarations.length > 0 ? localDeclarations : [declLoc]
         }
     }
 
     const name = fnScope.declarationNameId.name
-    const packageName = defCodeInfo.package
+    // A primary function inside +pkg/private is invoked by its bare name.
+    // Its identity comes from the enclosing file, never the name alone.
+    const packageName = privateHelper ? '' : defCodeInfo.package
     const qualifiedName = packageName.length > 0 ? `${packageName}.${name}` : name
 
     return {
@@ -1484,7 +1500,7 @@ export function inspectTargetLocally (
         }
 
         if (fnScope.functionInfo.isPublic) {
-            return buildPublicFunctionTarget(codeInfo, fnScope, 'primary_function', localLocations, localDeclarations)
+            return buildPrimaryFunctionTarget(codeInfo, fnScope, 'primary_function', requestType, localLocations, localDeclarations)
         }
 
         const isNestedFn = fnScope.parentScope instanceof MatlabFunctionScopeInfo
@@ -1798,7 +1814,7 @@ export function inspectTargetLocally (
                     } else if (localBinding.kind === 'function') {
                         const fnScope = localBinding.fnInfo.functionScopeInfo
                         if (localBinding.fnInfo.isPublic && fnScope != null) {
-                            return buildPublicFunctionTarget(codeInfo, fnScope, 'usage', localLocations, localDeclarations)
+                            return buildPrimaryFunctionTarget(codeInfo, fnScope, 'usage', requestType, localLocations, localDeclarations)
                         }
                         const isNestedFn = fnScope != null && fnScope.parentScope instanceof MatlabFunctionScopeInfo
                         const unresolvedLocalCandidates = fnScope != null
@@ -1981,6 +1997,23 @@ function classifyMemberInDefinitionFile (
     return null
 }
 
+/** Resolve a bare name in its caller's private folder before consulting the
+ * MATLAB path. Local bindings and active imports are handled by the caller. */
+function indexedPrivateFunction (
+    name: string, callerUri: string, deps: CrossFileReferencesDependencies
+): { info: MatlabCodeInfo, fn: MatlabFunctionScopeInfo } | undefined {
+    if (name.includes('.')) return undefined
+    const caller = tryGetNormalizedFsPath(callerUri)
+    if (caller == null) return undefined
+    const uri = toCanonicalFileUri(path.join(path.dirname(caller), 'private', name + '.m'))
+    const entry = deps.trackedView != null ? deps.trackedView.getEntry(uri) : deps.fileInfoIndex.getEntry(uri)
+    const info = entry?.codeInfo
+    const primary = info?.globalScopeInfo.functionScopes.get(name)
+    if (entry?.status !== 'ok' || info == null || primary?.isPublic !== true || primary.isMethod ||
+        primary.functionScopeInfo == null) return undefined
+    return { info, fn: primary.functionScopeInfo }
+}
+
 async function resolveExternalUsageToTarget (
     probe: ExternalUsageProbe,
     sourceUri: string,
@@ -2014,6 +2047,10 @@ async function resolveExternalUsageToTarget (
     const candidateExprs = buildImportExpandedExpressions(selectedSlice, activeImports)
 
     const tryResolveTargetExpr = async (expr: string): Promise<TargetDescriptor | 'not_found' | 'directory'> => {
+        const helper = indexedPrivateFunction(expr, sourceUri, deps)
+        if (helper != null) {
+            return buildPrimaryFunctionTarget(helper.info, helper.fn, 'usage', deps.requestType, localLocations, localDeclarations)
+        }
         const res = await resolveExpressionFileOnly(expr, sourceUri, '', deps.pathResolver)
         if (res.status === 'error') {
             throw new ResponseError(ErrorCodes.InternalError, `PathResolver failed while resolving "${expr}": ${res.message}`)
@@ -2040,7 +2077,7 @@ async function resolveExternalUsageToTarget (
             // 2. Does the resolved file define a primary public function matching selectedName?
             const primaryFn = defCodeInfo.globalScopeInfo.functionScopes.get(selectedName)
             if (primaryFn?.isPublic === true && primaryFn.functionScopeInfo != null && !primaryFn.isMethod) {
-                return buildPublicFunctionTarget(defCodeInfo, primaryFn.functionScopeInfo, 'usage', localLocations, localDeclarations)
+                return buildPrimaryFunctionTarget(defCodeInfo, primaryFn.functionScopeInfo, 'usage', deps.requestType, localLocations, localDeclarations)
             }
 
             // 3. `resolveNameToPath('Calculator.power')` resolves to `Calculator.m` -> inspect member!
@@ -4095,13 +4132,14 @@ function collectCandidatesForFile (
                     ev.isInherited !== true
                 ) {
                     const posKey = `${ev.position.line}:${ev.position.character}:${ev.reason}`
+                    if (file.verifiedClears.has(posKey)) continue
                     if (!seenAmbiguousImportPos.has(posKey)) {
                         seenAmbiguousImportPos.add(posKey)
                         unresolved.push({
                             causeCode: ev.specialForm === 'conditional_import' ? 'conditional_import' : 'ambiguous_reference',
                             uri: codeInfo.uri,
                             range: Range.create(ev.position, ev.position),
-                            expression: ev.specialForm === 'clear_import' ? 'clear import' : 'import',
+                            expression: ev.expression ?? (ev.specialForm === 'clear_import' ? 'clear import' : 'import'),
                             reason: ev.reason
                         })
                     }
@@ -4851,6 +4889,42 @@ async function resolveRunTargetScriptKey (
     return resolution
 }
 
+/**
+ * A TestClassSetup path is live for the test methods. Its matching teardown
+ * ends that lifetime. Require a single possible provider for this qualified
+ * function, including other paths outside the workspace. References are still
+ * individually bound in their original caller context below.
+ */
+async function verifyTestPackageRoot (
+    root: string,
+    target: Extract<TargetDescriptor, { kind: 'public_function' }>,
+    entries: ReadonlySet<string>,
+    active: readonly string[]
+): Promise<boolean> {
+    const folders = target.qualifiedName.split('.').slice(0, -1).map(name => '+' + name)
+    const relative = path.join(...folders, target.name + '.m')
+    if (canonicalFileKey(path.join(root, relative)) !== target.canonicalDefKey) return false
+    const canonicalRoot = canonicalFileKey(root)
+    if (!active.some(dir => canonicalFileKey(dir) === canonicalRoot)) return false
+    const suffix = '/' + relative.replace(/\\/g, '/').toLowerCase()
+    for (const key of entries) {
+        if (key !== target.canonicalDefKey && key.replace(/\\/g, '/').toLowerCase().endsWith(suffix)) return false
+    }
+    if (!(await verifyAddpathMutation([root], 'begin', active)).safe) return false
+    // A second package root can capture the name after teardown, even when
+    // addpath leaves the initial order unchanged.
+    for (const dir of active) {
+        if (canonicalFileKey(dir) === canonicalRoot) continue
+        try {
+            await fs.access(path.join(dir, folders[0]))
+            return false
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return false
+        }
+    }
+    return true
+}
+
 async function verifyAndScanEntries (
     entryKeys: Iterable<string>,
     target: WorkspaceTargetDescriptor | StaticMethodTargetDescriptor,
@@ -4895,7 +4969,8 @@ async function verifyAndScanEntries (
     // Phase 1: Parse scopes + Pass 5 dynamic dispatch metadata for every scanned file
     const inheritNestedImports = deps.inheritNestedImports !== false
     const preparedByKey = new Map<string, PreparedFile>()
-    const PATH_EVAL_BUILTINS = ['mfilename', 'fileparts', 'fullfile'] as const
+    const PATH_EVAL_BUILTINS = ['mfilename', 'fileparts', 'fullfile', 'string', 'pwd', 'which', 'onCleanup', 'path',
+        'tempname', 'mkdir', 'rmfield', 'restoredefaultpath'] as const
     const SHIPPED_PATH_BUILTIN_REL_PATHS: Readonly<Record<string, readonly string[]>> = {
         fullfile: [
             path.join('toolbox', 'matlab', 'io', 'filesystem', 'fullfile.m'),
@@ -4907,10 +4982,16 @@ async function verifyAndScanEntries (
         ],
         mfilename: [
             path.join('toolbox', 'matlab', 'lang', 'mfilename.m')
-        ]
+        ],
+        onCleanup: [path.join('toolbox', 'matlab', 'lang', 'onCleanup.m')],
+        path: [path.join('toolbox', 'matlab', 'general', 'path.m')],
+        tempname: [path.join('toolbox', 'matlab', 'io', 'filesystem', 'tempname.m')],
+        rmfield: [path.join('toolbox', 'matlab', 'datatypes', 'struct', 'rmfield.m')],
+        restoredefaultpath: [path.join('toolbox', 'local', 'restoredefaultpath.m')],
+        pwd: [path.join('toolbox', 'matlab', 'general', 'pwd.m')]
     }
-    const PATH_BUILTIN_MENTION_RE = /\b(?:mfilename|fileparts|fullfile)\b/
-    const PATH_CONSUMER_MENTION_RE = /\b(?:addpath|run)\b/
+    const PATH_BUILTIN_MENTION_RE = /\b(?:mfilename|fileparts|fullfile|string|path|which)\b/
+    const PATH_CONSUMER_MENTION_RE = /\b(?:addpath|run|cd)\b|\b(?:path|clear)\s*\(/
     let matlabRootLoaded = false
     let trustedShippedBuiltinKeysByName: Map<string, ReadonlySet<string>> | null = null
 
@@ -4922,7 +5003,13 @@ async function verifyAndScanEntries (
                 if (root != null && root.length > 0) {
                     const map = new Map<string, ReadonlySet<string>>()
                     for (const [name, relPaths] of Object.entries(SHIPPED_PATH_BUILTIN_REL_PATHS)) {
-                        map.set(name, new Set(relPaths.map(rel => canonicalFileKey(path.join(root, rel)))))
+                        const keys = new Set(relPaths.map(rel => canonicalFileKey(path.join(root, rel))))
+                        // matlabls.setupShadows captures the shipped implementation in toolbox/local.
+                        // Only the wrapper loaded by this server forwards to that captured handle.
+                        if (name === 'restoredefaultpath') {
+                            keys.add(canonicalFileKey(path.resolve(__dirname, '..', 'matlab', 'shadows', name, name + '.m')))
+                        }
+                        map.set(name, keys)
                     }
                     trustedShippedBuiltinKeysByName = map
                 }
@@ -5012,7 +5099,51 @@ async function verifyAndScanEntries (
             ? await detectOnPathShadowedPathBuiltins(uri, fileFsPath, sourceIndex.text)
             : undefined
         const dynamic = analyzeFileDynamicDispatch(codeInfo, sourceIndex, fileFsPath, ownedScopes, shadowedPathBuiltins)
+        const setup = dynamic.pathMutations.length > 0
+            ? ownedScopes.find(ctx => ctx.scope === dynamic.pathMutations[0].scope)
+            : undefined
+        const isolated = setup != null && sourceIndex != null && dynamic.runCalls.length === 0 &&
+            dynamic.evalCalls.length === 0 && dynamic.cdCalls.length === 0
+        const setupContext = isolated ? { ...setup, codeInfo, shadowedPathBuiltins } : null
+        const setupRoot = setupContext == null || sourceIndex == null
+            ? null
+            : testClassPathRoot(sourceIndex, setupContext, fileFsPath, dynamic.pathMutations)
+        const restoresPath = setupContext != null && sourceIndex != null && dynamic.pathMutations.length === 1 &&
+            isTestPathRestore(sourceIndex, setupContext, dynamic.pathMutations[0])
+        const visits = sourceIndex == null || dynamic.cdCalls.length < 2
+            ? []
+            : ownedScopes.flatMap(ctx => privateDirectoryVisits(
+                sourceIndex, { ...ctx, codeInfo, shadowedPathBuiltins },
+                dynamic.cdCalls.filter(call => call.scope === ctx.scope)
+            ))
+        const verifiedClears = new Set<string>()
+        if (target.kind === 'public_function' && shadowedPathBuiltins?.has('which') !== true) {
+            for (const ctx of ownedScopes) {
+                for (const ev of ctx.importTable.events) {
+                    if (ev.kind !== 'ambiguous' || ev.expression == null || ev.isInherited === true ||
+                        ctx.scope.variables.has('which') || ctx.scope.functionScopes.has('which') ||
+                        codeInfo.globalScopeInfo.functionScopes.has('which')) continue
+                    const match = /^clear\(\s*which\(\s*'(\w+(?:\.\w+)+)'\s*\)\s*\)$/.exec(ev.expression)
+                    if (match == null) continue
+                    const resolved = await resolveExpressionFileOnly(match[1], uri, ctx.scopeKey, deps.pathResolver)
+                    if (resolved.status === 'resolved' && entryKeySet.has(resolved.canonicalKey) &&
+                        resolved.canonicalKey !== target.canonicalDefKey) {
+                        verifiedClears.add(`${ev.position.line}:${ev.position.character}:${ev.reason}`)
+                    }
+                }
+            }
+        }
+        const fixtureRoot = sourceIndex != null && dynamic.cdCalls.length === 3 && dynamic.pathMutations.length === 0 &&
+            dynamic.runCalls.length === 0 && dynamic.evalCalls.length === 0
+            ? fixtureDirectoryVisit(sourceIndex, fileFsPath, dynamic.cdCalls, shadowedPathBuiltins)
+            : null
         preparedByKey.set(key, {
+            shadowedPathBuiltins,
+            verifiedClears,
+            fixtureRoot,
+            restoresPath,
+            visits,
+            setupRoot,
             key,
             uri,
             associatedClassKey,
@@ -5170,7 +5301,8 @@ async function verifyAndScanEntries (
     let needsActivePaths = false
     let needsMatlabCwd = false
     for (const prep of preparedByKey.values()) {
-        if (!needsActivePaths && prep.dynamic.pathMutations.some(pm => pm.kind === 'addpath' && pm.resolved)) {
+        if (!needsActivePaths && (prep.setupRoot != null || prep.fixtureRoot != null || prep.visits.length > 0 ||
+            prep.dynamic.pathMutations.some(pm => pm.kind === 'addpath' && pm.resolved))) {
             needsActivePaths = true
         }
         if (
@@ -5264,12 +5396,23 @@ async function verifyAndScanEntries (
             }
         }
 
-        // 5a. eval / evalin / evalc / assignin -> unconditionally partial (literal AND non-literal)
+        // 5a. Preserve variable taint even for calls proven disjoint from this function.
         for (const evalCall of prep.dynamic.evalCalls) {
             const evalScopeId = `${prep.key}|${evalCall.scopeKey}`
             const evalInsideLoop = isPositionInsideLoop(prep.sourceIndex, evalCall.scope, evalCall.range.start)
             addUnresolvedRunOrEvalAfter(evalScopeId, evalInsideLoop ? Position.create(0, 0) : evalCall.range.end)
             propagateUnresolvedTaintToParents(evalCall.scopeKey)
+            if (target.kind === 'public_function' && evalCall.kind === 'evalc' && evalCall.isDirect) {
+                const callee = capturedDirectCall(evalCall.expression, target.name) ??
+                    (prep.sourceIndex == null ? null : capturedErrorHandler(prep.sourceIndex, evalCall))
+                if (callee != null) {
+                    const result = await resolveExpressionFileOnly(callee, fileUri, evalCall.scopeKey, deps.pathResolver)
+                    if (result.status === 'resolved' && result.canonicalKey !== target.canonicalDefKey) {
+                        const fn = preparedByKey.get(result.canonicalKey)?.codeInfo.globalScopeInfo.functionScopes.get(callee.split('.').pop() ?? callee)
+                        if (fn?.isPublic === true && !fn.isMethod) continue
+                    }
+                }
+            }
             unresolvedCandidates.push({
                 causeCode: 'dynamic_dispatch',
                 uri: fileUri,
@@ -5279,8 +5422,35 @@ async function verifyAndScanEntries (
             })
         }
 
-        // 5a2. Mutating `cd(...)` / `cd ...` -> process-global working-directory change invalidates resolution
+        // 5a2. A restored visit cannot change this binding when it has no
+        // competing name and the original provider remains on the path.
+        const verifiedCd = new Set<typeof prep.dynamic.cdCalls[number]>()
+        if ((prep.visits.length > 0 || prep.fixtureRoot != null) && target.kind === 'public_function') {
+            const parts = target.qualifiedName.split('.')
+            const relative = path.join(...parts.slice(0, -1).map(name => '+' + name), target.name + '.m')
+            const available = isInPrivateFolder(target.defUri) ||
+                activePathDirs?.some(dir => canonicalFileKey(path.join(dir, relative)) === target.canonicalDefKey) === true
+            if (available && prep.fixtureRoot != null) {
+                const inventory = await collectFolderSymbolInventory(prep.fixtureRoot, folderInventoryCache)
+                if (inventory != null && !inventory.packageNames.has(parts[0].toLowerCase()) &&
+                    !inventory.nonPackageSymbols.has(parts[0].toLowerCase())) {
+                    for (const call of prep.dynamic.cdCalls) verifiedCd.add(call)
+                }
+            }
+            for (const visit of prep.visits) {
+                if (!available) break
+                const anchor = await resolveExpressionFileOnly(visit.anchor, fileUri, visit.enter.scopeKey, deps.pathResolver)
+                if (anchor.status !== 'resolved' || !entryKeySet.has(anchor.canonicalKey)) continue
+                const dir = path.join(path.dirname(anchor.fsPath), 'private')
+                const inventory = await collectFolderSymbolInventory(dir, folderInventoryCache)
+                if (inventory == null || parts.some(part => inventory.nonPackageSymbols.has(part.toLowerCase()) ||
+                    inventory.packageNames.has(part.toLowerCase()))) continue
+                verifiedCd.add(visit.enter)
+                verifiedCd.add(visit.restore)
+            }
+        }
         for (const cdCall of prep.dynamic.cdCalls) {
+            if (verifiedCd.has(cdCall)) continue
             unresolvedCandidates.push({
                 causeCode: 'unverified_reference',
                 uri: fileUri,
@@ -5332,8 +5502,14 @@ async function verifyAndScanEntries (
                 continue
             }
 
+            const startup = prep.sourceIndex != null && target.kind === 'public_function' &&
+                deps.requestType === RequestType.References && prep.dynamic.evalCalls.length === 0 && prep.dynamic.cdCalls.length === 0
+                ? boundStartup(prep.sourceIndex, fileUri, runCall, process.env.MATLAB_LSP_BATCH_INPUTS, prep.shadowedPathBuiltins)
+                : null
+            if (startup?.independent === true && !entryKeySet.has(canonicalFileKey(startup.file)) && target.kind === 'public_function' &&
+                await independentStartup(startup.file, target.name)) continue
             const resolved = await resolveRunTargetScriptKey(
-                runCall,
+                startup == null ? runCall : { ...runCall, resolvedPath: startup.file, isAbsolutePath: true, unresolvedReason: undefined },
                 fileUri,
                 entryKeySet,
                 deps,
@@ -5446,7 +5622,11 @@ async function verifyAndScanEntries (
         }
 
         // 5c. Path mutations (`rmpath`, mutating `path(...)`, `addpath`)
+        const testRootVerified = prep.setupRoot != null && target.kind === 'public_function' &&
+            target.packageName.length > 0 && activePathDirs != null &&
+            await verifyTestPackageRoot(prep.setupRoot, target, entryKeySet, activePathDirs)
         for (const pm of prep.dynamic.pathMutations) {
+            if (testRootVerified || prep.restoresPath) continue
             if (pm.kind !== 'addpath') {
                 unresolvedCandidates.push({
                     causeCode: 'unverified_reference',
@@ -5576,6 +5756,14 @@ async function verifyAndScanEntries (
         let resolvedToTarget = false
 
         for (const expr of candidate.resolveExpressions) {
+            const helper = target.kind === 'public_function' && expr === target.name
+                ? indexedPrivateFunction(expr, candidate.uri, deps)
+                : undefined
+            if (helper != null) {
+                resolvedToTarget = canonicalFileKey(helper.info.uri) === candidate.expectedTargetKey
+                resolvedToOther = !resolvedToTarget
+                break
+            }
             const res = await resolveExpressionFileOnly(expr, candidate.uri, candidate.scopeKey, deps.pathResolver)
             if (res.status === 'error') {
                 throw new ResponseError(

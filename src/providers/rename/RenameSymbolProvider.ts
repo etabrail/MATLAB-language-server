@@ -69,6 +69,7 @@ import {
 import MutationPathPolicy from '../../refactoring/MutationPathPolicy'
 import MutationLayoutResolver from '../../refactoring/MutationLayoutResolver'
 import { RenameEditSet } from '../../refactoring/RenameEditSet'
+import { relativeFileListSites } from '../../refactoring/RelativeFileList'
 import {
     canonicalFileKey,
     hasPrivateFolderSegment,
@@ -386,7 +387,18 @@ class RenameSymbolProvider {
         }
 
         // Combine, deduplicate, and verify EVERY edited location's source text verbatim against `oldName`
-        const editSet = new RenameEditSet(renameProjection.occurrences, layoutOutcome.extraEditLocations)
+        const layoutSites = [...layoutOutcome.extraEditLocations]
+        if (target.kind === 'public_function' && layoutOutcome.plannedRenames.length > 0) {
+            for (const key of attempt.effectiveEligibleKeys ?? eligibleWorkspaceKeys) {
+                const entry = this.fileInfoIndex.getEntryByCanonicalKey(key)
+                if (entry?.codeInfo == null) continue
+                const source = SourceIndex.forOpenDocumentEntry(entry, documentManager)
+                if (source != null) {
+                    layoutSites.push(...relativeFileListSites(entry.codeInfo, source, oldName, target.canonicalDefKey))
+                }
+            }
+        }
+        const editSet = new RenameEditSet(renameProjection.occurrences, layoutSites)
         if (editSet.count === 0) {
             return rejectRename('unsupported', 'no_occurrences', `No editable occurrences found for symbol "${oldName}".`)
         }

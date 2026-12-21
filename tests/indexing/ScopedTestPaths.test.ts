@@ -1,0 +1,193 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import assert from 'assert'
+import * as fs from 'fs/promises'
+import * as os from 'os'
+import * as path from 'path'
+import {
+    analyzeFileDynamicDispatch, capturedDirectCall, isTestPathRestore, privateDirectoryVisits, testClassPathRoot
+} from '../../src/indexing/DynamicDispatchAnalyzer'
+import { MatlabClassInfo, MatlabCodeInfo, MatlabFunctionScopeInfo } from '../../src/indexing/FileInfoIndex'
+import { collectOwnedScopes, SourceIndex } from '../../src/indexing/MatlabSourceRecovery'
+import { boundStartup, capturedErrorHandler, independentStartup } from '../../src/indexing/ScopedExecution'
+import { relativeFileListSites } from '../../src/refactoring/RelativeFileList'
+import { canonicalFileKey, toCanonicalFileUri } from '../../src/utils/CanonicalUriUtils'
+import { buildFunctionCodeInfo } from '../helpers/fieldAnalysisTestSupport'
+
+const root = path.resolve('matlab')
+const testFile = path.join(root, 'tests', 'Example.m')
+
+function fixture (lines: string[], isClass = false, file = testFile) {
+    const source = new SourceIndex(lines.join('\n'))
+    const raw = buildFunctionCodeInfo(source.text)
+    const fn = raw.globalScope.functionScopes[0]
+    lines.forEach((text, row) => {
+        for (const match of text.matchAll(/\b(dir|cd|addpath|rmpath|path)\(/g)) {
+            const name = match[1]
+            const range: [number, number, number, number] = [row, match.index, row, match.index + name.length]
+            fn.functionOrUnboundReferences.push({ name, range, components: [{ name, range }] })
+        }
+    })
+    if (isClass) {
+        raw.hasClassInfo = true
+        fn.range = [5, 0, 10, 3]
+        raw.globalScope.functionScopes = []
+        raw.globalScope.classScope = {
+            declarationNameId: { name: 'Example', range: [0, 9, 0, 16] },
+            range: [0, 0, 12, 3],
+            isPublic: true,
+            baseClasses: [{ name: 'matlab.unittest.TestCase', range: [0, 19, 0, 43] }],
+            propertiesBlocks: [{ name: 'properties', range: [1, 0, 3, 3] }],
+            properties: [{ name: 'Root', range: [2, 0, 2, 4], isPublic: true }],
+            methodsBlocks: [{ name: lines[4], range: [4, 0, 11, 3] }],
+            enumerationsBlocks: [],
+            eventsBlocks: [],
+            enumerations: [],
+            nestedScopes: [fn]
+        }
+    }
+    const codeInfo = new MatlabCodeInfo(toCanonicalFileUri(file), raw, isClass ? new MatlabClassInfo() : undefined)
+    const scopes = collectOwnedScopes(codeInfo, source)
+    const method = scopes.find(ctx => ctx.scope instanceof MatlabFunctionScopeInfo)
+    assert.ok(method != null)
+    const dispatch = analyzeFileDynamicDispatch(codeInfo, source, file, scopes)
+    return { source, context: { ...method, codeInfo }, dispatch }
+}
+
+describe('Scoped test paths', () => {
+    it('binds only the specified worker input after a path reset', () => {
+        const worker = path.join(root, 'runJob.m')
+        const src = [
+            'function runJob(folder)', 'folder = string(folder);', 'restoredefaultpath;',
+            "run(fullfile(folder, 'matlab', 'startup.m'));", 'end'
+        ]
+        const profile = JSON.stringify({ worker, inputs: { folder: root }, independentInput: 'folder' })
+        function resolve (bindings?: string, lines = src, file = worker, shadowed?: Set<string>) {
+            const { source, dispatch } = fixture(lines, false, file)
+            assert.strictEqual(dispatch.runCalls.length, 1)
+            return boundStartup(source, toCanonicalFileUri(file), dispatch.runCalls[0], bindings, shadowed)
+        }
+        const file = path.join(root, 'matlab', 'startup.m')
+        assert.deepStrictEqual(resolve(profile), { file, independent: true })
+        assert.deepStrictEqual(resolve(JSON.stringify({ worker, inputs: { folder: root } })), { file, independent: false })
+        assert.strictEqual(resolve(), null)
+        assert.strictEqual(resolve(profile, src, path.join(root, 'other', 'runJob.m')), null)
+        assert.strictEqual(resolve(profile, src, worker, new Set(['restoredefaultpath'])), null)
+        assert.strictEqual(resolve(profile, [...src.slice(0, 3), 'folder = pwd;', ...src.slice(3)]), null)
+    })
+
+    it('checks the entire independent startup without running it', async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'startup-'))
+        const file = path.join(dir, 'startup.m')
+        const srcDir = path.join(dir, 'src')
+        const header = "f = mfilename('fullpath');\nbase = fileparts(f);\ns = fullfile(base, 'src');\n"
+        await fs.mkdir(srcDir)
+        try {
+            await fs.writeFile(file, header + 'addpath(s);')
+            assert.strictEqual(await independentStartup(file, 'score'), true)
+            assert.strictEqual(await independentStartup(file, 'addpath'), false)
+            await fs.writeFile(file, header + 'setupTools();\naddpath(s);')
+            assert.strictEqual(await independentStartup(file, 'score'), false)
+        } finally {
+            await fs.unlink(file)
+            await fs.rmdir(srcDir)
+            await fs.rmdir(dir)
+        }
+    })
+
+    it('keeps the handler outside constant evalc code subject to reference scanning', () => {
+        function handler (invocation: string) {
+            const lines = [
+                'classdef Example < matlab.unittest.TestCase', 'properties', 'Root', 'end',
+                'methods (Test)', 'function testError(tc)', 'request = @() runDemo(1);',
+                invocation, '', '', 'end', 'end', 'end'
+            ]
+            const { source, dispatch } = fixture(lines, true)
+            assert.strictEqual(dispatch.evalCalls.length, 1)
+            return capturedErrorHandler(source, dispatch.evalCalls[0])
+        }
+        assert.strictEqual(handler("evalc(['tc.verifyError(request, ' '''aa:bad'');']);"), 'runDemo')
+        assert.strictEqual(handler("evalc(['tc.verifyError(other, ''aa:bad'');']);"), null)
+        assert.strictEqual(handler("evalc(['tc.verifyError(request, ''aa:bad''); f();']);"), null)
+    })
+
+    const setup = [
+        'classdef Example < matlab.unittest.TestCase', 'properties', 'Root', 'end',
+        'methods (TestClassSetup)', 'function setup(tc)',
+        "testDir = fileparts(mfilename('fullpath'));",
+        'tc.Root = string(fileparts(testDir));',
+        'addpath(tc.Root);', 'tc.addTeardown(@() rmpath(tc.Root));', 'end', 'end', 'end'
+    ]
+    function setupRoot (changes: Record<number, string> = {}) {
+        const { source, context, dispatch } = fixture(setup.map((line, i) => changes[i] ?? line), true)
+        return testClassPathRoot(source, context, testFile, dispatch.pathMutations)
+    }
+
+    it('recovers a test class path captured by the paired teardown', () => {
+        const recovered = setupRoot()
+        assert.ok(recovered != null)
+        assert.strictEqual(canonicalFileKey(recovered), canonicalFileKey(root))
+    })
+
+    it('rejects ordinary mutations, unknown values and mismatched teardown paths', () => {
+        assert.strictEqual(setupRoot({ 4: 'methods' }), null)
+        assert.strictEqual(setupRoot({ 7: 'tc.Root = pwd;' }), null)
+        assert.strictEqual(setupRoot({ 9: 'rmpath(tc.Root);' }), null)
+        assert.strictEqual(setupRoot({ 9: 'tc.addTeardown(@() rmpath(tc.Other));' }), null)
+        assert.strictEqual(setupRoot({ 7: '% tc.Root = string(fileparts(testDir));' }), null)
+    })
+
+    it('recognizes a saved path only in a teardown with a single capture', () => {
+        const trial = [...setup]
+        trial.splice(4, 6, 'methods (Test)', 'function demo(tc)', 'saved = path;', 'state = rng;',
+            'tc.addTeardown(@() path(saved));', 'tc.addTeardown(@() rng(state));')
+        const restore = (lines: string[]): boolean => {
+            const { source, context, dispatch } = fixture(lines, true)
+            return isTestPathRestore(source, context, dispatch.pathMutations[0])
+        }
+        assert.strictEqual(restore(trial), true)
+        trial[7] = 'saved = otherPath();'
+        assert.strictEqual(restore(trial), false)
+    })
+
+    it('limits evalc recovery to a single unrelated call with literal code', () => {
+        const expr = "evalc(['result = run_demo(' ...\n    '\"tiny\", 5489, opts);'])"
+        assert.strictEqual(capturedDirectCall(expr, 'helper'), 'run_demo')
+        assert.strictEqual(capturedDirectCall(expr, 'run_demo'), null)
+        assert.strictEqual(capturedDirectCall(expr.replace('opts', 'helper()'), 'helper'), null)
+        assert.strictEqual(capturedDirectCall(expr.replace('opts);', 'opts); other();'), 'helper'), null)
+        assert.strictEqual(capturedDirectCall("evalc(['x = foo(' input ');'])", 'helper'), null)
+        const capture = "evalc( ...\n 'p.run(cfg, 8, -2, true, RandStream(''mt19937ar'', ''Seed'', 7));')"
+        assert.strictEqual(capturedDirectCall(capture, 'helper'), 'p.run')
+        assert.strictEqual(capturedDirectCall(capture, 'run'), null)
+        assert.strictEqual(capturedDirectCall(capture, 'RandStream'), null)
+        assert.strictEqual(capturedDirectCall(capture.replace('cfg', 'next(cfg)'), 'helper'), null)
+        assert.strictEqual(capturedDirectCall(capture.replace(");'", "); extra();'"), 'helper'), null)
+    })
+
+    it('pairs only a captured working directory with a known private directory visit', () => {
+        const lines = ['function test()', "d = fullfile(fileparts(which('pkg.worker')), 'private');",
+            'saved = pwd;', 'restore = onCleanup(@() cd(saved));', 'cd(d);', 'end']
+        const { source, context, dispatch } = fixture(lines)
+        assert.deepStrictEqual(privateDirectoryVisits(source, context, dispatch.cdCalls).map(v => v.anchor), ['pkg.worker'])
+        assert.deepStrictEqual(privateDirectoryVisits(source, { ...context, shadowedPathBuiltins: new Set(['which']) }, dispatch.cdCalls), [])
+        for (const change of ['cd(opts.artifactRoot);', 'cd(saved);']) {
+            const altered = fixture(lines.map(line => line === 'cd(d);' ? change : line))
+            assert.deepStrictEqual(privateDirectoryVisits(altered.source, altered.context, altered.dispatch.cdCalls), [])
+        }
+    })
+
+    it('includes only the filename stem bound to the moved file in a local directory listing', () => {
+        const lines = ['function version()', 'folder = fileparts(mfilename("fullpath"));',
+            'names = ["worker.m", ...', '    "another.m"];', 'disp("worker.m") % "worker.m"',
+            'info = dir(fullfile(folder, names(i)));', 'end']
+        const dir = path.join(root, '+pkg')
+        const { source, context } = fixture(lines, false, path.join(dir, 'version.m'))
+        const target = canonicalFileKey(path.join(dir, 'worker.m'))
+        const sites = relativeFileListSites(context.codeInfo, source, 'worker', target)
+        assert.deepStrictEqual(sites.map(s => [s.range.start.line, s.range.start.character, s.range.end.character]), [[2, 10, 16]])
+        assert.deepStrictEqual(relativeFileListSites(context.codeInfo, source, 'worker', canonicalFileKey(path.join(root, 'worker.m'))), [])
+        const other = fixture(lines.map(line => line.startsWith('info') ? 'disp(names(i));' : line), false, path.join(dir, 'version.m'))
+        assert.deepStrictEqual(relativeFileListSites(other.context.codeInfo, other.source, 'worker', target), [])
+    })
+})

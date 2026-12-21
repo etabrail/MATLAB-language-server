@@ -1,0 +1,214 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import { FieldCallAnalysis } from './FieldCallAnalysis'
+import { BoundScopeFieldIR, collectLhsRootVar, collectWrittenVarsInStmts, FieldExpr, FieldStmt, FileFieldPathIR } from './FieldPathExtractor'
+import { eachStatement, MemoizedValue } from './MemoizedValue'
+import { exactSearch, PersistentCellFlow, Transfer } from './PersistentCellFlow'
+
+type Scope = BoundScopeFieldIR
+type Assignment = Extract<FieldStmt, { kind: 'assign' }>
+type Flow = Pick<PersistentCellFlow, 'bind'>
+
+function compact (expr?: FieldExpr): string {
+    if (expr?.kind === 'var') return expr.name
+    return expr != null && 'rawText' in expr ? expr.rawText.replace(/\s/g, '') : ''
+}
+
+/** Identify the persistent instance by its resolved factory and constructor.
+ * A method name alone cannot establish shared state. */
+function singleton (factory: Scope, className: string): boolean {
+    const [guard, output] = factory.statements
+    if (!factory.isStaticMethod || factory.statements.length !== 2 || guard.kind !== 'branch' ||
+        guard.branches.length !== 1 || output.kind !== 'assign' || output.lhs.kind !== 'var' ||
+        output.lhs.name !== factory.outputParams[0] || output.rhs.kind !== 'var') return false
+    const name = output.rhs.name
+    const { condExpr, body } = guard.branches[0]
+    const init = body[0]
+    const condition = compact(condExpr)
+    return factory.persistentVars.has(name) && (condition === 'isempty(' + name + ')' ||
+        condition === 'isempty(' + name + ')||~isvalid(' + name + ')') &&
+        body.length === 1 && init.kind === 'assign' && init.lhs.kind === 'var' && init.lhs.name === name &&
+        init.rhs.kind === 'call' && init.rhs.calleeName === className && init.rhs.args.length === 0
+}
+
+interface Lookup {
+    readonly method: Scope
+    readonly factory: Scope
+    readonly object: string
+    readonly key: string
+    readonly store: string
+    readonly bucket: string
+    readonly load: Assignment
+    readonly keys: string
+    readonly tuple: string
+    readonly index: string
+    readonly guard: Extract<FieldStmt, { kind: 'branch' }>
+}
+
+function lookup (calls: FieldCallAnalysis, method: Scope): Lookup | undefined {
+    const [owner, ns] = method.statements
+    const [namespace, tuple] = method.inputParams
+    if (!method.isStaticMethod || method.hasCallerWorkspaceMutation || namespace == null || tuple == null ||
+        owner?.kind !== 'assign' || owner.lhs.kind !== 'var' || owner.rhs.kind !== 'call' || owner.rhs.args.length !== 0 ||
+        ns?.kind !== 'assign' || ns.lhs.kind !== 'var' || ns.rhs.kind !== 'call' || ns.rhs.calleeName !== 'char' ||
+        ns.rhs.args[0]?.kind !== 'var' || ns.rhs.args[0].name !== namespace) return
+    const factory = calls.getBound(method, owner.rhs.calleeName)
+    if (typeof factory !== 'object' || factory.fileKey !== method.fileKey) return
+    const object = owner.lhs.name
+    const key = ns.lhs.name
+    const changed = new Set<string>()
+    collectWrittenVarsInStmts(method.statements.slice(2), changed)
+    if (method.inputParams.some(p => p != null && changed.has(p)) || changed.has(key)) return
+    for (const [i, load] of method.statements.entries()) {
+        if (load.kind !== 'assign' || load.lhs.kind !== 'var' || load.rhs.kind !== 'dynamic_field' ||
+            load.rhs.base.kind !== 'dotted_access' || load.rhs.base.rootName !== object || load.rhs.base.path.length !== 1 ||
+            load.rhs.keyExpr.kind !== 'var' || load.rhs.keyExpr.name !== key) continue
+        const bucket = load.lhs.name
+        const store = load.rhs.base.path[0]
+        for (const [j, s] of method.statements.entries()) {
+            if (j <= i || s.kind !== 'assign' || s.lhs.kind !== 'var' || s.rhs.kind !== 'call') continue
+            const [list, query] = s.rhs.args
+            if (list?.kind !== 'dotted_access' || list.rootName !== bucket || list.path.length !== 1 ||
+                query?.kind !== 'var' || query.name !== tuple || !exactSearch(calls, method, s.rhs.calleeName)) continue
+            const index = s.lhs.name
+            const guard = method.statements[j + 1]
+            if (guard?.kind !== 'branch' || guard.branchKind !== 'if' || compact(guard.branches[0]?.condExpr) !== index + '>0') return
+            return { method, factory, object, key, store, bucket, load, keys: list.path[0], tuple, index, guard }
+        }
+    }
+}
+
+/** The success branch must read the slot selected by the exact search.
+ * No other return can set the success flag. */
+function hitMember (read: Lookup): string | undefined {
+    const [flag, value] = read.method.outputParams
+    const success = read.guard.branches[0].body
+    const load = success[0]
+    const hit = success[success.length - 2]
+    if (flag == null || value == null || success[success.length - 1]?.kind !== 'return' || load?.kind !== 'assign' ||
+        load.lhs.kind !== 'var' || load.lhs.name !== value || load.rhs.kind !== 'indexed_access' ||
+        load.rhs.base.kind !== 'dotted_access' || load.rhs.base.rootName !== read.bucket ||
+        load.rhs.base.path.length !== 1 || load.rhs.indexKind !== 'brace' || load.rhs.indexExprs.length !== 1 ||
+        compact(load.rhs.indexExprs[0]) !== read.index || load.rhs.trailingSegments.length !== 0 ||
+        hit?.kind !== 'assign' || hit.lhs.kind !== 'var' || hit.lhs.name !== flag ||
+        hit.rhs.kind !== 'literal' || hit.rhs.logicalValue !== true) return
+    let valid = true
+    eachStatement(read.method.statements, s => {
+        if (s.kind !== 'assign' || s === hit || s === load) return
+        const root = collectLhsRootVar(s.lhs)
+        if (root === flag && (s.rhs.kind !== 'literal' || s.rhs.logicalValue !== false)) valid = false
+        if (root === value && success.includes(s)) valid = false
+    })
+    if (valid) return load.rhs.base.path[0]
+}
+
+/** Verify that each store update preserves the pairing. Only the put
+ * argument can replace a payload or populate a newly appended key. */
+function paired (info: Lookup, memo: MemoizedValue, values: string, writing: boolean): boolean {
+    const { method, bucket, store, keys, guard, object } = info
+    const payload = method.inputParams[2]
+    const entries = new Map<Assignment, readonly FieldStmt[]>()
+    eachStatement(method.statements, (s, block) => { if (s.kind === 'assign') entries.set(s, block) })
+    let initialized = false
+    let appended = false
+    let published = false
+    let appendKey = false
+    for (const [stmt, block] of entries) {
+        if (stmt === method.statements[0] || stmt === info.load) continue
+        const { lhs, rhs } = stmt
+        const root = collectLhsRootVar(lhs)
+        if (root === object) {
+            if (lhs.kind !== 'dynamic_field' || lhs.staticPrefix.join('.') !== store ||
+                compact(lhs.keyExpr) !== info.key || lhs.trailingStatic.length !== 0 || lhs.hasTrailingDynamicOrIndex === true) return false
+            if (rhs.kind === 'call' && memo.emptyBucket(method, rhs, keys, values)) initialized = true
+            else if (rhs.kind !== 'var' || rhs.name !== bucket) return false
+            else if (method.statements.indexOf(stmt) > method.statements.indexOf(guard)) published = true
+        } else if (root === bucket) {
+            if (lhs.kind === 'var') {
+                if (rhs.kind !== 'call') return false
+                if (memo.emptyBucket(method, rhs, keys, values)) initialized = true
+                else if (rhs.args[0]?.kind !== 'var' || rhs.args[0].name !== bucket ||
+                    !memo.permutesTogether(method, rhs, keys, values)) return false
+            } else if (lhs.kind === 'indexed') {
+                const member = lhs.staticPrefix[0]
+                if (member !== keys && member !== values) continue
+                if (!writing || lhs.staticPrefix.length !== 1 || lhs.trailingStatic.length > 0 ||
+                    lhs.hasTrailingDynamic || lhs.indexExprs.length !== 1) return false
+                const slot = lhs.indexExprs[0]
+                if (lhs.indexKind === 'paren') {
+                    if (slot.kind !== 'literal' || slot.numericValue !== 1 || compact(rhs) !== '[]') return false
+                    const other = member === keys ? values : keys
+                    if (!block.some(e => e.kind === 'assign' && e.lhs.kind === 'indexed' && e.lhs.rootName === bucket &&
+                        e.lhs.staticPrefix[0] === other && e.lhs.indexKind === 'paren')) return false
+                } else if (compact(slot) === 'end+1' && block === guard.branches[1]?.body) {
+                    if (member === keys && compact(rhs) === info.tuple && !appendKey) appendKey = true
+                    else if (member === values && compact(rhs) === payload && !appended) appended = true
+                    else return false
+                } else if (member !== values || compact(rhs) !== payload ||
+                    compact(slot) !== info.index || block !== guard.branches[0].body) return false
+            } else if (lhs.kind !== 'dotted' || [keys, values].includes(lhs.path[0])) return false
+        }
+    }
+    return initialized && published && (!writing || (appended && appendKey))
+}
+
+export function registerSingletonCells (file: FileFieldPathIR, calls: FieldCallAnalysis, memo: MemoizedValue, flows: Map<string, Flow>, factories: Set<string>): void {
+    const cls = file.codeInfo.globalScopeInfo.classScope
+    if (cls?.classdefInfo?.baseClasses.some(base => base.name === 'handle') !== true) return
+    const methods = file.scopes.filter(s => s.isClassMethod).map(s => calls.boundScopes.get(s.scopeKey)).filter((s): s is Scope => s != null)
+    const get = methods.find(m => m.shortName === 'get')
+    const put = methods.find(m => m.shortName === 'put')
+    if (get == null || put == null) return
+    const read = lookup(calls, get)
+    const write = lookup(calls, put)
+    if (read == null || write == null || read.factory !== write.factory || read.store !== write.store ||
+        read.keys !== write.keys || !singleton(read.factory, get.qualifiedName.split('/')[0])) return
+    const property = cls.properties.get(read.store)
+    if (property == null || property.isPublic || cls.functionScopes.get(read.factory.shortName)?.isPublic !== false) return
+    const declaration = file.sourceIndex.lineText(property.range.start.line).slice(property.range.end.character)
+    if (!/^\s*(?:struct\s*)?=\s*struct\s*\(\s*\)\s*;?\s*(?:%.*)?$/.test(declaration)) return
+    const values = hitMember(read)
+    if (values == null || values === read.keys || !paired(read, memo, values, false) || !paired(write, memo, values, true)) return
+    for (const method of methods) {
+        if (method === get || method === put) continue
+        let mutates = false
+        eachStatement(method.statements, s => {
+            if (s.kind !== 'assign') return
+            const lhs = s.lhs
+            if ((lhs.kind === 'dynamic_field' || lhs.kind === 'indexed') && lhs.staticPrefix[0] === read.store) mutates = true
+            if (lhs.kind === 'dotted' && lhs.path[0] === read.store && s.rhs.kind !== 'rmfield' &&
+                !(s.rhs.kind === 'struct_literal' && s.rhs.operands.length === 0)) mutates = true
+        })
+        if (mutates) return
+    }
+    factories.add(read.factory.scopeKey)
+    const member = read.store + '.' + values
+    for (const method of [get, put]) {
+        const transfer: Transfer = {
+            action: method.shortName,
+            member,
+            namespace: 0,
+            keySlot: 1,
+            keyMember: read.keys,
+            direction: method === get ? 'output' : 'input',
+            index: method === get ? 1 : 2
+        }
+        flows.set(method.scopeKey, {
+            bind (args, facts, link) {
+                const names = facts.get(args[0])
+                if (names?.length === 1) link(read.factory.scopeKey + '::' + member + '::' + names[0], transfer, facts.tuples.get(args[1]))
+            }
+        })
+    }
+    memo.registerClients(get, put, {
+        selector: null,
+        read: get.shortName,
+        write: put.shortName,
+        namespace: 0,
+        key: 1,
+        payload: 2,
+        store: read.store,
+        keys: read.keys,
+        values
+    })
+}

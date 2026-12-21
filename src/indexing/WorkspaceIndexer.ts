@@ -8,6 +8,7 @@ import {
     WorkspaceFoldersChangeEvent
 } from 'vscode-languageserver'
 import ClientCapabilitiesManager from '../lifecycle/ClientCapabilitiesManager'
+import Logger from '../logging/Logger'
 import ConfigurationManager, { Settings } from '../lifecycle/ConfigurationManager'
 import Indexer, { computeRawByteSha256 } from './Indexer'
 import FileInfoIndex from './FileInfoIndex'
@@ -1305,6 +1306,7 @@ export default class WorkspaceIndexer {
                     workspaceFolderUris: folderUris
                 })
 
+                const started = performance.now()
                 const result = await this.indexer.indexFolders(folderUris, {
                     ignoreMatcher,
                     isRunActive: () => !barrierToken.cancelled && this.epoch === runEpoch,
@@ -1374,6 +1376,15 @@ export default class WorkspaceIndexer {
                     this.recomputeSettledStatus()
                 }
 
+                Logger.log(`Workspace index counts ${JSON.stringify({
+                    state: this.currentState,
+                    eligible: this.eligibleFileKeys.size,
+                    indexed: result.indexedFiles.length,
+                    failed: this.failedFilesByKey.size,
+                    skipped: this.skippedFilesByKey.size,
+                    discoveryErrors: this.discoveryErrors.length,
+                    elapsedMs: Math.round(performance.now() - started)
+                })}`)
                 return this.getState()
             }
 
