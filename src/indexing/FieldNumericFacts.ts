@@ -68,8 +68,14 @@ export class FieldNumericFacts {
         if (typeof callee !== 'object' || callee.inputParams[0] == null || seen.has(callee.scopeKey) ||
             callee.hasCallerWorkspaceMutation) return false
         seen.add(callee.scopeKey)
-        // Optional argument defaults can precede the type check.
+        // Optional defaults and reads from a separate bounds argument
+        // leave the value that reaches the numeric guard unchanged.
         const first = callee.statements.find(s => {
+            if (s.kind === 'assign' && s.lhs.kind === 'var' && !callee.inputParams.includes(s.lhs.name) &&
+                isTrackableLocalVar(callee, s.lhs.name) && s.rhs.kind === 'indexed_access' && s.rhs.indexKind === 'paren' &&
+                s.rhs.base.kind === 'var' && callee.inputParams.indexOf(s.rhs.base.name) > 0 &&
+                s.rhs.trailingSegments.length === 0 && s.rhs.indexExprs.length === 1 &&
+                s.rhs.indexExprs[0].kind === 'literal' && s.rhs.indexExprs[0].numericValue != null) return false
             if (s.kind !== 'branch' || s.branches.length !== 1 || s.hasElseOrOtherwise) return true
             const test = s.branches[0].condExpr
             return test?.kind !== 'composite' || !/^\s*nargin\s*<\s*\d+\s*$/.test(test.rawText) ||

@@ -872,6 +872,8 @@ class VersionGraph {
                     pending.push(node.rhs, path.slice(node.path.length))
                 } else if (!isPathPrefix(path, node.path)) pending.push(node.prev, path)
                 else if (primitive) return false
+            } else if (node?.kind === 'dynamic_write' && !pathScopeOverlaps(node.pathScope, path)) {
+                pending.push(node.prev, path)
             } else if (node?.kind === 'unknown' && node.container != null && path.length === 0) {
                 // Parenthesis indexing preserves the class of an array.
                 pending.push(node.container, [])
@@ -1669,8 +1671,11 @@ class VersionGraph {
                     if (node.mode === 'mutated') return true
                     stack.push(node.init, path)
                     break
-                case 'param':
                 case 'dynamic_write':
+                    if (pathScopeOverlaps(node.pathScope, path)) return true
+                    stack.push(node.prev, path)
+                    break
+                case 'param':
                 case 'dynamic_kill':
                 case 'dynamic_project':
                 case 'unknown':
@@ -5346,6 +5351,15 @@ async function buildWorkspaceFieldGraph (
                 }
             }
 
+            const boundCapturedInput = (arg: FieldExpr): boolean => {
+                if (arg.kind === 'struct_literal') {
+                    return !fieldCalls.isBuiltinShadowedInWorkspace(sc, 'struct') &&
+                        arg.originalCall?.args.every(boundCapturedInput) === true
+                }
+                return arg.kind !== 'call' || (fieldCalls.getBound(sc, arg.calleeName) === 'external' &&
+                    !fieldCalls.isBuiltinShadowedInWorkspace(sc, arg.calleeName))
+            }
+
             const evalCallExprUnchecked = (
                 callExpr: Extract<FieldExpr, { kind: 'call' }>,
                 conditional: boolean,
@@ -5480,9 +5494,7 @@ async function buildWorkspaceFieldGraph (
                     // Inline non-retroactive dynamic workspace mutations (`eval`/`evalc`/`evalin`/`assignin`/`run`)
                     const captured = callExpr.capturedCall
                     if (captured != null && minOutputs <= 1 && typeof fieldCalls.getBound(sc, captured.calleeName) === 'object' &&
-                        !fieldCalls.isBuiltinShadowedInWorkspace(sc, 'evalc') && captured.args.every(a =>
-                        a.kind !== 'call' || (fieldCalls.getBound(sc, a.calleeName) === 'external' &&
-                                !fieldCalls.isBuiltinShadowedInWorkspace(sc, a.calleeName)))) {
+                        !fieldCalls.isBuiltinShadowedInWorkspace(sc, 'evalc') && captured.args.every(boundCapturedInput)) {
                         evalCallExpr(captured, conditional, curEnv, 0)
                         return [new Set()]
                     }
@@ -6353,6 +6365,37 @@ async function buildWorkspaceFieldGraph (
                         const boundedRaw = shortRaw.length > 100 ? `${shortRaw.slice(0, 97)}...` : shortRaw
                         const reason = `Indexed aggregate write "${boundedRaw}".`
                         const aggInputs = unionSets(prevVs, rhsVs)
+                        // A subscript on a named member cannot replace its siblings.
+                        if (lhs.indexKind === 'paren' && lhs.staticPrefix.length > 0 && !lhs.hasTrailingDynamic &&
+                            lhs.trailingStatic.length === 0 && prevVs.size > 0) {
+                            const id = iterGraph.addNode({
+                                kind: 'dynamic_write',
+                                id: iterGraph.allocId('indexed_member'),
+                                prev: prevVs,
+                                sourceVersions: rhsVs,
+                                keyExpr: boundedRaw,
+                                uri: sc.uri,
+                                range: lhs.range,
+                                pathScope: { kind: 'subtree', path: lhs.staticPrefix },
+                                kindTag: 'non_scalar_indexing',
+                                reason
+                            })
+                            if (emitUnlinkedHere) {
+                                iterUnlinked.push({
+                                    uri: sc.uri,
+                                    range: lhs.range,
+                                    expression: boundedRaw,
+                                    role: 'producer',
+                                    isDynamic: false,
+                                    path: lhs.staticPrefix,
+                                    baseVersions: prevVs,
+                                    kind: 'non_scalar_indexing',
+                                    reason
+                                })
+                            }
+                            curEnv.assign(lhs.rootName, new Set([id]))
+                            return
+                        }
                         // Escaping `c` into `badCfgs{end + 1} = c`: keep rhsVs connected via aggregate_element!
                         const aggId = iterGraph.addNode({
                             kind: 'unknown',
@@ -9774,7 +9817,10 @@ export async function describeStructShape (
                         }, st.consumerRelPrefix)
                     }
                     if (child.prev.has(st.nodeId)) {
-                        if (!pathScopeOverlaps(child.pathScope, st.currentPath)) {
+                        const primitiveUpdate = child.kind === 'dynamic_write' && child.kindTag === 'non_scalar_indexing' &&
+                            child.sourceVersions.size === 0 && child.pathScope.kind === 'subtree' && st.currentPath.length === 0 &&
+                            graph.isPrimitiveField(projVs, [...st.consumerRelPrefix, ...child.pathScope.path])
+                        if (primitiveUpdate || !pathScopeOverlaps(child.pathScope, st.currentPath)) {
                             enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask)
                         } else if (
                             child.pathScope.kind !== 'all' &&
@@ -10351,7 +10397,11 @@ export async function describeStructShape (
                         const prevSub = computeProducedSet(node.prev, prefixPath, depth, relPrefix)
                         resTree = prevSub.tree
                         hitCycle = prevSub.hitCycle
-                        if (pathScopeOverlaps(node.pathScope, prefixPath)) {
+                        // Replacing elements of an existing primitive array preserves
+                        // its leaf type. Keep the indexed write visible for a query on the container.
+                        const primitiveLeaf = node.kindTag === 'non_scalar_indexing' && node.pathScope.kind === 'subtree' &&
+                            isPathPrefix(node.pathScope.path, prefixPath) && graph.isPrimitiveField(node.prev, node.pathScope.path)
+                        if (!primitiveLeaf && pathScopeOverlaps(node.pathScope, prefixPath)) {
                             resTree.unresolved.add({
                                 uri: node.uri,
                                 range: node.range,

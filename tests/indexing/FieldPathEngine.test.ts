@@ -1445,6 +1445,47 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         }
     })
 
+    it('follows a request passed to a package function by literal evalc fragments', async () => {
+        const src = [
+            'function s = sample()',
+            "s = struct('rate', 1);",
+            'text = evalc( ...',
+            "   ['p.check(struct(''cfg'', s, ''db'', -3, ' ...",
+            "    '''on'', true, ''rng'', RandStream(''mt19937ar'', ''Seed'', 4)));']);",
+            'end'
+        ].join('\n')
+        for (const sample of [src, src.replace('p.check', 'p.missing'), src.replace(', s,', ', next(s),'),
+            src.replace("''db''", 'field'), src.replace(')));', '))); touch(s);')]) {
+            const ws = makeWorkspace({ pathMap: { 'p.check': '/repo/+p/check.m' } })
+            ws.addFile('/repo/+p/check.m', 'function check(request)\ny = request.cfg.rate;\nend', 'p')
+            const uri = ws.addFile('/repo/sample.m', sample)
+            const shape = await ws.queryShape(uri, Position.create(1, 0))
+            if (sample === src) assert.ok(shape.fields.rate.readers.some(o => o.expression === 'request.cfg.rate'))
+            assert.strictEqual(shape.unresolvedCandidates.some(c => c.kind === 'eval_or_assignin_taint'), sample !== src)
+        }
+    })
+
+    it('preserves the identity of a sibling across indexed member assignments', async () => {
+        const src = [
+            'function y = sample(flag)',
+            "s = struct('rate', 7);",
+            'batch.wf = s;',
+            'batch.mask = false(5, 1);',
+            'if flag', 'batch.mask(2:3) = true;', 'end',
+            'batch.gate = zeros(5, 1);',
+            'batch.gate(1) = min(2, 1);',
+            'y = batch.wf.rate;',
+            'end'
+        ].join('\n')
+        for (const sample of [src, src.replace('batch.mask(2:3) = true;', 'batch.wf(2:3) = s;')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/sample.m', sample)
+            const shape = await ws.queryShape(uri, Position.create(1, 0))
+            if (sample === src) assert.ok(shape.fields.rate.readers.some(o => o.expression === 'batch.wf.rate'))
+            assert.strictEqual(shape.unresolvedCandidates.some(c => c.kind === 'non_scalar_indexing'), sample !== src)
+        }
+    })
+
     it('follows unconditional validator delegation before indexing a numeric input', async () => {
         const src = [
             'function y = sample(flag)',
@@ -1471,6 +1512,32 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
             const uri = ws.addFile('/repo/sample.m', sample)
             const shape = await ws.queryShape(uri, Position.create(1, 0))
             assert.strictEqual(shape.unresolvedCandidates.some(c => c.expression === 'x(1)'), sample !== src)
+        }
+    })
+
+    it('retains the validated input when a validator reads bounds before checking its type', async () => {
+        const src = [
+            'function y = sample()',
+            "s = struct('value', dataSource());",
+            'z = s.value;',
+            'check(z, [1, 10]);',
+            'y = z(1);',
+            'end',
+            'function check(x, bounds)',
+            'if nargin < 2; bounds = [-Inf, Inf]; end',
+            'lo = bounds(1);',
+            'hi = bounds(2);',
+            'if ~isnumeric(x) || x < lo || x > hi',
+            "    error('Numeric input required');",
+            'end',
+            'end'
+        ].join('\n')
+        for (const sample of [src, src.replace('lo = bounds(1);', 'x = bounds(1);'),
+            src.replace('lo = bounds(1);', 'lo = readBound(bounds);')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/sample.m', sample)
+            const shape = await ws.queryShape(uri, Position.create(1, 0))
+            assert.strictEqual(shape.unresolvedCandidates.some(c => c.expression === 'z(1)'), sample !== src)
         }
     })
 

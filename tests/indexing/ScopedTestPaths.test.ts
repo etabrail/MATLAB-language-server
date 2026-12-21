@@ -71,6 +71,67 @@ describe('Scoped test paths', () => {
         assert.strictEqual(visit(lines.map(line => line.replace("fullfile(root, 'bench')", 'chooseFolder()'))), null)
     })
 
+    it('follows a pure path through local test and benchmark helpers', () => {
+        const lines = [
+            'function runChecks(flag)', "base = fileparts(mfilename('fullpath'));",
+            'if flag', 'runTestsIn(base);', 'visit(5, ...', '    base);', 'end', 'end',
+            'function runTestsIn(folder)', "runtests(fullfile(folder, 'tests'));", 'end',
+            'function visit(count, folder)', "d = fullfile(folder, 'bench');", 'old = path;',
+            'guard = onCleanup(@() path(old));', 'addpath(d);', 'measure(count);', 'end'
+        ]
+        const resolve = (changes: Record<number, string> = {}) => {
+            const src = lines.map((line, n) => changes[n] ?? line)
+            const source = new SourceIndex(src.join('\n'))
+            const raw = buildFunctionCodeInfo(source.text)
+            const fns = raw.globalScope.functionScopes
+            for (const fn of fns.slice(1)) fn.isPublic = false
+            src.forEach((line, row) => {
+                if (line.startsWith('function')) return
+                const fn = fns.find(f => row >= f.range[0] && row <= f.range[2])
+                assert.ok(fn != null)
+                for (const m of line.matchAll(/\b(runTestsIn|visit|runtests|addpath|path)\(/g)) {
+                    const name = m[1]
+                    const range: [number, number, number, number] = [row, m.index, row, m.index + name.length]
+                    fn.functionOrUnboundReferences.push({ name, range, components: [{ name, range }] })
+                }
+            })
+            const codeInfo = new MatlabCodeInfo(toCanonicalFileUri(testFile), raw)
+            const scopes = collectOwnedScopes(codeInfo, source)
+            const visit = scopes.find(s => s.scope === codeInfo.globalScopeInfo.functionScopes.get('visit')?.functionScopeInfo)
+            assert.ok(visit != null)
+            const dispatch = analyzeFileDynamicDispatch(codeInfo, source, testFile, scopes)
+            return [dispatch.stringDispatchCalls[0]?.testSelection?.path ?? null,
+                scopedPathAddition(source, { ...visit, codeInfo }, testFile, dispatch.pathMutations)]
+        }
+        const tests = path.join(path.dirname(testFile), 'tests')
+        const bench = path.join(path.dirname(testFile), 'bench')
+        assert.deepStrictEqual(resolve(), [tests, bench])
+        assert.deepStrictEqual(resolve({ 1: 'base = choose();' }), [null, null])
+        assert.deepStrictEqual(resolve({ 2: 'base = pwd;' }), [null, null])
+        assert.deepStrictEqual(resolve({ 3: 'runTestsIn(base); runTestsIn(other);' }), [null, bench])
+        assert.deepStrictEqual(resolve({ 9: "folder = pwd; runtests(fullfile(folder, 'tests'));" }), [null, bench])
+        assert.deepStrictEqual(resolve({ 14: 'guard = onCleanup(@() path(other));' }), [tests, null])
+        assert.deepStrictEqual(resolve({ 2: 'callback = @visit;' }), [tests, null])
+    })
+
+    it('recognizes a direct call with literal struct keys in a continued evalc character vector', () => {
+        const expr = [
+            'evalc( ...',
+            "  ['pkg.launch(struct(''cfg'', cfg, ''snr'', 8, ' ...",
+            "   '''jam'', true, ''stream'', ' ...",
+            "   'RandStream(''mt19937ar'', ''Seed'', 7)));'])"
+        ].join('\n')
+        assert.strictEqual(capturedDirectCall(expr, 'other'), 'pkg.launch')
+        for (const name of ['launch', 'struct', 'RandStream', 'cfg']) {
+            assert.strictEqual(capturedDirectCall(expr, name), null)
+        }
+        for (const change of ['next(cfg)', 'cfg, other()', 'cfg)); extra(); pkg.launch(struct(']) {
+            assert.strictEqual(capturedDirectCall(expr.replace(', cfg,', ', ' + change + ','), 'unrelated'), null)
+        }
+        assert.strictEqual(capturedDirectCall(expr.replace("''jam''", 'key'), 'other'), null)
+        assert.strictEqual(capturedDirectCall(expr.replace("''cfg''", "''cfg'' ' fieldName '"), 'other'), null)
+    })
+
     it('binds runtests to indexed classes and an exact test procedure', async () => {
         const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'scoped-tests-'))
         const file = path.join(dir, 'Example.m')

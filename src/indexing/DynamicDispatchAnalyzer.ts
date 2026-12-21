@@ -22,6 +22,7 @@ import {
     isTransposeQuote,
     parseExactStringLiteralSpan,
     parsePersistentDeclarations,
+    parseScopeImports,
     readCallArguments,
     readDottedIdentifierAt,
     readIdentifierAt,
@@ -817,6 +818,7 @@ function extractSingleAssignmentRhsSpan (
 }
 
 export interface PurePathEvalContext {
+    readonly localPathInputs?: boolean
     readonly codeInfo: MatlabCodeInfo
     readonly parentFunctionScopes: readonly MatlabFunctionScopeInfo[]
     readonly importTable: ScopeImportTable
@@ -873,6 +875,39 @@ export function isNameShadowedInPathEval (
         }
     }
     return false
+}
+
+/** Resolve a local helper's unchanged input at its only direct call in the
+ * primary function. Other uses, including an escaped handle, need more evidence. */
+function localPathInput (
+    source: SourceIndex, context: PurePathEvalContext, file: string, scope: MatlabFunctionScopeInfo,
+    name: string, depth: number
+): string | null {
+    const global = context.codeInfo.globalScopeInfo
+    const helper = scope.declarationNameId
+    if (scope.parentScope !== global || scope.functionInfo.isPublic || scope.argumentsBlocks.length > 0 ||
+        scope.inputArgs.has('varargin') || scope.outputArgs.has(name) || scope.globals.has(name) ||
+        parsePersistentDeclarations(source, scope).has(name) || hasNestedMutationOfVar(scope, name)) return null
+    const header = readCallArguments(source.text, source.positionToOffset(helper.range.start), source.positionToOffset(helper.range.end))
+    if (header.kind !== 'functional' || header.hasEmpty) return null
+    const slot = header.spans.findIndex(span => source.text.slice(span.startOffset, span.endOffset).trim() === name)
+    if (slot < 0 || scope.variables.get(name)?.definitions.some(d => source.positionToOffset(d.range.start) >= header.closeOffset) === true) return null
+
+    const caller = [...global.functionScopes.values()].find(fn => fn.isPublic)?.functionScopeInfo
+    const calls = caller?.functionOrUnboundReferences.get(helper.name)?.references
+    if (caller == null || calls?.length !== 1 || calls[0].components.length !== 1 ||
+        caller.variables.has(helper.name) || caller.functionScopes.has(helper.name) ||
+        source.text.match(new RegExp('\\b' + helper.name + '\\b', 'g'))?.length !== 2) return null
+    const start = source.positionToOffset(calls[0].range.start)
+    const actuals = readCallArguments(source.text, start, source.positionToOffset(calls[0].range.end))
+    if (actuals.kind !== 'functional' || actuals.hasEmpty || actuals.spans.length !== header.spans.length) return null
+
+    const blocks = context.codeInfo.conditionalBlocks
+    const importTable = parseScopeImports(source, caller, blocks)
+    const imports = importTable.getScopeImports()
+    if (imports.isAmbiguous || imports.exactByAlias.has(helper.name) || imports.wildcardPrefixes.length > 0) return null
+    return evaluatePurePathExpression(source, actuals.spans[slot], caller, file, blocks, start, depth + 1,
+        new Set(), undefined, { ...context, importTable, localPathInputs: false })
 }
 
 /**
@@ -960,6 +995,9 @@ export function evaluatePurePathExpression (
             }
         }
         if (scope instanceof MatlabFunctionScopeInfo) {
+            if (evalCtx?.localPathInputs === true && scope.inputArgs.has(varName)) {
+                return localPathInput(sourceIndex, evalCtx, fileFsPath, scope, varName, depth)
+            }
             if (
                 scope.inputArgs.has(varName) ||
                 scope.outputArgs.has(varName) ||
@@ -1172,7 +1210,7 @@ export function scopedPathAddition (
     const rhs = extractSingleAssignmentRhsSpan(source, def.range, source.positionToOffset(scope.range.end))
     if (rhs == null) return null
     const dir = evaluatePurePathExpression(source, rhs, scope, file, context.codeInfo.conditionalBlocks,
-        source.positionToOffset(def.range.start), 0, new Set(), undefined, context)
+        source.positionToOffset(def.range.start), 0, new Set(), undefined, { ...context, localPathInputs: true })
     return dir != null && path.isAbsolute(dir) ? normalizeFileSystemPath(dir) : null
 }
 
@@ -1209,24 +1247,36 @@ export function capturedCode (expression: string): string | null {
     return [...list[1].matchAll(/'((?:[^']|'')*)'/g)].map(m => m[1].replace(/''/g, "'")).join('')
 }
 
+function capturedScalar (value: string): boolean {
+    return /^(?:[A-Za-z]\w*|[-+]?\d+|RandStream\(\s*'[A-Za-z]\w*'\s*,\s*'Seed'\s*,\s*\d+\s*\))$/.test(value)
+}
+
+function capturedArgument (value: string): boolean {
+    if (capturedScalar(value)) return true
+    if (!value.startsWith('struct(')) return false
+    const args = readCallArguments(value, 0, 'struct'.length)
+    if (args.kind !== 'functional' || args.hasEmpty || args.closeOffset !== value.length ||
+        args.spans.length === 0 || args.spans.length % 2 !== 0) return false
+    return args.spans.every((span, i) => {
+        const part = value.slice(span.startOffset, span.endOffset).trim()
+        return i % 2 === 0 ? /^'[A-Za-z]\w*'$/.test(part) : capturedScalar(part)
+    })
+}
+
 export function capturedDirectCall (expression: string, target: string): string | null {
     const single = /^evalc\(\s*'((?:[^'\r\n]|'')*)'\s*\)$/.exec(expression.replace(/\.\.\.[ \t]*\r?\n/g, ' '))
-    if (single != null) {
-        const code = single[1].replace(/''/g, "'")
-        // A qualified call can construct a stream from constant arguments.
-        // Never clear the diagnostic for a name mentioned inside the string.
-        const words = code.match(/[A-Za-z]\w*/g) ?? []
-        if (words.some(word => word.toLowerCase() === target.toLowerCase())) return null
-        const flat = code.replace(/\bRandStream\(\s*'[A-Za-z]\w*'\s*,\s*'Seed'\s*,\s*\d+\s*\)/g, '0')
-        const direct = /^\s*([A-Za-z]\w*(?:\.[A-Za-z]\w*)+)\s*\(([^()]*)\)\s*;\s*$/.exec(flat)
-        if (direct == null || !direct[2].split(',').every(arg => /^(?:[A-Za-z]\w*|[-+]?\d+)$/.test(arg.trim()))) return null
+    const body = single == null ? capturedCode(expression) : single[1].replace(/''/g, "'")
+    if (body == null || body.match(/[A-Za-z]\w*/g)?.some(word => word.toLowerCase() === target.toLowerCase()) === true) return null
+
+    const direct = /^\s*([A-Za-z]\w*(?:\.[A-Za-z]\w*)+)\s*(?=\()/.exec(body)
+    if (direct != null) {
+        const args = readCallArguments(body, 0, direct[0].length)
+        if (args.kind !== 'functional' || args.hasEmpty || !/^\s*;\s*$/.test(body.slice(args.closeOffset)) ||
+            !args.spans.every(s => capturedArgument(body.slice(s.startOffset, s.endOffset).trim()))) return null
         return direct[1]
     }
-    const body = capturedCode(expression)
-    if (body == null) return null
     const call = /^\s*[A-Za-z]\w*\s*=\s*([A-Za-z]\w*)\s*\(([^()]*)\)\s*;\s*$/.exec(body)
     if (call == null || !call[2].split(',').every(arg => /^(?:[A-Za-z]\w*|\d+|"[A-Za-z]\w*")$/.test(arg.trim()))) return null
-    if (body.match(/[A-Za-z]\w*/g)?.some(word => word.toLowerCase() === target.toLowerCase()) === true) return null
     return call[1]
 }
 
@@ -1350,7 +1400,7 @@ function testSelection (
     if (!(scope instanceof MatlabFunctionScopeInfo) || isNameShadowedInPathEval('runtests', scope, source, context)) return
     if (args.length !== 1 && args.length !== 3) return
     const value = evaluatePurePathExpression(source, args[0], scope, file, context.codeInfo.conditionalBlocks,
-        offset, 0, new Set(), undefined, context)
+        offset, 0, new Set(), undefined, { ...context, localPathInputs: true })
     if (value == null || !path.isAbsolute(value)) return
     if (args.length === 1) return { path: normalizeFileSystemPath(value) }
     const option = parseExactStringLiteralSpan(source.text, args[1])

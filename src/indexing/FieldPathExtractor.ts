@@ -34,6 +34,7 @@ import {
 } from './MatlabSourceRecovery'
 import {
     analyzeFileDynamicDispatch,
+    capturedCode,
     FileDynamicDispatchAnalysis
 } from './DynamicDispatchAnalyzer'
 import { hasNestedMutationOfVar } from './StaticReceiverTypeResolver'
@@ -1806,7 +1807,7 @@ function parsePostfixChainFromAtom (
                             })()
                     const ordinaryCall: FieldCallExpr = {
                         kind: 'call',
-                        capturedCall: calleeName === 'evalc' ? capturedCall(argExprs, ctx, depth) : undefined,
+                        capturedCall: calleeName === 'evalc' ? capturedCall(argExprs, rawText, ctx, depth) : undefined,
                         calleeName,
                         calleeComponents,
                         args: argExprs,
@@ -1872,11 +1873,12 @@ function parsePostfixChainFromAtom (
 /** Parse a single statement in a captured console transcript. Reject writes,
  * multiple statements and expressions with unmodeled effects. The literal
  * stays the source location even when MATLAB unescapes doubled quotes. */
-function capturedCall (args: readonly FieldExpr[], ctx: ParseContext, depth: number): FieldCallExpr | undefined {
+function capturedCall (args: readonly FieldExpr[], expression: string, ctx: ParseContext, depth: number): FieldCallExpr | undefined {
     const literal = args[0]
-    if (args.length !== 1 || literal?.kind !== 'literal' || literal.stringValue == null ||
-        !isUnshadowedBuiltin('evalc', ctx)) return
-    const text = literal.stringValue.trim().replace(/;$/, '').trim()
+    if (args.length !== 1 || !isUnshadowedBuiltin('evalc', ctx)) return
+    const code = literal.kind === 'literal' ? literal.stringValue : capturedCode(expression)
+    if (code == null) return
+    const text = code.trim().replace(/;$/, '').trim()
     if (!/^[a-zA-Z]\w*(?:\.[a-zA-Z]\w*)+\s*\([^;\r\n=%]*\)$/.test(text)) return
     const nested = { ...ctx, text, sourceIndex: new SourceIndex(text), syntaxIssues: [], nonStructDeclRanges: [] }
     const parsed = parseExpression(0, text.length, nested, depth + 1)
@@ -1885,19 +1887,29 @@ function capturedCall (args: readonly FieldExpr[], ctx: ParseContext, depth: num
     const located = (call: FieldCallExpr, inputs: FieldExpr[]): FieldCallExpr => ({
         ...call, range, args: inputs, calleeComponents: call.calleeComponents.map(c => ({ name: c.name, range }))
     })
-    const inputs: FieldExpr[] = []
-    for (const arg of parsed.args) {
-        if (arg.kind === 'var' && ctx.localVarNames.has(arg.name)) inputs.push({ ...arg, range })
-        else if (arg.kind === 'var' && ['true', 'false'].includes(arg.name) && isUnshadowedBuiltin(arg.name, ctx)) {
-            inputs.push({ kind: 'literal', scalarType: 'numeric_or_logical', logicalValue: arg.name === 'true', range })
-        } else if (arg.kind === 'composite' && /^[-+]\d+(?:\.\d+)?$/.test(arg.rawText)) {
-            inputs.push({ kind: 'literal', scalarType: 'numeric_or_logical', numericValue: Number(arg.rawText), range })
-        } else if (arg.kind === 'literal') inputs.push({ ...arg, range, innerRange: undefined })
-        else if (arg.kind === 'call' && arg.calleeName === 'RandStream' && arg.args.every(a => a.kind === 'literal')) {
-            inputs.push(located(arg, arg.args.map(a => ({ ...a, range, innerRange: undefined }))))
-        } else return
+    const input = (arg: FieldExpr): FieldExpr | undefined => {
+        if (arg.kind === 'var' && ctx.localVarNames.has(arg.name)) return { ...arg, range }
+        if (arg.kind === 'var' && ['true', 'false'].includes(arg.name) && isUnshadowedBuiltin(arg.name, ctx)) {
+            return { kind: 'literal', scalarType: 'numeric_or_logical', logicalValue: arg.name === 'true', range }
+        }
+        if (arg.kind === 'composite' && /^[-+]\d+(?:\.\d+)?$/.test(arg.rawText)) {
+            return { kind: 'literal', scalarType: 'numeric_or_logical', numericValue: Number(arg.rawText), range }
+        }
+        if (arg.kind === 'literal') return { ...arg, range, innerRange: undefined }
+        if (arg.kind === 'call' && arg.calleeName === 'RandStream' && arg.args.every(a => a.kind === 'literal')) {
+            return located(arg, arg.args.map(a => ({ ...a, range, innerRange: undefined })))
+        }
+        if (arg.kind === 'struct_literal' && arg.originalCall != null &&
+            arg.operands.every(op => op.knownKey != null && op.valueExpr != null && op.valueWrapper === 'direct')) {
+            const values = arg.originalCall.args.map(input)
+            if (!values.every(a => a != null)) return
+            const call = located(arg.originalCall, values)
+            const result = parseSpecialBuiltinCall('struct', call.args, range, call.rawText, ctx)
+            if (result?.kind === 'struct_literal') return { ...result, originalCall: call }
+        }
     }
-    return located(parsed, inputs)
+    const inputs = parsed.args.map(input)
+    if (inputs.every(a => a != null)) return located(parsed, inputs)
 }
 
 function parseExpression (
