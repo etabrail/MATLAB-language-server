@@ -1142,6 +1142,40 @@ export function testClassPathRoot (
     return value != null && path.isAbsolute(value) ? normalizeFileSystemPath(value) : null
 }
 
+/** A conditional path local is usable when its initializer, save, cleanup
+ * and addition form one straight-line sequence in the same function. */
+export function scopedPathAddition (
+    source: SourceIndex, context: PurePathEvalContext, file: string, mutations: readonly PathMutationCall[]
+): string | null {
+    if (mutations.length !== 2) return null
+    const restore = mutations.find(m => m.kind === 'mutating_path')
+    const add = mutations.find(m => m.kind === 'addpath')
+    const scope = restore?.scope
+    if (restore == null || add == null || !(scope instanceof MatlabFunctionScopeInfo) || add.scope !== scope ||
+        ['path', 'onCleanup', 'addpath'].some(n => isNameShadowedInPathEval(n, scope, source, context))) return null
+    const row = restore.range.start.line
+    const lines = source.text.split('\n')
+    const cleanup = /^([A-Za-z]\w*)\s*=\s*onCleanup\(\s*@\(\s*\)\s*path\(\s*(\w+)\s*\)\s*\)\s*;\s*(?:%.*)?$/.exec(lines[row].trim())
+    const addition = /^addpath\(\s*([A-Za-z]\w*)\s*\)\s*;$/.exec(lines[row + 1]?.trim() ?? '')
+    if (cleanup == null || addition == null || add.range.start.line !== row + 1 ||
+        !new RegExp('^' + cleanup[2] + '\\s*=\\s*path\\s*;$').test(lines[row - 1]?.trim())) return null
+    const locals = [addition[1], cleanup[2], cleanup[1]]
+    const persistent = parsePersistentDeclarations(source, scope)
+    for (const [i, name] of locals.entries()) {
+        const defs = scope.variables.get(name)?.definitions
+        if (defs?.length !== 1 || defs[0].range.start.line !== row - 2 + i || defs[0].components.length !== 1 ||
+            scope.inputArgs.has(name) || scope.outputArgs.has(name) || scope.globals.has(name) || persistent.has(name) ||
+            hasNestedMutationOfVar(scope, name) || context.parentFunctionScopes.some(s => s.variables.has(name))) return null
+    }
+    const def = scope.variables.get(addition[1])?.definitions[0]
+    if (def == null) return null
+    const rhs = extractSingleAssignmentRhsSpan(source, def.range, source.positionToOffset(scope.range.end))
+    if (rhs == null) return null
+    const dir = evaluatePurePathExpression(source, rhs, scope, file, context.codeInfo.conditionalBlocks,
+        source.positionToOffset(def.range.start), 0, new Set(), undefined, context)
+    return dir != null && path.isAbsolute(dir) ? normalizeFileSystemPath(dir) : null
+}
+
 /** Recognize the test cleanup that restores a single, unchanged copy of path. */
 export function isTestPathRestore (source: SourceIndex, context: PurePathEvalContext, call: PathMutationCall): boolean {
     const scope = call.scope
@@ -1303,7 +1337,30 @@ export interface StringDispatchTarget {
     readonly fullRange: Range
 }
 
+export interface TestSelection {
+    readonly path: string
+    readonly procedure?: string
+}
+
+/** Keep path selections separate from literal test symbol references. */
+function testSelection (
+    source: SourceIndex, args: readonly TextSpan[], scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
+    file: string, offset: number, context: PurePathEvalContext
+): TestSelection | undefined {
+    if (!(scope instanceof MatlabFunctionScopeInfo) || isNameShadowedInPathEval('runtests', scope, source, context)) return
+    if (args.length !== 1 && args.length !== 3) return
+    const value = evaluatePurePathExpression(source, args[0], scope, file, context.codeInfo.conditionalBlocks,
+        offset, 0, new Set(), undefined, context)
+    if (value == null || !path.isAbsolute(value)) return
+    if (args.length === 1) return { path: normalizeFileSystemPath(value) }
+    const option = parseExactStringLiteralSpan(source.text, args[1])
+    const method = parseExactStringLiteralSpan(source.text, args[2])
+    if (option?.value !== 'ProcedureName' || method == null || !/^[A-Za-z]\w*$/.test(method.value)) return
+    return { path: normalizeFileSystemPath(value), procedure: method.value }
+}
+
 export interface StringDispatchCall {
+    readonly testSelection?: TestSelection
     readonly kind: 'feval' | 'str2func' | 'runtests' | 'builtin' | 'handle'
     readonly range: Range
     readonly expression: string
@@ -2244,6 +2301,9 @@ export function analyzeFileDynamicDispatch (
                         scope: ctx.scope,
                         importTable: ctx.importTable,
                         literalTargets: targets,
+                        testSelection: !allParsed && args.kind !== 'command'
+                            ? testSelection(sourceIndex, argSpans, ctx.scope, fileFsPath, refStartOffset, pathEvalCtx)
+                            : undefined,
                         isUnresolved: !allParsed,
                         unresolvedReason: !allParsed
                             ? `Dynamic or directory-based ${exprText} cannot be statically resolved to explicit test symbols.`

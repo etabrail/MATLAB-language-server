@@ -5,11 +5,11 @@ import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
 import {
-    analyzeFileDynamicDispatch, capturedDirectCall, isTestPathRestore, privateDirectoryVisits, testClassPathRoot
+    analyzeFileDynamicDispatch, capturedDirectCall, isTestPathRestore, privateDirectoryVisits, scopedPathAddition, testClassPathRoot
 } from '../../src/indexing/DynamicDispatchAnalyzer'
 import { MatlabClassInfo, MatlabCodeInfo, MatlabFunctionScopeInfo } from '../../src/indexing/FileInfoIndex'
 import { collectOwnedScopes, SourceIndex } from '../../src/indexing/MatlabSourceRecovery'
-import { boundStartup, capturedErrorHandler, independentStartup } from '../../src/indexing/ScopedExecution'
+import { boundStartup, capturedErrorHandler, independentStartup, indexedTestSelection } from '../../src/indexing/ScopedExecution'
 import { relativeFileListSites } from '../../src/refactoring/RelativeFileList'
 import { canonicalFileKey, toCanonicalFileUri } from '../../src/utils/CanonicalUriUtils'
 import { buildFunctionCodeInfo } from '../helpers/fieldAnalysisTestSupport'
@@ -22,7 +22,7 @@ function fixture (lines: string[], isClass = false, file = testFile) {
     const raw = buildFunctionCodeInfo(source.text)
     const fn = raw.globalScope.functionScopes[0]
     lines.forEach((text, row) => {
-        for (const match of text.matchAll(/\b(dir|cd|addpath|rmpath|path)\(/g)) {
+        for (const match of text.matchAll(/\b(dir|cd|addpath|rmpath|path|runtests)\(/g)) {
             const name = match[1]
             const range: [number, number, number, number] = [row, match.index, row, match.index + name.length]
             fn.functionOrUnboundReferences.push({ name, range, components: [{ name, range }] })
@@ -55,6 +55,49 @@ function fixture (lines: string[], isClass = false, file = testFile) {
 }
 
 describe('Scoped test paths', () => {
+    it('binds a conditional path addition to the unchanged path captured by onCleanup', () => {
+        const lines = [
+            'function runChecks(flag)', "root = fileparts(mfilename('fullpath'));", 'if flag',
+            "d = fullfile(root, 'bench');", 'old = path;', 'guard = onCleanup(@() path(old)); %#ok<NASGU>',
+            'addpath(d);', 'end', 'end'
+        ]
+        const visit = (src: string[], shadowed = new Set<string>()) => {
+            const { source, context, dispatch } = fixture(src)
+            return scopedPathAddition(source, { ...context, shadowedPathBuiltins: shadowed }, testFile, dispatch.pathMutations)
+        }
+        assert.strictEqual(visit(lines), path.join(path.dirname(testFile), 'bench'))
+        assert.strictEqual(visit(lines, new Set(['path'])), null)
+        assert.strictEqual(visit(lines.map(line => line.replace('path(old)', 'path(other)'))), null)
+        assert.strictEqual(visit(lines.map(line => line.replace("fullfile(root, 'bench')", 'chooseFolder()'))), null)
+    })
+
+    it('binds runtests to indexed classes and an exact test procedure', async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'scoped-tests-'))
+        const file = path.join(dir, 'Example.m')
+        const cls = fixture([
+            'classdef Example < matlab.unittest.TestCase', 'properties', 'Root', 'end', 'methods (Test)',
+            'function testKnown(tc)', 'disp(tc);', '', '', '', 'end', 'end', 'end'
+        ], true, file)
+        const indexed = new Map([[canonicalFileKey(file), { codeInfo: cls.context.codeInfo, sourceIndex: cls.source }]])
+        await fs.writeFile(file, cls.source.text)
+        try {
+            const { dispatch } = fixture([
+                'function check()', "base = fileparts(mfilename('fullpath'));",
+                "f = fullfile(base, 'Example.m');", 'runtests(base);', "runtests(f, 'ProcedureName', ...",
+                "    'testKnown');", 'end'
+            ], false, path.join(dir, 'check.m'))
+            const [all, one] = dispatch.stringDispatchCalls.map(c => c.testSelection)
+            assert.ok(all != null && one != null)
+            assert.strictEqual(await indexedTestSelection(all, indexed), true)
+            assert.strictEqual(await indexedTestSelection(one, indexed), true)
+            assert.strictEqual(await indexedTestSelection(all, new Map()), false)
+            assert.strictEqual(await indexedTestSelection({ ...one, procedure: 'testOther' }, indexed), false)
+        } finally {
+            await fs.unlink(file)
+            await fs.rmdir(dir)
+        }
+    })
+
     it('binds only the specified worker input after a path reset', () => {
         const worker = path.join(root, 'runJob.m')
         const src = [

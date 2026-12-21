@@ -102,12 +102,13 @@ import {
     parseArgumentsBlockTypes,
     parseTypedProperties,
     privateDirectoryVisits,
+    scopedPathAddition,
     testClassPathRoot,
     isTestPathRestore,
     capturedDirectCall,
     verifyAddpathMutation
 } from './DynamicDispatchAnalyzer'
-import { boundStartup, capturedErrorHandler, fixtureDirectoryVisit, independentStartup } from './ScopedExecution'
+import { boundStartup, capturedErrorHandler, fixtureDirectoryVisit, independentStartup, indexedTestSelection } from './ScopedExecution'
 import {
     findLocalReferencesAndDefinitions,
     RequestType,
@@ -332,6 +333,7 @@ interface PreparedFile {
     readonly fixtureRoot: string | null
     readonly verifiedClears: Set<string>
     readonly restoresPath: boolean
+    readonly scopedRoot: string | null
     readonly setupRoot: string | null
     readonly visits: ReturnType<typeof privateDirectoryVisits>
     readonly key: string
@@ -4970,7 +4972,7 @@ async function verifyAndScanEntries (
     const inheritNestedImports = deps.inheritNestedImports !== false
     const preparedByKey = new Map<string, PreparedFile>()
     const PATH_EVAL_BUILTINS = ['mfilename', 'fileparts', 'fullfile', 'string', 'pwd', 'which', 'onCleanup', 'path',
-        'tempname', 'mkdir', 'rmfield', 'restoredefaultpath'] as const
+        'tempname', 'mkdir', 'rmfield', 'restoredefaultpath', 'addpath', 'runtests'] as const
     const SHIPPED_PATH_BUILTIN_REL_PATHS: Readonly<Record<string, readonly string[]>> = {
         fullfile: [
             path.join('toolbox', 'matlab', 'io', 'filesystem', 'fullfile.m'),
@@ -4985,13 +4987,15 @@ async function verifyAndScanEntries (
         ],
         onCleanup: [path.join('toolbox', 'matlab', 'lang', 'onCleanup.m')],
         path: [path.join('toolbox', 'matlab', 'general', 'path.m')],
+        addpath: [path.join('toolbox', 'matlab', 'general', 'addpath.m')],
+        runtests: [path.join('toolbox', 'matlab', 'testframework', 'unittest', 'core', 'runtests.m')],
         tempname: [path.join('toolbox', 'matlab', 'io', 'filesystem', 'tempname.m')],
         rmfield: [path.join('toolbox', 'matlab', 'datatypes', 'struct', 'rmfield.m')],
         restoredefaultpath: [path.join('toolbox', 'local', 'restoredefaultpath.m')],
         pwd: [path.join('toolbox', 'matlab', 'general', 'pwd.m')]
     }
     const PATH_BUILTIN_MENTION_RE = /\b(?:mfilename|fileparts|fullfile|string|path|which)\b/
-    const PATH_CONSUMER_MENTION_RE = /\b(?:addpath|run|cd)\b|\b(?:path|clear)\s*\(/
+    const PATH_CONSUMER_MENTION_RE = /\b(?:addpath|run|runtests|cd)\b|\b(?:path|clear)\s*\(/
     let matlabRootLoaded = false
     let trustedShippedBuiltinKeysByName: Map<string, ReadonlySet<string>> | null = null
 
@@ -5108,6 +5112,9 @@ async function verifyAndScanEntries (
         const setupRoot = setupContext == null || sourceIndex == null
             ? null
             : testClassPathRoot(sourceIndex, setupContext, fileFsPath, dynamic.pathMutations)
+        const scopedRoot = setupContext == null || sourceIndex == null
+            ? null
+            : scopedPathAddition(sourceIndex, setupContext, fileFsPath, dynamic.pathMutations)
         const restoresPath = setupContext != null && sourceIndex != null && dynamic.pathMutations.length === 1 &&
             isTestPathRestore(sourceIndex, setupContext, dynamic.pathMutations[0])
         const visits = sourceIndex == null || dynamic.cdCalls.length < 2
@@ -5142,6 +5149,7 @@ async function verifyAndScanEntries (
             verifiedClears,
             fixtureRoot,
             restoresPath,
+            scopedRoot,
             visits,
             setupRoot,
             key,
@@ -5301,7 +5309,8 @@ async function verifyAndScanEntries (
     let needsActivePaths = false
     let needsMatlabCwd = false
     for (const prep of preparedByKey.values()) {
-        if (!needsActivePaths && (prep.setupRoot != null || prep.fixtureRoot != null || prep.visits.length > 0 ||
+        if (!needsActivePaths && (prep.scopedRoot != null || prep.dynamic.stringDispatchCalls.some(c => c.testSelection != null) ||
+            prep.setupRoot != null || prep.fixtureRoot != null || prep.visits.length > 0 ||
             prep.dynamic.pathMutations.some(pm => pm.kind === 'addpath' && pm.resolved))) {
             needsActivePaths = true
         }
@@ -5622,11 +5631,23 @@ async function verifyAndScanEntries (
         }
 
         // 5c. Path mutations (`rmpath`, mutating `path(...)`, `addpath`)
+        // Check the temporary directory against the queried package, including
+        // shadows of the builtins used to save and restore the search path.
+        const safeFolder = async (folder: string): Promise<boolean> => {
+            if (target.kind !== 'public_function' || target.packageName.length === 0 || activePathDirs == null) return false
+            const parts = target.qualifiedName.split('.')
+            const relative = path.join(...parts.slice(0, -1).map(p => '+' + p), target.name + '.m')
+            if (!activePathDirs.some(dir => canonicalFileKey(path.join(dir, relative)) === target.canonicalDefKey)) return false
+            const inventory = await collectFolderSymbolInventory(folder, folderInventoryCache)
+            return inventory != null && [parts[0].toLowerCase(), 'path', 'oncleanup', 'addpath', 'runtests'].every(name =>
+                !inventory.packageNames.has(name) && !inventory.nonPackageSymbols.has(name))
+        }
+        const scopedAddition = prep.scopedRoot != null && await safeFolder(prep.scopedRoot)
         const testRootVerified = prep.setupRoot != null && target.kind === 'public_function' &&
             target.packageName.length > 0 && activePathDirs != null &&
             await verifyTestPackageRoot(prep.setupRoot, target, entryKeySet, activePathDirs)
         for (const pm of prep.dynamic.pathMutations) {
-            if (testRootVerified || prep.restoresPath) continue
+            if (testRootVerified || prep.restoresPath || scopedAddition) continue
             if (pm.kind !== 'addpath') {
                 unresolvedCandidates.push({
                     causeCode: 'unverified_reference',
@@ -5690,6 +5711,10 @@ async function verifyAndScanEntries (
 
         // 5d. feval / str2func / runtests
         for (const call of prep.dynamic.stringDispatchCalls) {
+            const tests = call.testSelection
+            if (tests != null && prep.dynamic.runCalls.length === 0 && prep.dynamic.evalCalls.length === 0 &&
+                await safeFolder(tests.path.endsWith('.m') ? path.dirname(tests.path) : tests.path) &&
+                await indexedTestSelection(tests, preparedByKey)) continue
             buildStringDispatchCandidates(
                 call,
                 prep,

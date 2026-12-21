@@ -3,9 +3,9 @@
 import * as fs from 'fs/promises'
 import * as path from 'path'
 import { canonicalFileKey, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
-import { MatlabClassdefInfo, MatlabFunctionScopeInfo, MatlabGlobalScopeInfo } from './FileInfoIndex'
+import { MatlabClassdefInfo, MatlabCodeInfo, MatlabFunctionScopeInfo, MatlabGlobalScopeInfo } from './FileInfoIndex'
 import { classifyMethodAttributes, SourceIndex } from './MatlabSourceRecovery'
-import { capturedCode, CdDispatchCall, EvalDispatchCall, RunDispatchCall } from './DynamicDispatchAnalyzer'
+import { capturedCode, CdDispatchCall, EvalDispatchCall, RunDispatchCall, TestSelection } from './DynamicDispatchAnalyzer'
 
 type Scope = MatlabFunctionScopeInfo | MatlabGlobalScopeInfo
 
@@ -15,6 +15,39 @@ function testClass (source: SourceIndex, scope: Scope): MatlabClassdefInfo | nul
     if (cls.baseClasses.length !== 1 || cls.baseClasses[0].name !== 'matlab.unittest.TestCase' ||
         classifyMethodAttributes(source, cls, scope.declarationNameId.range.start)?.isTest !== true) return null
     return cls
+}
+
+/** Path-based runtests is unrelated to a package function only after
+ * binding the selected test classes to the files scanned for references. */
+export async function indexedTestSelection (
+    selection: TestSelection,
+    indexed: ReadonlyMap<string, { codeInfo: MatlabCodeInfo, sourceIndex: SourceIndex | null }>
+): Promise<boolean> {
+    const file = path.extname(selection.path).toLowerCase() === '.m'
+    const folder = file ? path.dirname(selection.path) : selection.path
+    if (!file && selection.procedure != null) return false
+    let entries
+    try {
+        entries = await fs.readdir(folder, { withFileTypes: true })
+    } catch {
+        return false
+    }
+    let found = false
+    for (const entry of entries) {
+        if (file && entry.name !== path.basename(selection.path)) continue
+        if (entry.isSymbolicLink() || /\.(?:p|mlx|mldatx|mex\w*)$/i.test(entry.name)) return false
+        if (!entry.isFile() || !/\.m$/i.test(entry.name)) continue
+        const unit = indexed.get(canonicalFileKey(path.join(folder, entry.name)))
+        const cls = unit?.codeInfo.globalScopeInfo.classScope?.classdefInfo
+        if (unit?.sourceIndex == null || cls == null || cls.declarationNameId.name + '.m' !== entry.name ||
+            cls.baseClasses.length !== 1 || cls.baseClasses[0].name !== 'matlab.unittest.TestCase') return false
+        if (selection.procedure != null) {
+            const method = cls.classInfo.functionScopes.get(selection.procedure)?.functionScopeInfo
+            if (method == null || testClass(unit.sourceIndex, method) !== cls) return false
+        }
+        found = true
+    }
+    return found
 }
 
 function bodyOf (source: SourceIndex, scope: MatlabFunctionScopeInfo): string {

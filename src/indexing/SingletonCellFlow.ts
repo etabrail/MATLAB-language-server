@@ -1,7 +1,8 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import { FieldCallAnalysis } from './FieldCallAnalysis'
-import { BoundScopeFieldIR, collectLhsRootVar, collectWrittenVarsInStmts, FieldExpr, FieldStmt, FileFieldPathIR } from './FieldPathExtractor'
+import { someFieldExprChild, someFieldStmtChild } from './FieldControlFlow'
+import { BoundScopeFieldIR, collectLhsRootVar, collectWrittenVarsInStmts, FieldExpr, FieldStmt, FileFieldPathIR, isTrackableLocalVar } from './FieldPathExtractor'
 import { eachStatement, MemoizedValue } from './MemoizedValue'
 import { exactSearch, PersistentCellFlow, Transfer } from './PersistentCellFlow'
 
@@ -152,6 +153,49 @@ function paired (info: Lookup, memo: MemoizedValue, values: string, writing: boo
     return initialized && published && (!writing || (appended && appendKey))
 }
 
+/** A saved store may be replayed without adding new keys or payloads. Prove
+ * both accessors against the same factory and every restore at its capture site. */
+function restoresOwnSnapshot (method: Scope, read: Lookup, calls: FieldCallAnalysis): boolean {
+    function storeAccess (scope: Scope): Assignment | undefined {
+        const [owner, access] = scope.statements
+        if (!scope.isStaticMethod || scope.statements.length !== 2 || owner.kind !== 'assign' ||
+            owner.lhs.kind !== 'var' || owner.rhs.kind !== 'call' || owner.rhs.args.length !== 0 ||
+            calls.getBound(scope, owner.rhs.calleeName) !== read.factory || access.kind !== 'assign') return
+        const member = access.lhs.kind === 'dotted' ? access.lhs : access.rhs
+        if ((member.kind === 'dotted' || member.kind === 'dotted_access') &&
+            member.rootName === owner.lhs.name && member.path.join('.') === read.store) return access
+    }
+    const write = storeAccess(method)
+    if (write?.lhs.kind !== 'dotted' || write.rhs.kind !== 'var' ||
+        method.inputParams.length !== 1 || write.rhs.name !== method.inputParams[0]) return false
+
+    let found = false
+    for (const caller of calls.boundScopes.values()) {
+        let invalid = false
+        eachStatement(caller.statements, (stmt, block) => {
+            const inspect = (expr: FieldExpr): boolean => {
+                if (expr.kind !== 'call' || calls.getBound(caller, expr.calleeName) !== method) return someFieldExprChild(expr, inspect)
+                found = true
+                const save = block[block.indexOf(stmt) - 1]
+                if (caller.hasCallerWorkspaceMutation || save?.kind !== 'assign' || save.lhs.kind !== 'var' ||
+                    save.rhs.kind !== 'call' || save.rhs.args.length !== 0 || !isTrackableLocalVar(caller, save.lhs.name) ||
+                    stmt.kind !== 'assign' || stmt.rhs.kind !== 'call' || stmt.rhs.calleeName !== 'onCleanup' ||
+                    calls.isBuiltinShadowedInWorkspace(caller, 'onCleanup')) return true
+                const callback = stmt.rhs.args[0]
+                const getter = calls.getBound(caller, save.rhs.calleeName)
+                if (callback?.kind !== 'anonymous_func' || callback.params.length !== 0 || callback.bodyExpr !== expr ||
+                    expr.args.length !== 1 || expr.args[0].kind !== 'var' || expr.args[0].name !== save.lhs.name ||
+                    typeof getter !== 'object' || getter.fileKey !== method.fileKey || getter.inputParams.length !== 0) return true
+                const load = storeAccess(getter)
+                return load?.lhs.kind !== 'var' || load.lhs.name !== getter.outputParams[0] || load.rhs.kind !== 'dotted_access'
+            }
+            if (someFieldStmtChild(stmt, { onExpr: inspect, onBlock: () => false, includeStructMergeFallback: false })) invalid = true
+        })
+        if (invalid) return false
+    }
+    return found
+}
+
 export function registerSingletonCells (file: FileFieldPathIR, calls: FieldCallAnalysis, memo: MemoizedValue, flows: Map<string, Flow>, factories: Set<string>): void {
     const cls = file.codeInfo.globalScopeInfo.classScope
     if (cls?.classdefInfo?.baseClasses.some(base => base.name === 'handle') !== true) return
@@ -179,7 +223,7 @@ export function registerSingletonCells (file: FileFieldPathIR, calls: FieldCallA
             if (lhs.kind === 'dotted' && lhs.path[0] === read.store && s.rhs.kind !== 'rmfield' &&
                 !(s.rhs.kind === 'struct_literal' && s.rhs.operands.length === 0)) mutates = true
         })
-        if (mutates) return
+        if (mutates && !restoresOwnSnapshot(method, read, calls)) return
     }
     factories.add(read.factory.scopeKey)
     const member = read.store + '.' + values

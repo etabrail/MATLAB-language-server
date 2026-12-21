@@ -486,10 +486,10 @@ const HARMLESS_PURE_EXTERNAL_BUILTINS = new Set([
     'string', 'char', 'double', 'single', 'logical', 'int8', 'uint8', 'int16', 'uint16',
     'int32', 'uint32', 'int64', 'uint64', 'zeros', 'ones', 'nan', 'inf', 'true', 'false',
     'numel', 'length', 'size', 'isempty', 'isscalar', 'isstruct', 'isstring', 'ischar',
-    'isnumeric', 'isfinite', 'isnan', 'isreal', 'islogical', 'ismissing', 'ismember', 'isvector', 'isrow', 'iscolumn',
+    'isnumeric', 'isinteger', 'isfinite', 'isnan', 'isreal', 'islogical', 'ismissing', 'ismember', 'isvector', 'isrow', 'iscolumn',
     'any', 'all', 'randi', 'categorical', 'exp', 'log', 'typecast', 'complex', 'strings', 'string.empty', 'char.empty', 'sparse',
     'issparse', 'iscell', 'nnz', 'sin', 'cos', 'atan2', 'hypot', 'conv', 'upfirdn', 'rcosdesign', 'xor', 'cast', 'linspace',
-    'isequal', 'sum', 'mean', 'abs', 'real', 'imag', 'max', 'min', 'log10', 'sqrt',
+    'isequal', 'isequaln', 'intmax', 'sum', 'mean', 'abs', 'real', 'imag', 'max', 'min', 'log10', 'sqrt',
     'rand', 'randn', 'floor', 'ceil', 'round', 'fix', 'mod', 'rem', 'sprintf', 'fprintf',
     'strcmp', 'strcmpi', 'sort', 'unique', 'lower', 'upper', 'strtrim', 'strlength',
     'fileread', 'fullfile', 'fileparts', 'error', 'rethrow', 'warning', 'assert',
@@ -7357,7 +7357,13 @@ function canExcludeUnlinkedAccess (
                 const incoming = graph.paramIncomingArgs.get(id)
                 if (incoming == null && graph.primitiveArguments.has(id)) break
                 if (incoming == null || incoming.size === 0) return false
-                stack.push(incoming, path, dynamic)
+                // Literal-key calls have their own instantiated reads. Do not
+                // trace the generic selector back through those calls again.
+                if (access.isDynamic && access.baseVersions.has(id)) {
+                    for (const arg of incoming) {
+                        if (!graph.isParamEdgeSpecializedOnly(id, arg)) stack.push(new Set([arg]), path, dynamic)
+                    }
+                } else stack.push(incoming, path, dynamic)
                 break
             }
         }

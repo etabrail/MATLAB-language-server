@@ -1634,14 +1634,17 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         ].join('\n')
         const check = async (src: string, program: string, expected: boolean): Promise<void> => {
             const bank = '/repo/Bank.m'
-            const ws = makeWorkspace({ pathMap: { 'Bank.instance': bank, 'Bank.put': bank, 'Bank.get': bank, Bank: bank } })
+            const ws = makeWorkspace({ pathMap: {
+                'Bank.instance': bank, 'Bank.put': bank, 'Bank.get': bank, 'Bank.saveStore': bank, 'Bank.restore': bank, Bank: bank
+            } })
             const ci = buildFunctionCodeInfo(src)
-            const methods = ci.globalScope.functionScopes.splice(0, 3)
-            const end = methods[2].range[2]
+            const count = src.includes('function restore(') ? 5 : 3
+            const methods = ci.globalScope.functionScopes.splice(0, count)
+            const end = methods[count - 1].range[2]
             for (const method of methods) {
                 method.isStaticMethod = true
-                method.isPublic = method !== methods[2]
-                const last = method.range[2] - (method === methods[0] ? 0 : 2)
+                method.isPublic = method !== methods[count - 1]
+                const last = method.range[2] - (method === methods[count - 2] || !method.isPublic ? 2 : 0)
                 method.range = [method.range[0], 0, last, 3]
             }
             ci.hasClassInfo = true
@@ -1666,6 +1669,18 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
             }
         }
         await check(storage, caller, true)
+        const snapshots = storage.replace('function put(', [
+            'function saved = saveStore()', 'obj = Bank.instance();', 'saved = obj.items;', 'end',
+            'function restore(saved)', 'obj = Bank.instance();', 'obj.items = saved;', 'end',
+            'function put('
+        ].join('\n'))
+        const replay = caller + '\n' + [
+            'function work()', 'old = Bank.saveStore();', 'cleanup = onCleanup(@() Bank.restore(old));', 'end'
+        ].join('\n')
+        await check(snapshots, replay, true)
+        await check(snapshots, replay.replace('old = Bank.saveStore();', 'old = externalData();'), false)
+        await check(snapshots, replay.replace('cleanup =', 'old.extra = other();\ncleanup ='), false)
+        await check(snapshots, replay + '\nfunction importData(x)\nBank.restore(x);\nend', false)
         await check(storage.replace('persistent saved', ''), caller, false)
         await check(storage.replace('items struct = struct()', 'items struct = preload()'), caller, false)
         await check(storage.replace('{pos};', '{1};'), caller, false)
@@ -3058,6 +3073,40 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         const fieldRes = await ws.query(cfgUri, findPos(cfgSrc, 'toneFreqJitterCyclesPerSample', 0))
         assert.deepStrictEqual(fieldRes.coverageCauses, [])
         assert.ok(fieldRes.readers.some(r => r.uri === jammerUri))
+    })
+
+    it('keeps primitive comparisons and integer limits separate from field sources', async () => {
+        const ws = makeWorkspace()
+        const src = [
+            'function s = build()', "s.value = intmax('uint64');",
+            'if isinteger(s.value)', '    same = isequaln(s, s);', 'end', 'end'
+        ].join('\n')
+        const uri = ws.addFile('/repo/build.m', src)
+        const shape = await ws.queryShape(uri, Position.create(1, 0))
+        assert.deepStrictEqual(shape.coverageCauses, [])
+        assert.strictEqual(shape.fields.value.readers.length, 1)
+        const other = src.replace('isequaln', 'opaqueTest')
+        const unbound = makeWorkspace()
+        const otherUri = unbound.addFile('/repo/build.m', other)
+        assert.ok((await unbound.queryShape(otherUri, Position.create(1, 0))).coverageCauses.length > 0)
+    })
+
+    it('does not trace a generic dynamic read through an already specialized literal key list', async () => {
+        const helper = [
+            'function check(src, keys)', 'for k = keys', '    name = char(k);', '    disp(src.(name));', 'end', 'end'
+        ].join('\n')
+        const caller = [
+            'function out = build(k)', "s = struct('slot', opaqueInput());", 'check(s, ["slot"]);',
+            'out.channel.rate = 2;', 'disp(out.channel.rate);', 'end'
+        ].join('\n')
+        for (const literal of [true, false]) {
+            const ws = makeWorkspace({ pathMap: { check: '/repo/check.m' } })
+            ws.addFile('/repo/check.m', helper)
+            const program = literal ? caller : caller.replace('["slot"]', 'k')
+            const uri = ws.addFile('/repo/build.m', program)
+            const result = await ws.query(uri, findPos(program, 'rate', 0))
+            assert.strictEqual(result.coverageCauses.length === 0, literal)
+        }
     })
 
     it('primary key-list helper specialization does not leak unspecialized dynamic taint back to specialized callers', async () => {
