@@ -4972,7 +4972,7 @@ async function verifyAndScanEntries (
     const inheritNestedImports = deps.inheritNestedImports !== false
     const preparedByKey = new Map<string, PreparedFile>()
     const PATH_EVAL_BUILTINS = ['mfilename', 'fileparts', 'fullfile', 'string', 'pwd', 'which', 'onCleanup', 'path',
-        'tempname', 'mkdir', 'rmfield', 'restoredefaultpath', 'addpath', 'runtests'] as const
+        'tempname', 'mkdir', 'rmfield', 'struct', 'restoredefaultpath', 'addpath', 'runtests'] as const
     const SHIPPED_PATH_BUILTIN_REL_PATHS: Readonly<Record<string, readonly string[]>> = {
         fullfile: [
             path.join('toolbox', 'matlab', 'io', 'filesystem', 'fullfile.m'),

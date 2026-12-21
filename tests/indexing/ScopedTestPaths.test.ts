@@ -79,8 +79,8 @@ describe('Scoped test paths', () => {
             'function visit(count, folder)', "d = fullfile(folder, 'bench');", 'old = path;',
             'guard = onCleanup(@() path(old));', 'addpath(d);', 'measure(count);', 'end'
         ]
-        const resolve = (changes: Record<number, string> = {}) => {
-            const src = lines.map((line, n) => changes[n] ?? line)
+        const resolve = (changes: Record<number, string> = {}, fixture = lines) => {
+            const src = fixture.map((line, n) => changes[n] ?? line)
             const source = new SourceIndex(src.join('\n'))
             const raw = buildFunctionCodeInfo(source.text)
             const fns = raw.globalScope.functionScopes
@@ -89,7 +89,12 @@ describe('Scoped test paths', () => {
                 if (line.startsWith('function')) return
                 const fn = fns.find(f => row >= f.range[0] && row <= f.range[2])
                 assert.ok(fn != null)
-                for (const m of line.matchAll(/\b(runTestsIn|visit|runtests|addpath|path)\(/g)) {
+                const member = /^(\w+)\.(\w*)/.exec(line)
+                if (member != null) {
+                    const range: [number, number, number, number] = [row, 0, row, member[0].length]
+                    fn.variableDefinitions.push({ name: member[0], range, components: member.slice(1).filter(Boolean).map(name => ({ name, range })) })
+                }
+                for (const m of line.matchAll(/\b(runTestsIn|visit|runtests|addpath|path|selected|initialize|rootDir)\(/g)) {
                     const name = m[1]
                     const range: [number, number, number, number] = [row, m.index, row, m.index + name.length]
                     fn.functionOrUnboundReferences.push({ name, range, components: [{ name, range }] })
@@ -112,6 +117,19 @@ describe('Scoped test paths', () => {
         assert.deepStrictEqual(resolve({ 9: "folder = pwd; runtests(fullfile(folder, 'tests'));" }), [null, bench])
         assert.deepStrictEqual(resolve({ 14: 'guard = onCleanup(@() path(other));' }), [tests, null])
         assert.deepStrictEqual(resolve({ 2: 'callback = @visit;' }), [tests, null])
+
+        const wrapper = [
+            'function runChecks()', 's = initialize();', 'selected(s);', 'end',
+            'function s = initialize()', "s = struct('dir', rootDir(), 'other', 1);", 's.other = 2;', 'end',
+            'function x = rootDir()', "x = fileparts(mfilename('fullpath'));", 'end',
+            'function selected(s)', 'runTestsIn(s.dir);', 'visit(1, s.dir);', 'end',
+            ...lines.slice(8)
+        ]
+        assert.deepStrictEqual(resolve({}, wrapper), [tests, bench])
+        assert.deepStrictEqual(resolve({ 6: 's.dir = elsewhere();' }, wrapper), [null, null])
+        assert.deepStrictEqual(resolve({ 6: 's.(key) = elsewhere();' }, wrapper), [null, null])
+        assert.deepStrictEqual(resolve({ 9: 'x = pwd;' }, wrapper), [null, null])
+        assert.deepStrictEqual(resolve({ 12: 'runTestsIn(s.other);' }, wrapper), [null, bench])
     })
 
     it('recognizes a direct call with literal struct keys in a continued evalc character vector', () => {

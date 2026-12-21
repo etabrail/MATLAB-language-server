@@ -877,12 +877,23 @@ export function isNameShadowedInPathEval (
     return false
 }
 
-/** Resolve a local helper's unchanged input at its only direct call in the
- * primary function. Other uses, including an escaped handle, need more evidence. */
+function localContext (context: PurePathEvalContext, source: SourceIndex, scope: MatlabFunctionScopeInfo): PurePathEvalContext {
+    return { ...context, importTable: parseScopeImports(source, scope, context.codeInfo.conditionalBlocks) }
+}
+
+function directLocalBinding (scope: MatlabFunctionScopeInfo, context: PurePathEvalContext, name: string): boolean {
+    const imports = context.importTable.getScopeImports()
+    return !scope.variables.has(name) && !scope.functionScopes.has(name) && !imports.isAmbiguous &&
+        !imports.exactByAlias.has(name) && imports.wildcardPrefixes.length === 0
+}
+
+/** Resolve an unchanged argument at the unique direct call to a file-local helper.
+ * Other uses, including an escaped handle, require more evidence. */
 function localPathInput (
     source: SourceIndex, context: PurePathEvalContext, file: string, scope: MatlabFunctionScopeInfo,
-    name: string, depth: number
+    name: string, depth: number, field?: string
 ): string | null {
+    if (depth > MAX_PURE_EVAL_DEPTH) return null
     const global = context.codeInfo.globalScopeInfo
     const helper = scope.declarationNameId
     if (scope.parentScope !== global || scope.functionInfo.isPublic || scope.argumentsBlocks.length > 0 ||
@@ -893,23 +904,78 @@ function localPathInput (
     const slot = header.spans.findIndex(span => source.text.slice(span.startOffset, span.endOffset).trim() === name)
     if (slot < 0 || scope.variables.get(name)?.definitions.some(d => source.positionToOffset(d.range.start) >= header.closeOffset) === true) return null
 
-    const caller = [...global.functionScopes.values()].find(fn => fn.isPublic)?.functionScopeInfo
+    const caller = [...global.functionScopes.values()].find(fn => fn.functionScopeInfo?.functionOrUnboundReferences.has(helper.name))?.functionScopeInfo
     const calls = caller?.functionOrUnboundReferences.get(helper.name)?.references
     if (caller == null || calls?.length !== 1 || calls[0].components.length !== 1 ||
-        caller.variables.has(helper.name) || caller.functionScopes.has(helper.name) ||
         source.text.match(new RegExp('\\b' + helper.name + '\\b', 'g'))?.length !== 2) return null
     const start = source.positionToOffset(calls[0].range.start)
     const actuals = readCallArguments(source.text, start, source.positionToOffset(calls[0].range.end))
     if (actuals.kind !== 'functional' || actuals.hasEmpty || actuals.spans.length !== header.spans.length) return null
-
-    const blocks = context.codeInfo.conditionalBlocks
-    const importTable = parseScopeImports(source, caller, blocks)
-    const imports = importTable.getScopeImports()
-    if (imports.isAmbiguous || imports.exactByAlias.has(helper.name) || imports.wildcardPrefixes.length > 0) return null
-    return evaluatePurePathExpression(source, actuals.spans[slot], caller, file, blocks, start, depth + 1,
-        new Set(), undefined, { ...context, importTable, localPathInputs: false })
+    const parent = localContext(context, source, caller)
+    if (!directLocalBinding(caller, parent, helper.name)) return null
+    return pathArgument(source, parent, file, caller, actuals.spans[slot], start, depth + 1, field)
 }
 
+/** Follow a static projection through a value returned by a local initializer.
+ * Sibling assignments leave the requested member intact. */
+function pathArgument (
+    source: SourceIndex, context: PurePathEvalContext, file: string, scope: MatlabFunctionScopeInfo,
+    span: TextSpan, use: number, depth: number, field?: string
+): string | null {
+    if (depth > MAX_PURE_EVAL_DEPTH) return null
+    const { text } = source
+    const blocks = context.codeInfo.conditionalBlocks
+    const value = text.slice(span.startOffset, span.endOffset).trim()
+    const projection = /^([a-zA-Z]\w*)\.(\w+)$/.exec(value)
+    if (projection != null && field == null && scope.inputArgs.has(projection[1])) {
+        return localPathInput(source, context, file, scope, projection[1], depth, projection[2])
+    }
+    const local = /^([a-zA-Z]\w*)\(\s*\)$/.exec(value)
+    if (local != null) {
+        const factory = context.codeInfo.globalScopeInfo.functionScopes.get(local[1])?.functionScopeInfo
+        if (factory == null || factory.functionInfo.isPublic || factory.inputArgs.size !== 0 || factory.outputArgs.size !== 1 ||
+            !directLocalBinding(scope, context, local[1])) return null
+        const [output] = factory.outputArgs
+        return assignedPath(source, localContext(context, source, factory), file, factory, output,
+            source.positionToOffset(factory.range.end), depth, field)
+    }
+    if (field == null) {
+        return evaluatePurePathExpression(source, span, scope, file, blocks, use, depth, new Set(), undefined, context)
+    }
+    if (/^[a-zA-Z]\w*$/.test(value)) {
+        if (scope.inputArgs.has(value)) return localPathInput(source, context, file, scope, value, depth, field)
+        return assignedPath(source, context, file, scope, value, use, depth, field)
+    }
+    if (!value.startsWith('struct(') || isNameShadowedInPathEval('struct', scope, source, context)) return null
+    const start = text.indexOf(value, span.startOffset)
+    const args = readCallArguments(text, start, start + 'struct'.length)
+    if (args.kind !== 'functional' || args.hasEmpty || args.spans.length % 2 !== 0 || args.closeOffset !== start + value.length) return null
+    let match: TextSpan | undefined
+    for (let i = 0; i < args.spans.length; i += 2) {
+        const key = parseExactStringLiteralSpan(text, args.spans[i])
+        if (key == null) return null
+        if (key.value !== field) continue
+        if (match != null) return null
+        match = args.spans[i + 1]
+    }
+    return match == null ? null : pathArgument(source, context, file, scope, match, start, depth + 1)
+}
+
+function assignedPath (
+    source: SourceIndex, context: PurePathEvalContext, file: string, scope: MatlabFunctionScopeInfo,
+    name: string, use: number, depth: number, field?: string
+): string | null {
+    if (scope.globals.has(name) || parsePersistentDeclarations(source, scope).has(name) || hasNestedMutationOfVar(scope, name)) return null
+    const defs = scope.variables.get(name)?.definitions.filter(d =>
+        source.positionToOffset(d.range.start) > source.positionToOffset(scope.declarationNameId.range.end) &&
+        (field == null || d.components.length === 1 || d.components[1].name === field))
+    if (defs?.length !== 1 || defs[0].components.length !== 1 ||
+        isPositionInsideAnyConditional(defs[0].range.start, context.codeInfo.conditionalBlocks)) return null
+    const start = source.positionToOffset(defs[0].range.start)
+    if (start >= use) return null
+    const rhs = extractSingleAssignmentRhsSpan(source, defs[0].range, use)
+    return rhs == null ? null : pathArgument(source, context, file, scope, rhs, start, depth + 1, field)
+}
 /**
  * Bounded pure constant evaluator for MATLAB path expressions composing:
  * - single/double-quoted string/char literals
