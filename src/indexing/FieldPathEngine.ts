@@ -3412,7 +3412,7 @@ async function buildWorkspaceFieldGraph (
 
     // 2. Resolve calls, select specialized or ordinary statements, and evaluate definite throws.
     const fieldCalls = await FieldCallAnalysis.create(fileIRs, allScopesByKey, workspaceResolvableNamesLower, deps)
-    const keyFacts = new FieldKeyFacts(fieldCalls)
+    const keyFacts = new FieldKeyFacts(fieldCalls, fileIRs)
     const numericFacts = new FieldNumericFacts(fieldCalls)
     const fieldLoops = new FieldNameLoops(fieldCalls)
     const cellFlows = new Map<string, Pick<PersistentCellFlow, 'bind'>>()
@@ -5700,6 +5700,13 @@ async function buildWorkspaceFieldGraph (
                     argVersions.push(...slots)
                 }
                 const callSiteId = `${sc.scopeKey}@${callExpr.range.start.line}:${callExpr.range.start.character}->${callee.scopeKey}`
+                const checked = keyFacts.membershipKeys.get(callExpr)
+                if (checked != null && callExpr.args[0]?.kind === 'var') {
+                    for (const name of checked) {
+                        emitAccess('existence_check', argVersions[0], [name], callExpr.args[0].name,
+                            callExpr.range, callExpr.rawText, 'helper_existence_check', true)
+                    }
+                }
                 const publication = memoized.publications.get(callExpr)
                 if (publication != null) payloads.bind(publication.channel, undefined, curEnv.getVersions(publication.value) ?? new Set())
                 const direct = memoized.directReads.get(callExpr)

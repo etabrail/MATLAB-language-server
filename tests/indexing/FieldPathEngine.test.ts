@@ -1068,6 +1068,55 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         }
     })
 
+    it('keeps required and optional membership checks on the argument at each validation call', async () => {
+        const text = [
+            'function s = example(extra)',
+            "s = struct('rate', 1, 'tone', 2);",
+            "check(s, {'rate'}, {'tone'}, 'record');",
+            "other = struct('gain', 1);",
+            "check(other, {'gain'}, {}, 'other');",
+            'end',
+            'function check(value, must, may, label)',
+            'names = fieldnames(value);',
+            'demand(all(ismember(must, names)) && ...',
+            '    all(ismember(names, [must, may])), label);',
+            'end',
+            'function demand(ok, label)',
+            'if ~ok',
+            "    error('test:fields', label);",
+            'end',
+            'end'
+        ].join('\n')
+        for (const sample of [
+            text,
+            text.replace("{'tone'},", 'extra,'),
+            text.replace("other, {'gain'}, {}", "other, {'gain'}, extra"),
+            text.replace('all(ismember(must, names))', 'any(ismember(must, names))'),
+            text.replace("check(other, {'gain'}, {}, 'other');", "f = @check; f(other, {'gain'}, extra, 'other');"),
+            text.replace('&&', '||'),
+            text.replace('if ~ok', 'if ok'),
+            text.replace('names, [must, may]', 'must, [names, may]'),
+            text.replace("error('test:fields', label);", 'return;'),
+            text.replace('names = fieldnames(value);', 'names = fieldnames(value);\ndisp(names);')
+        ]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/example.m', sample)
+            const result = await ws.queryShape(uri, Position.create(1, 0))
+            if (sample === text) {
+                assert.deepStrictEqual(result.unresolvedCandidates, [])
+                assert.deepStrictEqual(Object.keys(result.fields).sort(), ['rate', 'tone'])
+                for (const name of ['rate', 'tone']) {
+                    assert.deepStrictEqual(result.fields[name].existenceChecks.map(c => c.range.start.line), [2])
+                }
+                const other = await ws.queryShape(uri, Position.create(3, 0))
+                assert.deepStrictEqual(Object.keys(other.fields), ['gain'])
+                assert.deepStrictEqual(other.fields.gain.existenceChecks.map(c => c.range.start.line), [4])
+            } else {
+                assert.ok(result.unresolvedCandidates.some(c => c.kind === 'fieldnames_introspection'), sample)
+            }
+        }
+    })
+
     it('reports each finite fieldnames key at the reader without adding unrelated fields', async () => {
         const source = [
             'function y = describe()',

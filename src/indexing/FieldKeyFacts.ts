@@ -3,7 +3,7 @@
 import { FieldCallAnalysis } from './FieldCallAnalysis'
 import { CacheTupleFacts } from './CacheTuple'
 import { someFieldExprChild, someFieldStmtChild } from './FieldControlFlow'
-import { BoundScopeFieldIR, collectWrittenVarsInStmts, FieldExpr, FieldStmt, isTrackableLocalVar, isValidMatlabFieldName } from './FieldPathExtractor'
+import { BoundScopeFieldIR, collectWrittenVarsInStmts, FieldExpr, FieldStmt, FileFieldPathIR, isTrackableLocalVar, isValidMatlabFieldName } from './FieldPathExtractor'
 
 type Names = readonly string[]
 
@@ -21,6 +21,8 @@ function literalNames (expr: FieldExpr | undefined): Names | undefined {
  * has a finite domain only when every caller supplying that slot is known. */
 export class FieldKeyFacts {
     readonly tuples = new CacheTupleFacts()
+    readonly membershipKeys = new WeakMap<FieldExpr, Names>()
+    private readonly validators = new Map<BoundScopeFieldIR, { list: FieldExpr, calls: Map<FieldExpr, Names> }>()
     readonly checkedFields = new WeakMap<FieldExpr, Names>()
     readonly excluded = new WeakMap<FieldExpr, Names>()
     readonly selections = new WeakMap<FieldExpr, Names>()
@@ -30,8 +32,23 @@ export class FieldKeyFacts {
     private readonly members = new Map<string, Map<number, Map<string, Set<string>>>>()
     private readonly rootKeys = new Map<string, Map<string, Names>>()
 
-    constructor (private readonly calls: FieldCallAnalysis) {
+    constructor (private readonly calls: FieldCallAnalysis, files: ReadonlyMap<string, FileFieldPathIR>) {
+        for (const sc of calls.boundScopes.values()) {
+            const list = this.membershipCheck(sc)
+            if (list != null) this.validators.set(sc, { list, calls: new Map() })
+        }
         for (const sc of calls.boundScopes.values()) this.visitScope(sc, true)
+        for (const [target, check] of this.validators) {
+            if (check.calls.size === 0) continue
+            // Require the declaration and exactly the resolved calls. This
+            // also rejects an escaped handle or a name passed to feval.
+            const source = files.get(target.fileKey)?.sourceIndex.text
+            const mentions = source?.match(new RegExp('\\b' + target.shortName + '\\b', 'g'))
+            if (mentions?.length !== check.calls.size + 1) continue
+            // The call-site records below replace the open enumeration.
+            this.checkedFields.set(check.list, [])
+            for (const [call, keys] of check.calls) this.membershipKeys.set(call, keys)
+        }
         for (const sc of calls.boundScopes.values()) {
             if (this.rest.has(sc.scopeKey)) this.visitScope(sc, false)
             for (const name of sc.persistentVars) {
@@ -143,6 +160,57 @@ export class FieldKeyFacts {
         }
     }
 
+    /** A file-local validator can check membership in two literal lists.
+     * Link the check to each supplying call. A union would attribute one
+     * record's optional fields to every other record using the helper. */
+    private membershipCheck (sc: BoundScopeFieldIR): FieldExpr | undefined {
+        if (sc.isPrimaryFunction || sc.isClassMethod || sc.isScriptGlobal || sc.hasCallerWorkspaceMutation ||
+            sc.statements.length !== 2 || sc.outputParams.length !== 0) return
+        const [list, check] = sc.statements
+        const [value, required, optional] = sc.inputParams
+        if (value == null || required == null || optional == null ||
+            list.kind !== 'assign' || list.lhs.kind !== 'var' || list.rhs.kind !== 'fieldnames' ||
+            list.rhs.base.kind !== 'var' || list.rhs.base.name !== value ||
+            check.kind !== 'expr' || check.expr.kind !== 'call') return
+        const names = list.lhs.name
+        if (sc.inputParams.includes(names) || ![value, names, required, optional].every(n => isTrackableLocalVar(sc, n)) ||
+            ['fieldnames', 'all', 'ismember'].some(n => this.calls.isBuiltinShadowedInWorkspace(sc, n))) return
+        const test = check.expr.args[0]
+        if (test?.kind !== 'short_circuit' || test.operator !== '&&' || test.operands.length !== 2) return
+        const [a, b] = test.operands.map(e => {
+            if (e.kind !== 'call' || e.calleeName !== 'all' || e.args.length !== 1) return undefined
+            const inner = e.args[0]
+            return inner.kind === 'call' && inner.calleeName === 'ismember' && inner.args.length === 2 ? inner.args : undefined
+        })
+        if (a == null || b == null || a[0].kind !== 'var' || a[0].name !== required ||
+            a[1].kind !== 'var' || a[1].name !== names || b[0].kind !== 'var' || b[0].name !== names ||
+            b[1].kind !== 'composite' || !new RegExp('^\\[\\s*' + required + '\\s*,\\s*' + optional + '\\s*\\]$').test(b[1].rawText)) return
+        if (check.expr.args.slice(1).some(e => e.kind !== 'literal' && (e.kind !== 'var' || !sc.inputParams.includes(e.name)))) return
+
+        const demand = this.calls.getBound(sc, check.expr.calleeName)
+        if (typeof demand !== 'object' || demand.statements.length !== 1) return
+        const guard = demand.statements[0]
+        if (guard.kind !== 'branch' || guard.branchKind !== 'if' || guard.branches.length !== 1 || guard.hasElseOrOtherwise) return
+        const { condExpr, body } = guard.branches[0]
+        if (condExpr?.kind !== 'unary_not' || condExpr.operand.kind !== 'var' ||
+            condExpr.operand.name !== demand.inputParams[0] || body[0]?.kind !== 'expr' ||
+            !this.calls.isDirectAlwaysThrowExpr(demand, body[0].expr)) return
+        return list.rhs
+    }
+
+    private recordCheck (target: BoundScopeFieldIR, call: Extract<FieldExpr, { kind: 'call' }>): void {
+        const check = this.validators.get(target)
+        if (check == null) return
+        const [value, required, optional] = call.args
+        const must = literalNames(required)
+        const may = optional?.kind === 'cell_literal' && optional.isEmpty ? [] : literalNames(optional)
+        if (must == null || may == null || value?.kind !== 'var' || call.args.length !== target.inputParams.length) {
+            this.validators.delete(target)
+            return
+        }
+        check.calls.set(call, [...new Set([...must, ...may])])
+    }
+
     private recordArguments (callee: BoundScopeFieldIR, args: readonly FieldExpr[]): void {
         for (const index of callee.keyParamIndices) {
             const param = callee.inputParams[index]
@@ -235,6 +303,7 @@ export class FieldKeyFacts {
                 } else if (expr.kind === 'call') {
                     const target = this.calls.getBound(sc, expr.calleeName)
                     if (collect && typeof target === 'object') {
+                        this.recordCheck(target, expr)
                         this.recordArguments(target, expr.args)
                         this.recordMembers(target, expr.args, locals)
                     }
