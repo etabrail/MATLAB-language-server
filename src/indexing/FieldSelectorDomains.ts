@@ -22,7 +22,10 @@ export class FieldSelectorDomains {
 
     constructor (private readonly calls: FieldCallAnalysis) {}
 
-    observe (scope: BoundScopeFieldIR, expr: FieldExpr, locals: ReadonlyMap<string, FieldExpr>): void {
+    observe (
+        scope: BoundScopeFieldIR, expr: FieldExpr, locals: ReadonlyMap<string, FieldExpr>,
+        members: ReadonlyMap<string, ReadonlyMap<string, FieldExpr>>
+    ): void {
         if (expr.kind === 'call') {
             const target = this.calls.getBound(scope, expr.calleeName)
             if (typeof target !== 'object') return
@@ -33,15 +36,8 @@ export class FieldSelectorDomains {
             const key = expr.kind === 'var' ? expr.name : expr.rootName
             const binding = locals.get(key)
             if (binding != null) this.definitions.set(expr, binding)
-            if (expr.kind === 'var') {
-                const prefix = key + '.'
-                for (const [name, value] of locals) {
-                    if (!name.startsWith(prefix)) continue
-                    const record = this.records.get(expr) ?? new Map<string, FieldExpr>()
-                    record.set(name.slice(prefix.length), value)
-                    this.records.set(expr, record)
-                }
-            }
+            const record = members.get(key)
+            if (record != null) this.records.set(expr, new Map(record))
         }
     }
 
