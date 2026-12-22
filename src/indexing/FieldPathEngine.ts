@@ -879,6 +879,7 @@ class VersionGraph {
                     if (primitive) return false
                     continue
                 }
+                if (path[0] === '{}') return false
                 const field = node.fields.get(path[0])
                 // A projection on an absent field cannot supply a cell value
                 // to struct(). Keep open constructors and primitive queries conservative.
@@ -902,6 +903,10 @@ class VersionGraph {
                 else if (primitive) return false
             } else if (node?.kind === 'dynamic_write' && !pathScopeOverlaps(node.pathScope, path)) {
                 pending.push(node.prev, path)
+            } else if (!primitive && node?.kind === 'unknown' && node.elementTransfer === 'read' && node.inputVersions.size > 0) {
+                pending.push(node.inputVersions, ['{}', ...path])
+            } else if (!primitive && node?.kind === 'unknown' && node.cell != null && path[0] === '{}') {
+                for (const slot of node.cell.slots) pending.push(slot, path.slice(1))
             } else if (node?.kind === 'unknown' && node.container != null && path.length === 0) {
                 // Parenthesis indexing preserves the class of an array.
                 pending.push(node.container, [])
@@ -4131,6 +4136,23 @@ async function buildWorkspaceFieldGraph (
             }
 
             const selectedFields = new WeakMap<VersionSet, { name: string, values: Map<string, VersionSet> }>()
+            const bindStructs = (env: FieldVarEnv, facts: ReturnType<FieldStructGuards['after']>, range: Range): void => {
+                if (facts.length === 0) return
+                const paths = new Map<string, Set<string>>()
+                for (const fact of facts) {
+                    const known = paths.get(fact.name) ?? new Set<string>()
+                    known.add(pathToKey(fact.path))
+                    paths.set(fact.name, known)
+                }
+                for (const [name, structPaths] of paths) {
+                    const from = env.getVersions(name)
+                    if (from == null || from.size === 0 || !isTrackableLocalVar(sc, name)) continue
+                    const id = iterGraph.addNode({
+                        kind: 'copy', id: iterGraph.allocId('validated_struct'), from, structPaths, uri: sc.uri, range
+                    })
+                    env.assign(name, new Set([id]))
+                }
+            }
             const validatedValues = new Set<VersionId>()
             const structVectors = new Set<VersionId>()
             const emptyReplicas = new Set<VersionId>()
@@ -4695,11 +4717,13 @@ async function buildWorkspaceFieldGraph (
                             })
                         }
 
+                        const traceable = (value: FieldExpr): boolean => value.kind === 'var' || value.kind === 'dotted_access' ||
+                            value.kind === 'call' || value.kind === 'indexed_access'
                         const checkAtCall = shape.shape === 'unknown_cell' &&
                             fields.size === expr.operands.length && expr.operands.every(op => op.valueExpr != null &&
-                                (op.valueWrapper !== 'direct' || op.valueExpr.kind === 'var' || op.valueExpr.kind === 'dotted_access' || op.valueExpr.kind === 'call' || isNonCell(op.valueExpr)))
+                                (op.valueWrapper !== 'direct' || traceable(op.valueExpr) || isNonCell(op.valueExpr)))
                             ? expr.operands.flatMap(op => op.valueWrapper === 'direct' && op.valueExpr != null &&
-                                (op.valueExpr.kind === 'var' || op.valueExpr.kind === 'dotted_access' || op.valueExpr.kind === 'call') && op.knownKey != null && !isNonCell(op.valueExpr)
+                                traceable(op.valueExpr) && op.knownKey != null && !isNonCell(op.valueExpr)
                                 ? [op.knownKey.key]
                                 : [])
                             : undefined
@@ -5326,11 +5350,40 @@ async function buildWorkspaceFieldGraph (
                         const arithmetic = expr.arithmetic?.every(op => !workspaceResolvableNamesLower.has(op) &&
                             !fieldCalls.isBuiltinShadowedInWorkspace(sc, op)) === true
                         if (arithmetic) recordComparedSlices(expr.subExprs, true)
+                        // A vertical concatenation of known cell blocks retains
+                        // the row order and boundaries of every component.
+                        const vertical = expr.subExprs.length > 1 && expr.rawText.startsWith('[') &&
+                            expr.subExprs.every(e => e.kind === 'call' && e.args.length === 0) &&
+                            expr.rawText.replace(/\.\.\.[^\n]*\n/g, '').replace(/\s/g, '') ===
+                                '[' + expr.subExprs.map(e => e.kind === 'call' ? e.calleeName + '()' : '').join(';') + ']' &&
+                            !fieldCalls.isBuiltinShadowedInWorkspace(sc, 'vertcat')
+                        const blocks: CellLayout[] = []
                         for (const sub of expr.subExprs) {
                             const sv = evalExpr(sub, conditional, curEnv)
+                            if (vertical) {
+                                const layout = iterGraph.cellLayout(sv)
+                                if (layout != null) blocks.push(layout)
+                            }
                             for (const id of sv) {
                                 inputs.add(id)
                             }
+                        }
+                        if (vertical && blocks.length === expr.subExprs.length && blocks.every(b => b.columns === blocks[0].columns)) {
+                            const cell = {
+                                columns: blocks[0].columns,
+                                rows: blocks.reduce((count, b) => count + b.rows, 0),
+                                slots: blocks.flatMap(b => b.slots)
+                            }
+                            return new Set([iterGraph.addNode({
+                                kind: 'unknown',
+                                id: iterGraph.allocId('cell_stack'),
+                                cell,
+                                inputVersions: inputs,
+                                uri: sc.uri,
+                                range: expr.range,
+                                originClass: 'aggregate_element',
+                                reason: 'Vertical cell concatenation.'
+                            })])
                         }
                         if (expr.subExprs.length === 1 && /^\w+\s*\(\s*:\s*\)\s*\.?'$/.test(expr.rawText) &&
                             isVectorView(inputs)) return inputs
@@ -5690,7 +5743,11 @@ async function buildWorkspaceFieldGraph (
                         return Array.from({ length: outCount }, () => new Set())
                     }
 
-                    // Any external call receiving struct/unknown arguments -> dependent_external_api + unresolved_call_edge!
+                    // Channel constructors return new System objects. Keep
+                    // uncertain input reads, but do not alias a struct argument
+                    // with the object returned by the constructor.
+                    const newObject = (callExpr.calleeName === 'comm.RicianChannel' || callExpr.calleeName === 'comm.RayleighChannel') &&
+                        !fieldCalls.isBuiltinShadowedInWorkspace(sc, callExpr.calleeName)
                     if (allInputs.size > 0) {
                         const reason = `External or unindexed call "${callExpr.calleeName}" receives struct arguments.`
                         iterGraph.addTaint(allInputs, {
@@ -5711,6 +5768,7 @@ async function buildWorkspaceFieldGraph (
                             role: 'existence_check',
                             reason
                         })
+                        if (newObject) return [new Set()]
                         return Array.from({ length: outCount }, () => new Set([
                             iterGraph.addNode({
                                 kind: 'unknown',
@@ -5724,6 +5782,7 @@ async function buildWorkspaceFieldGraph (
                         ]))
                     }
 
+                    if (newObject) return [new Set()]
                     // Zero-struct-arg external call NOT on stateless allowlist -> opaque_expr (cannot assume disjoint!)
                     return Array.from({ length: outCount }, () => new Set([
                         iterGraph.addNode({
@@ -5757,9 +5816,10 @@ async function buildWorkspaceFieldGraph (
                 }
                 const callSiteId = `${sc.scopeKey}@${callExpr.range.start.line}:${callExpr.range.start.character}->${callee.scopeKey}`
                 const checked = keyFacts.membershipKeys.get(callExpr)
-                if (checked != null && callExpr.args[0]?.kind === 'var') {
+                if (checked != null) {
+                    const receiver = fieldReceiver(callExpr.args[0])
                     for (const name of checked) {
-                        emitAccess('existence_check', argVersions[0], [name], callExpr.args[0].name,
+                        emitAccess('existence_check', argVersions[0], [name], receiver.rootVarName,
                             callExpr.range, callExpr.rawText, 'helper_existence_check', true)
                     }
                 }
@@ -6855,20 +6915,7 @@ async function buildWorkspaceFieldGraph (
                             evalExpr(stmt.expr, block.conditional, block.env)
                             const call = stmt.expr
                             if (call.kind === 'call') {
-                                const paths = new Map<string, Set<string>>()
-                                for (const fact of structGuards.after(sc, call)) {
-                                    const known = paths.get(fact.name) ?? new Set<string>()
-                                    known.add(pathToKey(fact.path))
-                                    paths.set(fact.name, known)
-                                }
-                                for (const [name, structPaths] of paths) {
-                                    const from = block.env.getVersions(name)
-                                    if (from == null || from.size === 0 || !isTrackableLocalVar(sc, name)) continue
-                                    const id = iterGraph.addNode({
-                                        kind: 'copy', id: iterGraph.allocId('validated_struct'), from, structPaths, uri: sc.uri, range: call.range
-                                    })
-                                    block.env.assign(name, new Set([id]))
-                                }
+                                bindStructs(block.env, structGuards.after(sc, call), call.range)
                             }
                             if (call.kind === 'call' && call.args[0]?.kind === 'var' && numericFacts.validatesNumeric(sc, call)) {
                                 // Give the successful path its own version. Sibling branches keep the original.
@@ -7130,6 +7177,7 @@ async function buildWorkspaceFieldGraph (
                                 branchAnalysis.exit.hasBreak || branchAnalysis.exit.hasContinue
                             )
                             block.env = joinEnvs(liveBranchEnvs, iterGraph)
+                            bindStructs(block.env, structGuards.afterGuard(sc, stmt), stmt.range)
                             if (vectorInput != null) {
                                 const from = block.env.getVersions(vectorInput)
                                 if (from != null && from.size > 0) {
@@ -7163,6 +7211,7 @@ async function buildWorkspaceFieldGraph (
                                 )
                             }
                             block.env = loopRes.env
+                            bindStructs(block.env, structGuards.afterLoop(sc, stmt), stmt.range)
                             block.noteExit(loopRes.hasNormalReturn)
                             break
                         }

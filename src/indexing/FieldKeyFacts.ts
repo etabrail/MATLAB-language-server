@@ -168,9 +168,18 @@ export class FieldKeyFacts {
      * record's optional fields to every other record using the helper. */
     private membershipCheck (sc: BoundScopeFieldIR): FieldExpr | undefined {
         if (sc.isPrimaryFunction || sc.isClassMethod || sc.isScriptGlobal || sc.hasCallerWorkspaceMutation ||
-            sc.statements.length !== 2 || sc.outputParams.length !== 0) return
-        const [list, check] = sc.statements
+            sc.outputParams.length !== 0) return
         const [value, required, optional] = sc.inputParams
+        if (sc.statements.length === 3) {
+            const first = sc.statements[0]
+            if (first.kind !== 'branch' || first.branchKind !== 'if' || first.branches.length !== 1 ||
+                first.hasElseOrOtherwise || sc.inputParams.length !== 3 || this.calls.isBuiltinShadowedInWorkspace(sc, 'nargin')) return
+            const { condExpr, body } = first.branches[0]
+            if (condExpr?.kind !== 'composite' || !/^nargin\s*<\s*3$/.test(condExpr.rawText) ||
+                body.length !== 1 || body[0].kind !== 'assign' || body[0].lhs.kind !== 'var' ||
+                body[0].lhs.name !== optional || body[0].rhs.kind !== 'cell_literal' || !body[0].rhs.isEmpty) return
+        } else if (sc.statements.length !== 2) return
+        const [list, check] = sc.statements.slice(-2)
         if (value == null || required == null || optional == null ||
             list.kind !== 'assign' || list.lhs.kind !== 'var' || list.rhs.kind !== 'fieldnames' ||
             list.rhs.base.kind !== 'var' || list.rhs.base.name !== value ||
@@ -196,18 +205,29 @@ export class FieldKeyFacts {
         if (guard.kind !== 'branch' || guard.branchKind !== 'if' || guard.branches.length !== 1 || guard.hasElseOrOtherwise) return
         const { condExpr, body } = guard.branches[0]
         if (condExpr?.kind !== 'unary_not' || condExpr.operand.kind !== 'var' ||
-            condExpr.operand.name !== demand.inputParams[0] || body[0]?.kind !== 'expr' ||
-            !this.calls.isDirectAlwaysThrowExpr(demand, body[0].expr)) return
+            condExpr.operand.name !== demand.inputParams[0] || !this.calls.rejects(demand, body)) return
         return list.rhs
     }
 
-    private recordCheck (target: BoundScopeFieldIR, call: Extract<FieldExpr, { kind: 'call' }>): void {
+    private recordCheck (
+        scope: BoundScopeFieldIR, target: BoundScopeFieldIR, call: Extract<FieldExpr, { kind: 'call' }>,
+        locals: ReadonlyMap<string, FieldExpr>
+    ): void {
         const check = this.validators.get(target)
         if (check == null) return
-        const [value, required, optional] = call.args
-        const must = literalNames(required)
-        const may = optional?.kind === 'cell_literal' && optional.isEmpty ? [] : literalNames(optional)
-        if (must == null || may == null || value?.kind !== 'var' || call.args.length !== target.inputParams.length) {
+        // Resolve a named list at this call. Branch and indexed mutations
+        // invalidate the reaching definition in visitBlock.
+        const resolveList = (expr: FieldExpr | undefined): FieldExpr | undefined =>
+            expr?.kind === 'var' && isTrackableLocalVar(scope, expr.name) && !scope.hasCallerWorkspaceMutation
+                ? locals.get(expr.name)
+                : expr
+        const value = call.args[0]
+        const must = literalNames(resolveList(call.args[1]))
+        const optional = resolveList(call.args[2])
+        const omitted = target.statements.length === 3 && call.args.length === 2
+        const may = omitted || (optional?.kind === 'cell_literal' && optional.isEmpty) ? [] : literalNames(optional)
+        if (must == null || may == null || (value?.kind !== 'var' && value?.kind !== 'dotted_access') ||
+            (!omitted && call.args.length !== target.inputParams.length)) {
             this.validators.delete(target)
             return
         }
@@ -260,7 +280,9 @@ export class FieldKeyFacts {
             if (stmt.kind !== 'assign' || stmt.lhs.kind !== 'var' || stmt.rhs.kind !== 'call' ||
                 stmt.rhs.calleeName !== 'setdiff' || stmt.rhs.args.length !== 2 ||
                 !['setdiff', 'fieldnames'].every(builtin)) return
-            const [input, list] = stmt.rhs.args
+            const [operand, list] = stmt.rhs.args
+            const input = operand.kind === 'var' ? locals.get(operand.name) : operand
+            if (input == null) return
             const fields = input.kind === 'call' && input.calleeName === 'string' && input.args.length === 1 &&
                 builtin('string')
                 ? input.args[0]
@@ -347,7 +369,7 @@ export class FieldKeyFacts {
                 } else if (expr.kind === 'call') {
                     const target = this.calls.getBound(sc, expr.calleeName)
                     if (collect && typeof target === 'object') {
-                        this.recordCheck(target, expr)
+                        this.recordCheck(sc, target, expr, locals)
                         this.recordArguments(target, expr.args)
                         this.recordMembers(target, expr.args, locals)
                     }

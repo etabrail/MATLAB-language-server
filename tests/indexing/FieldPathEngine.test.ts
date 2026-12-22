@@ -1430,6 +1430,97 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         assert.ok(shape.unresolvedCandidates.some(c => c.kind === 'non_scalar_indexing'))
     })
 
+    it('binds named validator lists to a nested argument until a reaching write changes a list', async () => {
+        const src = [
+            'function s = example(extra)', "s = struct('a',struct('gain',1),'b',struct('tone',2));",
+            "must = {'gain'};", "may = {'loss'};", "check(s.a, must, may);", "check(s.b, {'tone'}, {});", 'end',
+            'function check(value, required, optional)', 'names = fieldnames(value);',
+            'demand(all(ismember(required,names)) && all(ismember(names,[required, optional])));', 'end',
+            'function demand(ok)', 'if ~ok', "error('missing');", 'end', 'end'
+        ].join('\n')
+        for (const sample of [src, src.replace('check(s.a', 'may{1} = extra;\ncheck(s.a'),
+            src.replace('check(s.a', 'if isempty(extra), must = extra; end\ncheck(s.a')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/example.m', sample)
+            const shape = await ws.queryShape(uri, Position.create(1, 0))
+            assert.strictEqual(shape.unresolvedCandidates.some(c => c.kind === 'fieldnames_introspection'), sample !== src)
+            if (sample === src) {
+                assert.deepStrictEqual(shape.coverageCauses, [])
+                assert.deepStrictEqual(Object.keys(shape.fields.a.children).sort(), ['gain', 'loss'])
+                assert.deepStrictEqual(Object.keys(shape.fields.b.children), ['tone'])
+                assert.deepStrictEqual(shape.fields.a.children.gain.existenceChecks.map(site => site.range.start.line), [4])
+                assert.deepStrictEqual(shape.fields.b.children.tone.existenceChecks.map(site => site.range.start.line), [5])
+            }
+        }
+    })
+
+    it('distinguishes full cell member updates from partial traversal', async () => {
+        const src = [
+            'function out = demo(specs)', 'for k = 1:numel(specs)', '    specs{k}.index = k;', 'end',
+            "out = struct('spec',specs{1});", 'end'
+        ].join('\n')
+        for (const sample of [src, src.replace('1:numel', '2:numel'), src.replace('specs{k}.index', 'specs{k}')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/demo.m', sample)
+            const result = await ws.queryShape(uri, findPos(sample, 'out', 0))
+            assert.strictEqual(result.unresolvedCandidates.some(c => c.expression.includes("struct('spec'")), sample !== src)
+        }
+    })
+
+    it('preserves vertical cell blocks returned by distinct helpers', async () => {
+        const src = [
+            'function out = demo()', 'items = [first(); second()];', 'out = items{2};', 'end',
+            'function c = first()', "c = {struct('a',1)};", 'end',
+            'function c = second()', "c = {struct('b',2);struct('c',3)};", 'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/demo.m', src)
+        const result = await ws.queryShape(uri, findPos(src, 'out', 0))
+        assert.deepStrictEqual(Object.keys(result.fields), ['b'])
+    })
+
+    it('accepts an omitted optional list only when the default is empty and the rejection throws', async () => {
+        const src = [
+            'function s = demo()', "s = struct('a',1);", "check(s, {'a'});", 'end',
+            'function check(value, required, optional)', 'if nargin < 3', 'optional = {};', 'end',
+            'names = fieldnames(value);', 'require(all(ismember(required,names)) && all(ismember(names,[required, optional])));', 'end',
+            'function require(ok, msg)', 'if ~ok', 'if nargin < 2', "msg = 'bad';", 'end', 'error(msg);', 'end', 'end'
+        ].join('\n')
+        for (const sample of [src, src.replace('optional = {};', "optional = {'a'};"), src.replace('error(msg)', 'disp(msg)')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/demo.m', sample)
+            const result = await ws.queryShape(uri, Position.create(1, 0))
+            assert.strictEqual(result.unresolvedCandidates.some(c => c.kind === 'fieldnames_introspection'), sample !== src)
+        }
+    })
+
+    it('keeps a checked alias on the validated path and leaves sibling paths open', async () => {
+        const src = [
+            'function out = demo(r)', 'check(r);', "out = struct('cfg',r.plan.cfg);", 'end',
+            'function check(r)', 'p = r.plan;', 'require(isstruct(p.cfg));', 'end',
+            'function require(ok)', "if ~ok, error('bad'); end", 'end'
+        ].join('\n')
+        for (const sample of [src, src.replace('p.cfg', 'p.other')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/demo.m', sample)
+            const result = await ws.queryShape(uri, Position.create(2, 0))
+            assert.strictEqual(result.unresolvedCandidates.some(c => c.expression.includes("struct('cfg'")), sample !== src)
+        }
+    })
+
+    it('does not link a new channel object to a same-named structure member', async () => {
+        const src = [
+            'function out = demo()', 'out.channel.offset = 1;', 'end',
+            'function runChannel(arg)', 'ctx.channel = comm.RicianChannel(arg);', 'release(ctx.channel);', 'end'
+        ].join('\n')
+        for (const sample of [src, src.replace('comm.RicianChannel', 'external')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/demo.m', sample)
+            const result = await ws.query(uri, findPos(sample, 'offset', 0))
+            assert.strictEqual(result.unresolvedCandidates.some(c => c.expression === 'ctx.channel'), sample !== src)
+        }
+    })
+
     it('excludes only the keys removed by setdiff before checking extra fields', async () => {
         const src = [
             'function cfg = make()',

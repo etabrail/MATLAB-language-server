@@ -286,6 +286,20 @@ export class FieldCallAnalysis {
         return resolved != null && resolved !== 'external'
     }
 
+    /** A validator may supply a default error message before throwing. */
+    rejects (sc: ScopeFieldIR, body: readonly FieldStmt[]): boolean {
+        let statement = body[0]
+        if (statement?.kind === 'branch' && statement.branchKind === 'if' &&
+            statement.branches.length === 1 && !statement.hasElseOrOtherwise) {
+            const { condExpr, body: init } = statement.branches[0]
+            if (condExpr?.kind !== 'composite' || !/^nargin\s*<\s*\d+$/.test(condExpr.rawText) ||
+                init.length !== 1 || init[0].kind !== 'assign' || init[0].lhs.kind !== 'var' ||
+                init[0].rhs.kind !== 'literal') return false
+            statement = body[1]
+        }
+        return statement?.kind === 'expr' && this.isDirectAlwaysThrowExpr(sc, statement.expr)
+    }
+
     isDirectAlwaysThrowExpr (sc: ScopeFieldIR, expr: FieldExpr): boolean {
         return this.isThrowExpr(sc, expr, false)
     }

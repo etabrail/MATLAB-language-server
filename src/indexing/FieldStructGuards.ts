@@ -28,10 +28,41 @@ export class FieldStructGuards {
         return result
     }
 
+    afterGuard (scope: Scope, stmt: FieldStmt): Fact[] {
+        if (scope.hasCallerWorkspaceMutation || this.calls.isBuiltinShadowedInWorkspace(scope, 'isstruct')) return []
+        const condition = this.throwsUnless(scope, stmt)
+        if (condition == null) return []
+        const tests = condition.kind === 'short_circuit' && condition.operator === '||' ? condition.operands : [condition]
+        const facts: Fact[] = []
+        for (const test of tests) {
+            if (test.kind !== 'unary_not' || test.operand.kind !== 'call' || test.operand.calleeName !== 'isstruct' ||
+                test.operand.args.length !== 1) continue
+            const ref = reference(test.operand.args[0])
+            if (ref != null) facts.push(ref)
+        }
+        return facts
+    }
+
+    /** A successful member write on every cell proves that the contents
+     * are non-cell. It does not establish the type of the member written. */
+    afterLoop (scope: Scope, stmt: Extract<FieldStmt, { kind: 'loop' }>): Fact[] {
+        if (stmt.loopKind !== 'for' || stmt.isParfor === true || stmt.body.length !== 1 ||
+            stmt.iterOrCondExpr?.kind !== 'composite' || scope.hasCallerWorkspaceMutation ||
+            this.calls.isBuiltinShadowedInWorkspace(scope, 'numel')) return []
+        const only = stmt.body[0]
+        if (only.kind !== 'assign' || only.lhs.kind !== 'indexed') return []
+        const target = only.lhs
+        if (target.indexKind !== 'brace' || target.indexExprs.length !== 1 || target.staticPrefix.length > 0 ||
+            target.trailingStatic.length === 0 || target.hasTrailingDynamic || target.indexExprs[0].kind !== 'var' ||
+            target.indexExprs[0].name !== stmt.loopVar || target.rootName === stmt.loopVar ||
+            stmt.iterOrCondExpr.rawText.replace(/\s/g, '') !== '1:numel(' + target.rootName + ')') return []
+        return [{ name: target.rootName, path: ['{}'] }]
+    }
+
     private throwsUnless (scope: Scope, stmt: FieldStmt): FieldExpr | undefined {
         if (stmt.kind !== 'branch' || stmt.branchKind !== 'if' || stmt.branches.length !== 1 || stmt.hasElseOrOtherwise) return
         const { body, condExpr } = stmt.branches[0]
-        if (body[0]?.kind !== 'expr' || !this.calls.isDirectAlwaysThrowExpr(scope, body[0].expr)) return
+        if (!this.calls.rejects(scope, body)) return
         return condExpr
     }
 
@@ -43,6 +74,7 @@ export class FieldStructGuards {
         const written = new Set<string>()
         collectWrittenVarsInStmts(fn.statements, written)
         const facts: Fact[] = []
+        const aliases = new Map<string, Fact>()
         const arg = (name: string): FieldExpr | undefined =>
             !written.has(name) && isTrackableLocalVar(fn, name) ? call.args[fn.inputParams.indexOf(name)] : undefined
         const builtin = (name: string): boolean =>
@@ -50,10 +82,18 @@ export class FieldStructGuards {
         const requireStruct = (e: FieldExpr): void => {
             if (e.kind !== 'call' || e.calleeName !== 'isstruct' || e.args.length !== 1 || !builtin('isstruct')) return
             const ref = reference(e.args[0])
-            if (ref != null) facts.push(ref)
+            if (ref != null) {
+                const root = aliases.get(ref.name)
+                facts.push(root == null ? ref : { name: root.name, path: [...root.path, ...ref.path] })
+            }
         }
         for (const stmt of fn.statements) {
-            if (stmt.kind === 'expr' && stmt.expr.kind === 'call') {
+            if (stmt.kind === 'assign' && stmt.lhs.kind === 'var' && !fn.inputParams.includes(stmt.lhs.name) &&
+                isTrackableLocalVar(fn, stmt.lhs.name)) {
+                const ref = reference(stmt.rhs)
+                if (ref == null || arg(ref.name) == null) break
+                aliases.set(stmt.lhs.name, ref)
+            } else if (stmt.kind === 'expr' && stmt.expr.kind === 'call') {
                 const inner = stmt.expr
                 const target = this.calls.getBound(fn, inner.calleeName)
                 if (typeof target !== 'object') continue
