@@ -1,5 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
+import { FieldSelectorDomains } from './FieldSelectorDomains'
 import { FieldCallAnalysis } from './FieldCallAnalysis'
 import { CacheTupleFacts } from './CacheTuple'
 import { someFieldExprChild, someFieldStmtChild } from './FieldControlFlow'
@@ -20,6 +21,7 @@ function literalNames (expr: FieldExpr | undefined): Names | undefined {
 /** Literal field names visible at an expression. A variable-length argument
  * has a finite domain only when every caller supplying that slot is known. */
 export class FieldKeyFacts {
+    readonly domains: FieldSelectorDomains
     readonly tuples = new CacheTupleFacts()
     readonly membershipKeys = new WeakMap<FieldExpr, Names>()
     private readonly validators = new Map<BoundScopeFieldIR, { list: FieldExpr, calls: Map<FieldExpr, Names> }>()
@@ -33,6 +35,7 @@ export class FieldKeyFacts {
     private readonly rootKeys = new Map<string, Map<string, Names>>()
 
     constructor (private readonly calls: FieldCallAnalysis, files: ReadonlyMap<string, FileFieldPathIR>) {
+        this.domains = new FieldSelectorDomains(calls)
         for (const sc of calls.boundScopes.values()) {
             const list = this.membershipCheck(sc)
             if (list != null) this.validators.set(sc, { list, calls: new Map() })
@@ -50,7 +53,7 @@ export class FieldKeyFacts {
             for (const [call, keys] of check.calls) this.membershipKeys.set(call, keys)
         }
         for (const sc of calls.boundScopes.values()) {
-            if (this.rest.has(sc.scopeKey)) this.visitScope(sc, false)
+            this.visitScope(sc, false)
             for (const name of sc.persistentVars) {
                 const keys = this.persistentFields(sc, name)
                 if (keys != null) {
@@ -255,16 +258,48 @@ export class FieldKeyFacts {
         // Do not treat arbitrary fieldnames calls as validation.
         const checkAllowed = (stmt: FieldStmt, next: FieldStmt | undefined, locals: Map<string, FieldExpr>): void => {
             if (stmt.kind !== 'assign' || stmt.lhs.kind !== 'var' || stmt.rhs.kind !== 'call' ||
-                stmt.rhs.calleeName !== 'setdiff' || stmt.rhs.args.length !== 2 || next?.kind !== 'branch' ||
-                next.branchKind !== 'if' || next.branches.length !== 1 || next.hasElseOrOtherwise) return
-            const [fields, list] = stmt.rhs.args
-            const { condExpr, body } = next.branches[0]
-            if (fields.kind !== 'fieldnames' || condExpr?.kind !== 'unary_not' || condExpr.operand.kind !== 'call' ||
-                condExpr.operand.calleeName !== 'isempty' || condExpr.operand.args.length !== 1 ||
-                condExpr.operand.args[0].kind !== 'var' || condExpr.operand.args[0].name !== stmt.lhs.name ||
-                !['setdiff', 'fieldnames', 'isempty'].every(builtin)) return
-            const keys = literalNames(list.kind === 'var' ? locals.get(list.name) : list)
+                stmt.rhs.calleeName !== 'setdiff' || stmt.rhs.args.length !== 2 ||
+                !['setdiff', 'fieldnames'].every(builtin)) return
+            const [input, list] = stmt.rhs.args
+            const fields = input.kind === 'call' && input.calleeName === 'string' && input.args.length === 1 &&
+                builtin('string')
+                ? input.args[0]
+                : input
+            if (fields.kind !== 'fieldnames') return
+            const supplied = list.kind === 'var' ? locals.get(list.name) : list
+            const keys = literalNames(supplied) ?? (supplied?.kind === 'call' ? this.domains.names(sc, supplied) : undefined)
             if (keys == null) return
+            if (next?.kind === 'loop' && next.loopKind === 'for' && next.body.length === 1 &&
+                next.body[0].kind === 'expr' && next.body[0].expr.kind === 'call' && fields.base.kind === 'var') {
+                // A local validator called only on entries in the difference
+                // cannot select a key that setdiff has removed.
+                const call = next.body[0].expr
+                const [record, key] = call.args
+                if (call.args.length !== 2 || record.kind !== 'var' || record.name !== fields.base.name ||
+                    key.kind !== 'indexed_access' || key.indexKind !== 'brace' || key.base.kind !== 'var' ||
+                    key.base.name !== stmt.lhs.name || key.trailingSegments.length > 0 ||
+                    key.indexExprs.length !== 1 || key.indexExprs[0].kind !== 'var' ||
+                    key.indexExprs[0].name !== next.loopVar || sc.hasCallerWorkspaceMutation) return
+                const fn = this.calls.getBound(sc, call.calleeName)
+                if (typeof fn !== 'object' || fn.isPrimaryFunction || fn.isClassMethod || fn.inputParams.length !== 2 ||
+                    fn.hasCallerWorkspaceMutation || fn.statements.length !== 1 || !this.domains.onlyCall(fn, call)) return
+                const guard = fn.statements[0]
+                const test = guard.kind === 'branch' && guard.branchKind === 'if' ? guard.branches[0]?.condExpr : undefined
+                const read = test?.kind === 'unary_not' && test.operand.kind === 'call' &&
+                    test.operand.calleeName === 'isempty'
+                    ? test.operand.args[0]
+                    : undefined
+                if (read?.kind !== 'dynamic_field' || read.base.kind !== 'var' || read.base.name !== fn.inputParams[0] ||
+                    read.keyExpr.kind !== 'var' || read.keyExpr.name !== fn.inputParams[1]) return
+                this.excluded.set(fields, keys)
+                this.excluded.set(read, keys)
+                return
+            }
+            if (!builtin('isempty') || next?.kind !== 'branch' || next.branchKind !== 'if' || next.branches.length !== 1 || next.hasElseOrOtherwise) return
+            const { condExpr, body } = next.branches[0]
+            if (condExpr?.kind !== 'unary_not' || condExpr.operand.kind !== 'call' ||
+                condExpr.operand.calleeName !== 'isempty' || condExpr.operand.args.length !== 1 ||
+                condExpr.operand.args[0].kind !== 'var' || condExpr.operand.args[0].name !== stmt.lhs.name) return
             const first = body[0]
             if (first?.kind === 'expr' && this.calls.isDirectAlwaysThrowExpr(sc, first.expr)) {
                 this.checkedFields.set(fields, keys)
@@ -291,7 +326,10 @@ export class FieldKeyFacts {
         const visitBlock = (stmts: readonly FieldStmt[], locals: Map<string, FieldExpr>, counter?: string, columns?: Names): boolean => {
             const visit = (expr: FieldExpr): boolean => {
                 someFieldExprChild(expr, visit)
-                if (collect) this.tuples.record(expr, locals, builtin)
+                if (collect) {
+                    this.domains.observe(sc, expr, locals)
+                    this.tuples.record(expr, locals, builtin)
+                }
                 let names: Names | undefined
                 if (expr.kind === 'literal' && expr.scalarType === 'string' && expr.stringValue != null &&
                     isValidMatlabFieldName(expr.stringValue)) {
@@ -332,12 +370,20 @@ export class FieldKeyFacts {
                 return false
             }
             for (const [index, stmt] of stmts.entries()) {
-                checkAllowed(stmt, stmts[index + 1], locals)
+                if (!collect) checkAllowed(stmt, stmts[index + 1], locals)
                 const modified = new Set<string>()
                 collectWrittenVarsInStmts([stmt], modified)
-                if (stmt.kind === 'loop' || stmt.kind === 'try_catch') {
-                    for (const key of modified) locals.delete(key)
+                const invalidate = (): void => {
+                    for (const name of locals.keys()) {
+                        const dot = name.indexOf('.')
+                        const root = dot < 0 ? name : name.slice(0, dot)
+                        if (!modified.has(root)) continue
+                        if (dot > 0 && stmt.kind === 'assign' && stmt.lhs.kind === 'dotted' &&
+                            stmt.lhs.rootName === root && name !== root + '.' + stmt.lhs.path[0]) continue
+                        locals.delete(name)
+                    }
                 }
+                if (stmt.kind === 'loop' || stmt.kind === 'try_catch') invalidate()
                 if (stmt.kind === 'bare_load' || stmt.kind === 'clear') locals.clear()
                 someFieldStmtChild(stmt, {
                     onExpr: visit,
@@ -350,7 +396,10 @@ export class FieldKeyFacts {
                         const names = loopVar != null && !bodyWrites.has(loopVar) && input?.kind === 'cell_literal' && input.dimensions?.rows === 1
                             ? literalNames(input)
                             : undefined
-                        return visitBlock(nested, new Map(locals), loopVar, names)
+                        const inner = new Map(locals)
+                        if (loopVar != null && input?.kind === 'dotted_access' &&
+                            !bodyWrites.has(loopVar)) inner.set(loopVar, input)
+                        return visitBlock(nested, inner, loopVar, names)
                     },
                     includeStructMergeFallback: false
                 })
@@ -363,7 +412,9 @@ export class FieldKeyFacts {
                         modified.delete(rootName)
                     }
                 }
-                for (const key of modified) locals.delete(key)
+                invalidate()
+                if (stmt.kind === 'assign' && stmt.lhs.kind === 'dotted' && stmt.lhs.path.length === 1 &&
+                    isTrackableLocalVar(sc, stmt.lhs.rootName)) locals.set(stmt.lhs.rootName + '.' + stmt.lhs.path[0], stmt.rhs)
                 if (stmt.kind === 'assign' && stmt.lhs.kind === 'var' && isTrackableLocalVar(sc, stmt.lhs.name)) {
                     locals.set(stmt.lhs.name, stmt.rhs)
                 }

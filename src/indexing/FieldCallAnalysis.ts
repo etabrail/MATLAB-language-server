@@ -1,5 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
+import { MatlabFunctionScopeInfo } from './FileInfoIndex'
 import PathResolver from '../providers/navigation/PathResolver'
 import { FieldCallSelection } from './FieldCallSelection'
 import {
@@ -258,6 +259,20 @@ export class FieldCallAnalysis {
 
     getBound (callerScope: ScopeFieldIR, calleeName: string): BoundFieldCallTarget | undefined {
         return this.lookupResolvedTarget(callerScope, calleeName, this.boundScopesByKey)
+    }
+
+    /** MATLAB permits a static method call through an instance. Only a private
+     * method on the unchanged, known self receiver has a fixed target here. */
+    privateStaticCall (sc: BoundScopeFieldIR, name: string): BoundScopeFieldIR | undefined {
+        const self = sc.inputParams[0]
+        if (self == null || !isTrackableLocalVar(sc, self) || sc.hasCallerWorkspaceMutation) return
+        const writes = new Set<string>()
+        collectWrittenVarsInStmts(sc.statements, writes)
+        if (writes.has(self)) return
+        for (const fn of this.fileIRs.get(sc.fileKey)?.scopes ?? []) {
+            if (fn.shortName === name && fn.isClassMethod && fn.isStaticMethod && fn.scope instanceof MatlabFunctionScopeInfo &&
+                !fn.scope.functionInfo.isPublic) return this.boundScopesByKey.get(fn.scopeKey)
+        }
     }
 
     isBuiltinShadowedInWorkspace (sc: ScopeFieldIR, builtinName: string): boolean {

@@ -970,7 +970,7 @@ function findTopLevelAssignmentEquals (text: string, start: number, end: number)
     return -1
 }
 
-function parseStringArrayOrCellstrLiterals (expr: FieldExpr): KeyLiteralItem[] | null {
+export function parseStringArrayOrCellstrLiterals (expr: FieldExpr): KeyLiteralItem[] | null {
     if (expr.kind === 'literal' && expr.scalarType === 'string' && expr.stringValue != null) {
         return [{ key: expr.stringValue, range: expr.innerRange ?? expr.range }]
     }
@@ -3935,7 +3935,24 @@ function collapseCanonicalStructMerges (
     let i = 0
     while (i < stmts.length) {
         const s0 = stmts[i]
-        const s1 = i + 1 < stmts.length ? stmts[i + 1] : null
+        const next = stmts[i + 1]
+        // Filtering keys before the loop is equivalent to testing each key
+        // in the loop when the only effect is the same-name copy.
+        const selection = next?.kind === 'assign' && next.lhs.kind === 'var' && next.rhs.kind === 'indexed_access' &&
+            next.rhs.indexKind === 'paren' && next.rhs.base.kind === 'var' && next.rhs.trailingSegments.length === 0 &&
+            next.rhs.indexExprs.length === 1
+            ? next.rhs.indexExprs[0]
+            : undefined
+        const test = selection?.kind === 'unary_not' ? selection.operand : undefined
+        const filter = test?.kind === 'isfield' && test.base.kind === 'var' && test.dynamicKey?.kind === 'var' &&
+            next?.kind === 'assign' && next.lhs.kind === 'var' && next.rhs.kind === 'indexed_access' &&
+            next.rhs.base.kind === 'var' && s0.kind === 'assign' && s0.lhs.kind === 'var' &&
+            next.rhs.base.name === s0.lhs.name && test.dynamicKey.name === s0.lhs.name &&
+            !ctx.shadowedBuiltins.has('isfield')
+            ? { keys: next.lhs.name, dst: test.base.name, stmt: next }
+            : undefined
+        const last = i + (filter != null ? 2 : 1)
+        const s1 = stmts[last]
 
         if (
             s1 != null &&
@@ -3952,7 +3969,8 @@ function collapseCanonicalStructMerges (
             s1.iterOrCondExpr != null &&
             s1.body.length === 1
         ) {
-            const fn = s0.lhs.name
+            const sourceNames = s0.lhs.name
+            const fn = filter?.keys ?? sourceNames
             const idx = s1.loopVar
             const srcExpr = s0.rhs.base
             const srcRoot = srcExpr.kind === 'var' ? srcExpr.name : srcExpr.rootName
@@ -3968,10 +3986,10 @@ function collapseCanonicalStructMerges (
 
                 const bodyStmt = s1.body[0]
                 const directDst = matchStructMergeCopyAssign(bodyStmt, srcExpr, fn, idx)
-                if (directDst != null) {
+                if (directDst != null && (filter == null || directDst === filter.dst)) {
                     matchedDst = directDst
-                    matchedMode = 'overwrite'
-                } else if (
+                    matchedMode = filter == null ? 'overwrite' : 'fill_missing'
+                } else if (filter == null &&
                     !ctx.shadowedBuiltins.has('isfield') &&
                     bodyStmt.kind === 'branch' &&
                     bodyStmt.branchKind === 'if' &&
@@ -3995,7 +4013,9 @@ function collapseCanonicalStructMerges (
                 if (
                     matchedDst != null &&
                     matchedMode != null &&
-                    new Set([fn, idx, matchedDst, srcRoot]).size === 4 &&
+                    new Set([fn, idx, matchedDst, srcRoot, sourceNames]).size === (filter == null ? 4 : 5) &&
+                    !ctx.persistentVars.has(sourceNames) && !ctx.globalVars.has(sourceNames) &&
+                    !ctx.outputParams.has(sourceNames) && !ctx.nestedMutatedVars.has(sourceNames) &&
                     !ctx.persistentVars.has(fn) &&
                     !ctx.globalVars.has(fn) &&
                     !ctx.outputParams.has(fn) &&
@@ -4007,8 +4027,9 @@ function collapseCanonicalStructMerges (
                     !ctx.persistentVars.has(matchedDst) &&
                     !ctx.nestedMutatedVars.has(matchedDst)
                 ) {
-                    const afterPair = suffixMentionIndex.following(i + 1, followingMentions)
+                    const afterPair = suffixMentionIndex.following(last, followingMentions)
                     const usedLaterOrEarlier =
+                        afterPair.has(sourceNames) || (isLoopBody && prefixMentions.has(sourceNames)) ||
                         afterPair.has(fn) ||
                         afterPair.has(idx) ||
                         (isLoopBody && (prefixMentions.has(fn) || prefixMentions.has(idx)))
@@ -4024,7 +4045,7 @@ function collapseCanonicalStructMerges (
                             srcExpr,
                             mode: matchedMode,
                             requiredBuiltins,
-                            fallbackStmts: [s0, s1],
+                            fallbackStmts: filter == null ? [s0, s1] : [s0, filter.stmt, s1],
                             range: { start: s0.range.start, end: s1.range.end },
                             rawText: `struct_merge(${matchedDst}, ${srcRaw}, '${matchedMode}')`
                         }
@@ -4032,7 +4053,7 @@ function collapseCanonicalStructMerges (
                         if (isLoopBody) {
                             collectVarMentionsInStmt(mergeStmt, prefixMentions)
                         }
-                        i += 2
+                        i = last + 1
                         continue
                     }
                 }

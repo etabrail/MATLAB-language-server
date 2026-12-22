@@ -1,0 +1,189 @@
+// Copyright 2026 The MathWorks, Inc.
+
+import { FieldCallAnalysis } from './FieldCallAnalysis'
+import {
+    BoundScopeFieldIR, collectWrittenVarsInStmts, FieldExpr, isTrackableLocalVar,
+    isValidMatlabFieldName, KeyLiteralItem, parseStringArrayOrCellstrLiterals
+} from './FieldPathExtractor'
+
+type Call = Extract<FieldExpr, { kind: 'call' }>
+type Names = readonly string[]
+interface Fallback { name: string, slot: number, cell?: boolean }
+interface Value { scope: BoundScopeFieldIR, expr: FieldExpr }
+
+/** Follow a selector only through reaching definitions and resolved calls.
+ * A missing argument or an open branch leaves the selector unresolved. */
+export class FieldSelectorDomains {
+    private readonly inputs = new Map<BoundScopeFieldIR, Array<{ scope: BoundScopeFieldIR, call: Call }>>()
+    private readonly definitions = new WeakMap<FieldExpr, FieldExpr>()
+    private readonly records = new WeakMap<FieldExpr, Map<string, FieldExpr>>()
+    private readonly writes = new WeakMap<BoundScopeFieldIR, Set<string>>()
+    private readonly cache = new WeakMap<FieldExpr, Names | null>()
+
+    constructor (private readonly calls: FieldCallAnalysis) {}
+
+    observe (scope: BoundScopeFieldIR, expr: FieldExpr, locals: ReadonlyMap<string, FieldExpr>): void {
+        if (expr.kind === 'call') {
+            const target = this.calls.getBound(scope, expr.calleeName)
+            if (typeof target !== 'object') return
+            const edges = this.inputs.get(target) ?? []
+            edges.push({ scope, call: expr })
+            this.inputs.set(target, edges)
+        } else if (expr.kind === 'var' || expr.kind === 'dotted_access') {
+            const key = expr.kind === 'var' ? expr.name : expr.rootName
+            const binding = locals.get(key)
+            if (binding != null) this.definitions.set(expr, binding)
+            if (expr.kind === 'var') {
+                const prefix = key + '.'
+                for (const [name, value] of locals) {
+                    if (!name.startsWith(prefix)) continue
+                    const record = this.records.get(expr) ?? new Map<string, FieldExpr>()
+                    record.set(name.slice(prefix.length), value)
+                    this.records.set(expr, record)
+                }
+            }
+        }
+    }
+
+    /** Resolve the single key in a fallback record at this call, before
+     * joining returns from helpers called with different fallback fields. */
+    private readonly fallbackSelectors = new Map<BoundScopeFieldIR, Fallback | null>()
+
+    fallback (fn: BoundScopeFieldIR): Fallback | undefined {
+        if (!this.fallbackSelectors.has(fn)) this.fallbackSelectors.set(fn, this.detectFallback(fn) ?? null)
+        return this.fallbackSelectors.get(fn) ?? undefined
+    }
+
+    private detectFallback (fn: BoundScopeFieldIR): Fallback | undefined {
+        if (fn.hasVarargin) return
+        const [list, select, ...tail] = fn.statements
+        if (fn.hasCallerWorkspaceMutation || list?.kind !== 'assign' || list.lhs.kind !== 'var') return
+        if (list.rhs.kind === 'indexed_access' && list.rhs.indexKind === 'brace' && list.rhs.base.kind === 'var' &&
+            list.rhs.indexExprs.length === 1 && list.rhs.indexExprs[0].kind === 'literal' &&
+            list.rhs.indexExprs[0].numericValue === 1 && list.rhs.trailingSegments.length === 0) {
+            const name = list.lhs.name
+            const slot = fn.inputParams.indexOf(list.rhs.base.name)
+            const changed = new Set<string>()
+            collectWrittenVarsInStmts(fn.statements.slice(1), changed)
+            if (slot >= 0 && !fn.inputParams.includes(name) && !fn.outputParams.includes(name) &&
+                !changed.has(name) && isTrackableLocalVar(fn, name)) return { name, slot, cell: true }
+        }
+        if (list.rhs.kind !== 'fieldnames' || list.rhs.base.kind !== 'var' ||
+            this.calls.isBuiltinShadowedInWorkspace(fn, 'fieldnames') ||
+            select?.kind !== 'assign' || select.lhs.kind !== 'var' || select.lhs.name !== list.lhs.name ||
+            select.rhs.kind !== 'indexed_access' || select.rhs.indexKind !== 'brace' || select.rhs.base.kind !== 'var' ||
+            select.rhs.base.name !== list.lhs.name || select.rhs.indexExprs.length !== 1 ||
+            select.rhs.indexExprs[0].kind !== 'literal' || select.rhs.indexExprs[0].numericValue !== 1 ||
+            select.rhs.trailingSegments.length > 0) return
+        const name = list.lhs.name
+        const slot = fn.inputParams.indexOf(list.rhs.base.name)
+        const changed = new Set<string>()
+        collectWrittenVarsInStmts(tail, changed)
+        if (slot >= 0 && !fn.inputParams.includes(name) && !fn.outputParams.includes(name) &&
+            !changed.has(name) && isTrackableLocalVar(fn, name)) return { name, slot }
+    }
+
+    fallbackKey (fn: BoundScopeFieldIR, call: Call): [string, KeyLiteralItem] | undefined {
+        const key = this.fallback(fn)
+        if (key == null || expanded(call, key.slot)) return
+        const arg = call.args[key.slot]
+        if (key.cell === true) {
+            const first = arg?.kind === 'cell_literal' && arg.dimensions?.rows === 1 ? arg.elements[0] : undefined
+            if (first?.kind !== 'literal' || first.stringValue == null || !isValidMatlabFieldName(first.stringValue)) return
+            return [key.name, { key: first.stringValue, range: first.innerRange ?? first.range }]
+        }
+        if (arg?.kind !== 'struct_literal' || arg.operands.length !== 1 || arg.operands[0].knownKey == null) return
+        return [key.name, arg.operands[0].knownKey]
+    }
+
+    onlyCall (scope: BoundScopeFieldIR, call: Call): boolean {
+        const inputs = this.inputs.get(scope)
+        return inputs?.length === 1 && inputs[0].call === call
+    }
+
+    names (scope: BoundScopeFieldIR, expr: FieldExpr): Names | undefined {
+        if (expr.kind === 'var') {
+            const slot = scope.inputParams.indexOf(expr.name)
+            // Literal key calls are instantiated separately, with their own range.
+            if (scope.keyParamIndices.includes(slot) && this.inputs.get(scope)?.some(
+                edge => edge.call.args[slot]?.kind === 'literal') === true) return
+        }
+        if (!this.cache.has(expr)) this.cache.set(expr, this.resolve({ scope, expr }, '', new Set()) ?? null)
+        return this.cache.get(expr) ?? undefined
+    }
+
+    private resolve ({ scope, expr }: Value, member: string, active: Set<FieldExpr>): Names | undefined {
+        if (active.has(expr) || active.size >= 24 || scope.hasCallerWorkspaceMutation) return
+        const path = new Set(active).add(expr)
+        const follow = (e: FieldExpr, field = '', sc = scope): Names | undefined =>
+            this.resolve({ scope: sc, expr: e }, field, path)
+        if (member === '') {
+            const keys = parseStringArrayOrCellstrLiterals(expr)
+            if (keys != null && keys.length > 0 && keys.every(k => isValidMatlabFieldName(k.key))) return keys.map(k => k.key)
+            if (expr.kind === 'indexed_access' && expr.indexKind === 'brace' && expr.trailingSegments.length === 0 &&
+                expr.indexExprs.length === 1 && ['literal', 'var'].includes(expr.indexExprs[0].kind)) {
+                return follow(expr.base)
+            }
+            if (expr.kind === 'fieldnames' && !this.calls.isBuiltinShadowedInWorkspace(scope, 'fieldnames')) {
+                return follow(expr.base, '*')
+            }
+        }
+        if (expr.kind === 'struct_literal' && member !== '' && expr.operands.every(op => op.knownKey != null)) {
+            if (member === '*') return expr.operands.map(op => op.knownKey?.key ?? '')
+            const op = expr.operands.find(op => op.knownKey?.key === member)
+            if (op?.valueWrapper === 'direct' && op.valueExpr != null) return follow(op.valueExpr)
+            return
+        }
+        if (expr.kind === 'call') {
+            const fn = this.calls.getBound(scope, expr.calleeName)
+            if (fn === 'external' && (expr.calleeName === 'char' || expr.calleeName === 'string') &&
+                expr.args.length === 1 && !this.calls.isBuiltinShadowedInWorkspace(scope, expr.calleeName)) return follow(expr.args[0], member)
+            if (typeof fn !== 'object' || fn.hasCallerWorkspaceMutation || fn.statements.length === 0) return
+            if (member === '' && fn.statements.length === 1) {
+                const only = fn.statements[0]
+                if (only.kind === 'assign' && only.lhs.kind === 'var' && only.lhs.name === fn.outputParams[0] &&
+                    (only.rhs.kind === 'cell_literal' || only.rhs.kind === 'composite')) return follow(only.rhs, '', fn)
+            }
+            if (member !== '' && fn.statements.every(s => s.kind === 'assign' && s.lhs.kind === 'dotted' &&
+                s.lhs.rootName === fn.outputParams[0] && s.lhs.path.length === 1 && s.rhs.kind === 'var' &&
+                s.rhs.name !== fn.outputParams[0])) {
+                const stmt = fn.statements.slice().reverse().find(s => s.kind === 'assign' && s.lhs.kind === 'dotted' && s.lhs.path[0] === member)
+                if (stmt?.kind !== 'assign' || stmt.rhs.kind !== 'var') return
+                const slot = fn.inputParams.indexOf(stmt.rhs.name)
+                if (slot >= 0 && expr.args[slot] != null && !expanded(expr, slot)) return follow(expr.args[slot])
+            }
+            return
+        }
+        if (expr.kind === 'dotted_access' && member === '' && expr.path.length === 1) member = expr.path[0]
+        else if (expr.kind !== 'var') return
+        const key = expr.kind === 'var' ? expr.name : expr.rootName
+        if (!isTrackableLocalVar(scope, key)) return
+        const assigned = this.records.get(expr)?.get(member)
+        if (assigned != null) return follow(assigned)
+        const binding = this.definitions.get(expr)
+        if (binding != null) return follow(binding, member)
+        const slot = scope.inputParams.indexOf(key)
+        const edges = this.inputs.get(scope)
+        if (slot < 0 || edges == null || scope.isScriptGlobal || scope.isPrimaryFunction || (scope.isClassMethod && member === '') || key === 'varargin') return
+        if (!this.writes.has(scope)) {
+            const changed = new Set<string>()
+            collectWrittenVarsInStmts(scope.statements, changed)
+            this.writes.set(scope, changed)
+        }
+        if (this.writes.get(scope)?.has(key) === true) return
+        const values = new Set<string>()
+        for (const edge of edges) {
+            const arg = edge.call.args[slot]
+            if (arg == null || expanded(edge.call, slot)) return
+            const names = follow(arg, member, edge.scope)
+            if (names == null || names.length === 0) return
+            for (const k of names) values.add(k)
+        }
+        return [...values]
+    }
+}
+
+function expanded (call: Call, slot: number): boolean {
+    return call.args.slice(0, slot).some(e => e.kind === 'indexed_access' && e.indexKind === 'brace' &&
+        e.indexExprs.some(i => i.kind !== 'literal'))
+}

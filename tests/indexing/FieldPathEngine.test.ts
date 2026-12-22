@@ -1296,6 +1296,140 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         }
     })
 
+    it('transfers literal choices through an indexed list and a local key argument', async () => {
+        const src = [
+            'function s = demo()', "s = struct('rate',1,'phase',2,'unused',3);",
+            "keys = {'rate','phase'};", 'for k = 1:numel(keys)', 'check(s, keys{k});', 'end', 'end',
+            'function check(x, name)', 'if isfield(x, name)', '    y = x.(name);', 'end', 'end'
+        ].join('\n')
+        for (const sample of [src, src.replace("'phase'}", 'other()}')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/demo.m', sample)
+            const shape = await ws.queryShape(uri, Position.create(1, 0))
+            assert.strictEqual(shape.unresolvedCandidates.some(c => c.kind === 'dynamic_field_access'), sample !== src)
+            if (sample === src) {
+                assert.strictEqual(shape.fields.rate.readers.length, 1)
+                assert.strictEqual(shape.fields.phase.hasExistenceCheck, true)
+                assert.strictEqual(shape.fields.unused.readers.length, 0)
+            }
+        }
+    })
+
+    it('preserves fields through a row alias and keeps column iteration open', async () => {
+        const src = [
+            'function out = demo()', "s = struct('a',1,'b',2);", 'out = struct();',
+            'keys = ["a","b"];', 'for key = keys', '    out.(key) = s.(key);', 'end', 'end'
+        ].join('\n')
+        for (const sample of [src, src.replace('"a","b"', '"a";"b"')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/demo.m', sample)
+            const shape = await ws.queryShape(uri, findPos(sample, 'out', 0))
+            if (sample === src) assert.deepStrictEqual(Object.keys(shape.fields).sort(), ['a', 'b'])
+            else assert.ok(shape.coverageCauses.length > 0)
+        }
+    })
+
+    it('keeps the destination value in a filtered fieldnames merge', async () => {
+        const src = [
+            'function out = demo()', "out = struct('a',struct('original',1));",
+            "s = struct('a',struct('ignored',2),'b',struct('copied',3));",
+            'names = fieldnames(s);', 'extra = names(~isfield(out, names));',
+            'for k = 1:numel(extra)', 'out.(extra{k}) = s.(extra{k});', 'end', 'end'
+        ].join('\n')
+        for (const sample of [src, src.replace('~isfield(out', '~isfield(s')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/demo.m', sample)
+            const shape = await ws.queryShape(uri, findPos(sample, 'out', 0))
+            if (sample === src) {
+                assert.deepStrictEqual(Object.keys(shape.fields.a.children), ['original'])
+                assert.deepStrictEqual(Object.keys(shape.fields.b.children), ['copied'])
+            } else assert.ok(shape.coverageCauses.length > 0)
+        }
+    })
+
+    it('excludes setdiff keys in a local validator only for its sole call', async () => {
+        const src = [
+            'function cfg = demo()', "cfg = struct('rate',1,'other',2);", "allowed = {'rate'};",
+            'extra = setdiff(fieldnames(cfg), allowed);', 'for k = 1:numel(extra)',
+            '    reject(cfg, extra{k});', 'end', 'end', 'function reject(x, key)',
+            'if ~isempty(x.(key))', "    error('bad')", 'end', 'end'
+        ].join('\n')
+        for (const sample of [src, src.replace('allowed =', 'reject(cfg, inputKey());\nallowed =')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/demo.m', sample)
+            const rate = await ws.query(uri, findPos(sample, 'rate', 0))
+            assert.strictEqual(rate.unresolvedCandidates.some(c => c.expression === 'x.(key)'), sample !== src)
+            const other = await ws.query(uri, findPos(sample, 'other', 0))
+            assert.ok(other.unresolvedCandidates.some(c => c.expression === 'x.(key)'))
+        }
+    })
+
+    it('uses the selected validator arm for the constructor without discarding the source', async () => {
+        const src = [
+            'function out = demo(r)', 'validate(r, "record");', "out = struct('cfg',r.cfg);", 'z = out.cfg.data;', 'end',
+            'function validate(x, type)', 'switch string(type)', 'case "record"', '    requireStruct(x.cfg);',
+            'case "other"', '    requireStruct(x.other);', 'end', 'end',
+            'function requireStruct(v)', 'require(isstruct(v) && isscalar(v))', 'end',
+            'function require(ok)', 'if ~ok', "    error('bad');", 'end', 'end'
+        ].join('\n')
+        for (const sample of [src, src.replace('r, "record"', 'r, "other"'), src.replace("error('bad')", "disp('bad')")]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/demo.m', sample)
+            const shape = await ws.queryShape(uri, findPos(sample, 'out', 0))
+            assert.strictEqual(shape.unresolvedCandidates.some(c => c.kind === 'non_scalar_indexing' && c.expression.includes('struct(')), sample !== src)
+            assert.ok(shape.fields.cfg.readers.length > 0 || shape.fields.cfg.children.data != null)
+        }
+    })
+
+    it('isolates the value returned by each single-field fallback', async () => {
+        const src = [
+            'function s = demo()', "s = struct('a',struct('p',1),'b',struct('q',2));",
+            "left = pick(s,struct('a',[]));", "right = pick(s,struct('b',[]));",
+            'y = left.p + right.q;', 'end', 'function v = pick(s, fallback)',
+            'key = fieldnames(fallback);', 'key = key{1};',
+            'if isfield(s,key)', 'v = s.(key);', 'else', 'v = fallback.(key);', 'end', 'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/demo.m', src)
+        const shape = await ws.queryShape(uri, Position.create(1, 0))
+        assert.deepStrictEqual(Object.keys(shape.fields.a.children), ['p'])
+        assert.deepStrictEqual(Object.keys(shape.fields.b.children), ['q'])
+        assert.strictEqual(shape.fields.a.children.p.readers.length, 1)
+        assert.strictEqual(shape.fields.b.children.q.readers.length, 1)
+    })
+
+    it('keeps optional cell keys separate and rejects an open selector', async () => {
+        const src = [
+            'function s = demo(k)', "s = struct('child',struct('gain',1),'other',struct('bias',2));",
+            "a = pick(s,{'child',0});", "b = pick(s,{'other',0});", 'v = a.gain + b.bias;', 'end',
+            'function v = pick(x, option)', 'key = option{1};',
+            'if isfield(x,key)', 'v = x.(key);', 'else', 'v = option{2};', 'end', 'end'
+        ].join('\n')
+        for (const sample of [src, src.replace("{'child',0}", '{k,0}')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/demo.m', sample)
+            const shape = await ws.queryShape(uri, Position.create(1, 0))
+            if (sample === src) {
+                assert.deepStrictEqual(Object.keys(shape.fields.child.children), ['gain'])
+                assert.deepStrictEqual(Object.keys(shape.fields.other.children), ['bias'])
+            } else assert.ok(shape.unresolvedCandidates.some(c => c.kind === 'dynamic_field_access'))
+        }
+    })
+
+    it('keeps indexed member writes local to the named cell field', async () => {
+        const src = [
+            'function out = demo(k, v)', "out = struct('sibling',1);",
+            'out.items = cell(1,3);', 'out.items{k} = v;', 'n = out.sibling;', 'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/demo.m', src)
+        const usage = await ws.query(uri, findPos(src, 'sibling', 0))
+        assert.strictEqual(usage.readers.length, 1)
+        assert.strictEqual(usage.unresolvedCandidateCount, 0)
+        const shape = await ws.queryShape(uri, findPos(src, 'out', 0))
+        assert.ok(shape.unresolvedCandidates.some(c => c.kind === 'non_scalar_indexing'))
+    })
+
     it('excludes only the keys removed by setdiff before checking extra fields', async () => {
         const src = [
             'function cfg = make()',
