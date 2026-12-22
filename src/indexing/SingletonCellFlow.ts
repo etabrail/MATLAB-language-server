@@ -3,7 +3,7 @@
 import { FieldCallAnalysis } from './FieldCallAnalysis'
 import { someFieldExprChild, someFieldStmtChild } from './FieldControlFlow'
 import { BoundScopeFieldIR, collectLhsRootVar, collectWrittenVarsInStmts, FieldExpr, FieldStmt, FileFieldPathIR, isTrackableLocalVar } from './FieldPathExtractor'
-import { eachStatement, MemoizedValue } from './MemoizedValue'
+import { eachStatement, MemoizedValue, requestMember } from './MemoizedValue'
 import { exactSearch, PersistentCellFlow, Transfer } from './PersistentCellFlow'
 
 type Scope = BoundScopeFieldIR
@@ -46,7 +46,7 @@ interface Lookup {
     readonly guard: Extract<FieldStmt, { kind: 'branch' }>
 }
 
-function lookup (calls: FieldCallAnalysis, method: Scope): Lookup | undefined {
+function lookup (calls: FieldCallAnalysis, method: Scope, byNamespace = false): Lookup | undefined {
     const [owner, ns] = method.statements
     const [namespace, tuple] = method.inputParams
     if (!method.isStaticMethod || method.hasCallerWorkspaceMutation || namespace == null || tuple == null ||
@@ -70,7 +70,7 @@ function lookup (calls: FieldCallAnalysis, method: Scope): Lookup | undefined {
             if (j <= i || s.kind !== 'assign' || s.lhs.kind !== 'var' || s.rhs.kind !== 'call') continue
             const [list, query] = s.rhs.args
             if (list?.kind !== 'dotted_access' || list.rootName !== bucket || list.path.length !== 1 ||
-                query?.kind !== 'var' || query.name !== tuple || !exactSearch(calls, method, s.rhs.calleeName)) continue
+                query?.kind !== 'var' || query.name !== tuple || (!byNamespace && !exactSearch(calls, method, s.rhs.calleeName))) continue
             const index = s.lhs.name
             const guard = method.statements[j + 1]
             if (guard?.kind !== 'branch' || guard.branchKind !== 'if' || compact(guard.branches[0]?.condExpr) !== index + '>0') return
@@ -153,6 +153,92 @@ function paired (info: Lookup, memo: MemoizedValue, values: string, writing: boo
     return initialized && published && (!writing || (appended && appendKey))
 }
 
+/** For a single publisher per namespace the key comparison is immaterial.
+ * Check the slot contents independently of which slot the search selects.
+ * Do not use this proof for key-specific transfers. */
+function requestStorage (read: Lookup, put: Scope, values: string, calls: FieldCallAnalysis, memo: MemoizedValue): boolean {
+    const [owner, name] = put.statements
+    const [request] = put.inputParams
+    if (!put.isStaticMethod || put.hasCallerWorkspaceMutation || request == null || put.inputParams.length !== 1 ||
+        owner?.kind !== 'assign' || owner.lhs.kind !== 'var' || owner.rhs.kind !== 'call' ||
+        calls.getBound(put, owner.rhs.calleeName) !== read.factory || owner.rhs.args.length !== 0 ||
+        name?.kind !== 'assign' || name.lhs.kind !== 'var' || name.rhs.kind !== 'call' || name.rhs.calleeName !== 'char' ||
+        compact(name.rhs.args[0]) !== request + '.namespace') return false
+    const object = owner.lhs.name
+    const key = name.lhs.name
+    const { keys, store } = read
+    const load = put.statements.find((s): s is Assignment => s.kind === 'assign' &&
+        s.rhs.kind === 'dynamic_field' && s.rhs.base.kind === 'dotted_access' && s.rhs.base.rootName === object &&
+        s.rhs.base.path.join('.') === store && compact(s.rhs.keyExpr) === key)
+    if (load?.lhs.kind !== 'var') return false
+    const bucket = load.lhs.name
+    let valid = true
+    let initialized = false
+    let updated = false
+    let published = false
+    eachStatement(put.statements.slice(2), stmt => {
+        if (stmt.kind === 'multi_assign') valid = false
+        if (stmt.kind !== 'assign' || stmt === load) return
+        const { lhs, rhs } = stmt
+        const root = collectLhsRootVar(lhs)
+        if (root === request || root === key) valid = false
+        if (root === object) {
+            if (lhs.kind !== 'dynamic_field' || lhs.staticPrefix.join('.') !== store || compact(lhs.keyExpr) !== key ||
+                lhs.trailingStatic.length !== 0 || lhs.hasTrailingDynamicOrIndex === true) valid = false
+            else if (rhs.kind === 'call' && memo.emptyBucket(put, rhs, keys, values)) initialized = true
+            else if (rhs.kind !== 'var' || rhs.name !== bucket) valid = false
+            else if (updated && put.statements.includes(stmt)) published = true
+        } else if (root === bucket) {
+            if (lhs.kind === 'dotted' && ![keys, values].includes(lhs.path[0])) return
+            if (lhs.kind !== 'var' || rhs.kind !== 'call' || rhs.args.length !== 1 || !put.statements.includes(stmt) ||
+                put.statements.indexOf(stmt) <= put.statements.indexOf(load)) { valid = false; return }
+            const op = rhs.args[0]
+            const fn = calls.getBound(put, rhs.calleeName)
+            if (compact(requestMember(op, 'bucket')) !== bucket || compact(requestMember(op, 'value')) !== request + '.value' ||
+                compact(requestMember(op, 'keyTuple')) !== request + '.keyTuple' || typeof fn !== 'object' ||
+                fn.fileKey !== put.fileKey || !updatesPayload(fn, memo, keys, values)) valid = false
+            updated = true
+        }
+    })
+    eachStatement(read.method.statements, stmt => {
+        if (stmt.kind === 'multi_assign') valid = false
+        if (stmt.kind === 'assign' && collectLhsRootVar(stmt.lhs) === read.method.outputParams[1] &&
+            stmt !== read.guard.branches[0].body[0] && compact(stmt.rhs) !== '[]') valid = false
+    })
+    return initialized && updated && published && valid
+}
+
+function updatesPayload (fn: Scope, memo: MemoizedValue, keys: string, values: string): boolean {
+    const [request] = fn.inputParams
+    const [bucket] = fn.outputParams
+    const [init] = fn.statements
+    if (request == null || bucket == null || fn.hasCallerWorkspaceMutation ||
+        init?.kind !== 'assign' || init.lhs.kind !== 'var' || init.lhs.name !== bucket ||
+        compact(init.rhs) !== request + '.bucket') return false
+    let valid = true
+    let appended = false
+    eachStatement(fn.statements.slice(1), stmt => {
+        if (stmt.kind === 'multi_assign') valid = false
+        if (stmt.kind !== 'assign') return
+        const { lhs, rhs } = stmt
+        const root = collectLhsRootVar(lhs)
+        if (root === request) valid = false
+        if (root !== bucket) return
+        if (lhs.kind === 'var') {
+            if (rhs.kind !== 'call' || compact(rhs.args[0]) !== bucket || !memo.permutesTogether(fn, rhs, keys, values)) valid = false
+        } else if (lhs.kind === 'indexed') {
+            if (lhs.staticPrefix.length !== 0 && lhs.staticPrefix[0] !== values) return
+            if (lhs.staticPrefix.length !== 1 || lhs.hasTrailingDynamic || lhs.trailingStatic.length !== 0 ||
+                lhs.indexExprs.length !== 1) valid = false
+            else if (lhs.indexKind === 'paren') {
+                if (compact(rhs) !== '[]') valid = false
+            } else if (compact(rhs) !== request + '.value') valid = false
+            else if (compact(lhs.indexExprs[0]) === 'end+1') appended = true
+        } else if (lhs.kind !== 'dotted' || lhs.path[0] === values) valid = false
+    })
+    return valid && appended
+}
+
 /** A saved store may be replayed without adding new keys or payloads. Prove
  * both accessors against the same factory and every restore at its capture site. */
 function restoresOwnSnapshot (method: Scope, read: Lookup, calls: FieldCallAnalysis): boolean {
@@ -169,6 +255,49 @@ function restoresOwnSnapshot (method: Scope, read: Lookup, calls: FieldCallAnaly
     if (write?.lhs.kind !== 'dotted' || write.rhs.kind !== 'var' ||
         method.inputParams.length !== 1 || write.rhs.name !== method.inputParams[0]) return false
 
+    // A file-local cleanup helper may receive a saved state record on
+    // both normal and exceptional exits. Check every call to that helper.
+    function savedMember (helper: Scope, arg: FieldExpr): boolean {
+        if (helper.isPrimaryFunction || helper.isClassMethod || helper.hasCallerWorkspaceMutation ||
+            arg.kind !== 'dotted_access' || arg.path.length !== 1 || helper.inputParams[0] !== arg.rootName ||
+            !unchanged(helper, arg.rootName, helper.statements)) return false
+        let seen = false
+        for (const parent of calls.boundScopes.values()) {
+            if (parent.fileKey !== helper.fileKey) continue
+            let valid = true
+            eachStatement(parent.statements, stmt => {
+                const inspect = (expr: FieldExpr): boolean => {
+                    if (expr.kind !== 'call' || calls.getBound(parent, expr.calleeName) !== helper) return someFieldExprChild(expr, inspect)
+                    seen = true
+                    const state = expr.args[0]
+                    if (state?.kind !== 'var' || stmt.kind !== 'expr' || stmt.expr !== expr) return true
+                    const save = parent.statements.find(s => s.kind === 'assign' && s.lhs.kind === 'var' && s.lhs.name === state.name)
+                    if (save?.kind !== 'assign' || save.rhs.kind !== 'call' || save.rhs.args.length !== 0 ||
+                        save.range.start.line >= stmt.range.start.line ||
+                        !unchanged(parent, state.name, parent.statements.filter(s => s !== save))) return true
+                    const init = calls.getBound(parent, save.rhs.calleeName)
+                    if (typeof init !== 'object' || init.fileKey !== parent.fileKey || init.outputParams[0] == null) return true
+                    const capture = init.statements.find(s => s.kind === 'assign' && s.lhs.kind === 'dotted' &&
+                        s.lhs.rootName === init.outputParams[0] && s.lhs.path.join('.') === arg.path[0])
+                    if (capture?.kind !== 'assign' || capture.rhs.kind !== 'call' || capture.rhs.args.length !== 0 ||
+                        !unchanged(init, init.outputParams[0], init.statements.slice(init.statements.indexOf(capture) + 1))) return true
+                    const getter = calls.getBound(init, capture.rhs.calleeName)
+                    if (typeof getter !== 'object' || getter.fileKey !== method.fileKey) return true
+                    const load = storeAccess(getter)
+                    return load?.lhs.kind !== 'var' || load.lhs.name !== getter.outputParams[0] || load.rhs.kind !== 'dotted_access'
+                }
+                if (someFieldStmtChild(stmt, { onExpr: inspect, onBlock: () => false, includeStructMergeFallback: false })) valid = false
+            })
+            if (!valid) return false
+        }
+        return seen
+    }
+    function unchanged (scope: Scope, name: string, statements: readonly FieldStmt[]): boolean {
+        const writes = new Set<string>()
+        collectWrittenVarsInStmts(statements, writes)
+        return !scope.hasCallerWorkspaceMutation && isTrackableLocalVar(scope, name) && !writes.has(name)
+    }
+
     let found = false
     for (const caller of calls.boundScopes.values()) {
         let invalid = false
@@ -176,6 +305,7 @@ function restoresOwnSnapshot (method: Scope, read: Lookup, calls: FieldCallAnaly
             const inspect = (expr: FieldExpr): boolean => {
                 if (expr.kind !== 'call' || calls.getBound(caller, expr.calleeName) !== method) return someFieldExprChild(expr, inspect)
                 found = true
+                if (expr.args.length === 1 && expr.args[0].kind === 'dotted_access') return !savedMember(caller, expr.args[0])
                 const save = block[block.indexOf(stmt) - 1]
                 if (caller.hasCallerWorkspaceMutation || save?.kind !== 'assign' || save.lhs.kind !== 'var' ||
                     save.rhs.kind !== 'call' || save.rhs.args.length !== 0 || !isTrackableLocalVar(caller, save.lhs.name) ||
@@ -200,19 +330,25 @@ export function registerSingletonCells (file: FileFieldPathIR, calls: FieldCallA
     const cls = file.codeInfo.globalScopeInfo.classScope
     if (cls?.classdefInfo?.baseClasses.some(base => base.name === 'handle') !== true) return
     const methods = file.scopes.filter(s => s.isClassMethod).map(s => calls.boundScopes.get(s.scopeKey)).filter((s): s is Scope => s != null)
-    const get = methods.find(m => m.shortName === 'get')
+    const get = methods.find(m => m.shortName === 'get') ?? methods.find(m => m.shortName === 'lookup')
     const put = methods.find(m => m.shortName === 'put')
     if (get == null || put == null) return
-    const read = lookup(calls, get)
-    const write = lookup(calls, put)
-    if (read == null || write == null || read.factory !== write.factory || read.store !== write.store ||
-        read.keys !== write.keys || !singleton(read.factory, get.qualifiedName.split('/')[0])) return
+    const request = put.inputParams.length === 1
+    const read = lookup(calls, get, request)
+    if (read == null || !singleton(read.factory, get.qualifiedName.split('/')[0])) return
     const property = cls.properties.get(read.store)
     if (property == null || property.isPublic || cls.functionScopes.get(read.factory.shortName)?.isPublic !== false) return
     const declaration = file.sourceIndex.lineText(property.range.start.line).slice(property.range.end.character)
     if (!/^\s*(?:struct\s*)?=\s*struct\s*\(\s*\)\s*;?\s*(?:%.*)?$/.test(declaration)) return
     const values = hitMember(read)
-    if (values == null || values === read.keys || !paired(read, memo, values, false) || !paired(write, memo, values, true)) return
+    if (values == null || values === read.keys || !paired(read, memo, values, false)) return
+    if (request) {
+        if (!requestStorage(read, put, values, calls, memo)) return
+    } else {
+        const write = lookup(calls, put)
+        if (write == null || read.factory !== write.factory || read.store !== write.store ||
+            read.keys !== write.keys || !paired(write, memo, values, true)) return
+    }
     for (const method of methods) {
         if (method === get || method === put) continue
         let mutates = false
@@ -226,6 +362,21 @@ export function registerSingletonCells (file: FileFieldPathIR, calls: FieldCallA
         if (mutates && !restoresOwnSnapshot(method, read, calls)) return
     }
     factories.add(read.factory.scopeKey)
+    if (request) {
+        memo.registerClients(get, put, {
+            selector: null,
+            read: get.shortName,
+            write: put.shortName,
+            namespace: 0,
+            key: 1,
+            payload: 0,
+            request: { namespace: 'namespace', key: 'keyTuple', payload: 'value' },
+            store: read.store,
+            keys: read.keys,
+            values
+        })
+        return
+    }
     const member = read.store + '.' + values
     for (const method of [get, put]) {
         const transfer: Transfer = {

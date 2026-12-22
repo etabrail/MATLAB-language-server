@@ -1,5 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
+import { requestMember } from './MemoizedValue'
 import { FieldCallAnalysis } from './FieldCallAnalysis'
 import { someFieldExprChild } from './FieldControlFlow'
 import { BoundScopeFieldIR, collectLhsRootVar, collectWrittenVarsInStmts, FieldExpr, FieldStmt, isProvenNonCellValueExpr, isTrackableLocalVar } from './FieldPathExtractor'
@@ -59,6 +60,43 @@ export class FieldNumericFacts {
         if (calleeName === 'isnumeric' && args.length === 1) return args[0].name
         if (calleeName === 'isa' && args.length === 2 && args[1].kind === 'literal' &&
             /^(?:double|single|u?int(?:8|16|32|64))$/.test(args[1].stringValue ?? '')) return args[0].name
+    }
+
+    /** Trace a request member through a local check record and a predicate.
+     * A successful return narrows only the variable supplied for that member. */
+    validatedMember (scope: BoundScopeFieldIR, call: FieldExpr): Extract<FieldExpr, { kind: 'var' }> | undefined {
+        if (call.kind !== 'call' || call.args[0]?.kind !== 'struct_literal') return
+        const fn = this.calls.getBound(scope, call.calleeName)
+        if (typeof fn !== 'object' || fn.hasCallerWorkspaceMutation || fn.inputParams[0] == null) return
+        const input = fn.inputParams[0]
+        const guard = fn.statements[fn.statements.length - 1]
+        const forward = fn.statements[fn.statements.length - 2]
+        if (guard?.kind !== 'branch' || guard.branchKind !== 'if' || guard.branches.length !== 1 ||
+            forward?.kind !== 'assign' || forward.lhs.kind !== 'var' || forward.rhs.kind !== 'struct_literal' ||
+            forward.lhs.name === input || !isTrackableLocalVar(fn, forward.lhs.name)) return
+        const { condExpr, body } = guard.branches[0]
+        if (condExpr?.kind !== 'unary_not' || condExpr.operand.kind !== 'call' ||
+            condExpr.operand.args[0]?.kind !== 'var' || condExpr.operand.args[0].name !== forward.lhs.name ||
+            body[0]?.kind !== 'expr' || !this.calls.isDirectAlwaysThrowExpr(fn, body[0].expr)) return
+        const predicate = this.calls.getBound(fn, condExpr.operand.calleeName)
+        if (typeof predicate !== 'object' || predicate.statements.length !== 1 ||
+            this.calls.isBuiltinShadowedInWorkspace(predicate, 'isnumeric')) return
+        const result = predicate.statements[0]
+        if (result.kind !== 'assign' || result.lhs.kind !== 'var' || result.lhs.name !== predicate.outputParams[0]) return
+        let test = result.rhs
+        while (test.kind === 'short_circuit' && test.operator === '&&') test = test.operands[0]
+        if (test.kind !== 'call' || test.calleeName !== 'isnumeric' || test.args[0]?.kind !== 'dotted_access' ||
+            test.args[0].rootName !== predicate.inputParams[0] || test.args[0].path.length !== 1) return
+        const source = requestMember(forward.rhs, test.args[0].path[0])
+        if (source?.kind !== 'dotted_access' || source.rootName !== input || source.path.length !== 1) return
+        const field = source.path[0]
+        // Optional defaults may set other members. No path can skip the guard.
+        const safe = (s: FieldStmt): boolean => s.kind === 'assign'
+            ? collectLhsRootVar(s.lhs) !== input || (s.lhs.kind === 'dotted' && s.lhs.path[0] !== field)
+            : s.kind === 'branch' && s.branches.every(arm => arm.body.every(safe))
+        if (!fn.statements.slice(0, -2).every(safe) || !isTrackableLocalVar(fn, input)) return
+        const arg = requestMember(call.args[0], field)
+        if (arg?.kind === 'var' && isTrackableLocalVar(scope, arg.name)) return arg
     }
 
     /** Follow only unconditional forwarding of the original input. */

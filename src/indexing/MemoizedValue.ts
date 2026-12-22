@@ -8,7 +8,16 @@ import { BoundScopeFieldIR, collectLhsRootVar, collectWrittenVarsInStmts, FieldC
 type Scope = BoundScopeFieldIR
 type Assignment = Extract<FieldStmt, { kind: 'assign' }>
 
+/** Read a statically named request member. A singleton cell in a struct
+ * constructor wraps one payload. It does not add a cell to that payload. */
+export function requestMember (expr: FieldExpr | undefined, key: string): FieldExpr | undefined {
+    if (expr?.kind !== 'struct_literal' || expr.operands.some(op => op.knownKey == null)) return
+    const fields = expr.operands.filter(op => op.knownKey?.key === key)
+    if (fields.length === 1) return fields[0].valueExpr
+}
+
 export interface MemoAccess {
+    readonly request?: { namespace: string, key: string, payload: string }
     readonly read: string
     readonly write: string
     readonly selector: number | null
@@ -35,6 +44,8 @@ export function eachStatement (body: readonly FieldStmt[], visit: (s: FieldStmt,
  * Prove this for the indexed workspace. Keep the unrestricted lookup for
  * other uses, including the output before testing the hit flag. */
 export class MemoizedValue {
+    readonly directReads = new WeakMap<FieldCallExpr, string>()
+    readonly publications = new WeakMap<FieldCallExpr, { channel: string, value: string }>()
     private readonly hits = new WeakMap<FieldCallExpr, FieldExpr>()
 
     constructor (private readonly calls: FieldCallAnalysis, private readonly facts: FieldKeyFacts) {}
@@ -54,6 +65,8 @@ export class MemoizedValue {
             if (access.selector == null) return target === writer ? [access.write] : target === scope ? [access.read] : []
             return target === scope ? this.facts.get(call.args[access.selector]) : []
         }
+        const argument = (call: FieldCallExpr, field: 'namespace' | 'payload' | 'key'): FieldExpr | undefined =>
+            access.request == null ? call.args[access[field]] : requestMember(call.args[0], access.request[field])
         const writes = new Map<string, Set<FieldCallExpr>>()
         const readers = new Set<Scope>()
         let open = false
@@ -63,7 +76,7 @@ export class MemoizedValue {
                     const action = actions(caller, expr)
                     if (action == null) open = true
                     else if (action.includes(access.write)) {
-                        const namespace = this.facts.get(expr.args[access.namespace])
+                        const namespace = this.facts.get(argument(expr, 'namespace'))
                         if (namespace == null) open = true
                         for (const name of namespace ?? []) {
                             const sites = writes.get(name) ?? new Set<FieldCallExpr>()
@@ -96,21 +109,36 @@ export class MemoizedValue {
                 if (guard?.kind !== 'branch' || guard.branchKind !== 'if' || guard.branches.length !== 1 || guard.hasElseOrOtherwise) continue
                 const { condExpr, body: arm } = guard.branches[0]
                 const result = arm[0]
-                if (condExpr?.kind !== 'var' || condExpr.name !== flag.name || result?.kind !== 'assign' ||
-                    result.lhs.kind !== 'var' || !caller.outputParams.includes(result.lhs.name) ||
-                    result.rhs.kind !== 'var' || result.rhs.name !== cached.name || arm[1]?.kind !== 'return') continue
+                if (condExpr?.kind !== 'var' || condExpr.name !== flag.name) continue
+                const direct = result?.kind === 'return' && arm.length === 1 && access.request != null
+                const copy = result?.kind === 'assign' && result.lhs.kind === 'var' && result.rhs.kind === 'var' &&
+                    result.rhs.name === cached.name && arm[1]?.kind === 'return'
+                    ? result
+                    : undefined
+                const output = direct ? cached.name : copy?.lhs.kind === 'var' ? copy.lhs.name : undefined
+                if (output == null || !caller.outputParams.includes(output)) continue
                 const sites = writes.get(names[0])
                 if (sites?.size !== 1) continue
                 const [put] = sites
                 const publish = body.findIndex(s => s.kind === 'expr' && s.expr === put)
-                const value = put.args[access.payload]
-                const writeKey = put.args[access.key]
-                if (publish <= i + 2 || value?.kind !== 'var' || value.name !== result.lhs.name ||
+                const value = argument(put, 'payload')
+                const writeKey = argument(put, 'key')
+                if (publish <= i + 2 || value?.kind !== 'var' || value.name !== output ||
                     writeKey?.kind !== 'var' || writeKey.name !== key.name) continue
                 const changed = new Set<string>()
                 collectWrittenVarsInStmts(body.slice(i + 2, publish), changed)
                 if (!changed.has(value.name) || changed.has(key.name)) continue
-                this.hits.set(read, result.rhs)
+                if (access.request == null && copy != null) this.hits.set(read, copy.rhs)
+                if (!direct || cached.name === flag.name || cached.name === key.name) continue
+                // Only the hit arm returns this slot. A miss returns [] and
+                // replaces it immediately. All keys share this one producer.
+                const replacement = body[i + 2]
+                if (replacement?.kind !== 'assign' || replacement.lhs.kind !== 'var' ||
+                    replacement.lhs.name !== output || replacement.rhs.kind !== 'call' || publish !== i + 3 ||
+                    replacement.rhs.args.some(a => a.kind !== 'var' || a.name === output)) continue
+                const channel = scope.scopeKey + '::' + names[0]
+                this.directReads.set(read, channel)
+                this.publications.set(put, { channel, value: output })
             }
         }
     }

@@ -27,6 +27,7 @@ export class FieldKeyFacts {
     private readonly names = new WeakMap<FieldExpr, Names>()
     private readonly argumentsByKey = new Map<string, Map<string, Set<string> | null>>()
     private readonly rest = new Map<string, Map<number, Set<string> | null>>()
+    private readonly members = new Map<string, Map<number, Map<string, Set<string>>>>()
     private readonly rootKeys = new Map<string, Map<string, Names>>()
 
     constructor (private readonly calls: FieldCallAnalysis) {
@@ -101,6 +102,45 @@ export class FieldKeyFacts {
         const changed = new Set<string>()
         collectWrittenVarsInStmts(sc.statements, changed)
         if (!changed.has(expr.name)) return [...names]
+    }
+
+    /** A request selector is finite only when every indexed caller
+     * supplies a literal member and the callee leaves the input intact. */
+    selector (sc: BoundScopeFieldIR, expr: FieldExpr): Names | undefined {
+        const known = this.selections.get(expr)
+        if (known != null || expr.kind !== 'dotted_access' || expr.path.length !== 1 || sc.hasCallerWorkspaceMutation) return known
+        const index = sc.inputParams.indexOf(expr.rootName)
+        if (index < 0 || !isTrackableLocalVar(sc, expr.rootName)) return
+        const names = this.members.get(sc.scopeKey)?.get(index)?.get(expr.path[0])
+        if (names == null) return
+        const writes = new Set<string>()
+        collectWrittenVarsInStmts(sc.statements, writes)
+        if (!writes.has(expr.rootName)) return [...names]
+    }
+
+    private recordMembers (callee: BoundScopeFieldIR, args: readonly FieldExpr[], locals: Map<string, FieldExpr>): void {
+        const records = this.members.get(callee.scopeKey) ?? new Map<number, Map<string, Set<string>>>()
+        const seen = this.members.has(callee.scopeKey)
+        this.members.set(callee.scopeKey, records)
+        for (const [index, param] of callee.inputParams.entries()) {
+            if (param == null) continue
+            const arg = args[index]
+            const record = arg?.kind === 'var' ? locals.get(arg.name) : arg
+            const previous = records.get(index)
+            if (seen && previous == null) continue
+            const choices = new Map<string, Set<string>>()
+            if (record?.kind === 'struct_literal' && record.operands.every(op => op.knownKey != null) &&
+                !args.slice(0, index).some(a => a.kind === 'indexed_access' && a.indexKind === 'brace')) {
+                for (const op of record.operands) {
+                    const field = op.knownKey?.key
+                    const names = op.valueExpr == null ? undefined : this.get(op.valueExpr) ?? this.selections.get(op.valueExpr)
+                    if (field == null || names == null || op.valueWrapper !== 'direct' || (seen && previous?.has(field) !== true)) continue
+                    choices.set(field, new Set([...(previous?.get(field) ?? []), ...names]))
+                }
+            }
+            if (choices.size === 0) records.delete(index)
+            else records.set(index, choices)
+        }
     }
 
     private recordArguments (callee: BoundScopeFieldIR, args: readonly FieldExpr[]): void {
@@ -194,7 +234,10 @@ export class FieldKeyFacts {
                     if (choices != null) this.selections.set(expr, choices)
                 } else if (expr.kind === 'call') {
                     const target = this.calls.getBound(sc, expr.calleeName)
-                    if (collect && typeof target === 'object') this.recordArguments(target, expr.args)
+                    if (collect && typeof target === 'object') {
+                        this.recordArguments(target, expr.args)
+                        this.recordMembers(target, expr.args, locals)
+                    }
                     if (target === 'external' && (expr.calleeName === 'char' || expr.calleeName === 'string') &&
                         expr.args.length === 1 && !this.calls.isBuiltinShadowedInWorkspace(sc, expr.calleeName)) {
                         names = this.get(expr.args[0])
@@ -242,6 +285,15 @@ export class FieldKeyFacts {
                     },
                     includeStructMergeFallback: false
                 })
+                if (stmt.kind === 'assign' && stmt.lhs.kind === 'dotted' && stmt.lhs.path.length === 1) {
+                    const { rootName, path } = stmt.lhs
+                    const previous = locals.get(rootName)
+                    if (previous?.kind === 'struct_literal' && previous.operands.some(op => op.knownKey?.key === path[0])) {
+                        const operands = previous.operands.map(op => op.knownKey?.key === path[0] ? { ...op, valueExpr: stmt.rhs } : op)
+                        locals.set(rootName, { ...previous, operands })
+                        modified.delete(rootName)
+                    }
+                }
                 for (const key of modified) locals.delete(key)
                 if (stmt.kind === 'assign' && stmt.lhs.kind === 'var' && isTrackableLocalVar(sc, stmt.lhs.name)) {
                     locals.set(stmt.lhs.name, stmt.rhs)

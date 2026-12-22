@@ -1810,7 +1810,7 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         const check = async (src: string, program: string, expected: boolean): Promise<void> => {
             const bank = '/repo/Bank.m'
             const ws = makeWorkspace({ pathMap: {
-                'Bank.instance': bank, 'Bank.put': bank, 'Bank.get': bank, 'Bank.saveStore': bank, 'Bank.restore': bank, Bank: bank
+                'Bank.instance': bank, 'Bank.put': bank, 'Bank.get': bank, 'Bank.lookup': bank, 'Bank.saveStore': bank, 'Bank.restore': bank, Bank: bank
             } })
             const ci = buildFunctionCodeInfo(src)
             const count = src.includes('function restore(') ? 5 : 3
@@ -1831,6 +1831,17 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
             }
             ws.addFile(bank, src, '', ci)
             const uri = ws.addFile('/repo/example.m', program)
+            if (program.includes('Bank.lookup(')) {
+                for (const pos of [findPos(program, 'result', 1), findPos(program, 'result', 0)]) {
+                    const query = await ws.queryShape(uri, pos)
+                    if (expected) {
+                        assert.deepStrictEqual(query.coverageCauses, [])
+                        assert.strictEqual(query.fields.rate.produced, 'always')
+                        assert.deepStrictEqual(query.fields.rate.producers.map(p => p.range.start.line), [10])
+                    } else assert.ok(query.coverageCauses.some(c => c.affects.includes('produced')))
+                }
+                return
+            }
             const shape = await ws.queryShape(uri, Position.create(2, 0))
             assert.strictEqual(shape.fields.wave.status, expected ? 'complete' : 'partial')
             if (expected) {
@@ -1862,6 +1873,99 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         await check(storage.replace('bucket.items{end+1} = data', 'bucket.items{end+1} = key'), caller, false)
         await check(storage, caller.replace("put('wave'", "put('other'"), false)
         await check(storage, caller.replace("Bank.put('wave'", "Bank.put('wave', key, other());\nBank.put('wave'"), false)
+
+        const requested = snapshots.slice(0, snapshots.indexOf('function put(')).replace(' = get(', ' = lookup(') + [
+            'function put(req)', 'obj = Bank.instance();', 'ns = char(req.namespace);',
+            'if ~isfield(obj.items, ns)', '    obj.items.(ns) = fresh();', 'end',
+            'bucket = obj.items.(ns);',
+            "bucket = update(struct('bucket',bucket,'keyTuple',{req.keyTuple},'value',{req.value}));",
+            'obj.items.(ns) = bucket;', 'end',
+            snapshots.slice(snapshots.indexOf('end\nmethods (Static, Access = private)')),
+            'function b = update(r)', 'b = r.bucket;', 'i = locate(b.names, r.keyTuple);',
+            'if i > 0', '    b.items{i} = r.value;', 'else',
+            '    b.names{end+1} = r.keyTuple;', '    b.items{end+1} = r.value;', 'end',
+            'b.items(1) = [];', 'b.names(1) = [];', 'end'
+        ].join('\n')
+        const program = [
+            'function result = example(k)', 'key = {k};', "[hit, result] = Bank.lookup('audio', key);",
+            'if hit', '    return', 'end', 'result = make(k);',
+            "Bank.put(struct('namespace','audio','keyTuple',{key},'value',result));", 'end',
+            'function data = make(k)', "data = struct('rate', 2);", 'end',
+            'function work()', 'state = capture();', 'try', '    example(2);', 'catch',
+            '    finish(state);', 'end', 'finish(state);', 'end',
+            'function state = capture()', 'state = struct();', 'state.saved = Bank.saveStore();', 'end',
+            'function finish(state)', 'Bank.restore(state.saved);', 'end'
+        ].join('\n')
+        await check(requested, program, true)
+        await check(requested.replace('b.items{i} = r.value', 'b.items{i} = r.keyTuple'), program, false)
+        await check(requested.replace('value = [];', 'value = other();'), program, false)
+        await check(requested, program.replace('    finish(state);', '    state.saved = other();\n    finish(state);'), false)
+        await check(requested, program.replace('if hit', 'if ~hit'), false)
+        await check(requested, program.replace("Bank.put(struct", "Bank.put(struct('namespace','audio','value',k));\nBank.put(struct"), false)
+        await check(requested, program.replace("'keyTuple',{key}", "'keyTuple',{k}"), false)
+    })
+
+    it('tracks batch elements across a cell loop and excludes the cell arm for nested records', async () => {
+        const src = [
+            'function info = example(n)', 'info = struct();', 'info.seed = 7;',
+            'rec = struct(\'meta\', info, \'stream\', RandStream(\'mt19937ar\'));',
+            'items = cell(n, 1);', 'for k = 1:n', '    items{k} = rec;', 'end',
+            'batch = struct();', 'batch.items = items;', 'for k = 1:n',
+            '    value = batch.items{k}.meta.seed;', 'end', 'consume(rec);', 'end',
+            'function consume(x)', 'if iscell(x)', '    opaque(x);', 'else', '    v = x.meta.seed;', 'end', 'end'
+        ].join('\n')
+        const query = async (program: string): Promise<StructShapeAnalysis> => {
+            const ws = makeWorkspace({})
+            return await ws.queryShape(ws.addFile('/repo/example.m', program), findPos(program, 'info', 0))
+        }
+        const closed = await query(src)
+        assert.deepStrictEqual(closed.coverageCauses, [])
+        assert.deepStrictEqual(closed.fields.seed.readers.map(r => r.range.start.line).sort(), [11, 19])
+        const open = await query(src.replace('if iscell(x)', 'if isempty(x)'))
+        assert.ok(open.coverageCauses.some(c => c.affects.includes('consumed')))
+        const cells = await query(src.replace('consume(rec);', 'consume(items);'))
+        assert.ok(cells.coverageCauses.some(c => c.affects.includes('consumed')))
+    })
+
+    it('bounds a request selector only with all incoming named fields', async () => {
+        const src = [
+            'function s = example()', "s = struct('rate', 1);", "m = struct('value', s, 'x', 1, 'y', 2);",
+            "r = struct('metadata', m, 'key', 'x');", 'pick(r);', "r.key = 'y';", 'pick(r);',
+            "for name = {'x','y'}", "    pick(struct('metadata', m, 'key', name{1}));", 'end', 'end',
+            'function pick(r)', 'if isfield(r.metadata, r.key)', '    a = r.metadata.(r.key);', 'end', 'end'
+        ].join('\n')
+        for (const program of [src, src.replace("r.key = 'y'", 'r.key = external()'), src.replace('if isfield', 'r.key = other();\nif isfield')]) {
+            const ws = makeWorkspace({})
+            const shape = await ws.queryShape(ws.addFile('/repo/example.m', program), Position.create(0, 9))
+            assert.strictEqual(shape.coverageCauses.length === 0, program === src)
+        }
+    })
+
+    it('narrows a structured numeric predicate only on normal return from a throwing validator', async () => {
+        const src = [
+            'function output = example(x)', "check(struct('input', x));", 'output = struct();',
+            'output.samples = x;', 'opaque(output.samples);', 'end',
+            'function check(req)', "r = struct('n', req.input);", 'if ~valid(r)', "    error('invalid');", 'end', 'end',
+            'function ok = valid(a)', 'ok = isnumeric(a.n) && isscalar(a.n);', 'end'
+        ].join('\n')
+        for (const program of [src, src.replace("error('invalid')", 'return'), src.replace('req.input', 'req.other'),
+            src.replace('&&', '||'), src.replace('r = struct', 'req.input = 0;\nr = struct')]) {
+            const ws = makeWorkspace({})
+            const shape = await ws.queryShape(ws.addFile('/repo/example.m', program), Position.create(0, 9))
+            assert.strictEqual(shape.fields.samples.status === 'complete', program === src)
+        }
+    })
+
+    it('keeps a throwing numeric guard after an earlier conditional return', async () => {
+        const src = [
+            'function output = example(x, skip)', "output = struct('count', 1);", 'if skip', '    return', 'end',
+            'if ~isnumeric(x)', "    error('invalid');", 'end', "output = struct('count', x);", 'end'
+        ].join('\n')
+        for (const program of [src, src.replace("error('invalid')", 'disp(x)')]) {
+            const ws = makeWorkspace({})
+            const shape = await ws.queryShape(ws.addFile('/repo/example.m', program), Position.create(0, 9))
+            assert.strictEqual(shape.coverageCauses.length === 0, program === src)
+        }
     })
 
     it('partitions persistent lookups by the exact tuple and keeps possible matches for unknown components', async () => {
