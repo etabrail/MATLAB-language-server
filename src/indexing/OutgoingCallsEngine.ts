@@ -39,6 +39,7 @@ import MatlabRunResolver, {
     BARE_SCRIPT_NAME_RE,
     isScriptEntry
 } from './MatlabRunResolver'
+import { namedHandleAt } from './NamedHandle'
 import OutgoingCallSites from './OutgoingCallSites'
 import { keyReference, KeyedReference } from './ReferenceOccurrences'
 import {
@@ -1713,6 +1714,13 @@ export async function analyzeOutgoingCalls (
         sourceIndex,
         isOwnedBodyRange
     )
+    const resolveHandle = async (name: string, range: Range): Promise<boolean> => {
+        const target = sourceIndex == null ? undefined : namedHandleAt(callerScope, sourceIndex, name, range.start)
+        if (target == null) return false
+        const result = await resolveNameMemoized(target, range.start, true)
+        recordResolutionOutcome(result, range, name, 'direct_call', false)
+        return true
+    }
     const isBoundVariableInCallerOrParent = (varName: string): boolean => {
         if (callerScope.variables.has(varName)) {
             return true
@@ -1798,6 +1806,7 @@ export async function analyzeOutgoingCalls (
                 if (recovered.components.length === 1) {
                     if (hasParens && handleTaintedVars.has(firstName)) {
                         markHandledPos(callRange.start)
+                        if (await resolveHandle(firstName, callRange)) continue
                         recordUnresolvedSite(
                             callRange,
                             `${firstName}(...)`,
@@ -1948,6 +1957,7 @@ export async function analyzeOutgoingCalls (
             if (recovered.components.length === 1) {
                 if (hasParens && handleTaintedVars.has(varName) && !isAssignmentLhs(sourceIndex, lastComp.range.end)) {
                     markHandledPos(chainRange.start)
+                    if (await resolveHandle(varName, chainRange)) continue
                     recordUnresolvedSite(
                         chainRange,
                         `${varName}(...)`,

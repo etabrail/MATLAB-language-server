@@ -96,6 +96,7 @@ export type FieldExpr =
         readonly kind: 'literal'
         readonly scalarType: 'string' | 'numeric_or_logical'
         readonly stringValue?: string
+        readonly handleName?: string
         readonly logicalValue?: boolean
         readonly numericValue?: number
         readonly numericText?: string
@@ -298,6 +299,7 @@ export type AssignLhsTarget =
         readonly indexExprs: readonly FieldExpr[]
         readonly hasTrailingDynamic: boolean
         readonly trailingStatic: readonly string[]
+        readonly componentRanges: readonly Range[]
         readonly range: Range
         readonly rawText: string
     }
@@ -1991,7 +1993,8 @@ function parseExpression (
                 }
             }
         }
-        return { kind: 'literal', scalarType: 'numeric_or_logical', range }
+        const handleName = /^@\s*([A-Za-z]\w*(?:\.[A-Za-z]\w*)*)$/.exec(rawText)?.[1]
+        return { kind: 'literal', scalarType: 'numeric_or_logical', range, handleName }
     }
 
     // 4. Parenthesized single expression `(expr)` (if enclosing the entire span)
@@ -2646,6 +2649,7 @@ function parseSingleLhsTarget (startOffset: number, endOffset: number, ctx: Pars
             const { spans } = splitTopLevelSpans(ctx.text, wsNext.offset + 1, closeOff - 1, ',')
             const indexExprs = spans.map(s => parseExpression(s.startOffset, s.endOffset, ctx, 0))
             const trailingStatic: string[] = []
+            const componentRanges = [...staticPrefixRanges]
             let hasTrailingDynamic = false
             let cur = closeOff
             let unparsedTail = false
@@ -2674,6 +2678,7 @@ function parseSingleLhsTarget (startOffset: number, endOffset: number, ctx: Pars
                     const nextId = readIdentifierAt(ctx.text, wsSeg.offset)
                     if (nextId != null && nextId.endOffset <= trimmed.endOffset) {
                         trailingStatic.push(nextId.name)
+                        componentRanges.push(ctx.sourceIndex.rangeFromOffsets(wsSeg.offset, nextId.endOffset))
                         cur = nextId.endOffset
                         continue
                     }
@@ -2714,6 +2719,7 @@ function parseSingleLhsTarget (startOffset: number, endOffset: number, ctx: Pars
                 indexExprs,
                 hasTrailingDynamic,
                 trailingStatic,
+                componentRanges,
                 range,
                 rawText
             }

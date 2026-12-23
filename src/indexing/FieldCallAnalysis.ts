@@ -2,6 +2,7 @@
 
 import { MatlabFunctionScopeInfo } from './FileInfoIndex'
 import PathResolver from '../providers/navigation/PathResolver'
+import { namedHandleAt } from './NamedHandle'
 import { FieldCallSelection } from './FieldCallSelection'
 import {
     AssignLhsTarget,
@@ -338,6 +339,16 @@ export class FieldCallAnalysis {
         return `${callerScope.scopeKey}|${calleeName}`
     }
 
+    handle (scope: BoundScopeFieldIR, expr: Extract<FieldExpr, { kind: 'indexed_access' }>): BoundScopeFieldIR | undefined {
+        if (expr.base.kind !== 'var' || expr.indexKind !== 'paren' || expr.trailingSegments.length > 0 ||
+            scope.hasCallerWorkspaceMutation || !isTrackableLocalVar(scope, expr.base.name)) return
+        const source = this.fileIRs.get(scope.fileKey)?.sourceIndex
+        if (source == null) return
+        const name = namedHandleAt(scope.scope, source, expr.base.name, expr.range.start)
+        const target = name == null ? undefined : this.getBound(scope, name)
+        if (typeof target === 'object') return target
+    }
+
     private async resolveCalls (scopes: ReadonlyMap<string, ScopeFieldIR>): Promise<void> {
         for (const sc of scopes.values()) {
             const names = new Set<string>()
@@ -452,7 +463,11 @@ export class FieldCallAnalysis {
             }
             return
         }
+        if (expr.kind === 'literal' && expr.handleName != null) out.add(expr.handleName)
         if (expr.kind === 'call') {
+            const first = expr.args[0]
+            if (expr.calleeName === 'feval' && first?.kind === 'literal' && first.stringValue != null &&
+                /^[A-Za-z]\w*(?:\.[A-Za-z]\w*)*$/.test(first.stringValue)) out.add(first.stringValue)
             out.add(expr.calleeName)
             if (expr.capturedCall != null) this.collectCallsInExpr(expr.capturedCall, localVars, out)
         }

@@ -2179,6 +2179,86 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         await check(requested, program.replace("'keyTuple',{key}", "'keyTuple',{k}"), false)
     })
 
+    it('binds nested selector members across all workspace callers', async () => {
+        const source = [
+            'function out = build()', "spec = struct('pick', 'audio');",
+            "request = struct('spec', spec);", 'out = select(request);', 'end'
+        ].join('\n')
+        const helper = [
+            'function out = select(request)', "opts = struct('audio', struct('rate', 8));",
+            'out = opts.(request.spec.pick);', 'end'
+        ].join('\n')
+        for (const program of [source, source.replace("'audio'", 'unknown()')]) {
+            const ws = makeWorkspace({ pathMap: { select: '/repo/select.m' } })
+            const uri = ws.addFile('/repo/build.m', program)
+            ws.addFile('/repo/select.m', helper)
+            const shape = await ws.queryShape(uri, Position.create(0, 9))
+            assert.strictEqual(shape.coverageCauses.length === 0, program === source)
+            if (program === source) assert.deepStrictEqual(Object.keys(shape.fields), ['rate'])
+        }
+    })
+
+    it('follows append and eviction through a persistent cell and rejects foreign replacements', async () => {
+        const src = [
+            'function out = retain(idx)', 'persistent slots', 'if isempty(slots)', '    slots = {};', 'end',
+            'if idx > 0', '    out = slots{idx};', '    return', 'end', "out = struct('count', 7);",
+            'if numel(slots) == 3', '    slots(1) = [];', 'end', 'slots{end+1} = out;', 'end'
+        ].join('\n')
+        for (const program of [src, src.replace('slots(1) = []', 'slots(1) = external()')]) {
+            const ws = makeWorkspace()
+            const shape = await ws.queryShape(ws.addFile('/repo/retain.m', program), Position.create(0, 9))
+            if (program === src) {
+                assert.deepStrictEqual(shape.coverageCauses, [])
+                assert.deepStrictEqual(shape.fields.count.producers.map(p => p.range.start.line), [9])
+            } else assert.ok(shape.unresolvedCandidates.some(c => c.kind === 'mutated_persistent_storage'))
+        }
+    })
+
+    it('binds a forwarded field list only to the record that supplied it', async () => {
+        const src = [
+            'function s = build()', "s = struct('inner', struct('rate', 3));", 'count(s);', 'end',
+            'function n = count(x)', 'if isstruct(x)', '    n = measure(x, fieldnames(x));',
+            'else', '    n = 1;', 'end', 'end',
+            'function n = measure(x, keys)', 'n = 0;', 'for j = 1:numel(keys)',
+            '    n = n + count(x.(keys{j}));', 'end', 'end'
+        ].join('\n')
+        for (const program of [src, src.replace('fieldnames(x)', 'fieldnames(other())')]) {
+            const ws = makeWorkspace()
+            const shape = await ws.queryShape(ws.addFile('/repo/build.m', program), Position.create(0, 9))
+            if (program === src) {
+                assert.deepStrictEqual(shape.coverageCauses, [])
+                assert.deepStrictEqual(shape.fields.inner.children?.rate.readers.map(s => s.range.start.line), [14])
+            } else assert.ok(shape.unresolvedCandidates.some(c => c.kind === 'dynamic_field_access'))
+        }
+    })
+
+    it('carries independent record updates through preallocated cells without losing readers', async () => {
+        const src = [
+            'function out = collect(n)', "cfg = struct('band', struct('gain', 0));", 'rows = cell(n, 1);',
+            'for k = 1:n', '    cfg.band.gain = k;', "    request = struct('cfg', cfg);",
+            '    rows{k} = request;', 'end', 'out = rows{1}.cfg;', 'used = out.band.gain;', 'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const shape = await ws.queryShape(ws.addFile('/repo/collect.m', src), Position.create(0, 9))
+        assert.deepStrictEqual(shape.coverageCauses, [])
+        const gain = shape.fields.band.children?.gain
+        assert.deepStrictEqual(gain?.readers.map(s => s.range.start.line), [9])
+        assert.ok(gain?.producers.some(s => s.range.start.line === 4))
+    })
+
+    it('retains both template and loop sites for replicated record fields', async () => {
+        const src = [
+            'function report = collect(n)', "rows = repmat(struct('rank', 0, 'enabled', false), n, 1);",
+            'for k = 1:n', '    rows(k).rank = k;', '    rows(k).enabled = true;', 'end',
+            "report = struct('rows', rows);", 'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const shape = await ws.queryShape(ws.addFile('/repo/collect.m', src), Position.create(0, 9))
+        assert.deepStrictEqual(shape.coverageCauses, [])
+        assert.deepStrictEqual(shape.fields.rows.children?.rank.producers.map(p => p.range.start.line).sort(), [1, 3])
+        assert.deepStrictEqual(shape.fields.rows.children?.enabled.producers.map(p => p.range.start.line).sort(), [1, 4])
+    })
+
     it('tracks batch elements across a cell loop and excludes the cell arm for nested records', async () => {
         const src = [
             'function info = example(n)', 'info = struct();', 'info.seed = 7;',
@@ -3786,7 +3866,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         function countFields (fields: StructShapeAnalysis['fields']): number {
             return Object.values(fields).reduce((count, field) => count + 1 + countFields(field.children), 0)
         }
-        assert.strictEqual(countFields(dagRes.fields), 500)
+        assert.strictEqual(countFields(dagRes.fields), 1024)
         assert.strictEqual(dagRes.unresolvedCandidateCount, 0)
         assert.deepStrictEqual(new Set(dagRes.coverageCauses), new Set([
             { kind: 'analysis_limit', affects: ['produced'] },

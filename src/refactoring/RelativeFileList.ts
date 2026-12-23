@@ -17,13 +17,23 @@ export function relativeFileListSites (
 ): Location[] {
     const filename = oldName + '.m'
     const file = tryGetNormalizedFsPath(code.uri)
-    if (file == null || !source.text.includes('"' + filename + '"')) return []
+    if (file == null || !source.text.includes(filename)) return []
     const sites: Location[] = []
     for (const ctx of collectOwnedScopes(code, source)) {
         const scope = ctx.scope
         if (!(scope instanceof MatlabFunctionScopeInfo)) continue
         if (['dir', 'fullfile', 'mfilename', 'fileparts'].some(name =>
             scope.functionScopes.has(name) || code.globalScopeInfo.functionScopes.has(name) || scope.variables.has(name))) continue
+        if (canonicalFileKey(path.join(path.dirname(file), filename)) === targetKey) {
+            for (const call of scope.functionOrUnboundReferences.get('fullfile')?.references ?? []) {
+                if (call.components.length !== 1) continue
+                const start = source.positionToOffset(call.range.start)
+                const direct = /^fullfile\(\s*fileparts\(\s*mfilename\(\s*(['"])fullpath\1\s*\)\s*\)\s*,\s*(['"])(\w+\.m)\2\s*\)/.exec(source.text.slice(start))
+                if (direct?.[3] !== filename) continue
+                const from = start + direct[0].lastIndexOf(filename)
+                sites.push(Location.create(code.uri, source.rangeFromOffsets(from, from + oldName.length)))
+            }
+        }
         for (const call of scope.functionOrUnboundReferences.get('dir')?.references ?? []) {
             if (call.components.length !== 1) continue
             const start = source.positionToOffset(call.range.start)

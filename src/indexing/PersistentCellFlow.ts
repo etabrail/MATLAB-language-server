@@ -4,7 +4,7 @@ import { BoundScopeFieldIR, collectWrittenVarsInStmts, FieldExpr, FieldStmt } fr
 import { FieldKeyFacts } from './FieldKeyFacts'
 import { CacheTuple, overlaps } from './CacheTuple'
 import { FieldCallAnalysis } from './FieldCallAnalysis'
-import { MemoizedValue } from './MemoizedValue'
+import { eachStatement, MemoizedValue } from './MemoizedValue'
 
 function compact (expr?: FieldExpr): string {
     if (expr?.kind === 'var') return expr.name
@@ -98,6 +98,45 @@ export function exactSearch (calls: FieldCallAnalysis, scope: BoundScopeFieldIR,
     const y = right.lhs.name
     return rejection(guard, ok, `~strcmp(class(${x}),class(${y}))||~isequal(size(${x}),size(${y}))||` +
         `isreal(${x})~=isreal(${y})||~isequaln(${x},${y})`)
+}
+
+/** A brace read of an append-only cell can only return one of its
+ * published elements. Empty resets and eviction do not add new sources.
+ * Keep all publications when the lookup does not prove a unique key. */
+export function persistentCellChannels (scope: BoundScopeFieldIR): Map<string, string> {
+    const channels = new Map<string, string>()
+    if (scope.hasCallerWorkspaceMutation || scope.persistentVars.size === 0) return channels
+    for (const name of scope.persistentVars) {
+        if (scope.nestedMutatedVars.has(name)) continue
+        let initialized = false
+        let appended = false
+        let open = false
+        eachStatement(scope.statements, stmt => {
+            if (open || stmt.kind === 'branch') return
+            const written = new Set<string>()
+            collectWrittenVarsInStmts([stmt], written)
+            if (stmt.kind === 'bare_load' || stmt.kind === 'clear') open = true
+            if (!written.has(name)) return
+            if (stmt.kind === 'assign') {
+                const { lhs, rhs } = stmt
+                if (lhs.kind === 'var' && rhs.kind === 'cell_literal' && rhs.isEmpty) {
+                    initialized = true
+                    return
+                }
+                if (lhs.kind === 'indexed' && lhs.staticPrefix.length === 0 && lhs.trailingStatic.length === 0 &&
+                    !lhs.hasTrailingDynamic && lhs.indexExprs.length === 1) {
+                    if (lhs.indexKind === 'paren' && compact(rhs) === '[]') return
+                    if (lhs.indexKind === 'brace' && compact(lhs.indexExprs[0]) === 'end+1') {
+                        appended = true
+                        return
+                    }
+                }
+            }
+            open = true
+        })
+        if (initialized && appended && !open) channels.set(name, scope.scopeKey + '::cell::' + name)
+    }
+    return channels
 }
 
 interface Retained {

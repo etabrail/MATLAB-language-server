@@ -10,6 +10,7 @@ import {
 import { MatlabClassInfo, MatlabCodeInfo, MatlabFunctionScopeInfo } from '../../src/indexing/FileInfoIndex'
 import { collectOwnedScopes, SourceIndex } from '../../src/indexing/MatlabSourceRecovery'
 import { boundStartup, capturedErrorHandler, independentStartup, indexedTestSelection } from '../../src/indexing/ScopedExecution'
+import { namedHandleAt } from '../../src/indexing/NamedHandle'
 import { relativeFileListSites } from '../../src/refactoring/RelativeFileList'
 import { canonicalFileKey, toCanonicalFileUri } from '../../src/utils/CanonicalUriUtils'
 import { buildFunctionCodeInfo } from '../helpers/fieldAnalysisTestSupport'
@@ -22,7 +23,7 @@ function fixture (lines: string[], isClass = false, file = testFile) {
     const raw = buildFunctionCodeInfo(source.text)
     const fn = raw.globalScope.functionScopes[0]
     lines.forEach((text, row) => {
-        for (const match of text.matchAll(/\b(dir|cd|addpath|rmpath|path|runtests)\(/g)) {
+        for (const match of text.matchAll(/\b(dir|cd|addpath|rmpath|path|runtests|fullfile)\(/g)) {
             const name = match[1]
             const range: [number, number, number, number] = [row, match.index, row, match.index + name.length]
             fn.functionOrUnboundReferences.push({ name, range, components: [{ name, range }] })
@@ -55,6 +56,27 @@ function fixture (lines: string[], isClass = false, file = testFile) {
 }
 
 describe('Scoped test paths', () => {
+    it('follows a qualified handle binding through a capture but rejects shadowing and reassignment', () => {
+        const target = (parameter: string, changes: string[]): string | undefined => {
+            const use = `result = cellfun(@(${parameter}) apply(x), rows);`
+            const lines = ['function result = run(rows)', 'apply = @pkg.convert;', ...changes, use, 'end']
+            const { source, context } = fixture(lines)
+            return namedHandleAt(context.scope, source, 'apply', { line: lines.length - 2, character: use.indexOf('apply(') })
+        }
+        assert.strictEqual(target('x', []), 'pkg.convert')
+        assert.strictEqual(target('apply', []), undefined)
+        assert.strictEqual(target('x', ['apply = @pkg.other;']), undefined)
+    })
+
+    it('selects the sibling file literal only when it resolves to the moved file', () => {
+        const lines = ['function out = report()', "out = fullfile(fileparts(mfilename('fullpath')), 'worker.m');",
+            "disp('worker.m');", "other = fullfile(pwd, 'worker.m');", 'end']
+        const { source, context } = fixture(lines)
+        const sites = (folder: string) => relativeFileListSites(context.codeInfo, source, 'worker', canonicalFileKey(path.join(folder, 'worker.m')))
+        assert.deepStrictEqual(sites(path.dirname(testFile)).map(s => [s.range.start.line, s.range.start.character]), [[1, lines[1].indexOf('worker')]])
+        assert.deepStrictEqual(sites(root), [])
+    })
+
     it('binds a conditional path addition to the unchanged path captured by onCleanup', () => {
         const lines = [
             'function runChecks(flag)', "root = fileparts(mfilename('fullpath'));", 'if flag',

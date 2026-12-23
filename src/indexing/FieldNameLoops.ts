@@ -18,9 +18,46 @@ export class FieldNameLoops {
     private readonly reads = new WeakMap<Read, Enumeration>()
     private readonly lists = new WeakSet<List>()
 
+    private readonly visitors = new Set<BoundScopeFieldIR>()
+
+    /** Match a local helper called with (value, fieldnames(value)). Bind
+     * the two formals only if the site is the helper's only caller. */
+    private forwardedLists (): Map<BoundScopeFieldIR, { expr: List, owner: string, list: string } | null> {
+        const inputs = new Map<BoundScopeFieldIR, { expr: List, owner: string, list: string } | null>()
+        for (const caller of this.calls.boundScopes.values()) {
+            const visit = (expr: FieldExpr): boolean => {
+                if (expr.kind === 'call') {
+                    const fn = this.calls.getBound(caller, expr.calleeName)
+                    if (typeof fn === 'object' && !fn.isPrimaryFunction && !fn.isClassMethod && fn.uri === caller.uri) {
+                        const seen = inputs.has(fn)
+                        inputs.set(fn, null)
+                        const [value, names] = expr.args
+                        const [owner, list] = fn.inputParams
+                        if (!seen && expr.args.length === 2 && fn.inputParams.length === 2 && owner != null && list != null &&
+                            value.kind === 'var' && names.kind === 'fieldnames' && names.base.kind === 'var' &&
+                            value.name === names.base.name && !this.calls.isBuiltinShadowedInWorkspace(caller, 'fieldnames') &&
+                            isTrackableLocalVar(fn, owner) && isTrackableLocalVar(fn, list)) {
+                            inputs.set(fn, { expr: names, owner, list })
+                        }
+                    }
+                }
+                return someFieldExprChild(expr, visit)
+            }
+            const scan = (body: readonly FieldStmt[]): boolean => body.some(stmt => someFieldStmtChild(stmt,
+                { onExpr: visit, onBlock: scan, includeStructMergeFallback: false }))
+            scan(caller.statements)
+        }
+        return inputs
+    }
+
+    visitsFields (scope: BoundScopeFieldIR): boolean {
+        return this.visitors.has(scope)
+    }
+
     constructor (private readonly calls: FieldCallAnalysis) {
+        const forwarded = this.forwardedLists()
         for (const scope of calls.boundScopes.values()) {
-            if (!scope.hasCallerWorkspaceMutation) this.scan(scope, scope.statements)
+            if (!scope.hasCallerWorkspaceMutation) this.scan(scope, scope.statements, forwarded.get(scope) ?? undefined)
         }
     }
 
@@ -48,8 +85,9 @@ export class FieldNameLoops {
         if (a != null && b != null && a !== b) return [a, b]
     }
 
-    private scan (scope: BoundScopeFieldIR, stmts: readonly FieldStmt[]): void {
+    private scan (scope: BoundScopeFieldIR, stmts: readonly FieldStmt[], input?: { expr: List, owner: string, list: string }): void {
         const lists = new Map<string, { expr: List, owner: string }>()
+        if (input != null) lists.set(input.list, input)
         const peers = new Map<string, string>()
         for (const stmt of stmts) {
             someFieldStmtChild(stmt, {
@@ -107,6 +145,7 @@ export class FieldNameLoops {
         const visit = (expr: FieldExpr, recursive = false): boolean => {
             if (expr.kind === 'dynamic_field' && expr.base.kind === 'var' && expr.base.name === owner &&
                 (indexedKey(expr.keyExpr) || (expr.keyExpr.kind === 'var' && aliases.has(expr.keyExpr.name)))) {
+                if (recursive) this.visitors.add(scope)
                 this.reads.set(expr, { names, recursive })
                 this.lists.add(names)
             }

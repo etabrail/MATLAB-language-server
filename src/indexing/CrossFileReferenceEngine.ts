@@ -108,6 +108,7 @@ import {
     capturedDirectCall,
     verifyAddpathMutation
 } from './DynamicDispatchAnalyzer'
+import { getCachedOrExtractFileFieldPathIR } from './FieldPathExtractor'
 import { boundStartup, capturedErrorHandler, fixtureDirectoryVisit, independentStartup, indexedTestSelection } from './ScopedExecution'
 import {
     findLocalReferencesAndDefinitions,
@@ -2356,6 +2357,7 @@ interface StaticInheritanceContext {
     readonly hierarchyIssues: readonly UnresolvedCandidateInfo[]
     /** True iff the target static method authoritatively declares zero outputs (`function m(...)`). */
     readonly targetHasZeroDeclaredOutputs: boolean
+    readonly requiresInput: boolean
     /** True if the defining class or any inheriting subclass overrides `subsref`/`subsasgn`/`dotReference`/`dotAssign`. */
     readonly hasCustomIndexingOverload: boolean
 }
@@ -3229,6 +3231,36 @@ function isProvablyValueProducingExpression (
     return lastTokenIsValueOp
 }
 
+/** In a straight-line method a direct argument read before any assignment
+ * requires a supplied input. A field access cannot supply that argument. */
+function staticMethodRequiresInput (
+    target: StaticMethodTargetDescriptor,
+    index: FileInfoIndex,
+    documents: TextDocuments<TextDocument>,
+    view?: TrackedFileInfoView
+): boolean {
+    const entry = view != null ? view.getEntryByCanonicalKey(target.canonicalClassDefKey) : index.getEntryByCanonicalKey(target.canonicalClassDefKey)
+    const fn = entry?.codeInfo?.globalScopeInfo.classScope?.functionScopes.get(target.memberName)?.functionScopeInfo
+    if (entry?.status !== 'ok' || fn == null || fn.argumentsBlocks.length > 0 || fn.functionScopes.size > 0) return false
+    const source = SourceIndex.forEntry(entry, documents, view)
+    if (source == null) return false
+    const code = entry.codeInfo
+    const file = tryGetNormalizedFsPath(target.classDefUri)
+    if (code == null || file == null) return false
+    const ir = getCachedOrExtractFileFieldPathIR(code, source.text, file)
+    const scope = ir.scopes.find(s => s.scope === fn)
+    if (scope == null || ir.syntaxIssues.length > 0) return false
+    for (const stmt of scope.statements) {
+        if (stmt.kind !== 'assign' || stmt.lhs.kind !== 'var' || fn.inputArgs.has(stmt.lhs.name)) return false
+        if (stmt.rhs.kind === 'literal') continue
+        // Direct arguments are evaluated before the call. Lambda bodies
+        // and conditional expressions do not supply this proof.
+        return stmt.rhs.kind === 'call' && stmt.rhs.args.some(arg => arg.kind === 'var' &&
+            arg.name !== 'varargin' && fn.inputArgs.has(arg.name))
+    }
+    return false
+}
+
 function hasZeroDeclaredOutputsForStaticTarget (
     target: StaticMethodTargetDescriptor,
     fileInfoIndex: FileInfoIndex,
@@ -3384,6 +3416,7 @@ function computeStaticInheritanceContext (
         packageName: target.packageName,
         qualifiedClassName: target.qualifiedClassName
     }
+    const requiresInput = staticMethodRequiresInput(target, fileInfoIndex, documentManager, trackedView)
     const targetHasZeroDeclaredOutputs = hasZeroDeclaredOutputsForStaticTarget(target, fileInfoIndex, documentManager, trackedView)
     let hasCustomIndexingOverload = classOrAncestorsHaveCustomIndexingOverload(
         target.canonicalClassDefKey,
@@ -3400,6 +3433,7 @@ function computeStaticInheritanceContext (
             hierarchy,
             hierarchyIssues: [],
             targetHasZeroDeclaredOutputs,
+            requiresInput,
             hasCustomIndexingOverload
         }
     }
@@ -3572,6 +3606,7 @@ function computeStaticInheritanceContext (
         hierarchy,
         hierarchyIssues,
         targetHasZeroDeclaredOutputs,
+        requiresInput,
         hasCustomIndexingOverload
     }
 }
@@ -4402,6 +4437,8 @@ function collectCandidatesForFile (
                                 // `MATLAB:TooManyOutputs` in any value-producing expression (`x = s.(k)`, `f(s.(k))`, `s.(k).p`).
                                 if (
                                     isDirectDynamicLhsAssignment(sourceIndex, exprEnd) ||
+                                    (staticInheritance?.requiresInput === true &&
+                                        !/^\((?!\s*:\s*\))/.test(sourceIndex.text.slice(skipForwardWsAndContinuations(sourceIndex.text, exprEnd)))) ||
                                     (
                                         staticInheritance?.targetHasZeroDeclaredOutputs === true &&
                                         isProvablyValueProducingExpression(sourceIndex, exprStart, exprEnd)
@@ -4957,6 +4994,13 @@ async function verifyAndScanEntries (
     const targetDisplayName = isStaticMethodTarget(target)
         ? `${target.qualifiedClassName}.${target.memberName}`
         : target.qualifiedName
+    // Script execution and directory changes affect the file that owns
+    // the declaration. A public static method uses the class file.
+    const binding = target.kind === 'public_function'
+        ? target
+        : target.kind === 'static_method'
+            ? { name: target.className, qualifiedName: target.qualifiedClassName, defUri: target.classDefUri, canonicalDefKey: target.canonicalClassDefKey }
+            : undefined
     const targetLeadingNamesCache = new WeakMap<ActiveImportsSnapshot, ReadonlySet<string>>()
     const getTargetLeadingNames = (activeImports: ActiveImportsSnapshot): ReadonlySet<string> => {
         const cached = targetLeadingNamesCache.get(activeImports)
@@ -5124,7 +5168,7 @@ async function verifyAndScanEntries (
                 dynamic.cdCalls.filter(call => call.scope === ctx.scope)
             ))
         const verifiedClears = new Set<string>()
-        if (target.kind === 'public_function' && shadowedPathBuiltins?.has('which') !== true) {
+        if (binding != null && shadowedPathBuiltins?.has('which') !== true) {
             for (const ctx of ownedScopes) {
                 for (const ev of ctx.importTable.events) {
                     if (ev.kind !== 'ambiguous' || ev.expression == null || ev.isInherited === true ||
@@ -5134,7 +5178,7 @@ async function verifyAndScanEntries (
                     if (match == null) continue
                     const resolved = await resolveExpressionFileOnly(match[1], uri, ctx.scopeKey, deps.pathResolver)
                     if (resolved.status === 'resolved' && entryKeySet.has(resolved.canonicalKey) &&
-                        resolved.canonicalKey !== target.canonicalDefKey) {
+                        resolved.canonicalKey !== binding.canonicalDefKey) {
                         verifiedClears.add(`${ev.position.line}:${ev.position.character}:${ev.reason}`)
                     }
                 }
@@ -5411,12 +5455,12 @@ async function verifyAndScanEntries (
             const evalInsideLoop = isPositionInsideLoop(prep.sourceIndex, evalCall.scope, evalCall.range.start)
             addUnresolvedRunOrEvalAfter(evalScopeId, evalInsideLoop ? Position.create(0, 0) : evalCall.range.end)
             propagateUnresolvedTaintToParents(evalCall.scopeKey)
-            if (target.kind === 'public_function' && evalCall.kind === 'evalc' && evalCall.isDirect) {
-                const callee = capturedDirectCall(evalCall.expression, target.name) ??
+            if (binding != null && evalCall.kind === 'evalc' && evalCall.isDirect) {
+                const callee = capturedDirectCall(evalCall.expression, binding.name) ??
                     (prep.sourceIndex == null ? null : capturedErrorHandler(prep.sourceIndex, evalCall))
                 if (callee != null) {
                     const result = await resolveExpressionFileOnly(callee, fileUri, evalCall.scopeKey, deps.pathResolver)
-                    if (result.status === 'resolved' && result.canonicalKey !== target.canonicalDefKey) {
+                    if (result.status === 'resolved' && result.canonicalKey !== binding.canonicalDefKey) {
                         const fn = preparedByKey.get(result.canonicalKey)?.codeInfo.globalScopeInfo.functionScopes.get(callee.split('.').pop() ?? callee)
                         if (fn?.isPublic === true && !fn.isMethod) continue
                     }
@@ -5434,11 +5478,11 @@ async function verifyAndScanEntries (
         // 5a2. A restored visit cannot change this binding when it has no
         // competing name and the original provider remains on the path.
         const verifiedCd = new Set<typeof prep.dynamic.cdCalls[number]>()
-        if ((prep.visits.length > 0 || prep.fixtureRoot != null) && target.kind === 'public_function') {
-            const parts = target.qualifiedName.split('.')
-            const relative = path.join(...parts.slice(0, -1).map(name => '+' + name), target.name + '.m')
-            const available = isInPrivateFolder(target.defUri) ||
-                activePathDirs?.some(dir => canonicalFileKey(path.join(dir, relative)) === target.canonicalDefKey) === true
+        if ((prep.visits.length > 0 || prep.fixtureRoot != null) && binding != null) {
+            const parts = binding.qualifiedName.split('.')
+            const relative = path.join(...parts.slice(0, -1).map(name => '+' + name), binding.name + '.m')
+            const available = isInPrivateFolder(binding.defUri) ||
+                activePathDirs?.some(dir => canonicalFileKey(path.join(dir, relative)) === binding.canonicalDefKey) === true
             if (available && prep.fixtureRoot != null) {
                 const inventory = await collectFolderSymbolInventory(prep.fixtureRoot, folderInventoryCache)
                 if (inventory != null && !inventory.packageNames.has(parts[0].toLowerCase()) &&
@@ -5511,12 +5555,13 @@ async function verifyAndScanEntries (
                 continue
             }
 
-            const startup = prep.sourceIndex != null && target.kind === 'public_function' &&
-                deps.requestType === RequestType.References && prep.dynamic.evalCalls.length === 0 && prep.dynamic.cdCalls.length === 0
+            const startup = prep.sourceIndex != null && binding != null &&
+                (deps.requestType === RequestType.References || deps.requestType === RequestType.RenameSymbol) &&
+                prep.dynamic.evalCalls.length === 0 && prep.dynamic.cdCalls.length === 0
                 ? boundStartup(prep.sourceIndex, fileUri, runCall, process.env.MATLAB_LSP_BATCH_INPUTS, prep.shadowedPathBuiltins)
                 : null
-            if (startup?.independent === true && !entryKeySet.has(canonicalFileKey(startup.file)) && target.kind === 'public_function' &&
-                await independentStartup(startup.file, target.name)) continue
+            if (startup?.independent === true && !entryKeySet.has(canonicalFileKey(startup.file)) && binding != null &&
+                await independentStartup(startup.file, binding.name)) continue
             const resolved = await resolveRunTargetScriptKey(
                 startup == null ? runCall : { ...runCall, resolvedPath: startup.file, isAbsolutePath: true, unresolvedReason: undefined },
                 fileUri,

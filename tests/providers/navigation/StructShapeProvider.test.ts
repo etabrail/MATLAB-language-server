@@ -176,7 +176,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         })
     }
 
-    for (const count of [500, 501]) {
+    for (const count of [1024, 1025]) {
         it(`reports the field limit only if the server omits a field from ${count} fields`, async () => {
             const h = createFieldAnalysisProviderHarness()
             const args = Array.from({ length: count }, (_, i) => `'field${i}', ${i}`).join(', ')
@@ -185,9 +185,9 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
             assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
             assert.strictEqual(result.truncatedByDepth, false)
-            assert.strictEqual(Object.keys(result.fields).length, 500)
+            assert.strictEqual(Object.keys(result.fields).length, 1024)
             assert.strictEqual(result.unresolvedCandidateCount, 0)
-            assert.deepStrictEqual(result.coverageCauses, count > 500
+            assert.deepStrictEqual(result.coverageCauses, count > 1024
                 ? [{ kind: 'field_limit', affects: ['produced', 'consumed'] }]
                 : [])
 

@@ -282,7 +282,7 @@ Each node uses sparse wire metadata. Omit `produced` when it is `never`, `consum
 
 #### Struct shape limits
 
-Count all returned nodes recursively, including parent nodes. Reject a tree with more than 500 nodes or a depth greater than `maxDepth`. The server records `field_limit` only when it omits a field after returning 500 nodes across the tree. This cause requires exactly 500 returned nodes. Serena derives `truncated_by_field_limit` from the cause. A tree with exactly 500 nodes and no omitted fields has complete field count coverage. The requested depth has its own flag, `truncatedByDepth`.
+Count all returned nodes recursively, including parent nodes. Reject a tree with more than 1024 nodes or a depth greater than `maxDepth`. The server records `field_limit` only when it omits a field after returning 1024 nodes across the tree. This cause requires exactly 1024 returned nodes. Serena derives `truncated_by_field_limit` from the cause. A tree with exactly 1024 nodes and no omitted fields has complete field count coverage. The requested depth has its own flag, `truncatedByDepth`.
 
 #### Struct shape sites
 
@@ -616,7 +616,7 @@ The gate requires every case in Serena's `test/solidlsp/matlab/paired_cases.txt`
 | 15-26 | External targets with indexing enabled and disabled, rename and safe delete |
 | 27-35 | Source identity, symbol body revisions, target replacement and document lifecycle |
 | 36-40 | Result revisions, verified snippets and grouped references |
-| 41-56 | Field and shape coverage at 39, 40, 41 and 80 unresolved candidates and shape limits at 500 and 501 fields |
+| 41-56 | Field and shape coverage at 39, 40, 41 and 80 unresolved candidates and shape limits at 1024 and 1025 fields |
 | 57-68 | Wide constructors, distinct assignments, nested selection, excluded helpers and mode-specific response keys |
 | 69-96 | Readers and existence checks from admitted and excluded helpers within and beyond sample limits |
 | 97-102 | Producers, ancestor coverage and changed sources referenced only by counts |

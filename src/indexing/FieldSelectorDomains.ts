@@ -126,8 +126,9 @@ export class FieldSelectorDomains {
         }
         if (expr.kind === 'struct_literal' && member !== '' && expr.operands.every(op => op.knownKey != null)) {
             if (member === '*') return expr.operands.map(op => op.knownKey?.key ?? '')
-            const op = expr.operands.find(op => op.knownKey?.key === member)
-            if (op?.valueWrapper === 'direct' && op.valueExpr != null) return follow(op.valueExpr)
+            const [head, ...rest] = member.split('.')
+            const op = expr.operands.find(op => op.knownKey?.key === head)
+            if (op?.valueWrapper === 'direct' && op.valueExpr != null) return follow(op.valueExpr, rest.join('.'))
             return
         }
         if (expr.kind === 'call') {
@@ -150,17 +151,19 @@ export class FieldSelectorDomains {
             }
             return
         }
-        if (expr.kind === 'dotted_access' && member === '' && expr.path.length === 1) member = expr.path[0]
+        if (expr.kind === 'dotted_access') member = [...expr.path, ...member === '' ? [] : [member]].join('.')
         else if (expr.kind !== 'var') return
         const key = expr.kind === 'var' ? expr.name : expr.rootName
         if (!isTrackableLocalVar(scope, key)) return
-        const assigned = this.records.get(expr)?.get(member)
-        if (assigned != null) return follow(assigned)
+        const [head, ...rest] = member.split('.')
+        const assigned = this.records.get(expr)?.get(head)
+        if (assigned != null) return follow(assigned, rest.join('.'))
         const binding = this.definitions.get(expr)
         if (binding != null) return follow(binding, member)
         const slot = scope.inputParams.indexOf(key)
         const edges = this.inputs.get(scope)
-        if (slot < 0 || edges == null || scope.isScriptGlobal || scope.isPrimaryFunction || (scope.isClassMethod && member === '') || key === 'varargin') return
+        if (slot < 0 || edges == null || scope.isScriptGlobal ||
+            (scope.isPrimaryFunction && (member === '' || member === '*')) || (scope.isClassMethod && member === '') || key === 'varargin') return
         if (!this.writes.has(scope)) {
             const changed = new Set<string>()
             collectWrittenVarsInStmts(scope.statements, changed)
