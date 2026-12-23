@@ -37,7 +37,7 @@ export async function indexedTestSelection (
     for (const entry of entries) {
         if (file && entry.name !== path.basename(selection.path)) continue
         if (entry.isSymbolicLink() || /\.(?:p|mlx|mldatx|mex\w*)$/i.test(entry.name)) return false
-        if (!file && entry.isDirectory() && (entry.name.startsWith('@') || entry.name.startsWith('+'))) return false
+        if (!file && entry.isDirectory() && entry.name.startsWith('@')) return false
         if (!entry.isFile() || !/\.m$/i.test(entry.name)) continue
         const unit = indexed.get(canonicalFileKey(path.join(folder, entry.name)))
         const cls = unit?.codeInfo.globalScopeInfo.classScope?.classdefInfo

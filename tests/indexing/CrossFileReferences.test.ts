@@ -1640,7 +1640,8 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             assert.strictEqual(res.status, 'partial')
         }
 
-        // E3: multi-argument non-static methods and varargin methods cannot guarantee inputArgs[0] is Probe.
+        // E3 / Pass-G: parameterized TestCase methods (tc, mode) resolve tc.exercise() symmetrically as complete,
+        //              while varargin.exercise() stays partial / unsupported.
         {
             const h = createHarness()
             const probeUri = addProbe(
@@ -1648,21 +1649,39 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                 'file:///repo/Probe.m',
                 'methods (Test)',
                 [
-                    makeFn('multiArg', [4, 9, 4, 17], [4, 0, 6, 3], {
-                        inputArgs: ['x', 'tc'],
-                        variableDefinitions: [makeVar(4, 18, 'x'), makeVar(4, 21, 'tc')],
-                        variableReferences: [makeVar(5, 0, 'x.exercise')]
-                    }),
-                    makeFn('varArg', [7, 9, 7, 15], [7, 0, 9, 3], {
-                        inputArgs: ['varargin'],
-                        variableDefinitions: [makeVar(7, 16, 'varargin')],
-                        variableReferences: [makeVar(8, 0, 'varargin.exercise')]
+                    makeFn('testMode', [4, 9, 4, 17], [4, 0, 6, 3], {
+                        inputArgs: ['tc', 'mode'],
+                        variableDefinitions: [makeVar(4, 18, 'tc'), makeVar(4, 22, 'mode')],
+                        variableReferences: [makeVar(5, 0, 'tc.exercise')]
                     })
                 ],
                 [
-                    'function multiArg(x, tc)',
-                    'x.exercise();',
-                    'end',
+                    'function testMode(tc, mode)',
+                    'tc.exercise();',
+                    'end'
+                ]
+            )
+            const fromDecl = await h.query(probeUri, 2, 12, false)
+            assert.strictEqual(fromDecl.status, 'complete')
+            assert.deepStrictEqual(fromDecl.locations, [Location.create(probeUri, r([5, 3, 5, 11]))])
+            const fromParamCall = await h.query(probeUri, 5, 4, false)
+            assert.strictEqual(fromParamCall.status, 'complete')
+            assert.deepStrictEqual(fromParamCall.locations, fromDecl.locations)
+        }
+        {
+            const h = createHarness()
+            const probeUri = addProbe(
+                h,
+                'file:///repo/Probe.m',
+                'methods (Test)',
+                [
+                    makeFn('varArg', [4, 9, 4, 15], [4, 0, 6, 3], {
+                        inputArgs: ['varargin'],
+                        variableDefinitions: [makeVar(4, 16, 'varargin')],
+                        variableReferences: [makeVar(5, 0, 'varargin.exercise')]
+                    })
+                ],
+                [
                     'function varArg(varargin)',
                     'varargin.exercise();',
                     'end'
@@ -1671,9 +1690,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             const fromDecl = await h.query(probeUri, 2, 12, false)
             assert.strictEqual(fromDecl.status, 'partial')
             assert.deepStrictEqual(fromDecl.locations, [])
-            const fromMultiCall = await h.query(probeUri, 5, 4, false)
-            assert.strictEqual(fromMultiCall.status, 'unsupported')
-            const fromVarargCall = await h.query(probeUri, 8, 11, false)
+            const fromVarargCall = await h.query(probeUri, 5, 11, false)
             assert.strictEqual(fromVarargCall.status, 'unsupported')
         }
 
@@ -1780,20 +1797,108 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             assert.strictEqual(res.status, 'partial')
         }
         {
-            const h = createHarness()
-            const probeUri = addProbe(h)
-            const runDemoRaw = makeCodeInfo()
-            runDemoRaw.globalScope.functionScopes.push(makeFn('runDemo', [0, 9, 0, 16], [0, 0, 1, 3]))
-            const runDemoUri = h.addFile('file:///repo/runDemo.m', runDemoRaw, 'function runDemo()\nend\n')
-            h.resolveMap.set('runDemo', { status: 'resolved', uri: runDemoUri, canonicalKey: canonicalFileKey(runDemoUri) })
+            // Unrelated wildcard import (e.g. matlab.unittest.fixtures.*) does NOT break evalc('runDemo(1);') when
+            // fixtures.runDemo does not exist, whereas a matching wildcard import pkg.runDemo that shadows top-level
+            // runDemo with a non-indexed / target file keeps it partial.
+            for (const hasShadow of [false, true]) {
+                const h = createHarness()
+                const probeUri = addProbe(h)
+                const runDemoRaw = makeCodeInfo()
+                runDemoRaw.globalScope.functionScopes.push(makeFn('runDemo', [0, 9, 0, 16], [0, 0, 1, 3]))
+                const runDemoUri = h.addFile('file:///repo/runDemo.m', runDemoRaw, 'function runDemo()\nend\n')
+                h.resolveMap.set('runDemo', { status: 'resolved', uri: runDemoUri, canonicalKey: canonicalFileKey(runDemoUri) })
+                if (hasShadow) {
+                    h.resolveMap.set('pkg.runDemo', { status: 'resolved', uri: probeUri, canonicalKey: canonicalFileKey(probeUri) })
+                }
 
-            const callerRaw = makeCodeInfo()
-            callerRaw.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 3, 3], {
-                functionOrUnboundReferences: [makeRef(1, 0, 'import'), makeRef(2, 0, 'evalc')]
-            }))
-            h.addFile('file:///repo/f.m', callerRaw, "function f()\nimport pkg.*\nevalc('runDemo(1);');\nend\n")
-            const res = await h.query(probeUri, 2, 12, false)
-            assert.strictEqual(res.status, 'partial')
+                const callerRaw = makeCodeInfo()
+                callerRaw.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 3, 3], {
+                    functionOrUnboundReferences: [makeRef(1, 0, 'import'), makeRef(2, 0, 'evalc')]
+                }))
+                h.addFile('file:///repo/f.m', callerRaw, "function f()\nimport pkg.*\nevalc('res = runDemo(1);');\nend\n")
+                const res = await h.query(probeUri, 2, 12, false)
+                assert.strictEqual(res.status, hasShadow ? 'partial' : 'complete', String(hasShadow))
+            }
+        }
+
+        // F1–F3: dynamic-then-static chains (s.(k).exercise(), getCfg.(k).exercise(), OtherClass.(k).exercise()),
+        //        superclass dispatch (exercise@Probe(tc)) under local/import shadowing, and LHS handle-object
+        //        writes (obj.exercise().Prop = 1 in variable.definitions) all downgrade to partial.
+        {
+            const fCases: Array<{ label: string, src: string, raw: CodeInfo }> = [
+                {
+                    label: 's.(k).exercise()',
+                    src: 'function f(s, k)\ns.(k).exercise();\nend\n',
+                    raw: (() => {
+                        const ci = makeCodeInfo()
+                        ci.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 2, 3], {
+                            inputArgs: ['s', 'k'],
+                            variableDefinitions: [makeVar(0, 11, 's'), makeVar(0, 14, 'k')],
+                            variableReferences: [makeVar(1, 0, 's'), makeVar(1, 3, 'k')]
+                        }))
+                        return ci
+                    })()
+                },
+                {
+                    label: 'getCfg.(k).exercise()',
+                    src: 'function f(k)\ngetCfg.(k).exercise();\nend\n',
+                    raw: (() => {
+                        const ci = makeCodeInfo()
+                        ci.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 2, 3], {
+                            inputArgs: ['k'],
+                            variableDefinitions: [makeVar(0, 11, 'k')],
+                            functionOrUnboundReferences: [makeRef(1, 0, 'getCfg')],
+                            variableReferences: [makeVar(1, 8, 'k')]
+                        }))
+                        return ci
+                    })()
+                },
+                {
+                    label: 'OtherClass.(k).exercise()',
+                    src: 'function f(k)\nOtherClass.(k).exercise();\nend\n',
+                    raw: (() => {
+                        const ci = makeCodeInfo({ classReferences: [{ name: 'OtherClass', range: [1, 0, 1, 10] }] })
+                        ci.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 2, 3], {
+                            inputArgs: ['k'],
+                            variableDefinitions: [makeVar(0, 11, 'k')],
+                            variableReferences: [makeVar(1, 12, 'k')]
+                        }))
+                        return ci
+                    })()
+                },
+                {
+                    label: 'exercise@Probe(tc) under exact import',
+                    src: 'function f(tc)\nimport other.exercise\nexercise@Probe(tc);\nend\n',
+                    raw: (() => {
+                        const ci = makeCodeInfo()
+                        ci.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 3, 3], {
+                            inputArgs: ['tc'],
+                            variableDefinitions: [makeVar(0, 11, 'tc')],
+                            functionOrUnboundReferences: [makeRef(1, 0, 'import'), makeRef(2, 0, 'exercise', 'tc')]
+                        }))
+                        return ci
+                    })()
+                },
+                {
+                    label: 'LHS chained handle write obj.exercise().Prop = 1',
+                    src: 'function f(obj)\nobj.exercise().Prop = 1;\nend\n',
+                    raw: (() => {
+                        const ci = makeCodeInfo()
+                        ci.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 2, 3], {
+                            inputArgs: ['obj'],
+                            variableDefinitions: [makeVar(0, 11, 'obj'), makeVar(1, 0, 'obj.exercise')]
+                        }))
+                        return ci
+                    })()
+                }
+            ]
+            for (const c of fCases) {
+                const h = createHarness()
+                const probeUri = addProbe(h)
+                h.addFile('file:///repo/caller.m', c.raw, c.src)
+                const res = await h.query(probeUri, 2, 12, false)
+                assert.strictEqual(res.status, 'partial', c.label)
+            }
         }
 
         // E6: Abstract test methods and TestCase classes inside private/ folders remain unsupported.

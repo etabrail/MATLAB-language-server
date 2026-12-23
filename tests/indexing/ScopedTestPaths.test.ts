@@ -225,10 +225,17 @@ describe('Scoped test paths', () => {
             assert.strictEqual(await indexedTestSelection(one, indexed), true)
             assert.strictEqual(await indexedTestSelection(all, new Map()), false)
             assert.strictEqual(await indexedTestSelection({ ...one, procedure: 'testOther' }, indexed), false)
-            const pkgDir = path.join(dir, '+suite')
-            await fs.mkdir(pkgDir)
+            const atDir = path.join(dir, '@OtherTest')
+            const pkgDir = path.join(dir, '+helpers')
+            await fs.mkdir(atDir)
             try {
                 assert.strictEqual(await indexedTestSelection(all, indexed), false)
+            } finally {
+                await fs.rmdir(atDir)
+            }
+            await fs.mkdir(pkgDir)
+            try {
+                assert.strictEqual(await indexedTestSelection(all, indexed), true)
             } finally {
                 await fs.rmdir(pkgDir)
             }

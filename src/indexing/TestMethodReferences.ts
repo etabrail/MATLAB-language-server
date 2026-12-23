@@ -41,6 +41,14 @@ export interface TestMethodScanHelpers {
         scope: MatlabFunctionScopeInfo,
         varName: string
     ) => boolean
+    readonly isGuaranteedReceiver: (
+        scope: MatlabFunctionScopeInfo,
+        varName: string
+    ) => boolean
+    readonly hasTrailingAt: (
+        source: SourceIndex | null,
+        afterPos: Position
+    ) => boolean
     readonly inspectChainedAccess: (
         sourceIndex: SourceIndex,
         afterOffset: number,
@@ -124,38 +132,39 @@ export async function scanTestMethodFiles (
                 scope.parentScope === classdefInfo
                 ? getDirectPresumedClassInstanceName(scope)
                 : null
-            const isGuaranteedReceiver = receiver != null &&
+            const self = receiver != null &&
                 scope instanceof MatlabFunctionScopeInfo &&
-                (scope.functionInfo.isConstructor || (scope.inputArgs.size === 1 && receiver !== 'varargin'))
-            const self = isGuaranteedReceiver &&
+                helpers.isGuaranteedReceiver(scope, receiver) &&
                 helpers.hasSingleWholeVarDef(scope, receiver) &&
                 !helpers.hasNestedWrite(scope, receiver, source)
                 ? receiver
                 : null
 
             for (const [root, variable] of scope.variables) {
-                for (const ref of variable.references) {
-                    const chain = recoverDottedChainAt(source, ref.components)
-                    if (chain.components.length === 0) continue
-                    const isReceiver = root === receiver
-                    for (let i = 1; i < chain.components.length; i++) {
-                        const member = chain.components[i]
-                        if (member.name !== name) continue
-                        if (root === self && i === 1 && !chain.hasChainedAccessAfterCallOrIndex &&
-                            !chain.hasDynamicMemberAccess && !chain.parseAmbiguous &&
-                            !isSelfTaintedAt(key, ctx.scopeKey, self, member.range.start)) {
-                            occurrences.record({ role: 'identifier', location: Location.create(uri, member.range) })
-                        } else uncertain(member.range, ref.name)
-                    }
-                    if (isReceiver && chain.hasDynamicMemberAccess) {
-                        uncertain(ref.range, ref.name)
-                    } else if (chain.hasChainedAccessAfterCallOrIndex || chain.parseAmbiguous) {
-                        const tailEndOffset = source.positionToOffset(chain.components[chain.components.length - 1].range.end)
-                        const inspected = helpers.inspectChainedAccess(source, tailEndOffset, name)
-                        if (isReceiver) {
-                            if (inspected.kind !== 'no_match' || chain.parseAmbiguous) uncertain(ref.range, ref.name)
-                        } else if (inspected.kind === 'matched_member' || inspected.kind === 'ambiguous' || chain.parseAmbiguous) {
-                            uncertain(inspected.kind === 'matched_member' && inspected.memberRange != null ? inspected.memberRange : ref.range, ref.name)
+                for (const [isDef, list] of [[false, variable.references], [true, variable.definitions]] as const) {
+                    for (const ref of list) {
+                        const chain = recoverDottedChainAt(source, ref.components)
+                        if (chain.components.length === 0) continue
+                        const isReceiver = root === receiver
+                        for (let i = 1; i < chain.components.length; i++) {
+                            const member = chain.components[i]
+                            if (member.name !== name) continue
+                            if (!isDef && root === self && i === 1 && !chain.hasChainedAccessAfterCallOrIndex &&
+                                !chain.hasDynamicMemberAccess && !chain.parseAmbiguous &&
+                                !isSelfTaintedAt(key, ctx.scopeKey, self, member.range.start)) {
+                                occurrences.record({ role: 'identifier', location: Location.create(uri, member.range) })
+                            } else uncertain(member.range, ref.name)
+                        }
+                        if (isReceiver && chain.hasDynamicMemberAccess) {
+                            uncertain(ref.range, ref.name)
+                        } else if (chain.hasDynamicMemberAccess || chain.hasChainedAccessAfterCallOrIndex || chain.parseAmbiguous) {
+                            const tailEndOffset = source.positionToOffset(chain.components[chain.components.length - 1].range.end)
+                            const inspected = helpers.inspectChainedAccess(source, tailEndOffset, name)
+                            if (isReceiver) {
+                                if (inspected.kind !== 'no_match' || chain.parseAmbiguous) uncertain(ref.range, ref.name)
+                            } else if (inspected.kind === 'matched_member' || inspected.kind === 'ambiguous' || chain.parseAmbiguous) {
+                                uncertain(inspected.kind === 'matched_member' && inspected.memberRange != null ? inspected.memberRange : ref.range, ref.name)
+                            }
                         }
                     }
                 }
@@ -166,37 +175,41 @@ export async function scanTestMethodFiles (
                     const chain = recoverDottedChainAt(source, ref.components)
                     if (chain.components.length === 0) continue
                     if (chain.components.length === 1 && chain.components[0].name === name) {
-                        const binding = helpers.resolveLocalBinding(name, ref.firstArgIdName, ctx, codeInfo, prep.inheritNestedImports)
-                        const activeImports = ctx.importTable.getActiveImportsAt(ref.range.start)
-                        if (binding?.kind === 'function' && !binding.fnInfo.isPublic) {
-                            // Shadowed by a nested or file-local subfunction (outranks class methods in MATLAB).
-                        } else if (binding?.kind === 'ambiguous_import') {
+                        if (helpers.hasTrailingAt(source, chain.components[0].range.end)) {
                             uncertain(chain.components[0].range, ref.name)
-                        } else if (binding == null && !chain.isFunctionHandle &&
-                            !activeImports.isAmbiguous && activeImports.exactByAlias.has(name)) {
-                            // Bound to an unambiguous explicit exact import; cannot dispatch to the test method.
-                        } else if (
-                            binding?.kind === 'method' &&
-                            !chain.isFunctionHandle &&
-                            self != null &&
-                            ref.firstArgIdName === self &&
-                            !chain.hasChainedAccessAfterCallOrIndex &&
-                            !chain.hasDynamicMemberAccess &&
-                            !chain.parseAmbiguous &&
-                            !isSelfTaintedAt(key, ctx.scopeKey, self, chain.components[0].range.start) &&
-                            !activeImports.isAmbiguous &&
-                            activeImports.wildcardPrefixes.length === 0
-                        ) {
-                            occurrences.record({ role: 'identifier', location: Location.create(uri, chain.components[0].range) })
                         } else {
-                            uncertain(chain.components[0].range, ref.name)
+                            const binding = helpers.resolveLocalBinding(name, ref.firstArgIdName, ctx, codeInfo, prep.inheritNestedImports)
+                            const activeImports = ctx.importTable.getActiveImportsAt(ref.range.start)
+                            if (binding?.kind === 'function' && !binding.fnInfo.isPublic) {
+                                // Shadowed by a nested or file-local subfunction (outranks class methods in MATLAB).
+                            } else if (binding?.kind === 'ambiguous_import') {
+                                uncertain(chain.components[0].range, ref.name)
+                            } else if (binding == null && !chain.isFunctionHandle &&
+                                !activeImports.isAmbiguous && activeImports.exactByAlias.has(name)) {
+                                // Bound to an unambiguous explicit exact import; cannot dispatch to the test method.
+                            } else if (
+                                binding?.kind === 'method' &&
+                                !chain.isFunctionHandle &&
+                                self != null &&
+                                ref.firstArgIdName === self &&
+                                !chain.hasChainedAccessAfterCallOrIndex &&
+                                !chain.hasDynamicMemberAccess &&
+                                !chain.parseAmbiguous &&
+                                !isSelfTaintedAt(key, ctx.scopeKey, self, chain.components[0].range.start) &&
+                                !activeImports.isAmbiguous &&
+                                activeImports.wildcardPrefixes.length === 0
+                            ) {
+                                occurrences.record({ role: 'identifier', location: Location.create(uri, chain.components[0].range) })
+                            } else {
+                                uncertain(chain.components[0].range, ref.name)
+                            }
                         }
                     } else if (chain.components.length > 1) {
                         for (const member of chain.components) {
                             if (member.name === name) uncertain(member.range, ref.name)
                         }
                     }
-                    if (chain.hasChainedAccessAfterCallOrIndex || chain.parseAmbiguous) {
+                    if (chain.hasDynamicMemberAccess || chain.hasChainedAccessAfterCallOrIndex || chain.parseAmbiguous) {
                         const tailEndOffset = source.positionToOffset(chain.components[chain.components.length - 1].range.end)
                         const inspected = helpers.inspectChainedAccess(source, tailEndOffset, name)
                         if (inspected.kind === 'matched_member' || inspected.kind === 'ambiguous' || chain.parseAmbiguous) {
@@ -219,7 +232,7 @@ export async function scanTestMethodFiles (
                 }
                 if (recovered.hasDynamicMemberAccess && isTargetClassRef) {
                     uncertain(classRef.range, classRef.name)
-                } else if (recovered.hasChainedAccessAfterCallOrIndex || recovered.parseAmbiguous) {
+                } else if (recovered.hasDynamicMemberAccess || recovered.hasChainedAccessAfterCallOrIndex || recovered.parseAmbiguous) {
                     const lastComp = recovered.trailingComponents[recovered.trailingComponents.length - 1] ?? classRef
                     const tailEndOffset = source.positionToOffset(lastComp.range.end)
                     const inspected = helpers.inspectChainedAccess(source, tailEndOffset, name)

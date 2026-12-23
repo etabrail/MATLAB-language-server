@@ -803,7 +803,32 @@ function isGuaranteedClassInstanceReceiver (
     if (getDirectPresumedClassInstanceName(scope) !== varName) {
         return false
     }
-    return scope.functionInfo.isConstructor || (scope.inputArgs.size === 1 && varName !== 'varargin')
+    return scope.functionInfo.isConstructor || varName !== 'varargin'
+}
+
+function hasTrailingAtOperator (source: SourceIndex | null, afterPos: Position): boolean {
+    if (source == null) {
+        return false
+    }
+    const text = source.text
+    let i = source.positionToOffset(afterPos)
+    while (i < text.length) {
+        const ch = text[i]
+        if (ch === ' ' || ch === '\t') {
+            i += 1
+            continue
+        }
+        if (text.startsWith('...', i)) {
+            const nl = text.indexOf('\n', i + 3)
+            if (nl < 0) {
+                return false
+            }
+            i = nl + 1
+            continue
+        }
+        return ch === '@'
+    }
+    return false
 }
 
 function hasDescendantNestedWriteToVar (
@@ -1224,7 +1249,8 @@ function resolveVarMemberInClass (
     localDeclarations: Location[],
     trackedView?: TrackedFileInfoView,
     sourceIndex: SourceIndex | null = null,
-    requestType?: RequestType
+    requestType?: RequestType,
+    isDefinition: boolean = false
 ): TargetDescriptor | null {
     if (selectedComponentIndex <= 0 || varRef.components.length < 2) {
         return null
@@ -1272,6 +1298,7 @@ function resolveVarMemberInClass (
                         }
                         const chain = sourceIndex != null ? recoverDottedChainAt(sourceIndex, varRef.components) : null
                         const allowTestMethod =
+                            !isDefinition &&
                             cur === enclosingScope &&
                             cur.parentScope === classdefInfo &&
                             isGuaranteedClassInstanceReceiver(cur, firstComponentName) &&
@@ -1660,66 +1687,69 @@ export function inspectTargetLocally (
 
     // 3. Check variables in enclosing scope (definitions, references, and `persistent` declarations)
     for (const varInfo of enclosingCtx.scope.variables.values()) {
-        for (const varOccurrence of [...varInfo.definitions, ...varInfo.references]) {
-            if (!isPositionWithinRange(position, varOccurrence.range)) {
-                continue
-            }
-            const selectedIdx = varOccurrence.components.findIndex(c => isPositionWithinRange(position, c.range))
-            if (selectedIdx < 0) {
-                continue
-            }
-            if (selectedIdx === 0) {
-                const varName = varOccurrence.components[0].name
-                let effectiveLocations = localLocations
-                let effectiveDeclarations = localDeclarations
-                let hasDescendantUnboundRef = false
-                if (enclosingCtx.scope instanceof MatlabFunctionScopeInfo) {
-                    const releaseAware = collectReleaseAwareVariableLocations(
+        for (const [isDef, list] of [[true, varInfo.definitions], [false, varInfo.references]] as const) {
+            for (const varOccurrence of list) {
+                if (!isPositionWithinRange(position, varOccurrence.range)) {
+                    continue
+                }
+                const selectedIdx = varOccurrence.components.findIndex(c => isPositionWithinRange(position, c.range))
+                if (selectedIdx < 0) {
+                    continue
+                }
+                if (selectedIdx === 0) {
+                    const varName = varOccurrence.components[0].name
+                    let effectiveLocations = localLocations
+                    let effectiveDeclarations = localDeclarations
+                    let hasDescendantUnboundRef = false
+                    if (enclosingCtx.scope instanceof MatlabFunctionScopeInfo) {
+                        const releaseAware = collectReleaseAwareVariableLocations(
+                            varName,
+                            enclosingCtx.scope,
+                            ownedScopes,
+                            codeInfo,
+                            sourceIndex,
+                            inheritNestedImports
+                        )
+                        effectiveLocations = mergeUniqueLocations(localLocations, releaseAware.locations)
+                        effectiveDeclarations = mergeUniqueLocations(localDeclarations, releaseAware.declarations)
+                        hasDescendantUnboundRef = releaseAware.hasDescendantUnboundRef
+                    }
+                    return classifyVariableTarget(
                         varName,
                         enclosingCtx.scope,
-                        ownedScopes,
-                        codeInfo,
                         sourceIndex,
-                        inheritNestedImports
+                        effectiveLocations,
+                        effectiveDeclarations,
+                        hasDescendantUnboundRef
                     )
-                    effectiveLocations = mergeUniqueLocations(localLocations, releaseAware.locations)
-                    effectiveDeclarations = mergeUniqueLocations(localDeclarations, releaseAware.declarations)
-                    hasDescendantUnboundRef = releaseAware.hasDescendantUnboundRef
                 }
-                return classifyVariableTarget(
-                    varName,
-                    enclosingCtx.scope,
-                    sourceIndex,
-                    effectiveLocations,
-                    effectiveDeclarations,
-                    hasDescendantUnboundRef
-                )
-            }
-            if (enclosingCtx.scope instanceof MatlabFunctionScopeInfo) {
-                const resolvedMember = resolveVarMemberInClass(
-                    varOccurrence,
-                    selectedIdx,
-                    enclosingCtx.scope,
-                    codeInfo,
-                    fileInfoIndex,
-                    documentManager,
+                if (enclosingCtx.scope instanceof MatlabFunctionScopeInfo) {
+                    const resolvedMember = resolveVarMemberInClass(
+                        varOccurrence,
+                        selectedIdx,
+                        enclosingCtx.scope,
+                        codeInfo,
+                        fileInfoIndex,
+                        documentManager,
+                        localLocations,
+                        localDeclarations,
+                        trackedView,
+                        sourceIndex,
+                        requestType,
+                        isDef
+                    )
+                    if (resolvedMember != null) {
+                        return resolvedMember
+                    }
+                }
+                return {
+                    kind: 'unsupported',
+                    symbolScope: 'file',
+                    selectedDeclarationKind: 'usage',
+                    reason: 'Cross-file references for untyped dotted member access are not supported because MATLAB receiver types are dynamic.',
                     localLocations,
-                    localDeclarations,
-                    trackedView,
-                    sourceIndex,
-                    requestType
-                )
-                if (resolvedMember != null) {
-                    return resolvedMember
+                    localDeclarations
                 }
-            }
-            return {
-                kind: 'unsupported',
-                symbolScope: 'file',
-                selectedDeclarationKind: 'usage',
-                reason: 'Cross-file references for untyped dotted member access are not supported because MATLAB receiver types are dynamic.',
-                localLocations,
-                localDeclarations
             }
         }
     }
@@ -1978,6 +2008,7 @@ export function inspectTargetLocally (
                             !recovered.hasChainedAccessAfterCallOrIndex &&
                             !recovered.hasDynamicMemberAccess &&
                             !recovered.parseAmbiguous &&
+                            !hasTrailingAtOperator(sourceIndex, recovered.components[0].range.end) &&
                             ref.firstArgIdName != null &&
                             isGuaranteedClassInstanceReceiver(enclosingCtx.scope, ref.firstArgIdName) &&
                             hasSingleWholeVarDefinition(enclosingCtx.scope, ref.firstArgIdName) &&
@@ -5641,18 +5672,37 @@ async function verifyAndScanEntries (
                 )
                 const candidateCallee = handler?.name ?? (directShadowed ? null : directCallee)
                 const evalImports = evalScopeCtx?.importTable.getScopeImports()
-                const importAffected = candidateCallee != null && evalImports != null && (
-                    evalImports.isAmbiguous ||
-                    evalImports.exactByAlias.has(candidateCallee.split('.')[0]) ||
-                    evalImports.wildcardPrefixes.length > 0
-                )
-                const callee = importAffected ? null : candidateCallee
-                if (callee != null) {
-                    const result = await resolveExpressionFileOnly(callee, fileUri, evalCall.scopeKey, deps.pathResolver)
+                if (candidateCallee != null && evalImports?.isAmbiguous !== true) {
+                    const dotIdx = candidateCallee.indexOf('.')
+                    const lead = dotIdx >= 0 ? candidateCallee.slice(0, dotIdx) : candidateCallee
+                    const tail = dotIdx >= 0 ? candidateCallee.slice(dotIdx) : ''
+                    const exactImported = evalImports?.exactByAlias.get(lead)
+                    const resolveExprs: string[] = exactImported != null
+                        ? [`${exactImported}${tail}`]
+                        : [
+                                ...(evalImports?.wildcardPrefixes.map(prefix => `${prefix}.${candidateCallee}`) ?? []),
+                                candidateCallee
+                            ]
+                    let result: Awaited<ReturnType<typeof resolveExpressionFileOnly>> | null = null
+                    let resolvedExpr: string = candidateCallee
+                    for (const expr of resolveExprs) {
+                        const res = await resolveExpressionFileOnly(expr, fileUri, evalCall.scopeKey, deps.pathResolver)
+                        if (res.status === 'error') {
+                            throw new ResponseError(
+                                ErrorCodes.InternalError,
+                                `PathResolver failed while verifying "${expr}" from "${fileUri}": ${res.message}`
+                            )
+                        }
+                        if (res.status === 'resolved') {
+                            result = res
+                            resolvedExpr = expr
+                            break
+                        }
+                    }
                     // The callback invocation shares its only editable site with the handle definition.
                     // Keep the invocation unresolved until the usual scan proves that exact binding.
                     if (handler != null && target.kind === 'public_function' && handler.name === target.name &&
-                        result.status === 'resolved' && result.canonicalKey === target.canonicalDefKey) {
+                        result?.status === 'resolved' && result.canonicalKey === target.canonicalDefKey) {
                         const key = referenceLocationKey(Location.create(fileUri, handler.range))
                         const group = capturedInvocations.get(key) ?? []
                         group.push({
@@ -5665,9 +5715,9 @@ async function verifyAndScanEntries (
                         capturedInvocations.set(key, group)
                         continue
                     }
-                    const matchesTestMethodName = target.kind === 'test_method' && callee === target.name
-                    if (!matchesTestMethodName && result.status === 'resolved' && result.canonicalKey !== binding.canonicalDefKey) {
-                        const fn = preparedByKey.get(result.canonicalKey)?.codeInfo.globalScopeInfo.functionScopes.get(callee.split('.').pop() ?? callee)
+                    const matchesTestMethodName = target.kind === 'test_method' && candidateCallee === target.name
+                    if (!matchesTestMethodName && result?.status === 'resolved' && result.canonicalKey !== binding.canonicalDefKey) {
+                        const fn = preparedByKey.get(result.canonicalKey)?.codeInfo.globalScopeInfo.functionScopes.get(resolvedExpr.split('.').pop() ?? resolvedExpr)
                         if (fn?.isPublic === true && !fn.isMethod) continue
                     }
                 }
@@ -5698,7 +5748,8 @@ async function verifyAndScanEntries (
                         ? parts.every(part => !inventory.packageNames.has(part.toLowerCase()) && !inventory.nonPackageSymbols.has(part.toLowerCase()))
                         : (!inventory.packageNames.has(parts[0].toLowerCase()) && !inventory.nonPackageSymbols.has(parts[0].toLowerCase()))
                     if (partsClean &&
-                        (testMethodNameLower == null || !inventory.nonPackageSymbols.has(testMethodNameLower))) {
+                        (testMethodNameLower == null ||
+                            (!inventory.nonPackageSymbols.has(testMethodNameLower) && !inventory.packageNames.has(testMethodNameLower)))) {
                         for (const call of prep.dynamic.cdCalls) verifiedCd.add(call)
                     }
                 }
@@ -5711,7 +5762,8 @@ async function verifyAndScanEntries (
                 const inventory = await collectFolderSymbolInventory(dir, folderInventoryCache)
                 if (inventory == null || parts.some(part => inventory.nonPackageSymbols.has(part.toLowerCase()) ||
                     inventory.packageNames.has(part.toLowerCase())) ||
-                    (testMethodNameLower != null && inventory.nonPackageSymbols.has(testMethodNameLower))) continue
+                    (testMethodNameLower != null &&
+                        (inventory.nonPackageSymbols.has(testMethodNameLower) || inventory.packageNames.has(testMethodNameLower)))) continue
                 verifiedCd.add(visit.enter)
                 verifiedCd.add(visit.restore)
             }
@@ -6011,6 +6063,8 @@ async function verifyAndScanEntries (
                 resolveLocalBinding: findLocalFunctionOrMethodBinding,
                 hasNestedWrite: hasDescendantNestedWriteToVar,
                 hasSingleWholeVarDef: hasSingleWholeVarDefinition,
+                isGuaranteedReceiver: isGuaranteedClassInstanceReceiver,
+                hasTrailingAt: hasTrailingAtOperator,
                 inspectChainedAccess: inspectChainedOrDynamicReceiverAccess
             },
             occurrences,
