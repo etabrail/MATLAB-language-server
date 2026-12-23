@@ -66,11 +66,13 @@ export interface FieldPathProviderDependencies {
 
 class FieldPathProvider {
     private latestSolve: { readonly key: string, readonly promise: Promise<CachedWorkspaceFieldSolve> } | null = null
+    private truncatedCacheKey: string | null = null
 
     constructor (private readonly deps: FieldPathProviderDependencies) {}
 
     invalidateCache (): void {
         this.latestSolve = null
+        this.truncatedCacheKey = null
     }
 
     private computeSnapshotSolveKey (
@@ -113,7 +115,10 @@ class FieldPathProvider {
     private async getOrBuildWorkspaceSolve (
         cacheKey: string,
         solveOptions: Parameters<typeof buildWorkspaceFieldSolveCache>[0]
-    ): Promise<CachedWorkspaceFieldSolve> {
+    ): Promise<CachedWorkspaceFieldSolve | undefined> {
+        if (this.truncatedCacheKey === cacheKey) {
+            return undefined
+        }
         const current = this.latestSolve
         if (current != null && current.key === cacheKey) {
             return await current.promise
@@ -121,6 +126,7 @@ class FieldPathProvider {
         const promise = buildWorkspaceFieldSolveCache(solveOptions).then(
             solved => {
                 if (solved.cursorMapTruncated && this.latestSolve?.promise === promise) {
+                    this.truncatedCacheKey = cacheKey
                     this.latestSolve = null
                 }
                 return solved

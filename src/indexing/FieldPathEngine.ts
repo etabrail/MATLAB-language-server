@@ -491,6 +491,7 @@ interface FieldSolverPassResult {
     readonly callEdgeSigs: Set<string>
     readonly recordedAccesses: RecordedAccess[]
     readonly matchingCursors: RecordedFieldCursor[]
+    readonly cursorMapTruncated: boolean
     readonly unlinkedAccesses: UnlinkedAccessRecord[]
     readonly unspecializedLocalHelperScopes: Set<string>
     readonly changed: boolean
@@ -3349,6 +3350,106 @@ const MAX_CACHED_WORKSPACE_CURSORS = 50_000
 
 type RecordedFieldCursor = RecordedCursorSite | RecordedStructCursorSite
 
+/**
+ * Collects recorded field/struct cursors for a solver pass.
+ *
+ * When `dedup` is true (whole-workspace cache mode), entries sharing an exact cursor identity
+ * merge their version sets in place so repeated helper specializations and unrolled loops never
+ * inflate cursor storage or trigger spurious cache truncation.
+ */
+class CursorCollector {
+    private readonly list: RecordedFieldCursor[] = []
+    private readonly usageByKey = new Map<string, { readonly site: RecordedCursorSite, readonly versions: Set<VersionId> }>()
+    private readonly shapeByKey = new Map<string, { readonly site: RecordedStructCursorSite, readonly versions: Set<VersionId> }>()
+    private readonly paramKeyByScopeAndVar = new Map<string, string>()
+    private _truncated = false
+
+    constructor (private readonly dedup: boolean) {}
+
+    get truncated (): boolean {
+        return this._truncated
+    }
+
+    push (item: RecordedFieldCursor): void {
+        if (!this.dedup) {
+            this.list.push(item)
+            return
+        }
+        if ('path' in item) {
+            const r = item.range
+            const key = `${item.scopeKey}\0${r.start.line}:${r.start.character}-${r.end.line}:${r.end.character}\0${item.cursorKind}\0${item.rootVarName}\0${pathToKey(item.basePath ?? [])}\0${pathToKey(item.path)}\0${item.unsupportedReason ?? ''}`
+            const existing = this.usageByKey.get(key)
+            if (existing != null) {
+                for (const v of item.versions) existing.versions.add(v)
+                return
+            }
+            if (this.usageByKey.size + this.shapeByKey.size >= MAX_CACHED_WORKSPACE_CURSORS) {
+                this._truncated = true
+                return
+            }
+            const versions = new Set(item.versions)
+            this.usageByKey.set(key, { site: { ...item, versions }, versions })
+            return
+        }
+        const r = item.range
+        const key = `${item.scopeKey}\0${r.start.line}:${r.start.character}-${r.end.line}:${r.end.character}\0${item.cursorKind}\0${item.rootVarName}\0${pathToKey(item.prefixPath)}\0${item.unsupportedReason ?? ''}`
+        const effVersions = item.guardedValues ?? item.versions
+        const existing = this.shapeByKey.get(key)
+        if (existing != null) {
+            for (const v of effVersions) existing.versions.add(v)
+            return
+        }
+        if (this.usageByKey.size + this.shapeByKey.size >= MAX_CACHED_WORKSPACE_CURSORS) {
+            this._truncated = true
+            return
+        }
+        const versions = new Set(effVersions)
+        const site: RecordedStructCursorSite = {
+            range: item.range,
+            rootVarName: item.rootVarName,
+            prefixPath: item.prefixPath,
+            enclosingScope: item.enclosingScope,
+            scopeKey: item.scopeKey,
+            cursorKind: item.cursorKind,
+            versions,
+            ...(item.unsupportedReason != null ? { unsupportedReason: item.unsupportedReason } : {})
+        }
+        this.shapeByKey.set(key, { site, versions })
+        if (item.cursorKind === 'param') {
+            this.paramKeyByScopeAndVar.set(`${item.scopeKey}\0${item.rootVarName}`, key)
+        }
+    }
+
+    rebindParam (scopeKey: string, rootVarName: string, versions: VersionSet): void {
+        if (!this.dedup) {
+            for (let ci = 0; ci < this.list.length; ci++) {
+                const c = this.list[ci]
+                if (c.cursorKind === 'param' && c.rootVarName === rootVarName && c.scopeKey === scopeKey) {
+                    this.list[ci] = { ...c, versions }
+                }
+            }
+            return
+        }
+        const key = this.paramKeyByScopeAndVar.get(`${scopeKey}\0${rootVarName}`)
+        if (key == null) return
+        const existing = this.shapeByKey.get(key)
+        if (existing != null) {
+            const nextVersions = new Set(versions)
+            this.shapeByKey.set(key, { site: { ...existing.site, versions: nextVersions }, versions: nextVersions })
+        }
+    }
+
+    toArray (): RecordedFieldCursor[] {
+        if (!this.dedup) {
+            return this.list
+        }
+        const out: RecordedFieldCursor[] = []
+        for (const entry of this.usageByKey.values()) out.push(entry.site)
+        for (const entry of this.shapeByKey.values()) out.push(entry.site)
+        return out
+    }
+}
+
 interface WorkspaceFieldGraphBuildResult<C extends RecordedFieldCursor> {
     readonly sourcesByUri: ReadonlyMap<string, SymbolSourceRecord>
     readonly targetIR: FileFieldPathIR
@@ -3938,7 +4039,7 @@ async function buildWorkspaceFieldGraphCore (
             iterAccesses.push(created)
             return visit
         }
-        const iterCursors: RecordedFieldCursor[] = []
+        const iterCursors = new CursorCollector(cursorRequest.kind === 'all')
         const iterUnlinked: UnlinkedAccessRecord[] = []
         const iterPendingMerges: PendingStructMerge[] = []
         const iterPendingMergesById = new Map<VersionId, PendingStructMerge>()
@@ -4035,12 +4136,12 @@ async function buildWorkspaceFieldGraphCore (
 
             const shouldRecordUsageCursor = (range: Range): boolean => {
                 if (!recordTarget) return false
-                if (cursorRequest.kind === 'all') return iterCursors.length < MAX_CACHED_WORKSPACE_CURSORS
+                if (cursorRequest.kind === 'all') return !iterCursors.truncated
                 return cursorRequest.kind === 'usage' && isPositionWithinRange(cursorRequest.position, range)
             }
             const shouldRecordStructCursor = (range: Range): boolean => {
                 if (!recordTarget || helperContext != null) return false
-                if (cursorRequest.kind === 'all') return iterCursors.length < MAX_CACHED_WORKSPACE_CURSORS
+                if (cursorRequest.kind === 'all') return !iterCursors.truncated
                 return cursorRequest.kind === 'shape' && isPositionWithinRange(cursorRequest.position, range)
             }
 
@@ -6264,6 +6365,7 @@ async function buildWorkspaceFieldGraphCore (
 
                     const nvFields = new Map<string, VersionSet>()
                     const nvFieldWrites = new Map<string, FieldPathOccurrence>()
+                    const nvCursorPlaceholders: Array<Omit<RecordedCursorSite, 'versions'>> = []
                     const dynamicSources = new Set<VersionId>()
                     let hasDynamicNv = false
                     let directStructVs: VersionSet | null = null
@@ -6290,14 +6392,13 @@ async function buildWorkspaceFieldGraphCore (
                                         originLabel: sc.qualifiedName
                                     })
                                     if (shouldRecordUsageCursor(arg.nameRange)) {
-                                        iterCursors.push({
+                                        nvCursorPlaceholders.push({
                                             range: arg.nameRange,
                                             rootVarName: nvParam.paramName,
                                             path: [canonicalField],
                                             enclosingScope: sc.qualifiedName,
                                             scopeKey: sc.scopeKey,
-                                            cursorKind: 'struct_key',
-                                            versions: new Set<VersionId>() // rebound below once slId exists
+                                            cursorKind: 'struct_key'
                                         })
                                     }
                                 } else {
@@ -6342,14 +6443,13 @@ async function buildWorkspaceFieldGraphCore (
                                             originLabel: sc.qualifiedName
                                         })
                                         if (shouldRecordUsageCursor(arg.nameRange)) {
-                                            iterCursors.push({
+                                            nvCursorPlaceholders.push({
                                                 range: arg.nameRange,
                                                 rootVarName: nvParam.paramName,
                                                 path: [canonicalField],
                                                 enclosingScope: sc.qualifiedName,
                                                 scopeKey: sc.scopeKey,
-                                                cursorKind: 'struct_key',
-                                                versions: new Set<VersionId>()
+                                                cursorKind: 'struct_key'
                                             })
                                         }
                                     } else {
@@ -6380,14 +6480,13 @@ async function buildWorkspaceFieldGraphCore (
                                             originLabel: sc.qualifiedName
                                         })
                                         if (shouldRecordUsageCursor(keyRange)) {
-                                            iterCursors.push({
+                                            nvCursorPlaceholders.push({
                                                 range: keyRange,
                                                 rootVarName: nvParam.paramName,
                                                 path: [canonicalField],
                                                 enclosingScope: sc.qualifiedName,
                                                 scopeKey: sc.scopeKey,
-                                                cursorKind: 'struct_key',
-                                                versions: new Set<VersionId>()
+                                                cursorKind: 'struct_key'
                                             })
                                         }
                                     } else {
@@ -6421,14 +6520,8 @@ async function buildWorkspaceFieldGraphCore (
                             label: `${sc.qualifiedName}#nvCall(${callee.qualifiedName})@${callExpr.range.start.line + 1}`
                         })
                         nvOverrideSet = new Set([nvSlId])
-                        // Bind any call-site name-value cursor placeholders pushed above to `nvSlId`
-                        for (let ci = iterCursors.length - 1; ci >= 0; ci--) {
-                            const cur = iterCursors[ci]
-                            if (cur.cursorKind === 'struct_key' && cur.versions.size === 0 && cur.rootVarName === nvParam.paramName) {
-                                iterCursors[ci] = { ...cur, versions: nvOverrideSet }
-                            } else if (cur.versions.size > 0) {
-                                break
-                            }
+                        for (const placeholder of nvCursorPlaceholders) {
+                            iterCursors.push({ ...placeholder, versions: nvOverrideSet })
                         }
                         if (hasDynamicNv) {
                             const dynNvId = iterGraph.addNode({
@@ -7962,12 +8055,7 @@ async function buildWorkspaceFieldGraphCore (
                         })
                         const joinedSet = new Set([joinedId])
                         env.assign(posDef.paramName, joinedSet)
-                        for (let ci = 0; ci < iterCursors.length; ci++) {
-                            const c = iterCursors[ci]
-                            if (c.cursorKind === 'param' && c.rootVarName === posDef.paramName && c.scopeKey === sc.scopeKey) {
-                                iterCursors[ci] = { ...c, versions: joinedSet }
-                            }
-                        }
+                        iterCursors.rebindParam(sc.scopeKey, posDef.paramName, joinedSet)
                     } else {
                         env.assign(posDef.paramName, defVs)
                     }
@@ -8037,12 +8125,7 @@ async function buildWorkspaceFieldGraphCore (
                 // Rebind header parameter cursor (if recorded) to the merged defaults+caller version
                 const paramRange = sc.inputParamRanges[nvParam.paramIndex]
                 if (paramRange != null) {
-                    for (let ci = 0; ci < iterCursors.length; ci++) {
-                        const c = iterCursors[ci]
-                        if (c.cursorKind === 'param' && c.rootVarName === nvParam.paramName && c.scopeKey === sc.scopeKey) {
-                            iterCursors[ci] = { ...c, versions: optsSet }
-                        }
-                    }
+                    iterCursors.rebindParam(sc.scopeKey, nvParam.paramName, optsSet)
                 }
                 // Record cursors directly on `opts.FieldName` declarations inside the `arguments` block
                 for (const fieldDecl of nvParam.fields) {
@@ -8315,7 +8398,8 @@ async function buildWorkspaceFieldGraphCore (
             summaries: nextSummaries,
             callEdgeSigs: iterCallEdgeSigs,
             recordedAccesses: iterAccesses,
-            matchingCursors: iterCursors,
+            matchingCursors: iterCursors.toArray(),
+            cursorMapTruncated: iterCursors.truncated,
             unlinkedAccesses: iterUnlinked,
             unspecializedLocalHelperScopes: iterUnspecializedHelpers,
             changed,
@@ -8335,7 +8419,7 @@ async function buildWorkspaceFieldGraphCore (
         workspaceCandidates,
         unspecializedLocalHelperScopes: pass.unspecializedLocalHelperScopes,
         ...coverage,
-        cursorMapTruncated: cursorRequest.kind === 'all' && pass.matchingCursors.length >= MAX_CACHED_WORKSPACE_CURSORS
+        cursorMapTruncated: pass.cursorMapTruncated
     })
 
     // Record each candidate result with its graph so a stable pass needs no extra replay.

@@ -860,4 +860,71 @@ describe('FieldPathProvider (Wave 9a)', () => {
         )
         assert.deepStrictEqual(pShapeAfter, pShape)
     })
+
+    it('deduplicates repeated helper specialization cursors in the cached workspace solve with byte-identical results', async () => {
+        const helperSrc = [
+            'function y = readVal(s)',
+            '    y = s.val;',
+            'end'
+        ].join('\n')
+        const callerLines = ['function out = callMany()', '    out = 0;']
+        for (let i = 0; i < 20; i++) {
+            callerLines.push(`    s${i} = struct('val', ${i});`)
+            callerLines.push(`    out = out + readVal(s${i});`)
+        }
+        callerLines.push('end')
+        const h = createFieldAnalysisProviderHarness()
+        const helperUri = h.addFile('/repo/readVal.m', helperSrc)
+        const callerUri = h.addFile('/repo/callMany.m', callerLines.join('\n'))
+        h.setOnResolvePathDetailed(name => (name === 'readVal' ? makeResolvedPathResult(helperUri) : { status: 'not_found' }))
+
+        const { buildWorkspaceFieldSolveCache, findFieldPathUsages } = await import('../../../src/indexing/FieldPathEngine')
+        const eligibleKeys = new Set([canonicalFileKey(helperUri), canonicalFileKey(callerUri)])
+        const deps = {
+            fileInfoIndex: h.fileInfoIndex,
+            pathResolver: {
+                resolvePathDetailed: async (name: string) => (name === 'readVal' ? makeResolvedPathResult(helperUri) : { status: 'not_found' as const })
+            } as unknown as Parameters<typeof buildWorkspaceFieldSolveCache>[0]['deps']['pathResolver'],
+            pathEpoch: 1,
+            isUriInWorkspace: () => true,
+            inheritNestedImports: true
+        }
+        const cached = await buildWorkspaceFieldSolveCache({
+            eligibleKeys,
+            failedFiles: [],
+            skippedFiles: [],
+            workspaceDiscoveryIncomplete: false,
+            missingReleaseEnv: false,
+            deps
+        })
+        assert.strictEqual(cached.cursorMapTruncated, false)
+        const helperBucket = cached.cursorsByFileKey.get(canonicalFileKey(helperUri))
+        assert.ok(helperBucket != null)
+        // `s.val` on line 1 is deduplicated into one merged usage cursor regardless of 20 call sites
+        const valCursors = helperBucket.usage.filter(c => c.range.start.line === 1 && c.path.join('.') === 'val')
+        assert.strictEqual(valCursors.length, 1)
+
+        const cachedUsage = await findFieldPathUsages({
+            targetUri: helperUri,
+            position: { line: 1, character: 10 },
+            eligibleKeys,
+            failedFiles: [],
+            skippedFiles: [],
+            workspaceDiscoveryIncomplete: false,
+            missingReleaseEnv: false,
+            cachedSolve: cached,
+            deps
+        })
+        const uncachedUsage = await findFieldPathUsages({
+            targetUri: helperUri,
+            position: { line: 1, character: 10 },
+            eligibleKeys,
+            failedFiles: [],
+            skippedFiles: [],
+            workspaceDiscoveryIncomplete: false,
+            missingReleaseEnv: false,
+            deps
+        })
+        assert.deepStrictEqual(cachedUsage, uncachedUsage)
+    })
 })
