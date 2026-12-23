@@ -43,6 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Return hierarchical document symbols with declaration-name selection ranges when supported by the client (Addresses [mathworks/MATLAB-language-server#95](https://github.com/mathworks/MATLAB-language-server/issues/95))
 - Honor `context.includeDeclaration` for reference requests (Addresses [mathworks/MATLAB-language-server#96](https://github.com/mathworks/MATLAB-language-server/issues/96))
 
+## [1.3.17] - 2026-12-15
+
+- Applied patches for CVE-2026-140004, CVE-2026-140003, CVE-2026-140005, CVE-2026-140001, CVE-2026-140002, CVE-2026-140000, CVE-2026-137199, CVE-2026-137198, CVE-2026-137197, CVE-2026-140012, CVE-2026-140009
+
 ## [1.3.16] - 2026-11-12
 - Applied patches for CVE-2026-110095, CVE-2026-110180, CVE-2026-110306, CVE-2026-110725, CVE-2026-112943, and CVE-2026-112946
 
