@@ -769,13 +769,29 @@ class VersionGraph {
         }
     }
 
+    private frozen = false
+
+    freeze (): void {
+        this.frozen = true
+    }
+
+    isFrozen (): boolean {
+        return this.frozen
+    }
+
     allocId (prefix: string): VersionId {
+        if (this.frozen) {
+            throw new Error('Cannot allocate VersionId on a frozen VersionGraph.')
+        }
         const id = `${prefix}#${this.nextId}`
         this.nextId += 1
         return id
     }
 
     addNode (node: ValueVersionNode): VersionId {
+        if (this.frozen) {
+            throw new Error(`Cannot mutate frozen VersionGraph by adding node "${node.id}".`)
+        }
         this.nodes.set(node.id, node)
         this.indexNodeEdges(node)
         return node.id
@@ -1782,7 +1798,7 @@ class VersionGraph {
         }
     }
 
-    private canProjectAsNonScalar (baseSet: VersionSet, prefix: readonly string[]): boolean {
+    canProjectAsNonScalar (baseSet: VersionSet, prefix: readonly string[]): boolean {
         const stack = new VersionPathStack()
         const inProgress = new Set<string>()
         stack.push(baseSet, prefix)
@@ -3296,17 +3312,40 @@ class ScopeExecutionState {
     }
 }
 
-export interface FindFieldPathUsagesOptions extends WorkspaceCoverage {
-    readonly targetUri: string
-    readonly position: Position
+export interface WorkspaceFieldSolveOptions extends WorkspaceCoverage {
     readonly eligibleKeys: ReadonlySet<string>
     readonly deps: FieldPathEngineDependencies
+}
+
+export interface CachedWorkspaceFieldSolve {
+    readonly sourcesByUri: ReadonlyMap<string, SymbolSourceRecord>
+    readonly fileIRs: ReadonlyMap<string, FileFieldPathIR>
+    readonly graph: VersionGraph
+    readonly recordedAccesses: readonly RecordedAccess[]
+    readonly unlinkedAccesses: readonly UnlinkedAccessRecord[]
+    readonly workspaceCandidates: FieldCandidates
+    readonly unspecializedLocalHelperScopes: ReadonlySet<string>
+    readonly failedFiles: readonly string[]
+    readonly skippedFiles: readonly string[]
+    readonly cursorsByFileKey: ReadonlyMap<string, {
+        readonly usage: readonly RecordedCursorSite[]
+        readonly shape: readonly RecordedStructCursorSite[]
+    }>
+    readonly cursorMapTruncated: boolean
+}
+
+export interface FindFieldPathUsagesOptions extends WorkspaceFieldSolveOptions {
+    readonly targetUri: string
+    readonly position: Position
+    readonly cachedSolve?: CachedWorkspaceFieldSolve
 }
 
 export interface DescribeStructShapeOptions extends FindFieldPathUsagesOptions {
     readonly maxDepth: number
     readonly siteMode: StructShapeSiteMode
 }
+
+const MAX_CACHED_WORKSPACE_CURSORS = 50_000
 
 type RecordedFieldCursor = RecordedCursorSite | RecordedStructCursorSite
 
@@ -3326,10 +3365,9 @@ type FieldGraphOutcome<C extends RecordedFieldCursor> = Pick<FindFieldPathUsages
     | { readonly ok: false, readonly reason: string }
 )
 
-interface FieldCursorRequest {
-    readonly kind: 'usage' | 'shape'
-    readonly position: Position
-}
+type FieldCursorRequest =
+    | { readonly kind: 'usage' | 'shape', readonly position: Position }
+    | { readonly kind: 'all' }
 
 /** Preserve the committed revisions of this attempt until its selected sites can be encoded. */
 function fieldAnalysis<D> (
@@ -3495,29 +3533,62 @@ async function validateSelectedFieldCursor (
     return null
 }
 
+/**
+ * Builds a cursor-independent, frozen workspace field-graph solve that can be reused across
+ * repeated `findFieldPathUsages` and `describeStructShape` queries on the same immutable
+ * `WorkspaceAnalysisSnapshot`.
+ */
+export async function buildWorkspaceFieldSolveCache (
+    options: WorkspaceFieldSolveOptions
+): Promise<CachedWorkspaceFieldSolve> {
+    const built = await buildWorkspaceFieldGraphCore(options, null, { kind: 'all' })
+    const cursorsByFileKey = new Map<string, { usage: RecordedCursorSite[], shape: RecordedStructCursorSite[] }>()
+    for (const c of built.matchingCursors) {
+        const sepIdx = c.scopeKey.indexOf('::')
+        const fileKey = sepIdx >= 0 ? c.scopeKey.slice(0, sepIdx) : c.scopeKey
+        let bucket = cursorsByFileKey.get(fileKey)
+        if (bucket == null) {
+            bucket = { usage: [], shape: [] }
+            cursorsByFileKey.set(fileKey, bucket)
+        }
+        if ('path' in c) {
+            bucket.usage.push(c)
+        } else {
+            bucket.shape.push(c)
+        }
+    }
+    built.graph.freeze()
+    return {
+        sourcesByUri: built.sourcesByUri,
+        fileIRs: built.fileIRs,
+        graph: built.graph,
+        recordedAccesses: built.recordedAccesses,
+        unlinkedAccesses: built.unlinkedAccesses,
+        workspaceCandidates: built.workspaceCandidates,
+        unspecializedLocalHelperScopes: built.unspecializedLocalHelperScopes,
+        failedFiles: built.failedFiles,
+        skippedFiles: built.skippedFiles,
+        cursorsByFileKey,
+        cursorMapTruncated: built.cursorMapTruncated
+    }
+}
+
 async function buildWorkspaceFieldGraph (
     options: FindFieldPathUsagesOptions,
-    cursorRequest: FieldCursorRequest & { readonly kind: 'usage' }
+    cursorRequest: { readonly kind: 'usage', readonly position: Position }
 ): Promise<FieldGraphOutcome<RecordedCursorSite>>
 async function buildWorkspaceFieldGraph (
     options: FindFieldPathUsagesOptions,
-    cursorRequest: FieldCursorRequest & { readonly kind: 'shape' }
+    cursorRequest: { readonly kind: 'shape', readonly position: Position }
 ): Promise<FieldGraphOutcome<RecordedStructCursorSite>>
 async function buildWorkspaceFieldGraph (
     options: FindFieldPathUsagesOptions,
-    cursorRequest: FieldCursorRequest
+    cursorRequest: { readonly kind: 'usage' | 'shape', readonly position: Position }
 ): Promise<FieldGraphOutcome<RecordedFieldCursor>> {
-    const { targetUri, eligibleKeys, deps } = options
-    const canonicalTargetUri = toCanonicalFileUri(targetUri)
+    const canonicalTargetUri = toCanonicalFileUri(options.targetUri)
     const targetKey = canonicalFileKey(canonicalTargetUri)
 
-    // 1. Extract cached FileFieldPathIR for every eligible indexed workspace file
-    const fileIRs = new Map<string, FileFieldPathIR>()
-    const allScopesByKey = new Map<string, ScopeFieldIR>()
-    const workspaceCandidates = new FieldCandidates()
-    const workspaceResolvableNamesLower = new Set<string>()
-
-    if (!eligibleKeys.has(targetKey)) {
+    if (!options.eligibleKeys.has(targetKey)) {
         return {
             ok: false,
             failedFiles: options.failedFiles,
@@ -3525,6 +3596,99 @@ async function buildWorkspaceFieldGraph (
             reason: `Target file is excluded from indexed workspace analysis: ${canonicalTargetUri}`
         }
     }
+
+    // Fast path: reuse an immutable snapshot-keyed workspace field solve without re-running fixed-point propagation
+    const cached = options.cachedSolve
+    if (cached != null && !cached.cursorMapTruncated) {
+        const targetIR = cached.fileIRs.get(targetKey)
+        if (targetIR == null) {
+            return {
+                ok: false,
+                failedFiles: cached.failedFiles,
+                skippedFiles: cached.skippedFiles,
+                reason: `Target file lacks a verified indexed source: ${canonicalTargetUri}`
+            }
+        }
+        const bucket = cached.cursorsByFileKey.get(targetKey)
+        const matchingCursors: RecordedFieldCursor[] = []
+        if (bucket != null) {
+            const list = cursorRequest.kind === 'usage' ? bucket.usage : bucket.shape
+            for (const c of list) {
+                if (isPositionWithinRange(cursorRequest.position, c.range)) {
+                    matchingCursors.push(c)
+                }
+            }
+        }
+        return {
+            ok: true,
+            failedFiles: cached.failedFiles,
+            skippedFiles: cached.skippedFiles,
+            data: {
+                sourcesByUri: cached.sourcesByUri,
+                targetIR,
+                graph: cached.graph,
+                recordedAccesses: cached.recordedAccesses,
+                matchingCursors,
+                unlinkedAccesses: cached.unlinkedAccesses,
+                workspaceCandidates: cached.workspaceCandidates.clone(),
+                unspecializedLocalHelperScopes: cached.unspecializedLocalHelperScopes
+            }
+        }
+    }
+
+    const core = await buildWorkspaceFieldGraphCore(options, targetKey, cursorRequest)
+    const targetIR = core.fileIRs.get(targetKey)
+    if (targetIR == null) {
+        return {
+            ok: false,
+            failedFiles: core.failedFiles,
+            skippedFiles: core.skippedFiles,
+            reason: `Target file lacks a verified indexed source: ${canonicalTargetUri}`
+        }
+    }
+    return {
+        ok: true,
+        failedFiles: core.failedFiles,
+        skippedFiles: core.skippedFiles,
+        data: {
+            sourcesByUri: core.sourcesByUri,
+            targetIR,
+            graph: core.graph,
+            recordedAccesses: core.recordedAccesses,
+            matchingCursors: core.matchingCursors,
+            unlinkedAccesses: core.unlinkedAccesses,
+            workspaceCandidates: core.workspaceCandidates,
+            unspecializedLocalHelperScopes: core.unspecializedLocalHelperScopes
+        }
+    }
+}
+
+interface WorkspaceFieldGraphCoreResult {
+    readonly sourcesByUri: ReadonlyMap<string, SymbolSourceRecord>
+    readonly fileIRs: ReadonlyMap<string, FileFieldPathIR>
+    readonly graph: VersionGraph
+    readonly recordedAccesses: readonly RecordedAccess[]
+    readonly matchingCursors: RecordedFieldCursor[]
+    readonly unlinkedAccesses: readonly UnlinkedAccessRecord[]
+    readonly workspaceCandidates: FieldCandidates
+    readonly unspecializedLocalHelperScopes: ReadonlySet<string>
+    readonly failedFiles: readonly string[]
+    readonly skippedFiles: readonly string[]
+    readonly cursorMapTruncated: boolean
+}
+
+async function buildWorkspaceFieldGraphCore (
+    options: WorkspaceFieldSolveOptions,
+    targetKey: string | null,
+    cursorRequest: FieldCursorRequest
+): Promise<WorkspaceFieldGraphCoreResult> {
+    const { eligibleKeys, deps } = options
+
+    // 1. Extract cached FileFieldPathIR for every eligible indexed workspace file
+    const fileIRs = new Map<string, FileFieldPathIR>()
+    const allScopesByKey = new Map<string, ScopeFieldIR>()
+    const workspaceCandidates = new FieldCandidates()
+    const workspaceResolvableNamesLower = new Set<string>()
 
     const sourcesByUri = new Map<string, SymbolSourceRecord>()
     const failed = new Map(options.failedFiles.map(uri => [canonicalFileKey(uri), uri]))
@@ -3580,12 +3744,18 @@ async function buildWorkspaceFieldGraph (
         failedFiles: Array.from(failed.values()).sort(),
         skippedFiles: Array.from(skipped.values()).sort()
     }
-    const indexedTargetIR = fileIRs.get(targetKey)
-    if (indexedTargetIR == null) {
+    if (targetKey != null && !fileIRs.has(targetKey)) {
         return {
-            ok: false,
+            sourcesByUri,
+            fileIRs,
+            graph: new VersionGraph(),
+            recordedAccesses: [],
+            matchingCursors: [],
+            unlinkedAccesses: [],
+            workspaceCandidates,
+            unspecializedLocalHelperScopes: new Set(),
             ...coverage,
-            reason: `Target file lacks a verified indexed source: ${canonicalTargetUri}`
+            cursorMapTruncated: false
         }
     }
 
@@ -3604,7 +3774,6 @@ async function buildWorkspaceFieldGraph (
             cellFlows.set(sc.scopeKey, new PersistentCellFlow(sc, fieldCalls, memoized))
         }
     }
-    const targetIR = indexedTargetIR
 
     // 3. Joint Bounded Fixed-Point Construction of Directed Value-Version Graph & Summaries
     //    Use a deterministic single-pass graph per iteration while tracking convergence by
@@ -3796,7 +3965,7 @@ async function buildWorkspaceFieldGraph (
             callSiteConditional = false,
             switchInput?: { expr: FieldExpr, value: FieldStaticValue, emptyRest?: boolean }
         ): { readonly outputs: VersionSet[], readonly callerEvalMutated: boolean, readonly baseEvalMutated: boolean } => {
-            const recordTarget = sc.fileKey === targetKey && switchInput == null
+            const recordTarget = (cursorRequest.kind === 'all' || sc.fileKey === targetKey) && switchInput == null
             const hasKeySpecParams = sc.keyParamIndices.length > 0 || sc.keyListParamIndices.length > 0 || keyFacts.domains.fallback(sc) != null
             const isUnspecializedLocalHelper =
                 helperContext == null &&
@@ -3864,17 +4033,25 @@ async function buildWorkspaceFieldGraph (
             let callerEvalMutated = sc.hasCallerWorkspaceMutation
             let baseEvalMutated = sc.hasBaseWorkspaceMutation
 
-            const shouldRecordUsageCursor = (range: Range): boolean =>
-                recordTarget && cursorRequest.kind === 'usage' && isPositionWithinRange(cursorRequest.position, range)
-            const shouldRecordStructCursor = (range: Range): boolean =>
-                recordTarget && cursorRequest.kind === 'shape' && helperContext == null && isPositionWithinRange(cursorRequest.position, range)
+            const shouldRecordUsageCursor = (range: Range): boolean => {
+                if (!recordTarget) return false
+                if (cursorRequest.kind === 'all') return iterCursors.length < MAX_CACHED_WORKSPACE_CURSORS
+                return cursorRequest.kind === 'usage' && isPositionWithinRange(cursorRequest.position, range)
+            }
+            const shouldRecordStructCursor = (range: Range): boolean => {
+                if (!recordTarget || helperContext != null) return false
+                if (cursorRequest.kind === 'all') return iterCursors.length < MAX_CACHED_WORKSPACE_CURSORS
+                return cursorRequest.kind === 'shape' && isPositionWithinRange(cursorRequest.position, range)
+            }
 
             // Initialize formal input parameters
             const isGuaranteedSelfReceiver =
                 sc.isClassMethod &&
                 !sc.isStaticMethod &&
                 !sc.isConstructor &&
-                !OVERLOADABLE_OPERATOR_METHODS.has(sc.shortName)
+                !OVERLOADABLE_OPERATOR_METHODS.has(sc.shortName) &&
+                sc.inputParams.length === 1 &&
+                sc.inputParams[0] !== 'varargin'
             for (let k = 0; k < sc.inputParams.length; k++) {
                 const pName = sc.inputParams[k]
                 if (pName == null) {
@@ -4720,7 +4897,18 @@ async function buildWorkspaceFieldGraph (
                         }
                         const baseVs = evalExpr(expr.base, conditional, curEnv)
                         for (const idx of expr.indexExprs) {
-                            evalExpr(idx, conditional, curEnv)
+                            const idxVs = evalExpr(idx, conditional, curEnv)
+                            if (idx.kind === 'name_value_arg' && idxVs.size > 0) {
+                                iterGraph.addTaint(idxVs, {
+                                    uri: sc.uri,
+                                    range: expr.range,
+                                    expression: expr.rawText,
+                                    pathScope: { kind: 'all' },
+                                    kind: 'unresolved_call_edge',
+                                    role: 'reader',
+                                    reason: `Struct value passed via named argument "${idx.rawText}" to unmodeled method/handle call "${expr.rawText}".`
+                                })
+                            }
                         }
                         // A direct slice passed to a read-only comparison has no
                         // field selector. Its index expressions still run above.
@@ -5486,6 +5674,9 @@ async function buildWorkspaceFieldGraph (
                     case 'call': {
                         return evalCallExpr(expr, conditional, curEnv, 0)[0] ?? new Set()
                     }
+                    case 'name_value_arg': {
+                        return evalExpr(expr.valueExpr, conditional, curEnv)
+                    }
                     case 'anonymous_func': {
                         // Capture free variables at handle-creation time and evaluate inline body reads!
                         const capturedSet = new Set<VersionId>()
@@ -6057,6 +6248,210 @@ async function buildWorkspaceFieldGraph (
 
                 // Resolved workspace callee `resolved`!
                 const callee = resolved
+                // Bind MATLAB R2021a+ `arguments` name-value struct parameters (Name=Value, 'Name', Value, or scalar struct)
+                if (callee.nameValueParams.length > 0) {
+                    const nvParam = callee.nameValueParams[callee.nameValueParams.length - 1]
+                    const nvIdx = nvParam.paramIndex
+                    const resolveNvField = (rawName: string): string | null => {
+                        const lower = rawName.toLowerCase()
+                        const exact = nvParam.fields.find(f => f.fieldName.toLowerCase() === lower)
+                        if (exact != null) {
+                            return exact.fieldName
+                        }
+                        const prefixMatches = nvParam.fields.filter(f => f.fieldName.toLowerCase().startsWith(lower))
+                        return prefixMatches.length === 1 ? prefixMatches[0].fieldName : null
+                    }
+
+                    const nvFields = new Map<string, VersionSet>()
+                    const nvFieldWrites = new Map<string, FieldPathOccurrence>()
+                    const dynamicSources = new Set<VersionId>()
+                    let hasDynamicNv = false
+                    let directStructVs: VersionSet | null = null
+
+                    if (callee.hasRepeatingArgs || callee.hasVarargin) {
+                        // Variable-length positional args before `opts`: bind explicit `Name=Value` args cleanly,
+                        // and conservatively taint whenever extra positional args could carry classic pairs.
+                        let positionalCount = 0
+                        for (let aIdx = 0; aIdx < callExpr.args.length; aIdx++) {
+                            const arg = callExpr.args[aIdx]
+                            const aVs = argVersions[aIdx] ?? new Set<VersionId>()
+                            if (arg.kind === 'name_value_arg') {
+                                const canonicalField = resolveNvField(arg.name)
+                                if (canonicalField != null) {
+                                    nvFields.set(canonicalField, aVs)
+                                    nvFieldWrites.set(canonicalField, {
+                                        uri: sc.uri,
+                                        range: arg.nameRange,
+                                        enclosingScope: sc.qualifiedName,
+                                        expression: arg.rawText,
+                                        syntaxKind: 'struct_literal',
+                                        matchRole: 'exact',
+                                        conditional,
+                                        originLabel: sc.qualifiedName
+                                    })
+                                    if (shouldRecordUsageCursor(arg.nameRange)) {
+                                        iterCursors.push({
+                                            range: arg.nameRange,
+                                            rootVarName: nvParam.paramName,
+                                            path: [canonicalField],
+                                            enclosingScope: sc.qualifiedName,
+                                            scopeKey: sc.scopeKey,
+                                            cursorKind: 'struct_key',
+                                            versions: new Set<VersionId>() // rebound below once slId exists
+                                        })
+                                    }
+                                } else {
+                                    hasDynamicNv = true
+                                    for (const id of aVs) dynamicSources.add(id)
+                                }
+                            } else {
+                                positionalCount += 1
+                                if (positionalCount > nvIdx) {
+                                    hasDynamicNv = true
+                                    for (const id of aVs) dynamicSources.add(id)
+                                }
+                            }
+                        }
+                    } else {
+                        const trailingArgs = callExpr.args.slice(nvIdx)
+                        const trailingVs = argVersions.slice(nvIdx)
+                        if (
+                            trailingArgs.length === 1 &&
+                            trailingArgs[0].kind !== 'name_value_arg' &&
+                            !(trailingArgs[0].kind === 'literal' && trailingArgs[0].scalarType === 'string')
+                        ) {
+                            // MATLAB allows passing a scalar struct directly in place of name-value pairs (`f(x, s)`)
+                            directStructVs = trailingVs[0] ?? new Set<VersionId>()
+                        } else {
+                            let t = 0
+                            while (t < trailingArgs.length) {
+                                const arg = trailingArgs[t]
+                                if (arg.kind === 'name_value_arg') {
+                                    const valVs = trailingVs[t] ?? new Set<VersionId>()
+                                    const canonicalField = resolveNvField(arg.name)
+                                    if (canonicalField != null) {
+                                        nvFields.set(canonicalField, valVs)
+                                        nvFieldWrites.set(canonicalField, {
+                                            uri: sc.uri,
+                                            range: arg.nameRange,
+                                            enclosingScope: sc.qualifiedName,
+                                            expression: arg.rawText,
+                                            syntaxKind: 'struct_literal',
+                                            matchRole: 'exact',
+                                            conditional,
+                                            originLabel: sc.qualifiedName
+                                        })
+                                        if (shouldRecordUsageCursor(arg.nameRange)) {
+                                            iterCursors.push({
+                                                range: arg.nameRange,
+                                                rootVarName: nvParam.paramName,
+                                                path: [canonicalField],
+                                                enclosingScope: sc.qualifiedName,
+                                                scopeKey: sc.scopeKey,
+                                                cursorKind: 'struct_key',
+                                                versions: new Set<VersionId>()
+                                            })
+                                        }
+                                    } else {
+                                        hasDynamicNv = true
+                                        for (const id of valVs) dynamicSources.add(id)
+                                    }
+                                    t += 1
+                                } else if (
+                                    arg.kind === 'literal' &&
+                                    arg.scalarType === 'string' &&
+                                    arg.stringValue != null &&
+                                    t + 1 < trailingArgs.length &&
+                                    trailingArgs[t + 1].kind !== 'name_value_arg'
+                                ) {
+                                    const valVs = trailingVs[t + 1] ?? new Set<VersionId>()
+                                    const keyRange = arg.innerRange ?? arg.range
+                                    const canonicalField = resolveNvField(arg.stringValue)
+                                    if (canonicalField != null) {
+                                        nvFields.set(canonicalField, valVs)
+                                        nvFieldWrites.set(canonicalField, {
+                                            uri: sc.uri,
+                                            range: keyRange,
+                                            enclosingScope: sc.qualifiedName,
+                                            expression: `${arg.stringValue}`,
+                                            syntaxKind: 'struct_literal',
+                                            matchRole: 'exact',
+                                            conditional,
+                                            originLabel: sc.qualifiedName
+                                        })
+                                        if (shouldRecordUsageCursor(keyRange)) {
+                                            iterCursors.push({
+                                                range: keyRange,
+                                                rootVarName: nvParam.paramName,
+                                                path: [canonicalField],
+                                                enclosingScope: sc.qualifiedName,
+                                                scopeKey: sc.scopeKey,
+                                                cursorKind: 'struct_key',
+                                                versions: new Set<VersionId>()
+                                            })
+                                        }
+                                    } else {
+                                        hasDynamicNv = true
+                                        for (const id of valVs) dynamicSources.add(id)
+                                    }
+                                    t += 2
+                                } else {
+                                    hasDynamicNv = true
+                                    const aVs = trailingVs[t] ?? new Set<VersionId>()
+                                    for (const id of aVs) dynamicSources.add(id)
+                                    t += 1
+                                }
+                            }
+                        }
+                    }
+
+                    let nvOverrideSet: VersionSet
+                    if (directStructVs != null) {
+                        nvOverrideSet = directStructVs
+                    } else {
+                        const nvSlId = iterGraph.addNode({
+                            kind: 'struct_literal',
+                            id: iterGraph.allocId('nv_call'),
+                            closedKeys: !hasDynamicNv && nvParam.classPropertyExpansions.length === 0,
+                            uri: sc.uri,
+                            range: callExpr.range,
+                            shape: 'scalar',
+                            fields: nvFields,
+                            fieldWrites: nvFieldWrites,
+                            label: `${sc.qualifiedName}#nvCall(${callee.qualifiedName})@${callExpr.range.start.line + 1}`
+                        })
+                        nvOverrideSet = new Set([nvSlId])
+                        // Bind any call-site name-value cursor placeholders pushed above to `nvSlId`
+                        for (let ci = iterCursors.length - 1; ci >= 0; ci--) {
+                            const cur = iterCursors[ci]
+                            if (cur.cursorKind === 'struct_key' && cur.versions.size === 0 && cur.rootVarName === nvParam.paramName) {
+                                iterCursors[ci] = { ...cur, versions: nvOverrideSet }
+                            } else if (cur.versions.size > 0) {
+                                break
+                            }
+                        }
+                        if (hasDynamicNv) {
+                            const dynNvId = iterGraph.addNode({
+                                kind: 'dynamic_write',
+                                id: iterGraph.allocId('dyn_nv'),
+                                prev: nvOverrideSet,
+                                sourceVersions: dynamicSources,
+                                keyExpr: callExpr.rawText,
+                                uri: sc.uri,
+                                range: callExpr.range,
+                                pathScope: { kind: 'all' },
+                                kindTag: 'dynamic_field_access',
+                                reason: `Dynamic, repeating, or unrecognized name-value argument in "${callExpr.rawText}" cannot be statically resolved.`
+                            })
+                            nvOverrideSet = new Set([dynNvId])
+                        }
+                    }
+
+                    while (argVersions.length < nvIdx) {
+                        argVersions.push(new Set())
+                    }
+                    argVersions.splice(nvIdx, argVersions.length - nvIdx, nvOverrideSet)
+                }
                 const rest = callee.inputParams.length - 1
                 if (callee.inputParams[rest] === 'varargin') {
                     const slots = argVersions.splice(rest)
@@ -7545,6 +7940,148 @@ async function buildWorkspaceFieldGraph (
                 }
             }
 
+            // Apply MATLAB `arguments` block positional defaults and name-value struct declarations
+            // after `evalExpr` is in scope so default expressions can reference earlier parameters or helpers.
+            for (const posDef of sc.positionalParamDefaults) {
+                const defVs = evalExpr(posDef.defaultExpr, false, env)
+                if (defVs.size === 0) {
+                    continue
+                }
+                if (argBindings != null) {
+                    const bound = argBindings[posDef.paramIndex]
+                    if (bound == null || bound.size === 0) {
+                        env.assign(posDef.paramName, defVs)
+                    }
+                } else {
+                    const existing = env.getVersions(posDef.paramName)
+                    if (existing != null && existing.size > 0) {
+                        const joinedId = iterGraph.addNode({
+                            kind: 'branch_join',
+                            id: iterGraph.allocId('arg_def'),
+                            branches: [existing, defVs]
+                        })
+                        const joinedSet = new Set([joinedId])
+                        env.assign(posDef.paramName, joinedSet)
+                        for (let ci = 0; ci < iterCursors.length; ci++) {
+                            const c = iterCursors[ci]
+                            if (c.cursorKind === 'param' && c.rootVarName === posDef.paramName && c.scopeKey === sc.scopeKey) {
+                                iterCursors[ci] = { ...c, versions: joinedSet }
+                            }
+                        }
+                    } else {
+                        env.assign(posDef.paramName, defVs)
+                    }
+                }
+            }
+            for (const nvParam of sc.nameValueParams) {
+                const defaultFields = new Map<string, VersionSet>()
+                const defaultFieldWrites = new Map<string, FieldPathOccurrence>()
+                for (const fieldDecl of nvParam.fields) {
+                    if (fieldDecl.hasDefault && fieldDecl.defaultExpr != null) {
+                        const valVs = evalExpr(fieldDecl.defaultExpr, false, env)
+                        defaultFields.set(fieldDecl.fieldName, valVs)
+                        defaultFieldWrites.set(fieldDecl.fieldName, {
+                            uri: sc.uri,
+                            range: fieldDecl.fieldRange,
+                            enclosingScope: sc.qualifiedName,
+                            expression: `${nvParam.paramName}.${fieldDecl.fieldName}`,
+                            syntaxKind: 'struct_literal',
+                            matchRole: 'exact',
+                            conditional: false,
+                            originLabel: sc.qualifiedName
+                        })
+                    }
+                }
+                const defaultStructId = iterGraph.addNode({
+                    kind: 'struct_literal',
+                    id: iterGraph.allocId('nv_def'),
+                    closedKeys: nvParam.classPropertyExpansions.length === 0,
+                    uri: sc.uri,
+                    range: sc.range,
+                    shape: 'scalar',
+                    fields: defaultFields,
+                    fieldWrites: defaultFieldWrites,
+                    label: `${sc.qualifiedName}#nvDefaults(${nvParam.paramName})`
+                })
+                const defaultSet: VersionSet = new Set([defaultStructId])
+                const incoming = env.getVersions(nvParam.paramName)
+                let optsSet: VersionSet = incoming != null && incoming.size > 0
+                    ? new Set([iterGraph.addNode({
+                        kind: 'merge',
+                        id: iterGraph.allocId('nv_merge'),
+                        mode: 'overwrite',
+                        dst: defaultSet,
+                        src: incoming,
+                        uri: sc.uri,
+                        range: sc.range,
+                        enclosingScope: sc.qualifiedName,
+                        expression: `arguments ${nvParam.paramName}`
+                    })])
+                    : defaultSet
+                if (nvParam.classPropertyExpansions.length > 0) {
+                    const exp = nvParam.classPropertyExpansions[0]
+                    optsSet = new Set([iterGraph.addNode({
+                        kind: 'dynamic_write',
+                        id: iterGraph.allocId('nv_cls_exp'),
+                        prev: optsSet,
+                        sourceVersions: new Set(),
+                        keyExpr: `${nvParam.paramName}.?${exp.className}`,
+                        uri: sc.uri,
+                        range: exp.range,
+                        pathScope: { kind: 'all' },
+                        kindTag: 'unknown_origin_access',
+                        reason: `Name-value class property expansion "${nvParam.paramName}.?${exp.className}" may introduce additional fields.`
+                    })])
+                }
+                env.assign(nvParam.paramName, optsSet)
+                // Rebind header parameter cursor (if recorded) to the merged defaults+caller version
+                const paramRange = sc.inputParamRanges[nvParam.paramIndex]
+                if (paramRange != null) {
+                    for (let ci = 0; ci < iterCursors.length; ci++) {
+                        const c = iterCursors[ci]
+                        if (c.cursorKind === 'param' && c.rootVarName === nvParam.paramName && c.scopeKey === sc.scopeKey) {
+                            iterCursors[ci] = { ...c, versions: optsSet }
+                        }
+                    }
+                }
+                // Record cursors directly on `opts.FieldName` declarations inside the `arguments` block
+                for (const fieldDecl of nvParam.fields) {
+                    if (shouldRecordStructCursor(fieldDecl.rootRange)) {
+                        iterCursors.push({
+                            range: fieldDecl.rootRange,
+                            rootVarName: nvParam.paramName,
+                            prefixPath: [],
+                            enclosingScope: sc.qualifiedName,
+                            scopeKey: sc.scopeKey,
+                            cursorKind: 'param',
+                            versions: optsSet
+                        })
+                    }
+                    if (shouldRecordUsageCursor(fieldDecl.fieldRange)) {
+                        iterCursors.push({
+                            range: fieldDecl.fieldRange,
+                            rootVarName: nvParam.paramName,
+                            path: [fieldDecl.fieldName],
+                            enclosingScope: sc.qualifiedName,
+                            scopeKey: sc.scopeKey,
+                            cursorKind: 'struct_key',
+                            versions: optsSet
+                        })
+                    }
+                    if (shouldRecordStructCursor(fieldDecl.fieldRange)) {
+                        iterCursors.push({
+                            range: fieldDecl.fieldRange,
+                            rootVarName: nvParam.paramName,
+                            prefixPath: [fieldDecl.fieldName],
+                            enclosingScope: sc.qualifiedName,
+                            scopeKey: sc.scopeKey,
+                            cursorKind: 'dotted_segment',
+                            versions: optsSet
+                        })
+                    }
+                }
+            }
+
             const finalRes = execStmts(sc.statements, env, helperContext != null ? callSiteConditional : false)
             returnExitEnvs.push(...finalRes.returnEnvs)
             if (finalRes.canFallThrough) {
@@ -7788,19 +8325,17 @@ async function buildWorkspaceFieldGraph (
         }
     }
 
-    const successfulOutcome = (pass: FieldSolverPassResult): FieldGraphOutcome<RecordedFieldCursor> => ({
-        ok: true,
+    const successfulCoreOutcome = (pass: FieldSolverPassResult): WorkspaceFieldGraphCoreResult => ({
+        sourcesByUri,
+        fileIRs,
+        graph: pass.graph,
+        recordedAccesses: pass.recordedAccesses,
+        matchingCursors: pass.matchingCursors,
+        unlinkedAccesses: pass.unlinkedAccesses,
+        workspaceCandidates,
+        unspecializedLocalHelperScopes: pass.unspecializedLocalHelperScopes,
         ...coverage,
-        data: {
-            sourcesByUri,
-            targetIR,
-            graph: pass.graph,
-            recordedAccesses: pass.recordedAccesses,
-            matchingCursors: pass.matchingCursors,
-            unlinkedAccesses: pass.unlinkedAccesses,
-            workspaceCandidates,
-            unspecializedLocalHelperScopes: pass.unspecializedLocalHelperScopes
-        }
+        cursorMapTruncated: cursorRequest.kind === 'all' && pass.matchingCursors.length >= MAX_CACHED_WORKSPACE_CURSORS
     })
 
     // Record each candidate result with its graph so a stable pass needs no extra replay.
@@ -7814,7 +8349,7 @@ async function buildWorkspaceFieldGraph (
             (iter === 0 && res.canFinishAfterFirstPass) ||
             (iter > 0 && !res.changed && !res.persistentGuardChanged)
         ) {
-            return successfulOutcome(res)
+            return successfulCoreOutcome(res)
         }
         res.graph.discardVersions()
     }
@@ -7833,7 +8368,7 @@ async function buildWorkspaceFieldGraph (
     }
 
     // Preserve one final pass when the bounded solver does not converge.
-    return successfulOutcome(runFixedPointIteration())
+    return successfulCoreOutcome(runFixedPointIteration())
 }
 
 /** Exclude an access only when each origin is independent or already covered by the query. */
@@ -9625,15 +10160,23 @@ export async function describeStructShape (
         return syntaxIssue
     }
 
-    // Reject cursors inside arguments blocks or persistent/global declaration statements
-    for (const sc of targetIR.scopes) {
-        for (const declRange of sc.nonStructDeclRanges) {
-            if (isPositionWithinRange(position, declRange)) {
-                return makeUnsupportedResult(
-                    'Cursor is inside an arguments block or persistent/global declaration rather than an executable struct variable or parameter.',
-                    failedFiles,
-                    skippedFiles
-                )
+    // Reject cursors inside arguments blocks or persistent/global declaration statements,
+    // EXCEPT explicitly extracted name-value struct declarations (`opts.FieldName`).
+    const isNameValueDeclCursor = targetIR.scopes.some(sc =>
+        sc.nameValueParams.some(nv =>
+            nv.fields.some(f => isPositionWithinRange(position, f.rootRange) || isPositionWithinRange(position, f.fieldRange))
+        )
+    )
+    if (!isNameValueDeclCursor) {
+        for (const sc of targetIR.scopes) {
+            for (const declRange of sc.nonStructDeclRanges) {
+                if (isPositionWithinRange(position, declRange)) {
+                    return makeUnsupportedResult(
+                        'Cursor is inside an arguments block or persistent/global declaration rather than an executable struct variable or parameter.',
+                        failedFiles,
+                        skippedFiles
+                    )
+                }
             }
         }
     }
@@ -9691,9 +10234,11 @@ export async function describeStructShape (
         return unsupportedTarget
     }
 
-    const projVs = selected.prefixPath.length > 0
-        ? graph.projectVersions(selected.versions, selected.prefixPath, targetIR.uri, selected.range)
-        : selected.versions
+    // Read-only prefix projection: never call `graph.projectVersions(...)` here so shared
+    // snapshot-cached `VersionGraph` instances stay 100% immutable across queries!
+    const canProjectPrefix = selected.prefixPath.length === 0 || graph.canProjectAsNonScalar(selected.versions, selected.prefixPath)
+    const projBase: VersionSet = canProjectPrefix ? selected.versions : new Set<VersionId>()
+    const projPrefix: readonly string[] = canProjectPrefix ? selected.prefixPath : []
 
     // ========================================================================
     // Step 1: Monotone Worklist Forward Consumed Tree (Correlated Two-Mask Lattice)
@@ -10069,7 +10614,7 @@ export async function describeStructShape (
                         }
                         // The member read itself is recorded on the receiver. Numeric
                         // operations on a proven leaf cannot read any descendants.
-                        if (graph.isPrimitiveField(projVs, [...st.consumerRelPrefix, ...extra])) break
+                        if (graph.isPrimitiveField(projBase, [...projPrefix, ...st.consumerRelPrefix, ...extra])) break
                         const rebasedAny = rebaseKilledMask(st.anyMask, extra)
                         const rebasedUncond = (st.uncondMask == null || maskCoversPath(st.uncondMask, extra))
                             ? null
@@ -10336,7 +10881,7 @@ export async function describeStructShape (
                     if (child.prev.has(st.nodeId)) {
                         const primitiveUpdate = child.kind === 'dynamic_write' && child.kindTag === 'non_scalar_indexing' &&
                             child.sourceVersions.size === 0 && child.pathScope.kind === 'subtree' && st.currentPath.length === 0 &&
-                            graph.isPrimitiveField(projVs, [...st.consumerRelPrefix, ...child.pathScope.path])
+                            graph.isPrimitiveField(projBase, [...projPrefix, ...st.consumerRelPrefix, ...child.pathScope.path])
                         if (primitiveUpdate || !pathScopeOverlaps(child.pathScope, st.currentPath)) {
                             enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask)
                         } else if (
@@ -10403,7 +10948,7 @@ export async function describeStructShape (
                         else if ((child.elementTransfer === 'slot' || child.cell != null) && path[0] !== cellElement) path = [cellElement, ...path]
                         enqueueConsumedState(childId, path, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask)
                     } else if (child.cell != null || (child.indexedMember != null && st.currentPath.length === 0 &&
-                        graph.isPrimitiveField(projVs, [...st.consumerRelPrefix, ...child.indexedMember]))) {
+                        graph.isPrimitiveField(projBase, [...projPrefix, ...st.consumerRelPrefix, ...child.indexedMember]))) {
                         enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask)
                     } else if (child.originClass === 'aggregate_element' || child.originClass === 'dependent_external_api') {
                         escapedPaths.add(pathToKey(st.consumerRelPrefix))
@@ -10559,7 +11104,7 @@ export async function describeStructShape (
         // different caller supplies the value if this producer lacks the key.
         const target = ensureConsumedNode(segs.slice(0, analysisDepth))
         if (segs.length <= analysisDepth && target.hasExistenceCheck && target.consumed === 'optional' &&
-            graph.getPathPresence(projVs, segs) === 'never') {
+            graph.getPathPresence(projBase, [...projPrefix, ...segs]) === 'never') {
             escapedPaths.delete(pk)
             continue
         }
@@ -10571,8 +11116,8 @@ export async function describeStructShape (
     // ========================================================================
     // Step 2: Non-Struct / Scalar-Leaf Guard (on Projected Version!)
     // ========================================================================
-    const hasStructProv = hasTransitiveStructProvenanceAt(graph, projVs, [])
-    const hasProjStructTaint = hasStructSpecificNodeTaint(graph, projVs, selected.scopeKey)
+    const hasStructProv = hasTransitiveStructProvenanceAt(graph, projBase, projPrefix)
+    const hasProjStructTaint = selected.prefixPath.length === 0 && hasStructSpecificNodeTaint(graph, selected.versions, selected.scopeKey)
     if (!hasStructProv && !hasProjStructTaint && consumedTree.size === 0 && !sawStructTaintInForward) {
         return makeUnsupportedResult(
             'Target expression does not resolve to a struct value (it appears to be a scalar, array, or non-struct leaf).',

@@ -177,6 +177,11 @@ function createMockLspConnection (): MockLspConnection {
                     onPullDiagnosticHandler = handler
                 },
                 refresh: refreshDiagnosticsStub
+            },
+            typeHierarchy: {
+                onPrepare: sinon.stub(),
+                onSupertypes: sinon.stub(),
+                onSubtypes: sinon.stub()
             }
         },
         workspace: {
@@ -830,6 +835,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
             experimental: analysisCapabilities
         })
         assert.strictEqual(initResult.capabilities.definitionProvider, true)
+        assert.strictEqual(initResult.capabilities.typeHierarchyProvider, true)
         assert.deepStrictEqual(initResult.capabilities.experimental, analysisCapabilities)
 
         const customReqCall = lsp.connection.onRequest.getCalls()

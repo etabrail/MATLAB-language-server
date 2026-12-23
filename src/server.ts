@@ -27,6 +27,7 @@ import LintingSupportProvider from './providers/linting/LintingSupportProvider'
 import ExecuteCommandProvider, { MatlabLSCommands } from './providers/lspCommands/ExecuteCommandProvider'
 import NavigationSupportProvider from './providers/navigation/NavigationSupportProvider'
 import ImplementationProvider from './providers/navigation/ImplementationProvider'
+import TypeHierarchyProvider from './providers/navigation/TypeHierarchyProvider'
 import MatlabNavigationSession, { BoundAnalysisOptions } from './indexing/MatlabNavigationSession'
 import FieldPathProvider from './providers/navigation/FieldPathProvider'
 import WorkspaceSymbolProvider from './providers/navigation/WorkspaceSymbolProvider'
@@ -191,6 +192,7 @@ export async function startServer (): Promise<void> {
         navigation: new MatlabNavigationSession(analysisDeps)
     })
     const safeDeleteProvider = new SafeDeleteProvider(analysisDeps)
+    const typeHierarchyProvider = new TypeHierarchyProvider(analysisDeps)
     let supportsHierarchicalDocumentSymbols = false
     let supportsPullDiagnostics = false
     const analysisProtocol = new MatlabAnalysisProtocolSession()
@@ -249,6 +251,7 @@ export async function startServer (): Promise<void> {
             })
         } else if (state === MatlabMVMConnectionState.DISCONNECTED) {
             mutationPlanManager.clearAllPlans()
+            fieldPathProvider.invalidateCache()
             externalClassMetadataProvider.invalidateCache()
             externalHelpProvider.invalidateCache()
             renameEnvironmentService.invalidateSessionCache()
@@ -288,6 +291,7 @@ export async function startServer (): Promise<void> {
                 hoverProvider: true,
                 implementationProvider: true,
                 referencesProvider: true,
+                typeHierarchyProvider: true,
                 signatureHelpProvider: {
                     triggerCharacters: ['(', ',']
                 },
@@ -602,6 +606,18 @@ export async function startServer (): Promise<void> {
 
     registerAnalysisRequest('matlab/resolveImplementations', async (params: unknown, options) => {
         return await implementationProvider.handleResolveImplementationsRequest(params, documentManager, options)
+    })
+
+    connection.languages.typeHierarchy.onPrepare(async params => {
+        return await typeHierarchyProvider.handlePrepareTypeHierarchy(params, documentManager)
+    })
+
+    connection.languages.typeHierarchy.onSupertypes(async params => {
+        return await typeHierarchyProvider.handleSupertypes(params, documentManager)
+    })
+
+    connection.languages.typeHierarchy.onSubtypes(async params => {
+        return await typeHierarchyProvider.handleSubtypes(params, documentManager)
     })
 
     connection.onReferences(async params => {

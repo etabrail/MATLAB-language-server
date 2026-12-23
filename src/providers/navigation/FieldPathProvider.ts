@@ -1,5 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
+import * as crypto from 'crypto'
 import {
     ErrorCodes,
     LSPErrorCodes,
@@ -14,9 +15,12 @@ import { ExternalClassMetadataProvider } from '../../indexing/ClassHierarchyInde
 import {
     captureWorkspaceAnalysisSnapshot,
     collectEligibleWorkspaceKeys,
-    isWorkspaceAnalysisSnapshotUnchanged
+    isWorkspaceAnalysisSnapshotUnchanged,
+    WorkspaceAnalysisSnapshot
 } from '../../indexing/WorkspaceAnalysisSnapshot'
 import {
+    buildWorkspaceFieldSolveCache,
+    CachedWorkspaceFieldSolve,
     describeStructShape,
     FindFieldPathUsagesOptions,
     findFieldPathUsages,
@@ -61,7 +65,76 @@ export interface FieldPathProviderDependencies {
 }
 
 class FieldPathProvider {
+    private latestSolve: { readonly key: string, readonly promise: Promise<CachedWorkspaceFieldSolve> } | null = null
+
     constructor (private readonly deps: FieldPathProviderDependencies) {}
+
+    invalidateCache (): void {
+        this.latestSolve = null
+    }
+
+    private computeSnapshotSolveKey (
+        snapshot: WorkspaceAnalysisSnapshot,
+        eligibleKeys: ReadonlySet<string>,
+        failedFiles: readonly string[],
+        skippedFiles: readonly string[],
+        inheritNestedImports: boolean,
+        missingReleaseEnv: boolean,
+        workspaceDiscoveryIncomplete: boolean
+    ): string {
+        const hash = crypto.createHash('sha256')
+        hash.update(JSON.stringify([
+            snapshot.workspaceEpoch,
+            snapshot.mutationEpoch,
+            snapshot.indexContentRevision,
+            snapshot.pathEpoch,
+            snapshot.resolverCacheEpoch,
+            inheritNestedImports,
+            missingReleaseEnv,
+            workspaceDiscoveryIncomplete
+        ]))
+        const sortedOpen = Array.from(snapshot.openFiles.entries()).sort((a, b) => a[0].localeCompare(b[0]))
+        for (const [k, rec] of sortedOpen) {
+            hash.update(`|o:${k}:${rec.version}:${rec.generation}`)
+        }
+        const sortedEligible = Array.from(eligibleKeys).sort()
+        for (const k of sortedEligible) {
+            hash.update(`|e:${k}`)
+        }
+        for (const f of [...failedFiles].sort()) {
+            hash.update(`|f:${f}`)
+        }
+        for (const s of [...skippedFiles].sort()) {
+            hash.update(`|s:${s}`)
+        }
+        return hash.digest('hex')
+    }
+
+    private async getOrBuildWorkspaceSolve (
+        cacheKey: string,
+        solveOptions: Parameters<typeof buildWorkspaceFieldSolveCache>[0]
+    ): Promise<CachedWorkspaceFieldSolve> {
+        const current = this.latestSolve
+        if (current != null && current.key === cacheKey) {
+            return await current.promise
+        }
+        const promise = buildWorkspaceFieldSolveCache(solveOptions).then(
+            solved => {
+                if (solved.cursorMapTruncated && this.latestSolve?.promise === promise) {
+                    this.latestSolve = null
+                }
+                return solved
+            },
+            err => {
+                if (this.latestSolve?.promise === promise) {
+                    this.latestSolve = null
+                }
+                throw err
+            }
+        )
+        this.latestSolve = { key: cacheKey, promise }
+        return await promise
+    }
 
     async handleFieldPathUsagesWithStatusRequest (
         raw: unknown,
@@ -195,6 +268,33 @@ class FieldPathProvider {
             }
 
             const workspaceDiscoveryIncomplete = Boolean(eligible.discoveryError)
+            const solveDeps = {
+                fileInfoIndex: this.deps.fileInfoIndex,
+                pathResolver: this.deps.pathResolver,
+                externalMetadataProvider: this.deps.externalMetadataProvider,
+                pathEpoch,
+                isUriInWorkspace,
+                inheritNestedImports
+            }
+            const cacheKey = this.computeSnapshotSolveKey(
+                snapshot,
+                eligible.keysToIndex,
+                eligible.failedFiles,
+                eligible.skippedFiles,
+                inheritNestedImports,
+                missingReleaseEnv,
+                workspaceDiscoveryIncomplete
+            )
+            const cachedSolve = eligible.keysToIndex.has(targetKey)
+                ? await this.getOrBuildWorkspaceSolve(cacheKey, {
+                    eligibleKeys: eligible.keysToIndex,
+                    failedFiles: eligible.failedFiles,
+                    skippedFiles: eligible.skippedFiles,
+                    workspaceDiscoveryIncomplete,
+                    missingReleaseEnv,
+                    deps: solveDeps
+                })
+                : undefined
 
             return await execute({
                 targetUri: canonicalUri,
@@ -204,14 +304,8 @@ class FieldPathProvider {
                 skippedFiles: eligible.skippedFiles,
                 workspaceDiscoveryIncomplete,
                 missingReleaseEnv,
-                deps: {
-                    fileInfoIndex: this.deps.fileInfoIndex,
-                    pathResolver: this.deps.pathResolver,
-                    externalMetadataProvider: this.deps.externalMetadataProvider,
-                    pathEpoch,
-                    isUriInWorkspace,
-                    inheritNestedImports
-                }
+                cachedSolve,
+                deps: solveDeps
             })
         })
     }

@@ -11,7 +11,7 @@ import type {
     TestMethodTargetDescriptor,
     UnresolvedCandidateInfo
 } from './CrossFileReferenceEngine'
-import { MatlabCodeInfo, MatlabFunctionScopeInfo } from './FileInfoIndex'
+import { MatlabClassdefInfo, MatlabCodeInfo, MatlabFunctionScopeInfo } from './FileInfoIndex'
 import { resolveExpressionFileOnly } from './MatlabRunResolver'
 import {
     getDirectPresumedClassInstanceName,
@@ -43,7 +43,9 @@ export interface TestMethodScanHelpers {
     ) => boolean
     readonly isGuaranteedReceiver: (
         scope: MatlabFunctionScopeInfo,
-        varName: string
+        varName: string,
+        sourceIndex?: SourceIndex | null,
+        classdefInfo?: MatlabClassdefInfo
     ) => boolean
     readonly hasTrailingAt: (
         source: SourceIndex | null,
@@ -134,7 +136,7 @@ export async function scanTestMethodFiles (
                 : null
             const self = receiver != null &&
                 scope instanceof MatlabFunctionScopeInfo &&
-                helpers.isGuaranteedReceiver(scope, receiver) &&
+                helpers.isGuaranteedReceiver(scope, receiver, source, classdefInfo) &&
                 helpers.hasSingleWholeVarDef(scope, receiver) &&
                 !helpers.hasNestedWrite(scope, receiver, source)
                 ? receiver

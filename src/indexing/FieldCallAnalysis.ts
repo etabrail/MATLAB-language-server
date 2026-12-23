@@ -353,6 +353,16 @@ export class FieldCallAnalysis {
         for (const sc of scopes.values()) {
             const names = new Set<string>()
             this.collectCallsInStmts(sc.statements, sc.localVarNames, names)
+            for (const posDef of sc.positionalParamDefaults) {
+                this.collectCallsInExpr(posDef.defaultExpr, sc.localVarNames, names)
+            }
+            for (const nvParam of sc.nameValueParams) {
+                for (const fieldDecl of nvParam.fields) {
+                    if (fieldDecl.defaultExpr != null) {
+                        this.collectCallsInExpr(fieldDecl.defaultExpr, sc.localVarNames, names)
+                    }
+                }
+            }
             for (const name of names) {
                 const resolved = await this.resolveCallTarget(sc, name)
                 this.resolvedCalls.set(FieldCallAnalysis.key(sc, name), resolved)

@@ -110,6 +110,7 @@ import {
     verifyAddpathMutation
 } from './DynamicDispatchAnalyzer'
 import { getCachedOrExtractFileFieldPathIR } from './FieldPathExtractor'
+import { ClassNameResolutionDeps, resolveStaticReceiverClass } from './StaticReceiverTypeResolver'
 import { boundStartup, capturedErrorHandler, fixtureDirectoryVisit, independentStartup, indexedTestSelection, testClass } from './ScopedExecution'
 import { scanTestMethodFiles } from './TestMethodReferences'
 import {
@@ -798,12 +799,31 @@ function hasSingleWholeVarDefinition (
 
 function isGuaranteedClassInstanceReceiver (
     scope: MatlabFunctionScopeInfo,
-    varName: string
+    varName: string,
+    sourceIndex?: SourceIndex | null,
+    classdefInfo?: MatlabClassdefInfo
 ): boolean {
     if (getDirectPresumedClassInstanceName(scope) !== varName) {
         return false
     }
-    return scope.functionInfo.isConstructor || varName !== 'varargin'
+    if (scope.functionInfo.isConstructor) {
+        return true
+    }
+    if (varName === 'varargin') {
+        return false
+    }
+    if (scope.inputArgs.size === 1) {
+        return true
+    }
+    // Parameterized `methods (Test)` methods on a TestCase subclass always receive
+    // the TestCase instance as parameter 1; ordinary multi-arg methods can dispatch on arg 2+.
+    if (sourceIndex != null && classdefInfo != null) {
+        const attrs = classifyMethodAttributes(sourceIndex, classdefInfo, scope.declarationNameId.range.start)
+        if (attrs?.isTest === true) {
+            return true
+        }
+    }
+    return false
 }
 
 function hasTrailingAtOperator (source: SourceIndex | null, afterPos: Position): boolean {
@@ -1301,7 +1321,7 @@ function resolveVarMemberInClass (
                             !isDefinition &&
                             cur === enclosingScope &&
                             cur.parentScope === classdefInfo &&
-                            isGuaranteedClassInstanceReceiver(cur, firstComponentName) &&
+                            isGuaranteedClassInstanceReceiver(cur, firstComponentName, sourceIndex, classdefInfo) &&
                             hasSingleWholeVarDefinition(cur, firstComponentName) &&
                             !hasDescendantNestedWriteToVar(cur, firstComponentName, sourceIndex) &&
                             chain?.hasChainedAccessAfterCallOrIndex !== true &&
@@ -2010,7 +2030,7 @@ export function inspectTargetLocally (
                             !recovered.parseAmbiguous &&
                             !hasTrailingAtOperator(sourceIndex, recovered.components[0].range.end) &&
                             ref.firstArgIdName != null &&
-                            isGuaranteedClassInstanceReceiver(enclosingCtx.scope, ref.firstArgIdName) &&
+                            isGuaranteedClassInstanceReceiver(enclosingCtx.scope, ref.firstArgIdName, sourceIndex, classdefInfo) &&
                             hasSingleWholeVarDefinition(enclosingCtx.scope, ref.firstArgIdName) &&
                             !hasDescendantNestedWriteToVar(enclosingCtx.scope, ref.firstArgIdName, sourceIndex) &&
                             !activeImports.isAmbiguous &&
@@ -3789,14 +3809,15 @@ function computeStaticInheritanceContext (
     }
 }
 
-function collectCandidatesForFile (
+async function collectCandidatesForFile (
     file: PreparedFile,
     target: WorkspaceTargetDescriptor | StaticMethodTargetDescriptor,
     runSuppression: RunBindingSuppressionContext,
     staticMatchClasses: readonly StaticMatchClassDescriptor[],
     externalStaticMatchClasses: readonly ExternalStaticMatchClassDescriptor[],
-    staticInheritance?: StaticInheritanceContext
-): { candidates: CandidateToVerify[], unresolved: UnresolvedCandidateInfo[] } {
+    staticInheritance?: StaticInheritanceContext,
+    receiverResolutionDeps?: ClassNameResolutionDeps
+): Promise<{ candidates: CandidateToVerify[], unresolved: UnresolvedCandidateInfo[] }> {
     const candidates: CandidateToVerify[] = []
     const unresolved: UnresolvedCandidateInfo[] = []
     const codeInfo = file.codeInfo
@@ -4570,6 +4591,22 @@ function collectCandidatesForFile (
                         if (!rootVarTainted) {
                             if (k === 1) {
                                 skipIncompatible = isDeclaredTypeIncompatible(argTypes.get(rootVarName))
+                                if (!skipIncompatible && receiverResolutionDeps != null && sourceIndex != null) {
+                                    const resolvedRecv = await resolveStaticReceiverClass(
+                                        rootVarName,
+                                        ctx,
+                                        codeInfo,
+                                        file.uri,
+                                        sourceIndex,
+                                        ownedScopes,
+                                        receiverResolutionDeps
+                                    )
+                                    if (resolvedRecv.kind === 'primitive_type') {
+                                        skipIncompatible = true
+                                    } else if (resolvedRecv.kind === 'workspace_class') {
+                                        skipIncompatible = isDeclaredTypeIncompatible(resolvedRecv.qualifiedName)
+                                    }
+                                }
                             } else if (k === 2 && presumedSelfVar != null && rootVarName === presumedSelfVar) {
                                 skipIncompatible = isDeclaredTypeIncompatible(typedProps.get(comps[1].name))
                             }
@@ -5647,7 +5684,7 @@ async function verifyAndScanEntries (
             if (binding != null && evalCall.kind === 'evalc' && evalCall.isDirect) {
                 const scopeHasRun = prep.dynamic.runCalls.some(rc => rc.scopeKey === evalCall.scopeKey)
                 const handler = prep.sourceIndex == null || scopeHasRun ? null : capturedErrorHandler(prep.sourceIndex, evalCall)
-                const directCallee = handler == null
+                const directCallee = handler == null && !scopeHasRun
                     ? (target.kind === 'test_method' && new RegExp('\\b' + target.name + '\\b', 'i').test(evalCall.expression)
                             ? null
                             : capturedDirectCall(evalCall.expression, binding.name))
@@ -5658,7 +5695,13 @@ async function verifyAndScanEntries (
                     evalCall.scope
                 ]
                 const directLead = directCallee?.split('.')[0]
+                const injectedBeforeEval = directLead != null && (
+                    scriptInjectedVarsAfterRunByScope.get(evalScopeId)?.some(
+                        item => item.varName === directLead && isPositionAfter(evalCall.range.start, item.afterPos)
+                    ) === true
+                )
                 const directShadowed = directCallee != null && directLead != null && (
+                    injectedBeforeEval ||
                     enclosingScopes.some(s =>
                         s.variables.has(directLead) ||
                         s.globals.has(directLead) ||
@@ -5671,21 +5714,24 @@ async function verifyAndScanEntries (
                     ))
                 )
                 const candidateCallee = handler?.name ?? (directShadowed ? null : directCallee)
-                const evalImports = evalScopeCtx?.importTable.getScopeImports()
-                if (candidateCallee != null && evalImports?.isAmbiguous !== true) {
+                const evalImports = evalScopeCtx?.importTable.getDynamicImportsBefore(evalCall.range.start, evalInsideLoop)
+                const candidateLead = candidateCallee != null
+                    ? (candidateCallee.includes('.') ? candidateCallee.slice(0, candidateCallee.indexOf('.')) : candidateCallee)
+                    : ''
+                const evalImportAmbiguous = evalImports != null && (
+                    evalImports.hasGlobalAmbiguity === true ||
+                    (evalImports.ambiguousAliases?.has(candidateLead) === true) ||
+                    (evalImports.hasGlobalAmbiguity === undefined && evalImports.isAmbiguous)
+                )
+                if (candidateCallee != null && !evalImportAmbiguous) {
                     const dotIdx = candidateCallee.indexOf('.')
                     const lead = dotIdx >= 0 ? candidateCallee.slice(0, dotIdx) : candidateCallee
                     const tail = dotIdx >= 0 ? candidateCallee.slice(dotIdx) : ''
                     const exactImported = evalImports?.exactByAlias.get(lead)
-                    const resolveExprs: string[] = exactImported != null
-                        ? [`${exactImported}${tail}`]
-                        : [
-                                ...(evalImports?.wildcardPrefixes.map(prefix => `${prefix}.${candidateCallee}`) ?? []),
-                                candidateCallee
-                            ]
                     let result: Awaited<ReturnType<typeof resolveExpressionFileOnly>> | null = null
                     let resolvedExpr: string = candidateCallee
-                    for (const expr of resolveExprs) {
+                    if (exactImported != null) {
+                        const expr = `${exactImported}${tail}`
                         const res = await resolveExpressionFileOnly(expr, fileUri, evalCall.scopeKey, deps.pathResolver)
                         if (res.status === 'error') {
                             throw new ResponseError(
@@ -5696,8 +5742,43 @@ async function verifyAndScanEntries (
                         if (res.status === 'resolved') {
                             result = res
                             resolvedExpr = expr
-                            break
                         }
+                    } else {
+                        // Resolve ALL active wildcard prefixes to detect multi-wildcard ambiguity
+                        const wildcardMatches = new Map<string, { res: Extract<Awaited<ReturnType<typeof resolveExpressionFileOnly>>, { status: 'resolved' }>, expr: string }>()
+                        for (const prefix of evalImports?.wildcardPrefixes ?? []) {
+                            const expr = `${prefix}.${candidateCallee}`
+                            const res = await resolveExpressionFileOnly(expr, fileUri, evalCall.scopeKey, deps.pathResolver)
+                            if (res.status === 'error') {
+                                throw new ResponseError(
+                                    ErrorCodes.InternalError,
+                                    `PathResolver failed while verifying "${expr}" from "${fileUri}": ${res.message}`
+                                )
+                            }
+                            if (res.status === 'resolved') {
+                                wildcardMatches.set(res.canonicalKey, { res, expr })
+                            }
+                        }
+                        if (wildcardMatches.size === 1) {
+                            const only = Array.from(wildcardMatches.values())[0]
+                            if (only != null) {
+                                result = only.res
+                                resolvedExpr = only.expr
+                            }
+                        } else if (wildcardMatches.size === 0) {
+                            const res = await resolveExpressionFileOnly(candidateCallee, fileUri, evalCall.scopeKey, deps.pathResolver)
+                            if (res.status === 'error') {
+                                throw new ResponseError(
+                                    ErrorCodes.InternalError,
+                                    `PathResolver failed while verifying "${candidateCallee}" from "${fileUri}": ${res.message}`
+                                )
+                            }
+                            if (res.status === 'resolved') {
+                                result = res
+                                resolvedExpr = candidateCallee
+                            }
+                        }
+                        // wildcardMatches.size > 1 -> ambiguous multi-wildcard import; leave result = null
                     }
                     // The callback invocation shares its only editable site with the handle definition.
                     // Keep the invocation unresolved until the usual scan proves that exact binding.
@@ -5715,7 +5796,8 @@ async function verifyAndScanEntries (
                         capturedInvocations.set(key, group)
                         continue
                     }
-                    const matchesTestMethodName = target.kind === 'test_method' && candidateCallee === target.name
+                    const matchesTestMethodName = target.kind === 'test_method' &&
+                        candidateCallee.toLowerCase() === target.name.toLowerCase()
                     if (!matchesTestMethodName && result?.status === 'resolved' && result.canonicalKey !== binding.canonicalDefKey) {
                         const fn = preparedByKey.get(result.canonicalKey)?.codeInfo.globalScopeInfo.functionScopes.get(resolvedExpr.split('.').pop() ?? resolvedExpr)
                         if (fn?.isPublic === true && !fn.isMethod) continue
@@ -6075,15 +6157,25 @@ async function verifyAndScanEntries (
     }
 
     // Phase 3: Run Passes 1, 2, 3, 4 & variable-receiver checks across all prepared files
+    const receiverResolutionDeps: ClassNameResolutionDeps = {
+        fileInfoIndex: deps.fileInfoIndex,
+        trackedView: deps.trackedView,
+        pathResolver: deps.pathResolver,
+        documentManager: deps.documentManager,
+        externalMetadataProvider: deps.externalMetadataProvider,
+        pathEpoch: deps.pathSynchronizer.getPathEpoch(),
+        isUriInWorkspace: (targetUri: string): boolean => preparedByKey.has(canonicalFileKey(targetUri))
+    }
     for (const prep of preparedByKey.values()) {
         deps.trackedView?.getEntry(prep.uri)
-        const { candidates, unresolved } = collectCandidatesForFile(
+        const { candidates, unresolved } = await collectCandidatesForFile(
             prep,
             target,
             runSuppression,
             staticMatchClasses,
             externalStaticMatchClasses,
-            staticInheritance
+            staticInheritance,
+            receiverResolutionDeps
         )
         allCandidates.push(...candidates)
         unresolvedCandidates.push(...unresolved)

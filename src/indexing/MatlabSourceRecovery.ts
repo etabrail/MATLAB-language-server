@@ -1586,6 +1586,103 @@ export class ScopeImportTable {
     }
 
     /**
+     * Returns the runtime-ordered imports active at `position` for dynamic execution
+     * (`eval` / `evalc`), replaying inherited events and same-scope events strictly
+     * preceding `position` while failing closed on `clear import`, conditional imports,
+     * conflicting exact imports, or same-scope imports inside a loop.
+     */
+    getDynamicImportsBefore (position: Position, insideLoop = false): ActiveImportsSnapshot {
+        const isStrictlyBefore = (a: Position, b: Position): boolean =>
+            a.line < b.line || (a.line === b.line && a.character < b.character)
+
+        const inheritedExact = new Map<string, string>()
+        const ownExact = new Map<string, string>()
+        const wildcardPrefixes: string[] = []
+        const wildcardSet = new Set<string>()
+        const ambiguityReasons: string[] = []
+        const globalAmbiguityReasons: string[] = []
+        const ownAmbiguousAliases = new Map<string, string[]>()
+        const inheritedAmbiguousAliases = new Map<string, string[]>()
+
+        const pushUnique = (list: string[], reason: string): void => {
+            if (!list.includes(reason)) {
+                list.push(reason)
+            }
+        }
+        const pushAliasAmbiguity = (map: Map<string, string[]>, alias: string, reason: string): void => {
+            const list = map.get(alias)
+            if (list != null) {
+                pushUnique(list, reason)
+            } else {
+                map.set(alias, [reason])
+            }
+        }
+
+        if (insideLoop && this.events.some(ev => ev.isInherited !== true)) {
+            const reason = 'Same-scope import inside a loop cannot be statically ordered relative to dynamic execution.'
+            pushUnique(ambiguityReasons, reason)
+            pushUnique(globalAmbiguityReasons, reason)
+        }
+
+        for (const event of this.events) {
+            const isOwn = event.isInherited !== true
+            if (isOwn && !isStrictlyBefore(event.position, position)) {
+                continue
+            }
+            if (event.kind === 'ambiguous') {
+                pushUnique(ambiguityReasons, event.reason)
+                if (event.alias != null) {
+                    pushAliasAmbiguity(isOwn ? ownAmbiguousAliases : inheritedAmbiguousAliases, event.alias, event.reason)
+                } else {
+                    pushUnique(globalAmbiguityReasons, event.reason)
+                }
+                continue
+            }
+            for (const item of event.items) {
+                if (item.kind === 'exact') {
+                    const targetMap = item.isInherited ? inheritedExact : ownExact
+                    const existing = targetMap.get(item.alias)
+                    if (existing != null && existing !== item.qualifiedName) {
+                        const msg = `Conflicting exact imports for alias "${item.alias}".`
+                        pushUnique(ambiguityReasons, msg)
+                        pushAliasAmbiguity(item.isInherited ? inheritedAmbiguousAliases : ownAmbiguousAliases, item.alias, msg)
+                    } else {
+                        targetMap.set(item.alias, item.qualifiedName)
+                    }
+                } else if (!wildcardSet.has(item.prefix)) {
+                    wildcardSet.add(item.prefix)
+                    wildcardPrefixes.push(item.prefix)
+                }
+            }
+        }
+
+        const effectiveAmbiguousAliases = new Map<string, readonly string[]>()
+        for (const [alias, reasons] of inheritedAmbiguousAliases.entries()) {
+            if (!ownExact.has(alias)) {
+                effectiveAmbiguousAliases.set(alias, reasons)
+            }
+        }
+        for (const [alias, reasons] of ownAmbiguousAliases.entries()) {
+            effectiveAmbiguousAliases.set(alias, reasons)
+        }
+
+        const exactByAlias = new Map<string, string>(inheritedExact)
+        for (const [alias, qualifiedName] of ownExact.entries()) {
+            exactByAlias.set(alias, qualifiedName)
+        }
+
+        return {
+            exactByAlias,
+            wildcardPrefixes,
+            isAmbiguous: ambiguityReasons.length > 0,
+            ambiguityReasons,
+            hasGlobalAmbiguity: globalAmbiguityReasons.length > 0,
+            globalAmbiguityReasons,
+            ambiguousAliases: effectiveAmbiguousAliases
+        }
+    }
+
+    /**
      * Returns exact imports declared directly in this scope (excluding inherited ones),
      * used for exact lexical precedence between explicit imports and nested/local functions.
      */

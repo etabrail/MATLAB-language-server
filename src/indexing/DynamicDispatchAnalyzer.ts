@@ -2881,6 +2881,103 @@ export async function verifyAddpathMutation (
 // Typed-Receiver Annotations (`arguments` blocks & typed `properties`)
 // ============================================================================
 
+function splitArgumentsBlockStatements (bodyText: string): string[] {
+    const statements: string[] = []
+    let cur = ''
+    let i = 0
+    let depth = 0
+    let inSingle = false
+    let inDouble = false
+
+    const flush = (): void => {
+        const trimmed = cur.trim()
+        if (trimmed.length > 0) {
+            statements.push(trimmed)
+        }
+        cur = ''
+    }
+
+    while (i < bodyText.length) {
+        const ch = bodyText[i]
+        if (inDouble) {
+            cur += ch
+            if (ch === '"') {
+                if (i + 1 < bodyText.length && bodyText[i + 1] === '"') {
+                    cur += '"'
+                    i += 2
+                    continue
+                }
+                inDouble = false
+            }
+            i += 1
+            continue
+        }
+        if (inSingle) {
+            cur += ch
+            if (ch === '\'') {
+                if (i + 1 < bodyText.length && bodyText[i + 1] === '\'') {
+                    cur += '\''
+                    i += 2
+                    continue
+                }
+                inSingle = false
+            }
+            i += 1
+            continue
+        }
+        if (ch === '"') {
+            inDouble = true
+            cur += ch
+            i += 1
+            continue
+        }
+        if (ch === '\'' && !isTransposeQuote(bodyText, i)) {
+            inSingle = true
+            cur += ch
+            i += 1
+            continue
+        }
+        if (bodyText.startsWith('...', i)) {
+            const nl = bodyText.indexOf('\n', i + 3)
+            cur += ' '
+            i = nl < 0 ? bodyText.length : nl + 1
+            continue
+        }
+        if (ch === '%') {
+            const nl = bodyText.indexOf('\n', i)
+            if (nl < 0) {
+                break
+            }
+            if (depth === 0) {
+                flush()
+            }
+            i = nl + 1
+            continue
+        }
+        if (ch === '(' || ch === '{' || ch === '[') {
+            depth += 1
+            cur += ch
+            i += 1
+            continue
+        }
+        if (ch === ')' || ch === '}' || ch === ']') {
+            depth = Math.max(0, depth - 1)
+            cur += ch
+            i += 1
+            continue
+        }
+        if ((ch === '\n' || ch === ';') && depth === 0) {
+            flush()
+            i += 1
+            continue
+        }
+        cur += ch
+        i += 1
+    }
+    flush()
+    return statements
+}
+
 function parseTypedEntryLine (line: string): { name: string, typeName: string } | null {
     // Strip trailing comment
     let code = line
@@ -3012,7 +3109,7 @@ export function parseArgumentsBlockTypes (
             bodyEnd -= 3
         }
         const bodyText = text.slice(nl + 1, bodyEnd)
-        for (const rawLine of bodyText.split('\n')) {
+        for (const rawLine of splitArgumentsBlockStatements(bodyText)) {
             const parsed = parseTypedEntryLine(rawLine)
             if (parsed == null) {
                 continue
@@ -3040,6 +3137,94 @@ export function parseArgumentsBlockTypes (
     }
     sourceCache.set(fnScope, result)
     return result
+}
+
+const argumentsOutputTypesCache = new WeakMap<SourceIndex, WeakMap<MatlabFunctionScopeInfo, ReadonlyMap<string, string>>>()
+
+/**
+ * Extracts explicit declared output class/type annotations from `arguments (Output)` blocks
+ * on `fnScope` (skipping `arguments (Output, Repeating)` blocks). Because MATLAB validates
+ * `arguments (Output)` at function return, body reassignments do not invalidate the return type.
+ */
+export function parseArgumentsOutputTypes (
+    sourceIndex: SourceIndex,
+    fnScope: MatlabFunctionScopeInfo
+): ReadonlyMap<string, string> {
+    let sourceCache = argumentsOutputTypesCache.get(sourceIndex)
+    if (sourceCache == null) {
+        sourceCache = new WeakMap<MatlabFunctionScopeInfo, ReadonlyMap<string, string>>()
+        argumentsOutputTypesCache.set(sourceIndex, sourceCache)
+    }
+    const cached = sourceCache.get(fnScope)
+    if (cached != null) {
+        return cached
+    }
+
+    const result = new Map<string, string>()
+    if (fnScope.argumentsBlocks.length === 0) {
+        sourceCache.set(fnScope, result)
+        return result
+    }
+    const text = sourceIndex.text
+    for (const argBlock of fnScope.argumentsBlocks) {
+        const startOffset = sourceIndex.positionToOffset(argBlock.start)
+        const endOffset = sourceIndex.positionToOffset(argBlock.end)
+        const kw = readIdentifierAt(text, startOffset)
+        if (kw == null || kw.name !== 'arguments') {
+            continue
+        }
+        let bodyStart = kw.endOffset
+        const ws = skipWhitespaceAndContinuations(text, bodyStart)
+        if (ws.unterminatedContinuation || text[ws.offset] !== '(') {
+            continue
+        }
+        const afterAttr = skipBalancedDelimited(text, ws.offset)
+        if (afterAttr < 0 || afterAttr > endOffset) {
+            continue
+        }
+        const attrText = text.slice(ws.offset + 1, afterAttr - 1).toLowerCase()
+        if (!attrText.includes('output') || attrText.includes('repeating')) {
+            continue
+        }
+        bodyStart = afterAttr
+        const nl = text.indexOf('\n', bodyStart)
+        if (nl < 0 || nl >= endOffset) {
+            continue
+        }
+        let bodyEnd = endOffset
+        while (bodyEnd > nl && /\s/.test(text[bodyEnd - 1])) {
+            bodyEnd -= 1
+        }
+        if (bodyEnd - 3 >= nl && text.slice(bodyEnd - 3, bodyEnd) === 'end') {
+            bodyEnd -= 3
+        }
+        const bodyText = text.slice(nl + 1, bodyEnd)
+        for (const stmt of splitArgumentsBlockStatements(bodyText)) {
+            const parsed = parseTypedEntryLine(stmt)
+            if (parsed == null) {
+                continue
+            }
+            result.set(parsed.name, parsed.typeName)
+        }
+    }
+    sourceCache.set(fnScope, result)
+    return result
+}
+
+/**
+ * Returns the explicit `arguments (Output)` declared type for the first output parameter
+ * of `fnScope`, if declared.
+ */
+export function getPrimaryArgumentsOutputType (
+    sourceIndex: SourceIndex,
+    fnScope: MatlabFunctionScopeInfo
+): string | undefined {
+    const [firstOut] = fnScope.outputArgs
+    if (firstOut == null) {
+        return undefined
+    }
+    const outputTypes = parseArgumentsOutputTypes(sourceIndex, fnScope)
+    return outputTypes.get(firstOut)
 }
 
 const typedPropertiesCache = new WeakMap<SourceIndex, WeakMap<MatlabClassInfo, ReadonlyMap<string, string>>>()

@@ -7,7 +7,7 @@ import {
     LSPErrorCodes,
     ResponseError
 } from 'vscode-languageserver'
-import { toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
+import { canonicalFileKey, toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
 import {
     buildFunctionCodeInfo,
     computeSourceDigest,
@@ -749,5 +749,115 @@ describe('FieldPathProvider (Wave 9a)', () => {
         // Request 1 used 2 attempts + Request 2 used 1 attempt = 3 total preparation passes.
         assert.strictEqual(h.ensureAllOpenStub.callCount, 3)
         assert.strictEqual(h.ensurePathReadyStub.callCount, 3)
+    })
+
+    it('reuses a frozen snapshot-keyed workspace field solve across usage, shape, and dotted-prefix queries with byte-identical results and invalidates on pathEpoch/disconnect', async () => {
+        const srcA = [
+            'function out = buildNested()',
+            '    cfg.nested.alpha = 1;',
+            '    cfg.nested.beta = 2;',
+            '    out = cfg.nested.alpha;',
+            'end'
+        ].join('\n')
+        const srcB = [
+            'function y = readOther()',
+            '    s.x = 10;',
+            '    y = s.x;',
+            'end'
+        ].join('\n')
+        const h = createFieldAnalysisProviderHarness()
+        const uriA = h.addFile('/repo/buildNested.m', srcA)
+        const uriB = h.addFile('/repo/readOther.m', srcB)
+
+        const { buildWorkspaceFieldSolveCache, describeStructShape, findFieldPathUsages } = await import('../../../src/indexing/FieldPathEngine')
+        const eligibleKeys = new Set([canonicalFileKey(uriA), canonicalFileKey(uriB)])
+        const deps = {
+            fileInfoIndex: h.fileInfoIndex,
+            pathResolver: h.pathResolver,
+            pathEpoch: 1,
+            isUriInWorkspace: () => true,
+            inheritNestedImports: true
+        }
+        const cached = await buildWorkspaceFieldSolveCache({
+            eligibleKeys,
+            failedFiles: [],
+            skippedFiles: [],
+            workspaceDiscoveryIncomplete: false,
+            missingReleaseEnv: false,
+            deps
+        })
+        assert.strictEqual(cached.graph.isFrozen(), true)
+        const frozenNodeCount = cached.graph.nodes.size
+
+        // Dotted-prefix shape query (`cfg.nested`) on frozen cached graph MUST match uncached solve byte-for-byte
+        // and MUST NOT mutate `cached.graph`!
+        const dottedCached = await describeStructShape({
+            targetUri: uriA,
+            position: { line: 1, character: 9 },
+            eligibleKeys,
+            failedFiles: [],
+            skippedFiles: [],
+            workspaceDiscoveryIncomplete: false,
+            missingReleaseEnv: false,
+            maxDepth: 4,
+            siteMode: 'sampled',
+            cachedSolve: cached,
+            deps
+        })
+        const dottedUncached = await describeStructShape({
+            targetUri: uriA,
+            position: { line: 1, character: 9 },
+            eligibleKeys,
+            failedFiles: [],
+            skippedFiles: [],
+            workspaceDiscoveryIncomplete: false,
+            missingReleaseEnv: false,
+            maxDepth: 4,
+            siteMode: 'sampled',
+            deps
+        })
+        assert.deepStrictEqual(dottedCached, dottedUncached)
+        assert.strictEqual(cached.graph.nodes.size, frozenNodeCount)
+
+        // Cross-file usage query (`s.x` in file B) on the SAME cached solve matches uncached solve verbatim
+        const usageCached = await findFieldPathUsages({
+            targetUri: uriB,
+            position: { line: 2, character: 10 },
+            eligibleKeys,
+            failedFiles: [],
+            skippedFiles: [],
+            workspaceDiscoveryIncomplete: false,
+            missingReleaseEnv: false,
+            cachedSolve: cached,
+            deps
+        })
+        const usageUncached = await findFieldPathUsages({
+            targetUri: uriB,
+            position: { line: 2, character: 10 },
+            eligibleKeys,
+            failedFiles: [],
+            skippedFiles: [],
+            workspaceDiscoveryIncomplete: false,
+            missingReleaseEnv: false,
+            deps
+        })
+        assert.deepStrictEqual(usageCached, usageUncached)
+        assert.strictEqual(cached.graph.nodes.size, frozenNodeCount)
+
+        // Provider-level reuse & invalidation across pathEpoch change and explicit invalidateCache()
+        const pUsage = await h.provider.handleFieldPathUsagesWithStatusRequest({ target: h.target(uriB, 2, 10) }, h.documentManager)
+        const pShape = await h.provider.handleStructShapeWithStatusRequest(
+            { target: h.target(uriA, 1, 9), maxDepth: 4, siteMode: 'sampled' },
+            h.documentManager
+        )
+        assert.strictEqual(pUsage.outcome, 'analyzed')
+        assert.strictEqual(pShape.outcome, 'analyzed')
+        h.provider.invalidateCache()
+        h.setPathEpoch(2)
+        const pShapeAfter = await h.provider.handleStructShapeWithStatusRequest(
+            { target: h.target(uriA, 1, 9), maxDepth: 4, siteMode: 'sampled' },
+            h.documentManager
+        )
+        assert.deepStrictEqual(pShapeAfter, pShape)
     })
 })

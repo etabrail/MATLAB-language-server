@@ -634,6 +634,63 @@ export class ClassHierarchyIndex {
         return this.reverseEdgesByParent.get(parentKey) ?? []
     }
 
+    /**
+     * Returns all legal direct workspace superclasses of `childKey`, sorted deterministically
+     * by `(qualifiedName, defUri)`. Excludes illegal `Sealed` / `AllowedSubclasses` edges and
+     * non-workspace external classes.
+     */
+    getLegalDirectSuperclasses (childKey: string): readonly WorkspaceClassNode[] {
+        const result = new Map<string, WorkspaceClassNode>()
+        const edges = this.forwardEdgesByChild.get(childKey) ?? []
+        for (const edge of edges) {
+            if (edge.legality === 'illegal_sealed' || edge.legality === 'illegal_not_allowed') {
+                continue
+            }
+            const parentNode = this.getNode(edge.parentKey)
+            if (parentNode?.kind === 'workspace' && parentNode.canonicalKey !== childKey) {
+                result.set(parentNode.canonicalKey, parentNode)
+            }
+        }
+        return Array.from(result.values()).sort((a, b) => {
+            const cmp = a.qualifiedName.localeCompare(b.qualifiedName)
+            return cmp !== 0 ? cmp : a.defUri.localeCompare(b.defUri)
+        })
+    }
+
+    /**
+     * Returns all legal direct workspace subclasses of `parentKey`, sorted deterministically
+     * by `(qualifiedName, defUri)`. Respects root `Sealed` / `AllowedSubclasses` attributes
+     * and validates all direct parent edges of each candidate child for multiple inheritance.
+     */
+    getLegalDirectSubclasses (parentKey: string): readonly WorkspaceClassNode[] {
+        const rootNode = this.getNode(parentKey)
+        if (rootNode?.kind === 'workspace' && rootNode.attributes.isEffectivelySealed === true) {
+            return []
+        }
+        if (rootNode?.kind === 'external' && rootNode.metadata?.isSealed === true) {
+            return []
+        }
+        const result = new Map<string, WorkspaceClassNode>()
+        const edges = this.reverseEdgesByParent.get(parentKey) ?? []
+        for (const edge of edges) {
+            if (edge.legality === 'illegal_sealed' || edge.legality === 'illegal_not_allowed') {
+                continue
+            }
+            const childNode = this.getNode(edge.childKey)
+            if (childNode?.kind !== 'workspace' || childNode.canonicalKey === parentKey) {
+                continue
+            }
+            if (!this.evaluateAllParentEdges(childNode.canonicalKey).valid) {
+                continue
+            }
+            result.set(childNode.canonicalKey, childNode)
+        }
+        return Array.from(result.values()).sort((a, b) => {
+            const cmp = a.qualifiedName.localeCompare(b.qualifiedName)
+            return cmp !== 0 ? cmp : a.defUri.localeCompare(b.defUri)
+        })
+    }
+
     getUnresolvedSuperclasses (): readonly UnresolvedSuperclassInfo[] {
         return this.trackedUnresolvedSuperclasses.map(u => u.info)
     }

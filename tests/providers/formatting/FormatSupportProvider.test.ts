@@ -152,5 +152,22 @@ describe('FormatSupportProvider', () => {
             assert.deepEqual(textEdit.range, Range.create(2, 0, 3, 6), 'TextEdit should not include line 4')
             assert.equal(textEdit.newText, formattedLines, 'TextEdit should contain the formatted lines')
         })
+
+        it('should preserve CRLF line endings without stripping trailing CR on range-formatted CRLF documents', async () => {
+            teardown()
+            setup('if true\r\nx = 1;\r\ny = 2;\r\nend')
+            const crlfRangeParams = {
+                textDocument: { uri: 'file:///test.m' },
+                options: { insertSpaces: true, tabSize: 4 },
+                range: Range.create(1, 0, 3, 0)
+            } as DocumentRangeFormattingParams
+
+            sinon.stub(formatSupportProvider as any, 'getFormattedText').returns('if true\n    x = 1;\n    y = 2;\nend')
+            const res = await formatSupportProvider.handleDocumentRangeFormatRequest(crlfRangeParams, documentManager)
+            assert.ok(Array.isArray(res) && res.length === 1)
+            // Line 2 is `y = 2;\r` -> endChar must be 6 (before `\r`), NOT 7, so `\r\n` after line 2 stays intact!
+            assert.deepEqual(res[0].range, Range.create(1, 0, 2, 6))
+            assert.equal(res[0].newText, '    x = 1;\r\n    y = 2;')
+        })
     })
 })

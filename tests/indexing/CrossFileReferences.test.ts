@@ -1693,6 +1693,70 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             const fromVarargCall = await h.query(probeUri, 5, 11, false)
             assert.strictEqual(fromVarargCall.status, 'unsupported')
         }
+        // E3b: Ordinary (non-Test) multi-argument methods cannot guarantee inputArgs[0] is Probe
+        //      because MATLAB can dispatch on argument 2+ (`multiArg(x, tc)`).
+        {
+            const h = createHarness()
+            const probeSrc = [
+                'classdef Probe < matlab.unittest.TestCase',
+                'methods (Test)',
+                'function exercise(tc)',
+                'end',
+                'end',
+                'methods',
+                'function multiArg(x, tc)',
+                'x.exercise();',
+                'end',
+                'end',
+                'end'
+            ].join('\n')
+            const probeRaw = makeCodeInfo({
+                hasClassInfo: true,
+                classReferences: [
+                    { name: 'Probe', range: [0, 9, 0, 14] },
+                    { name: 'matlab.unittest.TestCase', range: [0, 17, 0, 41] }
+                ],
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'Probe', range: [0, 9, 0, 14] },
+                        range: [0, 0, 10, 3],
+                        isPublic: true,
+                        baseClasses: [{ name: 'matlab.unittest.TestCase', range: [0, 17, 0, 41] }],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [
+                            { name: 'methods (Test)', range: [1, 0, 4, 3] },
+                            { name: 'methods', range: [5, 0, 9, 3] }
+                        ],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('exercise', [2, 9, 2, 17], [2, 0, 3, 3], {
+                                inputArgs: ['tc'],
+                                variableDefinitions: [makeVar(2, 18, 'tc')]
+                            }),
+                            makeFn('multiArg', [6, 9, 6, 17], [6, 0, 8, 3], {
+                                inputArgs: ['x', 'tc'],
+                                variableDefinitions: [makeVar(6, 18, 'x'), makeVar(6, 21, 'tc')],
+                                variableReferences: [makeVar(7, 0, 'x.exercise')]
+                            })
+                        ]
+                    }
+                }
+            })
+            const probeUri = h.addFile('file:///repo/Probe.m', probeRaw, probeSrc)
+            const fromDecl = await h.query(probeUri, 2, 12, false)
+            assert.strictEqual(fromDecl.status, 'partial')
+            assert.deepStrictEqual(fromDecl.locations, [])
+            const fromMultiCall = await h.query(probeUri, 7, 2, false)
+            assert.strictEqual(fromMultiCall.status, 'unsupported')
+        }
 
         // E4: runtests(f, 'ProcedureName', 'exercise') in the same file as a resolved run('override.m') stays partial
         //     and must NOT emit a false-positive string_dispatch occurrence, while without run(...) it resolves cleanly.
@@ -1819,6 +1883,95 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                 const res = await h.query(probeUri, 2, 12, false)
                 assert.strictEqual(res.status, hasShadow ? 'partial' : 'complete', String(hasShadow))
             }
+        }
+        // E5b: evalc import & run soundness (Phase 2.0):
+        //      (1) multi-wildcard ambiguity stays partial,
+        //      (2) post-evalc import does not resolve earlier evalc,
+        //      (3) run(...) in scope blocks directCallee dismissal,
+        //      (4) mixed-case test_method handler inside evalc stays partial.
+        {
+            // (1) Two active wildcard imports both matching runDemo -> ambiguous -> partial
+            const h = createHarness()
+            const probeUri = addProbe(h)
+            const pkg1Raw = makeCodeInfo({ package: 'pkg1' })
+            pkg1Raw.globalScope.functionScopes.push(makeFn('runDemo', [0, 9, 0, 16], [0, 0, 1, 3]))
+            const pkg1Uri = h.addFile('file:///repo/+pkg1/runDemo.m', pkg1Raw, 'function runDemo()\nend\n')
+            const pkg2Raw = makeCodeInfo({ package: 'pkg2' })
+            pkg2Raw.globalScope.functionScopes.push(makeFn('runDemo', [0, 9, 0, 16], [0, 0, 1, 3]))
+            const pkg2Uri = h.addFile('file:///repo/+pkg2/runDemo.m', pkg2Raw, 'function runDemo()\nend\n')
+            h.resolveMap.set('pkg1.runDemo', { status: 'resolved', uri: pkg1Uri, canonicalKey: canonicalFileKey(pkg1Uri) })
+            h.resolveMap.set('pkg2.runDemo', { status: 'resolved', uri: pkg2Uri, canonicalKey: canonicalFileKey(pkg2Uri) })
+
+            const callerRaw = makeCodeInfo()
+            callerRaw.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 4, 3], {
+                functionOrUnboundReferences: [makeRef(1, 0, 'import'), makeRef(2, 0, 'import'), makeRef(3, 0, 'evalc')]
+            }))
+            h.addFile('file:///repo/f.m', callerRaw, "function f()\nimport pkg1.*\nimport pkg2.*\nevalc('res = runDemo(1);');\nend\n")
+            const res = await h.query(probeUri, 2, 12, false)
+            assert.strictEqual(res.status, 'partial', 'multi-wildcard evalc ambiguity must stay partial')
+        }
+        {
+            // (2) Post-evalc exact import must NOT retroactively resolve earlier evalc
+            const h = createHarness()
+            const probeUri = addProbe(h)
+            const pkgRunRaw = makeCodeInfo({ package: 'pkg' })
+            pkgRunRaw.globalScope.functionScopes.push(makeFn('runDemo', [0, 9, 0, 16], [0, 0, 1, 3]))
+            const pkgRunUri = h.addFile('file:///repo/+pkg/runDemo.m', pkgRunRaw, 'function runDemo()\nend\n')
+            h.resolveMap.set('pkg.runDemo', { status: 'resolved', uri: pkgRunUri, canonicalKey: canonicalFileKey(pkgRunUri) })
+
+            const callerRaw = makeCodeInfo()
+            callerRaw.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 3, 3], {
+                functionOrUnboundReferences: [makeRef(1, 0, 'evalc'), makeRef(2, 0, 'import')]
+            }))
+            h.addFile('file:///repo/f.m', callerRaw, "function f()\nevalc('res = runDemo(1);');\nimport pkg.runDemo\nend\n")
+            const res = await h.query(probeUri, 2, 12, false)
+            assert.strictEqual(res.status, 'partial', 'post-evalc import must not retroactively resolve evalc')
+        }
+        {
+            // (3) run(...) before evalc blocks directCallee dismissal
+            const h = createHarness()
+            const probeUri = addProbe(h)
+            const runDemoRaw = makeCodeInfo()
+            runDemoRaw.globalScope.functionScopes.push(makeFn('runDemo', [0, 9, 0, 16], [0, 0, 1, 3]))
+            const runDemoUri = h.addFile('file:///repo/runDemo.m', runDemoRaw, 'function runDemo()\nend\n')
+            h.resolveMap.set('runDemo', { status: 'resolved', uri: runDemoUri, canonicalKey: canonicalFileKey(runDemoUri) })
+            const scriptRaw = makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [makeVar(0, 0, 'runDemo')],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: []
+                }
+            })
+            const scriptUri = h.addFile('file:///repo/inject.m', scriptRaw, 'runDemo = @other;\n')
+            h.resolveMap.set('inject', { status: 'resolved', uri: scriptUri, canonicalKey: canonicalFileKey(scriptUri) })
+
+            const callerRaw = makeCodeInfo()
+            callerRaw.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 3, 3], {
+                functionOrUnboundReferences: [makeRef(1, 0, 'run'), makeRef(2, 0, 'evalc')]
+            }))
+            h.addFile('file:///repo/f.m', callerRaw, "function f()\nrun('inject.m');\nevalc('res = runDemo(1);');\nend\n")
+            const res = await h.query(probeUri, 2, 12, false)
+            assert.strictEqual(res.status, 'partial', 'run(...) in scope must prevent directCallee evalc dismissal')
+        }
+        {
+            // (4) Mixed-case test_method callback in evalc must stay partial
+            const h = createHarness()
+            const probeUri = addProbe(h)
+            const exRaw = makeCodeInfo()
+            exRaw.globalScope.functionScopes.push(makeFn('Exercise', [0, 9, 0, 17], [0, 0, 1, 3]))
+            const exUri = h.addFile('file:///repo/Exercise.m', exRaw, 'function Exercise()\nend\n')
+            h.resolveMap.set('Exercise', { status: 'resolved', uri: exUri, canonicalKey: canonicalFileKey(exUri) })
+
+            const callerRaw = makeCodeInfo()
+            callerRaw.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 3, 3], {
+                variableDefinitions: [makeVar(1, 0, 'cb')],
+                functionOrUnboundReferences: [makeRef(1, 6, 'Exercise'), makeRef(2, 0, 'evalc')]
+            }))
+            h.addFile('file:///repo/f.m', callerRaw, "function f()\ncb = @Exercise;\nevalc('cb();');\nend\n")
+            const res = await h.query(probeUri, 2, 12, false)
+            assert.strictEqual(res.status, 'partial', 'mixed-case test_method callback in evalc must stay partial')
         }
 
         // F1–F3: dynamic-then-static chains (s.(k).exercise(), getCfg.(k).exercise(), OtherClass.(k).exercise()),

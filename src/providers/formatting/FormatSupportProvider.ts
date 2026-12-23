@@ -89,21 +89,33 @@ class FormatSupportProvider {
                     : formatRange.end.line
             }
 
-            const formattedText = await this.getFormattedText(doc.getText(), startLine, endLine, options)
+            const originalText = doc.getText()
+            const isCrlf = originalText.includes('\r\n') && !originalText.replace(/\r\n/g, '').includes('\n')
+            const formattedText = await this.getFormattedText(originalText, startLine, endLine, options)
 
             if (formattedText == null) {
                 reportTelemetryAction(telemetryAction, 'Error formatting')
                 return []
             }
 
-            const textToReplace = (formatRange != null)
+            let textToReplace = (formatRange != null)
                 ? formattedText.split('\n').slice(startLine, endLine + 1).join('\n')
                 : formattedText
+
+            if (isCrlf) {
+                textToReplace = textToReplace.replace(/\r?\n/g, '\r\n')
+            }
+
+            // Strip trailing `\r` from the line-end character offset on CRLF files so range formatting
+            // does not delete the final line's `\r` and create mixed CRLF/LF line endings.
+            const rawLineEnd = TextDocumentUtils.getRangeUntilLineEnd(doc, endLine, 0).end
+            const lineText = TextDocumentUtils.getTextOnLine(doc, endLine)
+            const endChar = lineText.endsWith('\r') ? rawLineEnd.character - 1 : rawLineEnd.character
 
             const edit = TextEdit.replace(
                 Range.create(
                     Position.create(startLine, 0),
-                    TextDocumentUtils.getRangeUntilLineEnd(doc, endLine, 0).end
+                    Position.create(rawLineEnd.line, endChar)
                 ),
                 textToReplace
             )

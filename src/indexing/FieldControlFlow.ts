@@ -126,6 +126,8 @@ export function someFieldExprChild (
     switch (expr.kind) {
         case 'call':
             return expr.args.some(arg => predicate(arg, 'eager'))
+        case 'name_value_arg':
+            return predicate(expr.valueExpr, 'eager')
         case 'dynamic_field':
             return predicate(expr.base, 'eager') || predicate(expr.keyExpr, 'eager')
         case 'indexed_access':

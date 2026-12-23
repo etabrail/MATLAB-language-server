@@ -256,6 +256,14 @@ export type FieldExpr =
         readonly rawText: string
     }
     | {
+        readonly kind: 'name_value_arg'
+        readonly name: string
+        readonly nameRange: Range
+        readonly valueExpr: FieldExpr
+        readonly range: Range
+        readonly rawText: string
+    }
+    | {
         readonly kind: 'unsupported'
         readonly reason: string
         readonly range: Range
@@ -390,6 +398,29 @@ export interface PersistentVarClassification {
     readonly argDependent?: boolean
 }
 
+export interface NameValueFieldDeclIR {
+    readonly fieldName: string
+    readonly fieldRange: Range
+    readonly rootRange: Range
+    readonly fullRange: Range
+    readonly hasDefault: boolean
+    readonly defaultExpr?: FieldExpr
+}
+
+export interface NameValueStructParamIR {
+    readonly paramName: string
+    readonly paramIndex: number
+    readonly fields: readonly NameValueFieldDeclIR[]
+    readonly classPropertyExpansions: ReadonlyArray<{ readonly className: string, readonly range: Range }>
+}
+
+export interface PositionalParamDefaultIR {
+    readonly paramName: string
+    readonly paramIndex: number
+    readonly range: Range
+    readonly defaultExpr: FieldExpr
+}
+
 export type KeyTargetSpec =
     | { readonly paramIndex: number, readonly prefix: readonly string[] }
     | 'ambiguous'
@@ -416,6 +447,9 @@ export interface ScopeFieldIR {
     readonly outputParamRanges: ReadonlyArray<Range | null>
     readonly hasVarargin: boolean
     readonly hasVarargout: boolean
+    readonly hasRepeatingArgs: boolean
+    readonly nameValueParams: readonly NameValueStructParamIR[]
+    readonly positionalParamDefaults: readonly PositionalParamDefaultIR[]
     readonly persistentVars: ReadonlySet<string>
     readonly globalVars: ReadonlySet<string>
     readonly localFunctionNames: ReadonlySet<string>
@@ -1395,7 +1429,7 @@ function parseSpecialBuiltinCall (
                 rawText
             }
         }
-        if (args.length === 1) {
+        if (args.length === 1 && args[0].kind !== 'name_value_arg') {
             return {
                 kind: 'struct_conversion',
                 valueExpr: args[0],
@@ -1406,9 +1440,31 @@ function parseSpecialBuiltinCall (
         }
 
         const operands: StructLiteralOperand[] = []
-        for (let idx = 0; idx < args.length; idx += 2) {
-            const keyArg = args[idx]
-            const valArg = args[idx + 1]
+        let idx = 0
+        while (idx < args.length) {
+            const curArg = args[idx]
+            let keyExpr: FieldExpr
+            let valArg: FieldExpr | undefined
+            let knownKey: KeyLiteralItem | undefined
+            if (curArg.kind === 'name_value_arg') {
+                keyExpr = {
+                    kind: 'literal',
+                    scalarType: 'string',
+                    stringValue: curArg.name,
+                    innerRange: curArg.nameRange,
+                    range: curArg.nameRange
+                }
+                valArg = curArg.valueExpr
+                knownKey = { key: curArg.name, range: curArg.nameRange }
+                idx += 1
+            } else {
+                keyExpr = curArg
+                valArg = args[idx + 1]
+                knownKey = keyExpr.kind === 'literal' && keyExpr.scalarType === 'string' && keyExpr.stringValue != null
+                    ? { key: keyExpr.stringValue, range: keyExpr.innerRange ?? keyExpr.range }
+                    : undefined
+                idx += 2
+            }
             let valueExpr = valArg
             let valueWrapper: StructLiteralValueWrapper = 'direct'
             if (valArg?.kind === 'cell_literal') {
@@ -1419,10 +1475,7 @@ function parseSpecialBuiltinCall (
                     valueWrapper = valArg.isEmpty ? 'empty_cell' : 'multi_cell'
                 }
             }
-            const knownKey = keyArg.kind === 'literal' && keyArg.scalarType === 'string' && keyArg.stringValue != null
-                ? { key: keyArg.stringValue, range: keyArg.innerRange ?? keyArg.range }
-                : undefined
-            operands.push({ keyExpr: keyArg, valueExpr, knownKey, valueWrapper })
+            operands.push({ keyExpr, valueExpr, knownKey, valueWrapper })
         }
         const { shape, shapeReason } = deriveStructLiteralShape(
             operands,
@@ -1790,7 +1843,9 @@ function parsePostfixChainFromAtom (
                 }
             }
             const { spans } = splitTopLevelSpans(text, ws.offset + 1, closeOff - 1, ',')
-            const argExprs = spans.map(s => parseExpression(s.startOffset, s.endOffset, ctx, depth + 1))
+            const argExprs = ch === '('
+                ? spans.map(s => parseCallArgExpression(s.startOffset, s.endOffset, ctx, depth + 1))
+                : spans.map(s => parseExpression(s.startOffset, s.endOffset, ctx, depth + 1))
             const chainRange = ctx.sourceIndex.rangeFromOffsets(atomStartOffset, closeOff)
             const rawText = text.slice(atomStartOffset, closeOff).trim()
 
@@ -1913,6 +1968,49 @@ function capturedCall (args: readonly FieldExpr[], expression: string, ctx: Pars
     }
     const inputs = parsed.args.map(input)
     if (inputs.every(a => a != null)) return located(parsed, inputs)
+}
+
+/**
+ * Parses a single top-level parenthesized call argument span, recognizing MATLAB R2021a+
+ * `Name=Value` syntax (`ident = expr`, never matching `==`, `~=`, `<=`, `>=`) while
+ * delegating all other arguments verbatim to `parseExpression`.
+ */
+function parseCallArgExpression (
+    rawStart: number,
+    rawEnd: number,
+    ctx: ParseContext,
+    depth: number
+): FieldExpr {
+    const trimmed = trimCodeSpan(ctx.text, rawStart, rawEnd)
+    if (trimmed != null) {
+        const text = ctx.text
+        const firstId = readIdentifierAt(text, trimmed.startOffset)
+        if (firstId != null && firstId.endOffset < trimmed.endOffset) {
+            const wsAfterId = skipWhitespaceAndContinuations(text, firstId.endOffset, false)
+            if (
+                !wsAfterId.unterminatedContinuation &&
+                wsAfterId.offset < trimmed.endOffset &&
+                text[wsAfterId.offset] === '=' &&
+                text[wsAfterId.offset + 1] !== '=' &&
+                !MATLAB_KEYWORDS.has(firstId.name)
+            ) {
+                const valueStart = wsAfterId.offset + 1
+                const nameRange = ctx.sourceIndex.rangeFromOffsets(trimmed.startOffset, firstId.endOffset)
+                const range = ctx.sourceIndex.rangeFromOffsets(trimmed.startOffset, trimmed.endOffset)
+                const rawText = text.slice(trimmed.startOffset, trimmed.endOffset)
+                const valueExpr = parseExpression(valueStart, trimmed.endOffset, ctx, depth + 1)
+                return {
+                    kind: 'name_value_arg',
+                    name: firstId.name,
+                    nameRange,
+                    valueExpr,
+                    range,
+                    rawText
+                }
+            }
+        }
+    }
+    return parseExpression(rawStart, rawEnd, ctx, depth)
 }
 
 function parseExpression (
@@ -4620,6 +4718,283 @@ export function extractFileFieldPathIR (
         }))
     )
 
+    /**
+ * Extracts `arguments` input block metadata for field-path & struct-shape analysis:
+ * - `hasRepeatingArgs`: whether any `arguments (Repeating)` input block exists
+ * - `nameValueParams`: dotted `opts.Field ... [= defaultExpr]` and `opts.?ClassName` declarations
+ * - `positionalParamDefaults`: positional parameter default initializers (`cfg struct = defaultConfig()`)
+ *
+ * `arguments (Output)` blocks are skipped (handled by `DynamicDispatchAnalyzer.parseArgumentsOutputTypes`).
+ */
+    function extractArgumentsBlockFieldIR (
+        sourceIndex: SourceIndex,
+        fnScope: MatlabFunctionScopeInfo,
+        inputParams: ReadonlyArray<string | null>,
+        parseCtx: ParseContext
+    ): {
+            readonly hasRepeatingArgs: boolean
+            readonly nameValueParams: readonly NameValueStructParamIR[]
+            readonly positionalParamDefaults: readonly PositionalParamDefaultIR[]
+        } {
+        if (fnScope.argumentsBlocks.length === 0) {
+            return { hasRepeatingArgs: false, nameValueParams: [], positionalParamDefaults: [] }
+        }
+
+        const text = sourceIndex.text
+        let hasRepeatingArgs = false
+        interface MutableNvParam {
+            readonly paramName: string
+            readonly paramIndex: number
+            readonly fields: NameValueFieldDeclIR[]
+            readonly classPropertyExpansions: Array<{ readonly className: string, readonly range: Range }>
+        }
+        const nvByParamIdx = new Map<number, MutableNvParam>()
+        const positionalParamDefaults: PositionalParamDefaultIR[] = []
+
+        const ensureNvParam = (paramName: string, paramIndex: number): MutableNvParam => {
+            let entry = nvByParamIdx.get(paramIndex)
+            if (entry == null) {
+                entry = { paramName, paramIndex, fields: [], classPropertyExpansions: [] }
+                nvByParamIdx.set(paramIndex, entry)
+            }
+            return entry
+        }
+
+        for (const argBlock of fnScope.argumentsBlocks) {
+            const blockStart = sourceIndex.positionToOffset(argBlock.start)
+            const blockEnd = sourceIndex.positionToOffset(argBlock.end)
+            const kw = readIdentifierAt(text, blockStart)
+            if (kw == null || kw.name !== 'arguments') {
+                continue
+            }
+            let headerEnd = kw.endOffset
+            const ws = skipWhitespaceAndContinuations(text, headerEnd, false)
+            if (!ws.unterminatedContinuation && text[ws.offset] === '(') {
+                const afterAttr = skipBalancedDelimited(text, ws.offset)
+                if (afterAttr < 0 || afterAttr > blockEnd) {
+                    continue
+                }
+                const attrText = text.slice(ws.offset + 1, afterAttr - 1).toLowerCase()
+                if (attrText.includes('output')) {
+                    continue
+                }
+                if (attrText.includes('repeating')) {
+                    hasRepeatingArgs = true
+                    continue
+                }
+                headerEnd = afterAttr
+            }
+
+            const firstNl = text.indexOf('\n', headerEnd)
+            if (firstNl < 0 || firstNl >= blockEnd) {
+                continue
+            }
+            let bodyEnd = blockEnd
+            while (bodyEnd > firstNl && /\s/.test(text[bodyEnd - 1])) {
+                bodyEnd -= 1
+            }
+            if (bodyEnd - 3 >= firstNl && text.slice(bodyEnd - 3, bodyEnd) === 'end') {
+                bodyEnd -= 3
+            }
+
+            // Scan individual logical statements inside the arguments block (joining `...` continuations,
+            // splitting on top-level `\n` or `;`, skipping `%` comments).
+            let cursor = firstNl + 1
+            while (cursor < bodyEnd) {
+                while (cursor < bodyEnd && (text[cursor] === ' ' || text[cursor] === '\t' || text[cursor] === '\r' || text[cursor] === '\n' || text[cursor] === ';')) {
+                    cursor += 1
+                }
+                if (cursor >= bodyEnd) {
+                    break
+                }
+                if (text[cursor] === '%') {
+                    const nl = text.indexOf('\n', cursor)
+                    cursor = nl < 0 ? bodyEnd : Math.min(bodyEnd, nl + 1)
+                    continue
+                }
+                const stmtStart = cursor
+                let stmtEnd = cursor
+                let depth = 0
+                let inSingle = false
+                let inDouble = false
+                while (stmtEnd < bodyEnd) {
+                    const ch = text[stmtEnd]
+                    if (inDouble) {
+                        if (ch === '"') {
+                            if (stmtEnd + 1 < bodyEnd && text[stmtEnd + 1] === '"') {
+                                stmtEnd += 2
+                                continue
+                            }
+                            inDouble = false
+                        }
+                        stmtEnd += 1
+                        continue
+                    }
+                    if (inSingle) {
+                        if (ch === '\'') {
+                            if (stmtEnd + 1 < bodyEnd && text[stmtEnd + 1] === '\'') {
+                                stmtEnd += 2
+                                continue
+                            }
+                            inSingle = false
+                        }
+                        stmtEnd += 1
+                        continue
+                    }
+                    if (ch === '"') {
+                        inDouble = true
+                        stmtEnd += 1
+                        continue
+                    }
+                    if (ch === '\'' && !isTransposeQuote(text, stmtEnd)) {
+                        inSingle = true
+                        stmtEnd += 1
+                        continue
+                    }
+                    if (text.startsWith('...', stmtEnd)) {
+                        const nl = text.indexOf('\n', stmtEnd + 3)
+                        stmtEnd = nl < 0 ? bodyEnd : Math.min(bodyEnd, nl + 1)
+                        continue
+                    }
+                    if (ch === '%' && depth === 0) {
+                        break
+                    }
+                    if (ch === '(' || ch === '{' || ch === '[') {
+                        depth += 1
+                    } else if (ch === ')' || ch === '}' || ch === ']') {
+                        depth = Math.max(0, depth - 1)
+                    } else if ((ch === '\n' || ch === ';') && depth === 0) {
+                        break
+                    }
+                    stmtEnd += 1
+                }
+                // Advance cursor past delimiter/comment to next statement
+                let nextCursor = stmtEnd
+                if (nextCursor < bodyEnd && text[nextCursor] === '%') {
+                    const nl = text.indexOf('\n', nextCursor)
+                    nextCursor = nl < 0 ? bodyEnd : Math.min(bodyEnd, nl + 1)
+                } else if (nextCursor < bodyEnd && (text[nextCursor] === '\n' || text[nextCursor] === ';')) {
+                    nextCursor += 1
+                }
+                cursor = nextCursor
+
+                const trimmed = trimCodeSpan(text, stmtStart, stmtEnd)
+                if (trimmed == null) {
+                    continue
+                }
+                const firstId = readIdentifierAt(text, trimmed.startOffset)
+                if (firstId == null || firstId.endOffset > trimmed.endOffset) {
+                    continue
+                }
+                const paramIndex = inputParams.indexOf(firstId.name)
+                if (paramIndex < 0) {
+                    continue
+                }
+
+                // Locate top-level default `=` inside this statement (if any)
+                let eqOffset = -1
+                {
+                    let d = 0
+                    let inS = false
+                    let inD = false
+                    for (let k = firstId.endOffset; k < trimmed.endOffset; k++) {
+                        const c = text[k]
+                        if (inD) {
+                            if (c === '"') {
+                                if (k + 1 < trimmed.endOffset && text[k + 1] === '"') {
+                                    k += 1
+                                    continue
+                                }
+                                inD = false
+                            }
+                            continue
+                        }
+                        if (inS) {
+                            if (c === '\'') {
+                                if (k + 1 < trimmed.endOffset && text[k + 1] === '\'') {
+                                    k += 1
+                                    continue
+                                }
+                                inS = false
+                            }
+                            continue
+                        }
+                        if (c === '"') {
+                            inD = true
+                            continue
+                        }
+                        if (c === '\'' && !isTransposeQuote(text, k)) {
+                            inS = true
+                            continue
+                        }
+                        if (c === '(' || c === '{' || c === '[') {
+                            d += 1
+                        } else if (c === ')' || c === '}' || c === ']') {
+                            d = Math.max(0, d - 1)
+                        } else if (c === '=' && d === 0 && text[k + 1] !== '=') {
+                            eqOffset = k
+                            break
+                        }
+                    }
+                }
+
+                const wsAfterRoot = skipWhitespaceAndContinuations(text, firstId.endOffset, false)
+                if (!wsAfterRoot.unterminatedContinuation && wsAfterRoot.offset < trimmed.endOffset && text[wsAfterRoot.offset] === '.') {
+                    const afterDot = skipWhitespaceAndContinuations(text, wsAfterRoot.offset + 1, false)
+                    if (!afterDot.unterminatedContinuation && afterDot.offset < trimmed.endOffset) {
+                        if (text[afterDot.offset] === '?') {
+                        // Class-property expansion: `opts.?SomeClass`
+                            const clsStart = afterDot.offset + 1
+                            let clsEnd = clsStart
+                            while (clsEnd < trimmed.endOffset && /[A-Za-z0-9_.]/.test(text[clsEnd])) {
+                                clsEnd += 1
+                            }
+                            const className = text.slice(clsStart, clsEnd)
+                            if (className.length > 0) {
+                                ensureNvParam(firstId.name, paramIndex).classPropertyExpansions.push({
+                                    className,
+                                    range: sourceIndex.rangeFromOffsets(trimmed.startOffset, clsEnd)
+                                })
+                            }
+                            continue
+                        }
+                        const fieldId = readIdentifierAt(text, afterDot.offset)
+                        if (fieldId != null && fieldId.endOffset <= trimmed.endOffset) {
+                            const nvEntry = ensureNvParam(firstId.name, paramIndex)
+                            const hasDefault = eqOffset >= 0 && eqOffset + 1 < trimmed.endOffset
+                            const defaultExpr = hasDefault
+                                ? parseExpression(eqOffset + 1, trimmed.endOffset, parseCtx, 0)
+                                : undefined
+                            nvEntry.fields.push({
+                                fieldName: fieldId.name,
+                                fieldRange: sourceIndex.rangeFromOffsets(afterDot.offset, fieldId.endOffset),
+                                rootRange: sourceIndex.rangeFromOffsets(trimmed.startOffset, firstId.endOffset),
+                                fullRange: sourceIndex.rangeFromOffsets(trimmed.startOffset, trimmed.endOffset),
+                                hasDefault,
+                                defaultExpr
+                            })
+                            continue
+                        }
+                    }
+                }
+
+                // Positional parameter with default initializer (`cfg struct = defaultConfig()`)
+                if (eqOffset >= 0 && eqOffset + 1 < trimmed.endOffset) {
+                    const defaultExpr = parseExpression(eqOffset + 1, trimmed.endOffset, parseCtx, 0)
+                    positionalParamDefaults.push({
+                        paramName: firstId.name,
+                        paramIndex,
+                        range: sourceIndex.rangeFromOffsets(trimmed.startOffset, trimmed.endOffset),
+                        defaultExpr
+                    })
+                }
+            }
+        }
+
+        const nameValueParams = Array.from(nvByParamIdx.values()).sort((a, b) => a.paramIndex - b.paramIndex)
+        return { hasRepeatingArgs, nameValueParams, positionalParamDefaults }
+    }
+
     // Parse statements for every scope
     const parsedByScopeKey = new Map<string, {
         entry: typeof ownedScopeEntries[number]
@@ -4634,6 +5009,9 @@ export function extractFileFieldPathIR (
         nestedMutatedVars: Set<string>
         nonStructDeclRanges: Range[]
         hasSerialLoop: boolean
+        hasRepeatingArgs: boolean
+        nameValueParams: readonly NameValueStructParamIR[]
+        positionalParamDefaults: readonly PositionalParamDefaultIR[]
     }>()
 
     for (const entry of ownedScopeEntries) {
@@ -4765,6 +5143,9 @@ export function extractFileFieldPathIR (
             nonStructDeclRanges,
             hasSerialLoop: false
         }
+        const argsBlockIR = entry.scope instanceof MatlabFunctionScopeInfo
+            ? extractArgumentsBlockFieldIR(sourceIndex, entry.scope, entry.inputParams, parseCtx)
+            : { hasRepeatingArgs: false, nameValueParams: [], positionalParamDefaults: [] }
         const blockRes = parseStatementBlock(rawStmts, 0, new Set(), parseCtx, persistentVars)
         const writtenStmtVars = new Set<string>()
         collectWrittenVarsInStmts(blockRes.stmts, writtenStmtVars)
@@ -4801,7 +5182,10 @@ export function extractFileFieldPathIR (
             hasWildcardImport,
             nestedMutatedVars,
             nonStructDeclRanges,
-            hasSerialLoop: parseCtx.hasSerialLoop
+            hasSerialLoop: parseCtx.hasSerialLoop,
+            hasRepeatingArgs: argsBlockIR.hasRepeatingArgs,
+            nameValueParams: argsBlockIR.nameValueParams,
+            positionalParamDefaults: argsBlockIR.positionalParamDefaults
         })
     }
 
@@ -4846,6 +5230,9 @@ export function extractFileFieldPathIR (
             outputParamRanges: p.entry.outputParamRanges,
             hasVarargin: p.entry.hasVarargin,
             hasVarargout: p.entry.hasVarargout,
+            hasRepeatingArgs: p.hasRepeatingArgs,
+            nameValueParams: p.nameValueParams,
+            positionalParamDefaults: p.positionalParamDefaults,
             persistentVars: p.persistentVars,
             globalVars: p.globalVars,
             localFunctionNames: localFnNames,
