@@ -3,17 +3,18 @@
 import * as fs from 'fs/promises'
 import * as path from 'path'
 import { canonicalFileKey, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
-import { MatlabClassdefInfo, MatlabCodeInfo, MatlabFunctionScopeInfo, MatlabGlobalScopeInfo } from './FileInfoIndex'
+import { MatlabClassdefInfo, MatlabCodeInfo, MatlabFunctionScopeInfo, MatlabGlobalScopeInfo, NamedRange } from './FileInfoIndex'
 import { classifyMethodAttributes, SourceIndex } from './MatlabSourceRecovery'
 import { capturedCode, CdDispatchCall, EvalDispatchCall, RunDispatchCall, TestSelection } from './DynamicDispatchAnalyzer'
 
 type Scope = MatlabFunctionScopeInfo | MatlabGlobalScopeInfo
 
-function testClass (source: SourceIndex, scope: Scope): MatlabClassdefInfo | null {
+export function testClass (source: SourceIndex, scope: Scope): MatlabClassdefInfo | null {
     if (!(scope instanceof MatlabFunctionScopeInfo) || !(scope.parentScope instanceof MatlabClassdefInfo)) return null
     const cls = scope.parentScope
+    const attrs = classifyMethodAttributes(source, cls, scope.declarationNameId.range.start)
     if (cls.baseClasses.length !== 1 || cls.baseClasses[0].name !== 'matlab.unittest.TestCase' ||
-        classifyMethodAttributes(source, cls, scope.declarationNameId.range.start)?.isTest !== true) return null
+        attrs?.isTest !== true || attrs.isAbstract !== false) return null
     return cls
 }
 
@@ -36,6 +37,7 @@ export async function indexedTestSelection (
     for (const entry of entries) {
         if (file && entry.name !== path.basename(selection.path)) continue
         if (entry.isSymbolicLink() || /\.(?:p|mlx|mldatx|mex\w*)$/i.test(entry.name)) return false
+        if (!file && entry.isDirectory() && (entry.name.startsWith('@') || entry.name.startsWith('+'))) return false
         if (!entry.isFile() || !/\.m$/i.test(entry.name)) continue
         const unit = indexed.get(canonicalFileKey(path.join(folder, entry.name)))
         const cls = unit?.codeInfo.globalScopeInfo.classScope?.classdefInfo
@@ -56,19 +58,41 @@ function bodyOf (source: SourceIndex, scope: MatlabFunctionScopeInfo): string {
 
 /** The handle expression itself remains subject to normal reference scanning.
  * Only the test framework invocation is inside the constant evalc string. */
-export function capturedErrorHandler (source: SourceIndex, call: EvalDispatchCall): string | null {
+export function capturedErrorHandler (source: SourceIndex, call: EvalDispatchCall): NamedRange | null {
     const cls = testClass(source, call.scope)
     if (cls == null || cls.classInfo.functionScopes.has('verifyError') || !(call.scope instanceof MatlabFunctionScopeInfo)) return null
     const code = capturedCode(call.expression)
     if (code == null) return null
     const invocation = /^\s*(\w+)\.verifyError\(\s*(\w+)\s*,\s*'[A-Za-z]\w*(?::\w+)+'\s*\);\s*$/.exec(code)
     if (invocation == null || call.scope.inputArgs.size !== 1 || !call.scope.inputArgs.has(invocation[1])) return null
+    const receiverWholeDefs = call.scope.variables.get(invocation[1])?.definitions.filter(d => d.components.length === 1).length ?? 0
+    if (receiverWholeDefs > 1) return null
+    const hasNestedDef = (parent: MatlabFunctionScopeInfo, varName: string): boolean => {
+        for (const nested of parent.functionScopes.values()) {
+            const nestedScope = nested.functionScopeInfo
+            if (nestedScope == null) continue
+            if (nestedScope.inputArgs.has(varName) || nestedScope.outputArgs.has(varName) || nestedScope.globals.has(varName)) continue
+            if (nestedScope.variables.get(varName)?.definitions.some(d => d.components.length === 1) === true) return true
+            if (hasNestedDef(nestedScope, varName)) return true
+        }
+        return false
+    }
+    if (hasNestedDef(call.scope, invocation[1]) || hasNestedDef(call.scope, invocation[2])) return null
     const variable = call.scope.variables.get(invocation[2])
-    if (variable?.definitions.length !== 1) return null
+    if (variable?.definitions.length !== 1 || call.scope.globals.has(invocation[2])) return null
     const def = variable.definitions[0]
-    if (def.range.start.line >= call.range.start.line) return null
-    const expression = source.text.slice(source.positionToOffset(def.range.end), source.positionToOffset(call.range.start))
-    return /^\s*=\s*@\(\s*\)\s*([A-Za-z]\w*)\s*\(/.exec(expression)?.[1] ?? null
+    if (def.components.length !== 1 || def.range.start.line >= call.range.start.line) return null
+    const offset = source.positionToOffset(def.range.end)
+    const expression = source.text.slice(offset, source.positionToOffset(call.range.start))
+    const match = /^(\s*=\s*@\(\s*\)\s*)([A-Za-z]\w*)\s*\(/.exec(expression)
+    if (match == null) return null
+    const handlerName = match[2]
+    if (call.scope.variables.has(handlerName) || call.scope.inputArgs.has(handlerName) ||
+        call.scope.outputArgs.has(handlerName) || call.scope.globals.has(handlerName) ||
+        call.scope.functionScopes.has(handlerName) || cls.classInfo.functionScopes.has(handlerName) ||
+        cls.parentScope.functionScopes.has(handlerName)) return null
+    const start = offset + match[1].length
+    return { name: handlerName, range: source.rangeFromOffsets(start, start + handlerName.length) }
 }
 
 /** Recover a project root returned by a static filename helper and a fresh
@@ -153,7 +177,8 @@ export function boundStartup (
 /** An external startup is admissible only for a separate batch process.
  * Accept only local path construction, version/directory guards and a final
  * addpath of the constructed directories. Never execute the external file. */
-export async function independentStartup (file: string, target: string): Promise<boolean> {
+export async function independentStartup (file: string, target: string | readonly string[]): Promise<boolean> {
+    const names = typeof target === 'string' ? [target] : target
     try {
         const lines = (await fs.readFile(file, 'utf8')).replace(/\.\.\.[ \t]*\r?\n/g, ' ').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
         const self = /^(\w+) = mfilename\('fullpath'\);$/.exec(lines[0])
@@ -173,7 +198,7 @@ export async function independentStartup (file: string, target: string): Promise
             i += 2
         }
         const add = /^addpath\(([\w, ]+)\);$/.exec(lines[lines.length - 1])
-        if (add == null || lines.some(s => new RegExp('\\b' + target + '\\b', 'i').test(s))) return false
+        if (add == null || names.some(t => lines.some(s => new RegExp('\\b' + t + '\\b', 'i').test(s)))) return false
         for (const name of add[1].split(',').map(n => n.trim())) {
             const dir = dirs.get(name)
             if (dir == null || !(await fs.stat(dir)).isDirectory()) return false

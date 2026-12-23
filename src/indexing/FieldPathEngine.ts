@@ -371,6 +371,7 @@ type ValueVersionNode =
         readonly indexedMember?: readonly string[]
         readonly elementTransfer?: 'slot' | 'read' | 'slice'
         readonly fieldNames?: readonly string[]
+        readonly missingNamesSource?: { readonly dst: VersionSet, readonly src: VersionSet }
         readonly container?: VersionSet
         readonly inputVersions: VersionSet
         readonly reason: string
@@ -1455,6 +1456,90 @@ class VersionGraph {
         }
     }
 
+    hasParamDependency (vs: VersionSet): boolean {
+        const seen = new Set<VersionId>()
+        const stack: VersionId[] = [...vs]
+        while (stack.length > 0) {
+            const id = stack.pop() as VersionId
+            if (seen.has(id)) {
+                continue
+            }
+            seen.add(id)
+            const node = this.nodes.get(id)
+            if (node == null) {
+                continue
+            }
+            switch (node.kind) {
+                case 'param':
+                    return true
+                case 'copy':
+                    for (const dep of node.from) stack.push(dep)
+                    break
+                case 'project':
+                case 'dynamic_project':
+                    for (const dep of node.base) stack.push(dep)
+                    break
+                case 'write':
+                    for (const dep of node.prev) stack.push(dep)
+                    for (const dep of node.rhs) stack.push(dep)
+                    break
+                case 'kill':
+                case 'dynamic_kill':
+                    for (const dep of node.prev) stack.push(dep)
+                    break
+                case 'dynamic_write':
+                    for (const dep of node.prev) stack.push(dep)
+                    for (const dep of node.sourceVersions) stack.push(dep)
+                    break
+                case 'struct_literal':
+                    for (const fv of node.fields.values()) {
+                        for (const dep of fv) stack.push(dep)
+                    }
+                    break
+                case 'call_return':
+                    for (const dep of node.body) stack.push(dep)
+                    break
+                case 'branch_join':
+                    for (const br of node.branches) {
+                        for (const dep of br) stack.push(dep)
+                    }
+                    break
+                case 'merge':
+                    for (const dep of node.dst) stack.push(dep)
+                    for (const dep of node.src) stack.push(dep)
+                    break
+                case 'persistent':
+                    if (node.mode === 'mutated') return true
+                    for (const dep of node.init) stack.push(dep)
+                    break
+                case 'unknown':
+                    if (node.missingNamesSource != null) {
+                        for (const dep of node.missingNamesSource.dst) stack.push(dep)
+                        for (const dep of node.missingNamesSource.src) stack.push(dep)
+                    }
+                    if (node.originClass !== 'independent_external_api') {
+                        for (const dep of node.inputVersions) stack.push(dep)
+                    }
+                    break
+            }
+        }
+        return false
+    }
+
+    missingFieldNames (src: VersionSet, dst: VersionSet): string[] | undefined {
+        if (src.size === 0 || dst.size === 0 || this.hasParamDependency(src) || this.hasParamDependency(dst)) return
+        const source = this.collectKnownTopLevelKeys(src)
+        if (!source.isComplete) return
+        const missing: string[] = []
+        for (const key of source.keys) {
+            const presence = this.getTopLevelKeyPresence(dst, key)
+            if (presence === 'always') continue
+            if (presence !== 'never' || this.getTopLevelKeyPresence(src, key) !== 'always') return
+            missing.push(key)
+        }
+        return missing
+    }
+
     collectKnownTopLevelKeys (
         vs: VersionSet,
         prefix: readonly string[] = [],
@@ -2002,6 +2087,19 @@ class VersionGraph {
                 break
             }
             case 'unknown': {
+                if (node.missingNamesSource != null) {
+                    const d = yield * bindInputs(node.missingNamesSource.dst)
+                    const s = yield * bindInputs(node.missingNamesSource.src)
+                    if (d.changed || s.changed) {
+                        res = new Set([this.addNode({
+                            ...node,
+                            id: this.allocId('unk_i'),
+                            missingNamesSource: { dst: d.set, src: s.set },
+                            fieldNames: this.missingFieldNames(s.set, d.set)
+                        })])
+                    }
+                    break
+                }
                 if (node.inputVersions.size > 0) {
                     const inp = yield * bindInputs(node.inputVersions)
                     if (inp.changed) {
@@ -3711,20 +3809,47 @@ async function buildWorkspaceFieldGraph (
                 iterUnspecializedHelpers.add(sc.scopeKey)
             }
             const scopeState = new ScopeExecutionState(sc, keySubst, keyListSubst, isUnspecializedLocalHelper)
+            const unwrapUnknown = (start: VersionSet | undefined): Extract<ValueVersionNode, { kind: 'unknown' }> | undefined => {
+                let ids = start
+                const seen = new Set<VersionId>()
+                while (ids?.size === 1) {
+                    const id = [...ids][0]
+                    if (seen.has(id)) break
+                    seen.add(id)
+                    const node = iterGraph.nodes.get(id)
+                    if (node?.kind === 'unknown') return node
+                    if (node?.kind === 'copy') ids = node.from
+                    else if (node?.kind === 'call_return') ids = node.body
+                    else break
+                }
+                return undefined
+            }
+            const resolveFieldNamesNode = (
+                expr: FieldExpr | undefined,
+                env: FieldVarEnv
+            ): Extract<ValueVersionNode, { kind: 'unknown' }> | undefined => {
+                if (expr?.kind === 'indexed_access' && expr.indexKind === 'brace' && expr.base.kind === 'var' &&
+                    expr.trailingSegments.length === 0 && expr.indexExprs.length === 1 &&
+                    ['literal', 'var'].includes(expr.indexExprs[0].kind)) {
+                    return unwrapUnknown(env.getVersions(expr.base.name))
+                }
+                if (expr?.kind === 'var') {
+                    const elem = unwrapUnknown(env.getVersions(expr.name))
+                    if (elem?.originClass === 'aggregate_element' && elem.elementTransfer === 'read' && elem.inputVersions.size === 1) {
+                        return unwrapUnknown(elem.inputVersions)
+                    }
+                }
+                return undefined
+            }
             const namesAt = (expr: FieldExpr | undefined, env: FieldVarEnv): readonly string[] | undefined => {
                 const known = keyFacts.get(expr)
                 if (known != null) return known
-                if (expr?.kind !== 'indexed_access' || expr.indexKind !== 'brace' || expr.base.kind !== 'var' ||
-                    expr.trailingSegments.length > 0 || expr.indexExprs.length !== 1 ||
-                    !['literal', 'var'].includes(expr.indexExprs[0].kind)) return undefined
-                let ids = env.getVersions(expr.base.name)
-                while (ids?.size === 1) {
-                    const node = iterGraph.nodes.get([...ids][0])
-                    if (node?.kind === 'unknown') return node.fieldNames
-                    if (node?.kind !== 'copy') break
-                    ids = node.from
-                }
-                return undefined
+                return resolveFieldNamesNode(expr, env)?.fieldNames
+            }
+            const missingNamesAt = (expr: FieldExpr | undefined, env: FieldVarEnv): readonly string[] | undefined => {
+                const node = resolveFieldNamesNode(expr, env)
+                if (node?.missingNamesSource == null || node.fieldNames == null) return undefined
+                return node.fieldNames.every(isValidMatlabFieldName) ? node.fieldNames : undefined
             }
             const keyAt = (expr: FieldExpr | undefined, env: FieldVarEnv): KeyLiteralItem | undefined => {
                 if (expr == null) return undefined
@@ -4447,7 +4572,9 @@ async function buildWorkspaceFieldGraph (
                         }
                         // Check parametric key substitution!
                         const subst = keyAt(expr.keyExpr, curEnv)
-                        const choices = subst == null ? keyFacts.selector(sc, expr.keyExpr) ?? keyFacts.domains.names(sc, expr.keyExpr) : undefined
+                        const choices = subst == null
+                            ? keyFacts.selector(sc, expr.keyExpr) ?? keyFacts.domains.names(sc, expr.keyExpr) ?? missingNamesAt(expr.keyExpr, curEnv)
+                            : undefined
                         if (choices != null) {
                             const result = new Set<VersionId>()
                             const values = new Map<string, VersionSet>()
@@ -6855,82 +6982,7 @@ async function buildWorkspaceFieldGraph (
                 }
             }
 
-            const hasParamDependency = (vs: VersionSet, seen: Set<VersionId> = new Set()): boolean => {
-                for (const id of vs) {
-                    if (seen.has(id)) {
-                        continue
-                    }
-                    seen.add(id)
-                    const node = iterGraph.nodes.get(id)
-                    if (node == null) {
-                        continue
-                    }
-                    switch (node.kind) {
-                        case 'param':
-                            return true
-                        case 'copy':
-                            if (hasParamDependency(node.from, seen)) {
-                                return true
-                            }
-                            break
-                        case 'project':
-                        case 'dynamic_project':
-                            if (hasParamDependency(node.base, seen)) {
-                                return true
-                            }
-                            break
-                        case 'write':
-                            if (hasParamDependency(node.prev, seen) || hasParamDependency(node.rhs, seen)) {
-                                return true
-                            }
-                            break
-                        case 'kill':
-                        case 'dynamic_kill':
-                            if (hasParamDependency(node.prev, seen)) {
-                                return true
-                            }
-                            break
-                        case 'dynamic_write':
-                            if (hasParamDependency(node.prev, seen) || hasParamDependency(node.sourceVersions, seen)) {
-                                return true
-                            }
-                            break
-                        case 'struct_literal':
-                            for (const fv of node.fields.values()) {
-                                if (hasParamDependency(fv, seen)) {
-                                    return true
-                                }
-                            }
-                            break
-                        case 'call_return':
-                            if (hasParamDependency(node.body, seen)) {
-                                return true
-                            }
-                            break
-                        case 'branch_join':
-                            if (node.branches.some(br => hasParamDependency(br, seen))) {
-                                return true
-                            }
-                            break
-                        case 'merge':
-                            if (hasParamDependency(node.dst, seen) || hasParamDependency(node.src, seen)) {
-                                return true
-                            }
-                            break
-                        case 'persistent':
-                            if (node.mode === 'mutated' || hasParamDependency(node.init, seen)) {
-                                return true
-                            }
-                            break
-                        case 'unknown':
-                            if (node.originClass !== 'independent_external_api' && hasParamDependency(node.inputVersions, seen)) {
-                                return true
-                            }
-                            break
-                    }
-                }
-                return false
-            }
+            const hasParamDependency = (vs: VersionSet): boolean => iterGraph.hasParamDependency(vs)
 
             const computeEnvVarSig = (vs: VersionSet | undefined): { readonly sig: string, readonly truncated: boolean } => {
                 if (vs == null || vs.size === 0) {
@@ -7010,7 +7062,9 @@ async function buildWorkspaceFieldGraph (
                                 sig = `dp:${n.keyExpr}(${walkSig(n.base, d + 1)})`
                                 break
                             case 'unknown':
-                                sig = `u:${n.originClass}`
+                                sig = n.missingNamesSource != null
+                                    ? `u:${n.originClass}:mn(${n.fieldNames?.join(',') ?? '?'}|${walkSig(n.missingNamesSource.dst, d + 1)}|${walkSig(n.missingNamesSource.src, d + 1)})`
+                                    : `u:${n.originClass}`
                                 break
                         }
                         envVarSigNodeMemo.set(mKey, sig)
@@ -7144,6 +7198,20 @@ async function buildWorkspaceFieldGraph (
                                 enclosingScope: sc.qualifiedName
                             })
                             block.env.assign(stmt.dstVar, new Set([mergeId]))
+                            if (stmt.missingNamesOutput != null) {
+                                const names = iterGraph.addNode({
+                                    kind: 'unknown',
+                                    id: iterGraph.allocId('missing_names'),
+                                    fieldNames: iterGraph.missingFieldNames(srcVs, dstVs),
+                                    missingNamesSource: { dst: dstVs, src: srcVs },
+                                    uri: sc.uri,
+                                    range: stmt.range,
+                                    originClass: 'independent_external_api',
+                                    inputVersions: new Set(),
+                                    reason: 'The filtered field list contains the names copied into the destination.'
+                                })
+                                block.env.assign(stmt.missingNamesOutput, new Set([names]))
+                            }
                             if (!isUnspecializedLocalHelper) {
                                 const srcRootName = stmt.srcExpr.kind === 'var'
                                     ? stmt.srcExpr.name

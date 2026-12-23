@@ -18,7 +18,12 @@ import { buildFunctionCodeInfo } from '../helpers/fieldAnalysisTestSupport'
 const root = path.resolve('matlab')
 const testFile = path.join(root, 'tests', 'Example.m')
 
-function fixture (lines: string[], isClass = false, file = testFile) {
+function fixture (
+    lines: string[],
+    isClass = false,
+    file = testFile,
+    mutateFn?: (fn: ReturnType<typeof buildFunctionCodeInfo>['globalScope']['functionScopes'][number]) => void
+) {
     const source = new SourceIndex(lines.join('\n'))
     const raw = buildFunctionCodeInfo(source.text)
     const fn = raw.globalScope.functionScopes[0]
@@ -29,18 +34,24 @@ function fixture (lines: string[], isClass = false, file = testFile) {
             fn.functionOrUnboundReferences.push({ name, range, components: [{ name, range }] })
         }
     })
+    mutateFn?.(fn)
     if (isClass) {
+        const endLine = lines.length - 1
         raw.hasClassInfo = true
-        fn.range = [5, 0, 10, 3]
+        fn.nestedScopes = raw.globalScope.functionScopes.slice(1).map(nested => ({
+            ...nested,
+            range: [nested.range[0], nested.range[1], Math.min(nested.range[2], endLine - 3), 3]
+        }))
+        fn.range = [5, 0, endLine - 2, 3]
         raw.globalScope.functionScopes = []
         raw.globalScope.classScope = {
             declarationNameId: { name: 'Example', range: [0, 9, 0, 16] },
-            range: [0, 0, 12, 3],
+            range: [0, 0, endLine, 3],
             isPublic: true,
             baseClasses: [{ name: 'matlab.unittest.TestCase', range: [0, 19, 0, 43] }],
             propertiesBlocks: [{ name: 'properties', range: [1, 0, 3, 3] }],
             properties: [{ name: 'Root', range: [2, 0, 2, 4], isPublic: true }],
-            methodsBlocks: [{ name: lines[4], range: [4, 0, 11, 3] }],
+            methodsBlocks: [{ name: lines[4], range: [4, 0, endLine - 1, 3] }],
             enumerationsBlocks: [],
             eventsBlocks: [],
             enumerations: [],
@@ -214,6 +225,13 @@ describe('Scoped test paths', () => {
             assert.strictEqual(await indexedTestSelection(one, indexed), true)
             assert.strictEqual(await indexedTestSelection(all, new Map()), false)
             assert.strictEqual(await indexedTestSelection({ ...one, procedure: 'testOther' }, indexed), false)
+            const pkgDir = path.join(dir, '+suite')
+            await fs.mkdir(pkgDir)
+            try {
+                assert.strictEqual(await indexedTestSelection(all, indexed), false)
+            } finally {
+                await fs.rmdir(pkgDir)
+            }
         } finally {
             await fs.unlink(file)
             await fs.rmdir(dir)
@@ -271,9 +289,73 @@ describe('Scoped test paths', () => {
             assert.strictEqual(dispatch.evalCalls.length, 1)
             return capturedErrorHandler(source, dispatch.evalCalls[0])
         }
-        assert.strictEqual(handler("evalc(['tc.verifyError(request, ' '''aa:bad'');']);"), 'runDemo')
+        const captured = handler("evalc(['tc.verifyError(request, ' '''aa:bad'');']);")
+        assert.strictEqual(captured?.name, 'runDemo')
+        assert.deepStrictEqual(captured.range.start, { line: 6, character: 14 })
+        assert.deepStrictEqual(captured.range.end, { line: 6, character: 21 })
+        assert.strictEqual(handler("request = @() other(); evalc(['tc.verifyError(request, ''aa:bad'');']);"), null)
         assert.strictEqual(handler("evalc(['tc.verifyError(other, ''aa:bad'');']);"), null)
         assert.strictEqual(handler("evalc(['tc.verifyError(request, ''aa:bad''); f();']);"), null)
+        assert.strictEqual(handler("runDemo = @() 1; evalc(['tc.verifyError(request, ''aa:bad'');']);"), null)
+        const withPropWrite = fixture([
+            'classdef Example < matlab.unittest.TestCase', 'properties', 'Root', 'end',
+            'methods (Test)', 'function testError(tc)', "tc.Root = 'x';", 'request = @() runDemo(1);',
+            "evalc(['tc.verifyError(request, ' '''aa:bad'');']);", '', 'end', 'end', 'end'
+        ], true, testFile, fn => {
+            fn.variableDefinitions.push(
+                { name: 'tc', range: [5, 19, 5, 21], components: [{ name: 'tc', range: [5, 19, 5, 21] }] },
+                {
+                    name: 'tc',
+                    range: [6, 0, 6, 7],
+                    components: [{ name: 'tc', range: [6, 0, 6, 2] }, { name: 'Root', range: [6, 3, 6, 7] }]
+                }
+            )
+        })
+        assert.strictEqual(capturedErrorHandler(withPropWrite.source, withPropWrite.dispatch.evalCalls[0])?.name, 'runDemo')
+        const withReceiverReassign = fixture([
+            'classdef Example < matlab.unittest.TestCase', 'properties', 'Root', 'end',
+            'methods (Test)', 'function testError(tc)', 'tc = other;', 'request = @() runDemo(1);',
+            "evalc(['tc.verifyError(request, ' '''aa:bad'');']);", '', 'end', 'end', 'end'
+        ], true, testFile, fn => {
+            fn.variableDefinitions.push(
+                { name: 'tc', range: [5, 19, 5, 21], components: [{ name: 'tc', range: [5, 19, 5, 21] }] }
+            )
+        })
+        assert.strictEqual(capturedErrorHandler(withReceiverReassign.source, withReceiverReassign.dispatch.evalCalls[0]), null)
+        const withNestedMut = fixture([
+            'classdef Example < matlab.unittest.TestCase', 'properties', 'Root', 'end',
+            'methods (Test)', 'function testError(tc)', 'request = @() runDemo(1);',
+            "evalc(['tc.verifyError(request, ' '''aa:bad'');']);",
+            'function inner()', 'request = @() other();', 'end', 'end', 'end', 'end'
+        ], true)
+        assert.strictEqual(capturedErrorHandler(withNestedMut.source, withNestedMut.dispatch.evalCalls[0]), null)
+        const withNestedTcMut = fixture([
+            'classdef Example < matlab.unittest.TestCase', 'properties', 'Root', 'end',
+            'methods (Test)', 'function testError(tc)', 'request = @() runDemo(1);',
+            "evalc(['tc.verifyError(request, ' '''aa:bad'');']);",
+            'function inner()', 'tc = other;', 'end', 'end', 'end', 'end'
+        ], true)
+        assert.strictEqual(capturedErrorHandler(withNestedTcMut.source, withNestedTcMut.dispatch.evalCalls[0]), null)
+        const withOutputShadow = fixture([
+            'classdef Example < matlab.unittest.TestCase', 'properties', 'Root', 'end',
+            'methods (Test)', 'function runDemo = testError(tc)', 'request = @() runDemo(1);',
+            "evalc(['tc.verifyError(request, ' '''aa:bad'');']);", '', '', 'end', 'end', 'end'
+        ], true)
+        assert.strictEqual(capturedErrorHandler(withOutputShadow.source, withOutputShadow.dispatch.evalCalls[0]), null)
+        const withGlobalRequest = fixture([
+            'classdef Example < matlab.unittest.TestCase', 'properties', 'Root', 'end',
+            'methods (Test)', 'function testError(tc)', 'global request;', 'request = @() runDemo(1);',
+            "evalc(['tc.verifyError(request, ' '''aa:bad'');']);", '', 'end', 'end', 'end'
+        ], true, testFile, fn => {
+            fn.globals.push('request')
+        })
+        assert.strictEqual(capturedErrorHandler(withGlobalRequest.source, withGlobalRequest.dispatch.evalCalls[0]), null)
+        const withAbstractTest = fixture([
+            'classdef Example < matlab.unittest.TestCase', 'properties', 'Root', 'end',
+            'methods (Test, Abstract)', 'function testError(tc)', 'request = @() runDemo(1);',
+            "evalc(['tc.verifyError(request, ' '''aa:bad'');']);", '', '', 'end', 'end', 'end'
+        ], true)
+        assert.strictEqual(capturedErrorHandler(withAbstractTest.source, withAbstractTest.dispatch.evalCalls[0]), null)
     })
 
     const setup = [

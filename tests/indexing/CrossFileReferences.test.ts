@@ -1,6 +1,9 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import assert from 'assert'
+import * as fs from 'fs/promises'
+import * as os from 'os'
+import * as path from 'path'
 import sinon from 'sinon'
 import {
     ErrorCodes,
@@ -1066,6 +1069,744 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             async () => { await h.query(unqualFnUri, 0, 11, true) },
             (err: unknown) => err instanceof ResponseError && err.code === ErrorCodes.InternalError
         )
+    })
+
+    it('checks explicit calls to framework tests and keeps ambiguous receivers partial', async () => {
+        for (const call of ['', 'tc.exercise', 'other.exercise', 'tc.(key)']) {
+            const h = createHarness()
+            const source = [
+                'classdef Probe < matlab.unittest.TestCase', 'methods (Test)', 'function exercise(tc)', 'end',
+                'function check(tc)', call === '' ? '' : call + '();', 'end', 'end', 'end'
+            ].join('\n')
+            const raw = makeCodeInfo({ hasClassInfo: true })
+            raw.globalScope.classScope = {
+                declarationNameId: { name: 'Probe', range: [0, 9, 0, 14] },
+                range: [0, 0, 8, 3],
+                isPublic: true,
+                baseClasses: [{ name: 'matlab.unittest.TestCase', range: [0, 17, 0, 41] }],
+                propertiesBlocks: [],
+                methodsBlocks: [{ name: 'methods (Test)', range: [1, 0, 7, 3] }],
+                eventsBlocks: [],
+                enumerationsBlocks: [],
+                properties: [],
+                enumerations: [],
+                nestedScopes: [
+                    makeFn('exercise', [2, 9, 2, 17], [2, 0, 3, 3], { inputArgs: ['tc'] }),
+                    makeFn('check', [4, 9, 4, 14], [4, 0, 6, 3], {
+                        inputArgs: ['tc'],
+                        variableDefinitions: [makeVar(4, 15, 'tc')],
+                        variableReferences: call === '' ? [] : [makeVar(5, 0, call === 'tc.(key)' ? 'tc' : call)]
+                    })
+                ]
+            }
+            const uri = h.addFile('file:///repo/Probe.m', raw, source)
+            const result = await h.query(uri, 2, 12, false)
+            if (call === '' || call === 'tc.exercise') {
+                assert.strictEqual(result.status, 'complete', call)
+                assert.deepStrictEqual(result.locations, call === '' ? [] : [Location.create(uri, r([5, 3, 5, 11]))])
+            } else assert.strictEqual(result.status, 'partial', call)
+        }
+    })
+
+    it('downgrades test_method references on dynamic run, path, cd, unindexed runtests, and conflicting evalc', async () => {
+        const makeProbe = (h: ReturnType<typeof createHarness>) => {
+            const source = [
+                'classdef Probe < matlab.unittest.TestCase', 'methods (Test)', 'function exercise(tc)', 'end', 'end', 'end'
+            ].join('\n')
+            const raw = makeCodeInfo({ hasClassInfo: true })
+            raw.globalScope.classScope = {
+                declarationNameId: { name: 'Probe', range: [0, 9, 0, 14] },
+                range: [0, 0, 5, 3],
+                isPublic: true,
+                baseClasses: [{ name: 'matlab.unittest.TestCase', range: [0, 17, 0, 41] }],
+                propertiesBlocks: [],
+                methodsBlocks: [{ name: 'methods (Test)', range: [1, 0, 4, 3] }],
+                eventsBlocks: [],
+                enumerationsBlocks: [],
+                properties: [],
+                enumerations: [],
+                nestedScopes: [makeFn('exercise', [2, 9, 2, 17], [2, 0, 3, 3], { inputArgs: ['tc'] })]
+            }
+            return h.addFile('file:///repo/Probe.m', raw, source)
+        }
+
+        const hazards: Array<{ label: string, src: string, refName: string }> = [
+            { label: 'run(dyn)', src: 'function f(p)\nrun(p);\nend\n', refName: 'run' },
+            { label: 'addpath(dyn)', src: 'function f(p)\naddpath(p);\nend\n', refName: 'addpath' },
+            { label: 'rmpath', src: "function f()\nrmpath('/some/dir');\nend\n", refName: 'rmpath' },
+            { label: 'cd(dyn)', src: 'function f(p)\ncd(p);\nend\n', refName: 'cd' },
+            { label: 'unindexed runtests', src: "function f()\nruntests('/outside/ExternalTest.m');\nend\n", refName: 'runtests' }
+        ]
+        for (const hazard of hazards) {
+            const h = createHarness()
+            const probeUri = makeProbe(h)
+            const otherRaw = makeCodeInfo()
+            otherRaw.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 2, 3], {
+                functionOrUnboundReferences: [makeRef(1, 0, hazard.refName)]
+            }))
+            h.addFile('file:///repo/f.m', otherRaw, hazard.src)
+            const res = await h.query(probeUri, 2, 12, false)
+            assert.strictEqual(res.status, 'partial', hazard.label)
+        }
+
+        // evalc('tc.verifyError(request, ...)') stays complete for a disjoint public function,
+        // but stays partial when request calls a function matching target.name even if an unrelated exercise.m exists.
+        for (const callee of ['otherFn', 'exercise']) {
+            const h = createHarness()
+            const probeUri = makeProbe(h)
+            const calleeRaw = makeCodeInfo()
+            calleeRaw.globalScope.functionScopes.push(makeFn(callee, [0, 9, 0, 9 + callee.length], [0, 0, 1, 3]))
+            const calleeUri = h.addFile(`file:///repo/${callee}.m`, calleeRaw, `function ${callee}()\nend\n`)
+            h.resolveMap.set(callee, { status: 'resolved', uri: calleeUri, canonicalKey: canonicalFileKey(calleeUri) })
+
+            const dispatchSrc = [
+                'classdef DispatchTest < matlab.unittest.TestCase',
+                'methods (Test)',
+                'function checkErr(tc)',
+                `request = @() ${callee}(1);`,
+                "evalc(['tc.verifyError(request, ' '''aa:bad'');']);",
+                'end',
+                'end',
+                'end'
+            ].join('\n')
+            const dispatchRaw = makeCodeInfo({ hasClassInfo: true })
+            dispatchRaw.globalScope.classScope = {
+                declarationNameId: { name: 'DispatchTest', range: [0, 9, 0, 21] },
+                range: [0, 0, 7, 3],
+                isPublic: true,
+                baseClasses: [{ name: 'matlab.unittest.TestCase', range: [0, 24, 0, 48] }],
+                propertiesBlocks: [],
+                methodsBlocks: [{ name: 'methods (Test)', range: [1, 0, 6, 3] }],
+                eventsBlocks: [],
+                enumerationsBlocks: [],
+                properties: [],
+                enumerations: [],
+                nestedScopes: [
+                    makeFn('checkErr', [2, 9, 2, 17], [2, 0, 5, 3], {
+                        inputArgs: ['tc'],
+                        variableDefinitions: [makeVar(2, 18, 'tc'), makeVar(3, 0, 'request')],
+                        functionOrUnboundReferences: [
+                            makeRef(3, 14, callee),
+                            makeRef(4, 0, 'evalc')
+                        ]
+                    })
+                ]
+            }
+            h.addFile('file:///repo/DispatchTest.m', dispatchRaw, dispatchSrc)
+            const res = await h.query(probeUri, 2, 12, false)
+            assert.strictEqual(res.status, callee === 'otherFn' ? 'complete' : 'partial', callee)
+        }
+    })
+
+    it('avoids shadowing false positives, allows tc property writes, and catches chained or class-qualified test calls', async () => {
+        // 1. File-local function shadows bare exercise(tc), while dot syntax tc.exercise() still resolves.
+        {
+            const h = createHarness()
+            const source = [
+                'classdef Probe < matlab.unittest.TestCase',
+                'methods (Test)',
+                'function exercise(tc)',
+                'end',
+                'function check(tc)',
+                'tc.TempDir = 1;',
+                'exercise(tc);',
+                'tc.exercise();',
+                'end',
+                'end',
+                'end',
+                'function exercise(x)',
+                'end'
+            ].join('\n')
+            const raw = makeCodeInfo({ hasClassInfo: true })
+            raw.globalScope.classScope = {
+                declarationNameId: { name: 'Probe', range: [0, 9, 0, 14] },
+                range: [0, 0, 10, 3],
+                isPublic: true,
+                baseClasses: [{ name: 'matlab.unittest.TestCase', range: [0, 17, 0, 41] }],
+                propertiesBlocks: [],
+                methodsBlocks: [{ name: 'methods (Test)', range: [1, 0, 9, 3] }],
+                eventsBlocks: [],
+                enumerationsBlocks: [],
+                properties: [],
+                enumerations: [],
+                nestedScopes: [
+                    makeFn('exercise', [2, 9, 2, 17], [2, 0, 3, 3], { inputArgs: ['tc'] }),
+                    makeFn('check', [4, 9, 4, 14], [4, 0, 8, 3], {
+                        inputArgs: ['tc'],
+                        variableDefinitions: [makeVar(4, 15, 'tc'), makeVar(5, 0, 'tc.TempDir')],
+                        variableReferences: [makeVar(7, 0, 'tc.exercise')],
+                        functionOrUnboundReferences: [makeRef(6, 0, 'exercise', 'tc')]
+                    })
+                ]
+            }
+            raw.globalScope.functionScopes.push(makeFn('exercise', [11, 9, 11, 17], [11, 0, 12, 3], {
+                isPublic: false,
+                inputArgs: ['x']
+            }))
+            const uri = h.addFile('file:///repo/Probe.m', raw, source)
+            const res = await h.query(uri, 2, 12, false)
+            assert.strictEqual(res.status, 'complete')
+            assert.deepStrictEqual(res.locations, [Location.create(uri, r([7, 3, 7, 11]))])
+        }
+
+        // 2. Nested function shadows bare exercise(tc); nested write to tc makes tc.exercise() partial; wildcard import makes bare exercise(tc) partial.
+        for (const mode of ['nested_shadow', 'nested_mutate', 'wildcard_import'] as const) {
+            const h = createHarness()
+            const source = mode === 'nested_shadow'
+                ? [
+                        'classdef Probe < matlab.unittest.TestCase', 'methods (Test)', 'function exercise(tc)', 'end',
+                        'function check(tc)', 'exercise(tc);', 'function exercise(x)', 'end', 'end', 'end', 'end'
+                    ].join('\n')
+                : mode === 'nested_mutate'
+                    ? [
+                            'classdef Probe < matlab.unittest.TestCase', 'methods (Test)', 'function exercise(tc)', 'end',
+                            'function check(tc)', 'tc.exercise();', 'function inner()', 'tc = 1;', 'end', 'end', 'end', 'end'
+                        ].join('\n')
+                    : [
+                            'classdef Probe < matlab.unittest.TestCase', 'methods (Test)', 'function exercise(tc)', 'end',
+                            'function check(tc)', 'import pkg.*', 'exercise(tc);', 'end', 'end', 'end'
+                        ].join('\n')
+            const raw = makeCodeInfo({ hasClassInfo: true })
+            raw.globalScope.classScope = {
+                declarationNameId: { name: 'Probe', range: [0, 9, 0, 14] },
+                range: [0, 0, source.split('\n').length - 1, 3],
+                isPublic: true,
+                baseClasses: [{ name: 'matlab.unittest.TestCase', range: [0, 17, 0, 41] }],
+                propertiesBlocks: [],
+                methodsBlocks: [{ name: 'methods (Test)', range: [1, 0, source.split('\n').length - 2, 3] }],
+                eventsBlocks: [],
+                enumerationsBlocks: [],
+                properties: [],
+                enumerations: [],
+                nestedScopes: [
+                    makeFn('exercise', [2, 9, 2, 17], [2, 0, 3, 3], { inputArgs: ['tc'] }),
+                    mode === 'nested_shadow'
+                        ? makeFn('check', [4, 9, 4, 14], [4, 0, 8, 3], {
+                                inputArgs: ['tc'],
+                                variableDefinitions: [makeVar(4, 15, 'tc')],
+                                functionOrUnboundReferences: [makeRef(5, 0, 'exercise', 'tc')],
+                                nestedScopes: [makeFn('exercise', [6, 9, 6, 17], [6, 0, 7, 3], { isPublic: false, inputArgs: ['x'] })]
+                            })
+                        : mode === 'nested_mutate'
+                            ? makeFn('check', [4, 9, 4, 14], [4, 0, 9, 3], {
+                                    inputArgs: ['tc'],
+                                    variableDefinitions: [makeVar(4, 15, 'tc')],
+                                    variableReferences: [makeVar(5, 0, 'tc.exercise')],
+                                    nestedScopes: [makeFn('inner', [6, 9, 6, 14], [6, 0, 8, 3], {
+                                        isPublic: false,
+                                        variableDefinitions: [makeVar(7, 0, 'tc')]
+                                    })]
+                                })
+                            : makeFn('check', [4, 9, 4, 14], [4, 0, 7, 3], {
+                                    inputArgs: ['tc'],
+                                    variableDefinitions: [makeVar(4, 15, 'tc')],
+                                    functionOrUnboundReferences: [makeRef(5, 0, 'import'), makeRef(6, 0, 'exercise', 'tc')]
+                                })
+                ]
+            }
+            const uri = h.addFile('file:///repo/Probe.m', raw, source)
+            const res = await h.query(uri, 2, 12, false)
+            if (mode === 'nested_shadow') {
+                assert.strictEqual(res.status, 'complete')
+                assert.deepStrictEqual(res.locations, [])
+            } else {
+                assert.strictEqual(res.status, 'partial', mode)
+            }
+        }
+
+        // 3. Whitespace dot, chained calls after ()/{}, and classReferences (Probe.exercise / pkg.Probe.(m)) are caught as partial,
+        //    while unrelated struct dynamic field access out.(extra) stays complete.
+        const edgeCases: Array<{
+            label: string
+            expect: 'complete' | 'partial'
+            pkg?: string
+            otherSrc: string
+            otherRaw: CodeInfo
+        }> = [
+            {
+                label: 'whitespace dot other . exercise()',
+                expect: 'partial',
+                otherSrc: 'function f()\nother . exercise();\nend\n',
+                otherRaw: (() => {
+                    const ci = makeCodeInfo()
+                    ci.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 0, 'other')]
+                    }))
+                    return ci
+                })()
+            },
+            {
+                label: 'chained call getObj().exercise()',
+                expect: 'partial',
+                otherSrc: 'function f()\ngetObj().exercise();\nend\n',
+                otherRaw: (() => {
+                    const ci = makeCodeInfo()
+                    ci.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 0, 'getObj')]
+                    }))
+                    return ci
+                })()
+            },
+            {
+                label: 'indexed receiver objs(1).exercise()',
+                expect: 'partial',
+                otherSrc: 'function f(objs)\nobjs(1).exercise();\nend\n',
+                otherRaw: (() => {
+                    const ci = makeCodeInfo()
+                    ci.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 2, 3], {
+                        inputArgs: ['objs'],
+                        variableDefinitions: [makeVar(0, 11, 'objs')],
+                        variableReferences: [makeVar(1, 0, 'objs')]
+                    }))
+                    return ci
+                })()
+            },
+            {
+                label: 'classReferences Probe.exercise(tc)',
+                expect: 'partial',
+                otherSrc: 'function f(tc)\nProbe.exercise(tc);\nend\n',
+                otherRaw: (() => {
+                    const ci = makeCodeInfo({ classReferences: [{ name: 'Probe', range: [1, 0, 1, 5] }] })
+                    ci.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 2, 3], {
+                        inputArgs: ['tc'],
+                        variableDefinitions: [makeVar(0, 11, 'tc')]
+                    }))
+                    return ci
+                })()
+            },
+            {
+                label: 'packaged classReferences pkg.Probe.(m)()',
+                expect: 'partial',
+                pkg: 'pkg',
+                otherSrc: 'function f(m)\npkg.Probe.(m)();\nend\n',
+                otherRaw: (() => {
+                    const ci = makeCodeInfo({ classReferences: [{ name: 'pkg.Probe', range: [1, 0, 1, 9] }] })
+                    ci.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 2, 3], {
+                        inputArgs: ['m'],
+                        variableDefinitions: [makeVar(0, 11, 'm')]
+                    }))
+                    return ci
+                })()
+            },
+            {
+                label: 'unrelated struct dynamic access out.(extra)',
+                expect: 'complete',
+                otherSrc: 'function f(out, extra)\nv = out.(extra);\nend\n',
+                otherRaw: (() => {
+                    const ci = makeCodeInfo()
+                    ci.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 2, 3], {
+                        inputArgs: ['out', 'extra'],
+                        variableDefinitions: [makeVar(0, 11, 'out'), makeVar(0, 16, 'extra')],
+                        variableReferences: [makeVar(1, 4, 'out'), makeVar(1, 9, 'extra')]
+                    }))
+                    return ci
+                })()
+            },
+            {
+                label: 'public primary function exercise.m self-call (class method outranks primary fn)',
+                expect: 'partial',
+                otherSrc: 'function exercise(x)\nexercise(x);\nend\n',
+                otherRaw: (() => {
+                    const ci = makeCodeInfo()
+                    ci.globalScope.functionScopes.push(makeFn('exercise', [0, 9, 0, 17], [0, 0, 2, 3], {
+                        isPublic: true,
+                        inputArgs: ['x'],
+                        variableDefinitions: [makeVar(0, 18, 'x')],
+                        functionOrUnboundReferences: [makeRef(1, 0, 'exercise', 'x')]
+                    }))
+                    return ci
+                })()
+            }
+        ]
+
+        for (const tc of edgeCases) {
+            const h = createHarness()
+            const source = [
+                'classdef Probe < matlab.unittest.TestCase', 'methods (Test)', 'function exercise(tc)', 'end', 'end', 'end'
+            ].join('\n')
+            const raw = makeCodeInfo({ hasClassInfo: true, package: tc.pkg ?? '' })
+            raw.globalScope.classScope = {
+                declarationNameId: { name: 'Probe', range: [0, 9, 0, 14] },
+                range: [0, 0, 5, 3],
+                isPublic: true,
+                baseClasses: [{ name: 'matlab.unittest.TestCase', range: [0, 17, 0, 41] }],
+                propertiesBlocks: [],
+                methodsBlocks: [{ name: 'methods (Test)', range: [1, 0, 4, 3] }],
+                eventsBlocks: [],
+                enumerationsBlocks: [],
+                properties: [],
+                enumerations: [],
+                nestedScopes: [makeFn('exercise', [2, 9, 2, 17], [2, 0, 3, 3], { inputArgs: ['tc'] })]
+            }
+            const probeUri = h.addFile(tc.pkg != null ? `file:///repo/+${tc.pkg}/Probe.m` : 'file:///repo/Probe.m', raw, source)
+            h.addFile(tc.otherSrc.startsWith('function exercise') ? 'file:///repo/exercise.m' : 'file:///repo/f.m', tc.otherRaw, tc.otherSrc)
+            const res = await h.query(probeUri, 2, 12, false)
+            assert.strictEqual(res.status, tc.expect, tc.label)
+        }
+
+        // 4. tc.exercise.(k) must stay partial and must NOT emit tc.exercise as a confirmed occurrence.
+        {
+            const h = createHarness()
+            const source = [
+                'classdef Probe < matlab.unittest.TestCase',
+                'methods (Test)',
+                'function exercise(tc)',
+                'end',
+                'function check(tc, k)',
+                'v = tc.exercise.(k);',
+                'end',
+                'end',
+                'end'
+            ].join('\n')
+            const raw = makeCodeInfo({ hasClassInfo: true })
+            raw.globalScope.classScope = {
+                declarationNameId: { name: 'Probe', range: [0, 9, 0, 14] },
+                range: [0, 0, 8, 3],
+                isPublic: true,
+                baseClasses: [{ name: 'matlab.unittest.TestCase', range: [0, 17, 0, 41] }],
+                propertiesBlocks: [],
+                methodsBlocks: [{ name: 'methods (Test)', range: [1, 0, 7, 3] }],
+                eventsBlocks: [],
+                enumerationsBlocks: [],
+                properties: [],
+                enumerations: [],
+                nestedScopes: [
+                    makeFn('exercise', [2, 9, 2, 17], [2, 0, 3, 3], { inputArgs: ['tc'] }),
+                    makeFn('check', [4, 9, 4, 14], [4, 0, 6, 3], {
+                        inputArgs: ['tc', 'k'],
+                        variableDefinitions: [makeVar(4, 15, 'tc'), makeVar(4, 19, 'k')],
+                        variableReferences: [makeVar(5, 4, 'tc.exercise')]
+                    })
+                ]
+            }
+            const uri = h.addFile('file:///repo/Probe.m', raw, source)
+            const res = await h.query(uri, 2, 12, false)
+            assert.strictEqual(res.status, 'partial')
+            assert.deepStrictEqual(res.locations, [])
+        }
+    })
+
+    it('resolves test_method references symmetrically from safe call sites and rejects unsafe call sites', async () => {
+        const h = createHarness()
+        const source = [
+            'classdef Probe < matlab.unittest.TestCase',
+            'methods (Test)',
+            'function exercise(tc)',
+            'end',
+            'function check(tc)',
+            'tc.exercise();',
+            'exercise(tc);',
+            'end',
+            'function unsafeReassign(tc)',
+            'tc = 1;',
+            'tc.exercise();',
+            'end',
+            'function unsafeChained(tc)',
+            'tc.exercise().foo;',
+            'end',
+            'function unsafeNested(tc)',
+            'function inner()',
+            'tc.exercise();',
+            'end',
+            'end',
+            'end',
+            'end'
+        ].join('\n')
+        const raw = makeCodeInfo({ hasClassInfo: true })
+        raw.globalScope.classScope = {
+            declarationNameId: { name: 'Probe', range: [0, 9, 0, 14] },
+            range: [0, 0, 21, 3],
+            isPublic: true,
+            baseClasses: [{ name: 'matlab.unittest.TestCase', range: [0, 17, 0, 41] }],
+            propertiesBlocks: [],
+            methodsBlocks: [{ name: 'methods (Test)', range: [1, 0, 20, 3] }],
+            eventsBlocks: [],
+            enumerationsBlocks: [],
+            properties: [],
+            enumerations: [],
+            nestedScopes: [
+                makeFn('exercise', [2, 9, 2, 17], [2, 0, 3, 3], { inputArgs: ['tc'] }),
+                makeFn('check', [4, 9, 4, 14], [4, 0, 7, 3], {
+                    inputArgs: ['tc'],
+                    variableDefinitions: [makeVar(4, 15, 'tc')],
+                    variableReferences: [makeVar(5, 0, 'tc.exercise')],
+                    functionOrUnboundReferences: [makeRef(6, 0, 'exercise', 'tc')]
+                }),
+                makeFn('unsafeReassign', [8, 9, 8, 23], [8, 0, 11, 3], {
+                    inputArgs: ['tc'],
+                    variableDefinitions: [makeVar(8, 24, 'tc'), makeVar(9, 0, 'tc')],
+                    variableReferences: [makeVar(10, 0, 'tc.exercise')]
+                }),
+                makeFn('unsafeChained', [12, 9, 12, 22], [12, 0, 14, 3], {
+                    inputArgs: ['tc'],
+                    variableDefinitions: [makeVar(12, 23, 'tc')],
+                    variableReferences: [makeVar(13, 0, 'tc.exercise')]
+                }),
+                makeFn('unsafeNested', [15, 9, 15, 21], [15, 0, 19, 3], {
+                    inputArgs: ['tc'],
+                    variableDefinitions: [makeVar(15, 22, 'tc')],
+                    nestedScopes: [
+                        makeFn('inner', [16, 9, 16, 14], [16, 0, 18, 3], {
+                            isPublic: false,
+                            variableReferences: [makeVar(17, 0, 'tc.exercise')]
+                        })
+                    ]
+                })
+            ]
+        }
+        const uri = h.addFile('file:///repo/Probe.m', raw, source)
+
+        // Safe call sites return the exact same target/results as declaration (with only safe sites vs full file).
+        const fromDecl = await h.query(uri, 2, 12, false)
+        const fromDot = await h.query(uri, 5, 5, false)
+        const fromBare = await h.query(uri, 6, 3, false)
+        assert.deepStrictEqual(fromDot.locations, fromDecl.locations)
+        assert.deepStrictEqual(fromBare.locations, fromDecl.locations)
+        assert.strictEqual(fromDot.status, fromDecl.status)
+        assert.strictEqual(fromBare.status, fromDecl.status)
+
+        const fromDotWithDecl = await h.query(uri, 5, 5, true)
+        assert.ok(fromDotWithDecl.locations.some(loc => loc.range.start.line === 2 && loc.range.start.character === 9))
+
+        // Unsafe call sites (reassigned receiver, chained access after call, nested function) remain unsupported.
+        const fromReassigned = await h.query(uri, 10, 5, false)
+        assert.strictEqual(fromReassigned.status, 'unsupported')
+        const fromChained = await h.query(uri, 13, 5, false)
+        assert.strictEqual(fromChained.status, 'unsupported')
+        const fromNested = await h.query(uri, 17, 5, false)
+        assert.strictEqual(fromNested.status, 'unsupported')
+    })
+
+    it('enforces Pass-E adversarial soundness guards on test_method references and evalc shadowing', async () => {
+        const addProbe = (h: ReturnType<typeof createHarness>, uriPath = 'file:///repo/Probe.m', blockAttr = 'methods (Test)', extraNested: RawFn[] = [], extraLines: string[] = []) => {
+            const lines = [
+                'classdef Probe < matlab.unittest.TestCase',
+                blockAttr,
+                'function exercise(tc)',
+                'end',
+                ...extraLines,
+                'end',
+                'end'
+            ]
+            const raw = makeCodeInfo({ hasClassInfo: true })
+            raw.globalScope.classScope = {
+                declarationNameId: { name: 'Probe', range: [0, 9, 0, 14] },
+                range: [0, 0, lines.length - 1, 3],
+                isPublic: true,
+                baseClasses: [{ name: 'matlab.unittest.TestCase', range: [0, 17, 0, 41] }],
+                propertiesBlocks: [],
+                methodsBlocks: [{ name: blockAttr, range: [1, 0, lines.length - 2, 3] }],
+                eventsBlocks: [],
+                enumerationsBlocks: [],
+                properties: [],
+                enumerations: [],
+                nestedScopes: [
+                    makeFn('exercise', [2, 9, 2, 17], [2, 0, 3, 3], { inputArgs: ['tc'] }),
+                    ...extraNested
+                ]
+            }
+            return h.addFile(uriPath, raw, lines.join('\n'))
+        }
+
+        // E2: clear import after exact import AND dynamic import(p) must downgrade test_method to partial.
+        {
+            const h = createHarness()
+            const probeUri = addProbe(h)
+            const callerRaw = makeCodeInfo()
+            callerRaw.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 4, 3], {
+                inputArgs: ['tc'],
+                variableDefinitions: [makeVar(0, 11, 'tc')],
+                functionOrUnboundReferences: [
+                    makeRef(1, 0, 'import'),
+                    makeRef(2, 0, 'clear'),
+                    makeRef(3, 0, 'exercise', 'tc')
+                ]
+            }))
+            h.addFile('file:///repo/f.m', callerRaw, 'function f(tc)\nimport pkg.exercise\nclear import\nexercise(tc);\nend\n')
+            const res = await h.query(probeUri, 2, 12, false)
+            assert.strictEqual(res.status, 'partial')
+        }
+        {
+            const h = createHarness()
+            const probeUri = addProbe(h)
+            const callerRaw = makeCodeInfo()
+            callerRaw.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 2, 3], {
+                inputArgs: ['p'],
+                variableDefinitions: [makeVar(0, 11, 'p')],
+                functionOrUnboundReferences: [makeRef(1, 0, 'import')]
+            }))
+            h.addFile('file:///repo/f.m', callerRaw, 'function f(p)\nimport(p);\nend\n')
+            const res = await h.query(probeUri, 2, 12, false)
+            assert.strictEqual(res.status, 'partial')
+        }
+
+        // E3: multi-argument non-static methods and varargin methods cannot guarantee inputArgs[0] is Probe.
+        {
+            const h = createHarness()
+            const probeUri = addProbe(
+                h,
+                'file:///repo/Probe.m',
+                'methods (Test)',
+                [
+                    makeFn('multiArg', [4, 9, 4, 17], [4, 0, 6, 3], {
+                        inputArgs: ['x', 'tc'],
+                        variableDefinitions: [makeVar(4, 18, 'x'), makeVar(4, 21, 'tc')],
+                        variableReferences: [makeVar(5, 0, 'x.exercise')]
+                    }),
+                    makeFn('varArg', [7, 9, 7, 15], [7, 0, 9, 3], {
+                        inputArgs: ['varargin'],
+                        variableDefinitions: [makeVar(7, 16, 'varargin')],
+                        variableReferences: [makeVar(8, 0, 'varargin.exercise')]
+                    })
+                ],
+                [
+                    'function multiArg(x, tc)',
+                    'x.exercise();',
+                    'end',
+                    'function varArg(varargin)',
+                    'varargin.exercise();',
+                    'end'
+                ]
+            )
+            const fromDecl = await h.query(probeUri, 2, 12, false)
+            assert.strictEqual(fromDecl.status, 'partial')
+            assert.deepStrictEqual(fromDecl.locations, [])
+            const fromMultiCall = await h.query(probeUri, 5, 4, false)
+            assert.strictEqual(fromMultiCall.status, 'unsupported')
+            const fromVarargCall = await h.query(probeUri, 8, 11, false)
+            assert.strictEqual(fromVarargCall.status, 'unsupported')
+        }
+
+        // E4: runtests(f, 'ProcedureName', 'exercise') in the same file as a resolved run('override.m') stays partial
+        //     and must NOT emit a false-positive string_dispatch occurrence, while without run(...) it resolves cleanly.
+        {
+            const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'test-method-e4-'))
+            const probeFsPath = path.join(dir, 'Probe.m')
+            const overrideFsPath = path.join(dir, 'override.m')
+            const runnerFsPath = path.join(dir, 'runner.m')
+            const probeSrc = [
+                'classdef Probe < matlab.unittest.TestCase',
+                'methods (Test)',
+                'function exercise(tc)',
+                'end',
+                'end',
+                'end'
+            ].join('\n')
+            const overrideSrc = "f = 'other.m';\n"
+            await fs.writeFile(probeFsPath, probeSrc)
+            await fs.writeFile(overrideFsPath, overrideSrc)
+            try {
+                for (const withRun of [false, true]) {
+                    const h = createHarness()
+                    const probeUri = addProbe(h, toCanonicalFileUri(probeFsPath))
+                    const overrideRaw = makeCodeInfo({
+                        globalScope: {
+                            variableDefinitions: [makeVar(0, 0, 'f')],
+                            variableReferences: [],
+                            functionOrUnboundReferences: [],
+                            globals: [],
+                            functionScopes: []
+                        }
+                    })
+                    const overrideUri = h.addFile(toCanonicalFileUri(overrideFsPath), overrideRaw, overrideSrc)
+                    h.resolveMap.set('override', { status: 'resolved', uri: overrideUri, canonicalKey: canonicalFileKey(overrideUri) })
+                    const runnerLines = withRun
+                        ? [
+                                'function runner()',
+                                "base = fileparts(mfilename('fullpath'));",
+                                "f = fullfile(base, 'Probe.m');",
+                                "run('override.m');",
+                                "runtests(f, 'ProcedureName', 'exercise');",
+                                'end'
+                            ]
+                        : [
+                                'function runner()',
+                                "base = fileparts(mfilename('fullpath'));",
+                                "f = fullfile(base, 'Probe.m');",
+                                "runtests(f, 'ProcedureName', 'exercise');",
+                                'end'
+                            ]
+                    const runnerRaw = makeCodeInfo()
+                    runnerRaw.globalScope.functionScopes.push(makeFn('runner', [0, 9, 0, 15], [0, 0, runnerLines.length - 1, 3], {
+                        variableDefinitions: [makeVar(1, 0, 'base'), makeVar(2, 0, 'f')],
+                        functionOrUnboundReferences: withRun
+                            ? [
+                                    makeRef(1, 7, 'fileparts'),
+                                    makeRef(1, 17, 'mfilename'),
+                                    makeRef(2, 4, 'fullfile'),
+                                    makeRef(3, 0, 'run'),
+                                    makeRef(4, 0, 'runtests')
+                                ]
+                            : [
+                                    makeRef(1, 7, 'fileparts'),
+                                    makeRef(1, 17, 'mfilename'),
+                                    makeRef(2, 4, 'fullfile'),
+                                    makeRef(3, 0, 'runtests')
+                                ]
+                    }))
+                    h.addFile(toCanonicalFileUri(runnerFsPath), runnerRaw, runnerLines.join('\n'))
+                    const res = await h.query(probeUri, 2, 12, false)
+                    if (withRun) {
+                        assert.strictEqual(res.status, 'partial')
+                        assert.deepStrictEqual(res.locations, [])
+                    } else {
+                        assert.strictEqual(res.status, 'complete')
+                        assert.strictEqual(res.locations.length, 1)
+                    }
+                }
+            } finally {
+                await fs.unlink(probeFsPath)
+                await fs.unlink(overrideFsPath)
+                await fs.rmdir(dir)
+            }
+        }
+
+        // E5: evalc('p.run(1)') with local variable `p` and evalc('runDemo(1)') under `import pkg.*` stay partial.
+        {
+            const h = createHarness()
+            const probeUri = addProbe(h)
+            const pkgRunRaw = makeCodeInfo({ package: 'p' })
+            pkgRunRaw.globalScope.functionScopes.push(makeFn('run', [0, 9, 0, 12], [0, 0, 1, 3]))
+            const pkgRunUri = h.addFile('file:///repo/+p/run.m', pkgRunRaw, 'function run()\nend\n')
+            h.resolveMap.set('p.run', { status: 'resolved', uri: pkgRunUri, canonicalKey: canonicalFileKey(pkgRunUri) })
+
+            const callerRaw = makeCodeInfo()
+            callerRaw.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 3, 3], {
+                variableDefinitions: [makeVar(1, 0, 'p')],
+                functionOrUnboundReferences: [makeRef(2, 0, 'evalc')]
+            }))
+            h.addFile('file:///repo/f.m', callerRaw, "function f()\np = 1;\nevalc('p.run(1);');\nend\n")
+            const res = await h.query(probeUri, 2, 12, false)
+            assert.strictEqual(res.status, 'partial')
+        }
+        {
+            const h = createHarness()
+            const probeUri = addProbe(h)
+            const runDemoRaw = makeCodeInfo()
+            runDemoRaw.globalScope.functionScopes.push(makeFn('runDemo', [0, 9, 0, 16], [0, 0, 1, 3]))
+            const runDemoUri = h.addFile('file:///repo/runDemo.m', runDemoRaw, 'function runDemo()\nend\n')
+            h.resolveMap.set('runDemo', { status: 'resolved', uri: runDemoUri, canonicalKey: canonicalFileKey(runDemoUri) })
+
+            const callerRaw = makeCodeInfo()
+            callerRaw.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 3, 3], {
+                functionOrUnboundReferences: [makeRef(1, 0, 'import'), makeRef(2, 0, 'evalc')]
+            }))
+            h.addFile('file:///repo/f.m', callerRaw, "function f()\nimport pkg.*\nevalc('runDemo(1);');\nend\n")
+            const res = await h.query(probeUri, 2, 12, false)
+            assert.strictEqual(res.status, 'partial')
+        }
+
+        // E6: Abstract test methods and TestCase classes inside private/ folders remain unsupported.
+        {
+            const h = createHarness()
+            const abstractUri = addProbe(h, 'file:///repo/AbstractProbe.m', 'methods (Test, Abstract)')
+            const abstractRes = await h.query(abstractUri, 2, 12, false)
+            assert.strictEqual(abstractRes.status, 'unsupported')
+
+            const privUri = addProbe(h, 'file:///repo/private/Probe.m')
+            const privRes = await h.query(privUri, 2, 12, false)
+            assert.strictEqual(privRes.status, 'unsupported')
+        }
     })
 
     it('distinguishes unsupported class members from private-folder helpers and private class members', async () => {

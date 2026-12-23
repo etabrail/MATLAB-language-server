@@ -57,6 +57,7 @@ import * as FileNameUtils from '../utils/FileNameUtils'
 import { isPositionWithinRange } from '../utils/PositionUtils'
 import {
     ActiveImportsSnapshot,
+    classifyMethodAttributes,
     classifyMethodStrictlyPrivateStatus,
     classifyPropertyAttributes,
     collectOwnedScopes,
@@ -109,7 +110,8 @@ import {
     verifyAddpathMutation
 } from './DynamicDispatchAnalyzer'
 import { getCachedOrExtractFileFieldPathIR } from './FieldPathExtractor'
-import { boundStartup, capturedErrorHandler, fixtureDirectoryVisit, independentStartup, indexedTestSelection } from './ScopedExecution'
+import { boundStartup, capturedErrorHandler, fixtureDirectoryVisit, independentStartup, indexedTestSelection, testClass } from './ScopedExecution'
+import { scanTestMethodFiles } from './TestMethodReferences'
 import {
     findLocalReferencesAndDefinitions,
     RequestType,
@@ -220,10 +222,24 @@ export type LocalFileTargetSubtype =
     | 'local_function'
     | 'nested_function'
 
+export interface TestMethodTargetDescriptor {
+    readonly kind: 'test_method'
+    readonly symbolScope: 'workspace'
+    readonly selectedDeclarationKind: SelectedDeclarationKind
+    readonly canonicalDefKey: string
+    readonly classDefUri: string
+    readonly className: string
+    readonly packageName: string
+    readonly qualifiedClassName: string
+    readonly name: string
+    readonly declarations: Location[]
+}
+
 export type TargetDescriptor =
     | {
         readonly kind: 'none'
     }
+    | TestMethodTargetDescriptor
     | {
         readonly kind: 'local_file'
         readonly symbolScope: 'file'
@@ -329,7 +345,7 @@ interface ExternalUsageProbe {
 
 type LocalTargetInspection = TargetDescriptor | ExternalUsageProbe
 
-interface PreparedFile {
+export interface PreparedFile {
     readonly shadowedPathBuiltins?: ReadonlySet<string>
     readonly fixtureRoot: string | null
     readonly verifiedClears: Set<string>
@@ -547,7 +563,9 @@ function classifyMethodTarget (
     localLocations: Location[],
     localDeclarations: Location[],
     selectedDeclarationKind: SelectedDeclarationKind,
-    trackedView?: TrackedFileInfoView
+    trackedView?: TrackedFileInfoView,
+    requestType?: RequestType,
+    allowTestMethod: boolean = false
 ): TargetDescriptor {
     const classdefInfo = associatedClassInfo?.classdefInfo
     if (associatedClassInfo == null || classdefInfo == null) {
@@ -659,6 +677,39 @@ function classifyMethodTarget (
         }
     }
 
+    const fnScope = methodInfo.functionScopeInfo
+    const methodAttrs = fnScope != null && classdefSourceIndex != null
+        ? classifyMethodAttributes(classdefSourceIndex, classdefInfo, fnScope.declarationNameId.range.start)
+        : null
+    if (
+        allowTestMethod &&
+        requestType === RequestType.References &&
+        strictlyPrivateStatus !== 'unknown' &&
+        !methodInfo.hasPrototypeInfo &&
+        !isInPrivateFolder(classdefCodeInfo.uri) &&
+        fnScope != null &&
+        classdefSourceIndex != null &&
+        testClass(classdefSourceIndex, fnScope) === classdefInfo &&
+        methodAttrs?.accessLevel === 'public' &&
+        methodAttrs.isAbstract === false
+    ) {
+        const className = classdefInfo.declarationNameId.name
+        const packageName = classdefCodeInfo.package
+        const qualifiedClassName = packageName.length > 0 ? `${packageName}.${className}` : className
+        return {
+            kind: 'test_method',
+            symbolScope: 'workspace',
+            selectedDeclarationKind,
+            canonicalDefKey: canonicalClassDefKey,
+            classDefUri: classdefCodeInfo.uri,
+            className,
+            packageName,
+            qualifiedClassName,
+            name: methodName,
+            declarations: [Location.create(classdefCodeInfo.uri, fnScope.declarationNameId.range)]
+        }
+    }
+
     const reason = strictlyPrivateStatus === 'unknown'
         ? 'Cross-file references for class methods with undetermined access attributes are not supported.'
         : 'Cross-file references for public, protected, or access-list instance methods are not supported because MATLAB receiver types are dynamic.'
@@ -735,6 +786,51 @@ function classifyPropertyTarget (
         localLocations: locs,
         localDeclarations: decls
     }
+}
+
+function hasSingleWholeVarDefinition (
+    scope: MatlabFunctionScopeInfo,
+    varName: string
+): boolean {
+    const definitions = scope.variables.get(varName)?.definitions
+    return definitions != null && definitions.filter(d => d.components.length === 1).length === 1
+}
+
+function isGuaranteedClassInstanceReceiver (
+    scope: MatlabFunctionScopeInfo,
+    varName: string
+): boolean {
+    if (getDirectPresumedClassInstanceName(scope) !== varName) {
+        return false
+    }
+    return scope.functionInfo.isConstructor || (scope.inputArgs.size === 1 && varName !== 'varargin')
+}
+
+function hasDescendantNestedWriteToVar (
+    parentScope: MatlabFunctionScopeInfo,
+    varName: string,
+    sourceIndex: SourceIndex | null
+): boolean {
+    for (const nestedInfo of parentScope.functionScopes.values()) {
+        const nestedScope = nestedInfo.functionScopeInfo
+        if (nestedScope == null) {
+            continue
+        }
+        if (functionScopeHasShadowingDeclaration(nestedScope, varName, true)) {
+            continue
+        }
+        if (sourceIndex != null && parsePersistentDeclarations(sourceIndex, nestedScope).has(varName)) {
+            continue
+        }
+        const varInfo = nestedScope.variables.get(varName)
+        if (varInfo?.definitions.some(d => d.components.length === 1) === true) {
+            return true
+        }
+        if (hasDescendantNestedWriteToVar(nestedScope, varName, sourceIndex)) {
+            return true
+        }
+    }
+    return false
 }
 
 function hasDescendantNestedReferenceToVar (
@@ -1126,7 +1222,9 @@ function resolveVarMemberInClass (
     documentManager: TextDocuments<TextDocument>,
     localLocations: Location[],
     localDeclarations: Location[],
-    trackedView?: TrackedFileInfoView
+    trackedView?: TrackedFileInfoView,
+    sourceIndex: SourceIndex | null = null,
+    requestType?: RequestType
 ): TargetDescriptor | null {
     if (selectedComponentIndex <= 0 || varRef.components.length < 2) {
         return null
@@ -1172,7 +1270,29 @@ function resolveVarMemberInClass (
                                 localDeclarations
                             }
                         }
-                        return classifyMethodTarget(method, memberName, classInfo, fileInfoIndex, documentManager, localLocations, localDeclarations, 'usage', trackedView)
+                        const chain = sourceIndex != null ? recoverDottedChainAt(sourceIndex, varRef.components) : null
+                        const allowTestMethod =
+                            cur === enclosingScope &&
+                            cur.parentScope === classdefInfo &&
+                            isGuaranteedClassInstanceReceiver(cur, firstComponentName) &&
+                            hasSingleWholeVarDefinition(cur, firstComponentName) &&
+                            !hasDescendantNestedWriteToVar(cur, firstComponentName, sourceIndex) &&
+                            chain?.hasChainedAccessAfterCallOrIndex !== true &&
+                            chain?.hasDynamicMemberAccess !== true &&
+                            chain?.parseAmbiguous !== true
+                        return classifyMethodTarget(
+                            method,
+                            memberName,
+                            classInfo,
+                            fileInfoIndex,
+                            documentManager,
+                            localLocations,
+                            localDeclarations,
+                            'usage',
+                            trackedView,
+                            requestType,
+                            allowTestMethod
+                        )
                     }
                 }
             }
@@ -1181,6 +1301,12 @@ function resolveVarMemberInClass (
     }
     return null
 }
+
+export type LocalFunctionOrMethodBinding =
+    | { kind: 'function', fnInfo: MatlabFunctionInfo }
+    | { kind: 'method', methodInfo: MatlabFunctionInfo, name: string }
+    | { kind: 'ambiguous_import', reason: string }
+    | null
 
 /**
  * Checks whether a bare function/unbound name is bound locally in `scope` (either
@@ -1199,11 +1325,7 @@ function findLocalFunctionOrMethodBinding (
     ctx: ScopedVisitContext,
     codeInfo: MatlabCodeInfo,
     inheritNestedImports: boolean = true
-):
-    | { kind: 'function', fnInfo: MatlabFunctionInfo }
-    | { kind: 'method', methodInfo: MatlabFunctionInfo, name: string }
-    | { kind: 'ambiguous_import', reason: string }
-    | null {
+): LocalFunctionOrMethodBinding {
     // Top-level script: explicit import (or own ambiguous import, or pre-R2019b wildcard) prevents definite local binding
     if (ctx.scope instanceof MatlabGlobalScopeInfo) {
         if (ctx.importTable.getOwnExactByAlias().has(name)) {
@@ -1498,7 +1620,9 @@ export function inspectTargetLocally (
                 localLocations,
                 localDeclarations,
                 methodDeclKind,
-                trackedView
+                trackedView,
+                requestType,
+                methodDeclKind === 'inline_method'
             )
         }
 
@@ -1581,7 +1705,9 @@ export function inspectTargetLocally (
                     documentManager,
                     localLocations,
                     localDeclarations,
-                    trackedView
+                    trackedView,
+                    sourceIndex,
+                    requestType
                 )
                 if (resolvedMember != null) {
                     return resolvedMember
@@ -1790,7 +1916,10 @@ export function inspectTargetLocally (
                         fileInfoIndex,
                         documentManager,
                         localLocations,
-                        localDeclarations
+                        localDeclarations,
+                        trackedView,
+                        sourceIndex,
+                        requestType
                     )
                     if (resolvedMember != null) {
                         return resolvedMember
@@ -1840,6 +1969,21 @@ export function inspectTargetLocally (
                             unresolvedLocalCandidates: unresolvedLocalCandidates.length > 0 ? unresolvedLocalCandidates : undefined
                         }
                     } else {
+                        const activeImports = enclosingCtx.importTable.getActiveImportsAt(ref.range.start)
+                        const allowTestMethod =
+                            enclosingCtx.scope instanceof MatlabFunctionScopeInfo &&
+                            classdefInfo != null &&
+                            enclosingCtx.scope.parentScope === classdefInfo &&
+                            !recovered.isFunctionHandle &&
+                            !recovered.hasChainedAccessAfterCallOrIndex &&
+                            !recovered.hasDynamicMemberAccess &&
+                            !recovered.parseAmbiguous &&
+                            ref.firstArgIdName != null &&
+                            isGuaranteedClassInstanceReceiver(enclosingCtx.scope, ref.firstArgIdName) &&
+                            hasSingleWholeVarDefinition(enclosingCtx.scope, ref.firstArgIdName) &&
+                            !hasDescendantNestedWriteToVar(enclosingCtx.scope, ref.firstArgIdName, sourceIndex) &&
+                            !activeImports.isAmbiguous &&
+                            activeImports.wildcardPrefixes.length === 0
                         return classifyMethodTarget(
                             localBinding.methodInfo,
                             localBinding.name,
@@ -1848,7 +1992,10 @@ export function inspectTargetLocally (
                             documentManager,
                             localLocations,
                             localDeclarations,
-                            'usage'
+                            'usage',
+                            trackedView,
+                            requestType,
+                            allowTestMethod
                         )
                     }
                 }
@@ -2362,7 +2509,7 @@ interface StaticInheritanceContext {
     readonly hasCustomIndexingOverload: boolean
 }
 
-interface RunBindingSuppressionContext {
+export interface RunBindingSuppressionContext {
     /**
      * Map from `${canonicalFileKey}|${scopeKey}` -> list of `{ varName, afterPos }` injected by
      * resolved `run(...)` calls in that scope (suppressing false-positive workspace calls after `run`).
@@ -2622,7 +2769,7 @@ function isPositionInsideLoop (
     return blockStack.some(k => k === 'for' || k === 'parfor' || k === 'while')
 }
 
-type ChainedReceiverInspection =
+export type ChainedReceiverInspection =
     | { readonly kind: 'no_match' }
     | {
         readonly kind: 'matched_member' | 'dynamic' | 'ambiguous'
@@ -4538,7 +4685,7 @@ function collectCandidatesForFile (
  * in `aa.scenario.compile` do NOT cause false collisions when `aa.*` is not imported).
  */
 function collectTargetLeadingNamesForScope (
-    target: WorkspaceTargetDescriptor | StaticMethodTargetDescriptor,
+    target: WorkspaceTargetDescriptor | StaticMethodTargetDescriptor | TestMethodTargetDescriptor,
     staticMatchClasses: readonly StaticMatchClassDescriptor[],
     activeImports: ActiveImportsSnapshot
 ): Set<string> {
@@ -4546,6 +4693,9 @@ function collectTargetLeadingNamesForScope (
     const qualifiedCandidates: string[] = []
     if (target.kind === 'public_function' || target.kind === 'class') {
         qualifiedCandidates.push(target.qualifiedName)
+    } else if (target.kind === 'test_method') {
+        qualifiedCandidates.push(target.qualifiedClassName)
+        qualifiedCandidates.push(target.name)
     } else {
         for (const cls of staticMatchClasses) {
             qualifiedCandidates.push(cls.qualifiedClassName)
@@ -4966,7 +5116,7 @@ async function verifyTestPackageRoot (
 
 async function verifyAndScanEntries (
     entryKeys: Iterable<string>,
-    target: WorkspaceTargetDescriptor | StaticMethodTargetDescriptor,
+    target: WorkspaceTargetDescriptor | StaticMethodTargetDescriptor | TestMethodTargetDescriptor,
     deps: CrossFileReferencesDependencies,
     skippedKeys: ReadonlySet<string>,
     staticInheritance?: StaticInheritanceContext
@@ -4975,6 +5125,7 @@ async function verifyAndScanEntries (
     const unresolvedCandidates: UnresolvedCandidateInfo[] = []
     const extraFailedFiles: string[] = []
     const allCandidates: CandidateToVerify[] = []
+    const capturedInvocations = new Map<string, UnresolvedCandidateInfo[]>()
 
     if (staticInheritance != null) {
         unresolvedCandidates.push(...staticInheritance.hierarchyIssues)
@@ -4993,14 +5144,21 @@ async function verifyAndScanEntries (
     const externalStaticMatchClasses = staticInheritance?.externalMatchClasses ?? []
     const targetDisplayName = isStaticMethodTarget(target)
         ? `${target.qualifiedClassName}.${target.memberName}`
-        : target.qualifiedName
+        : (target.kind === 'test_method'
+                ? `${target.qualifiedClassName}.${target.name}`
+                : target.qualifiedName)
     // Script execution and directory changes affect the file that owns
-    // the declaration. A public static method uses the class file.
+    // the declaration. Public static and test methods use the class file.
     const binding = target.kind === 'public_function'
         ? target
-        : target.kind === 'static_method'
-            ? { name: target.className, qualifiedName: target.qualifiedClassName, defUri: target.classDefUri, canonicalDefKey: target.canonicalClassDefKey }
-            : undefined
+        : ((target.kind === 'static_method' || target.kind === 'test_method')
+                ? {
+                        name: target.className,
+                        qualifiedName: target.qualifiedClassName,
+                        defUri: target.classDefUri,
+                        canonicalDefKey: target.kind === 'static_method' ? target.canonicalClassDefKey : target.canonicalDefKey
+                    }
+                : undefined)
     const targetLeadingNamesCache = new WeakMap<ActiveImportsSnapshot, ReadonlySet<string>>()
     const getTargetLeadingNames = (activeImports: ActiveImportsSnapshot): ReadonlySet<string> => {
         const cached = targetLeadingNamesCache.get(activeImports)
@@ -5456,11 +5614,59 @@ async function verifyAndScanEntries (
             addUnresolvedRunOrEvalAfter(evalScopeId, evalInsideLoop ? Position.create(0, 0) : evalCall.range.end)
             propagateUnresolvedTaintToParents(evalCall.scopeKey)
             if (binding != null && evalCall.kind === 'evalc' && evalCall.isDirect) {
-                const callee = capturedDirectCall(evalCall.expression, binding.name) ??
-                    (prep.sourceIndex == null ? null : capturedErrorHandler(prep.sourceIndex, evalCall))
+                const scopeHasRun = prep.dynamic.runCalls.some(rc => rc.scopeKey === evalCall.scopeKey)
+                const handler = prep.sourceIndex == null || scopeHasRun ? null : capturedErrorHandler(prep.sourceIndex, evalCall)
+                const directCallee = handler == null
+                    ? (target.kind === 'test_method' && new RegExp('\\b' + target.name + '\\b', 'i').test(evalCall.expression)
+                            ? null
+                            : capturedDirectCall(evalCall.expression, binding.name))
+                    : null
+                const evalScopeCtx = scopeCtxByKey?.get(evalCall.scopeKey)
+                const enclosingScopes: Array<MatlabFunctionScopeInfo | MatlabGlobalScopeInfo> = [
+                    ...(evalScopeCtx?.parentFunctionScopes ?? []),
+                    evalCall.scope
+                ]
+                const directLead = directCallee?.split('.')[0]
+                const directShadowed = directCallee != null && directLead != null && (
+                    enclosingScopes.some(s =>
+                        s.variables.has(directLead) ||
+                        s.globals.has(directLead) ||
+                        s.functionScopes.has(directLead) ||
+                        (s instanceof MatlabFunctionScopeInfo && (s.inputArgs.has(directLead) || s.outputArgs.has(directLead)))
+                    ) ||
+                    (!directCallee.includes('.') && (
+                        prep.codeInfo.globalScopeInfo.functionScopes.has(directCallee) ||
+                        prep.codeInfo.associatedClassInfo?.functionScopes.has(directCallee) === true
+                    ))
+                )
+                const candidateCallee = handler?.name ?? (directShadowed ? null : directCallee)
+                const evalImports = evalScopeCtx?.importTable.getScopeImports()
+                const importAffected = candidateCallee != null && evalImports != null && (
+                    evalImports.isAmbiguous ||
+                    evalImports.exactByAlias.has(candidateCallee.split('.')[0]) ||
+                    evalImports.wildcardPrefixes.length > 0
+                )
+                const callee = importAffected ? null : candidateCallee
                 if (callee != null) {
                     const result = await resolveExpressionFileOnly(callee, fileUri, evalCall.scopeKey, deps.pathResolver)
-                    if (result.status === 'resolved' && result.canonicalKey !== binding.canonicalDefKey) {
+                    // The callback invocation shares its only editable site with the handle definition.
+                    // Keep the invocation unresolved until the usual scan proves that exact binding.
+                    if (handler != null && target.kind === 'public_function' && handler.name === target.name &&
+                        result.status === 'resolved' && result.canonicalKey === target.canonicalDefKey) {
+                        const key = referenceLocationKey(Location.create(fileUri, handler.range))
+                        const group = capturedInvocations.get(key) ?? []
+                        group.push({
+                            causeCode: 'dynamic_dispatch',
+                            uri: fileUri,
+                            range: evalCall.range,
+                            expression: evalCall.expression,
+                            reason: 'The captured callback has no confirmed reference at its definition.'
+                        })
+                        capturedInvocations.set(key, group)
+                        continue
+                    }
+                    const matchesTestMethodName = target.kind === 'test_method' && callee === target.name
+                    if (!matchesTestMethodName && result.status === 'resolved' && result.canonicalKey !== binding.canonicalDefKey) {
                         const fn = preparedByKey.get(result.canonicalKey)?.codeInfo.globalScopeInfo.functionScopes.get(callee.split('.').pop() ?? callee)
                         if (fn?.isPublic === true && !fn.isMethod) continue
                     }
@@ -5481,13 +5687,20 @@ async function verifyAndScanEntries (
         if ((prep.visits.length > 0 || prep.fixtureRoot != null) && binding != null) {
             const parts = binding.qualifiedName.split('.')
             const relative = path.join(...parts.slice(0, -1).map(name => '+' + name), binding.name + '.m')
-            const available = isInPrivateFolder(binding.defUri) ||
+            const available = target.kind === 'test_method' ||
+                isInPrivateFolder(binding.defUri) ||
                 activePathDirs?.some(dir => canonicalFileKey(path.join(dir, relative)) === binding.canonicalDefKey) === true
+            const testMethodNameLower = target.kind === 'test_method' ? target.name.toLowerCase() : null
             if (available && prep.fixtureRoot != null) {
                 const inventory = await collectFolderSymbolInventory(prep.fixtureRoot, folderInventoryCache)
-                if (inventory != null && !inventory.packageNames.has(parts[0].toLowerCase()) &&
-                    !inventory.nonPackageSymbols.has(parts[0].toLowerCase())) {
-                    for (const call of prep.dynamic.cdCalls) verifiedCd.add(call)
+                if (inventory != null) {
+                    const partsClean = target.kind === 'test_method'
+                        ? parts.every(part => !inventory.packageNames.has(part.toLowerCase()) && !inventory.nonPackageSymbols.has(part.toLowerCase()))
+                        : (!inventory.packageNames.has(parts[0].toLowerCase()) && !inventory.nonPackageSymbols.has(parts[0].toLowerCase()))
+                    if (partsClean &&
+                        (testMethodNameLower == null || !inventory.nonPackageSymbols.has(testMethodNameLower))) {
+                        for (const call of prep.dynamic.cdCalls) verifiedCd.add(call)
+                    }
                 }
             }
             for (const visit of prep.visits) {
@@ -5497,7 +5710,8 @@ async function verifyAndScanEntries (
                 const dir = path.join(path.dirname(anchor.fsPath), 'private')
                 const inventory = await collectFolderSymbolInventory(dir, folderInventoryCache)
                 if (inventory == null || parts.some(part => inventory.nonPackageSymbols.has(part.toLowerCase()) ||
-                    inventory.packageNames.has(part.toLowerCase()))) continue
+                    inventory.packageNames.has(part.toLowerCase())) ||
+                    (testMethodNameLower != null && inventory.nonPackageSymbols.has(testMethodNameLower))) continue
                 verifiedCd.add(visit.enter)
                 verifiedCd.add(visit.restore)
             }
@@ -5561,7 +5775,7 @@ async function verifyAndScanEntries (
                 ? boundStartup(prep.sourceIndex, fileUri, runCall, process.env.MATLAB_LSP_BATCH_INPUTS, prep.shadowedPathBuiltins)
                 : null
             if (startup?.independent === true && !entryKeySet.has(canonicalFileKey(startup.file)) && binding != null &&
-                await independentStartup(startup.file, binding.name)) continue
+                await independentStartup(startup.file, target.kind === 'test_method' ? [binding.name, target.name] : binding.name)) continue
             const resolved = await resolveRunTargetScriptKey(
                 startup == null ? runCall : { ...runCall, resolvedPath: startup.file, isAbsolutePath: true, unresolvedReason: undefined },
                 fileUri,
@@ -5588,7 +5802,7 @@ async function verifyAndScanEntries (
             const targetDefKey = isStaticMethodTarget(target)
                 ? target.canonicalClassDefKey
                 : target.canonicalDefKey
-            if (resolved.scriptKey === targetDefKey) {
+            if (target.kind !== 'test_method' && resolved.scriptKey === targetDefKey) {
                 occurrences.record({
                     location: Location.create(fileUri, runCall.argRange),
                     role: 'run_script',
@@ -5679,7 +5893,14 @@ async function verifyAndScanEntries (
         // Check the temporary directory against the queried package, including
         // shadows of the builtins used to save and restore the search path.
         const safeFolder = async (folder: string): Promise<boolean> => {
-            if (target.kind !== 'public_function' || target.packageName.length === 0 || activePathDirs == null) return false
+            if (activePathDirs == null) return false
+            if (target.kind === 'test_method') {
+                const parts = target.qualifiedClassName.split('.')
+                const inventory = await collectFolderSymbolInventory(folder, folderInventoryCache)
+                return inventory != null && [...parts.map(p => p.toLowerCase()), target.name.toLowerCase(), 'path', 'oncleanup', 'addpath', 'runtests'].every(name =>
+                    !inventory.packageNames.has(name) && !inventory.nonPackageSymbols.has(name))
+            }
+            if (target.kind !== 'public_function' || target.packageName.length === 0) return false
             const parts = target.qualifiedName.split('.')
             const relative = path.join(...parts.slice(0, -1).map(p => '+' + p), target.name + '.m')
             if (!activePathDirs.some(dir => canonicalFileKey(path.join(dir, relative)) === target.canonicalDefKey)) return false
@@ -5754,21 +5975,23 @@ async function verifyAndScanEntries (
             }
         }
 
-        // 5d. feval / str2func / runtests
-        for (const call of prep.dynamic.stringDispatchCalls) {
-            const tests = call.testSelection
-            if (tests != null && prep.dynamic.runCalls.length === 0 && prep.dynamic.evalCalls.length === 0 &&
-                await safeFolder(tests.path.endsWith('.m') ? path.dirname(tests.path) : tests.path) &&
-                await indexedTestSelection(tests, preparedByKey)) continue
-            buildStringDispatchCandidates(
-                call,
-                prep,
-                target,
-                staticMatchClasses,
-                externalStaticMatchClasses,
-                allCandidates,
-                unresolvedCandidates
-            )
+        // 5d. feval / str2func / runtests (test_method handles stringDispatchCalls in Phase 3)
+        if (target.kind !== 'test_method') {
+            for (const call of prep.dynamic.stringDispatchCalls) {
+                const tests = call.testSelection
+                if (tests != null && prep.dynamic.runCalls.length === 0 && prep.dynamic.evalCalls.length === 0 &&
+                    await safeFolder(tests.path.endsWith('.m') ? path.dirname(tests.path) : tests.path) &&
+                    await indexedTestSelection(tests, preparedByKey)) continue
+                buildStringDispatchCandidates(
+                    call,
+                    prep,
+                    target,
+                    staticMatchClasses,
+                    externalStaticMatchClasses,
+                    allCandidates,
+                    unresolvedCandidates
+                )
+            }
         }
     }
 
@@ -5776,6 +5999,25 @@ async function verifyAndScanEntries (
         scriptInjectedVarsAfterRunByScope,
         callerInjectedVarsByScriptKey,
         unresolvedRunOrEvalAfterByScope
+    }
+
+    if (target.kind === 'test_method') {
+        await scanTestMethodFiles(
+            target,
+            preparedByKey,
+            deps,
+            runSuppression,
+            {
+                resolveLocalBinding: findLocalFunctionOrMethodBinding,
+                hasNestedWrite: hasDescendantNestedWriteToVar,
+                hasSingleWholeVarDef: hasSingleWholeVarDefinition,
+                inspectChainedAccess: inspectChainedOrDynamicReceiverAccess
+            },
+            occurrences,
+            unresolvedCandidates,
+            extraFailedFiles
+        )
+        return { occurrences, unresolvedCandidates, extraFailedFiles }
     }
 
     // Phase 3: Run Passes 1, 2, 3, 4 & variable-receiver checks across all prepared files
@@ -5796,6 +6038,9 @@ async function verifyAndScanEntries (
     const recordMatchedCandidate = (candidate: CandidateToVerify): void => {
         const location = Location.create(candidate.uri, candidate.range)
         const role = candidate.matchSource ?? 'identifier'
+        if (capturedInvocations.size > 0 && role === 'identifier' && candidate.ambiguousReason == null) {
+            capturedInvocations.delete(referenceLocationKey(location))
+        }
         occurrences.record(
             role === 'string_dispatch' || role === 'run_script'
                 ? { location, role, expression: candidate.rawExpression }
@@ -5881,6 +6126,7 @@ async function verifyAndScanEntries (
         }
     }
 
+    for (const pending of capturedInvocations.values()) unresolvedCandidates.push(...pending)
     return { occurrences, unresolvedCandidates, extraFailedFiles }
 }
 
@@ -6621,7 +6867,7 @@ export type SingleReferenceAttemptOutcome =
     | {
         readonly kind: 'unsupported'
         readonly reason: string
-        readonly target: Extract<TargetDescriptor, { kind: 'unsupported' }> | WorkspaceTargetDescriptor
+        readonly target: Extract<TargetDescriptor, { kind: 'unsupported' | 'test_method' }> | WorkspaceTargetDescriptor
         readonly targetDeclarations: readonly Location[]
         readonly snapshot: WorkspaceAnalysisSnapshot
     }

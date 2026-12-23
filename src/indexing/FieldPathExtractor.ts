@@ -349,6 +349,7 @@ export type FieldStmt =
     | {
         readonly kind: 'struct_merge'
         readonly dstVar: string
+        readonly missingNamesOutput?: string
         readonly srcExpr: FieldExpr
         readonly mode: 'fill_missing' | 'overwrite'
         readonly requiredBuiltins: readonly string[]
@@ -3270,6 +3271,7 @@ export function collectWrittenVarsInStmts (stmts: readonly FieldStmt[], out: Set
             collectWrittenVarsInStmts(s.catchBody, out)
         } else if (s.kind === 'struct_merge') {
             out.add(s.dstVar)
+            if (s.missingNamesOutput != null) out.add(s.missingNamesOutput)
         }
     }
 }
@@ -4024,7 +4026,7 @@ function collapseCanonicalStructMerges (
                     !ctx.outputParams.has(sourceNames) && !ctx.nestedMutatedVars.has(sourceNames) &&
                     !ctx.persistentVars.has(fn) &&
                     !ctx.globalVars.has(fn) &&
-                    !ctx.outputParams.has(fn) &&
+                    (filter != null || !ctx.outputParams.has(fn)) &&
                     !ctx.nestedMutatedVars.has(fn) &&
                     !ctx.persistentVars.has(idx) &&
                     !ctx.globalVars.has(idx) &&
@@ -4048,6 +4050,7 @@ function collapseCanonicalStructMerges (
                         const mergeStmt: FieldStmt = {
                             kind: 'struct_merge',
                             dstVar: matchedDst,
+                            missingNamesOutput: filter != null && ctx.outputParams.has(fn) ? fn : undefined,
                             srcExpr,
                             mode: matchedMode,
                             requiredBuiltins,

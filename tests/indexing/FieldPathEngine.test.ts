@@ -1347,6 +1347,151 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         }
     })
 
+    it('keeps both the merge and the returned names of the copied fields', async () => {
+        const src = [
+            'function [out, extra] = demo()', "out = struct('a',struct('original',1));",
+            "s = struct('a',struct('ignored',2),'b',struct('copied',3));",
+            'names = fieldnames(s);', 'extra = names(~isfield(out, names));',
+            'for k = 1:numel(extra)', 'out.(extra{k}) = s.(extra{k});', 'end', 'end'
+        ].join('\n')
+        for (const sample of [src, src.replace('~isfield(out', '~isfield(s')]) {
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/demo.m', sample)
+            const shape = await ws.queryShape(uri, findPos(sample, 'out', 0))
+            if (sample === src) {
+                assert.deepStrictEqual(shape.coverageCauses, [])
+                assert.deepStrictEqual(Object.keys(shape.fields.a.children), ['original'])
+                assert.deepStrictEqual(Object.keys(shape.fields.b.children), ['copied'])
+            } else assert.ok(shape.coverageCauses.length > 0)
+        }
+    })
+
+    it('recomputes helper-returned missing field names per call site without cross-caller leakage', async () => {
+        const helperSrc = [
+            'function [out, extra] = mergeHelper(out, s)',
+            'names = fieldnames(s);',
+            'extra = names(~isfield(out, names));',
+            'for k = 1:numel(extra)',
+            '    out.(extra{k}) = s.(extra{k});',
+            'end',
+            'end'
+        ].join('\n')
+        const callerSrc = [
+            'function [r0, r1, r2, rAlias, rCond, e2] = callers(flag, dyn)',
+            "a0 = struct('a', 1);",
+            "b0 = struct('a', 2);",
+            '[r0, e0] = mergeHelper(a0, b0);',
+            'for k = 1:numel(e0)',
+            '    v0 = r0.(e0{k});',
+            'end',
+            "a1 = struct('a', 1);",
+            "b1 = struct('a', 2, 'b', 3);",
+            '[r1, e1] = mergeHelper(a1, b1);',
+            'for k = 1:numel(e1)',
+            '    v1 = r1.(e1{k});',
+            'end',
+            "a2 = struct('a', 1);",
+            "b2 = struct('a', 2, 'b', 3, 'c', 4);",
+            '[r2, e2] = mergeHelper(a2, b2);',
+            'for k = 1:numel(e2)',
+            '    v2 = r2.(e2{k});',
+            'end',
+            '[rAlias, eAlias] = mergeHelper(a2, b2);',
+            'for k = 1:numel(eAlias)',
+            '    key = eAlias{k};',
+            '    vA = rAlias.(key);',
+            'end',
+            'if flag',
+            "    aCond = struct('a', 1);",
+            'else',
+            "    aCond = struct('a', 1, 'b', 9);",
+            'end',
+            '[rCond, eCond] = mergeHelper(aCond, b1);',
+            'for k = 1:numel(eCond)',
+            '    vC = rCond.(eCond{k});',
+            'end',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace({ pathMap: { mergeHelper: '/repo/mergeHelper.m' } })
+        ws.addFile('/repo/mergeHelper.m', helperSrc)
+        const callerUri = ws.addFile('/repo/callers.m', callerSrc)
+
+        const shape0 = await ws.queryShape(callerUri, findPos(callerSrc, 'r0', 0))
+        assert.deepStrictEqual(shape0.coverageCauses, [])
+        assert.deepStrictEqual(Object.keys(shape0.fields).sort(), ['a'])
+        assert.strictEqual(shape0.fields.a.readers.length, 0)
+
+        const shape1 = await ws.queryShape(callerUri, findPos(callerSrc, 'r1', 0))
+        assert.deepStrictEqual(shape1.coverageCauses, [])
+        assert.deepStrictEqual(Object.keys(shape1.fields).sort(), ['a', 'b'])
+        assert.strictEqual(shape1.fields.a.readers.length, 0)
+        assert.strictEqual(shape1.fields.b.readers.length, 1)
+
+        const shape2 = await ws.queryShape(callerUri, findPos(callerSrc, 'r2', 0))
+        assert.deepStrictEqual(shape2.coverageCauses, [])
+        assert.deepStrictEqual(Object.keys(shape2.fields).sort(), ['a', 'b', 'c'])
+        assert.strictEqual(shape2.fields.a.readers.length, 0)
+        assert.strictEqual(shape2.fields.b.readers.length, 1)
+        assert.strictEqual(shape2.fields.c.readers.length, 1)
+
+        const shapeAlias = await ws.queryShape(callerUri, findPos(callerSrc, 'rAlias', 0))
+        assert.deepStrictEqual(shapeAlias.coverageCauses, [])
+        assert.deepStrictEqual(Object.keys(shapeAlias.fields).sort(), ['a', 'b', 'c'])
+        assert.strictEqual(shapeAlias.fields.b.readers.length, 1)
+        assert.strictEqual(shapeAlias.fields.c.readers.length, 1)
+
+        // Returned key list itself must not inherit struct fields from out or s.
+        const shapeExtra = await ws.tryQueryShape(callerUri, findPos(callerSrc, 'e2', 1))
+        if (shapeExtra.outcome === 'analyzed') {
+            assert.deepStrictEqual(Object.keys(shapeExtra.fields), [])
+        }
+
+        // Conditional destination presence must stay conservative (partial).
+        const shapeCond = await ws.queryShape(callerUri, findPos(callerSrc, 'rCond', 0))
+        assert.ok(shapeCond.coverageCauses.length > 0)
+    })
+
+    it('recomputes missing field names across nested helper forwarding', async () => {
+        const helperSrc = [
+            'function [out, extra] = mergeHelper(out, s)',
+            'names = fieldnames(s);',
+            'extra = names(~isfield(out, names));',
+            'for k = 1:numel(extra)',
+            '    out.(extra{k}) = s.(extra{k});',
+            'end',
+            'end'
+        ].join('\n')
+        const middleSrc = [
+            'function [res, added] = middleMerge(a, b)',
+            '[res, added] = mergeHelper(a, b);',
+            'end'
+        ].join('\n')
+        const outerSrc = [
+            'function res = outerMerge()',
+            "a = struct('a', 1);",
+            "b = struct('a', 2, 'b', 3);",
+            '[res, added] = middleMerge(a, b);',
+            'for k = 1:numel(added)',
+            '    v = res.(added{k});',
+            'end',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace({
+            pathMap: {
+                mergeHelper: '/repo/mergeHelper.m',
+                middleMerge: '/repo/middleMerge.m'
+            }
+        })
+        ws.addFile('/repo/mergeHelper.m', helperSrc)
+        ws.addFile('/repo/middleMerge.m', middleSrc)
+        const outerUri = ws.addFile('/repo/outerMerge.m', outerSrc)
+        const shape = await ws.queryShape(outerUri, findPos(outerSrc, 'res', 0))
+        assert.deepStrictEqual(shape.coverageCauses, [])
+        assert.deepStrictEqual(Object.keys(shape.fields).sort(), ['a', 'b'])
+        assert.strictEqual(shape.fields.a.readers.length, 0)
+        assert.strictEqual(shape.fields.b.readers.length, 1)
+    })
+
     it('excludes setdiff keys in a local validator only for its sole call', async () => {
         const src = [
             'function cfg = demo()', "cfg = struct('rate',1,'other',2);", "allowed = {'rate'};",
@@ -7863,5 +8008,41 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
                 assert.ok(read.unresolvedCandidates.some(candidate => candidate.kind === 'eval_or_assignin_taint'), label)
             }
         }
+    })
+
+    it('detects parameter dependency through missingNamesSource for persistent init-once guards', async () => {
+        const ws = makeWorkspace({ pathMap: { mergeHelper: '/repo/mergeHelper.m', cacheMissing: '/repo/cacheMissing.m' } })
+        ws.addFile('/repo/mergeHelper.m', [
+            'function [dst, extra] = mergeHelper(dst, src)',
+            '    f = fieldnames(src);',
+            '    extra = f(~isfield(dst, f));',
+            '    for k = 1:numel(extra)',
+            '        dst.(extra{k}) = src.(extra{k});',
+            '    end',
+            'end'
+        ].join('\n'))
+        const cacheSrc = [
+            'function out = cacheMissing(dst, src)',
+            '    persistent cached',
+            '    if isempty(cached)',
+            '        [~, cached] = mergeHelper(dst, src);',
+            '    end',
+            '    out = cached;',
+            'end'
+        ].join('\n')
+        const cacheUri = ws.addFile('/repo/cacheMissing.m', cacheSrc)
+        ws.addFile('/repo/caller.m', [
+            'function caller()',
+            "    a = struct('x', 1);",
+            "    b = struct('x', 2, 'y', 3);",
+            '    cacheMissing(a, b);',
+            'end'
+        ].join('\n'))
+        const shape = await ws.tryQueryShape(cacheUri, Position.create(5, 11))
+        assert.strictEqual(shape.outcome, 'analyzed')
+        assert.ok(
+            shape.unresolvedCandidates.some(c => c.kind === 'mutated_persistent_storage'),
+            'persistent initialized from param-dependent missing_names must be classified as mutated_persistent_storage'
+        )
     })
 })

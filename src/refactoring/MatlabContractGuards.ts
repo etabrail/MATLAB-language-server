@@ -1203,6 +1203,14 @@ export function evaluateMatlabContractGuards (input: ContractGuardInput): Contra
         return block('unsupported', 'unsupported_target', target.reason)
     }
 
+    if (target.kind === 'test_method') {
+        return block(
+            'unsupported',
+            'class_based_unit_test_method',
+            `Method "${target.qualifiedClassName}.${target.name}" has MATLAB test attribute "Test" and is invoked dynamically by the test framework.`
+        )
+    }
+
     // Property accessor selected directly
     if (target.selectedDeclarationKind === 'property_accessor') {
         return block(

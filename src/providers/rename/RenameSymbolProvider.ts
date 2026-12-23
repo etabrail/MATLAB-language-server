@@ -113,6 +113,7 @@ function extractTargetOldName (target: TargetDescriptor): string | null {
         case 'private_static_method':
             return target.memberName.length > 0 ? target.memberName : null
         case 'none':
+        case 'test_method':
         case 'unsupported':
             return null
     }

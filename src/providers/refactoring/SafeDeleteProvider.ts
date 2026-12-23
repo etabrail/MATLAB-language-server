@@ -484,6 +484,23 @@ export default class SafeDeleteProvider {
             }
         }
 
+        if (target.kind === 'test_method') {
+            const guard = evaluateMatlabContractGuards({
+                operation: 'delete',
+                target,
+                targetUri: canonicalUri,
+                fileInfoIndex: this.deps.fileInfoIndex,
+                documentManager,
+                hierarchy
+            })
+            if (guard.blocked) {
+                return {
+                    ...refuse(guard.status, guard.reasonCode, guard.reason, coverage),
+                    blockingSites
+                }
+            }
+        }
+
         if (coverage.status === 'partial') {
             return { ...refuse('partial', 'references_incomplete', partialReferenceReason(coverage), coverage), blockingSites }
         }

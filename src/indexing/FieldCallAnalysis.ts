@@ -1049,6 +1049,7 @@ export class FieldCallAnalysis {
                         clearFacts()
                     } else {
                         recordNonScalarWrite(stmt.dstVar)
+                        if (stmt.missingNamesOutput != null) recordNonScalarWrite(stmt.missingNamesOutput)
                     }
                 }
             }

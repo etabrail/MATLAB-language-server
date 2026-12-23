@@ -1434,6 +1434,10 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             const testClassRes = await h.planSafeDelete(testClassUri, [0, 12])
             assertRefused(testClassRes, 'unsupported')
             assert.strictEqual(testClassRes.reasonCode, 'class_based_unit_test_class')
+            // Public inline methods (Test) method must also be refused by contract guard (not unsupported_layout).
+            const testMethodRes = await h.planSafeDelete(testClassUri, [2, 20])
+            assertRefused(testMethodRes, 'unsupported')
+            assert.strictEqual(testMethodRes.reasonCode, 'class_based_unit_test_method')
             await h.closeDoc(testClassUri)
 
             // 4. External @ExtCls/staticExt.m (prototyped Static) -> TextDocumentEdit on ExtCls.m + DeleteFile!
@@ -1624,6 +1628,69 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             assertRefused(implAbsRes, 'unsupported')
             assert.strictEqual(implAbsRes.reasonCode, 'abstract_superclass_contract')
             await h.closeDoc(subOopUri)
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('refuses safe delete on public TestCase test methods with class_based_unit_test_method even with calls or partial coverage', async () => {
+        const h = await createDiskHarness()
+        try {
+            const calledTestSrc = [
+                'classdef CalledUnitTest < matlab.unittest.TestCase',
+                '    methods (Test)',
+                '        function verifyThing(tc)',
+                '        end',
+                '        function check(tc)',
+                '            tc.verifyThing();',
+                '            eval(dyn);',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n') + '\n'
+            const calledTestUri = await h.addDiskFile(
+                'CalledUnitTest.m',
+                calledTestSrc,
+                makeCodeInfo({
+                    hasClassInfo: true,
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        functionScopes: [],
+                        classScope: {
+                            declarationNameId: { name: 'CalledUnitTest', range: [0, 9, 0, 23] },
+                            range: [0, 0, 9, 3],
+                            isPublic: true,
+                            baseClasses: [{ name: 'matlab.unittest.TestCase', range: [0, 26, 0, 50] }],
+                            propertiesBlocks: [],
+                            enumerationsBlocks: [],
+                            methodsBlocks: [{ name: 'methods (Test)', range: [1, 4, 8, 7] }],
+                            eventsBlocks: [],
+                            properties: [],
+                            enumerations: [],
+                            nestedScopes: [
+                                makeFn('verifyThing', [2, 17, 2, 28], [2, 8, 3, 11], { inputArgs: ['tc'] }),
+                                makeFn('check', [4, 17, 4, 22], [4, 8, 7, 11], {
+                                    inputArgs: ['tc'],
+                                    variableDefinitions: [makeRef(4, 23, 'tc')],
+                                    variableReferences: [makeRef(5, 12, 'tc.verifyThing')],
+                                    functionOrUnboundReferences: [makeRef(6, 12, 'eval')]
+                                })
+                            ]
+                        }
+                    }
+                })
+            )
+            await h.openDoc(calledTestUri)
+            const calledDeclRes = await h.planSafeDelete(calledTestUri, [2, 20])
+            assertRefused(calledDeclRes, 'unsupported')
+            assert.strictEqual(calledDeclRes.reasonCode, 'class_based_unit_test_method')
+            const calledSiteRes = await h.planSafeDelete(calledTestUri, [5, 17])
+            assertRefused(calledSiteRes, 'unsupported')
+            assert.strictEqual(calledSiteRes.reasonCode, 'class_based_unit_test_method')
+            await h.closeDoc(calledTestUri)
         } finally {
             await h.cleanup()
         }
