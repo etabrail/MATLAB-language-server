@@ -160,8 +160,30 @@ export interface FieldPathEngineDependencies {
 // Internal Directed Value-Version Graph
 // ============================================================================
 
+// Suspend the parent while computing a child. A chain of copies, writes
+// and returns can be much deeper than the resulting field tree.
+type Traversal<T, Result = T> = Generator<Traversal<T>, Result, T>
+
+function runTraversal<T> (step: Traversal<T>): T {
+    const parents: Array<Traversal<T>> = []
+    let next = step.next()
+    while (true) {
+        if (next.done !== true) {
+            parents.push(step)
+            step = next.value
+            next = step.next()
+        } else {
+            const parent = parents.pop()
+            if (parent == null) return next.value
+            step = parent
+            next = step.next(next.value)
+        }
+    }
+}
+
 type VersionId = string
 type VersionSet = ReadonlySet<VersionId>
+type BindInputs = (versions: VersionSet) => Traversal<VersionSet, { readonly set: VersionSet, readonly changed: boolean }>
 
 /** Cells retain row-major source order. Linear MATLAB indexing is column-major. */
 interface CellLayout {
@@ -1764,27 +1786,36 @@ class VersionGraph {
         memo: Map<VersionId, VersionSet> = new Map(),
         onMergeInstantiated?: (origMergeId: VersionId, clonedMergeId: VersionId, dst: VersionSet, src: VersionSet) => void
     ): VersionSet {
+        const visiting = new Set<VersionId>()
+        const instantiate = (id: VersionId): Traversal<VersionSet> => this.instantiateNode(
+            id, calleeScopeKey, callerArgs, callSiteId, uri, range, memo, visiting, bindInputs, onMergeInstantiated
+        )
+        const bindInputs: BindInputs = function * (s) {
+            // A single input can reuse the binding directly. Most helper
+            // edges have one input, even in a large instantiated graph.
+            if (s.size === 0) return { set: s, changed: false }
+            const next = s.size > 1 ? new Set<VersionId>() : undefined
+            let changed = false
+            for (const item of s) {
+                const sub = memo.get(item) ?? (yield instantiate(item))
+                if (sub.size !== 1 || !sub.has(item)) {
+                    changed = true
+                }
+                if (next == null) return { set: changed ? sub : s, changed }
+                for (const x of sub) next.add(x)
+            }
+            return { set: changed && next != null ? next : s, changed }
+        }
+
         const out = new Set<VersionId>()
         for (const id of rootSet) {
-            const sub = this.instantiateNode(
-                id,
-                calleeScopeKey,
-                callerArgs,
-                callSiteId,
-                uri,
-                range,
-                memo,
-                new Set(),
-                onMergeInstantiated
-            )
-            for (const s of sub) {
-                out.add(s)
-            }
+            const sub = memo.get(id) ?? runTraversal(instantiate(id))
+            for (const item of sub) out.add(item)
         }
         return out
     }
 
-    private instantiateNode (
+    private * instantiateNode (
         id: VersionId,
         calleeScopeKey: string,
         callerArgs: readonly VersionSet[],
@@ -1793,12 +1824,9 @@ class VersionGraph {
         range: Range,
         memo: Map<VersionId, VersionSet>,
         visiting: Set<VersionId>,
+        bindInputs: BindInputs,
         onMergeInstantiated?: (origMergeId: VersionId, clonedMergeId: VersionId, dst: VersionSet, src: VersionSet) => void
-    ): VersionSet {
-        const cached = memo.get(id)
-        if (cached != null) {
-            return cached
-        }
+    ): Traversal<VersionSet> {
         if (visiting.has(id)) {
             return new Set([id])
         }
@@ -1827,81 +1855,54 @@ class VersionGraph {
         // Only clone nodes that actually depend on a ParamVersion of calleeScopeKey; otherwise share!
         visiting.add(id)
         let res: VersionSet = new Set([id])
-        const instSet = (s: VersionSet): { readonly set: VersionSet, readonly changed: boolean } => {
-            // A single input can reuse the binding directly. Most helper
-            // edges have one input, even in a large instantiated graph.
-            if (s.size === 0) return { set: s, changed: false }
-            const next = s.size > 1 ? new Set<VersionId>() : undefined
-            let changed = false
-            for (const item of s) {
-                const sub = this.instantiateNode(
-                    item,
-                    calleeScopeKey,
-                    callerArgs,
-                    callSiteId,
-                    uri,
-                    range,
-                    memo,
-                    visiting,
-                    onMergeInstantiated
-                )
-                if (sub.size !== 1 || !sub.has(item)) {
-                    changed = true
-                }
-                if (next == null) return { set: changed ? sub : s, changed }
-                for (const x of sub) next.add(x)
-            }
-            return { set: changed && next != null ? next : s, changed }
-        }
-
         let resolvedShape = false
         switch (node.kind) {
             case 'copy': {
-                const f = instSet(node.from)
+                const f = yield * bindInputs(node.from)
                 if (f.changed) {
                     res = new Set([this.addNode({ ...node, id: this.allocId('copy_i'), from: f.set })])
                 }
                 break
             }
             case 'project': {
-                const b = instSet(node.base)
+                const b = yield * bindInputs(node.base)
                 if (b.changed) {
                     res = this.projectVersions(b.set, node.prefix, node.uri, node.range)
                 }
                 break
             }
             case 'write': {
-                const p = instSet(node.prev)
-                const r = instSet(node.rhs)
+                const p = yield * bindInputs(node.prev)
+                const r = yield * bindInputs(node.rhs)
                 if (p.changed || r.changed) {
                     res = new Set([this.addNode({ ...node, id: this.allocId('wr_i'), prev: p.set, rhs: r.set })])
                 }
                 break
             }
             case 'kill': {
-                const p = instSet(node.prev)
+                const p = yield * bindInputs(node.prev)
                 if (p.changed) {
                     res = new Set([this.addNode({ ...node, id: this.allocId('kill_i'), prev: p.set })])
                 }
                 break
             }
             case 'dynamic_write': {
-                const p = instSet(node.prev)
-                const s = instSet(node.sourceVersions)
+                const p = yield * bindInputs(node.prev)
+                const s = yield * bindInputs(node.sourceVersions)
                 if (p.changed || s.changed) {
                     res = new Set([this.addNode({ ...node, id: this.allocId('dynwr_i'), prev: p.set, sourceVersions: s.set })])
                 }
                 break
             }
             case 'dynamic_kill': {
-                const p = instSet(node.prev)
+                const p = yield * bindInputs(node.prev)
                 if (p.changed) {
                     res = new Set([this.addNode({ ...node, id: this.allocId('dynkill_i'), prev: p.set })])
                 }
                 break
             }
             case 'dynamic_project': {
-                const b = instSet(node.base)
+                const b = yield * bindInputs(node.base)
                 if (b.changed) {
                     res = new Set([this.addNode({ ...node, id: this.allocId('dynproj_i'), base: b.set })])
                 }
@@ -1911,7 +1912,7 @@ class VersionGraph {
                 let anyChanged = false
                 const nextBranches: VersionSet[] = []
                 for (const br of node.branches) {
-                    const nb = instSet(br)
+                    const nb = yield * bindInputs(br)
                     if (nb.changed) {
                         anyChanged = true
                     }
@@ -1929,8 +1930,8 @@ class VersionGraph {
                 break
             }
             case 'merge': {
-                const d = instSet(node.dst)
-                const s = instSet(node.src)
+                const d = yield * bindInputs(node.dst)
+                const s = yield * bindInputs(node.src)
                 if (d.changed || s.changed) {
                     const clonedId = this.addNode({
                         ...node,
@@ -1947,7 +1948,7 @@ class VersionGraph {
                 let anyChanged = false
                 const nextFields = new Map<string, VersionSet>()
                 for (const [k, fv] of node.fields.entries()) {
-                    const nf = instSet(fv)
+                    const nf = yield * bindInputs(fv)
                     if (nf.changed) {
                         anyChanged = true
                     }
@@ -1965,7 +1966,7 @@ class VersionGraph {
                 break
             }
             case 'call_return': {
-                const b = instSet(node.body)
+                const b = yield * bindInputs(node.body)
                 if (b.changed) {
                     res = new Set([this.addNode({ ...node, id: this.allocId('ret_i'), callSiteId: `${callSiteId}>${node.callSiteId}`, body: b.set })])
                 }
@@ -1973,7 +1974,7 @@ class VersionGraph {
             }
             case 'unknown': {
                 if (node.inputVersions.size > 0) {
-                    const inp = instSet(node.inputVersions)
+                    const inp = yield * bindInputs(node.inputVersions)
                     if (inp.changed) {
                         if (node.cellSlot != null) {
                             const slot = this.cellElement(inp.set, node.cellSlot)
@@ -1982,8 +1983,13 @@ class VersionGraph {
                                 break
                             }
                         }
-                        const cell = node.cell == null ? undefined : { ...node.cell, slots: node.cell.slots.map(slot => instSet(slot).set) }
-                        const container = node.container == null ? undefined : instSet(node.container).set
+                        let cell: CellLayout | undefined
+                        if (node.cell != null) {
+                            const slots: VersionSet[] = []
+                            for (const slot of node.cell.slots) slots.push((yield * bindInputs(slot)).set)
+                            cell = { ...node.cell, slots }
+                        }
+                        const container = node.container == null ? undefined : (yield * bindInputs(node.container)).set
                         res = new Set([this.addNode({ ...node, id: this.allocId('unk_i'), inputVersions: inp.set, cell, container })])
                     }
                 }
@@ -4176,6 +4182,9 @@ async function buildWorkspaceFieldGraph (
                 }
                 return guarded
             }
+            // Calls in this evaluation can share the same substituted value graph.
+            // Each call still records its own argument edges and return nodes.
+            const boundOutputs = new Map<string, VersionSet[]>()
             const cacheHits = new Map<FieldExpr, VersionSet>()
             const comparedSlices = new Set<FieldExpr>()
             const callbackRows = new WeakMap<FieldExpr, VersionSet>()
@@ -6126,14 +6135,26 @@ async function buildWorkspaceFieldGraph (
                 // Outputs of a single invocation share bindings. Keep the return
                 // wrappers distinct, but instantiate their common dependencies once.
                 const bindings = new Map<VersionId, VersionSet>()
+                // Omitted arguments carry caller-specific locations. For complete
+                // bindings, match the summary, control flow, arity and exact inputs.
+                let shared: VersionSet[] | undefined
+                if (argVersions.length >= callee.inputParams.length && argVersions.some(vs => vs.size > 0)) {
+                    const key = JSON.stringify([summaryKey, conditional, outCount, argVersions.map(vs => [...vs])])
+                    shared = boundOutputs.get(key)
+                    if (shared == null) {
+                        shared = []
+                        boundOutputs.set(key, shared)
+                    }
+                }
                 return Array.from({ length: outCount }, (_, r) => {
                     const restOutput = callee.outputParams.length - 1
                     const variableOutput = callee.outputParams[restOutput] === 'varargout' && r >= restOutput
-                    const symOut = curCalleeSummary?.outputs[variableOutput ? restOutput : r]
+                    const outputIndex = variableOutput ? restOutput : r
+                    const symOut = curCalleeSummary?.outputs[outputIndex]
                     if (symOut == null || symOut.size === 0) {
                         return new Set()
                     }
-                    const instantiated = iterGraph.instantiateForCallSite(
+                    const instantiated = shared?.[outputIndex] ?? iterGraph.instantiateForCallSite(
                         symOut,
                         callee.scopeKey,
                         argVersions,
@@ -6170,6 +6191,7 @@ async function buildWorkspaceFieldGraph (
                             iterPendingMergesById.set(clonedMergeId, clonedPending)
                         }
                     )
+                    if (shared != null) shared[outputIndex] = instantiated
                     const result = variableOutput ? iterGraph.cellElement(instantiated, r - restOutput) ?? instantiated : instantiated
                     const stored = retained.get(variableOutput ? r - restOutput : r)
                     if (stored != null && r === 1) {
@@ -10380,7 +10402,7 @@ export async function describeStructShape (
         return matched.join(',')
     }
 
-    const overlayWriteOnProducedTree = (
+    function * overlayWriteOnProducedTree (
         base: ProducedTreeAcc,
         rel: readonly string[],
         occurrence: FieldPathOccurrence,
@@ -10388,7 +10410,7 @@ export async function describeStructShape (
         rhsVs: VersionSet,
         baseDepth: number,
         parentRelPrefix: readonly string[]
-    ): ProducedTreeResult => {
+    ): Traversal<ProducedTreeResult> {
         const out = base
         if (rel.length === 0) {
             return { tree: out, hitCycle: false }
@@ -10452,7 +10474,7 @@ export async function describeStructShape (
         let hitCycle = false
         const fullRel = [...parentRelPrefix, ...rel]
         if (shouldTreatValueAsStruct(rhsVs, fullRel)) {
-            const rhsRes = computeProducedSet(rhsVs, [], baseDepth + rel.length, fullRel)
+            const rhsRes = yield computeProducedSet(rhsVs, [], baseDepth + rel.length, fullRel)
             hitCycle = rhsRes.hitCycle
             for (const [ck, cf] of rhsRes.tree.fields.entries()) {
                 curField.children.set(ck, cf)
@@ -10492,12 +10514,12 @@ export async function describeStructShape (
         return out
     }
 
-    const computeProducedNode = (
+    function * computeProducedNode (
         nodeId: VersionId,
         prefixPath: readonly string[],
         depth: number,
         relPrefix: readonly string[]
-    ): ProducedTreeResult => {
+    ): Traversal<ProducedTreeResult> {
         if (materializationBudget.exhausted) {
             const cap = makeEmptyProducedTree()
             cap.analysisLimited = true
@@ -10570,7 +10592,7 @@ export async function describeStructShape (
                             const head = prefixPath[0]
                             const childVs = node.fields.get(head)
                             if (childVs != null && childVs.size > 0) {
-                                const sub = computeProducedSet(childVs, prefixPath.slice(1), depth, relPrefix)
+                                const sub = yield computeProducedSet(childVs, prefixPath.slice(1), depth, relPrefix)
                                 resTree = sub.tree
                                 resTree.origins.add(node.label)
                                 hitCycle = sub.hitCycle
@@ -10596,7 +10618,7 @@ export async function describeStructShape (
                                 }
                                 const childRel = [...relPrefix, k]
                                 if (shouldTreatValueAsStruct(valVs, childRel)) {
-                                    const sub = computeProducedSet(valVs, [], depth + 1, childRel)
+                                    const sub = yield computeProducedSet(valVs, [], depth + 1, childRel)
                                     if (sub.hitCycle) {
                                         hitCycle = true
                                     }
@@ -10621,18 +10643,18 @@ export async function describeStructShape (
                     case 'write': {
                         if (pathsEqual(node.path, prefixPath)) {
                             resTree.origins.add(node.occurrence.originLabel ?? node.occurrence.enclosingScope)
-                            const sub = computeProducedSet(node.rhs, [], depth, relPrefix)
+                            const sub = yield computeProducedSet(node.rhs, [], depth, relPrefix)
                             resTree = sub.tree
                             resTree.origins.add(node.occurrence.originLabel ?? node.occurrence.enclosingScope)
                             hitCycle = sub.hitCycle
                         } else if (isPathPrefix(node.path, prefixPath)) {
-                            const sub = computeProducedSet(node.rhs, prefixPath.slice(node.path.length), depth, relPrefix)
+                            const sub = yield computeProducedSet(node.rhs, prefixPath.slice(node.path.length), depth, relPrefix)
                             resTree = sub.tree
                             hitCycle = sub.hitCycle
                         } else if (isPathPrefix(prefixPath, node.path)) {
-                            const prevSub = computeProducedSet(node.prev, prefixPath, depth, relPrefix)
+                            const prevSub = yield computeProducedSet(node.prev, prefixPath, depth, relPrefix)
                             const rel = node.path.slice(prefixPath.length)
-                            const overlaid = overlayWriteOnProducedTree(
+                            const overlaid = yield overlayWriteOnProducedTree(
                                 prevSub.tree,
                                 rel,
                                 node.occurrence,
@@ -10645,7 +10667,7 @@ export async function describeStructShape (
                             resTree.origins.add(node.occurrence.originLabel ?? node.occurrence.enclosingScope)
                             hitCycle = prevSub.hitCycle || overlaid.hitCycle
                         } else {
-                            const prevSub = computeProducedSet(node.prev, prefixPath, depth, relPrefix)
+                            const prevSub = yield computeProducedSet(node.prev, prefixPath, depth, relPrefix)
                             resTree = prevSub.tree
                             hitCycle = prevSub.hitCycle
                         }
@@ -10655,18 +10677,18 @@ export async function describeStructShape (
                         if (isPathPrefix(node.path, prefixPath)) {
                             resTree = makeEmptyProducedTree()
                         } else if (isPathPrefix(prefixPath, node.path)) {
-                            const prevSub = computeProducedSet(node.prev, prefixPath, depth, relPrefix)
+                            const prevSub = yield computeProducedSet(node.prev, prefixPath, depth, relPrefix)
                             resTree = deletePathFromProducedTree(prevSub.tree, node.path.slice(prefixPath.length))
                             hitCycle = prevSub.hitCycle
                         } else {
-                            const prevSub = computeProducedSet(node.prev, prefixPath, depth, relPrefix)
+                            const prevSub = yield computeProducedSet(node.prev, prefixPath, depth, relPrefix)
                             resTree = prevSub.tree
                             hitCycle = prevSub.hitCycle
                         }
                         break
                     }
                     case 'dynamic_write': {
-                        const prevSub = computeProducedSet(node.prev, prefixPath, depth, relPrefix)
+                        const prevSub = yield computeProducedSet(node.prev, prefixPath, depth, relPrefix)
                         resTree = prevSub.tree
                         hitCycle = prevSub.hitCycle
                         // Replacing elements of an existing primitive array preserves
@@ -10686,7 +10708,7 @@ export async function describeStructShape (
                         break
                     }
                     case 'dynamic_kill': {
-                        const prevSub = computeProducedSet(node.prev, prefixPath, depth, relPrefix)
+                        const prevSub = yield computeProducedSet(node.prev, prefixPath, depth, relPrefix)
                         resTree = prevSub.tree
                         hitCycle = prevSub.hitCycle
                         if (pathScopeOverlaps(node.pathScope, prefixPath)) {
@@ -10747,19 +10769,19 @@ export async function describeStructShape (
                         break
                     }
                     case 'copy': {
-                        const sub = computeProducedSet(node.from, prefixPath, depth, relPrefix)
+                        const sub = yield computeProducedSet(node.from, prefixPath, depth, relPrefix)
                         resTree = sub.tree
                         hitCycle = sub.hitCycle
                         break
                     }
                     case 'project': {
-                        const sub = computeProducedSet(node.base, [...node.prefix, ...prefixPath], depth, relPrefix)
+                        const sub = yield computeProducedSet(node.base, [...node.prefix, ...prefixPath], depth, relPrefix)
                         resTree = sub.tree
                         hitCycle = sub.hitCycle
                         break
                     }
                     case 'call_return': {
-                        const sub = computeProducedSet(node.body, prefixPath, depth, relPrefix)
+                        const sub = yield computeProducedSet(node.body, prefixPath, depth, relPrefix)
                         resTree = sub.tree
                         resTree.origins.add(node.label)
                         hitCycle = sub.hitCycle
@@ -10768,7 +10790,7 @@ export async function describeStructShape (
                     case 'branch_join': {
                         const brTrees: ProducedTreeAcc[] = []
                         for (const br of node.branches) {
-                            const sub = computeProducedSet(br, prefixPath, depth, relPrefix)
+                            const sub = yield computeProducedSet(br, prefixPath, depth, relPrefix)
                             if (sub.hitCycle) {
                                 hitCycle = true
                             }
@@ -10783,16 +10805,16 @@ export async function describeStructShape (
                             const { primary, secondary, primaryLabel } = getMergePrecedence(node)
                             const pP = graph.getTopLevelKeyPresence(primary, topKey)
                             if (pP === 'always') {
-                                const sub = computeProducedSet(primary, prefixPath, depth, relPrefix)
+                                const sub = yield computeProducedSet(primary, prefixPath, depth, relPrefix)
                                 resTree = sub.tree
                                 hitCycle = sub.hitCycle
                             } else if (pP === 'never') {
-                                const sub = computeProducedSet(secondary, prefixPath, depth, relPrefix)
+                                const sub = yield computeProducedSet(secondary, prefixPath, depth, relPrefix)
                                 resTree = sub.tree
                                 hitCycle = sub.hitCycle
                             } else {
-                                const pSub = computeProducedSet(primary, prefixPath, depth, relPrefix)
-                                const sSub = computeProducedSet(secondary, prefixPath, depth, relPrefix)
+                                const pSub = yield computeProducedSet(primary, prefixPath, depth, relPrefix)
+                                const sSub = yield computeProducedSet(secondary, prefixPath, depth, relPrefix)
                                 resTree = joinProducedTrees([pSub.tree, sSub.tree], false, materializationBudget)
                                 hitCycle = pSub.hitCycle || sSub.hitCycle
                                 if (pP === 'unknown') {
@@ -10810,8 +10832,8 @@ export async function describeStructShape (
                         }
 
                         // Shallow 1-level merge at prefixPath === []
-                        const dSub = computeProducedSet(node.dst, [], depth, relPrefix)
-                        const sSub = computeProducedSet(node.src, [], depth, relPrefix)
+                        const dSub = yield computeProducedSet(node.dst, [], depth, relPrefix)
+                        const sSub = yield computeProducedSet(node.src, [], depth, relPrefix)
                         hitCycle = dSub.hitCycle || sSub.hitCycle
                         const merged = makeEmptyProducedTree()
                         merged.truncatedByDepth = dSub.tree.truncatedByDepth || sSub.tree.truncatedByDepth
@@ -10897,7 +10919,7 @@ export async function describeStructShape (
                         if (incoming != null && incoming.size > 0) {
                             const argTrees: ProducedTreeAcc[] = []
                             for (const argId of incoming) {
-                                const sub = computeProducedNode(argId, prefixPath, depth, relPrefix)
+                                const sub = yield computeProducedNode(argId, prefixPath, depth, relPrefix)
                                 if (sub.hitCycle) {
                                     hitCycle = true
                                 }
@@ -10933,7 +10955,7 @@ export async function describeStructShape (
                             })
                             break
                         }
-                        const sub = computeProducedSet(node.init, prefixPath, depth, relPrefix)
+                        const sub = yield computeProducedSet(node.init, prefixPath, depth, relPrefix)
                         resTree = sub.tree
                         resTree.origins.add(node.label)
                         hitCycle = sub.hitCycle
@@ -10944,7 +10966,7 @@ export async function describeStructShape (
                             backwardHasEscapeTaint = true
                         }
                         if (node.inputVersions.size > 0) {
-                            const sub = computeProducedSet(node.inputVersions, prefixPath, depth, relPrefix)
+                            const sub = yield computeProducedSet(node.inputVersions, prefixPath, depth, relPrefix)
                             resTree = sub.tree
                             hitCycle = sub.hitCycle
                         }
@@ -10993,19 +11015,19 @@ export async function describeStructShape (
         return { tree: resTree, hitCycle }
     }
 
-    const computeProducedSet = (
+    function * computeProducedSet (
         vs: VersionSet,
         prefixPath: readonly string[],
         depth: number,
         relPrefix: readonly string[]
-    ): ProducedTreeResult => {
+    ): Traversal<ProducedTreeResult> {
         if (vs.size === 0) {
             return { tree: makeEmptyProducedTree(), hitCycle: false }
         }
         const trees: ProducedTreeAcc[] = []
         let anyCycle = false
         for (const id of vs) {
-            const sub = computeProducedNode(id, prefixPath, depth, relPrefix)
+            const sub = yield computeProducedNode(id, prefixPath, depth, relPrefix)
             if (sub.hitCycle) {
                 anyCycle = true
             }
@@ -11014,7 +11036,7 @@ export async function describeStructShape (
         return { tree: joinProducedTrees(trees, false, materializationBudget), hitCycle: anyCycle }
     }
 
-    const producedRootRes = computeProducedSet(selected.versions, selected.prefixPath, 0, [])
+    const producedRootRes = runTraversal(computeProducedSet(selected.versions, selected.prefixPath, 0, []))
     const producedTree = producedRootRes.tree
 
     // ========================================================================

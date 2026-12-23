@@ -3699,6 +3699,74 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
         assert.strictEqual(helperShape.coverageCauses.some(cause => cause.affects.includes('consumed')), true)
     })
 
+    for (const [mode, levels] of [['branches', 8], ['chain', 6]] as const) {
+        it(`keeps both produced fields through a deep graph of ${mode}`, async () => {
+            const lines = [
+                'function result = transform()',
+                "state = struct('signal', 1, 'label', 2);",
+                `result = stage${levels}(state);`,
+                'end',
+                'function out = stage0(state)',
+                'out = state;',
+                'out.signal = state.label;',
+                'out.label = state.signal;',
+                'end'
+            ]
+            for (let n = 1; n <= levels; n++) {
+                const call = `stage${n - 1}`
+                lines.push(`function out = stage${n}(state)`)
+                if (mode === 'branches') {
+                    for (const flag of [1, 2]) {
+                        lines.push(`if state.signal == ${flag}`, `    out = ${call}(state);`, '    return', 'end')
+                    }
+                    lines.push(`out = ${call}(state);`)
+                } else {
+                    lines.push(`out = ${call}(state);`, `out = ${call}(out);`, `out = ${call}(out);`)
+                }
+                lines.push('end')
+            }
+            const ws = makeWorkspace()
+            const src = lines.join('\n')
+            const uri = ws.addFile('/repo/transform.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 'result'), 8)
+            assert.deepStrictEqual(shape.coverageCauses, [])
+            assert.deepStrictEqual(Object.keys(shape.fields).sort(), ['label', 'signal'])
+            for (const [field, line] of [['signal', 6], ['label', 7]] as const) {
+                assert.strictEqual(shape.fields[field].status, 'complete')
+                assert.strictEqual(shape.fields[field].produced, 'always')
+                assert.deepStrictEqual(shape.fields[field].producers.map(p => p.range.start.line), [line])
+            }
+        })
+    }
+
+    it('isolates readers of two calls with the same input and respects a later assignment', async () => {
+        const src = [
+            'function result = transform()',
+            "state = struct('left', 1);",
+            'first = wrap(state);',
+            'second = wrap(state);',
+            "state = struct('right', 2);",
+            'last = wrap(state);',
+            'a = first.left;',
+            'b = second.left;',
+            'c = last.right;',
+            'result = a + b + c;',
+            'end',
+            'function out = wrap(state)',
+            'out = state;',
+            'out.valid = true;',
+            'end'
+        ].join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/transform.m', src)
+        for (const [variable, key] of [['first', 'left'], ['second', 'left'], ['last', 'right']]) {
+            const shape = await ws.queryShape(uri, findPos(src, variable))
+            assert.deepStrictEqual(shape.coverageCauses, [])
+            assert.deepStrictEqual(Object.keys(shape.fields).sort(), [key, 'valid'])
+            assert.deepStrictEqual(shape.fields[key].readers.map(r => r.expression), [`${variable}.${key}`])
+        }
+    })
+
     it('H1 & H2: bounds shared exponential DAG materialization and handles growing-prefix aggregate/persistent cycles without stack overflow', async () => {
         // H1: 10-way branching depth-8 shared DAG (10^8 logical paths!) + branch join
         const dagLines = ['function out = buildDag(flag)', 'q0 = struct();']
