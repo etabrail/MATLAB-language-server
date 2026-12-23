@@ -1638,16 +1638,32 @@ export class ScopeImportTable {
                 }
                 continue
             }
+            if (!isOwn) {
+                // Outer-function imports execute dynamically relative to nested-function calls, so
+                // their availability at an `eval`/`evalc` site inside the nested function cannot be
+                // proven statically; fail closed per alias (or globally for wildcard imports).
+                for (const item of event.items) {
+                    if (item.kind === 'exact') {
+                        const msg = `Inherited outer-function import for alias "${item.alias}" cannot be statically ordered relative to dynamic execution.`
+                        pushUnique(ambiguityReasons, msg)
+                        pushAliasAmbiguity(inheritedAmbiguousAliases, item.alias, msg)
+                    } else {
+                        const msg = `Inherited outer-function wildcard import "${item.prefix}.*" cannot be statically ordered relative to dynamic execution.`
+                        pushUnique(ambiguityReasons, msg)
+                        pushUnique(globalAmbiguityReasons, msg)
+                    }
+                }
+                continue
+            }
             for (const item of event.items) {
                 if (item.kind === 'exact') {
-                    const targetMap = item.isInherited ? inheritedExact : ownExact
-                    const existing = targetMap.get(item.alias)
+                    const existing = ownExact.get(item.alias)
                     if (existing != null && existing !== item.qualifiedName) {
                         const msg = `Conflicting exact imports for alias "${item.alias}".`
                         pushUnique(ambiguityReasons, msg)
-                        pushAliasAmbiguity(item.isInherited ? inheritedAmbiguousAliases : ownAmbiguousAliases, item.alias, msg)
+                        pushAliasAmbiguity(ownAmbiguousAliases, item.alias, msg)
                     } else {
-                        targetMap.set(item.alias, item.qualifiedName)
+                        ownExact.set(item.alias, item.qualifiedName)
                     }
                 } else if (!wildcardSet.has(item.prefix)) {
                     wildcardSet.add(item.prefix)
@@ -2099,6 +2115,94 @@ export function getDirectPresumedClassInstanceName (functionScope: MatlabFunctio
         return firstIn ?? null
     }
     return null
+}
+
+/**
+ * Parses the raw formal input parameter tokens of `scope` from source text (preserving `~`
+ * placeholders that `computeCodeData` omits from `scope.inputArgs`).
+ */
+function parseRawFormalInputParamTokens (
+    sourceIndex: SourceIndex,
+    scope: MatlabFunctionScopeInfo
+): string[] | null {
+    const text = sourceIndex.text
+    const nameEnd = sourceIndex.positionToOffset(scope.declarationNameId.range.end)
+    const wsOpen = skipHorizontalWhitespaceAndContinuations(text, nameEnd)
+    if (wsOpen.unterminatedContinuation || text[wsOpen.offset] !== '(') {
+        return []
+    }
+    const closeAfter = skipBalancedDelimited(text, wsOpen.offset)
+    if (closeAfter < 0) {
+        return null
+    }
+    const innerEnd = closeAfter - 1
+    const params: string[] = []
+    let pos = wsOpen.offset + 1
+    while (pos < innerEnd) {
+        const ws = skipHorizontalWhitespaceAndContinuations(text, pos)
+        if (ws.unterminatedContinuation) {
+            return null
+        }
+        pos = ws.offset
+        if (pos >= innerEnd) {
+            break
+        }
+        if (text[pos] === '~') {
+            params.push('~')
+            pos += 1
+        } else {
+            const ident = readIdentifierAt(text, pos)
+            if (ident == null || ident.endOffset > innerEnd) {
+                return null
+            }
+            params.push(ident.name)
+            pos = ident.endOffset
+        }
+        const wsAfter = skipHorizontalWhitespaceAndContinuations(text, pos)
+        if (wsAfter.unterminatedContinuation) {
+            return null
+        }
+        pos = wsAfter.offset
+        if (pos < innerEnd) {
+            if (text[pos] !== ',') {
+                return null
+            }
+            pos += 1
+        }
+    }
+    return params
+}
+
+/**
+ * Verifies in source text that parameter 1 of `scope` is literally `varName` (not a leading `~`
+ * placeholder omitted from `scope.inputArgs`).
+ */
+export function isExplicitFirstParameter (
+    sourceIndex: SourceIndex | null,
+    scope: MatlabFunctionScopeInfo,
+    varName: string
+): boolean {
+    if (sourceIndex == null) {
+        return false
+    }
+    const tokens = parseRawFormalInputParamTokens(sourceIndex, scope)
+    return tokens != null && tokens.length >= 1 && tokens[0] === varName
+}
+
+/**
+ * Verifies in source text that `scope` declares exactly one formal input parameter and that it
+ * is literally `varName` (rejecting both `(~, x)` and `(x, ~)`).
+ */
+export function hasSingleExplicitParameter (
+    sourceIndex: SourceIndex | null,
+    scope: MatlabFunctionScopeInfo,
+    varName: string
+): boolean {
+    if (sourceIndex == null) {
+        return false
+    }
+    const tokens = parseRawFormalInputParamTokens(sourceIndex, scope)
+    return tokens != null && tokens.length === 1 && tokens[0] === varName
 }
 
 export function functionScopeHasShadowingDeclaration (

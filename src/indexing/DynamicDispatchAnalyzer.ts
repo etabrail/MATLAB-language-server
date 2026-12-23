@@ -2881,6 +2881,99 @@ export async function verifyAddpathMutation (
 // Typed-Receiver Annotations (`arguments` blocks & typed `properties`)
 // ============================================================================
 
+/**
+ * Skips a MATLAB `%{ ... %}` block comment starting at `offset` if `text` at `offset` opens a
+ * valid block comment line (only horizontal whitespace before `%{` and after `%{` on the line).
+ * Returns the offset immediately after the matching `%}` line, or `-1` if not a block comment.
+ */
+export function trySkipMatlabBlockComment (text: string, offset: number, limit: number = text.length): number {
+    if (offset + 1 >= limit || text[offset] !== '%' || text[offset + 1] !== '{') {
+        return -1
+    }
+    // Verify only horizontal whitespace precedes `%{` on this line
+    let lineStart = offset
+    while (lineStart > 0 && text[lineStart - 1] !== '\n') {
+        lineStart -= 1
+    }
+    for (let k = lineStart; k < offset; k++) {
+        if (text[k] !== ' ' && text[k] !== '\t' && text[k] !== '\r') {
+            return -1
+        }
+    }
+    // Verify only horizontal whitespace follows `%{` until end of line
+    let pos = offset + 2
+    while (pos < limit && text[pos] !== '\n') {
+        if (text[pos] !== ' ' && text[pos] !== '\t' && text[pos] !== '\r') {
+            return -1
+        }
+        pos += 1
+    }
+    if (pos < limit && text[pos] === '\n') {
+        pos += 1
+    }
+    let nest = 1
+    while (pos < limit && nest > 0) {
+        let cur = pos
+        while (cur < limit && (text[cur] === ' ' || text[cur] === '\t' || text[cur] === '\r')) {
+            cur += 1
+        }
+        const nl = text.indexOf('\n', cur)
+        const lineEnd = nl < 0 || nl >= limit ? limit : nl
+        if (cur + 1 < lineEnd && text[cur] === '%' && (text[cur + 1] === '{' || text[cur + 1] === '}')) {
+            let onlyWsAfter = true
+            for (let k = cur + 2; k < lineEnd; k++) {
+                if (text[k] !== ' ' && text[k] !== '\t' && text[k] !== '\r') {
+                    onlyWsAfter = false
+                    break
+                }
+            }
+            if (onlyWsAfter) {
+                nest += text[cur + 1] === '{' ? 1 : -1
+            }
+        }
+        pos = nl < 0 || nl >= limit ? limit : nl + 1
+    }
+    return pos
+}
+
+/**
+ * Strips MATLAB comments and `...` line continuations from an `arguments (...)` attribute list
+ * and returns the lowercased identifier tokens (e.g. `input`, `output`, `repeating`).
+ */
+export function tokenizeArgumentsAttributes (rawAttrText: string): ReadonlySet<string> {
+    let cleaned = ''
+    let i = 0
+    while (i < rawAttrText.length) {
+        if (rawAttrText[i] === '%') {
+            const afterBlock = trySkipMatlabBlockComment(rawAttrText, i)
+            if (afterBlock >= 0) {
+                cleaned += ' '
+                i = afterBlock
+                continue
+            }
+            const nl = rawAttrText.indexOf('\n', i)
+            cleaned += ' '
+            i = nl < 0 ? rawAttrText.length : nl + 1
+            continue
+        }
+        if (rawAttrText.startsWith('...', i)) {
+            const nl = rawAttrText.indexOf('\n', i + 3)
+            cleaned += ' '
+            i = nl < 0 ? rawAttrText.length : nl + 1
+            continue
+        }
+        cleaned += rawAttrText[i]
+        i += 1
+    }
+    const tokens = new Set<string>()
+    for (const part of cleaned.toLowerCase().split(/[,\s]+/)) {
+        if (part.length > 0) {
+            tokens.add(part)
+        }
+    }
+    return tokens
+}
+
 function splitArgumentsBlockStatements (bodyText: string): string[] {
     const statements: string[] = []
     let cur = ''
@@ -2900,6 +2993,14 @@ function splitArgumentsBlockStatements (bodyText: string): string[] {
     while (i < bodyText.length) {
         const ch = bodyText[i]
         if (inDouble) {
+            if (ch === '\n') {
+                inDouble = false
+                if (depth === 0) {
+                    flush()
+                }
+                i += 1
+                continue
+            }
             cur += ch
             if (ch === '"') {
                 if (i + 1 < bodyText.length && bodyText[i + 1] === '"') {
@@ -2913,6 +3014,14 @@ function splitArgumentsBlockStatements (bodyText: string): string[] {
             continue
         }
         if (inSingle) {
+            if (ch === '\n') {
+                inSingle = false
+                if (depth === 0) {
+                    flush()
+                }
+                i += 1
+                continue
+            }
             cur += ch
             if (ch === '\'') {
                 if (i + 1 < bodyText.length && bodyText[i + 1] === '\'') {
@@ -2944,6 +3053,14 @@ function splitArgumentsBlockStatements (bodyText: string): string[] {
             continue
         }
         if (ch === '%') {
+            const afterBlock = trySkipMatlabBlockComment(bodyText, i)
+            if (afterBlock >= 0) {
+                if (depth === 0) {
+                    flush()
+                }
+                i = afterBlock
+                continue
+            }
             const nl = bodyText.indexOf('\n', i)
             if (nl < 0) {
                 break
@@ -2966,7 +3083,7 @@ function splitArgumentsBlockStatements (bodyText: string): string[] {
             i += 1
             continue
         }
-        if ((ch === '\n' || ch === ';') && depth === 0) {
+        if ((ch === '\n' || ch === ';' || ch === ',') && depth === 0) {
             flush()
             i += 1
             continue
@@ -3088,27 +3205,26 @@ export function parseArgumentsBlockTypes (
             if (afterAttr < 0 || afterAttr > endOffset) {
                 continue
             }
-            const attrText = text.slice(ws.offset + 1, afterAttr - 1).toLowerCase()
-            // Skip `arguments (Output)` blocks for input variable typing
-            if (attrText.includes('output')) {
+            const attrs = tokenizeArgumentsAttributes(text.slice(ws.offset + 1, afterAttr - 1))
+            // Skip `arguments (Output)` and `arguments (Repeating)` blocks for scalar input variable typing
+            if (attrs.has('output') || attrs.has('repeating')) {
                 continue
             }
             bodyStart = afterAttr
         }
-        // Advance past header line
-        const nl = text.indexOf('\n', bodyStart)
-        if (nl < 0 || nl >= endOffset) {
-            continue
-        }
-        // Trim trailing `end`
+        // Trim trailing `end` (allowing both multi-line and single-line `arguments; ...; end` blocks)
         let bodyEnd = endOffset
-        while (bodyEnd > nl && /\s/.test(text[bodyEnd - 1])) {
+        while (bodyEnd > bodyStart && /\s/.test(text[bodyEnd - 1])) {
             bodyEnd -= 1
         }
-        if (bodyEnd - 3 >= nl && text.slice(bodyEnd - 3, bodyEnd) === 'end') {
+        if (
+            bodyEnd - 3 >= bodyStart &&
+            text.slice(bodyEnd - 3, bodyEnd) === 'end' &&
+            (bodyEnd - 4 < bodyStart || !/[A-Za-z0-9_]/.test(text[bodyEnd - 4]))
+        ) {
             bodyEnd -= 3
         }
-        const bodyText = text.slice(nl + 1, bodyEnd)
+        const bodyText = text.slice(bodyStart, bodyEnd)
         for (const rawLine of splitArgumentsBlockStatements(bodyText)) {
             const parsed = parseTypedEntryLine(rawLine)
             if (parsed == null) {
@@ -3182,23 +3298,23 @@ export function parseArgumentsOutputTypes (
         if (afterAttr < 0 || afterAttr > endOffset) {
             continue
         }
-        const attrText = text.slice(ws.offset + 1, afterAttr - 1).toLowerCase()
-        if (!attrText.includes('output') || attrText.includes('repeating')) {
+        const attrs = tokenizeArgumentsAttributes(text.slice(ws.offset + 1, afterAttr - 1))
+        if (!attrs.has('output') || attrs.has('repeating')) {
             continue
         }
         bodyStart = afterAttr
-        const nl = text.indexOf('\n', bodyStart)
-        if (nl < 0 || nl >= endOffset) {
-            continue
-        }
         let bodyEnd = endOffset
-        while (bodyEnd > nl && /\s/.test(text[bodyEnd - 1])) {
+        while (bodyEnd > bodyStart && /\s/.test(text[bodyEnd - 1])) {
             bodyEnd -= 1
         }
-        if (bodyEnd - 3 >= nl && text.slice(bodyEnd - 3, bodyEnd) === 'end') {
+        if (
+            bodyEnd - 3 >= bodyStart &&
+            text.slice(bodyEnd - 3, bodyEnd) === 'end' &&
+            (bodyEnd - 4 < bodyStart || !/[A-Za-z0-9_]/.test(text[bodyEnd - 4]))
+        ) {
             bodyEnd -= 3
         }
-        const bodyText = text.slice(nl + 1, bodyEnd)
+        const bodyText = text.slice(bodyStart, bodyEnd)
         for (const stmt of splitArgumentsBlockStatements(bodyText)) {
             const parsed = parseTypedEntryLine(stmt)
             if (parsed == null) {
@@ -3268,6 +3384,47 @@ export function parseTypedProperties (
 }
 
 /**
+ * Returns `true` ONLY when an already-resolved workspace class (`typeClassKey`) is provably
+ * incompatible with `targetClassKey`, without re-expanding names through any caller's `activeImports`.
+ */
+export function isWorkspaceClassKeyProvablyIncompatible (
+    typeClassKey: string,
+    targetClassKey: string,
+    hierarchy: ClassHierarchyIndex | null,
+    inheritingSubclassKeys: ReadonlySet<string>
+): boolean {
+    if (hierarchy == null) {
+        return false
+    }
+    const typeNode = hierarchy.getWorkspaceClass(typeClassKey)
+    if (typeNode == null) {
+        return false
+    }
+    if (typeNode.canonicalKey === targetClassKey || inheritingSubclassKeys.has(typeNode.canonicalKey)) {
+        return false
+    }
+    // Check if typeNode is an ancestor of targetClassKey (a Base-typed var can hold a Target instance!)
+    if (hierarchy.hasTransitiveAncestorByName(targetClassKey, typeNode.qualifiedName)) {
+        return false
+    }
+    // Check if any transitive subclass of typeNode is targetClassKey or inherits from targetClassKey
+    const typeSubRes = hierarchy.getTransitiveSubclasses(typeNode.canonicalKey)
+    if (typeSubRes.cycles.length > 0 || typeSubRes.hasUnknownEdgeLegality) {
+        return false
+    }
+    const typeSubKeys = new Set<string>(typeSubRes.subclasses.map(s => s.canonicalKey))
+    if (hierarchy.getDependentUnresolvedSuperclasses(typeNode.canonicalKey, typeSubKeys).length > 0) {
+        return false
+    }
+    for (const sub of typeSubRes.subclasses) {
+        if (sub.canonicalKey === targetClassKey || inheritingSubclassKeys.has(sub.canonicalKey)) {
+            return false
+        }
+    }
+    return true
+}
+
+/**
  * Returns `true` ONLY when `declaredType` is provably incompatible with `targetClassKey`
  * (so a variable typed as `declaredType` can never hold an instance of `targetClassKey`
  * or any inheriting subclass of `targetClassKey`).
@@ -3322,27 +3479,10 @@ export function isTypeProvablyIncompatibleWithClass (
     if (matchingNodes.length !== 1) {
         return false
     }
-    const typeNode = matchingNodes[0]
-    if (typeNode.canonicalKey === targetClassKey || inheritingSubclassKeys.has(typeNode.canonicalKey)) {
-        return false
-    }
-    // Check if typeNode is an ancestor of targetClassKey (a Base-typed var can hold a Target instance!)
-    if (hierarchy.hasTransitiveAncestorByName(targetClassKey, typeNode.qualifiedName)) {
-        return false
-    }
-    // Check if any transitive subclass of typeNode is targetClassKey or inherits from targetClassKey
-    const typeSubRes = hierarchy.getTransitiveSubclasses(typeNode.canonicalKey)
-    if (typeSubRes.cycles.length > 0 || typeSubRes.hasUnknownEdgeLegality) {
-        return false
-    }
-    const typeSubKeys = new Set<string>(typeSubRes.subclasses.map(s => s.canonicalKey))
-    if (hierarchy.getDependentUnresolvedSuperclasses(typeNode.canonicalKey, typeSubKeys).length > 0) {
-        return false
-    }
-    for (const sub of typeSubRes.subclasses) {
-        if (sub.canonicalKey === targetClassKey || inheritingSubclassKeys.has(sub.canonicalKey)) {
-            return false
-        }
-    }
-    return true
+    return isWorkspaceClassKeyProvablyIncompatible(
+        matchingNodes[0].canonicalKey,
+        targetClassKey,
+        hierarchy,
+        inheritingSubclassKeys
+    )
 }

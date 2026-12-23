@@ -81,17 +81,33 @@ class FormatSupportProvider {
             let endLine = doc.lineCount - 1
 
             if (formatRange != null) {
-                // Get range to format. If the end position is at character 0 of a line,
-                // collapse the range to the previous line.
+                // Get range to format. Collapse endLine only when end is at character 0 of a
+                // strictly subsequent line (never collapsing zero-width `(5, 0)..(5, 0)` into line 4).
                 startLine = formatRange.start.line
-                endLine = formatRange.end.character === 0
+                endLine = (formatRange.end.character === 0 && formatRange.end.line > formatRange.start.line)
                     ? formatRange.end.line - 1
                     : formatRange.end.line
             }
 
             const originalText = doc.getText()
-            const isCrlf = originalText.includes('\r\n') && !originalText.replace(/\r\n/g, '').includes('\n')
-            const formattedText = await this.getFormattedText(originalText, startLine, endLine, options)
+            const hasBom = originalText.startsWith('\uFEFF')
+            const textForMatlab = hasBom ? originalText.slice(1) : originalText
+
+            // Detect dominant EOL on the formatted region (or full document) so a single stray LF
+            // never flips an entire CRLF file and range formatting matches its surrounding lines.
+            const eolSample = formatRange != null
+                ? originalText.slice(
+                    doc.offsetAt(Position.create(startLine, 0)),
+                    doc.offsetAt(TextDocumentUtils.getRangeUntilLineEnd(doc, endLine, 0).end)
+                )
+                : originalText
+            const crlfMatches = eolSample.match(/\r\n/g)
+            const crlfCount = crlfMatches != null ? crlfMatches.length : 0
+            const lfOnlyMatches = eolSample.replace(/\r\n/g, '').match(/\n/g)
+            const lfOnlyCount = lfOnlyMatches != null ? lfOnlyMatches.length : 0
+            const useCrlf = crlfCount > 0 && crlfCount >= lfOnlyCount
+
+            const formattedText = await this.getFormattedText(textForMatlab, startLine, endLine, options)
 
             if (formattedText == null) {
                 reportTelemetryAction(telemetryAction, 'Error formatting')
@@ -102,8 +118,11 @@ class FormatSupportProvider {
                 ? formattedText.split('\n').slice(startLine, endLine + 1).join('\n')
                 : formattedText
 
-            if (isCrlf) {
+            if (useCrlf) {
                 textToReplace = textToReplace.replace(/\r?\n/g, '\r\n')
+            }
+            if (hasBom && startLine === 0 && !textToReplace.startsWith('\uFEFF')) {
+                textToReplace = '\uFEFF' + textToReplace
             }
 
             // Strip trailing `\r` from the line-end character offset on CRLF files so range formatting

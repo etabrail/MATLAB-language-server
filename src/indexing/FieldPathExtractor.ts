@@ -35,7 +35,9 @@ import {
 import {
     analyzeFileDynamicDispatch,
     capturedCode,
-    FileDynamicDispatchAnalysis
+    FileDynamicDispatchAnalysis,
+    tokenizeArgumentsAttributes,
+    trySkipMatlabBlockComment
 } from './DynamicDispatchAnalyzer'
 import { hasNestedMutationOfVar } from './StaticReceiverTypeResolver'
 import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
@@ -448,6 +450,7 @@ export interface ScopeFieldIR {
     readonly hasVarargin: boolean
     readonly hasVarargout: boolean
     readonly hasRepeatingArgs: boolean
+    readonly firstRepeatingParamIndex: number | null
     readonly nameValueParams: readonly NameValueStructParamIR[]
     readonly positionalParamDefaults: readonly PositionalParamDefaultIR[]
     readonly persistentVars: ReadonlySet<string>
@@ -1459,11 +1462,20 @@ function parseSpecialBuiltinCall (
                 idx += 1
             } else {
                 keyExpr = curArg
-                valArg = args[idx + 1]
-                knownKey = keyExpr.kind === 'literal' && keyExpr.scalarType === 'string' && keyExpr.stringValue != null
-                    ? { key: keyExpr.stringValue, range: keyExpr.innerRange ?? keyExpr.range }
-                    : undefined
-                idx += 2
+                const nextArg = args[idx + 1]
+                if (nextArg?.kind === 'name_value_arg') {
+                    // Positional/expanding arg (e.g. `args{:}`) followed immediately by `Name=Value` (`b=s`):
+                    // do not swallow `b=s` as the value operand of `curArg`.
+                    valArg = undefined
+                    knownKey = undefined
+                    idx += 1
+                } else {
+                    valArg = nextArg
+                    knownKey = keyExpr.kind === 'literal' && keyExpr.scalarType === 'string' && keyExpr.stringValue != null
+                        ? { key: keyExpr.stringValue, range: keyExpr.innerRange ?? keyExpr.range }
+                        : undefined
+                    idx += 2
+                }
             }
             let valueExpr = valArg
             let valueWrapper: StructLiteralValueWrapper = 'direct'
@@ -4475,8 +4487,21 @@ function analyzeScopeParameters (
 }
 
 /** Recomputes call-sensitive parameter facts for one attempt-local statement selection. */
-export function reanalyzeFieldScope (scope: ScopeFieldIR, statements: readonly FieldStmt[]): ScopeFieldIR {
-    return { ...scope, statements, ...analyzeScopeParameters(scope, statements) }
+export function reanalyzeFieldScope (
+    scope: ScopeFieldIR,
+    statements: readonly FieldStmt[],
+    overrides?: {
+        readonly nameValueParams?: readonly NameValueStructParamIR[]
+        readonly positionalParamDefaults?: readonly PositionalParamDefaultIR[]
+    }
+): ScopeFieldIR {
+    return {
+        ...scope,
+        statements,
+        ...(overrides?.nameValueParams != null ? { nameValueParams: overrides.nameValueParams } : {}),
+        ...(overrides?.positionalParamDefaults != null ? { positionalParamDefaults: overrides.positionalParamDefaults } : {}),
+        ...analyzeScopeParameters(scope, statements)
+    }
 }
 
 // ============================================================================
@@ -4733,11 +4758,12 @@ export function extractFileFieldPathIR (
         parseCtx: ParseContext
     ): {
             readonly hasRepeatingArgs: boolean
+            readonly firstRepeatingParamIndex: number | null
             readonly nameValueParams: readonly NameValueStructParamIR[]
             readonly positionalParamDefaults: readonly PositionalParamDefaultIR[]
         } {
         if (fnScope.argumentsBlocks.length === 0) {
-            return { hasRepeatingArgs: false, nameValueParams: [], positionalParamDefaults: [] }
+            return { hasRepeatingArgs: false, firstRepeatingParamIndex: null, nameValueParams: [], positionalParamDefaults: [] }
         }
 
         const text = sourceIndex.text
@@ -4760,6 +4786,7 @@ export function extractFileFieldPathIR (
             return entry
         }
 
+        let firstRepeatingParamIndex: number | null = null
         for (const argBlock of fnScope.argumentsBlocks) {
             const blockStart = sourceIndex.positionToOffset(argBlock.start)
             const blockEnd = sourceIndex.positionToOffset(argBlock.end)
@@ -4768,46 +4795,55 @@ export function extractFileFieldPathIR (
                 continue
             }
             let headerEnd = kw.endOffset
+            let isRepeatingBlock = false
             const ws = skipWhitespaceAndContinuations(text, headerEnd, false)
             if (!ws.unterminatedContinuation && text[ws.offset] === '(') {
                 const afterAttr = skipBalancedDelimited(text, ws.offset)
                 if (afterAttr < 0 || afterAttr > blockEnd) {
                     continue
                 }
-                const attrText = text.slice(ws.offset + 1, afterAttr - 1).toLowerCase()
-                if (attrText.includes('output')) {
+                const attrs = tokenizeArgumentsAttributes(text.slice(ws.offset + 1, afterAttr - 1))
+                if (attrs.has('output')) {
                     continue
                 }
-                if (attrText.includes('repeating')) {
+                if (attrs.has('repeating')) {
                     hasRepeatingArgs = true
-                    continue
+                    isRepeatingBlock = true
                 }
                 headerEnd = afterAttr
             }
 
-            const firstNl = text.indexOf('\n', headerEnd)
-            if (firstNl < 0 || firstNl >= blockEnd) {
-                continue
-            }
             let bodyEnd = blockEnd
-            while (bodyEnd > firstNl && /\s/.test(text[bodyEnd - 1])) {
+            while (bodyEnd > headerEnd && /\s/.test(text[bodyEnd - 1])) {
                 bodyEnd -= 1
             }
-            if (bodyEnd - 3 >= firstNl && text.slice(bodyEnd - 3, bodyEnd) === 'end') {
+            if (
+                bodyEnd - 3 >= headerEnd &&
+                text.slice(bodyEnd - 3, bodyEnd) === 'end' &&
+                (bodyEnd - 4 < headerEnd || !/[A-Za-z0-9_]/.test(text[bodyEnd - 4]))
+            ) {
                 bodyEnd -= 3
             }
 
             // Scan individual logical statements inside the arguments block (joining `...` continuations,
-            // splitting on top-level `\n` or `;`, skipping `%` comments).
-            let cursor = firstNl + 1
+            // splitting on top-level `\n`, `;`, or `,`, skipping `%` line comments and `%{ ... %}` block comments).
+            let cursor = headerEnd
             while (cursor < bodyEnd) {
-                while (cursor < bodyEnd && (text[cursor] === ' ' || text[cursor] === '\t' || text[cursor] === '\r' || text[cursor] === '\n' || text[cursor] === ';')) {
+                while (
+                    cursor < bodyEnd &&
+                    (text[cursor] === ' ' || text[cursor] === '\t' || text[cursor] === '\r' || text[cursor] === '\n' || text[cursor] === ';' || text[cursor] === ',')
+                ) {
                     cursor += 1
                 }
                 if (cursor >= bodyEnd) {
                     break
                 }
                 if (text[cursor] === '%') {
+                    const afterBlock = trySkipMatlabBlockComment(text, cursor, bodyEnd)
+                    if (afterBlock >= 0) {
+                        cursor = afterBlock
+                        continue
+                    }
                     const nl = text.indexOf('\n', cursor)
                     cursor = nl < 0 ? bodyEnd : Math.min(bodyEnd, nl + 1)
                     continue
@@ -4820,6 +4856,12 @@ export function extractFileFieldPathIR (
                 while (stmtEnd < bodyEnd) {
                     const ch = text[stmtEnd]
                     if (inDouble) {
+                        if (ch === '\n') {
+                            inDouble = false
+                            if (depth === 0) break
+                            stmtEnd += 1
+                            continue
+                        }
                         if (ch === '"') {
                             if (stmtEnd + 1 < bodyEnd && text[stmtEnd + 1] === '"') {
                                 stmtEnd += 2
@@ -4831,6 +4873,12 @@ export function extractFileFieldPathIR (
                         continue
                     }
                     if (inSingle) {
+                        if (ch === '\n') {
+                            inSingle = false
+                            if (depth === 0) break
+                            stmtEnd += 1
+                            continue
+                        }
                         if (ch === '\'') {
                             if (stmtEnd + 1 < bodyEnd && text[stmtEnd + 1] === '\'') {
                                 stmtEnd += 2
@@ -4856,14 +4904,24 @@ export function extractFileFieldPathIR (
                         stmtEnd = nl < 0 ? bodyEnd : Math.min(bodyEnd, nl + 1)
                         continue
                     }
-                    if (ch === '%' && depth === 0) {
-                        break
+                    if (ch === '%') {
+                        const afterBlock = trySkipMatlabBlockComment(text, stmtEnd, bodyEnd)
+                        if (depth === 0) {
+                            break
+                        }
+                        if (afterBlock >= 0) {
+                            stmtEnd = afterBlock
+                            continue
+                        }
+                        const nl = text.indexOf('\n', stmtEnd)
+                        stmtEnd = nl < 0 ? bodyEnd : Math.min(bodyEnd, nl + 1)
+                        continue
                     }
                     if (ch === '(' || ch === '{' || ch === '[') {
                         depth += 1
                     } else if (ch === ')' || ch === '}' || ch === ']') {
                         depth = Math.max(0, depth - 1)
-                    } else if ((ch === '\n' || ch === ';') && depth === 0) {
+                    } else if ((ch === '\n' || ch === ';' || ch === ',') && depth === 0) {
                         break
                     }
                     stmtEnd += 1
@@ -4871,9 +4929,14 @@ export function extractFileFieldPathIR (
                 // Advance cursor past delimiter/comment to next statement
                 let nextCursor = stmtEnd
                 if (nextCursor < bodyEnd && text[nextCursor] === '%') {
-                    const nl = text.indexOf('\n', nextCursor)
-                    nextCursor = nl < 0 ? bodyEnd : Math.min(bodyEnd, nl + 1)
-                } else if (nextCursor < bodyEnd && (text[nextCursor] === '\n' || text[nextCursor] === ';')) {
+                    const afterBlock = trySkipMatlabBlockComment(text, nextCursor, bodyEnd)
+                    if (afterBlock >= 0) {
+                        nextCursor = afterBlock
+                    } else {
+                        const nl = text.indexOf('\n', nextCursor)
+                        nextCursor = nl < 0 ? bodyEnd : Math.min(bodyEnd, nl + 1)
+                    }
+                } else if (nextCursor < bodyEnd && (text[nextCursor] === '\n' || text[nextCursor] === ';' || text[nextCursor] === ',')) {
                     nextCursor += 1
                 }
                 cursor = nextCursor
@@ -4890,8 +4953,14 @@ export function extractFileFieldPathIR (
                 if (paramIndex < 0) {
                     continue
                 }
+                if (isRepeatingBlock) {
+                    firstRepeatingParamIndex = firstRepeatingParamIndex == null
+                        ? paramIndex
+                        : Math.min(firstRepeatingParamIndex, paramIndex)
+                    continue
+                }
 
-                // Locate top-level default `=` inside this statement (if any)
+                // Locate top-level default `=` inside this statement (skipping comments, block comments, and `...` continuations)
                 let eqOffset = -1
                 {
                     let d = 0
@@ -4900,6 +4969,10 @@ export function extractFileFieldPathIR (
                     for (let k = firstId.endOffset; k < trimmed.endOffset; k++) {
                         const c = text[k]
                         if (inD) {
+                            if (c === '\n') {
+                                inD = false
+                                continue
+                            }
                             if (c === '"') {
                                 if (k + 1 < trimmed.endOffset && text[k + 1] === '"') {
                                     k += 1
@@ -4910,6 +4983,10 @@ export function extractFileFieldPathIR (
                             continue
                         }
                         if (inS) {
+                            if (c === '\n') {
+                                inS = false
+                                continue
+                            }
                             if (c === '\'') {
                                 if (k + 1 < trimmed.endOffset && text[k + 1] === '\'') {
                                     k += 1
@@ -4925,6 +5002,21 @@ export function extractFileFieldPathIR (
                         }
                         if (c === '\'' && !isTransposeQuote(text, k)) {
                             inS = true
+                            continue
+                        }
+                        if (text.startsWith('...', k)) {
+                            const nl = text.indexOf('\n', k + 3)
+                            k = nl < 0 || nl >= trimmed.endOffset ? trimmed.endOffset : nl
+                            continue
+                        }
+                        if (c === '%') {
+                            const afterBlock = trySkipMatlabBlockComment(text, k, trimmed.endOffset)
+                            if (afterBlock >= 0) {
+                                k = afterBlock - 1
+                                continue
+                            }
+                            const nl = text.indexOf('\n', k)
+                            k = nl < 0 || nl >= trimmed.endOffset ? trimmed.endOffset : nl
                             continue
                         }
                         if (c === '(' || c === '{' || c === '[') {
@@ -4992,7 +5084,7 @@ export function extractFileFieldPathIR (
         }
 
         const nameValueParams = Array.from(nvByParamIdx.values()).sort((a, b) => a.paramIndex - b.paramIndex)
-        return { hasRepeatingArgs, nameValueParams, positionalParamDefaults }
+        return { hasRepeatingArgs, firstRepeatingParamIndex, nameValueParams, positionalParamDefaults }
     }
 
     // Parse statements for every scope
@@ -5010,6 +5102,7 @@ export function extractFileFieldPathIR (
         nonStructDeclRanges: Range[]
         hasSerialLoop: boolean
         hasRepeatingArgs: boolean
+        firstRepeatingParamIndex: number | null
         nameValueParams: readonly NameValueStructParamIR[]
         positionalParamDefaults: readonly PositionalParamDefaultIR[]
     }>()
@@ -5145,7 +5238,7 @@ export function extractFileFieldPathIR (
         }
         const argsBlockIR = entry.scope instanceof MatlabFunctionScopeInfo
             ? extractArgumentsBlockFieldIR(sourceIndex, entry.scope, entry.inputParams, parseCtx)
-            : { hasRepeatingArgs: false, nameValueParams: [], positionalParamDefaults: [] }
+            : { hasRepeatingArgs: false, firstRepeatingParamIndex: null, nameValueParams: [], positionalParamDefaults: [] }
         const blockRes = parseStatementBlock(rawStmts, 0, new Set(), parseCtx, persistentVars)
         const writtenStmtVars = new Set<string>()
         collectWrittenVarsInStmts(blockRes.stmts, writtenStmtVars)
@@ -5184,6 +5277,7 @@ export function extractFileFieldPathIR (
             nonStructDeclRanges,
             hasSerialLoop: parseCtx.hasSerialLoop,
             hasRepeatingArgs: argsBlockIR.hasRepeatingArgs,
+            firstRepeatingParamIndex: argsBlockIR.firstRepeatingParamIndex,
             nameValueParams: argsBlockIR.nameValueParams,
             positionalParamDefaults: argsBlockIR.positionalParamDefaults
         })
@@ -5231,6 +5325,7 @@ export function extractFileFieldPathIR (
             hasVarargin: p.entry.hasVarargin,
             hasVarargout: p.entry.hasVarargout,
             hasRepeatingArgs: p.hasRepeatingArgs,
+            firstRepeatingParamIndex: p.firstRepeatingParamIndex,
             nameValueParams: p.nameValueParams,
             positionalParamDefaults: p.positionalParamDefaults,
             persistentVars: p.persistentVars,

@@ -69,6 +69,8 @@ import {
     getBlockCommentMarkerOnLine,
     getDirectPresumedClassInstanceName,
     getScopeUri,
+    hasSingleExplicitParameter,
+    isExplicitFirstParameter,
     parsePersistentDeclarations,
     recoverClassRefMember,
     recoverDottedChainAt,
@@ -100,6 +102,7 @@ import {
     collectFolderSymbolInventory,
     FileDynamicDispatchAnalysis,
     isTypeProvablyIncompatibleWithClass,
+    isWorkspaceClassKeyProvablyIncompatible,
     parseArgumentsBlockTypes,
     parseTypedProperties,
     privateDirectoryVisits,
@@ -809,19 +812,16 @@ function isGuaranteedClassInstanceReceiver (
     if (scope.functionInfo.isConstructor) {
         return true
     }
-    if (varName === 'varargin') {
+    if (varName === 'varargin' || sourceIndex == null) {
         return false
     }
-    if (scope.inputArgs.size === 1) {
+    if (hasSingleExplicitParameter(sourceIndex, scope, varName)) {
         return true
     }
-    // Parameterized `methods (Test)` methods on a TestCase subclass always receive
-    // the TestCase instance as parameter 1; ordinary multi-arg methods can dispatch on arg 2+.
-    if (sourceIndex != null && classdefInfo != null) {
-        const attrs = classifyMethodAttributes(sourceIndex, classdefInfo, scope.declarationNameId.range.start)
-        if (attrs?.isTest === true) {
-            return true
-        }
+    // Parameterized `methods (Test)` methods on a concrete `matlab.unittest.TestCase` subclass
+    // always receive the TestCase instance as explicit parameter 1 (rejecting leading `~`).
+    if (classdefInfo != null && isExplicitFirstParameter(sourceIndex, scope, varName) && testClass(sourceIndex, scope) === classdefInfo) {
+        return true
     }
     return false
 }
@@ -4604,7 +4604,12 @@ async function collectCandidatesForFile (
                                     if (resolvedRecv.kind === 'primitive_type') {
                                         skipIncompatible = true
                                     } else if (resolvedRecv.kind === 'workspace_class') {
-                                        skipIncompatible = isDeclaredTypeIncompatible(resolvedRecv.qualifiedName)
+                                        skipIncompatible = isWorkspaceClassKeyProvablyIncompatible(
+                                            resolvedRecv.canonicalKey,
+                                            target.canonicalClassDefKey,
+                                            staticInheritance?.hierarchy ?? null,
+                                            staticInheritance?.inheritingSubclassKeys ?? new Set()
+                                        )
                                     }
                                 }
                             } else if (k === 2 && presumedSelfVar != null && rootVarName === presumedSelfVar) {
@@ -5613,8 +5618,12 @@ async function verifyAndScanEntries (
     }
     const folderInventoryCache = new Map()
 
-    for (const prep of preparedByKey.values()) {
-        const fileUri = prep.uri
+    const buildPrepScopeHelpers = (prep: PreparedFile): {
+        readonly scopeCtxByKey: Map<string, ScopedVisitContext> | undefined
+        readonly scopeKeyByFnScope: Map<MatlabFunctionScopeInfo, string> | undefined
+        readonly propagateUnresolvedTaintToParents: (scopeKey: string) => void
+        readonly propagateInjectedVarsToParents: (scopeKey: string, injectedVars: ReadonlySet<string>) => void
+    } => {
         const needsScopeLookup = prep.dynamic.evalCalls.length > 0 || prep.dynamic.runCalls.length > 0
         const scopeCtxByKey = needsScopeLookup
             ? new Map<string, ScopedVisitContext>(prep.ownedScopes.map(c => [c.scopeKey, c]))
@@ -5674,22 +5683,230 @@ async function verifyAndScanEntries (
                 }
             }
         }
+        return { scopeCtxByKey, scopeKeyByFnScope, propagateUnresolvedTaintToParents, propagateInjectedVarsToParents }
+    }
+
+    // Pass 1 (Section 5b): run(...) resolution + bidirectional variable injection across ALL files
+    // BEFORE Section 5a (`evalCalls`) so `scriptInjectedVarsAfterRunByScope` and
+    // `callerInjectedVarsByScriptKey` are fully populated before inspecting any `evalc` site.
+    for (const prep of preparedByKey.values()) {
+        if (prep.dynamic.runCalls.length === 0) {
+            continue
+        }
+        const fileUri = prep.uri
+        const { scopeCtxByKey, propagateUnresolvedTaintToParents, propagateInjectedVarsToParents } = buildPrepScopeHelpers(prep)
+
+        const sortedRuns = [...prep.dynamic.runCalls].sort((a, b) =>
+            a.range.start.line !== b.range.start.line
+                ? a.range.start.line - b.range.start.line
+                : a.range.start.character - b.range.start.character
+        )
+        for (const runCall of sortedRuns) {
+            const scopeId = `${prep.key}|${runCall.scopeKey}`
+            const runInsideLoop = isPositionInsideLoop(prep.sourceIndex, runCall.scope, runCall.range.start)
+            const effectiveAfterPos = runInsideLoop ? Position.create(0, 0) : runCall.range.end
+
+            // Check whether an earlier run(...) in this same scope could have mutated a variable used by this runCall
+            const priorRuns = earlierRunStateByScope.get(scopeId) ?? []
+            let taintedByEarlierRun = false
+            for (const pr of priorRuns) {
+                if (isPositionAfter(runCall.range.start, pr.afterPos)) {
+                    if (pr.injectedVars === 'all') {
+                        taintedByEarlierRun = true
+                        break
+                    }
+                    for (const rv of runCall.referencedVars) {
+                        if (pr.injectedVars.has(rv)) {
+                            taintedByEarlierRun = true
+                            break
+                        }
+                    }
+                }
+            }
+            if (taintedByEarlierRun) {
+                addEarlierRunState(scopeId, effectiveAfterPos, 'all')
+                addUnresolvedRunOrEvalAfter(scopeId, effectiveAfterPos)
+                propagateUnresolvedTaintToParents(runCall.scopeKey)
+                unresolvedCandidates.push({
+                    causeCode: 'script_argument_uncertain',
+                    uri: fileUri,
+                    range: runCall.range,
+                    expression: runCall.expression,
+                    reason: `${runCall.expression} depends on a local variable that may have been mutated by an earlier run(...) call.`
+                })
+                continue
+            }
+
+            const startup = prep.sourceIndex != null && binding != null &&
+                (deps.requestType === RequestType.References || deps.requestType === RequestType.RenameSymbol) &&
+                prep.dynamic.evalCalls.length === 0 && prep.dynamic.cdCalls.length === 0
+                ? boundStartup(prep.sourceIndex, fileUri, runCall, process.env.MATLAB_LSP_BATCH_INPUTS, prep.shadowedPathBuiltins)
+                : null
+            if (startup?.independent === true && !entryKeySet.has(canonicalFileKey(startup.file)) && binding != null &&
+                await independentStartup(startup.file, target.kind === 'test_method' ? [binding.name, target.name] : binding.name)) continue
+            const resolved = await resolveRunTargetScriptKey(
+                startup == null ? runCall : { ...runCall, resolvedPath: startup.file, isAbsolutePath: true, unresolvedReason: undefined },
+                fileUri,
+                entryKeySet,
+                deps,
+                matlabCwd,
+                prep.dynamic.scopesWithCd.has(runCall.scopeKey)
+            )
+            if (resolved.status === 'unresolved') {
+                addEarlierRunState(scopeId, effectiveAfterPos, 'all')
+                addUnresolvedRunOrEvalAfter(scopeId, effectiveAfterPos)
+                propagateUnresolvedTaintToParents(runCall.scopeKey)
+                unresolvedCandidates.push({
+                    causeCode: 'script_target_unresolved',
+                    uri: fileUri,
+                    range: runCall.range,
+                    expression: runCall.expression,
+                    reason: resolved.reason
+                })
+                continue
+            }
+
+            // Emit reference to script file if the target itself IS that file
+            const targetDefKey = isStaticMethodTarget(target)
+                ? target.canonicalClassDefKey
+                : target.canonicalDefKey
+            if (target.kind !== 'test_method' && resolved.scriptKey === targetDefKey) {
+                occurrences.record({
+                    location: Location.create(fileUri, runCall.argRange),
+                    role: 'run_script',
+                    expression: runCall.expression
+                })
+            }
+
+            const scriptInfoRes = await collectTransitiveScriptInfo(resolved.scriptKey, new Set())
+            if (!scriptInfoRes.ok) {
+                addEarlierRunState(scopeId, effectiveAfterPos, 'all')
+                addUnresolvedRunOrEvalAfter(scopeId, effectiveAfterPos)
+                propagateUnresolvedTaintToParents(runCall.scopeKey)
+                unresolvedCandidates.push({
+                    causeCode: 'script_effects_unverified',
+                    uri: fileUri,
+                    range: runCall.range,
+                    expression: runCall.expression,
+                    reason: scriptInfoRes.reason
+                })
+                continue
+            }
+
+            const scriptVars = scriptInfoRes.vars
+            addEarlierRunState(scopeId, effectiveAfterPos, scriptVars)
+            propagateInjectedVarsToParents(runCall.scopeKey, scriptVars)
+
+            // Record script -> caller injected variables (suppressing false-positive attribution after runCall
+            // AND invalidating typed-receiver facts for injected variables)
+            const callerCtx = scopeCtxByKey?.get(runCall.scopeKey)
+            const callerImports = callerCtx?.importTable.getScopeImports() ?? EMPTY_SCOPE_IMPORT_TABLE.getScopeImports()
+            const callerTargetLeadingNames = getTargetLeadingNames(callerImports)
+
+            let scopeInjections = scriptInjectedVarsAfterRunByScope.get(scopeId)
+            if (scopeInjections == null) {
+                scopeInjections = []
+                scriptInjectedVarsAfterRunByScope.set(scopeId, scopeInjections)
+            }
+            for (const vName of scriptVars) {
+                scopeInjections.push({ varName: vName, afterPos: effectiveAfterPos })
+                if (callerTargetLeadingNames.has(vName)) {
+                    unresolvedCandidates.push({
+                        causeCode: 'script_variable_conflict',
+                        uri: fileUri,
+                        range: runCall.range,
+                        expression: runCall.expression,
+                        reason: `Resolved ${runCall.expression} injects variable "${vName}" which collides with target "${targetDisplayName}".`
+                    })
+                }
+            }
+
+            // Record caller -> script injected variables using ONLY bindings available at the run point,
+            // and downgrade ONLY when the executed script actually references that colliding leading identifier
+            // (or has ambiguous imports).
+            const callerVarsAtRun = collectCallerVariablesAtRunPoint(
+                runCall.scope,
+                runCall.range.start,
+                prep.sourceIndex,
+                callerCtx?.parentFunctionScopes ?? [],
+                runInsideLoop
+            )
+            for (const executedScript of scriptInfoRes.scripts) {
+                let scriptCallerSet = callerInjectedVarsByScriptKey.get(executedScript.key)
+                if (scriptCallerSet == null) {
+                    scriptCallerSet = new Set<string>()
+                    callerInjectedVarsByScriptKey.set(executedScript.key, scriptCallerSet)
+                }
+                const scriptImports = executedScript.importTable.getScopeImports()
+                const scriptTargetLeadingNames = getTargetLeadingNames(scriptImports)
+                for (const cVar of callerVarsAtRun) {
+                    scriptCallerSet.add(cVar)
+                    if (
+                        scriptTargetLeadingNames.has(cVar) &&
+                        (scriptImports.isAmbiguous || executedScript.referencedLeadingNames.has(cVar))
+                    ) {
+                        unresolvedCandidates.push({
+                            causeCode: 'caller_variable_conflict',
+                            uri: fileUri,
+                            range: runCall.range,
+                            expression: runCall.expression,
+                            reason: `Caller of ${runCall.expression} defines local variable "${cVar}" which collides with target "${targetDisplayName}" inside "${executedScript.uri}".`
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2 (Sections 5a, 5a2, 5c): evalCalls, cdCalls, and pathMutations across all files
+    for (const prep of preparedByKey.values()) {
+        const fileUri = prep.uri
+        const { scopeCtxByKey, scopeKeyByFnScope, propagateUnresolvedTaintToParents } = buildPrepScopeHelpers(prep)
 
         // 5a. Preserve variable taint even for calls proven disjoint from this function.
-        for (const evalCall of prep.dynamic.evalCalls) {
+        const sortedEvals = [...prep.dynamic.evalCalls].sort((a, b) =>
+            a.range.start.line !== b.range.start.line
+                ? a.range.start.line - b.range.start.line
+                : a.range.start.character - b.range.start.character
+        )
+        for (const evalCall of sortedEvals) {
             const evalScopeId = `${prep.key}|${evalCall.scopeKey}`
             const evalInsideLoop = isPositionInsideLoop(prep.sourceIndex, evalCall.scope, evalCall.range.start)
             addUnresolvedRunOrEvalAfter(evalScopeId, evalInsideLoop ? Position.create(0, 0) : evalCall.range.end)
             propagateUnresolvedTaintToParents(evalCall.scopeKey)
             if (binding != null && evalCall.kind === 'evalc' && evalCall.isDirect) {
-                const scopeHasRun = prep.dynamic.runCalls.some(rc => rc.scopeKey === evalCall.scopeKey)
-                const handler = prep.sourceIndex == null || scopeHasRun ? null : capturedErrorHandler(prep.sourceIndex, evalCall)
-                const directCallee = handler == null && !scopeHasRun
+                const evalScopeCtx = scopeCtxByKey?.get(evalCall.scopeKey)
+                const enclosingParentKeys = new Set<string>(
+                    (evalScopeCtx?.parentFunctionScopes ?? [])
+                        .map(ps => scopeKeyByFnScope?.get(ps))
+                        .filter((k): k is string => k != null)
+                )
+                const isRelatedScope = (otherScopeKey: string): boolean => {
+                    if (otherScopeKey === evalCall.scopeKey || enclosingParentKeys.has(otherScopeKey)) {
+                        return true
+                    }
+                    const otherCtx = scopeCtxByKey?.get(otherScopeKey)
+                    return evalCall.scope instanceof MatlabFunctionScopeInfo &&
+                        otherCtx?.parentFunctionScopes.includes(evalCall.scope) === true
+                }
+                const scopeHasRun = prep.dynamic.runCalls.some(rc => isRelatedScope(rc.scopeKey))
+                const hasPriorOrLoopEval = sortedEvals.some(other =>
+                    other !== evalCall &&
+                    isRelatedScope(other.scopeKey) &&
+                    (
+                        other.scopeKey !== evalCall.scopeKey ||
+                        isPositionAfter(evalCall.range.start, other.range.start) ||
+                        isPositionInsideLoop(prep.sourceIndex, other.scope, other.range.start)
+                    )
+                )
+                const handler = prep.sourceIndex == null || scopeHasRun || hasPriorOrLoopEval
+                    ? null
+                    : capturedErrorHandler(prep.sourceIndex, evalCall)
+                const directCallee = handler == null && !scopeHasRun && !hasPriorOrLoopEval
                     ? (target.kind === 'test_method' && new RegExp('\\b' + target.name + '\\b', 'i').test(evalCall.expression)
                             ? null
                             : capturedDirectCall(evalCall.expression, binding.name))
                     : null
-                const evalScopeCtx = scopeCtxByKey?.get(evalCall.scopeKey)
                 const enclosingScopes: Array<MatlabFunctionScopeInfo | MatlabGlobalScopeInfo> = [
                     ...(evalScopeCtx?.parentFunctionScopes ?? []),
                     evalCall.scope
@@ -5698,7 +5915,14 @@ async function verifyAndScanEntries (
                 const injectedBeforeEval = directLead != null && (
                     scriptInjectedVarsAfterRunByScope.get(evalScopeId)?.some(
                         item => item.varName === directLead && isPositionAfter(evalCall.range.start, item.afterPos)
-                    ) === true
+                    ) === true ||
+                    Array.from(enclosingParentKeys).some(parentKey =>
+                        scriptInjectedVarsAfterRunByScope.get(`${prep.key}|${parentKey}`)?.some(
+                            item => item.varName === directLead
+                        ) === true
+                    ) ||
+                    (evalCall.scope instanceof MatlabGlobalScopeInfo &&
+                        callerInjectedVarsByScriptKey.get(prep.key)?.has(directLead) === true)
                 )
                 const directShadowed = directCallee != null && directLead != null && (
                     injectedBeforeEval ||
@@ -5861,168 +6085,6 @@ async function verifyAndScanEntries (
             })
         }
 
-        // 5b. run(...) resolution + bidirectional variable injection
-        const sortedRuns = [...prep.dynamic.runCalls].sort((a, b) =>
-            a.range.start.line !== b.range.start.line
-                ? a.range.start.line - b.range.start.line
-                : a.range.start.character - b.range.start.character
-        )
-        for (const runCall of sortedRuns) {
-            const scopeId = `${prep.key}|${runCall.scopeKey}`
-            const runInsideLoop = isPositionInsideLoop(prep.sourceIndex, runCall.scope, runCall.range.start)
-            const effectiveAfterPos = runInsideLoop ? Position.create(0, 0) : runCall.range.end
-
-            // Check whether an earlier run(...) in this same scope could have mutated a variable used by this runCall
-            const priorRuns = earlierRunStateByScope.get(scopeId) ?? []
-            let taintedByEarlierRun = false
-            for (const pr of priorRuns) {
-                if (isPositionAfter(runCall.range.start, pr.afterPos)) {
-                    if (pr.injectedVars === 'all') {
-                        taintedByEarlierRun = true
-                        break
-                    }
-                    for (const rv of runCall.referencedVars) {
-                        if (pr.injectedVars.has(rv)) {
-                            taintedByEarlierRun = true
-                            break
-                        }
-                    }
-                }
-            }
-            if (taintedByEarlierRun) {
-                addEarlierRunState(scopeId, effectiveAfterPos, 'all')
-                addUnresolvedRunOrEvalAfter(scopeId, effectiveAfterPos)
-                propagateUnresolvedTaintToParents(runCall.scopeKey)
-                unresolvedCandidates.push({
-                    causeCode: 'script_argument_uncertain',
-                    uri: fileUri,
-                    range: runCall.range,
-                    expression: runCall.expression,
-                    reason: `${runCall.expression} depends on a local variable that may have been mutated by an earlier run(...) call.`
-                })
-                continue
-            }
-
-            const startup = prep.sourceIndex != null && binding != null &&
-                (deps.requestType === RequestType.References || deps.requestType === RequestType.RenameSymbol) &&
-                prep.dynamic.evalCalls.length === 0 && prep.dynamic.cdCalls.length === 0
-                ? boundStartup(prep.sourceIndex, fileUri, runCall, process.env.MATLAB_LSP_BATCH_INPUTS, prep.shadowedPathBuiltins)
-                : null
-            if (startup?.independent === true && !entryKeySet.has(canonicalFileKey(startup.file)) && binding != null &&
-                await independentStartup(startup.file, target.kind === 'test_method' ? [binding.name, target.name] : binding.name)) continue
-            const resolved = await resolveRunTargetScriptKey(
-                startup == null ? runCall : { ...runCall, resolvedPath: startup.file, isAbsolutePath: true, unresolvedReason: undefined },
-                fileUri,
-                entryKeySet,
-                deps,
-                matlabCwd,
-                prep.dynamic.scopesWithCd.has(runCall.scopeKey)
-            )
-            if (resolved.status === 'unresolved') {
-                addEarlierRunState(scopeId, effectiveAfterPos, 'all')
-                addUnresolvedRunOrEvalAfter(scopeId, effectiveAfterPos)
-                propagateUnresolvedTaintToParents(runCall.scopeKey)
-                unresolvedCandidates.push({
-                    causeCode: 'script_target_unresolved',
-                    uri: fileUri,
-                    range: runCall.range,
-                    expression: runCall.expression,
-                    reason: resolved.reason
-                })
-                continue
-            }
-
-            // Emit reference to script file if the target itself IS that file
-            const targetDefKey = isStaticMethodTarget(target)
-                ? target.canonicalClassDefKey
-                : target.canonicalDefKey
-            if (target.kind !== 'test_method' && resolved.scriptKey === targetDefKey) {
-                occurrences.record({
-                    location: Location.create(fileUri, runCall.argRange),
-                    role: 'run_script',
-                    expression: runCall.expression
-                })
-            }
-
-            const scriptInfoRes = await collectTransitiveScriptInfo(resolved.scriptKey, new Set())
-            if (!scriptInfoRes.ok) {
-                addEarlierRunState(scopeId, effectiveAfterPos, 'all')
-                addUnresolvedRunOrEvalAfter(scopeId, effectiveAfterPos)
-                propagateUnresolvedTaintToParents(runCall.scopeKey)
-                unresolvedCandidates.push({
-                    causeCode: 'script_effects_unverified',
-                    uri: fileUri,
-                    range: runCall.range,
-                    expression: runCall.expression,
-                    reason: scriptInfoRes.reason
-                })
-                continue
-            }
-
-            const scriptVars = scriptInfoRes.vars
-            addEarlierRunState(scopeId, effectiveAfterPos, scriptVars)
-            propagateInjectedVarsToParents(runCall.scopeKey, scriptVars)
-
-            // Record script -> caller injected variables (suppressing false-positive attribution after runCall
-            // AND invalidating typed-receiver facts for injected variables)
-            const callerCtx = scopeCtxByKey?.get(runCall.scopeKey)
-            const callerImports = callerCtx?.importTable.getScopeImports() ?? EMPTY_SCOPE_IMPORT_TABLE.getScopeImports()
-            const callerTargetLeadingNames = getTargetLeadingNames(callerImports)
-
-            let scopeInjections = scriptInjectedVarsAfterRunByScope.get(scopeId)
-            if (scopeInjections == null) {
-                scopeInjections = []
-                scriptInjectedVarsAfterRunByScope.set(scopeId, scopeInjections)
-            }
-            for (const vName of scriptVars) {
-                scopeInjections.push({ varName: vName, afterPos: effectiveAfterPos })
-                if (callerTargetLeadingNames.has(vName)) {
-                    unresolvedCandidates.push({
-                        causeCode: 'script_variable_conflict',
-                        uri: fileUri,
-                        range: runCall.range,
-                        expression: runCall.expression,
-                        reason: `Resolved ${runCall.expression} injects variable "${vName}" which collides with target "${targetDisplayName}".`
-                    })
-                }
-            }
-
-            // Record caller -> script injected variables using ONLY bindings available at the run point,
-            // and downgrade ONLY when the executed script actually references that colliding leading identifier
-            // (or has ambiguous imports).
-            const callerVarsAtRun = collectCallerVariablesAtRunPoint(
-                runCall.scope,
-                runCall.range.start,
-                prep.sourceIndex,
-                callerCtx?.parentFunctionScopes ?? [],
-                runInsideLoop
-            )
-            for (const executedScript of scriptInfoRes.scripts) {
-                let scriptCallerSet = callerInjectedVarsByScriptKey.get(executedScript.key)
-                if (scriptCallerSet == null) {
-                    scriptCallerSet = new Set<string>()
-                    callerInjectedVarsByScriptKey.set(executedScript.key, scriptCallerSet)
-                }
-                const scriptImports = executedScript.importTable.getScopeImports()
-                const scriptTargetLeadingNames = getTargetLeadingNames(scriptImports)
-                for (const cVar of callerVarsAtRun) {
-                    scriptCallerSet.add(cVar)
-                    if (
-                        scriptTargetLeadingNames.has(cVar) &&
-                        (scriptImports.isAmbiguous || executedScript.referencedLeadingNames.has(cVar))
-                    ) {
-                        unresolvedCandidates.push({
-                            causeCode: 'caller_variable_conflict',
-                            uri: fileUri,
-                            range: runCall.range,
-                            expression: runCall.expression,
-                            reason: `Caller of ${runCall.expression} defines local variable "${cVar}" which collides with target "${targetDisplayName}" inside "${executedScript.uri}".`
-                        })
-                    }
-                }
-            }
-        }
-
         // 5c. Path mutations (`rmpath`, mutating `path(...)`, `addpath`)
         // Check the temporary directory against the queried package, including
         // shadows of the builtins used to save and restore the search path.
@@ -6164,7 +6226,9 @@ async function verifyAndScanEntries (
         documentManager: deps.documentManager,
         externalMetadataProvider: deps.externalMetadataProvider,
         pathEpoch: deps.pathSynchronizer.getPathEpoch(),
-        isUriInWorkspace: (targetUri: string): boolean => preparedByKey.has(canonicalFileKey(targetUri))
+        isUriInWorkspace: (targetUri: string): boolean => preparedByKey.has(canonicalFileKey(targetUri)),
+        inheritNestedImports,
+        requireSingleParamForSelfReceiver: true
     }
     for (const prep of preparedByKey.values()) {
         deps.trackedView?.getEntry(prep.uri)

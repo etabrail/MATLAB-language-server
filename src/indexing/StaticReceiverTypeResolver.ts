@@ -29,6 +29,8 @@ import {
     functionScopeHasShadowingDeclaration,
     getDirectPresumedClassInstanceName,
     getScopeUri,
+    hasSingleExplicitParameter,
+    isExplicitFirstParameter,
     parsePersistentDeclarations,
     readDottedIdentifierAt,
     ScopedVisitContext,
@@ -103,7 +105,7 @@ export type ResolvedClassHandle =
         readonly kind: 'not_found'
     }
 
-export const SCOPE_TAINT_BUILTINS = new Set([...DYNAMIC_EXECUTION_BUILTINS, 'run'])
+export const SCOPE_TAINT_BUILTINS = new Set([...DYNAMIC_EXECUTION_BUILTINS, 'run', 'load'])
 
 export const BUILTIN_PRIMITIVE_TYPES = new Set([
     'double', 'single', 'logical', 'char', 'string', 'cell', 'struct',
@@ -257,34 +259,119 @@ export function getOwnOrInheritedVariableScope (
 }
 
 /**
+ * Returns true iff the argument list inside `text[openParenOffset .. closeAfterOffset - 1]`
+ * contains zero arguments or strictly non-object primitive literals (numeric, char, string, `[]`),
+ * guaranteeing MATLAB cannot dispatch a bare call via an object method on an argument.
+ */
+function isProvablyNonObjectLiteralArgList (text: string, openParenOffset: number, closeAfterOffset: number): boolean {
+    const inner = text.slice(openParenOffset + 1, closeAfterOffset - 1).trim()
+    if (inner.length === 0) {
+        return true
+    }
+    // Split top-level comma-separated args and verify each is a plain numeric/string/char/empty literal
+    const args: string[] = []
+    let cur = ''
+    let depth = 0
+    let inSingle = false
+    let inDouble = false
+    for (let i = 0; i < inner.length; i++) {
+        const ch = inner[i]
+        if (inDouble) {
+            cur += ch
+            if (ch === '"') {
+                if (i + 1 < inner.length && inner[i + 1] === '"') {
+                    cur += '"'
+                    i += 1
+                    continue
+                }
+                inDouble = false
+            }
+            continue
+        }
+        if (inSingle) {
+            cur += ch
+            if (ch === '\'') {
+                if (i + 1 < inner.length && inner[i + 1] === '\'') {
+                    cur += '\''
+                    i += 1
+                    continue
+                }
+                inSingle = false
+            }
+            continue
+        }
+        if (ch === '"') {
+            inDouble = true
+            cur += ch
+        } else if (ch === '\'') {
+            inSingle = true
+            cur += ch
+        } else if (ch === '(' || ch === '[' || ch === '{') {
+            depth += 1
+            cur += ch
+        } else if (ch === ')' || ch === ']' || ch === '}') {
+            depth -= 1
+            cur += ch
+        } else if (ch === ',' && depth === 0) {
+            args.push(cur.trim())
+            cur = ''
+        } else {
+            cur += ch
+        }
+    }
+    if (inSingle || inDouble || depth !== 0) {
+        return false
+    }
+    args.push(cur.trim())
+    const numRe = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eEdD][+-]?\d+)?[iIjJ]?$/
+    return args.every(arg => {
+        if (arg.length === 0) return false
+        if (arg === '[]') return true
+        if (numRe.test(arg)) return true
+        if (arg.length >= 2 && arg.startsWith('"') && arg.endsWith('"') && !arg.slice(1, -1).replace(/""/g, '').includes('"')) return true
+        if (arg.length >= 2 && arg.startsWith('\'') && arg.endsWith('\'') && !arg.slice(1, -1).replace(/''/g, '').includes('\'')) return true
+        return false
+    })
+}
+
+/**
  * Extracts a single unambiguous local constructor RHS class expression if `varName`
  * is assigned exactly once as a root variable (`varName = ClassName(...)` or `varName = ClassName;`)
- * in `scope`, with no nested mutations, no parameter/global/persistent binding, and no `eval`/`run` taint.
+ * in a function `scope`, with no nested mutations, no parameter/global/persistent binding,
+ * no enclosing shadowing, and no `eval`/`run`/`load` taint.
  */
 export function extractSingleAssignmentConstructorExpr (
     varName: string,
     scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
-    sourceIndex: SourceIndex | null
-): { expr: string, sitePosition: Position } | null {
+    sourceIndex: SourceIndex | null,
+    parentFunctionScopes: readonly MatlabFunctionScopeInfo[] = []
+): { expr: string, sitePosition: Position, isNonObjectCallArgs: boolean } | null {
     if (sourceIndex == null) {
+        return null
+    }
+    // Scripts have no static dominance guarantee against pre-existing caller workspace bindings
+    if (!(scope instanceof MatlabFunctionScopeInfo)) {
         return null
     }
     if (hasScopeDynamicTaint(scope)) {
         return null
     }
+    for (const parent of parentFunctionScopes) {
+        if (hasScopeDynamicTaint(parent)) {
+            return null
+        }
+    }
     if (scope.globals.has(varName)) {
         return null
     }
-    if (scope instanceof MatlabFunctionScopeInfo) {
-        if (scope.inputArgs.has(varName)) {
-            return null
-        }
-        if (parsePersistentDeclarations(sourceIndex, scope).has(varName)) {
-            return null
-        }
-        if (hasNestedMutationOfVar(scope, varName)) {
-            return null
-        }
+    if (scope.inputArgs.has(varName)) {
+        return null
+    }
+    if (parsePersistentDeclarations(sourceIndex, scope).has(varName)) {
+        return null
+    }
+    if (hasNestedMutationOfVar(scope, varName)) {
+        return null
     }
 
     const varInfo = scope.variables.get(varName)
@@ -326,6 +413,7 @@ export function extractSingleAssignmentConstructorExpr (
     }
 
     let afterRhs = rhsDotted.endOffset
+    let isNonObjectCallArgs = true
     const wsAfterName = skipHorizontalWhitespaceAndContinuations(text, afterRhs)
     if (wsAfterName.unterminatedContinuation) {
         return null
@@ -335,6 +423,7 @@ export function extractSingleAssignmentConstructorExpr (
         if (afterParen < 0) {
             return null
         }
+        isNonObjectCallArgs = isProvablyNonObjectLiteralArgList(text, wsAfterName.offset, afterParen)
         afterRhs = afterParen
     } else {
         afterRhs = wsAfterName.offset
@@ -356,17 +445,23 @@ export function extractSingleAssignmentConstructorExpr (
     }
 
     const rhsFirst = rhsDotted.components[0].name
-    if (
-        scope.variables.has(rhsFirst) ||
-        scope.globals.has(rhsFirst) ||
-        (scope instanceof MatlabFunctionScopeInfo && (scope.inputArgs.has(rhsFirst) || scope.outputArgs.has(rhsFirst)))
-    ) {
-        return null
+    const allEnclosingScopes: readonly MatlabFunctionScopeInfo[] = [scope, ...parentFunctionScopes]
+    for (const sc of allEnclosingScopes) {
+        if (
+            sc.variables.has(rhsFirst) ||
+            sc.globals.has(rhsFirst) ||
+            sc.inputArgs.has(rhsFirst) ||
+            sc.outputArgs.has(rhsFirst) ||
+            parsePersistentDeclarations(sourceIndex, sc).has(rhsFirst)
+        ) {
+            return null
+        }
     }
 
     return {
         expr: rhsDotted.qualifiedName,
-        sitePosition: singleDef.range.start
+        sitePosition: singleDef.range.start,
+        isNonObjectCallArgs
     }
 }
 
@@ -396,6 +491,15 @@ export interface ClassNameResolutionDeps {
     readonly externalMetadataProvider?: ExternalClassMetadataProvider
     readonly pathEpoch: number
     readonly isUriInWorkspace: (uri: string) => boolean
+    readonly inheritNestedImports?: boolean
+    /**
+     * When `true` (required for closed-world elimination in `CrossFileReferenceEngine` and
+     * `FieldPathEngine`), Branch 1 self-receiver inference requires a single formal parameter
+     * (`hasSingleExplicitParameter`) because multi-argument methods can dispatch on arg 2+.
+     * When `false` / omitted (navigation / go-to-definition / outgoing calls), any explicit
+     * non-`~` first parameter (`isExplicitFirstParameter`) is accepted.
+     */
+    readonly requireSingleParamForSelfReceiver?: boolean
     readonly ensureFileIndexed?: (uri: string) => Promise<Readonly<FileIndexEntry> | undefined>
     readonly resolvePrivateFile?: (name: string, contextUri: string) => Promise<string | null>
     readonly resolveExpressionFile?: (
@@ -448,12 +552,6 @@ export async function resolveClassByName (
     activeImports: ActiveImportsSnapshot | undefined,
     deps: ClassNameResolutionDeps
 ): Promise<ResolvedClassHandle> {
-    if (BUILTIN_PRIMITIVE_TYPES.has(rawClassName.toLowerCase())) {
-        return {
-            kind: 'primitive_type',
-            qualifiedName: rawClassName
-        }
-    }
     const rawParts = rawClassName.split('.')
     const aliasAmbiguityReasons = getImportAmbiguityForAlias(activeImports, rawParts[0])
     if (aliasAmbiguityReasons.length > 0) {
@@ -475,10 +573,16 @@ export async function resolveClassByName (
     const resolveExpr = deps.resolveExpressionFile ?? (async (expr: string, ctxUri: string) =>
         await defaultResolveExpressionFile(expr, ctxUri, deps.pathResolver))
 
-    const tryResolveSingleClassExpr = async (expr: string): Promise<Exclude<ResolvedClassHandle, { kind: 'ambiguous' }>> => {
-        if (!expr.includes('.')) {
+    const tryResolveSingleClassExpr = async (
+        expr: string,
+        checkPrivate: boolean
+    ): Promise<Exclude<ResolvedClassHandle, { kind: 'ambiguous' }>> => {
+        if (checkPrivate && !expr.includes('.')) {
             const privateUri = await resolvePriv(expr, contextUri)
-            if (privateUri != null && deps.isUriInWorkspace(privateUri)) {
+            if (privateUri != null) {
+                if (!deps.isUriInWorkspace(privateUri)) {
+                    return { kind: 'not_found' }
+                }
                 const entry = await ensureEntry(privateUri)
                 const ci = entry?.status === 'ok' ? entry.codeInfo : undefined
                 const classScope = ci?.globalScopeInfo.classScope
@@ -557,22 +661,25 @@ export async function resolveClassByName (
         return { kind: 'not_found' }
     }
 
+    // Check active imports BEFORE builtin primitive types (e.g. `import pkg.table` shadows `table`).
     if (activeImports != null) {
         const exact = activeImports.exactByAlias.get(rawParts[0])
         if (exact != null) {
             const expanded = rawParts.length > 1 ? `${exact}.${rawParts.slice(1).join('.')}` : exact
-            return await tryResolveSingleClassExpr(expanded)
+            return await tryResolveSingleClassExpr(expanded, false)
         }
 
         if (activeImports.wildcardPrefixes.length > 0) {
             const wildcardHits: Array<{
-                handle: Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' }>
+                handle: Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' }> | null
                 label: string
+                key: string
             }> = []
             const seenHitKeys = new Set<string>()
             for (const prefix of activeImports.wildcardPrefixes) {
                 const cand = `${prefix}.${rawClassName}`
-                const hit = await tryResolveSingleClassExpr(cand)
+                const rawPath = await resolveExpr(cand, contextUri)
+                const hit = await tryResolveSingleClassExpr(cand, false)
                 if (hit.kind === 'workspace_class' || hit.kind === 'external_class') {
                     const hitKey = hit.kind === 'workspace_class'
                         ? hit.canonicalKey
@@ -583,19 +690,25 @@ export async function resolveClassByName (
                         )}`
                     if (!seenHitKeys.has(hitKey)) {
                         seenHitKeys.add(hitKey)
-                        wildcardHits.push({ handle: hit, label: cand })
+                        wildcardHits.push({ handle: hit, label: cand, key: hitKey })
+                    }
+                } else if (rawPath.status === 'resolved') {
+                    const hitKey = `raw:${canonicalFileKey(rawPath.uri)}`
+                    if (!seenHitKeys.has(hitKey)) {
+                        seenHitKeys.add(hitKey)
+                        wildcardHits.push({ handle: null, label: cand, key: hitKey })
                     }
                 }
             }
             if (wildcardHits.length === 1) {
-                return wildcardHits[0].handle
+                return wildcardHits[0].handle ?? { kind: 'not_found' }
             }
             if (wildcardHits.length > 1) {
                 return {
                     kind: 'ambiguous',
                     ambiguityCodes: ['wildcard_import'],
                     candidates: wildcardHits.map(({ handle: h, label }): StaticReceiverCandidateInfo => {
-                        if (h.kind === 'workspace_class') {
+                        if (h?.kind === 'workspace_class') {
                             return {
                                 kind: 'local',
                                 label,
@@ -603,30 +716,48 @@ export async function resolveClassByName (
                                 range: h.classdefInfo.declarationNameId.range
                             }
                         }
-                        return {
-                            kind: 'external',
-                            label,
-                            externalTarget: h.uri != null
-                                ? createFileExternalTarget(h.qualifiedName, 'class', h.uri)
-                                : createMetadataExternalTarget(h.qualifiedName, 'class')
+                        if (h?.kind === 'external_class') {
+                            return {
+                                kind: 'external',
+                                label,
+                                externalTarget: h.uri != null
+                                    ? createFileExternalTarget(h.qualifiedName, 'class', h.uri)
+                                    : createMetadataExternalTarget(h.qualifiedName, 'class')
+                            }
                         }
+                        return { kind: 'label', label }
                     })
                 }
             }
         }
     }
 
-    return await tryResolveSingleClassExpr(rawClassName)
+    // Check `private/<name>.m` before builtins (a private file shadows builtin names)
+    if (!rawClassName.includes('.')) {
+        const privateUri = await resolvePriv(rawClassName, contextUri)
+        if (privateUri != null) {
+            return await tryResolveSingleClassExpr(rawClassName, true)
+        }
+    }
+
+    if (BUILTIN_PRIMITIVE_TYPES.has(rawClassName.toLowerCase())) {
+        return {
+            kind: 'primitive_type',
+            qualifiedName: rawClassName
+        }
+    }
+
+    return await tryResolveSingleClassExpr(rawClassName, false)
 }
 
 /**
  * Resolves the declared `arguments (Output)` return class of a strictly monomorphic
- * call expression (`localFn(...)`, `privateFn(...)`, `pkg.factory(...)`, or
- * `ClassName.staticFactory(...)`), honoring MATLAB's exact name-resolution precedence:
- *   nested -> local -> private -> class constructor -> static method / workspace function.
+ * call expression, enforcing MATLAB R2019b+ name-resolution precedence:
+ *   exact import -> nested -> local/same-file primary -> wildcard import -> private/ -> class/static/bare.
  */
 async function resolveMonomorphicCallReturnClass (
     rawExpr: string,
+    isNonObjectCallArgs: boolean,
     ownerScope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
     ownerCtx: ScopedVisitContext,
     codeInfo: MatlabCodeInfo,
@@ -636,6 +767,14 @@ async function resolveMonomorphicCallReturnClass (
     deps: ClassNameResolutionDeps
 ): Promise<ResolvedClassHandle> {
     const activeImports = ownerCtx.importTable.getScopeImports()
+    const rawParts = rawExpr.split('.')
+    if (getImportAmbiguityForAlias(activeImports, rawParts[0]).length > 0) {
+        return {
+            kind: 'ambiguous',
+            ambiguityCodes: ['import_scope'],
+            candidates: []
+        }
+    }
 
     const ensureEntry = async (uri: string): Promise<Readonly<FileIndexEntry> | undefined> => {
         if (deps.ensureFileIndexed != null) {
@@ -664,14 +803,97 @@ async function resolveMonomorphicCallReturnClass (
         }
         let imports = calleeImports
         if (imports == null) {
-            const calleeScopes = collectOwnedScopes(calleeCodeInfo, calleeSource)
+            const calleeScopes = collectOwnedScopes(calleeCodeInfo, calleeSource, deps.inheritNestedImports ?? true)
             const matchedScope = calleeScopes.find(s => s.scope === calleeFn)
             imports = matchedScope?.importTable.getScopeImports()
         }
         return await resolveClassByName(declaredOutputType, calleeUri, imports, deps)
     }
 
-    // 1. Nested & local functions inside the caller's own file take precedence over path symbols
+    const tryResolveWorkspaceFn = async (
+        expr: string
+    ): Promise<{ canonicalKey: string, uri: string, codeInfo: MatlabCodeInfo, fnScope: MatlabFunctionScopeInfo, sourceIndex: SourceIndex | null } | null> => {
+        const pathRes = await resolveExpr(expr, canonicalUri)
+        if (pathRes.status !== 'resolved' || !deps.isUriInWorkspace(pathRes.uri) || !FileNameUtils.isMFile(pathRes.fsPath)) {
+            return null
+        }
+        const entry = await ensureEntry(pathRes.uri)
+        const ci = entry?.status === 'ok' ? entry.codeInfo : undefined
+        if (ci == null || ci.globalScopeInfo.classScope != null) {
+            return null
+        }
+        const shortName = expr.includes('.') ? expr.slice(expr.lastIndexOf('.') + 1) : expr
+        const fnInfo = ci.globalScopeInfo.functionScopes.get(shortName)
+        if (fnInfo?.isPublic !== true || fnInfo.functionScopeInfo == null) {
+            return null
+        }
+        return {
+            canonicalKey: canonicalFileKey(ci.uri),
+            uri: ci.uri,
+            codeInfo: ci,
+            fnScope: fnInfo.functionScopeInfo,
+            sourceIndex: SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
+        }
+    }
+
+    const resolveQualifiedSymbolExpr = async (qualifiedExpr: string): Promise<ResolvedClassHandle> => {
+        // Class constructor (package-qualified or bare without re-applying imports)
+        const clsHit = await resolveClassByName(qualifiedExpr, canonicalUri, undefined, deps)
+        if (clsHit.kind !== 'not_found') {
+            return clsHit
+        }
+        // Static method `ClassName.staticFactory(...)`
+        const parts = qualifiedExpr.split('.')
+        if (parts.length >= 2) {
+            const classExpr = parts.slice(0, -1).join('.')
+            const memberName = parts[parts.length - 1]
+            const ownerCls = await resolveClassByName(classExpr, canonicalUri, undefined, deps)
+            if (ownerCls.kind === 'workspace_class') {
+                const methodInfo = ownerCls.classInfo.functionScopes.get(memberName)
+                if (methodInfo?.isStaticMethod === true && methodInfo.functionScopeInfo != null) {
+                    const methodUri = getScopeUri(methodInfo.functionScopeInfo.parentScope)
+                    if (canonicalFileKey(methodUri) === ownerCls.canonicalKey) {
+                        return await resolveOutputTypeOfFn(
+                            methodInfo.functionScopeInfo,
+                            ownerCls.uri,
+                            ownerCls.codeInfo,
+                            ownerCls.sourceIndex
+                        )
+                    }
+                    if (deps.isUriInWorkspace(methodUri)) {
+                        const extEntry = await ensureEntry(methodUri)
+                        const extCi = extEntry?.status === 'ok' ? extEntry.codeInfo : undefined
+                        if (extCi != null) {
+                            return await resolveOutputTypeOfFn(
+                                methodInfo.functionScopeInfo,
+                                extCi.uri,
+                                extCi,
+                                SourceIndex.forEntry(extEntry, deps.documentManager, deps.trackedView)
+                            )
+                        }
+                    }
+                }
+                return { kind: 'not_found' }
+            }
+        }
+        // Package-qualified workspace function (always monomorphic in MATLAB)
+        if (parts.length >= 2) {
+            const fnHit = await tryResolveWorkspaceFn(qualifiedExpr)
+            if (fnHit != null) {
+                return await resolveOutputTypeOfFn(fnHit.fnScope, fnHit.uri, fnHit.codeInfo, fnHit.sourceIndex)
+            }
+        }
+        return { kind: 'not_found' }
+    }
+
+    // Step 2 (MATLAB R2019b+): Exact `import pkg.Sym` outranks nested, local, wildcard, private, and bare symbols
+    const exact = activeImports?.exactByAlias.get(rawParts[0])
+    if (exact != null) {
+        const expanded = rawParts.length > 1 ? `${exact}.${rawParts.slice(1).join('.')}` : exact
+        return await resolveQualifiedSymbolExpr(expanded)
+    }
+
+    // Step 3 & 4: Nested functions, then local / same-file primary functions
     if (!rawExpr.includes('.')) {
         const searchScopes: Array<MatlabFunctionScopeInfo | MatlabGlobalScopeInfo> = [
             ownerScope,
@@ -691,7 +913,15 @@ async function resolveMonomorphicCallReturnClass (
             }
         }
         const localFn = codeInfo.globalScopeInfo.functionScopes.get(rawExpr)
-        if (localFn?.functionScopeInfo != null && !localFn.isPublic) {
+        if (localFn?.functionScopeInfo != null) {
+            if (localFn.isPublic) {
+                // Inside a packaged file (`+pkg/foo.m`), bare `foo(...)` does not call the same-file
+                // primary directly; fail closed rather than falling through to unrelated top-level `foo.m`.
+                // Inside a top-level file, bare `foo(arg)` may still dispatch to an object method on `arg`.
+                if (codeInfo.package.length > 0 || !isNonObjectCallArgs) {
+                    return { kind: 'not_found' }
+                }
+            }
             const localCtx = ownedScopes.find(s => s.scope === localFn.functionScopeInfo)
             return await resolveOutputTypeOfFn(
                 localFn.functionScopeInfo,
@@ -701,10 +931,76 @@ async function resolveMonomorphicCallReturnClass (
                 localCtx?.importTable.getScopeImports()
             )
         }
+    }
 
-        // 2. Private folder function/class (`private/<name>.m`) takes precedence over path classes
+    // Step 5 (MATLAB R2019b+): Wildcard `import pkg.*` outranks `private/` and bare workspace symbols.
+    // Count ANY resolved match (including external, `.p`/`.mex`, class, or failed/skipped workspace files)
+    // so external/unindexed wildcard hits block fallback to shadowed `private/` or bare workspace symbols.
+    if (activeImports != null && activeImports.wildcardPrefixes.length > 0) {
+        const wildcardHits = new Map<string, { readonly label: string, readonly resolved: ResolvedClassHandle }>()
+        for (const prefix of activeImports.wildcardPrefixes) {
+            const cand = `${prefix}.${rawExpr}`
+            const rawPath = await resolveExpr(cand, canonicalUri)
+            const resolved = await resolveQualifiedSymbolExpr(cand)
+            if (resolved.kind === 'workspace_class') {
+                wildcardHits.set(resolved.canonicalKey, { label: cand, resolved })
+            } else if (resolved.kind === 'external_class') {
+                const extKey = `ext:${externalTargetKey(
+                    resolved.uri != null
+                        ? createFileExternalTarget(resolved.qualifiedName, 'class', resolved.uri)
+                        : createMetadataExternalTarget(resolved.qualifiedName, 'class')
+                )}`
+                wildcardHits.set(extKey, { label: cand, resolved })
+            } else if (resolved.kind === 'primitive_type') {
+                wildcardHits.set(`prim:${cand}`, { label: cand, resolved })
+            } else if (rawPath.status === 'resolved') {
+                wildcardHits.set(`raw:${canonicalFileKey(rawPath.uri)}`, { label: cand, resolved: { kind: 'not_found' } })
+            } else if (rawParts.length >= 2) {
+                // Static method on a wildcard-imported class: check class prefix path too
+                const clsPath = await resolveExpr(`${prefix}.${rawParts.slice(0, -1).join('.')}`, canonicalUri)
+                if (clsPath.status === 'resolved') {
+                    wildcardHits.set(`raw:${canonicalFileKey(clsPath.uri)}#${rawParts[rawParts.length - 1]}`, {
+                        label: cand,
+                        resolved: { kind: 'not_found' }
+                    })
+                }
+            }
+        }
+        if (wildcardHits.size > 1) {
+            return {
+                kind: 'ambiguous',
+                ambiguityCodes: ['wildcard_import'],
+                candidates: Array.from(wildcardHits.values()).map(({ label, resolved }): StaticReceiverCandidateInfo => {
+                    if (resolved.kind === 'workspace_class') {
+                        return { kind: 'local', label, uri: resolved.uri, range: resolved.classdefInfo.declarationNameId.range }
+                    }
+                    if (resolved.kind === 'external_class') {
+                        return {
+                            kind: 'external',
+                            label,
+                            externalTarget: resolved.uri != null
+                                ? createFileExternalTarget(resolved.qualifiedName, 'class', resolved.uri)
+                                : createMetadataExternalTarget(resolved.qualifiedName, 'class')
+                        }
+                    }
+                    return { kind: 'label', label }
+                })
+            }
+        }
+        if (wildcardHits.size === 1) {
+            const only = Array.from(wildcardHits.values())[0]
+            return only != null ? only.resolved : { kind: 'not_found' }
+        }
+    }
+
+    // Step 6: `private/<name>.m` takes precedence over bare path classes/functions/builtins;
+    // an out-of-workspace private file still shadows the path and must fail closed.
+    if (!rawExpr.includes('.')) {
         const privateUri = await resolvePriv(rawExpr, canonicalUri)
-        if (privateUri != null && deps.isUriInWorkspace(privateUri)) {
+        if (privateUri != null) {
+            if (!deps.isUriInWorkspace(privateUri)) {
+                return { kind: 'not_found' }
+            }
             const entry = await ensureEntry(privateUri)
             const ci = entry?.status === 'ok' ? entry.codeInfo : undefined
             if (ci != null) {
@@ -738,124 +1034,31 @@ async function resolveMonomorphicCallReturnClass (
         }
     }
 
-    // 3. Direct class constructor / primitive type
-    const classHit = await resolveClassByName(rawExpr, canonicalUri, activeImports, deps)
+    // Step 7: Package-qualified calls / static methods / class constructors / bare path functions / primitives
+    if (rawParts.length >= 2) {
+        return await resolveQualifiedSymbolExpr(rawExpr)
+    }
+
+    if (BUILTIN_PRIMITIVE_TYPES.has(rawExpr.toLowerCase())) {
+        // Builtin constructors like `struct(w)` or `double(w)` can dispatch to object converter methods
+        // unless the call has zero or provably non-object literal arguments.
+        return isNonObjectCallArgs
+            ? { kind: 'primitive_type', qualifiedName: rawExpr }
+            : { kind: 'not_found' }
+    }
+
+    const classHit = await resolveClassByName(rawExpr, canonicalUri, undefined, deps)
     if (classHit.kind !== 'not_found') {
         return classHit
     }
 
-    // Check import ambiguity before attempting monomorphic workspace function / static method resolution
-    const rawParts = rawExpr.split('.')
-    if (getImportAmbiguityForAlias(activeImports, rawParts[0]).length > 0) {
-        return {
-            kind: 'ambiguous',
-            ambiguityCodes: ['import_scope'],
-            candidates: []
+    // Bare workspace functions are polymorphic when called with arbitrary arguments (`makeObj(a)`
+    // can dispatch to `Wrapper.makeObj`); only infer output type for 0-arg or literal-only calls.
+    if (isNonObjectCallArgs) {
+        const bareHit = await tryResolveWorkspaceFn(rawExpr)
+        if (bareHit != null) {
+            return await resolveOutputTypeOfFn(bareHit.fnScope, bareHit.uri, bareHit.codeInfo, bareHit.sourceIndex)
         }
-    }
-
-    // 4a. Strictly monomorphic static method `ClassName.staticFactory(...)`
-    if (rawParts.length >= 2) {
-        const classExpr = rawParts.slice(0, -1).join('.')
-        const memberName = rawParts[rawParts.length - 1]
-        const ownerCls = await resolveClassByName(classExpr, canonicalUri, activeImports, deps)
-        if (ownerCls.kind === 'workspace_class') {
-            const methodInfo = ownerCls.classInfo.functionScopes.get(memberName)
-            if (methodInfo?.isStaticMethod === true && methodInfo.functionScopeInfo != null) {
-                const methodUri = getScopeUri(methodInfo.functionScopeInfo.parentScope)
-                if (canonicalFileKey(methodUri) === ownerCls.canonicalKey) {
-                    return await resolveOutputTypeOfFn(
-                        methodInfo.functionScopeInfo,
-                        ownerCls.uri,
-                        ownerCls.codeInfo,
-                        ownerCls.sourceIndex
-                    )
-                }
-                if (deps.isUriInWorkspace(methodUri)) {
-                    const extEntry = await ensureEntry(methodUri)
-                    const extCi = extEntry?.status === 'ok' ? extEntry.codeInfo : undefined
-                    if (extCi != null) {
-                        return await resolveOutputTypeOfFn(
-                            methodInfo.functionScopeInfo,
-                            extCi.uri,
-                            extCi,
-                            SourceIndex.forEntry(extEntry, deps.documentManager, deps.trackedView)
-                        )
-                    }
-                }
-            }
-            return { kind: 'not_found' }
-        }
-    }
-
-    // 4b. Monomorphic workspace public / package function via imports & path resolution
-    const tryResolveWorkspaceFn = async (
-        expr: string
-    ): Promise<{ canonicalKey: string, uri: string, codeInfo: MatlabCodeInfo, fnScope: MatlabFunctionScopeInfo, sourceIndex: SourceIndex | null } | null> => {
-        const pathRes = await resolveExpr(expr, canonicalUri)
-        if (pathRes.status !== 'resolved' || !deps.isUriInWorkspace(pathRes.uri) || !FileNameUtils.isMFile(pathRes.fsPath)) {
-            return null
-        }
-        const entry = await ensureEntry(pathRes.uri)
-        const ci = entry?.status === 'ok' ? entry.codeInfo : undefined
-        if (ci == null || ci.globalScopeInfo.classScope != null) {
-            return null
-        }
-        const shortName = expr.includes('.') ? expr.slice(expr.lastIndexOf('.') + 1) : expr
-        const fnInfo = ci.globalScopeInfo.functionScopes.get(shortName)
-        if (fnInfo?.isPublic !== true || fnInfo.functionScopeInfo == null) {
-            return null
-        }
-        return {
-            canonicalKey: canonicalFileKey(ci.uri),
-            uri: ci.uri,
-            codeInfo: ci,
-            fnScope: fnInfo.functionScopeInfo,
-            sourceIndex: SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
-        }
-    }
-
-    const exact = activeImports?.exactByAlias.get(rawParts[0])
-    if (exact != null) {
-        const expanded = rawParts.length > 1 ? `${exact}.${rawParts.slice(1).join('.')}` : exact
-        const hit = await tryResolveWorkspaceFn(expanded)
-        if (hit != null) {
-            return await resolveOutputTypeOfFn(hit.fnScope, hit.uri, hit.codeInfo, hit.sourceIndex)
-        }
-        return { kind: 'not_found' }
-    }
-
-    if (activeImports != null && activeImports.wildcardPrefixes.length > 0) {
-        const wildcardFnHits = new Map<string, NonNullable<Awaited<ReturnType<typeof tryResolveWorkspaceFn>>>>()
-        for (const prefix of activeImports.wildcardPrefixes) {
-            const hit = await tryResolveWorkspaceFn(`${prefix}.${rawExpr}`)
-            if (hit != null) {
-                wildcardFnHits.set(hit.canonicalKey, hit)
-            }
-        }
-        if (wildcardFnHits.size > 1) {
-            return {
-                kind: 'ambiguous',
-                ambiguityCodes: ['wildcard_import'],
-                candidates: Array.from(wildcardFnHits.values()).map(h => ({
-                    kind: 'local' as const,
-                    label: h.fnScope.declarationNameId.name,
-                    uri: h.uri,
-                    range: h.fnScope.declarationNameId.range
-                }))
-            }
-        }
-        if (wildcardFnHits.size === 1) {
-            const only = Array.from(wildcardFnHits.values())[0]
-            if (only != null) {
-                return await resolveOutputTypeOfFn(only.fnScope, only.uri, only.codeInfo, only.sourceIndex)
-            }
-        }
-    }
-
-    const bareHit = await tryResolveWorkspaceFn(rawExpr)
-    if (bareHit != null) {
-        return await resolveOutputTypeOfFn(bareHit.fnScope, bareHit.uri, bareHit.codeInfo, bareHit.sourceIndex)
     }
 
     return { kind: 'not_found' }
@@ -863,7 +1066,7 @@ async function resolveMonomorphicCallReturnClass (
 
 /**
  * Resolves the static receiver class of `varName` in `ctx` from:
- * 1. Self-receiver (`obj` in non-static classdef method or constructor, untainted & unassigned)
+ * 1. Self-receiver (`obj` in single-parameter non-static classdef method or constructor, untainted & unassigned)
  * 2. Explicit `arguments` block type declaration
  * 3. Untainted single-assignment local constructor (`obj = MyClass(...)`) or monomorphic
  *    workspace function / static factory declaring an `arguments (Output)` class type
@@ -878,12 +1081,20 @@ export async function resolveStaticReceiverClass (
     deps: ClassNameResolutionDeps
 ): Promise<ResolvedClassHandle> {
     const ownerScope = getOwnOrInheritedVariableScope(varName, ctx, sourceIndex)
+    const ownerCtx = ownedScopes.find(s => s.scope === ownerScope) ?? ctx
 
     if (ownerScope instanceof MatlabFunctionScopeInfo) {
         const selfName = getDirectPresumedClassInstanceName(ownerScope)
-        if (
+        const selfParamMatches = deps.requireSingleParamForSelfReceiver === true
+            ? hasSingleExplicitParameter(sourceIndex, ownerScope, varName)
+            : isExplicitFirstParameter(sourceIndex, ownerScope, varName)
+        const isGuaranteedSelf =
             selfName != null &&
             selfName === varName &&
+            (ownerScope.functionInfo.isConstructor ||
+                (varName !== 'varargin' && selfParamMatches))
+        if (
+            isGuaranteedSelf &&
             codeInfo.associatedClassInfo?.classdefInfo != null &&
             !hasScopeDynamicTaint(ownerScope) &&
             !hasNestedMutationOfVar(ownerScope, varName) &&
@@ -912,17 +1123,16 @@ export async function resolveStaticReceiverClass (
             const argTypes = parseArgumentsBlockTypes(sourceIndex, ownerScope)
             const declaredType = argTypes.get(varName)
             if (declaredType != null) {
-                const ownerCtx = ownedScopes.find(s => s.scope === ownerScope) ?? ctx
                 return await resolveClassByName(declaredType, canonicalUri, ownerCtx.importTable.getScopeImports(), deps)
             }
         }
     }
 
-    const ctorAssign = extractSingleAssignmentConstructorExpr(varName, ownerScope, sourceIndex)
+    const ctorAssign = extractSingleAssignmentConstructorExpr(varName, ownerScope, sourceIndex, ownerCtx.parentFunctionScopes)
     if (ctorAssign != null) {
-        const ownerCtx = ownedScopes.find(s => s.scope === ownerScope) ?? ctx
         return await resolveMonomorphicCallReturnClass(
             ctorAssign.expr,
+            ctorAssign.isNonObjectCallArgs,
             ownerScope,
             ownerCtx,
             codeInfo,

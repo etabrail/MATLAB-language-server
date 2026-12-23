@@ -149,9 +149,11 @@ function createHarness (settingsOverrides: Partial<Settings> = {}) {
         isUriEligibleForWorkspace: () => true
     }
 
+    const getMatlabConnectionStub = sinon.stub().resolves({} as MatlabConnection)
+
     const provider = new TypeHierarchyProvider({
         matlabLifecycleManager: {
-            getMatlabConnection: async () => ({} as MatlabConnection)
+            getMatlabConnection: getMatlabConnectionStub
         },
         fileInfoIndex,
         documentIndexer: {
@@ -183,18 +185,20 @@ function createHarness (settingsOverrides: Partial<Settings> = {}) {
             : name
         resolveMap.set(qualified, uri)
         eligibleFileKeys.add(canonicalFileKey(uri))
-        fileInfoIndex.parseAndStoreCodeInfo(uri, codeInfo, src)
         if (options.open !== false) {
+            fileInfoIndex.markDocumentOpen(uri, 1)
             const doc = TextDocument.create(uri, 'matlab', 1, src)
             docs.set(uri, doc)
         }
+        fileInfoIndex.parseAndStoreCodeInfo(uri, codeInfo, src)
         return uri
     }
 
-    const addFile = (rawUri: string, name: string, src: string): string => {
+    const addFile = (rawUri: string, name: string, src: string, codeInfoOverride?: CodeInfo): string => {
         const uri = toCanonicalFileUri(rawUri)
-        const codeInfo = makeFunctionCodeInfo(name, src)
+        const codeInfo = codeInfoOverride ?? makeFunctionCodeInfo(name, src)
         eligibleFileKeys.add(canonicalFileKey(uri))
+        fileInfoIndex.markDocumentOpen(uri, 1)
         fileInfoIndex.parseAndStoreCodeInfo(uri, codeInfo, src)
         const doc = TextDocument.create(uri, 'matlab', 1, src)
         docs.set(uri, doc)
@@ -206,6 +210,9 @@ function createHarness (settingsOverrides: Partial<Settings> = {}) {
     return {
         provider,
         documentManager,
+        fileInfoIndex,
+        docs,
+        getMatlabConnectionStub,
         addClass,
         addFile,
         restore: () => configStub.restore()
@@ -337,5 +344,63 @@ describe('TypeHierarchyProvider', () => {
             hDisabled.documentManager
         )
         assert.strictEqual(disabledRes, null)
+        // L7: must not launch MATLAB when indexWorkspace is disabled
+        assert.strictEqual(hDisabled.getMatlabConnectionStub.callCount, 0)
+    })
+
+    it('enforces cursor extraction boundaries, ignores comments/strings/shadowing, and keeps multi-parent illegality symmetric (H14/M15)', async () => {
+        const h = createHarness()
+        const baseUri = h.addClass('file:///repo/Base.m', 'Base', 'classdef Base\nend\n')
+        const sealedUri = h.addClass('file:///repo/SealedBase.m', 'SealedBase', 'classdef (Sealed) SealedBase\nend\n')
+        const badMultiUri = h.addClass('file:///repo/BadMulti.m', 'BadMulti', 'classdef BadMulti < Base & SealedBase\nend\n', {
+            baseClasses: [
+                { name: 'Base', range: [0, 20, 0, 24] },
+                { name: 'SealedBase', range: [0, 27, 0, 37] }
+            ]
+        })
+        const callerSrc = [
+            'function caller()',
+            '    Base.staticMethod();',
+            '    x = getObj().Base;',
+            '    % Base in comment',
+            '    s = "Base in string";',
+            'end'
+        ].join('\n')
+        const callerUri = h.addFile('file:///repo/caller.m', 'caller', callerSrc)
+
+        // H14: cursor on `Base` in `Base.staticMethod()` resolves `Base` (not `Base.staticMethod`)
+        const onStaticClass = await h.provider.handlePrepareTypeHierarchy(
+            { textDocument: { uri: callerUri }, position: Position.create(1, 5) },
+            h.documentManager
+        )
+        assert.strictEqual(onStaticClass?.[0].uri, baseUri)
+
+        // H14: `getObj().Base`, comments, and strings must return null
+        assert.strictEqual(
+            await h.provider.handlePrepareTypeHierarchy({ textDocument: { uri: callerUri }, position: Position.create(2, 18) }, h.documentManager),
+            null
+        )
+        assert.strictEqual(
+            await h.provider.handlePrepareTypeHierarchy({ textDocument: { uri: callerUri }, position: Position.create(3, 7) }, h.documentManager),
+            null
+        )
+        assert.strictEqual(
+            await h.provider.handlePrepareTypeHierarchy({ textDocument: { uri: callerUri }, position: Position.create(4, 10) }, h.documentManager),
+            null
+        )
+
+        // M15: BadMulti < Base & SealedBase is illegal -> BOTH supertypes(BadMulti) and subtypes(Base) exclude the edge
+        const badPrepared = await h.provider.handlePrepareTypeHierarchy(
+            { textDocument: { uri: badMultiUri }, position: Position.create(0, 10) },
+            h.documentManager
+        )
+        assert.strictEqual(badPrepared?.length, 1)
+        assert.deepStrictEqual(await h.provider.handleSupertypes({ item: badPrepared[0] }, h.documentManager), [])
+        const basePrepared = await h.provider.handlePrepareTypeHierarchy(
+            { textDocument: { uri: baseUri }, position: Position.create(0, 10) },
+            h.documentManager
+        )
+        assert.deepStrictEqual(await h.provider.handleSubtypes({ item: basePrepared![0] }, h.documentManager), [])
+        assert.ok(sealedUri.length > 0)
     })
 })

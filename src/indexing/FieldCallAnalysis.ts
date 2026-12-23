@@ -79,6 +79,11 @@ export class FieldCallAnalysis {
     private readonly alwaysThrowsScopes = new Set<string>()
     private readonly throwDependents = new Map<string, Set<string>>()
     private evaluatingThrowScope: string | null = null
+    private _hadResolverErrors = false
+
+    get hadResolverErrors (): boolean {
+        return this._hadResolverErrors
+    }
 
     private constructor (
         private readonly fileIRs: ReadonlyMap<string, FileFieldPathIR>,
@@ -421,6 +426,7 @@ export class FieldCallAnalysis {
             }
             const res = await this.deps.pathResolver.resolvePathDetailed(expr, callerScope.uri, '')
             if (res.status === 'error') {
+                this._hadResolverErrors = true
                 this.shadowedWorkspaceBuiltins.add(cacheKey)
                 continue
             }
@@ -575,7 +581,7 @@ export class FieldCallAnalysis {
 
     /** Reports whether evaluating this expression itself (excluding children and `var` lookup) may throw. */
     mayThrowExprSelf (sc: ScopeFieldIR, expr: FieldExpr): boolean {
-        if (expr.kind === 'literal' || expr.kind === 'anonymous_func' || expr.kind === 'short_circuit' || expr.kind === 'var') {
+        if (expr.kind === 'literal' || expr.kind === 'anonymous_func' || expr.kind === 'short_circuit' || expr.kind === 'var' || expr.kind === 'name_value_arg') {
             return false
         }
         if (expr.kind === 'call') {
@@ -612,6 +618,9 @@ export class FieldCallAnalysis {
     private expressionMayThrow (sc: ScopeFieldIR, expr: FieldExpr, assigned: ReadonlySet<string>): boolean {
         if (expr.kind === 'literal' || expr.kind === 'anonymous_func') {
             return false
+        }
+        if (expr.kind === 'name_value_arg') {
+            return this.expressionMayThrow(sc, expr.valueExpr, assigned)
         }
         if (expr.kind === 'call') {
             return this.classifyBoundCallEffect(sc, expr) === 'normal_return'

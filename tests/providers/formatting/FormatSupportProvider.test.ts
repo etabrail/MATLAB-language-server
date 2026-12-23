@@ -169,5 +169,52 @@ describe('FormatSupportProvider', () => {
             assert.deepEqual(res[0].range, Range.create(1, 0, 2, 6))
             assert.equal(res[0].newText, '    x = 1;\r\n    y = 2;')
         })
+
+        it('should strip UTF-8 BOM before formatCode.m and restore cleanly without double-BOM (C2)', async () => {
+            teardown()
+            setup('\uFEFFif true\nx = 1;\nend')
+            const stub = sinon.stub(formatSupportProvider as any, 'getFormattedText').returns('if true\n    x = 1;\nend')
+
+            const fullRes = await formatSupportProvider.handleDocumentFormatRequest(
+                { textDocument: { uri: 'file:///test.m' }, options: { insertSpaces: true, tabSize: 4 } },
+                documentManager
+            )
+            assert.ok(Array.isArray(fullRes) && fullRes.length === 1)
+            // formatCode.m must receive text WITHOUT leading U+FEFF
+            assert.strictEqual(stub.firstCall.args[0], 'if true\nx = 1;\nend')
+            // Replacement preserves single leading BOM
+            assert.strictEqual(fullRes[0].newText, '\uFEFFif true\n    x = 1;\nend')
+
+            // Range formatting on line 1..1 must NOT prepend BOM
+            const rangeRes = await formatSupportProvider.handleDocumentRangeFormatRequest(
+                { textDocument: { uri: 'file:///test.m' }, options: { insertSpaces: true, tabSize: 4 }, range: Range.create(1, 0, 2, 0) },
+                documentManager
+            )
+            assert.ok(Array.isArray(rangeRes) && rangeRes.length === 1)
+            assert.strictEqual(rangeRes[0].newText, '    x = 1;')
+        })
+
+        it('should preserve dominant CRLF on mixed documents and avoid inverting zero-width ranges (M16/L8)', async () => {
+            teardown()
+            // 3 CRLF lines + 1 stray LF line -> dominant CRLF must win
+            setup('if true\r\nx = 1;\r\ny = 2;\nz = 3;\r\nend')
+            sinon.stub(formatSupportProvider as any, 'getFormattedText').returns('if true\n    x = 1;\n    y = 2;\n    z = 3;\nend')
+
+            const fullRes = await formatSupportProvider.handleDocumentFormatRequest(
+                { textDocument: { uri: 'file:///test.m' }, options: { insertSpaces: true, tabSize: 4 } },
+                documentManager
+            )
+            assert.ok(Array.isArray(fullRes) && fullRes.length === 1)
+            assert.strictEqual(fullRes[0].newText.includes('\r\n'), true)
+
+            // Zero-width range (2, 0)..(2, 0) must format line 2 (NOT inverted 2..1!)
+            const zeroWidth = await formatSupportProvider.handleDocumentRangeFormatRequest(
+                { textDocument: { uri: 'file:///test.m' }, options: { insertSpaces: true, tabSize: 4 }, range: Range.create(2, 0, 2, 0) },
+                documentManager
+            )
+            assert.ok(Array.isArray(zeroWidth) && zeroWidth.length === 1)
+            assert.strictEqual(zeroWidth[0].range.start.line, 2)
+            assert.strictEqual(zeroWidth[0].range.end.line, 2)
+        })
     })
 })

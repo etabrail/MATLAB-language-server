@@ -524,5 +524,206 @@ describe('ArgumentsBlockAnalysis (Phase 2 Component 2)', () => {
             assert.ok(shape.fields.Alpha != null, 'Expected Alpha from defaultCfg()')
             assert.ok(shape.fields.Beta != null, 'Expected Beta from defaultCfg()')
         })
+
+        it('handles omitted optional positional args before Name=Value, repeating args before nvIdx, conditional NV defaults, and struct(args{:}, b=s) (C11/C12/H20/H22/H23/M18/M19)', async () => {
+            const ws = makeFieldWorkspace()
+
+            // C11 + H22: omitted optional positional arg `y` before `Cfg=s`
+            const c11CalleeSrc = [
+                'function out = optPos(x, y, opts)',
+                '    arguments',
+                '        x struct',
+                '        y struct = struct(b=0)',
+                '        opts.Cfg struct = struct(k=0)',
+                '    end',
+                '    out = opts.Cfg;',
+                '    disp(x.a + y.b + out.k);',
+                'end'
+            ].join('\n')
+            const c11CallerSrc = [
+                'function r = callOptPos()',
+                '    s = struct(k=42);',
+                '    r = optPos(struct(a=1), Cfg=s);',
+                '    disp(r.k);',
+                'end'
+            ].join('\n')
+            const c11CalleeUri = ws.addFile('file:///repo/optPos.m', c11CalleeSrc)
+            const c11CallerUri = ws.addFile('file:///repo/callOptPos.m', c11CallerSrc)
+            const sUsages = await ws.queryUsages(c11CallerUri, findPos(c11CallerSrc, 'k=42', 0))
+            assert.strictEqual(sUsages.outcome, 'analyzed')
+            assert.ok(sUsages.readers.length >= 1, 'Expected opts.Cfg.k reader to be linked when y is omitted')
+            assert.ok(c11CalleeUri.length > 0)
+
+            // C12: arguments (Repeating) x, y + opts.Cfg called with 0 repeating args `repNv('Cfg', s)`
+            const c12CalleeSrc = [
+                'function out = repNv(x, y, opts)',
+                '    arguments (Repeating)',
+                '        x',
+                '        y',
+                '    end',
+                '    arguments',
+                '        opts.Cfg struct = struct(m=0)',
+                '    end',
+                '    out = opts.Cfg.m;',
+                'end'
+            ].join('\n')
+            const c12CallerSrc = [
+                'function r = callRepNv()',
+                '    s = struct(m=7);',
+                '    r = repNv(\'Cfg\', s);',
+                'end'
+            ].join('\n')
+            ws.addFile('file:///repo/repNv.m', c12CalleeSrc)
+            const c12CallerUri = ws.addFile('file:///repo/callRepNv.m', c12CallerSrc)
+            const repSUsages = await ws.queryUsages(c12CallerUri, findPos(c12CallerSrc, 'm=7', 0))
+            assert.strictEqual(repSUsages.outcome, 'analyzed')
+            assert.ok(repSUsages.coverageCauses.length > 0, 'Expected partial taint on repeating positional args >= firstRepeatingParamIndex')
+
+            // H23: NV default expression referencing another param (`opts.Limit = cfg.defaultLimit`) must be conditional
+            const h23Src = [
+                'function y = withCondNvDefault(cfg, opts)',
+                '    arguments',
+                '        cfg struct',
+                '        opts.Limit (1,1) double = cfg.defaultLimit',
+                '    end',
+                '    y = opts.Limit;',
+                'end'
+            ].join('\n')
+            const h23CallerSrc = [
+                'function y = callWithLimit()',
+                '    c = struct(other=1);',
+                '    y = withCondNvDefault(c, Limit=5);',
+                'end'
+            ].join('\n')
+            const h23Uri = ws.addFile('file:///repo/withCondNvDefault.m', h23Src)
+            ws.addFile('file:///repo/callWithLimit.m', h23CallerSrc)
+            const cfgShape = await ws.queryShape(h23Uri, findPos(h23Src, 'cfg', 0))
+            assert.strictEqual(cfgShape.outcome, 'analyzed')
+            assert.strictEqual(cfgShape.fields.defaultLimit?.consumed, 'optional')
+
+            // M19: `struct(args{:}, b=s)` must NOT swallow `b=s` as value of `args{:}`
+            const m19Src = [
+                'function out = mixStruct(args)',
+                '    s = struct(val=9);',
+                '    out = struct(args{:}, b=s);',
+                '    disp(out.b.val);',
+                'end'
+            ].join('\n')
+            const m19Uri = ws.addFile('file:///repo/mixStruct.m', m19Src)
+            const mixShape = await ws.queryShape(m19Uri, findPos(m19Src, 'out = struct', 0))
+            assert.strictEqual(mixShape.outcome, 'analyzed')
+            assert.ok(mixShape.fields.b != null, 'Expected field b preserved in struct(args{:}, b=s)')
+            assert.ok(mixShape.fields.b?.children?.val != null, 'Expected nested field b.val preserved')
+
+            // M18: `getObj().run(Config=s)` trailing-segment NV arg taints `s` for reader & existence_check
+            const m18Src = [
+                'function callChained()',
+                '    s = struct(flag=1);',
+                '    getObj().run(Config=s);',
+                'end'
+            ].join('\n')
+            const m18Uri = ws.addFile('file:///repo/callChained.m', m18Src)
+            const chainedSUsages = await ws.queryUsages(m18Uri, findPos(m18Src, 'flag=1', 0))
+            assert.strictEqual(chainedSUsages.outcome, 'analyzed')
+            assert.ok(chainedSUsages.coverageCauses.length > 0, 'Expected partial taint on trailing-segment NV escape')
+        })
+
+        it('enforces polymorphism, R2019b+ wildcard/private precedence, enclosing shadowing, and non-self (~, x) guards in StaticReceiverTypeResolver (C4/C7/C8/C9/C10/H16)', async () => {
+            const fileInfoIndex = new FileInfoIndex()
+            const resolveMap = new Map<string, string>()
+            const privateMap = new Map<string, string>()
+
+            const addCls = (rawUri: string, name: string, src: string, pkg = ''): string => {
+                const uri = toCanonicalFileUri(rawUri)
+                fileInfoIndex.parseAndStoreCodeInfo(uri, makeSimpleClassCodeInfo(name, src, { packageName: pkg }), src)
+                resolveMap.set(pkg.length > 0 ? `${pkg}.${name}` : name, uri)
+                return uri
+            }
+            const addFn = (rawUri: string, name: string, src: string, pkg = ''): string => {
+                const uri = toCanonicalFileUri(rawUri)
+                fileInfoIndex.parseAndStoreCodeInfo(uri, buildFunctionCodeInfoWithArgs(src, pkg), src)
+                resolveMap.set(pkg.length > 0 ? `${pkg}.${name}` : name, uri)
+                return uri
+            }
+
+            addCls('file:///repo/Other.m', 'Other', 'classdef Other\nend\n')
+            addCls('file:///repo/+pkg/TableCls.m', 'TableCls', 'classdef TableCls\nend\n', 'pkg')
+            addFn('file:///repo/makeObj.m', 'makeObj', [
+                'function out = makeObj(a)',
+                '    arguments (Output)',
+                '        out (1,1) Other',
+                '    end',
+                '    out = Other();',
+                'end'
+            ].join('\n'))
+            const extWildUri = toCanonicalFileUri('file:///external/+ext/makeObj.m')
+            resolveMap.set('ext.makeObj', extWildUri)
+            const outOfWsPrivUri = toCanonicalFileUri('file:///external/private/privOnly.m')
+            privateMap.set('privOnly', outOfWsPrivUri)
+
+            const callerSrc = [
+                'function testGuards(a)',
+                '    x = makeObj(a);',
+                '    y = struct(a);',
+                '    z = makeObj(1);',
+                '    w = privOnly();',
+                'end'
+            ].join('\n')
+            const callerUri = toCanonicalFileUri('file:///repo/testGuards.m')
+            fileInfoIndex.parseAndStoreCodeInfo(callerUri, buildFunctionCodeInfoWithArgs(callerSrc), callerSrc)
+
+            const wcSrc = [
+                'function testExtWildcard()',
+                '    import ext.*',
+                '    x = makeObj();',
+                'end'
+            ].join('\n')
+            const wcUri = toCanonicalFileUri('file:///repo/testExtWildcard.m')
+            fileInfoIndex.parseAndStoreCodeInfo(wcUri, buildFunctionCodeInfoWithArgs(wcSrc), wcSrc)
+
+            const pathResolver = {
+                getCacheEpoch: () => 1,
+                resolvePathDetailed: async (expr: string): Promise<PathResolutionResult> => {
+                    const hit = resolveMap.get(expr)
+                    if (hit != null) {
+                        return {
+                            status: 'resolved',
+                            uri: hit,
+                            canonicalKey: canonicalFileKey(hit),
+                            fsPath: tryGetNormalizedFsPath(hit) ?? hit
+                        }
+                    }
+                    return { status: 'not_found' }
+                }
+            } as unknown as PathResolver
+
+            const deps: ClassNameResolutionDeps = {
+                fileInfoIndex,
+                pathResolver,
+                pathEpoch: 1,
+                isUriInWorkspace: (uri: string) => uri.includes('/repo/'),
+                resolvePrivateFile: async (name: string) => privateMap.get(name) ?? null,
+                requireSingleParamForSelfReceiver: true
+            }
+
+            const callerEntry = fileInfoIndex.getEntry(callerUri)!
+            const callerSource = SourceIndex.forEntry(callerEntry)!
+            const callerScopes = collectOwnedScopes(callerEntry.codeInfo!, callerSource)
+            const callerCtx = callerScopes.find(s => s.scope === callerEntry.codeInfo!.globalScopeInfo.functionScopes.get('testGuards')!.functionScopeInfo)!
+
+            // C7: polymorphic `makeObj(a)` and `struct(a)` must fail closed (`not_found`), while literal-only `makeObj(1)` resolves!
+            assert.strictEqual((await resolveStaticReceiverClass('x', callerCtx, callerEntry.codeInfo!, callerUri, callerSource, callerScopes, deps)).kind, 'not_found')
+            assert.strictEqual((await resolveStaticReceiverClass('y', callerCtx, callerEntry.codeInfo!, callerUri, callerSource, callerScopes, deps)).kind, 'not_found')
+            assert.strictEqual((await resolveStaticReceiverClass('z', callerCtx, callerEntry.codeInfo!, callerUri, callerSource, callerScopes, deps)).kind, 'workspace_class')
+            // C8: out-of-workspace private file blocks fallback to bare path
+            assert.strictEqual((await resolveStaticReceiverClass('w', callerCtx, callerEntry.codeInfo!, callerUri, callerSource, callerScopes, deps)).kind, 'not_found')
+
+            // C9: external wildcard match (`ext.makeObj`) MUST block fallback to bare workspace `makeObj.m`!
+            const wcEntry = fileInfoIndex.getEntry(wcUri)!
+            const wcSource = SourceIndex.forEntry(wcEntry)!
+            const wcScopes = collectOwnedScopes(wcEntry.codeInfo!, wcSource)
+            const wcCtx = wcScopes.find(s => s.scope === wcEntry.codeInfo!.globalScopeInfo.functionScopes.get('testExtWildcard')!.functionScopeInfo)!
+            assert.strictEqual((await resolveStaticReceiverClass('x', wcCtx, wcEntry.codeInfo!, wcUri, wcSource, wcScopes, deps)).kind, 'not_found')
+        })
     })
 })

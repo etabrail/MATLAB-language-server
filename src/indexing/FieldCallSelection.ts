@@ -28,7 +28,39 @@ export class FieldCallSelection {
         const selected = new Map<string, ScopeFieldIR>()
         for (const scope of scopes.values()) {
             const statements = this.selectStatements(scope, scope.statements, EMPTY_BOUND_PARAMS)
-            selected.set(scope.scopeKey, statements === scope.statements ? scope : reanalyzeFieldScope(scope, statements))
+            let defaultsChanged = false
+            const positionalParamDefaults = scope.positionalParamDefaults.map(posDef => {
+                const defaultExpr = this.selectExpr(scope, posDef.defaultExpr, EMPTY_BOUND_PARAMS)
+                if (defaultExpr === posDef.defaultExpr) {
+                    return posDef
+                }
+                defaultsChanged = true
+                return { ...posDef, defaultExpr }
+            })
+            const nameValueParams = scope.nameValueParams.map(nvParam => {
+                let fieldsChanged = false
+                const fields = nvParam.fields.map(f => {
+                    if (f.defaultExpr == null) {
+                        return f
+                    }
+                    const defaultExpr = this.selectExpr(scope, f.defaultExpr, EMPTY_BOUND_PARAMS)
+                    if (defaultExpr === f.defaultExpr) {
+                        return f
+                    }
+                    fieldsChanged = true
+                    defaultsChanged = true
+                    return { ...f, defaultExpr }
+                })
+                return fieldsChanged ? { ...nvParam, fields } : nvParam
+            })
+            if (statements === scope.statements && !defaultsChanged) {
+                selected.set(scope.scopeKey, scope)
+            } else {
+                selected.set(scope.scopeKey, reanalyzeFieldScope(scope, statements, {
+                    nameValueParams,
+                    positionalParamDefaults
+                }))
+            }
         }
         return selected
     }
@@ -226,6 +258,10 @@ export class FieldCallSelection {
             case 'unary_not': {
                 const operand = this.selectExpr(scope, expr.operand, boundLambdaParams)
                 return operand === expr.operand ? expr : { ...expr, operand }
+            }
+            case 'name_value_arg': {
+                const valueExpr = this.selectExpr(scope, expr.valueExpr, boundLambdaParams)
+                return valueExpr === expr.valueExpr ? expr : { ...expr, valueExpr }
             }
             case 'composite': {
                 const subExprs = this.selectExprs(scope, expr.subExprs, boundLambdaParams)

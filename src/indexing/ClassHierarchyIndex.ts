@@ -640,6 +640,9 @@ export class ClassHierarchyIndex {
      * non-workspace external classes.
      */
     getLegalDirectSuperclasses (childKey: string): readonly WorkspaceClassNode[] {
+        if (!this.evaluateAllParentEdges(childKey).valid) {
+            return []
+        }
         const result = new Map<string, WorkspaceClassNode>()
         const edges = this.forwardEdgesByChild.get(childKey) ?? []
         for (const edge of edges) {
@@ -651,10 +654,17 @@ export class ClassHierarchyIndex {
                 result.set(parentNode.canonicalKey, parentNode)
             }
         }
-        return Array.from(result.values()).sort((a, b) => {
-            const cmp = a.qualifiedName.localeCompare(b.qualifiedName)
-            return cmp !== 0 ? cmp : a.defUri.localeCompare(b.defUri)
-        })
+        return Array.from(result.values()).sort((a, b) =>
+            a.qualifiedName < b.qualifiedName
+                ? -1
+                : a.qualifiedName > b.qualifiedName
+                    ? 1
+                    : a.defUri < b.defUri
+                        ? -1
+                        : a.defUri > b.defUri
+                            ? 1
+                            : 0
+        )
     }
 
     /**
@@ -685,10 +695,17 @@ export class ClassHierarchyIndex {
             }
             result.set(childNode.canonicalKey, childNode)
         }
-        return Array.from(result.values()).sort((a, b) => {
-            const cmp = a.qualifiedName.localeCompare(b.qualifiedName)
-            return cmp !== 0 ? cmp : a.defUri.localeCompare(b.defUri)
-        })
+        return Array.from(result.values()).sort((a, b) =>
+            a.qualifiedName < b.qualifiedName
+                ? -1
+                : a.qualifiedName > b.qualifiedName
+                    ? 1
+                    : a.defUri < b.defUri
+                        ? -1
+                        : a.defUri > b.defUri
+                            ? 1
+                            : 0
+        )
     }
 
     getUnresolvedSuperclasses (): readonly UnresolvedSuperclassInfo[] {

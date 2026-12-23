@@ -67,10 +67,12 @@ export interface FieldPathProviderDependencies {
 class FieldPathProvider {
     private latestSolve: { readonly key: string, readonly promise: Promise<CachedWorkspaceFieldSolve> } | null = null
     private truncatedCacheKey: string | null = null
+    private cacheGeneration = 0
 
     constructor (private readonly deps: FieldPathProviderDependencies) {}
 
     invalidateCache (): void {
+        this.cacheGeneration += 1
         this.latestSolve = null
         this.truncatedCacheKey = null
     }
@@ -80,12 +82,18 @@ class FieldPathProvider {
         eligibleKeys: ReadonlySet<string>,
         failedFiles: readonly string[],
         skippedFiles: readonly string[],
+        workspaceRootPaths: readonly string[],
         inheritNestedImports: boolean,
         missingReleaseEnv: boolean,
         workspaceDiscoveryIncomplete: boolean
     ): string {
+        const cmpCodeUnit = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
         const hash = crypto.createHash('sha256')
-        hash.update(JSON.stringify([
+        const writeFramed = (tag: string, value: unknown): void => {
+            const payload = JSON.stringify(value)
+            hash.update(`${tag}:${payload.length}:${payload};`)
+        }
+        writeFramed('meta', [
             snapshot.workspaceEpoch,
             snapshot.mutationEpoch,
             snapshot.indexContentRevision,
@@ -94,21 +102,15 @@ class FieldPathProvider {
             inheritNestedImports,
             missingReleaseEnv,
             workspaceDiscoveryIncomplete
-        ]))
-        const sortedOpen = Array.from(snapshot.openFiles.entries()).sort((a, b) => a[0].localeCompare(b[0]))
-        for (const [k, rec] of sortedOpen) {
-            hash.update(`|o:${k}:${rec.version}:${rec.generation}`)
-        }
-        const sortedEligible = Array.from(eligibleKeys).sort()
-        for (const k of sortedEligible) {
-            hash.update(`|e:${k}`)
-        }
-        for (const f of [...failedFiles].sort()) {
-            hash.update(`|f:${f}`)
-        }
-        for (const s of [...skippedFiles].sort()) {
-            hash.update(`|s:${s}`)
-        }
+        ])
+        writeFramed('roots', [...workspaceRootPaths].sort(cmpCodeUnit))
+        const sortedOpen = Array.from(snapshot.openFiles.entries())
+            .sort((a, b) => cmpCodeUnit(a[0], b[0]))
+            .map(([k, rec]) => [k, rec.version, rec.generation])
+        writeFramed('open', sortedOpen)
+        writeFramed('eligible', Array.from(eligibleKeys).sort(cmpCodeUnit))
+        writeFramed('failed', [...failedFiles].sort(cmpCodeUnit))
+        writeFramed('skipped', [...skippedFiles].sort(cmpCodeUnit))
         return hash.digest('hex')
     }
 
@@ -119,15 +121,21 @@ class FieldPathProvider {
         if (this.truncatedCacheKey === cacheKey) {
             return undefined
         }
+        const gen = this.cacheGeneration
         const current = this.latestSolve
         if (current != null && current.key === cacheKey) {
-            return await current.promise
+            const existing = await current.promise
+            return this.cacheGeneration === gen && !existing.hadResolverErrors ? existing : undefined
         }
         const promise = buildWorkspaceFieldSolveCache(solveOptions).then(
             solved => {
-                if (solved.cursorMapTruncated && this.latestSolve?.promise === promise) {
-                    this.truncatedCacheKey = cacheKey
-                    this.latestSolve = null
+                if (this.cacheGeneration === gen && this.latestSolve?.promise === promise) {
+                    if (solved.cursorMapTruncated) {
+                        this.truncatedCacheKey = cacheKey
+                        this.latestSolve = null
+                    } else if (solved.hadResolverErrors) {
+                        this.latestSolve = null
+                    }
                 }
                 return solved
             },
@@ -139,7 +147,8 @@ class FieldPathProvider {
             }
         )
         this.latestSolve = { key: cacheKey, promise }
-        return await promise
+        const solved = await promise
+        return this.cacheGeneration === gen && !solved.hadResolverErrors ? solved : undefined
     }
 
     async handleFieldPathUsagesWithStatusRequest (
@@ -287,6 +296,7 @@ class FieldPathProvider {
                 eligible.keysToIndex,
                 eligible.failedFiles,
                 eligible.skippedFiles,
+                workspaceRootPaths,
                 inheritNestedImports,
                 missingReleaseEnv,
                 workspaceDiscoveryIncomplete
