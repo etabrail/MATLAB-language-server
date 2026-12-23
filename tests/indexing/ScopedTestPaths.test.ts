@@ -363,6 +363,13 @@ describe('Scoped test paths', () => {
             "evalc(['tc.verifyError(request, ' '''aa:bad'');']);", '', '', 'end', 'end', 'end'
         ], true)
         assert.strictEqual(capturedErrorHandler(withAbstractTest.source, withAbstractTest.dispatch.evalCalls[0]), null)
+        // H16: leading `~` makes `tc` parameter 2 even though inputArgs.size === 1 -> must fail closed!
+        const withLeadingTilde = fixture([
+            'classdef Example < matlab.unittest.TestCase', 'properties', 'Root', 'end',
+            'methods (Test)', 'function testError(~, tc)', 'request = @() runDemo(1);',
+            "evalc(['tc.verifyError(request, ' '''aa:bad'');']);", '', '', 'end', 'end', 'end'
+        ], true)
+        assert.strictEqual(capturedErrorHandler(withLeadingTilde.source, withLeadingTilde.dispatch.evalCalls[0]), null)
     })
 
     const setup = [

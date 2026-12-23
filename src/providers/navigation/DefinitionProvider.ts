@@ -1284,7 +1284,8 @@ class DefinitionProvider {
             isUriInWorkspace,
             ensureFileIndexed,
             resolvePrivateFile,
-            resolveExpressionFile
+            resolveExpressionFile,
+            inheritNestedImports
         }
         const resolveClassByName = async (
             rawClassName: string,

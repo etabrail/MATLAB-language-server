@@ -1595,7 +1595,6 @@ export class ScopeImportTable {
         const isStrictlyBefore = (a: Position, b: Position): boolean =>
             a.line < b.line || (a.line === b.line && a.character < b.character)
 
-        const inheritedExact = new Map<string, string>()
         const ownExact = new Map<string, string>()
         const wildcardPrefixes: string[] = []
         const wildcardSet = new Set<string>()
@@ -1682,10 +1681,7 @@ export class ScopeImportTable {
             effectiveAmbiguousAliases.set(alias, reasons)
         }
 
-        const exactByAlias = new Map<string, string>(inheritedExact)
-        for (const [alias, qualifiedName] of ownExact.entries()) {
-            exactByAlias.set(alias, qualifiedName)
-        }
+        const exactByAlias = new Map<string, string>(ownExact)
 
         return {
             exactByAlias,
@@ -2171,6 +2167,22 @@ function parseRawFormalInputParamTokens (
         }
     }
     return params
+}
+
+export function findFunctionHeaderEndOffset (
+    sourceIndex: SourceIndex,
+    scope: MatlabFunctionScopeInfo
+): number {
+    const text = sourceIndex.text
+    const nameEnd = sourceIndex.positionToOffset(scope.declarationNameId.range.end)
+    const wsAfterName = skipHorizontalWhitespaceAndContinuations(text, nameEnd)
+    if (!wsAfterName.unterminatedContinuation && text[wsAfterName.offset] === '(') {
+        const afterParen = skipBalancedDelimited(text, wsAfterName.offset)
+        if (afterParen >= 0) {
+            return afterParen
+        }
+    }
+    return nameEnd
 }
 
 /**

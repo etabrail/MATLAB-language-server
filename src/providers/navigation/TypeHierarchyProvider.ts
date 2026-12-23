@@ -25,6 +25,7 @@ import {
     ActiveImportsSnapshot,
     collectOwnedScopes,
     findOpenDocumentByUri,
+    getScopeUri,
     isTransposeQuote,
     parsePersistentDeclarations,
     readDottedIdentifierAt,
@@ -255,18 +256,58 @@ function resolveEnclosingScopeImports (
     return resolveEnclosingScopeContext(codeInfo, sourceIndex, position, inheritNestedImports)?.importTable.getScopeImports()
 }
 
+function isArgumentsBlockTypePosition (
+    sourceIndex: SourceIndex,
+    blockRange: { readonly start: Position, readonly end: Position },
+    startOffset: number
+): boolean {
+    const text = sourceIndex.text
+    const blockStart = sourceIndex.positionToOffset(blockRange.start)
+    // Walk back to the start of the logical statement inside this arguments block
+    let stmtStart = startOffset
+    let parenDepth = 0
+    while (stmtStart > blockStart) {
+        const ch = text[stmtStart - 1]
+        if (ch === ')' || ch === ']' || ch === '}') {
+            parenDepth += 1
+        } else if (ch === '(' || ch === '[' || ch === '{') {
+            parenDepth = Math.max(0, parenDepth - 1)
+        } else if (parenDepth === 0 && (ch === '\n' || ch === ';' || ch === ',')) {
+            break
+        }
+        stmtStart -= 1
+    }
+    const prefix = text.slice(stmtStart, startOffset)
+    // Must follow a declared parameter name (not BE the leading parameter name / `opts.Field`),
+    // and must not appear after a top-level `=` default-value initializer.
+    let d = 0
+    for (let i = 0; i < prefix.length; i++) {
+        const c = prefix[i]
+        if (c === '(' || c === '[' || c === '{') d += 1
+        else if (c === ')' || c === ']' || c === '}') d = Math.max(0, d - 1)
+        else if (c === '=' && d === 0) return false
+    }
+    const trimmedPrefix = prefix.trim()
+    if (trimmedPrefix.length === 0 || /^[A-Za-z_]\w*\s*\.$/.test(trimmedPrefix)) {
+        return false
+    }
+    return true
+}
+
 function isLeadShadowedByVariableOrLocal (
     leadName: string,
     enclosingCtx: ScopedVisitContext | undefined,
     codeInfo: MatlabCodeInfo,
     sourceIndex: SourceIndex,
     position: Position,
-    startOffset: number
+    startOffset: number,
+    inheritNestedImports: boolean = true
 ): boolean {
     if (enclosingCtx == null) {
         return false
     }
-    // Metaclass (`?pkg.MyClass`) and `arguments` type declarations are type positions, not value lookups
+    // Metaclass (`?pkg.MyClass`) and `arguments` type declarations (after the parameter name, before `=`)
+    // are type positions, not value lookups.
     let prev = startOffset - 1
     while (prev >= 0 && (sourceIndex.text[prev] === ' ' || sourceIndex.text[prev] === '\t')) {
         prev -= 1
@@ -275,11 +316,31 @@ function isLeadShadowedByVariableOrLocal (
         return false
     }
     const sc = enclosingCtx.scope
-    if ('argumentsBlocks' in sc && sc.argumentsBlocks.some(b => isPositionWithinRange(position, b))) {
-        return false
+    if ('argumentsBlocks' in sc) {
+        const argBlock = sc.argumentsBlocks.find(b => isPositionWithinRange(position, b))
+        if (argBlock != null && isArgumentsBlockTypePosition(sourceIndex, argBlock, startOffset)) {
+            return false
+        }
     }
     const scopesToCheck = [sc, ...enclosingCtx.parentFunctionScopes]
-    for (const cur of scopesToCheck) {
+    const importChain = [enclosingCtx.importTable, ...enclosingCtx.parentImportTables]
+    if (!inheritNestedImports) {
+        for (const cur of scopesToCheck) {
+            if (cur.variables.has(leadName) || cur.globals.has(leadName)) {
+                return true
+            }
+            if ('inputArgs' in cur) {
+                if (cur.inputArgs.has(leadName) || cur.outputArgs.has(leadName)) {
+                    return true
+                }
+                if (parsePersistentDeclarations(sourceIndex, cur).has(leadName)) {
+                    return true
+                }
+            }
+        }
+    }
+    for (let i = 0; i < scopesToCheck.length; i++) {
+        const cur = scopesToCheck[i]
         if (cur.variables.has(leadName) || cur.globals.has(leadName)) {
             return true
         }
@@ -290,6 +351,11 @@ function isLeadShadowedByVariableOrLocal (
             if (parsePersistentDeclarations(sourceIndex, cur).has(leadName)) {
                 return true
             }
+        }
+        // R2019b+: own exact import outranks nested/file-local functions
+        const curImports = importChain[i]
+        if (curImports?.getOwnExactByAlias().has(leadName) ?? false) {
+            return false
         }
         const nested = cur.functionScopes.get(leadName)
         if (nested != null && !nested.isConstructor) {
@@ -378,7 +444,7 @@ class TypeHierarchyProvider {
                 }
             }
 
-            // 2b. Cursor directly on a constructor function declaration (works for packaged classes and @Class/Class.m)
+            // 2b. Cursor directly on a constructor function declaration in THIS file (works for packaged classes and @Class/Class.m)
             const assocClassdef = codeInfo.associatedClassInfo?.classdefInfo
             if (assocClassdef != null) {
                 const ctorSearchScopes = [
@@ -386,8 +452,15 @@ class TypeHierarchyProvider {
                     ...(codeInfo.associatedClassInfo?.functionScopes.values() ?? [])
                 ]
                 for (const fnInfo of ctorSearchScopes) {
-                    const declRange = fnInfo.functionScopeInfo?.declarationNameId.range
-                    if (fnInfo.isConstructor && declRange != null && isPositionWithinRange(params.position, declRange)) {
+                    const fnScope = fnInfo.functionScopeInfo
+                    const declRange = fnScope?.declarationNameId.range
+                    if (
+                        fnInfo.isConstructor &&
+                        fnScope != null &&
+                        declRange != null &&
+                        canonicalFileKey(getScopeUri(fnScope)) === targetKey &&
+                        isPositionWithinRange(params.position, declRange)
+                    ) {
                         const assocKey = canonicalFileKey(assocClassdef.parentScope.codeInfo.uri)
                         const clsNode = hierarchy.getWorkspaceClass(assocKey)
                         return clsNode != null ? [makeTypeHierarchyItem(clsNode)] : null
@@ -405,7 +478,7 @@ class TypeHierarchyProvider {
             }
             const enclosingCtx = resolveEnclosingScopeContext(codeInfo, sourceIndex, params.position, inheritNestedImports)
             const leadName = extracted.name.split('.')[0]
-            if (isLeadShadowedByVariableOrLocal(leadName, enclosingCtx, codeInfo, sourceIndex, params.position, extracted.startOffset)) {
+            if (isLeadShadowedByVariableOrLocal(leadName, enclosingCtx, codeInfo, sourceIndex, params.position, extracted.startOffset, inheritNestedImports)) {
                 return null
             }
             const imports = enclosingCtx?.importTable.getScopeImports()
@@ -423,7 +496,7 @@ class TypeHierarchyProvider {
                 return clsNode != null ? [makeTypeHierarchyItem(clsNode)] : null
             }
             return null
-        })
+        }, targetKey)
     }
 
     async handleSupertypes (
@@ -484,7 +557,8 @@ class TypeHierarchyProvider {
             readonly pathEpoch: number
             readonly inheritNestedImports: boolean
             readonly isUriInWorkspace: (uri: string) => boolean
-        }) => Promise<T> | T
+        }) => Promise<T> | T,
+        extraOpenDocKey?: string
     ): Promise<T | null> {
         const envInfo = this.deps.renameEnvProvider != null
             ? await this.deps.renameEnvProvider.getEnvironmentInfo()
@@ -537,11 +611,11 @@ class TypeHierarchyProvider {
                 workspaceIndexer: this.deps.workspaceIndexer
             })
 
-            // Verify every open eligible document's indexedOpenVersion matches its live TextDocument version
+            // Verify every open eligible document (and any open non-workspace target document) matches its live TextDocument version
             let openDocVersionMismatch = false
             for (const doc of documentManager.all()) {
                 const docKey = canonicalFileKey(toCanonicalFileUri(doc.uri))
-                if (!eligible.keysToIndex.has(docKey)) {
+                if (!eligible.keysToIndex.has(docKey) && docKey !== extraOpenDocKey) {
                     continue
                 }
                 const entry = this.deps.fileInfoIndex.getEntryByCanonicalKey(docKey)

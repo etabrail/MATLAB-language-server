@@ -99,11 +99,10 @@ import {
 import {
     analyzeFileDynamicDispatch,
     analyzeFileMetaClassReferences,
+    BUILTIN_PRIMITIVE_TYPES,
     collectFolderSymbolInventory,
     FileDynamicDispatchAnalysis,
-    isTypeProvablyIncompatibleWithClass,
     isWorkspaceClassKeyProvablyIncompatible,
-    parseArgumentsBlockTypes,
     parseTypedProperties,
     privateDirectoryVisits,
     scopedPathAddition,
@@ -113,7 +112,7 @@ import {
     verifyAddpathMutation
 } from './DynamicDispatchAnalyzer'
 import { getCachedOrExtractFileFieldPathIR } from './FieldPathExtractor'
-import { ClassNameResolutionDeps, resolveStaticReceiverClass } from './StaticReceiverTypeResolver'
+import { ClassNameResolutionDeps, hasScopeDynamicTaint, resolveClassByName, resolveStaticReceiverClass } from './StaticReceiverTypeResolver'
 import { boundStartup, capturedErrorHandler, fixtureDirectoryVisit, independentStartup, indexedTestSelection, testClass } from './ScopedExecution'
 import { scanTestMethodFiles } from './TestMethodReferences'
 import {
@@ -2466,7 +2465,18 @@ function isLocallyShadowedBareName (
             return !hasInnerAmbiguousImport
         }
         if (firstArgIdName != null && !firstArgDeclared) {
-            if (getDirectPresumedClassInstanceName(fnScope) === firstArgIdName) {
+            const assocClassdef = codeInfo.associatedClassInfo?.classdefInfo
+            if (
+                getDirectPresumedClassInstanceName(fnScope) === firstArgIdName &&
+                assocClassdef != null &&
+                fnScope.parentScope === assocClassdef &&
+                sourceIndex != null &&
+                firstArgIdName !== 'varargin' &&
+                (fnScope.functionInfo.isConstructor || hasSingleExplicitParameter(sourceIndex, fnScope, firstArgIdName)) &&
+                hasSingleWholeVarDefinition(fnScope, firstArgIdName) &&
+                !hasDescendantNestedWriteToVar(fnScope, firstArgIdName, sourceIndex) &&
+                !hasScopeDynamicTaint(fnScope)
+            ) {
                 firstArgDeclared = true
                 presumedClassInstance = true
             } else if (functionScopeHasShadowingDeclaration(fnScope, firstArgIdName, true)) {
@@ -4542,25 +4552,76 @@ async function collectCandidatesForFile (
             })
         }
 
+        const assocClassdef = codeInfo.associatedClassInfo?.classdefInfo
+        const classdefUri = assocClassdef?.parentScope.codeInfo.uri ?? file.uri
+        const isPropertyTypeProvablyIncompatible = async (propName: string): Promise<boolean> => {
+            const propType = typedProps.get(propName)
+            if (propType == null || receiverResolutionDeps == null) {
+                return false
+            }
+            // Classdef property types resolve in the classdef file's scope (no method imports);
+            // check workspace/external/private class resolution BEFORE builtin primitive fallback.
+            const resolved = await resolveClassByName(propType, classdefUri, undefined, receiverResolutionDeps)
+            if (resolved.kind === 'workspace_class') {
+                return isWorkspaceClassKeyProvablyIncompatible(
+                    resolved.canonicalKey,
+                    target.canonicalClassDefKey,
+                    staticInheritance?.hierarchy ?? null,
+                    staticInheritance?.inheritingSubclassKeys ?? new Set()
+                )
+            }
+            if (resolved.kind === 'primitive_type') {
+                return true
+            }
+            if (resolved.kind === 'not_found' && !propType.includes('.') && BUILTIN_PRIMITIVE_TYPES.has(propType.toLowerCase())) {
+                return true
+            }
+            return false
+        }
+
         for (const ctx of ownedScopes) {
-            const argTypes = sourceIndex != null && ctx.scope instanceof MatlabFunctionScopeInfo
-                ? parseArgumentsBlockTypes(sourceIndex, ctx.scope)
-                : new Map<string, string>()
-            const activeImports = ctx.importTable.getScopeImports()
-            const presumedSelfVar = ctx.scope instanceof MatlabFunctionScopeInfo
+            const rawSelfVar = ctx.scope instanceof MatlabFunctionScopeInfo &&
+                assocClassdef != null &&
+                ctx.scope.parentScope === assocClassdef
                 ? getDirectPresumedClassInstanceName(ctx.scope)
                 : null
+            const guaranteedSelfVar = rawSelfVar != null &&
+                ctx.scope instanceof MatlabFunctionScopeInfo &&
+                sourceIndex != null &&
+                rawSelfVar !== 'varargin' &&
+                (ctx.scope.functionInfo.isConstructor || hasSingleExplicitParameter(sourceIndex, ctx.scope, rawSelfVar)) &&
+                hasSingleWholeVarDefinition(ctx.scope, rawSelfVar) &&
+                !hasDescendantNestedWriteToVar(ctx.scope, rawSelfVar, sourceIndex) &&
+                !hasScopeDynamicTaint(ctx.scope)
+                ? rawSelfVar
+                : null
 
-            const isDeclaredTypeIncompatible = (declaredType: string | undefined): boolean =>
-                declaredType != null &&
-                isTypeProvablyIncompatibleWithClass(
-                    declaredType,
-                    target.canonicalClassDefKey,
-                    target.qualifiedClassName,
-                    staticInheritance?.hierarchy ?? null,
-                    staticInheritance?.inheritingSubclassKeys ?? new Set(),
-                    activeImports
+            const isRootVarProvablyIncompatible = async (rootVarName: string): Promise<boolean> => {
+                if (receiverResolutionDeps == null || sourceIndex == null) {
+                    return false
+                }
+                const resolvedRecv = await resolveStaticReceiverClass(
+                    rootVarName,
+                    ctx,
+                    codeInfo,
+                    file.uri,
+                    sourceIndex,
+                    ownedScopes,
+                    receiverResolutionDeps
                 )
+                if (resolvedRecv.kind === 'primitive_type') {
+                    return true
+                }
+                if (resolvedRecv.kind === 'workspace_class') {
+                    return isWorkspaceClassKeyProvablyIncompatible(
+                        resolvedRecv.canonicalKey,
+                        target.canonicalClassDefKey,
+                        staticInheritance?.hierarchy ?? null,
+                        staticInheritance?.inheritingSubclassKeys ?? new Set()
+                    )
+                }
+                return false
+            }
 
             for (const varInfo of ctx.scope.variables.values()) {
                 for (const varRef of varInfo.references) {
@@ -4586,34 +4647,13 @@ async function collectCandidatesForFile (
                         if (comps[k].name !== target.memberName) {
                             continue
                         }
-                        // Skip ONLY if receiver has an explicit incompatible type annotation AND was not tainted by an earlier run/eval
+                        // Skip ONLY if receiver has a provably incompatible static type AND was not tainted by an earlier run/eval
                         let skipIncompatible = false
                         if (!rootVarTainted) {
                             if (k === 1) {
-                                skipIncompatible = isDeclaredTypeIncompatible(argTypes.get(rootVarName))
-                                if (!skipIncompatible && receiverResolutionDeps != null && sourceIndex != null) {
-                                    const resolvedRecv = await resolveStaticReceiverClass(
-                                        rootVarName,
-                                        ctx,
-                                        codeInfo,
-                                        file.uri,
-                                        sourceIndex,
-                                        ownedScopes,
-                                        receiverResolutionDeps
-                                    )
-                                    if (resolvedRecv.kind === 'primitive_type') {
-                                        skipIncompatible = true
-                                    } else if (resolvedRecv.kind === 'workspace_class') {
-                                        skipIncompatible = isWorkspaceClassKeyProvablyIncompatible(
-                                            resolvedRecv.canonicalKey,
-                                            target.canonicalClassDefKey,
-                                            staticInheritance?.hierarchy ?? null,
-                                            staticInheritance?.inheritingSubclassKeys ?? new Set()
-                                        )
-                                    }
-                                }
-                            } else if (k === 2 && presumedSelfVar != null && rootVarName === presumedSelfVar) {
-                                skipIncompatible = isDeclaredTypeIncompatible(typedProps.get(comps[1].name))
+                                skipIncompatible = await isRootVarProvablyIncompatible(rootVarName)
+                            } else if (k === 2 && guaranteedSelfVar != null && rootVarName === guaranteedSelfVar) {
+                                skipIncompatible = await isPropertyTypeProvablyIncompatible(comps[1].name)
                             }
                         }
 
@@ -4641,9 +4681,9 @@ async function collectCandidatesForFile (
                             let skipIncompatible = false
                             if (!rootVarTainted && !recovered.parseAmbiguous && inspected.kind !== 'no_match' && inspected.kind !== 'ambiguous' && !inspected.sawCallOrBrace) {
                                 if (comps.length === 1) {
-                                    skipIncompatible = isDeclaredTypeIncompatible(argTypes.get(rootVarName))
-                                } else if (comps.length === 2 && presumedSelfVar != null && rootVarName === presumedSelfVar) {
-                                    skipIncompatible = isDeclaredTypeIncompatible(typedProps.get(comps[1].name))
+                                    skipIncompatible = await isRootVarProvablyIncompatible(rootVarName)
+                                } else if (comps.length === 2 && guaranteedSelfVar != null && rootVarName === guaranteedSelfVar) {
+                                    skipIncompatible = await isPropertyTypeProvablyIncompatible(comps[1].name)
                                 }
                             }
                             if (
@@ -5686,6 +5726,10 @@ async function verifyAndScanEntries (
         return { scopeCtxByKey, scopeKeyByFnScope, propagateUnresolvedTaintToParents, propagateInjectedVarsToParents }
     }
 
+    const callerDynamicTaintedScripts = new Set<string>()
+    const hasDirectLoadCall = (scope: MatlabFunctionScopeInfo | MatlabGlobalScopeInfo): boolean =>
+        scope.functionOrUnboundReferences.has('load')
+
     // Pass 1 (Section 5b): run(...) resolution + bidirectional variable injection across ALL files
     // BEFORE Section 5a (`evalCalls`) so `scriptInjectedVarsAfterRunByScope` and
     // `callerInjectedVarsByScriptKey` are fully populated before inspecting any `evalc` site.
@@ -5694,7 +5738,7 @@ async function verifyAndScanEntries (
             continue
         }
         const fileUri = prep.uri
-        const { scopeCtxByKey, propagateUnresolvedTaintToParents, propagateInjectedVarsToParents } = buildPrepScopeHelpers(prep)
+        const { scopeCtxByKey, scopeKeyByFnScope, propagateUnresolvedTaintToParents, propagateInjectedVarsToParents } = buildPrepScopeHelpers(prep)
 
         const sortedRuns = [...prep.dynamic.runCalls].sort((a, b) =>
             a.range.start.line !== b.range.start.line
@@ -5821,17 +5865,66 @@ async function verifyAndScanEntries (
                 }
             }
 
-            // Record caller -> script injected variables using ONLY bindings available at the run point,
-            // and downgrade ONLY when the executed script actually references that colliding leading identifier
-            // (or has ambiguous imports).
-            const callerVarsAtRun = collectCallerVariablesAtRunPoint(
-                runCall.scope,
-                runCall.range.start,
-                prep.sourceIndex,
-                callerCtx?.parentFunctionScopes ?? [],
-                runInsideLoop
+            // Record caller -> script injected variables using bindings available at the run point
+            // (including variables injected by earlier run(...) calls in this or enclosing scopes),
+            // and track caller dynamic taint (eval/load/unresolved-run) for Pass 2 evalc dismissal.
+            const callerVarsAtRun = new Set<string>(
+                collectCallerVariablesAtRunPoint(
+                    runCall.scope,
+                    runCall.range.start,
+                    prep.sourceIndex,
+                    callerCtx?.parentFunctionScopes ?? [],
+                    runInsideLoop
+                )
             )
+            let callerDynamicallyTaintedBeforeRun =
+                (runCall.scope instanceof MatlabGlobalScopeInfo && callerDynamicTaintedScripts.has(prep.key)) ||
+                [runCall.scope, ...(callerCtx?.parentFunctionScopes ?? [])].some(hasDirectLoadCall)
+            const callerParentKeys = new Set<string>(
+                (callerCtx?.parentFunctionScopes ?? [])
+                    .map(ps => scopeKeyByFnScope?.get(ps))
+                    .filter((k): k is string => k != null)
+            )
+            for (const pr of priorRuns) {
+                if (!runInsideLoop && !isPositionAfter(runCall.range.start, pr.afterPos)) {
+                    continue
+                }
+                if (pr.injectedVars === 'all') {
+                    callerDynamicallyTaintedBeforeRun = true
+                } else {
+                    for (const v of pr.injectedVars) {
+                        callerVarsAtRun.add(v)
+                    }
+                }
+            }
+            for (const parentKey of callerParentKeys) {
+                for (const pr of earlierRunStateByScope.get(`${prep.key}|${parentKey}`) ?? []) {
+                    if (pr.injectedVars === 'all') {
+                        callerDynamicallyTaintedBeforeRun = true
+                    } else {
+                        for (const v of pr.injectedVars) {
+                            callerVarsAtRun.add(v)
+                        }
+                    }
+                }
+            }
+            if (!callerDynamicallyTaintedBeforeRun && prep.dynamic.evalCalls.length > 0) {
+                callerDynamicallyTaintedBeforeRun = prep.dynamic.evalCalls.some(ec =>
+                    callerParentKeys.has(ec.scopeKey) ||
+                    (
+                        ec.scopeKey === runCall.scopeKey &&
+                        (
+                            runInsideLoop ||
+                            isPositionAfter(runCall.range.start, ec.range.start) ||
+                            isPositionInsideLoop(prep.sourceIndex, ec.scope, ec.range.start)
+                        )
+                    )
+                )
+            }
             for (const executedScript of scriptInfoRes.scripts) {
+                if (callerDynamicallyTaintedBeforeRun) {
+                    callerDynamicTaintedScripts.add(executedScript.key)
+                }
                 let scriptCallerSet = callerInjectedVarsByScriptKey.get(executedScript.key)
                 if (scriptCallerSet == null) {
                     scriptCallerSet = new Set<string>()
@@ -5890,6 +5983,8 @@ async function verifyAndScanEntries (
                         otherCtx?.parentFunctionScopes.includes(evalCall.scope) === true
                 }
                 const scopeHasRun = prep.dynamic.runCalls.some(rc => isRelatedScope(rc.scopeKey))
+                const scopeHasLoad = prep.ownedScopes.some(sc => isRelatedScope(sc.scopeKey) && hasDirectLoadCall(sc.scope))
+                const scriptCallerTainted = evalCall.scope instanceof MatlabGlobalScopeInfo && callerDynamicTaintedScripts.has(prep.key)
                 const hasPriorOrLoopEval = sortedEvals.some(other =>
                     other !== evalCall &&
                     isRelatedScope(other.scopeKey) &&
@@ -5899,18 +5994,29 @@ async function verifyAndScanEntries (
                         isPositionInsideLoop(prep.sourceIndex, other.scope, other.range.start)
                     )
                 )
-                const handler = prep.sourceIndex == null || scopeHasRun || hasPriorOrLoopEval
-                    ? null
-                    : capturedErrorHandler(prep.sourceIndex, evalCall)
-                const directCallee = handler == null && !scopeHasRun && !hasPriorOrLoopEval
-                    ? (target.kind === 'test_method' && new RegExp('\\b' + target.name + '\\b', 'i').test(evalCall.expression)
-                            ? null
-                            : capturedDirectCall(evalCall.expression, binding.name))
-                    : null
+                const evalEnvTainted = scopeHasRun || scopeHasLoad || scriptCallerTainted || hasPriorOrLoopEval
                 const enclosingScopes: Array<MatlabFunctionScopeInfo | MatlabGlobalScopeInfo> = [
                     ...(evalScopeCtx?.parentFunctionScopes ?? []),
                     evalCall.scope
                 ]
+                const evalSourceIndex = prep.sourceIndex
+                const rawHandler = evalSourceIndex == null || evalEnvTainted
+                    ? null
+                    : capturedErrorHandler(evalSourceIndex, evalCall)
+                const handler = rawHandler != null && (
+                    evalSourceIndex == null ||
+                    !enclosingScopes.some(s =>
+                        s instanceof MatlabFunctionScopeInfo &&
+                        parsePersistentDeclarations(evalSourceIndex, s).has(rawHandler.name)
+                    )
+                )
+                    ? rawHandler
+                    : null
+                const directCallee = handler == null && !evalEnvTainted
+                    ? (target.kind === 'test_method' && new RegExp('\\b' + target.name + '\\b', 'i').test(evalCall.expression)
+                            ? null
+                            : capturedDirectCall(evalCall.expression, binding.name))
+                    : null
                 const directLead = directCallee?.split('.')[0]
                 const injectedBeforeEval = directLead != null && (
                     scriptInjectedVarsAfterRunByScope.get(evalScopeId)?.some(
@@ -5930,7 +6036,11 @@ async function verifyAndScanEntries (
                         s.variables.has(directLead) ||
                         s.globals.has(directLead) ||
                         s.functionScopes.has(directLead) ||
-                        (s instanceof MatlabFunctionScopeInfo && (s.inputArgs.has(directLead) || s.outputArgs.has(directLead)))
+                        (s instanceof MatlabFunctionScopeInfo && (
+                            s.inputArgs.has(directLead) ||
+                            s.outputArgs.has(directLead) ||
+                            (prep.sourceIndex != null && parsePersistentDeclarations(prep.sourceIndex, s).has(directLead))
+                        ))
                     ) ||
                     (!directCallee.includes('.') && (
                         prep.codeInfo.globalScopeInfo.functionScopes.has(directCallee) ||

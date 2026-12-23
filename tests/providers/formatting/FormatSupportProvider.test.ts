@@ -215,6 +215,20 @@ describe('FormatSupportProvider', () => {
             assert.ok(Array.isArray(zeroWidth) && zeroWidth.length === 1)
             assert.strictEqual(zeroWidth[0].range.start.line, 2)
             assert.strictEqual(zeroWidth[0].range.end.line, 2)
+
+            // L9: out-of-bounds range clamps cleanly and inverted range returns []
+            const clamped = await formatSupportProvider.handleDocumentRangeFormatRequest(
+                { textDocument: { uri: 'file:///test.m' }, options: { insertSpaces: true, tabSize: 4 }, range: Range.create(0, 0, 999, 0) },
+                documentManager
+            )
+            assert.ok(Array.isArray(clamped) && clamped.length === 1)
+            assert.strictEqual(clamped[0].range.end.line, 4)
+
+            const inverted = await formatSupportProvider.handleDocumentRangeFormatRequest(
+                { textDocument: { uri: 'file:///test.m' }, options: { insertSpaces: true, tabSize: 4 }, range: Range.create(4, 0, 2, 0) },
+                documentManager
+            )
+            assert.deepStrictEqual(inverted, [])
         })
     })
 })

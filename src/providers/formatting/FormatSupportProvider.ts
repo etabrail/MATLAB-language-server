@@ -77,16 +77,21 @@ class FormatSupportProvider {
         await this.mvm.waitUntilReady()
 
         try {
+            const maxLine = Math.max(0, doc.lineCount - 1)
             let startLine = 0
-            let endLine = doc.lineCount - 1
+            let endLine = maxLine
 
             if (formatRange != null) {
-                // Get range to format. Collapse endLine only when end is at character 0 of a
-                // strictly subsequent line (never collapsing zero-width `(5, 0)..(5, 0)` into line 4).
-                startLine = formatRange.start.line
-                endLine = (formatRange.end.character === 0 && formatRange.end.line > formatRange.start.line)
+                // Clamp requested range to valid document line bounds and collapse endLine only when
+                // end is at character 0 of a strictly subsequent line.
+                startLine = Math.max(0, Math.min(maxLine, formatRange.start.line))
+                const rawEnd = (formatRange.end.character === 0 && formatRange.end.line > formatRange.start.line)
                     ? formatRange.end.line - 1
                     : formatRange.end.line
+                endLine = Math.max(0, Math.min(maxLine, rawEnd))
+                if (startLine > endLine) {
+                    return []
+                }
             }
 
             const originalText = doc.getText()

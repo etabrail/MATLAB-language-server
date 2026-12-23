@@ -2,7 +2,7 @@
 
 import assert from 'assert'
 import { Position } from 'vscode-languageserver'
-import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
+import FileInfoIndex, { CodeInfo, MatlabFunctionScopeInfo } from '../../src/indexing/FileInfoIndex'
 import {
     describeStructShape,
     FieldPathEngineDependencies,
@@ -10,6 +10,7 @@ import {
 } from '../../src/indexing/FieldPathEngine'
 import {
     getPrimaryArgumentsOutputType,
+    parseArgumentsBlockTypes,
     parseArgumentsOutputTypes
 } from '../../src/indexing/DynamicDispatchAnalyzer'
 import { collectOwnedScopes, SourceIndex } from '../../src/indexing/MatlabSourceRecovery'
@@ -71,7 +72,7 @@ function makeSimpleClassCodeInfo (
     src: string,
     options: {
         packageName?: string
-        methods?: Array<{ name: string, line: number, endLine: number, isStatic?: boolean, outputArgs?: string[], argumentsBlocks?: Array<{ range: RangeTuple }> }>
+        methods?: Array<{ name: string, line: number, endLine: number, isStatic?: boolean, inputArgs?: string[], outputArgs?: string[], argumentsBlocks?: Array<{ range: RangeTuple }> }>
     } = {}
 ): CodeInfo {
     const lines = src.split('\n')
@@ -114,7 +115,7 @@ function makeSimpleClassCodeInfo (
                         nestedScopes: [],
                         isConstructor: false,
                         isStaticMethod: m.isStatic ?? false,
-                        inputArgs: [],
+                        inputArgs: m.inputArgs ?? [],
                         outputArgs: m.outputArgs ?? [],
                         argumentsBlocks: m.argumentsBlocks ?? []
                     }
@@ -525,7 +526,7 @@ describe('ArgumentsBlockAnalysis (Phase 2 Component 2)', () => {
             assert.ok(shape.fields.Beta != null, 'Expected Beta from defaultCfg()')
         })
 
-        it('handles omitted optional positional args before Name=Value, repeating args before nvIdx, conditional NV defaults, and struct(args{:}, b=s) (C11/C12/H20/H22/H23/M18/M19)', async () => {
+        it('handles omitted optional positional args before Name=Value, repeating args, conditional NV defaults, and struct(args{:}, b=s) (C11/C12/H22/H23/M18/M19)', async () => {
             const ws = makeFieldWorkspace()
 
             // C11 + H22: omitted optional positional arg `y` before `Cfg=s`
@@ -628,7 +629,7 @@ describe('ArgumentsBlockAnalysis (Phase 2 Component 2)', () => {
             assert.ok(chainedSUsages.coverageCauses.length > 0, 'Expected partial taint on trailing-segment NV escape')
         })
 
-        it('enforces polymorphism, R2019b+ wildcard/private precedence, enclosing shadowing, and non-self (~, x) guards in StaticReceiverTypeResolver (C4/C7/C8/C9/C10/H16)', async () => {
+        it('enforces polymorphism, R2019b+ wildcard/private precedence, and out-of-workspace shadowing in StaticReceiverTypeResolver (C7/C8/C9)', async () => {
             const fileInfoIndex = new FileInfoIndex()
             const resolveMap = new Map<string, string>()
             const privateMap = new Map<string, string>()
@@ -724,6 +725,298 @@ describe('ArgumentsBlockAnalysis (Phase 2 Component 2)', () => {
             const wcScopes = collectOwnedScopes(wcEntry.codeInfo!, wcSource)
             const wcCtx = wcScopes.find(s => s.scope === wcEntry.codeInfo!.globalScopeInfo.functionScopes.get('testExtWildcard')!.functionScopeInfo)!
             assert.strictEqual((await resolveStaticReceiverClass('x', wcCtx, wcEntry.codeInfo!, wcUri, wcSource, wcScopes, deps)).kind, 'not_found')
+        })
+
+        it('closes Phase 3.1 regressions: specialized omitted positional defaults (H14), leading ~ repeating (M13), struct(args{:}) taint (M15), single-line reassignment (C11), (~, x)/load/@Class method/numeric/wildcard ambiguity (C4/C10/H17/M14)', async () => {
+            // H14: specialized call with omitted positional arg before Name=Value still evaluates posDef.defaultExpr
+            const ws = makeFieldWorkspace()
+            const specCalleeSrc = [
+                'function out = specOpt(k, y, opts)',
+                '    arguments',
+                '        k (1,1) string',
+                '        y struct = struct(b=7)',
+                '        opts.Cfg struct = struct(m=0)',
+                '    end',
+                '    out = y.(k) + opts.Cfg.m;',
+                'end'
+            ].join('\n')
+            const specCallerSrc = [
+                'function r = callSpecOpt()',
+                '    s = struct(m=5);',
+                '    r = specOpt("b", Cfg=s);',
+                'end'
+            ].join('\n')
+            const specCalleeUri = ws.addFile('file:///repo/specOpt.m', specCalleeSrc)
+            ws.addFile('file:///repo/callSpecOpt.m', specCallerSrc)
+            const bUsages = await ws.queryUsages(specCalleeUri, findPos(specCalleeSrc, 'b=7', 0))
+            assert.strictEqual(bUsages.outcome, 'analyzed')
+            assert.ok(bUsages.producers.length >= 1, 'Expected omitted default y.b producer in specialized call')
+            assert.ok(bUsages.readers.length >= 1, 'Expected specialized y.(k) read on omitted default y.b')
+
+            // M13: leading `~` in `arguments (Repeating)` sets firstRepeatingParamIndex to slot 0 (not slot 1)
+            const tildeRepSrc = [
+                'function out = tildeRep(~, x, opts)',
+                '    arguments (Repeating)',
+                '        ~',
+                '        x',
+                '    end',
+                '    arguments',
+                '        opts.Cfg struct = struct(m=0)',
+                '    end',
+                '    out = opts.Cfg.m;',
+                'end'
+            ].join('\n')
+            const tildeCallerSrc = [
+                'function r = callTildeRep()',
+                '    s = struct(m=9);',
+                '    r = tildeRep(\'Cfg\', s);',
+                'end'
+            ].join('\n')
+            ws.addFile('file:///repo/tildeRep.m', tildeRepSrc)
+            const tildeCallerUri = ws.addFile('file:///repo/callTildeRep.m', tildeCallerSrc)
+            const tildeUsages = await ws.queryUsages(tildeCallerUri, findPos(tildeCallerSrc, 'm=9', 0))
+            assert.strictEqual(tildeUsages.outcome, 'analyzed')
+            assert.ok(tildeUsages.coverageCauses.length > 0, 'Expected partial taint when leading ~ starts repeating block at index 0')
+
+            // M15: struct(args{:}, b=s) attaches reader/existence_check taint to struct payload inside dynamic args{:}
+            const m15Src = [
+                'function out = dynCellStruct()',
+                '    p = struct(secret=1);',
+                '    args = {\'a\', p};',
+                '    out = struct(args{:}, b=struct(ok=2));',
+                '    disp(out.b.ok);',
+                'end'
+            ].join('\n')
+            const m15Uri = ws.addFile('file:///repo/dynCellStruct.m', m15Src)
+            const pUsages = await ws.queryUsages(m15Uri, findPos(m15Src, 'secret=1', 0))
+            assert.strictEqual(pUsages.outcome, 'analyzed')
+            assert.ok(pUsages.coverageCauses.length > 0, 'Expected dynamic_field_access taint on struct passed via args{:}')
+
+            // C11: single-line body reassignment invalidates arguments-block declared type (while control without reassignment resolves!)
+            const singleLineSrc = 'function run(x); arguments; x (1,1) double; end; x = Other(); end'
+            const singleLineCi: CodeInfo = {
+                package: '',
+                sections: [],
+                classReferences: [],
+                conditionalBlocks: [],
+                hasClassInfo: false,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [{
+                        declarationNameId: { name: 'run', range: [0, 9, 0, 12] },
+                        range: [0, 0, 0, singleLineSrc.length],
+                        isPublic: true,
+                        isPrototype: false,
+                        variableDefinitions: [
+                            { name: 'x', range: [0, 13, 0, 14], components: [{ name: 'x', range: [0, 13, 0, 14] }] },
+                            { name: 'x', range: [0, 28, 0, 29], components: [{ name: 'x', range: [0, 28, 0, 29] }] },
+                            { name: 'x', range: [0, 49, 0, 50], components: [{ name: 'x', range: [0, 49, 0, 50] }] }
+                        ],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        nestedScopes: [],
+                        isConstructor: false,
+                        isStaticMethod: false,
+                        inputArgs: ['x'],
+                        outputArgs: [],
+                        argumentsBlocks: [{ range: [0, 17, 0, 47] }]
+                    }]
+                }
+            }
+            const singleLineIndex = new FileInfoIndex()
+            const singleLineUri = toCanonicalFileUri('file:///repo/run.m')
+            singleLineIndex.parseAndStoreCodeInfo(singleLineUri, singleLineCi, singleLineSrc)
+            const singleLineEntry = singleLineIndex.getEntry(singleLineUri)!
+            const singleLineFn = singleLineEntry.codeInfo!.globalScopeInfo.functionScopes.get('run')!.functionScopeInfo!
+            assert.strictEqual(parseArgumentsBlockTypes(SourceIndex.forEntry(singleLineEntry)!, singleLineFn).has('x'), false)
+
+            const cleanSingleSrc = 'function runOk(x); arguments; x (1,1) double; end; disp(x); end'
+            const cleanSingleCi: CodeInfo = {
+                package: '',
+                sections: [],
+                classReferences: [],
+                conditionalBlocks: [],
+                hasClassInfo: false,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [{
+                        declarationNameId: { name: 'runOk', range: [0, 9, 0, 14] },
+                        range: [0, 0, 0, cleanSingleSrc.length],
+                        isPublic: true,
+                        isPrototype: false,
+                        variableDefinitions: [
+                            { name: 'x', range: [0, 15, 0, 16], components: [{ name: 'x', range: [0, 15, 0, 16] }] },
+                            { name: 'x', range: [0, 30, 0, 31], components: [{ name: 'x', range: [0, 30, 0, 31] }] }
+                        ],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [],
+                        globals: [],
+                        nestedScopes: [],
+                        isConstructor: false,
+                        isStaticMethod: false,
+                        inputArgs: ['x'],
+                        outputArgs: [],
+                        argumentsBlocks: [{ range: [0, 19, 0, 49] }]
+                    }]
+                }
+            }
+            const cleanSingleUri = toCanonicalFileUri('file:///repo/runOk.m')
+            singleLineIndex.parseAndStoreCodeInfo(cleanSingleUri, cleanSingleCi, cleanSingleSrc)
+            const cleanSingleEntry = singleLineIndex.getEntry(cleanSingleUri)!
+            const cleanSingleFn = cleanSingleEntry.codeInfo!.globalScopeInfo.functionScopes.get('runOk')!.functionScopeInfo!
+            assert.strictEqual(parseArgumentsBlockTypes(SourceIndex.forEntry(cleanSingleEntry)!, cleanSingleFn).get('x'), 'double')
+
+            // C4 / C10 / H17 / M14 in StaticReceiverTypeResolver
+            const idx = new FileInfoIndex()
+            const resolveMap = new Map<string, string>()
+            const addCls = (rawUri: string, name: string, src: string, pkg = ''): string => {
+                const uri = toCanonicalFileUri(rawUri)
+                idx.parseAndStoreCodeInfo(uri, makeSimpleClassCodeInfo(name, src, { packageName: pkg }), src)
+                resolveMap.set(pkg.length > 0 ? `${pkg}.${name}` : name, uri)
+                return uri
+            }
+            addCls('file:///repo/Other.m', 'Other', 'classdef Other\nend\n')
+            addCls('file:///repo/+p1/Dup.m', 'Dup', 'classdef Dup\nend\n', 'p1')
+            addCls('file:///repo/+p2/Dup.m', 'Dup', 'classdef Dup\nend\n', 'p2')
+
+            // C4: (~, x) method with requireSingleParamForSelfReceiver=true must NOT treat x as self, while ok(x) DOES!
+            const c4Src = [
+                'classdef Host',
+                '    methods',
+                '        function run(~, x)',
+                '            y = x;',
+                '        end',
+                '        function ok(x)',
+                '            y = x;',
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const c4Uri = toCanonicalFileUri('file:///repo/Host.m')
+            idx.parseAndStoreCodeInfo(c4Uri, makeSimpleClassCodeInfo('Host', c4Src, {
+                methods: [
+                    { name: 'run', inputArgs: ['x'], line: 2, endLine: 4 },
+                    { name: 'ok', inputArgs: ['x'], line: 5, endLine: 7 }
+                ]
+            }), c4Src)
+            resolveMap.set('Host', c4Uri)
+
+            // C10: load(...) taints function scope (while clean version resolves to Other!)
+            const c10Src = [
+                'function runLoad(x)',
+                '    arguments',
+                '        x (1,1) Other',
+                '    end',
+                '    load("saved.mat");',
+                'end'
+            ].join('\n')
+            const c10Uri = toCanonicalFileUri('file:///repo/runLoad.m')
+            const c10Ci = buildFunctionCodeInfoWithArgs(c10Src)
+            c10Ci.globalScope.functionScopes[0].functionOrUnboundReferences.push({
+                name: 'load',
+                range: [4, 4, 4, 8],
+                components: [{ name: 'load', range: [4, 4, 4, 8] }]
+            })
+            idx.parseAndStoreCodeInfo(c10Uri, c10Ci, c10Src)
+
+            const c10CleanSrc = [
+                'function runClean(x)',
+                '    arguments',
+                '        x (1,1) Other',
+                '    end',
+                '    disp(x);',
+                'end'
+            ].join('\n')
+            const c10CleanUri = toCanonicalFileUri('file:///repo/runClean.m')
+            idx.parseAndStoreCodeInfo(c10CleanUri, buildFunctionCodeInfoWithArgs(c10CleanSrc), c10CleanSrc)
+
+            // H17: @MyClass/foo.m calling 0-arg foo() must NOT resolve to its own isMethod=true output type
+            const h17Src = [
+                'function out = foo(obj)',
+                '    arguments (Output)',
+                '        out (1,1) Other',
+                '    end',
+                '    z = foo();',
+                '    out = obj;',
+                'end'
+            ].join('\n')
+            const h17Uri = toCanonicalFileUri('file:///repo/@MyClass/foo.m')
+            idx.parseAndStoreCodeInfo(h17Uri, buildFunctionCodeInfoWithArgs(h17Src), h17Src)
+            const h17Entry = idx.getEntry(h17Uri)!
+            ;(h17Entry.codeInfo!.globalScopeInfo.functionScopes.get('foo')! as { isMethod: boolean }).isMethod = true
+
+            // M14: numeric(1) is NOT a primitive constructor; ambiguous wildcard hit stays ambiguous
+            const m14Src = [
+                'function testNumeric()',
+                '    import p1.*',
+                '    import p2.*',
+                '    a = numeric(1);',
+                '    b = Dup();',
+                'end'
+            ].join('\n')
+            const m14Uri = toCanonicalFileUri('file:///repo/testNumeric.m')
+            const m14Ci = buildFunctionCodeInfoWithArgs(m14Src)
+            m14Ci.globalScope.functionScopes[0].functionOrUnboundReferences.push(
+                { name: 'import', range: [1, 4, 1, 10], components: [{ name: 'import', range: [1, 4, 1, 10] }] },
+                { name: 'import', range: [2, 4, 2, 10], components: [{ name: 'import', range: [2, 4, 2, 10] }] }
+            )
+            idx.parseAndStoreCodeInfo(m14Uri, m14Ci, m14Src)
+
+            const pathResolver = {
+                getCacheEpoch: () => 1,
+                resolvePathDetailed: async (expr: string): Promise<PathResolutionResult> => {
+                    const hit = resolveMap.get(expr)
+                    return hit != null
+                        ? { status: 'resolved', uri: hit, canonicalKey: canonicalFileKey(hit), fsPath: tryGetNormalizedFsPath(hit) ?? hit }
+                        : { status: 'not_found' }
+                }
+            } as unknown as PathResolver
+            const deps: ClassNameResolutionDeps = {
+                fileInfoIndex: idx,
+                pathResolver,
+                pathEpoch: 1,
+                isUriInWorkspace: (uri: string) => uri.includes('/repo/'),
+                requireSingleParamForSelfReceiver: true
+            }
+
+            const c4Entry = idx.getEntry(c4Uri)!
+            const c4Source = SourceIndex.forEntry(c4Entry)!
+            const c4Scopes = collectOwnedScopes(c4Entry.codeInfo!, c4Source)
+            const c4RunCtx = c4Scopes.find(s => s.scope instanceof MatlabFunctionScopeInfo && s.scope.declarationNameId.name === 'run')!
+            const c4OkCtx = c4Scopes.find(s => s.scope instanceof MatlabFunctionScopeInfo && s.scope.declarationNameId.name === 'ok')!
+            assert.strictEqual((await resolveStaticReceiverClass('x', c4RunCtx, c4Entry.codeInfo!, c4Uri, c4Source, c4Scopes, deps)).kind, 'not_found')
+            assert.strictEqual((await resolveStaticReceiverClass('x', c4OkCtx, c4Entry.codeInfo!, c4Uri, c4Source, c4Scopes, deps)).kind, 'workspace_class')
+
+            const c10Entry = idx.getEntry(c10Uri)!
+            const c10Source = SourceIndex.forEntry(c10Entry)!
+            const c10Scopes = collectOwnedScopes(c10Entry.codeInfo!, c10Source)
+            const c10Ctx = c10Scopes.find(s => s.scope instanceof MatlabFunctionScopeInfo)!
+            assert.strictEqual((await resolveStaticReceiverClass('x', c10Ctx, c10Entry.codeInfo!, c10Uri, c10Source, c10Scopes, deps)).kind, 'not_found')
+
+            const c10CleanEntry = idx.getEntry(c10CleanUri)!
+            const c10CleanSource = SourceIndex.forEntry(c10CleanEntry)!
+            const c10CleanScopes = collectOwnedScopes(c10CleanEntry.codeInfo!, c10CleanSource)
+            const c10CleanCtx = c10CleanScopes.find(s => s.scope instanceof MatlabFunctionScopeInfo)!
+            assert.strictEqual((await resolveStaticReceiverClass('x', c10CleanCtx, c10CleanEntry.codeInfo!, c10CleanUri, c10CleanSource, c10CleanScopes, deps)).kind, 'workspace_class')
+
+            const h17Source = SourceIndex.forEntry(h17Entry)!
+            const h17Scopes = collectOwnedScopes(h17Entry.codeInfo!, h17Source)
+            const h17Ctx = h17Scopes.find(s => s.scope instanceof MatlabFunctionScopeInfo)!
+            assert.strictEqual((await resolveStaticReceiverClass('z', h17Ctx, h17Entry.codeInfo!, h17Uri, h17Source, h17Scopes, deps)).kind, 'not_found')
+
+            const m14Entry = idx.getEntry(m14Uri)!
+            const m14Source = SourceIndex.forEntry(m14Entry)!
+            const m14Scopes = collectOwnedScopes(m14Entry.codeInfo!, m14Source)
+            const m14Ctx = m14Scopes.find(s => s.scope instanceof MatlabFunctionScopeInfo)!
+            assert.strictEqual((await resolveStaticReceiverClass('a', m14Ctx, m14Entry.codeInfo!, m14Uri, m14Source, m14Scopes, deps)).kind, 'not_found')
+            assert.strictEqual((await resolveStaticReceiverClass('b', m14Ctx, m14Entry.codeInfo!, m14Uri, m14Source, m14Scopes, deps)).kind, 'ambiguous')
         })
     })
 })

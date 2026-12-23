@@ -16,6 +16,7 @@ import {
     ActiveImportsSnapshot,
     classifyMethodAttributes,
     extractNamedHandleWithAtOffset,
+    findFunctionHeaderEndOffset,
     getBlockCommentMarkerOnLine,
     isAnonymousHandleSpan,
     isAtStatementStart,
@@ -88,7 +89,7 @@ const CALLER_CAPABLE_DISPATCH_BUILTINS = new Set([
     'builtin'
 ])
 const FUNCTION_TEST_BUILTINS = new Set(['functiontests', 'localfunctions'])
-const BUILTIN_PRIMITIVE_TYPES = new Set([
+export const BUILTIN_PRIMITIVE_TYPES = new Set([
     'double',
     'single',
     'logical',
@@ -110,8 +111,7 @@ const BUILTIN_PRIMITIVE_TYPES = new Set([
     'int32',
     'uint32',
     'int64',
-    'uint64',
-    'numeric'
+    'uint64'
 ])
 
 // ============================================================================
@@ -3237,8 +3237,9 @@ export function parseArgumentsBlockTypes (
             }
             let hasBodyReassignment = false
             if (varInfo != null) {
+                const headerEndOffset = findFunctionHeaderEndOffset(sourceIndex, fnScope)
                 for (const def of varInfo.definitions) {
-                    const inHeader = def.range.start.line === fnScope.range.start.line
+                    const inHeader = sourceIndex.positionToOffset(def.range.start) < headerEndOffset
                     const inArgBlock = fnScope.argumentsBlocks.some(b => isPositionWithinRange(def.range.start, b))
                     if (!inHeader && !inArgBlock) {
                         hasBodyReassignment = true

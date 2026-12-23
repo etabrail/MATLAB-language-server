@@ -403,4 +403,121 @@ describe('TypeHierarchyProvider', () => {
         assert.deepStrictEqual(await h.provider.handleSubtypes({ item: basePrepared![0] }, h.documentManager), [])
         assert.ok(sealedUri.length > 0)
     })
+
+    it('enforces same-file constructor check (H15), restricts arguments-block exemption to type positions (M12), and lets R2019b+ exact imports outrank local helpers (L8)', async () => {
+        const h = createHarness()
+        const targetUri = h.addClass('file:///repo/+pkg/Target.m', 'Target', 'classdef Target\nend\n', { packageName: 'pkg' })
+        const bareUri = h.addClass('file:///repo/Base.m', 'Base', 'classdef Base\nend\n')
+
+        // H15: @FolderCls/otherMethod.m at same line/col as @FolderCls/FolderCls.m constructor must NOT match constructor
+        const folderClsSrc = [
+            'classdef FolderCls',
+            '    methods',
+            '        function obj = FolderCls()',
+            '        end',
+            '    end',
+            'end'
+        ].join('\n')
+        const folderClsCodeInfo = makeClassCodeInfo('FolderCls', folderClsSrc)
+        folderClsCodeInfo.globalScope.classScope!.nestedScopes.push({
+            declarationNameId: { name: 'FolderCls', range: [2, 23, 2, 32] },
+            range: [2, 8, 3, 11],
+            isPublic: true,
+            isPrototype: false,
+            variableDefinitions: [],
+            variableReferences: [],
+            functionOrUnboundReferences: [],
+            globals: [],
+            nestedScopes: [],
+            isConstructor: true,
+            isStaticMethod: false,
+            inputArgs: [],
+            outputArgs: ['obj'],
+            argumentsBlocks: []
+        })
+        const folderClsUri = toCanonicalFileUri('file:///repo/@FolderCls/FolderCls.m')
+        h.fileInfoIndex.markDocumentOpen(folderClsUri, 1)
+        h.docs.set(folderClsUri, TextDocument.create(folderClsUri, 'matlab', 1, folderClsSrc))
+        h.fileInfoIndex.parseAndStoreCodeInfo(folderClsUri, folderClsCodeInfo, folderClsSrc)
+
+        const otherMethodSrc = [
+            'function otherMethod(obj)',
+            '    % padding',
+            '    x = 1234567890;    notAClass = 1;',
+            'end'
+        ].join('\n')
+        const otherMethodUri = h.addFile('file:///repo/@FolderCls/otherMethod.m', 'otherMethod', otherMethodSrc)
+        const folderEntry = h.fileInfoIndex.getEntry(folderClsUri)!
+        const otherEntry = h.fileInfoIndex.getEntry(otherMethodUri)!
+        otherEntry.codeInfo!.associatedClassInfo = folderEntry.codeInfo!.globalScopeInfo.classScope
+        // Cursor at (2, 24) matches FolderCls constructor range in FolderCls.m, NOT in otherMethod.m!
+        assert.strictEqual(
+            await h.provider.handlePrepareTypeHierarchy({ textDocument: { uri: otherMethodUri }, position: Position.create(2, 24) }, h.documentManager),
+            null
+        )
+
+        // M12: parameter named `Base` in `arguments` block must NOT falsely resolve to class `Base`,
+        // while type position `x (1,1) Base` MUST resolve to class `Base`.
+        const argsSrc = [
+            'function demo(Base, x)',
+            '    arguments',
+            '        Base (1,1) double',
+            '        x (1,1) Base',
+            '    end',
+            'end'
+        ].join('\n')
+        const argsCi = makeFunctionCodeInfo('demo', argsSrc)
+        argsCi.globalScope.functionScopes[0].inputArgs = ['Base', 'x']
+        argsCi.globalScope.functionScopes[0].argumentsBlocks = [{ range: [1, 4, 4, 7] }]
+        const argsUri = h.addFile('file:///repo/demo.m', 'demo', argsSrc, argsCi)
+
+        // Parameter name `Base` at line 2 col 9 -> null (shadowed by parameter, not a type position)
+        assert.strictEqual(
+            await h.provider.handlePrepareTypeHierarchy({ textDocument: { uri: argsUri }, position: Position.create(2, 9) }, h.documentManager),
+            null
+        )
+        // Type annotation `Base` at line 3 col 17 -> resolves to Base.m
+        const onType = await h.provider.handlePrepareTypeHierarchy(
+            { textDocument: { uri: argsUri }, position: Position.create(3, 17) },
+            h.documentManager
+        )
+        assert.strictEqual(onType?.[0].uri, bareUri)
+
+        // L8: R2019b+ exact import `import pkg.Target` outranks file-local `function Target()`
+        const impSrc = [
+            'function caller()',
+            '    import pkg.Target',
+            '    t = Target();',
+            'end',
+            'function Target()',
+            'end'
+        ].join('\n')
+        const impCi = makeFunctionCodeInfo('caller', impSrc)
+        impCi.globalScope.functionScopes[0].range = [0, 0, 3, 3]
+        impCi.globalScope.functionScopes[0].functionOrUnboundReferences = [
+            { name: 'import', range: [1, 4, 1, 10], components: [{ name: 'import', range: [1, 4, 1, 10] }] }
+        ]
+        impCi.globalScope.functionScopes.push({
+            declarationNameId: { name: 'Target', range: [4, 9, 4, 15] },
+            range: [4, 0, 5, 3],
+            isPublic: false,
+            isPrototype: false,
+            variableDefinitions: [],
+            variableReferences: [],
+            functionOrUnboundReferences: [],
+            globals: [],
+            nestedScopes: [],
+            isConstructor: false,
+            isStaticMethod: false,
+            inputArgs: [],
+            outputArgs: [],
+            argumentsBlocks: []
+        })
+        const impUri = h.addFile('file:///repo/callerImp.m', 'caller', impSrc, impCi)
+        const fromImp = await h.provider.handlePrepareTypeHierarchy(
+            { textDocument: { uri: impUri }, position: Position.create(2, 9) },
+            h.documentManager
+        )
+        assert.strictEqual(fromImp?.[0].uri, targetUri)
+    })
 })

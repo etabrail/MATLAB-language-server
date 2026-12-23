@@ -4,7 +4,7 @@ import * as fs from 'fs/promises'
 import * as path from 'path'
 import { canonicalFileKey, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
 import { MatlabClassdefInfo, MatlabCodeInfo, MatlabFunctionScopeInfo, MatlabGlobalScopeInfo, NamedRange } from './FileInfoIndex'
-import { classifyMethodAttributes, SourceIndex } from './MatlabSourceRecovery'
+import { classifyMethodAttributes, hasSingleExplicitParameter, SourceIndex } from './MatlabSourceRecovery'
 import { capturedCode, CdDispatchCall, EvalDispatchCall, RunDispatchCall, TestSelection } from './DynamicDispatchAnalyzer'
 
 type Scope = MatlabFunctionScopeInfo | MatlabGlobalScopeInfo
@@ -64,7 +64,7 @@ export function capturedErrorHandler (source: SourceIndex, call: EvalDispatchCal
     const code = capturedCode(call.expression)
     if (code == null) return null
     const invocation = /^\s*(\w+)\.verifyError\(\s*(\w+)\s*,\s*'[A-Za-z]\w*(?::\w+)+'\s*\);\s*$/.exec(code)
-    if (invocation == null || call.scope.inputArgs.size !== 1 || !call.scope.inputArgs.has(invocation[1])) return null
+    if (invocation == null || !hasSingleExplicitParameter(source, call.scope, invocation[1])) return null
     const receiverWholeDefs = call.scope.variables.get(invocation[1])?.definitions.filter(d => d.components.length === 1).length ?? 0
     if (receiverWholeDefs > 1) return null
     const hasNestedDef = (parent: MatlabFunctionScopeInfo, varName: string): boolean => {

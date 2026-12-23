@@ -3188,4 +3188,227 @@ describe('Wave 5 Reference Soundness Passes 3-5 & Static Inheritance/Receivers',
             causeCode: 'script_target_unresolved'
         })
     })
+
+    it('Phase 3.1 regressions: static-method load/self receiver bypasses (C11), (~, x) local shadowing bypass (C12), and load/persistent/caller-eval evalc dismissal (C13)', async () => {
+        // C11: load-tainted typed variable AND (~, x) typed property must NOT skip static-method receiver checks
+        const h11 = createHarness()
+        const baseUri = h11.addFile(
+            'file:///repo/Base.m',
+            makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'Base', range: [0, 9, 0, 13] },
+                        range: [0, 0, 5, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [{ name: 'methods (Static)', range: [1, 4, 4, 7] }],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [makeFn('baseStatic', [2, 17, 2, 27], [2, 8, 3, 11], { isStaticMethod: true })]
+                    }
+                }
+            }),
+            'classdef Base\n    methods (Static)\n        function baseStatic()\n        end\n    end\nend\n'
+        )
+        const otherUri = h11.addFile(
+            'file:///repo/Other.m',
+            makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'Other', range: [0, 9, 0, 14] },
+                        range: [0, 0, 1, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: []
+                    }
+                }
+            }),
+            'classdef Other\nend\n'
+        )
+        const loadCallerSrc = [
+            'function loadCaller(x)',
+            '    arguments',
+            '        x (1,1) Other',
+            '    end',
+            "    load('snap.mat');",
+            '    x.baseStatic();',
+            'end'
+        ].join('\n')
+        const loadCallerUri = h11.addFile(
+            'file:///repo/loadCaller.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('loadCaller', [0, 9, 0, 19], [0, 0, 6, 3], {
+                        inputArgs: ['x'],
+                        argumentsBlocks: [{ range: [1, 4, 3, 7] }],
+                        variableDefinitions: [makeRef(0, 20, 'x'), makeRef(2, 8, 'x')],
+                        variableReferences: [makeRef(0, 20, 'x'), makeRef(2, 8, 'x'), makeRef(5, 4, 'x.baseStatic')],
+                        functionOrUnboundReferences: [makeRef(4, 4, 'load')]
+                    })]
+                }
+            }),
+            loadCallerSrc
+        )
+        h11.resolveMap.set('Base', h11.resolved(baseUri))
+        h11.resolveMap.set('Other', h11.resolved(otherUri))
+
+        const c11LoadRes = await h11.query(baseUri, 2, 19, false)
+        assert.strictEqual(c11LoadRes.status, 'partial')
+        assert.ok((c11LoadRes.unresolvedCandidates ?? []).some(u => canonicalFileKey(u.uri) === canonicalFileKey(loadCallerUri)))
+
+        // C12: `function run(~, x); targetFn(x); end` on Host with method `targetFn` must NOT falsely shadow top-level `targetFn.m`
+        const h12 = createHarness()
+        const targetFnUri = h12.addFile(
+            'file:///repo/targetFn.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('targetFn', [0, 9, 0, 17], [0, 0, 1, 3], { inputArgs: ['v'] })]
+                }
+            }),
+            'function targetFn(v)\nend\n'
+        )
+        const hostSrc = [
+            'classdef Host',
+            '    methods',
+            '        function targetFn(obj)',
+            '        end',
+            '        function run(~, x)',
+            '            targetFn(x);',
+            '        end',
+            '    end',
+            'end'
+        ].join('\n')
+        const hostUri = h12.addFile(
+            'file:///repo/Host.m',
+            makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'Host', range: [0, 9, 0, 13] },
+                        range: [0, 0, 8, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [{ name: 'methods', range: [1, 4, 7, 7] }],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('targetFn', [2, 17, 2, 25], [2, 8, 3, 11], { inputArgs: ['obj'], isMethod: true }),
+                            makeFn('run', [4, 17, 4, 20], [4, 8, 6, 11], {
+                                inputArgs: ['x'],
+                                isMethod: true,
+                                variableDefinitions: [makeRef(4, 24, 'x')],
+                                variableReferences: [makeRef(4, 24, 'x'), makeRef(5, 21, 'x')],
+                                functionOrUnboundReferences: [{ ...makeRef(5, 12, 'targetFn'), firstArgIdName: 'x' }]
+                            })
+                        ]
+                    }
+                }
+            }),
+            hostSrc
+        )
+        h12.resolveMap.set('targetFn', h12.resolved(targetFnUri))
+        h12.resolveMap.set('Host', h12.resolved(hostUri))
+
+        const c12Res = await h12.query(targetFnUri, 0, 10, false)
+        assert.ok(
+            c12Res.locations.some(loc => canonicalFileKey(loc.uri) === canonicalFileKey(hostUri) && loc.range.start.line === 5),
+            'Expected targetFn(x) inside (~, x) method to resolve to top-level targetFn.m (not falsely shadowed)'
+        )
+
+        // C13: evalc directCallee dismissal refused when enclosing function has load(...) or persistent matching callee
+        const h13 = createHarness()
+        const tgtUri = h13.addFile(
+            'file:///repo/myTarget.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('myTarget', [0, 9, 0, 17], [0, 0, 1, 3])]
+                }
+            }),
+            'function myTarget()\nend\n'
+        )
+        const otherFnUri = h13.addFile(
+            'file:///repo/otherFn.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('otherFn', [0, 9, 0, 16], [0, 0, 1, 3])]
+                }
+            }),
+            'function otherFn()\nend\n'
+        )
+        const loadEvalcSrc = [
+            'function withLoad()',
+            "    load('vars.mat');",
+            "    evalc('otherFn();');",
+            'end'
+        ].join('\n')
+        const loadEvalcUri = h13.addFile(
+            'file:///repo/withLoad.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('withLoad', [0, 9, 0, 17], [0, 0, 3, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'load'), makeRef(2, 4, 'evalc')]
+                    })]
+                }
+            }),
+            loadEvalcSrc
+        )
+        h13.resolveMap.set('myTarget', h13.resolved(tgtUri))
+        h13.resolveMap.set('otherFn', h13.resolved(otherFnUri))
+
+        const c13Res = await h13.query(tgtUri, 0, 10, false)
+        assert.strictEqual(c13Res.status, 'partial')
+        assert.ok(
+            (c13Res.unresolvedCandidates ?? []).some(u => canonicalFileKey(u.uri) === canonicalFileKey(loadEvalcUri)),
+            'Expected evalc inside load-tainted scope NOT to be dismissed'
+        )
+    })
 })

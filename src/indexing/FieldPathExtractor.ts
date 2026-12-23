@@ -4787,6 +4787,7 @@ export function extractFileFieldPathIR (
         }
 
         let firstRepeatingParamIndex: number | null = null
+        let positionalSlotCursor = 0
         for (const argBlock of fnScope.argumentsBlocks) {
             const blockStart = sourceIndex.positionToOffset(argBlock.start)
             const blockEnd = sourceIndex.positionToOffset(argBlock.end)
@@ -4945,6 +4946,16 @@ export function extractFileFieldPathIR (
                 if (trimmed == null) {
                     continue
                 }
+                if (text[trimmed.startOffset] === '~') {
+                    const tildeSlot = positionalSlotCursor
+                    if (isRepeatingBlock) {
+                        firstRepeatingParamIndex = firstRepeatingParamIndex == null
+                            ? tildeSlot
+                            : Math.min(firstRepeatingParamIndex, tildeSlot)
+                    }
+                    positionalSlotCursor += 1
+                    continue
+                }
                 const firstId = readIdentifierAt(text, trimmed.startOffset)
                 if (firstId == null || firstId.endOffset > trimmed.endOffset) {
                     continue
@@ -4957,7 +4968,11 @@ export function extractFileFieldPathIR (
                     firstRepeatingParamIndex = firstRepeatingParamIndex == null
                         ? paramIndex
                         : Math.min(firstRepeatingParamIndex, paramIndex)
+                    positionalSlotCursor = Math.max(positionalSlotCursor, paramIndex + 1)
                     continue
+                }
+                if (text[firstId.endOffset] !== '.') {
+                    positionalSlotCursor = Math.max(positionalSlotCursor, paramIndex + 1)
                 }
 
                 // Locate top-level default `=` inside this statement (skipping comments, block comments, and `...` continuations)

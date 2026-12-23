@@ -26,6 +26,7 @@ import {
 import {
     ActiveImportsSnapshot,
     collectOwnedScopes,
+    findFunctionHeaderEndOffset,
     functionScopeHasShadowingDeclaration,
     getDirectPresumedClassInstanceName,
     getScopeUri,
@@ -38,7 +39,7 @@ import {
     skipHorizontalWhitespaceAndContinuations,
     SourceIndex
 } from './MatlabSourceRecovery'
-import { DYNAMIC_EXECUTION_BUILTINS, getPrimaryArgumentsOutputType, parseArgumentsBlockTypes } from './DynamicDispatchAnalyzer'
+import { BUILTIN_PRIMITIVE_TYPES, DYNAMIC_EXECUTION_BUILTINS, getPrimaryArgumentsOutputType, parseArgumentsBlockTypes } from './DynamicDispatchAnalyzer'
 import PathResolver, { PathResolutionResult } from '../providers/navigation/PathResolver'
 import {
     createFileExternalTarget,
@@ -107,12 +108,7 @@ export type ResolvedClassHandle =
 
 export const SCOPE_TAINT_BUILTINS = new Set([...DYNAMIC_EXECUTION_BUILTINS, 'run', 'load'])
 
-export const BUILTIN_PRIMITIVE_TYPES = new Set([
-    'double', 'single', 'logical', 'char', 'string', 'cell', 'struct',
-    'table', 'timetable', 'datetime', 'duration', 'calendarduration',
-    'categorical', 'function_handle', 'int8', 'uint8', 'int16', 'uint16',
-    'int32', 'uint32', 'int64', 'uint64', 'numeric'
-])
+export { BUILTIN_PRIMITIVE_TYPES, findFunctionHeaderEndOffset }
 
 export function getImportAmbiguityForAlias (
     activeImports: ActiveImportsSnapshot | null | undefined,
@@ -135,22 +131,6 @@ export function getImportAmbiguityForAlias (
         return [...globalReasons, ...aliasReasons]
     }
     return activeImports.isAmbiguous ? activeImports.ambiguityReasons : []
-}
-
-export function findFunctionHeaderEndOffset (
-    sourceIndex: SourceIndex,
-    scope: MatlabFunctionScopeInfo
-): number {
-    const text = sourceIndex.text
-    const nameEnd = sourceIndex.positionToOffset(scope.declarationNameId.range.end)
-    const wsAfterName = skipHorizontalWhitespaceAndContinuations(text, nameEnd)
-    if (!wsAfterName.unterminatedContinuation && text[wsAfterName.offset] === '(') {
-        const afterParen = skipBalancedDelimited(text, wsAfterName.offset)
-        if (afterParen >= 0) {
-            return afterParen
-        }
-    }
-    return nameEnd
 }
 
 export function getRootBodyAssignments (
@@ -913,7 +893,7 @@ async function resolveMonomorphicCallReturnClass (
             }
         }
         const localFn = codeInfo.globalScopeInfo.functionScopes.get(rawExpr)
-        if (localFn?.functionScopeInfo != null) {
+        if (localFn?.functionScopeInfo != null && !localFn.isMethod) {
             if (localFn.isPublic) {
                 // Inside a packaged file (`+pkg/foo.m`), bare `foo(...)` does not call the same-file
                 // primary directly; fail closed rather than falling through to unrelated top-level `foo.m`.
@@ -953,6 +933,8 @@ async function resolveMonomorphicCallReturnClass (
                 wildcardHits.set(extKey, { label: cand, resolved })
             } else if (resolved.kind === 'primitive_type') {
                 wildcardHits.set(`prim:${cand}`, { label: cand, resolved })
+            } else if (resolved.kind === 'ambiguous') {
+                wildcardHits.set(`amb:${cand}`, { label: cand, resolved })
             } else if (rawPath.status === 'resolved') {
                 wildcardHits.set(`raw:${canonicalFileKey(rawPath.uri)}`, { label: cand, resolved: { kind: 'not_found' } })
             } else if (rawParts.length >= 2) {

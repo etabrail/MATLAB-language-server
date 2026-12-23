@@ -555,7 +555,8 @@ async function buildWorkspaceFieldGraphCore (
             callStack: ReadonlySet<string>,
             specializationDepth: number,
             callSiteConditional = false,
-            switchInput?: { expr: FieldExpr, value: FieldStaticValue, emptyRest?: boolean }
+            switchInput?: { expr: FieldExpr, value: FieldStaticValue, emptyRest?: boolean },
+            omittedArgIndices?: ReadonlySet<number>
         ): { readonly outputs: VersionSet[], readonly callerEvalMutated: boolean, readonly baseEvalMutated: boolean } => {
             const recordTarget = (cursorRequest.kind === 'all' || sc.fileKey === targetKey) && switchInput == null
             const hasKeySpecParams = sc.keyParamIndices.length > 0 || sc.keyListParamIndices.length > 0 || keyFacts.domains.fallback(sc) != null
@@ -1693,14 +1694,17 @@ async function buildWorkspaceFieldGraphCore (
                         const slId = iterGraph.allocId('sl')
 
                         let hasDynamicKey = false
+                        const dynamicOperandVersions = new Set<VersionId>()
                         for (const operand of expr.operands) {
-                            evalExpr(operand.keyExpr, conditional, curEnv)
+                            const keyVs = evalExpr(operand.keyExpr, conditional, curEnv)
                             const valVs = operand.valueExpr != null
                                 ? evalExpr(operand.valueExpr, conditional, curEnv)
                                 : new Set<VersionId>()
                             const knownKey = operand.knownKey
                             if (knownKey == null) {
                                 hasDynamicKey = true
+                                for (const id of keyVs) dynamicOperandVersions.add(id)
+                                for (const id of valVs) dynamicOperandVersions.add(id)
                                 continue
                             }
                             if (!isValidMatlabFieldName(knownKey.key) || operand.valueExpr == null) {
@@ -1788,6 +1792,26 @@ async function buildWorkspaceFieldGraphCore (
                                 role: 'producer',
                                 reason: `Dynamic field key in struct(...) literal "${expr.rawText}".`
                             })
+                            if (dynamicOperandVersions.size > 0) {
+                                iterGraph.addTaint(dynamicOperandVersions, {
+                                    uri: sc.uri,
+                                    range: expr.range,
+                                    expression: expr.rawText,
+                                    pathScope: { kind: 'all' },
+                                    kind: 'dynamic_field_access',
+                                    role: 'reader',
+                                    reason: `Struct payload passed through dynamic struct(...) operand in "${expr.rawText}" may have untracked field reads.`
+                                })
+                                iterGraph.addTaint(dynamicOperandVersions, {
+                                    uri: sc.uri,
+                                    range: expr.range,
+                                    expression: expr.rawText,
+                                    pathScope: { kind: 'all' },
+                                    kind: 'dynamic_field_access',
+                                    role: 'existence_check',
+                                    reason: `Struct payload passed through dynamic struct(...) operand in "${expr.rawText}" may have untracked field checks.`
+                                })
+                            }
                         }
                         return new Set([slId])
                     }
@@ -3313,7 +3337,9 @@ async function buildWorkspaceFieldGraphCore (
                             },
                             nextStack,
                             specializationDepth + 1,
-                            conditional
+                            conditional,
+                            undefined,
+                            omittedArgIndices.size > 0 ? omittedArgIndices : undefined
                         )
                         propagateCalleeWorkspaceMutations(
                             callee,
@@ -4589,9 +4615,10 @@ async function buildWorkspaceFieldGraphCore (
             // after `evalExpr` is in scope so default expressions can reference earlier parameters or helpers.
             for (const posDef of sc.positionalParamDefaults) {
                 if (argBindings != null) {
-                    // Specialized call: only evaluate & apply default when the slot was genuinely omitted (`undefined`),
+                    // Specialized call: evaluate & apply default when the slot was genuinely omitted
+                    // (either past `argBindings.length` or explicitly omitted before `Name=Value`),
                     // never when a primitive argument (`new Set()`) was explicitly passed.
-                    if (argBindings[posDef.paramIndex] != null) {
+                    if (argBindings[posDef.paramIndex] != null && omittedArgIndices?.has(posDef.paramIndex) !== true) {
                         continue
                     }
                     const defVs = evalExpr(posDef.defaultExpr, false, env)

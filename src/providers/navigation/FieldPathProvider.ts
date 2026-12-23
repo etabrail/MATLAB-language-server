@@ -148,7 +148,7 @@ class FieldPathProvider {
         )
         this.latestSolve = { key: cacheKey, promise }
         const solved = await promise
-        return this.cacheGeneration === gen && !solved.hadResolverErrors ? solved : undefined
+        return this.cacheGeneration === gen && !solved.hadResolverErrors && !solved.cursorMapTruncated ? solved : undefined
     }
 
     async handleFieldPathUsagesWithStatusRequest (
