@@ -40,7 +40,8 @@ import {
     SourceIndex
 } from './MatlabSourceRecovery'
 import { BUILTIN_PRIMITIVE_TYPES, DYNAMIC_EXECUTION_BUILTINS, getPrimaryArgumentsOutputType, parseArgumentsBlockTypes } from './DynamicDispatchAnalyzer'
-import PathResolver, { PathResolutionResult } from '../providers/navigation/PathResolver'
+import PathResolver from '../providers/navigation/PathResolver'
+import { ExpressionFileResolution, resolveExpressionFileOnly } from './ExpressionFileResolver'
 import {
     createFileExternalTarget,
     createMetadataExternalTarget,
@@ -445,15 +446,6 @@ export function extractSingleAssignmentConstructorExpr (
     }
 }
 
-async function isDirectoryPath (fsPath: string): Promise<boolean> {
-    try {
-        const stats = await fs.stat(fsPath)
-        return stats.isDirectory()
-    } catch {
-        return false
-    }
-}
-
 async function isFilePath (fsPath: string): Promise<boolean> {
     try {
         const stats = await fs.stat(fsPath)
@@ -485,7 +477,7 @@ export interface ClassNameResolutionDeps {
     readonly resolveExpressionFile?: (
         expr: string,
         contextUri: string
-    ) => Promise<PathResolutionResult | { status: 'directory', fsPath: string }>
+    ) => Promise<ExpressionFileResolution>
 }
 
 async function defaultResolvePrivateFile (name: string, contextUri: string): Promise<string | null> {
@@ -505,21 +497,15 @@ async function defaultResolveExpressionFile (
     expr: string,
     contextUri: string,
     pathResolver: PathResolver
-): Promise<PathResolutionResult | { status: 'directory', fsPath: string }> {
-    const res = await pathResolver.resolvePath(expr, contextUri, '')
-    if (res.status === 'error') {
+): Promise<ExpressionFileResolution> {
+    const result = await resolveExpressionFileOnly(expr, contextUri, '', pathResolver)
+    if (result.status === 'error') {
         throw new ResponseError(
             ErrorCodes.InternalError,
-            `PathResolver failed while resolving "${expr}": ${res.message}`
+            `PathResolver failed while resolving "${expr}": ${result.message}`
         )
     }
-    if (res.status !== 'resolved') {
-        return res
-    }
-    if (await isDirectoryPath(res.fsPath)) {
-        return { status: 'directory', fsPath: res.fsPath }
-    }
-    return res
+    return result
 }
 
 /**

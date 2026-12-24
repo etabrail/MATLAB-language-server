@@ -7,7 +7,11 @@ import { FileDynamicDispatchAnalysis } from './DynamicDispatchAnalyzer'
 import { FileIndexEntry } from './FileInfoIndex'
 import { buildCommittedSource } from './CommittedSource'
 import { createFileExternalTarget, FileExternalTarget } from '../providers/navigation/ExternalTarget'
-import { PathResolutionResult } from '../providers/navigation/PathResolver'
+import {
+    isDirectoryPath,
+    PathResolverLike,
+    resolveExpressionFileOnly
+} from './ExpressionFileResolver'
 import * as FileNameUtils from '../utils/FileNameUtils'
 import {
     canonicalFileKey,
@@ -46,16 +50,8 @@ export type RunResolution =
         readonly reason: string
     }
 
-export interface RunPathResolverLike {
-    resolvePath: (
-        expression: string,
-        contextUri: string,
-        scopeKey?: string
-    ) => Promise<PathResolutionResult>
-}
-
 export interface MatlabRunResolverDependencies {
-    readonly pathResolver: RunPathResolverLike
+    readonly pathResolver: PathResolverLike
     readonly lookupEntry: (
         uri: string,
         canonicalKey: string
@@ -84,15 +80,6 @@ export function isScriptEntry (entry: Readonly<FileIndexEntry>): boolean {
     return true
 }
 
-export async function isDirectoryPath (fsPath: string): Promise<boolean> {
-    try {
-        const stats = await fs.stat(fsPath)
-        return stats.isDirectory()
-    } catch {
-        return false
-    }
-}
-
 async function defaultIsRegularFilePath (fsPath: string): Promise<boolean> {
     try {
         const stats = await fs.stat(fsPath)
@@ -109,23 +96,6 @@ async function defaultPathExistsOnDisk (fsPath: string): Promise<boolean> {
     } catch {
         return false
     }
-}
-
-export async function resolveExpressionFileOnly (
-    expression: string,
-    contextUri: string,
-    scopeKey: string,
-    pathResolver: RunPathResolverLike,
-    dirCheck: (fsPath: string) => Promise<boolean> = isDirectoryPath
-): Promise<PathResolutionResult | { status: 'directory', fsPath: string }> {
-    const res = await pathResolver.resolvePath(expression, contextUri, scopeKey)
-    if (res.status !== 'resolved') {
-        return res
-    }
-    if (await dirCheck(res.fsPath)) {
-        return { status: 'directory', fsPath: res.fsPath }
-    }
-    return res
 }
 
 function buildScriptStem (uriOrFsPath: string): string {

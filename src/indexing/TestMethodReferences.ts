@@ -12,7 +12,7 @@ import type {
     UnresolvedCandidateInfo
 } from './CrossFileReferenceEngine'
 import { MatlabClassdefInfo, MatlabCodeInfo, MatlabFunctionScopeInfo } from './FileInfoIndex'
-import { resolveExpressionFileOnly } from './MatlabRunResolver'
+import { resolveExpressionFileOnly } from './ExpressionFileResolver'
 import {
     getDirectPresumedClassInstanceName,
     recoverClassRefMember,

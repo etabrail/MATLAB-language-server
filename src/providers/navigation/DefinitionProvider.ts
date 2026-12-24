@@ -88,7 +88,8 @@ import { RequestType, reportTelemetry } from '../../indexing/SymbolSearchService
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
-import PathResolver, { PathResolutionResult } from './PathResolver'
+import PathResolver from './PathResolver'
+import { ExpressionFileResolution, resolveExpressionFileOnly } from '../../indexing/ExpressionFileResolver'
 import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
 import Logger from '../../logging/Logger'
 import { ActionErrorConditions } from '../../logging/TelemetryUtils'
@@ -874,15 +875,6 @@ function inspectSuperclassDispatchAtPosition (
     }
 }
 
-async function isDirectoryPath (fsPath: string): Promise<boolean> {
-    try {
-        const stats = await fs.stat(fsPath)
-        return stats.isDirectory()
-    } catch {
-        return false
-    }
-}
-
 async function isFilePath (fsPath: string): Promise<boolean> {
     try {
         const stats = await fs.stat(fsPath)
@@ -1191,7 +1183,7 @@ class DefinitionProvider {
 
         // Per-session memoization caches so multi-site consumers avoid redundant MVM/filesystem work
         const privateFileCache = new Map<string, string | null>()
-        const expressionFileCache = new Map<string, PathResolutionResult | { status: 'directory', fsPath: string }>()
+        const expressionFileCache = new Map<string, ExpressionFileResolution>()
         const externalMFileCache = new Map<string, { location: Location, inferredKind?: ExternalFileTargetKind }>()
         const metaAnalysisCache = new WeakMap<ScopedVisitContext[], ReturnType<typeof analyzeFileMetaClassReferences>>()
         const staticReceiverCache = new Map<string, ResolvedClassHandle>()
@@ -1250,25 +1242,21 @@ class DefinitionProvider {
         const resolveExpressionFile = async (
             expr: string,
             contextUri: string
-        ): Promise<PathResolutionResult | { status: 'directory', fsPath: string }> => {
+        ): Promise<ExpressionFileResolution> => {
             const cacheKey = `${canonicalFileKey(contextUri)}\0${expr}`
             const cached = expressionFileCache.get(cacheKey)
             if (cached != null) {
                 return cached
             }
-            const res = await this.deps.pathResolver.resolvePath(expr, contextUri, '')
-            if (res.status === 'error') {
+            const result = await resolveExpressionFileOnly(expr, contextUri, '', this.deps.pathResolver)
+            if (result.status === 'error') {
                 throw new ResponseError(
                     ErrorCodes.InternalError,
-                    `PathResolver failed while resolving "${expr}": ${res.message}`
+                    `PathResolver failed while resolving "${expr}": ${result.message}`
                 )
             }
-            let finalRes: PathResolutionResult | { status: 'directory', fsPath: string } = res
-            if (res.status === 'resolved' && await isDirectoryPath(res.fsPath)) {
-                finalRes = { status: 'directory', fsPath: res.fsPath }
-            }
-            expressionFileCache.set(cacheKey, finalRes)
-            return finalRes
+            expressionFileCache.set(cacheKey, result)
+            return result
         }
 
         // =====================================================================

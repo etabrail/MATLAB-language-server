@@ -41,10 +41,8 @@ import Indexer from './Indexer'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
 import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs } from '../lifecycle/ConfigurationManager'
 import PathResolver from '../providers/navigation/PathResolver'
-import MatlabRunResolver, {
-    BARE_SCRIPT_NAME_RE,
-    resolveExpressionFileOnly
-} from './MatlabRunResolver'
+import MatlabRunResolver, { BARE_SCRIPT_NAME_RE } from './MatlabRunResolver'
+import { resolveExpressionFileOnly } from './ExpressionFileResolver'
 import {
     canonicalFileKey,
     dirnameNormalizedPath,
