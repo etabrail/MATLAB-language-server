@@ -56,7 +56,7 @@ export type CaptureDirectoryTreeResult =
  */
 export async function captureDirectoryTree (
     dirFsPath: string,
-    dirUri: string = dirFsPath,
+    dirUri?: string,
     maxEntries: number = MAX_DIRECTORY_TREE_ENTRIES
 ): Promise<CaptureDirectoryTreeResult> {
     if (!Number.isInteger(maxEntries) || maxEntries < 0) {
@@ -141,7 +141,7 @@ export async function captureDirectoryTree (
         ok: true,
         tree: {
             rootFsPath: normalizedRoot,
-            rootUri: toCanonicalFileUri(dirUri),
+            rootUri: toCanonicalFileUri(dirUri ?? normalizedRoot),
             files,
             directories
         }

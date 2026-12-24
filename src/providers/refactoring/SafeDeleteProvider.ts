@@ -363,11 +363,27 @@ async function inspectClassFolderForDeletion (
             reason: `Cannot delete @Class folder "${path.basename(normalizedRoot)}" because it still contains "${path.relative(normalizedRoot, unexpectedFile.fsPath)}".`
         }
     }
-    if (captured.tree.files.length !== 1) {
+    if (captured.tree.files.length === 0) {
         return {
             ok: false,
             reason: `Cannot delete @Class folder "${path.basename(normalizedRoot)}" because expected classdef file "${path.basename(normalizedClassdef)}" was not found inside it.`
         }
+    }
+    if (captured.tree.files.length > 1) {
+        return {
+            ok: false,
+            reason: `Cannot delete @Class folder "${path.basename(normalizedRoot)}" because it contains multiple entries matching "${path.basename(normalizedClassdef)}".`
+        }
+    }
+    const seenDirectoryKeys = new Set<string>()
+    for (const directory of captured.tree.directories) {
+        if (seenDirectoryKeys.has(directory.key)) {
+            return {
+                ok: false,
+                reason: `Cannot delete @Class folder "${path.basename(normalizedRoot)}" because it contains subdirectories with colliding canonical paths.`
+            }
+        }
+        seenDirectoryKeys.add(directory.key)
     }
     return { ok: true, tree: captured.tree }
 }

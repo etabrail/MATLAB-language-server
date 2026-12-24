@@ -38,6 +38,22 @@ describe('MutationDirectoryTree', () => {
             assert.strictEqual(result.tree.rootFsPath, normalizeFileSystemPath(rootDir))
             assert.strictEqual(result.tree.rootUri, toCanonicalFileUri(rootDir))
 
+            // Trailing path separator on dirFsPath still produces a normalized rootUri without trailing slash.
+            const trailingSlashRes = await captureDirectoryTree(`${rootDir}${path.sep}`)
+            assert.strictEqual(trailingSlashRes.ok, true)
+            if (trailingSlashRes.ok) {
+                assert.strictEqual(trailingSlashRes.tree.rootFsPath, normalizeFileSystemPath(rootDir))
+                assert.strictEqual(trailingSlashRes.tree.rootUri, toCanonicalFileUri(normalizeFileSystemPath(rootDir)))
+            }
+
+            // Explicit dirUri spelling is preserved through toCanonicalFileUri.
+            const explicitUri = toCanonicalFileUri(normalizeFileSystemPath(rootDir))
+            const explicitRes = await captureDirectoryTree(rootDir, explicitUri)
+            assert.strictEqual(explicitRes.ok, true)
+            if (explicitRes.ok) {
+                assert.strictEqual(explicitRes.tree.rootUri, explicitUri)
+            }
+
             const actualFiles = [...result.tree.files].sort((a, b) => a.key.localeCompare(b.key))
             const expectedFiles = [classFile, nestedFile]
                 .map(fsPath => {
@@ -138,28 +154,28 @@ describe('MutationDirectoryTree', () => {
             await fs.writeFile(path.join(subDir, 'b.m'), 'b = 2;\n', 'utf8')
 
             // Empty directory fits a zero-entry budget; non-empty directory exceeds it.
-            const zeroEmpty = await captureDirectoryTree(emptyDir, emptyDir, 0)
+            const zeroEmpty = await captureDirectoryTree(emptyDir, undefined, 0)
             assert.strictEqual(zeroEmpty.ok, true)
             if (zeroEmpty.ok) {
                 assert.deepStrictEqual(zeroEmpty.tree.files, [])
                 assert.deepStrictEqual(zeroEmpty.tree.directories, [])
             }
 
-            const zeroNonEmpty = await captureDirectoryTree(boundedDir, boundedDir, 0)
+            const zeroNonEmpty = await captureDirectoryTree(boundedDir, undefined, 0)
             assert.strictEqual(zeroNonEmpty.ok, false)
             if (!zeroNonEmpty.ok) {
                 assert.strictEqual(zeroNonEmpty.reason, 'too_many_entries')
             }
 
             // Three total entries (a.m, sub/, sub/b.m) fit maxEntries=3 and exceed maxEntries=2.
-            const exactFit = await captureDirectoryTree(boundedDir, boundedDir, 3)
+            const exactFit = await captureDirectoryTree(boundedDir, undefined, 3)
             assert.strictEqual(exactFit.ok, true)
             if (exactFit.ok) {
                 assert.strictEqual(exactFit.tree.files.length, 2)
                 assert.strictEqual(exactFit.tree.directories.length, 1)
             }
 
-            const overBudget = await captureDirectoryTree(boundedDir, boundedDir, 2)
+            const overBudget = await captureDirectoryTree(boundedDir, undefined, 2)
             assert.strictEqual(overBudget.ok, false)
             if (!overBudget.ok) {
                 assert.strictEqual(overBudget.reason, 'too_many_entries')
@@ -167,7 +183,7 @@ describe('MutationDirectoryTree', () => {
 
             for (const invalidBudget of [-1, Number.NaN, 1.5, Number.POSITIVE_INFINITY]) {
                 await assert.rejects(
-                    async () => await captureDirectoryTree(emptyDir, emptyDir, invalidBudget),
+                    async () => await captureDirectoryTree(emptyDir, undefined, invalidBudget),
                     RangeError
                 )
             }

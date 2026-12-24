@@ -71,7 +71,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         const resolvedHelperUri = process.platform === 'win32'
             ? toCanonicalFileUri('/REPO/MAKECONFIG.m')
             : helperUri.replace('/makeConfig.m', '/%6DakeConfig.m')
-        h.setOnResolvePathDetailed(name => name === 'makeConfig'
+        h.setOnResolvePath(name => name === 'makeConfig'
             ? makeResolvedPathResult(resolvedHelperUri)
             : { status: 'not_found' }
         )
@@ -281,7 +281,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         ].join('\n'))
         const first = h.addFile('/repo/first.m', 'function x = first(cfg, key)\nx = cfg.(key);\nend')
         const last = h.addFile('/repo/last.m', 'function x = last(cfg, key)\nx = isfield(cfg, key);\nend')
-        h.setOnResolvePathDetailed(name => {
+        h.setOnResolvePath(name => {
             if (name === 'first') return makeResolvedPathResult(first)
             if (name === 'last') return makeResolvedPathResult(last)
             return { status: 'not_found' }
@@ -386,7 +386,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         const uri = h.addFile('/repo/consumer.m', 'function out = consumer()\ncfg = makeConfig();\nout = cfg.value;\nend')
         const src = 'function cfg = makeConfig()\ncfg = struct();\ncfg.value = 10;\nend'
         const helper = h.addFile('/repo/makeConfig.m', src, { openInEditor: false })
-        h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+        h.setOnResolvePath(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
         h.fileInfoIndex.commitCodeInfo(helper, buildFunctionCodeInfo(src), undefined, src)
 
         const target = h.target(uri, 2, 10)
@@ -403,7 +403,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         const h = createFieldAnalysisProviderHarness()
         const uri = h.addFile('/repo/consumer.m', 'function out = consumer()\ncfg = makeConfig();\nout = cfg.value;\nend')
         const helper = h.addFile('/repo/makeConfig.m', 'function cfg = makeConfig()\ncfg = struct();\ncfg.value = 10;\nend', { openInEditor: false })
-        h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+        h.setOnResolvePath(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
 
         // A watcher invalidates the old parse before its asynchronous disk read can finish.
         h.setOnEnsurePathReady(attempt => {
@@ -481,7 +481,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         sinon.restore()
 
         const hMut = createFieldAnalysisProviderHarness({
-            onResolvePathDetailed: undefined
+            onResolvePath: undefined
         })
         const uMut = hMut.addFile('/repo/a.m', 'function a()\ns = struct();\ns.x = 1;\nv = s.x;\nend')
         hMut.setOnGetPathEpoch(() => hMut.bumpPathEpoch())
@@ -596,7 +596,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         const consumerUri = hStable.addFile('/repo/consumer.m', consumerSrc)
         hStable.addFile('/repo/unrelated.m', 'function unrelated()\nend')
         const helperUri = hStable.addFile('/repo/makeConfig.m', helperV1, { openInEditor: false })
-        hStable.setOnResolvePathDetailed((name) => name === 'makeConfig'
+        hStable.setOnResolvePath((name) => name === 'makeConfig'
             ? makeResolvedPathResult(helperUri)
             : { status: 'not_found' }
         )
@@ -623,7 +623,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         const retryConsumerUri = hRetry.addFile('/repo/consumer.m', consumerSrc)
         const retryHelperUri = hRetry.addFile('/repo/makeConfig.m', helperV1, { openInEditor: false })
         let invalidatedOnce = false
-        hRetry.setOnResolvePathDetailed((name) => {
+        hRetry.setOnResolvePath((name) => {
             if (name === 'makeConfig') {
                 if (!invalidatedOnce) {
                     invalidatedOnce = true
@@ -878,7 +878,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         const h = createFieldAnalysisProviderHarness()
         const helperUri = h.addFile('/repo/readVal.m', helperSrc)
         const callerUri = h.addFile('/repo/callMany.m', callerLines.join('\n'))
-        h.setOnResolvePathDetailed(name => (name === 'readVal' ? makeResolvedPathResult(helperUri) : { status: 'not_found' }))
+        h.setOnResolvePath(name => (name === 'readVal' ? makeResolvedPathResult(helperUri) : { status: 'not_found' }))
 
         const { buildWorkspaceFieldSolveCache, findFieldPathUsages } = await import('../../../src/indexing/FieldPathEngine')
         const eligibleKeys = new Set([canonicalFileKey(helperUri), canonicalFileKey(callerUri)])

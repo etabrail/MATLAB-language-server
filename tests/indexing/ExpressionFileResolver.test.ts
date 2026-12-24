@@ -26,10 +26,18 @@ describe('ExpressionFileResolver', () => {
             assert.strictEqual(await isDirectoryPath(subDir), true)
             assert.strictEqual(await isDirectoryPath(regularFile), false)
             assert.strictEqual(await isDirectoryPath(missingPath), false)
+            assert.strictEqual(await isDirectoryPath(''), false)
 
             assert.strictEqual(await isRegularFilePath(regularFile), true)
             assert.strictEqual(await isRegularFilePath(subDir), false)
             assert.strictEqual(await isRegularFilePath(missingPath), false)
+            assert.strictEqual(await isRegularFilePath(''), false)
+
+            // fs.stat follows directory symlinks/junctions (unlike lstat-based mutation guards).
+            const linkedDir = path.join(tmpDir, 'linkedSubdir')
+            await fs.symlink(subDir, linkedDir, process.platform === 'win32' ? 'junction' : 'dir')
+            assert.strictEqual(await isDirectoryPath(linkedDir), true)
+            assert.strictEqual(await isRegularFilePath(linkedDir), false)
         } finally {
             await fs.rm(tmpDir, { recursive: true, force: true })
         }

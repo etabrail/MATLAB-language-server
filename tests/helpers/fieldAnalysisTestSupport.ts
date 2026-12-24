@@ -197,7 +197,7 @@ export interface FieldAnalysisHarnessOptions {
     readonly onEnsurePathReady?: (attemptCall: number, currentPathEpoch: number) => number | void | Promise<number | void>
     readonly onGetPathEpoch?: (currentPathEpoch: number) => number
     readonly onGetWorkspaceFolderUris?: (callCount: number, currentRoots: readonly string[]) => string[]
-    readonly onResolvePathDetailed?: (
+    readonly onResolvePath?: (
         name: string,
         contextUri: string,
         callerPackage: string
@@ -241,7 +241,7 @@ export interface FieldAnalysisProviderHarness {
     readonly setOnGetWorkspaceFolderUris: (
         handler: ((callCount: number, currentRoots: readonly string[]) => string[]) | undefined
     ) => void
-    readonly setOnResolvePathDetailed: (
+    readonly setOnResolvePath: (
         handler: ((name: string, contextUri: string, callerPackage: string) => PathResolutionResult | Promise<PathResolutionResult>) | undefined
     ) => void
 }
@@ -290,7 +290,7 @@ export function createFieldAnalysisProviderHarness (
     let onEnsurePathReady = options.onEnsurePathReady
     let onGetPathEpoch = options.onGetPathEpoch
     let onGetWorkspaceFolderUris = options.onGetWorkspaceFolderUris
-    let onResolvePathDetailed = options.onResolvePathDetailed
+    let onResolvePath = options.onResolvePath
 
     const getState = (): WorkspaceIndexState => ({
         state: wsStateConfig.state ?? 'complete',
@@ -363,8 +363,8 @@ export function createFieldAnalysisProviderHarness (
 
     const resolvePathStub = sinon.stub().callsFake(
         async (name: string, contextUri: string, callerPackage: string): Promise<PathResolutionResult> => {
-            if (onResolvePathDetailed != null) {
-                return await onResolvePathDetailed(name, contextUri, callerPackage)
+            if (onResolvePath != null) {
+                return await onResolvePath(name, contextUri, callerPackage)
             }
             return { status: 'not_found' }
         }
@@ -527,8 +527,8 @@ export function createFieldAnalysisProviderHarness (
         setOnGetWorkspaceFolderUris: (handler) => {
             onGetWorkspaceFolderUris = handler
         },
-        setOnResolvePathDetailed: (handler) => {
-            onResolvePathDetailed = handler
+        setOnResolvePath: (handler) => {
+            onResolvePath = handler
         }
     }
 }

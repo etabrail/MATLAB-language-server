@@ -24,7 +24,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         const uri = h.addFile('/repo/consumer.m', 'function out = consumer()\ncfg = makeConfig();\nout = cfg.value;\nend')
         const src = 'function cfg = makeConfig()\ncfg = struct();\ncfg.value = 10;\nend'
         const helper = h.addFile('/repo/makeConfig.m', src)
-        h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+        h.setOnResolvePath(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
         const token = h.fileInfoIndex.markDocumentOpen(helper, 1)
         h.fileInfoIndex.commitCodeInfo(helper, buildFunctionCodeInfo(src), token, undefined, computeSourceDigest(src))
 
@@ -43,7 +43,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         const src = 'function cfg = makeConfig()\ncfg = struct();\ncfg.inner.value = 10;\nend'
         const helper = h.addFile('/repo/makeConfig.m', src, { openInEditor: false })
         h.addFile('/repo/other.m', 'function other()\nend')
-        h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+        h.setOnResolvePath(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
         const target = h.target(uri, 1, 0)
         const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
         assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
@@ -71,7 +71,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         const h = createFieldAnalysisProviderHarness()
         const uri = h.addFile('/repo/consumer.m', 'function out = consumer()\ncfg = makeConfig();\nout = cfg.value;\nend')
         const helper = h.addFile('/repo/makeConfig.m', 'function cfg = makeConfig()\ncfg = struct();\ncfg.value = 10;\nend', { openInEditor: false })
-        h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+        h.setOnResolvePath(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
 
         // A watcher invalidates the old parse before its asynchronous disk read can finish.
         h.setOnEnsurePathReady(attempt => {
@@ -96,7 +96,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         const helper = h.addFile('/repo/makeConfig.m', 'function cfg = makeConfig()\ncfg = struct();\ncfg.value = 10;\nend', { openInEditor: false })
         const helperV2 = 'function cfg = makeConfig()\ncfg = struct();\ncfg.extra = 2;\ncfg.value = 20;\nend'
         let changed = false
-        h.setOnResolvePathDetailed(name => {
+        h.setOnResolvePath(name => {
             if (name === 'makeConfig') {
                 if (!changed) {
                     changed = true
@@ -159,7 +159,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             ].join('\n')
             const uri = h.addFile('/repo/build.m', src)
             const helper = h.addFile('/repo/last.m', 'function x = last(cfg, helperKey)\nx = cfg.(helperKey);\nend', { openInEditor: false })
-            h.setOnResolvePathDetailed(name => name === 'last' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+            h.setOnResolvePath(name => name === 'last' ? makeResolvedPathResult(helper) : { status: 'not_found' })
 
             const target = h.target(uri, 1, 0)
             const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
@@ -256,7 +256,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         const uri = h.addFile('/repo/consumer.m', src)
         const body = "function out = makeConfig(cfg, key)\nout = cfg.value;\nfound = isfield(cfg, 'value');\nend"
         const helper = h.addFile('/repo/makeConfig.m', body, { openInEditor: false })
-        h.setOnResolvePathDetailed(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+        h.setOnResolvePath(name => name === 'makeConfig' ? makeResolvedPathResult(helper) : { status: 'not_found' })
         const target = h.target(uri, 1, 0)
         const result = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
         assert.ok(result.outcome === 'analyzed' && 'siteContexts' in result)
@@ -306,7 +306,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         ].join('\n'))
         const helperSource = 'function out = aRead(cfg)\nout = cfg.value;\nend'
         const helper = h.addFile('/repo/aRead.m', helperSource, { openInEditor: false })
-        h.setOnResolvePathDetailed(name => name === 'aRead' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+        h.setOnResolvePath(name => name === 'aRead' ? makeResolvedPathResult(helper) : { status: 'not_found' })
         const target = h.target(uri, 1, 0)
         const sampled = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 4, siteMode: 'sampled' }, h.documentManager)
         assert.ok(sampled.outcome === 'analyzed' && 'siteContexts' in sampled)
@@ -373,7 +373,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         const sampled = h.addFile('/repo/moreFields.m', 'function out = moreFields(cfg)\nout = cfg.z;\nend', closed)
         const candidate = h.addFile('/repo/unknownField.m', 'function out = unknownField(cfg, key)\nout = cfg.(key);\nend', closed)
         const helpers = new Map([['lateRead', counted], ['moreFields', sampled], ['unknownField', candidate]])
-        h.setOnResolvePathDetailed(name => {
+        h.setOnResolvePath(name => {
             const helper = helpers.get(name)
             return helper == null ? { status: 'not_found' } : makeResolvedPathResult(helper)
         })
@@ -611,7 +611,7 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             'function peer(s)\nv = s.peerField;\nend',
             { includeInEligible: false, openInEditor: false }
         )
-        hElig.setOnResolvePathDetailed((name) => name === 'peer'
+        hElig.setOnResolvePath((name) => name === 'peer'
             ? makeResolvedPathResult(peerUri)
             : { status: 'not_found' }
         )

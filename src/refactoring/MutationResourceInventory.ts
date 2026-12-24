@@ -134,7 +134,17 @@ function hasSameDirectoryKeys (actual: DirectoryTree, expected: DirectoryTree): 
         return false
     }
     const expectedKeys = new Set(expected.directories.map(directory => directory.key))
-    return actual.directories.every(directory => expectedKeys.has(directory.key))
+    if (expectedKeys.size !== expected.directories.length) {
+        return false
+    }
+    const actualKeys = new Set<string>()
+    for (const directory of actual.directories) {
+        if (!expectedKeys.has(directory.key) || actualKeys.has(directory.key)) {
+            return false
+        }
+        actualKeys.add(directory.key)
+    }
+    return actualKeys.size === expectedKeys.size
 }
 
 /**
@@ -172,11 +182,16 @@ export async function verifyExpectedDirectoryTree (
     if (actual.files.length !== tree.expectedFileHashesByKey.size) {
         return false
     }
+    const seenFileKeys = new Set<string>()
     for (const file of actual.files) {
+        if (seenFileKeys.has(file.key)) {
+            return false
+        }
         const expectedHash = tree.expectedFileHashesByKey.get(file.key)
         if (expectedHash == null) {
             return false
         }
+        seenFileKeys.add(file.key)
         if (openKeys?.has(file.key) === true) {
             continue
         }
@@ -185,7 +200,7 @@ export async function verifyExpectedDirectoryTree (
             return false
         }
     }
-    return true
+    return seenFileKeys.size === tree.expectedFileHashesByKey.size
 }
 
 export interface RenamedDirectorySnapshot {
@@ -211,9 +226,20 @@ export async function captureRenamedDirectoryTree (
         return { ok: false }
     }
 
+    const seenDirectoryKeys = new Set<string>()
+    for (const directory of captured.tree.directories) {
+        if (seenDirectoryKeys.has(directory.key)) {
+            return { ok: false }
+        }
+        seenDirectoryKeys.add(directory.key)
+    }
+
     const expectedFileHashesByKey = new Map<string, string>()
     const fileHashesByUri: Array<{ uri: string, sha256: string }> = []
     for (const file of captured.tree.files) {
+        if (expectedFileHashesByKey.has(file.key)) {
+            return { ok: false }
+        }
         const sha256 = await resolveFileSha256(file.key, file.fsPath)
         if (sha256 == null) {
             return { ok: false }
