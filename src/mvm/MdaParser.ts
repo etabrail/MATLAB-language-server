@@ -47,11 +47,11 @@ export default function parse (obj: any): any {
             case 'double':
                 return parseNumber(obj)
             case 'string':
-                return parseString(obj)
+                return reformatData(obj.mwdata, obj.mwsize, false)
             case 'char':
-                return parseCharVector(obj)
+                return reformatCharVector(obj.mwdata[0] as string, obj.mwsize)
             case 'cell':
-                return parseCellArray(obj)
+                return reformatData(obj.mwdata, obj.mwsize)
             case 'struct':
                 return parseStructArray(obj)
             default:
@@ -78,12 +78,9 @@ export default function parse (obj: any): any {
  * @returns A recursively parsed array
  */
 function parseArray (obj: any[]): any[] {
-    if (obj.length === 1 && Array.isArray(obj[0])) {
-        // 1-D arrays are wrapped in an extra array
-        return obj[0].map(parse)
-    } else {
-        return obj.map(parse)
-    }
+    // 1-D arrays are wrapped in an extra array
+    const values = obj.length === 1 && Array.isArray(obj[0]) ? obj[0] : obj
+    return values.map(parse)
 }
 
 /**
@@ -127,36 +124,6 @@ function parseNumber (obj: MatlabDataArray): number | number[] {
 
     // Otherwise, reformat the data
     return reformatData(obj.mwdata, obj.mwsize, false) // No need to recursively parse the contents - we know they are numbers
-}
-
-/**
- * Parses a MATLAB string
- *
- * @param obj A MATLAB Data Array representing a string
- * @returns The parsed string(s)
- */
-function parseString (obj: MatlabDataArray): string | string[] {
-    return reformatData(obj.mwdata, obj.mwsize, false) // No need to recursively parse the contents - we know they are strings
-}
-
-/**
- * Parses a MATLAB char vector
- *
- * @param obj A MATLAB Data Array representing a char vector
- * @returns The parsed char vector(s)
- */
-function parseCharVector (obj: MatlabDataArray): string | string[] {
-    return reformatCharVector(obj.mwdata[0] as string, obj.mwsize)
-}
-
-/**
- * Parses a MATLAB cell array.
- *
- * @param obj A MATLAB Data Array representing a cell array
- * @returns The parsed cell array
- */
-function parseCellArray (obj: MatlabDataArray): any[] {
-    return reformatData(obj.mwdata, obj.mwsize)
 }
 
 /**
