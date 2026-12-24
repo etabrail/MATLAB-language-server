@@ -328,6 +328,12 @@ describe('MatlabSourceRecovery (Phase 2.1)', () => {
             assert.strictEqual(innerTable.getPhysicalImportItems().length, 0)
             assert.strictEqual(innerTable.getScopeImports().isAmbiguous, false)
             assert.strictEqual(innerTable.getScopeImports().exactByAlias.get('fn1'), 'pkgA.fn1')
+
+            // H13: getDynamicImportsBefore fails closed on inherited outer-function imports (cannot prove runtime ordering vs evalc)
+            const dynSnap = innerTable.getDynamicImportsBefore(Position.create(2, 8))
+            assert.strictEqual(dynSnap.isAmbiguous, true)
+            assert.strictEqual(dynSnap.exactByAlias.has('fn1'), false)
+            assert.strictEqual(dynSnap.ambiguousAliases?.has('fn1'), true)
         })
 
         it('preserves effective import winners and wildcard ordering across three-level nested functions and flags same-scope nested conflict', () => {

@@ -1018,5 +1018,67 @@ describe('ArgumentsBlockAnalysis (Phase 2 Component 2)', () => {
             assert.strictEqual((await resolveStaticReceiverClass('a', m14Ctx, m14Entry.codeInfo!, m14Uri, m14Source, m14Scopes, deps)).kind, 'not_found')
             assert.strictEqual((await resolveStaticReceiverClass('b', m14Ctx, m14Entry.codeInfo!, m14Uri, m14Source, m14Scopes, deps)).kind, 'ambiguous')
         })
+
+        it('parses single-line/comma/comment-attribute arguments blocks (H18) and disables prefix matching under opts.?Class (H20)', async () => {
+            const ws = makeFieldWorkspace()
+
+            // H18: single-line `arguments; ...; end`, comma-separated NV decls, and `arguments (Input % not output\n)`
+            const h18Src = [
+                'function out = flexArgs(opts)',
+                '    arguments (Input ... % not output',
+                '        )',
+                '        opts.Alpha (1,1) double = 1, opts.Beta (1,1) double = 2',
+                '    end',
+                '    out = opts.Alpha + opts.Beta;',
+                'end'
+            ].join('\n')
+            const h18Uri = ws.addFile('file:///repo/flexArgs.m', h18Src)
+            const h18Shape = await ws.queryShape(h18Uri, findPos(h18Src, 'opts)', 0))
+            assert.strictEqual(h18Shape.outcome, 'analyzed')
+            assert.ok(h18Shape.fields.Alpha != null && h18Shape.fields.Beta != null, 'Expected comma-separated Alpha and Beta under comment-containing (Input) block')
+
+            const singleLineArgSrc = 'function out = oneLineNv(opts)\n    arguments; opts.Gain = 3; end\n    out = opts.Gain;\nend\n'
+            const singleLineArgUri = ws.addFile('file:///repo/oneLineNv.m', singleLineArgSrc)
+            const singleLineShape = await ws.queryShape(singleLineArgUri, findPos(singleLineArgSrc, 'opts)', 0))
+            assert.strictEqual(singleLineShape.outcome, 'analyzed')
+            assert.ok(singleLineShape.fields.Gain != null, 'Expected Gain parsed from single-line `arguments; ...; end` block')
+
+            // H20: opts.?SomeClass disables prefix matching (`To=sPrefix` must degrade to partial instead of matching `opts.Tol`,
+            // while exact `Tol=1` still links directly to `opts.Tol`!)
+            const h20CalleeSrc = [
+                'function out = withClassExp(opts)',
+                '    arguments',
+                '        opts.Tol = 0',
+                '        opts.?SomeClass',
+                '    end',
+                '    out = opts.Tol;',
+                'end'
+            ].join('\n')
+            const h20CallerSrc = [
+                'function r = callClassExp()',
+                '    sPrefix = struct(v=2);',
+                '    r = withClassExp(Tol=1) + withClassExp(To=sPrefix);',
+                'end'
+            ].join('\n')
+            const h20CalleeUri = ws.addFile('file:///repo/withClassExp.m', h20CalleeSrc)
+            const h20CallerUri = ws.addFile('file:///repo/callClassExp.m', h20CallerSrc)
+            const tolReadPos = findPos(h20CalleeSrc, 'Tol;', 0)
+            const tolUsages = await ws.queryUsages(h20CalleeUri, tolReadPos)
+            assert.strictEqual(tolUsages.outcome, 'analyzed')
+            assert.ok(
+                tolUsages.producers.some(p => p.expression.includes('Tol=1')),
+                'Expected exact Tol=1 to remain linked as producer of opts.Tol under opts.?SomeClass'
+            )
+            assert.strictEqual(
+                tolUsages.producers.some(p => p.expression.includes('To=sPrefix')),
+                false,
+                'Prefix To=sPrefix must NOT match opts.Tol when opts.?SomeClass is present'
+            )
+
+            const prefixUsages = await ws.queryUsages(h20CallerUri, findPos(h20CallerSrc, 'v=2', 0))
+            assert.strictEqual(prefixUsages.outcome, 'analyzed')
+            assert.strictEqual(prefixUsages.readers.length, 0, 'Prefix To=sPrefix must NOT bind to opts.Tol when opts.?SomeClass is present')
+            assert.ok(prefixUsages.coverageCauses.length > 0, 'Prefix To=sPrefix must degrade to partial under opts.?SomeClass')
+        })
     })
 })

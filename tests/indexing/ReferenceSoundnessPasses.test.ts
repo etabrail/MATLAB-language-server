@@ -3410,5 +3410,265 @@ describe('Wave 5 Reference Soundness Passes 3-5 & Static Inheritance/Receivers',
             (c13Res.unresolvedCandidates ?? []).some(u => canonicalFileKey(u.uri) === canonicalFileKey(loadEvalcUri)),
             'Expected evalc inside load-tainted scope NOT to be dismissed'
         )
+
+        // C5: caller's `import other.Foo` must NOT re-expand callee's already-resolved top-level `Foo < Base`
+        const h5 = createHarness()
+        const b5Uri = h5.addFile(
+            'file:///repo/Base.m',
+            makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'Base', range: [0, 9, 0, 13] },
+                        range: [0, 0, 5, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [{ name: 'methods (Static)', range: [1, 4, 4, 7] }],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [makeFn('baseStatic', [2, 17, 2, 27], [2, 8, 3, 11], { isStaticMethod: true })]
+                    }
+                }
+            }),
+            'classdef Base\n    methods (Static)\n        function baseStatic()\n        end\n    end\nend\n'
+        )
+        const topFooUri = h5.addFile(
+            'file:///repo/Foo.m',
+            makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'Foo', range: [0, 9, 0, 12] },
+                        range: [0, 0, 1, 3],
+                        isPublic: true,
+                        baseClasses: [{ name: 'Base', range: [0, 15, 0, 19] }],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: []
+                    }
+                }
+            }),
+            'classdef Foo < Base\nend\n'
+        )
+        const otherFooUri = h5.addFile(
+            'file:///repo/+other/Foo.m',
+            makeCodeInfo({
+                package: 'other',
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'Foo', range: [0, 9, 0, 12] },
+                        range: [0, 0, 1, 3],
+                        isPublic: true,
+                        baseClasses: [],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: []
+                    }
+                }
+            }),
+            'classdef Foo\nend\n'
+        )
+        const makeFooSrc = [
+            'function out = makeTopFoo()',
+            '    arguments (Output)',
+            '        out (1,1) Foo',
+            '    end',
+            '    out = Foo();',
+            'end'
+        ].join('\n')
+        const makeFooUri = h5.addFile(
+            'file:///repo/makeTopFoo.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('makeTopFoo', [0, 15, 0, 25], [0, 0, 5, 3], {
+                        outputArgs: ['out'],
+                        argumentsBlocks: [{ range: [1, 4, 3, 7] }]
+                    })]
+                }
+            }),
+            makeFooSrc
+        )
+        const c5CallerSrc = [
+            'function c5Caller()',
+            '    import other.Foo',
+            '    x = makeTopFoo();',
+            '    x.baseStatic();',
+            'end'
+        ].join('\n')
+        const c5CallerUri = h5.addFile(
+            'file:///repo/c5Caller.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('c5Caller', [0, 9, 0, 17], [0, 0, 4, 3], {
+                        variableDefinitions: [makeRef(2, 4, 'x')],
+                        variableReferences: [makeRef(2, 4, 'x'), makeRef(3, 4, 'x.baseStatic')],
+                        functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(2, 8, 'makeTopFoo')]
+                    })]
+                }
+            }),
+            c5CallerSrc
+        )
+        h5.resolveMap.set('Base', h5.resolved(b5Uri))
+        h5.resolveMap.set('Foo', h5.resolved(topFooUri))
+        h5.resolveMap.set('other.Foo', h5.resolved(otherFooUri))
+        h5.resolveMap.set('makeTopFoo', h5.resolved(makeFooUri))
+
+        const c5Res = await h5.query(b5Uri, 2, 19, false)
+        assert.strictEqual(c5Res.status, 'partial')
+        assert.ok(
+            (c5Res.unresolvedCandidates ?? []).some(u => canonicalFileKey(u.uri) === canonicalFileKey(c5CallerUri)),
+            'Expected caller import other.Foo NOT to mask top-level Foo < Base return type'
+        )
+
+        // C6: chained evalc AND script run() injecting `otherFn` before evalc('otherFn();') must stay partial
+        const h6 = createHarness()
+        const t6Uri = h6.addFile(
+            'file:///repo/t6.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('t6', [0, 9, 0, 11], [0, 0, 1, 3])]
+                }
+            }),
+            'function t6()\nend\n'
+        )
+        const other6Uri = h6.addFile(
+            'file:///repo/other6.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('other6', [0, 9, 0, 15], [0, 0, 1, 3])]
+                }
+            }),
+            'function other6()\nend\n'
+        )
+        const chainedSrc = [
+            'function chainedEval()',
+            "    evalc('other6 = @t6;');",
+            "    evalc('other6();');",
+            'end'
+        ].join('\n')
+        const chainedUri = h6.addFile(
+            'file:///repo/chainedEval.m',
+            makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('chainedEval', [0, 9, 0, 20], [0, 0, 3, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, 'evalc'), makeRef(2, 4, 'evalc')]
+                    })]
+                }
+            }),
+            chainedSrc
+        )
+        h6.resolveMap.set('t6', h6.resolved(t6Uri))
+        h6.resolveMap.set('other6', h6.resolved(other6Uri))
+
+        const c6Res = await h6.query(t6Uri, 0, 10, false)
+        assert.strictEqual(c6Res.status, 'partial')
+        assert.strictEqual(
+            (c6Res.unresolvedCandidates ?? []).filter(u => canonicalFileKey(u.uri) === canonicalFileKey(chainedUri)).length,
+            2,
+            'Expected BOTH chained evalc calls to remain unresolved'
+        )
+
+        // H12: TestCase `function testMode(~, tc); tc.testTarget(); end` must NOT accept `tc` as guaranteed receiver
+        const h12Test = createHarness()
+        const tcSrc = [
+            'classdef DemoTest < matlab.unittest.TestCase',
+            '    methods (Test)',
+            '        function testTarget(tc)',
+            '        end',
+            '        function testMode(~, tc)',
+            '            tc.testTarget();',
+            '        end',
+            '    end',
+            'end'
+        ].join('\n')
+        const tcUri = h12Test.addFile(
+            'file:///repo/DemoTest.m',
+            makeCodeInfo({
+                hasClassInfo: true,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [],
+                    classScope: {
+                        declarationNameId: { name: 'DemoTest', range: [0, 9, 0, 17] },
+                        range: [0, 0, 8, 3],
+                        isPublic: true,
+                        baseClasses: [{ name: 'matlab.unittest.TestCase', range: [0, 20, 0, 44] }],
+                        propertiesBlocks: [],
+                        enumerationsBlocks: [],
+                        methodsBlocks: [{ name: 'methods (Test)', range: [1, 4, 7, 7] }],
+                        eventsBlocks: [],
+                        properties: [],
+                        enumerations: [],
+                        nestedScopes: [
+                            makeFn('testTarget', [2, 17, 2, 27], [2, 8, 3, 11], { inputArgs: ['tc'], isMethod: true }),
+                            makeFn('testMode', [4, 17, 4, 25], [4, 8, 6, 11], {
+                                inputArgs: ['tc'],
+                                isMethod: true,
+                                variableDefinitions: [makeRef(4, 29, 'tc')],
+                                variableReferences: [makeRef(4, 29, 'tc'), makeRef(5, 12, 'tc.testTarget')]
+                            })
+                        ]
+                    }
+                }
+            }),
+            tcSrc
+        )
+        h12Test.resolveMap.set('DemoTest', h12Test.resolved(tcUri))
+        const h12Res = await h12Test.query(tcUri, 2, 20, false)
+        assert.strictEqual(h12Res.status, 'partial')
+        assert.ok(
+            (h12Res.unresolvedCandidates ?? []).some(u => canonicalFileKey(u.uri) === canonicalFileKey(tcUri) && u.range.start.line === 5),
+            'Expected tc.testTarget() in (~, tc) test method to stay unresolved'
+        )
     })
 })

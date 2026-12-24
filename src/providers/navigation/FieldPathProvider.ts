@@ -125,7 +125,7 @@ class FieldPathProvider {
         const current = this.latestSolve
         if (current != null && current.key === cacheKey) {
             const existing = await current.promise
-            return this.cacheGeneration === gen && !existing.hadResolverErrors ? existing : undefined
+            return this.cacheGeneration === gen && !existing.hadResolverErrors && !existing.cursorMapTruncated ? existing : undefined
         }
         const promise = buildWorkspaceFieldSolveCache(solveOptions).then(
             solved => {

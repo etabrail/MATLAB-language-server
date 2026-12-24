@@ -927,4 +927,105 @@ describe('FieldPathProvider (Wave 9a)', () => {
         })
         assert.deepStrictEqual(cachedUsage, uncachedUsage)
     })
+
+    it('isolates cache keys by workspaceRootPaths, evicts resolver-error solves, invalidates in-flight generations, and drops truncated solves for both builder and concurrent waiters (M20/M23/L10)', async () => {
+        const FieldPathEngine = await import('../../../src/indexing/FieldPathEngine')
+        const h = createFieldAnalysisProviderHarness()
+        const uri = h.addFile('/repo/a.m', 'function a()\ns.x = 1;\nend')
+
+        // M23: computeSnapshotSolveKey differs when workspaceRootPaths changes
+        const fakeSnap = {
+            workspaceEpoch: 1,
+            mutationEpoch: 1,
+            indexContentRevision: 1,
+            pathEpoch: 1,
+            resolverCacheEpoch: 1,
+            openFiles: new Map([[canonicalFileKey(uri), { version: 1, generation: 1 }]])
+        }
+        const computeKey = (h.provider as unknown as {
+            computeSnapshotSolveKey: (...args: unknown[]) => string
+        }).computeSnapshotSolveKey.bind(h.provider)
+        const key1 = computeKey(fakeSnap, new Set([canonicalFileKey(uri)]), [], [], ['/repo'], true, false, false)
+        const key2 = computeKey(fakeSnap, new Set([canonicalFileKey(uri)]), [], [], ['/other-repo'], true, false, false)
+        assert.notStrictEqual(key1, key2)
+
+        // M20: real solver encountering a PathResolver error returns hadResolverErrors=true -> provider returns undefined and does not cache
+        const cfgUri = h.addFile('/repo/makeCfg.m', 'function s = makeCfg()\ns.x = 1;\nend')
+        const errUri = h.addFile('/repo/callerErr.m', 'function y = callerErr()\ns = makeCfg();\ny = s.x;\nend')
+        let resolveAttempts = 0
+        const errGetOrBuild = (
+            h.provider as unknown as {
+                getOrBuildWorkspaceSolve: (key: string, opts: Parameters<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>[0]) => Promise<unknown>
+            }
+        ).getOrBuildWorkspaceSolve.bind(h.provider)
+        const errSolveOpts: Parameters<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>[0] = {
+            eligibleKeys: new Set([canonicalFileKey(errUri), canonicalFileKey(cfgUri)]),
+            failedFiles: [],
+            skippedFiles: [],
+            workspaceDiscoveryIncomplete: false,
+            missingReleaseEnv: false,
+            deps: {
+                fileInfoIndex: h.fileInfoIndex,
+                pathResolver: {
+                    resolvePathDetailed: async () => {
+                        resolveAttempts += 1
+                        return { status: 'error' as const, message: 'transient MVM failure' }
+                    }
+                } as unknown as Parameters<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>[0]['deps']['pathResolver'],
+                pathEpoch: 1,
+                isUriInWorkspace: () => true,
+                inheritNestedImports: true
+            }
+        }
+        assert.strictEqual(await errGetOrBuild('err-key', errSolveOpts), undefined)
+        const attemptsAfterFirst = resolveAttempts
+        assert.ok(attemptsAfterFirst >= 1)
+        assert.strictEqual(await errGetOrBuild('err-key', errSolveOpts), undefined)
+        assert.ok(resolveAttempts > attemptsAfterFirst, 'Expected hadResolverErrors solve to be evicted, not cached')
+
+        // L10: concurrent waiter joining an in-flight solve that finishes with cursorMapTruncated=true MUST receive undefined
+        const provPriv = h.provider as unknown as {
+            latestSolve: { key: string, promise: Promise<Awaited<ReturnType<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>>> } | null
+            getOrBuildWorkspaceSolve: (key: string, opts: unknown) => Promise<unknown>
+        }
+        let releaseTrunc!: () => void
+        const gateTrunc = new Promise<void>(resolve => { releaseTrunc = resolve })
+        provPriv.latestSolve = {
+            key: 'trunc-key',
+            promise: gateTrunc.then(() => ({
+                graph: {} as never,
+                cursorsByFileKey: new Map(),
+                cursorMapTruncated: true,
+                hadResolverErrors: false,
+                scopeByKey: new Map(),
+                unresolvedCandidates: [],
+                failedFiles: [],
+                skippedFiles: []
+            }) as unknown as Awaited<ReturnType<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>>)
+        }
+        const pWaiter = provPriv.getOrBuildWorkspaceSolve('trunc-key', {})
+        releaseTrunc()
+        assert.strictEqual(await pWaiter, undefined, 'Concurrent waiter must receive undefined when cursorMapTruncated=true')
+
+        // M23: invalidateCache() during an in-flight solve causes waiters to receive undefined (generation mismatch)
+        let releaseInv!: () => void
+        const gateInv = new Promise<void>(resolve => { releaseInv = resolve })
+        provPriv.latestSolve = {
+            key: 'inv-key',
+            promise: gateInv.then(() => ({
+                graph: {} as never,
+                cursorsByFileKey: new Map(),
+                cursorMapTruncated: false,
+                hadResolverErrors: false,
+                scopeByKey: new Map(),
+                unresolvedCandidates: [],
+                failedFiles: [],
+                skippedFiles: []
+            }) as unknown as Awaited<ReturnType<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>>)
+        }
+        const pInFlight = provPriv.getOrBuildWorkspaceSolve('inv-key', {})
+        h.provider.invalidateCache()
+        releaseInv()
+        assert.strictEqual(await pInFlight, undefined, 'Invalidated in-flight solve must not be returned')
+    })
 })

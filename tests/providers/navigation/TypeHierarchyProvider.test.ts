@@ -519,5 +519,32 @@ describe('TypeHierarchyProvider', () => {
             h.documentManager
         )
         assert.strictEqual(fromImp?.[0].uri, targetUri)
+
+        // H15: runWithConsistentHierarchy retries when an open eligible document's indexedOpenVersion lags doc.version
+        const baseDoc = h.docs.get(bareUri)!
+        h.docs.set(bareUri, TextDocument.create(bareUri, 'matlab', 2, baseDoc.getText()))
+        // Keep fileInfoIndex at indexedOpenVersion=1 on attempt 1; after both attempts fail mismatch, returns null cleanly
+        // (and when updated to version 2 on attempt 2, succeeds!).
+        let ensureCalls = 0
+        const ensureStub = sinon.stub(
+            (h.provider as unknown as { deps: { documentIndexer: { ensureAllOpenDocumentsIndexed: () => Promise<void> } } }).deps.documentIndexer,
+            'ensureAllOpenDocumentsIndexed'
+        ).callsFake(async () => {
+            ensureCalls += 1
+            if (ensureCalls === 2) {
+                h.fileInfoIndex.markDocumentOpen(bareUri, 2)
+                h.fileInfoIndex.parseAndStoreCodeInfo(bareUri, makeClassCodeInfo('Base', baseDoc.getText()), baseDoc.getText())
+            }
+        })
+        try {
+            const retried = await h.provider.handlePrepareTypeHierarchy(
+                { textDocument: { uri: bareUri }, position: Position.create(0, 10) },
+                h.documentManager
+            )
+            assert.strictEqual(ensureCalls, 2, 'Expected runWithConsistentHierarchy to retry on stale indexedOpenVersion')
+            assert.strictEqual(retried?.[0].uri, bareUri)
+        } finally {
+            ensureStub.restore()
+        }
     })
 })
