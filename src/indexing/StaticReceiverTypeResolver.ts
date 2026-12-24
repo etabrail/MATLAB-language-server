@@ -1,6 +1,5 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import * as fs from 'fs/promises'
 import {
     ErrorCodes,
     Position,
@@ -41,7 +40,7 @@ import {
 } from './MatlabSourceRecovery'
 import { BUILTIN_PRIMITIVE_TYPES, DYNAMIC_EXECUTION_BUILTINS, getPrimaryArgumentsOutputType, parseArgumentsBlockTypes } from './DynamicDispatchAnalyzer'
 import PathResolver from '../providers/navigation/PathResolver'
-import { ExpressionFileResolution, resolveExpressionFileOnly } from './ExpressionFileResolver'
+import { ExpressionFileResolution, isRegularFilePath, resolveExpressionFileOnly } from './ExpressionFileResolver'
 import {
     createFileExternalTarget,
     createMetadataExternalTarget,
@@ -446,15 +445,6 @@ export function extractSingleAssignmentConstructorExpr (
     }
 }
 
-async function isFilePath (fsPath: string): Promise<boolean> {
-    try {
-        const stats = await fs.stat(fsPath)
-        return stats.isFile()
-    } catch {
-        return false
-    }
-}
-
 export interface ClassNameResolutionDeps {
     readonly fileInfoIndex: FileInfoIndex
     readonly trackedView?: TrackedFileInfoView
@@ -487,7 +477,7 @@ async function defaultResolvePrivateFile (name: string, contextUri: string): Pro
     }
     const dir = dirnameNormalizedPath(ctxFs)
     const candidateFs = joinNormalizedPath(joinNormalizedPath(dir, 'private'), `${name}.m`)
-    if (await isFilePath(candidateFs)) {
+    if (await isRegularFilePath(candidateFs)) {
         return toCanonicalFileUri(candidateFs)
     }
     return null

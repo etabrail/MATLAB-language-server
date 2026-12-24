@@ -25,6 +25,15 @@ export async function isDirectoryPath (fsPath: string): Promise<boolean> {
     }
 }
 
+export async function isRegularFilePath (fsPath: string): Promise<boolean> {
+    try {
+        const stats = await fs.stat(fsPath)
+        return stats.isFile()
+    } catch {
+        return false
+    }
+}
+
 /** Resolves an expression and distinguishes directory targets from file targets. */
 export async function resolveExpressionFileOnly (
     expression: string,

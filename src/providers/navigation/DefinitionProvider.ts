@@ -1,6 +1,5 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import * as fs from 'fs/promises'
 import {
     DefinitionParams,
     ErrorCodes,
@@ -89,7 +88,7 @@ import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import PathResolver from './PathResolver'
-import { ExpressionFileResolution, resolveExpressionFileOnly } from '../../indexing/ExpressionFileResolver'
+import { ExpressionFileResolution, isRegularFilePath, resolveExpressionFileOnly } from '../../indexing/ExpressionFileResolver'
 import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
 import Logger from '../../logging/Logger'
 import { ActionErrorConditions } from '../../logging/TelemetryUtils'
@@ -875,15 +874,6 @@ function inspectSuperclassDispatchAtPosition (
     }
 }
 
-async function isFilePath (fsPath: string): Promise<boolean> {
-    try {
-        const stats = await fs.stat(fsPath)
-        return stats.isFile()
-    } catch {
-        return false
-    }
-}
-
 class DefinitionProvider {
     private readonly navigationSession: MatlabNavigationSession
 
@@ -1221,13 +1211,13 @@ class DefinitionProvider {
                 const privateDir = joinNormalizedPath(dir, 'private')
                 const directFile = joinNormalizedPath(privateDir, `${bareName}.m`)
                 const directUri = toCanonicalFileUri(directFile)
-                if (openDocsByKey.has(canonicalFileKey(directUri)) || await isFilePath(directFile)) {
+                if (openDocsByKey.has(canonicalFileKey(directUri)) || await isRegularFilePath(directFile)) {
                     privateFileCache.set(cacheKey, directUri)
                     return directUri
                 }
                 const privateClassFile = joinNormalizedPath(joinNormalizedPath(privateDir, `@${bareName}`), `${bareName}.m`)
                 const privateClassUri = toCanonicalFileUri(privateClassFile)
-                if (openDocsByKey.has(canonicalFileKey(privateClassUri)) || await isFilePath(privateClassFile)) {
+                if (openDocsByKey.has(canonicalFileKey(privateClassUri)) || await isRegularFilePath(privateClassFile)) {
                     privateFileCache.set(cacheKey, privateClassUri)
                     return privateClassUri
                 }

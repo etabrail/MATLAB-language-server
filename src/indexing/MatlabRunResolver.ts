@@ -9,6 +9,7 @@ import { buildCommittedSource } from './CommittedSource'
 import { createFileExternalTarget, FileExternalTarget } from '../providers/navigation/ExternalTarget'
 import {
     isDirectoryPath,
+    isRegularFilePath,
     PathResolverLike,
     resolveExpressionFileOnly
 } from './ExpressionFileResolver'
@@ -80,15 +81,6 @@ export function isScriptEntry (entry: Readonly<FileIndexEntry>): boolean {
     return true
 }
 
-async function defaultIsRegularFilePath (fsPath: string): Promise<boolean> {
-    try {
-        const stats = await fs.stat(fsPath)
-        return stats.isFile()
-    } catch {
-        return false
-    }
-}
-
 async function defaultPathExistsOnDisk (fsPath: string): Promise<boolean> {
     try {
         await fs.access(fsPath)
@@ -131,7 +123,7 @@ export default class MatlabRunResolver {
 
     constructor (private readonly deps: MatlabRunResolverDependencies) {
         this.isDir = deps.isDirectoryPath ?? isDirectoryPath
-        this.isRegularFile = deps.isRegularFilePath ?? defaultIsRegularFilePath
+        this.isRegularFile = deps.isRegularFilePath ?? isRegularFilePath
         this.pathExists = deps.pathExistsOnDisk ?? defaultPathExistsOnDisk
         this.allowExternal = deps.allowExternal ?? false
         this.requireCommittedSourceEvidence = deps.requireCommittedSourceEvidence ?? true
